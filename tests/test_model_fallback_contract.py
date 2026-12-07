@@ -4,6 +4,7 @@ Tests FallbackChain behavior with a hand-rolled stub AIClient.
 No unittest.mock usage.
 """
 
+import httpx
 import openai
 import pytest
 
@@ -37,9 +38,13 @@ class FakeAIClient:
         return self.responses.get(model, f"response-from-{model}")
 
 
-def _make_retryable_error(status_code: int, message: str = "rate limited"):
+def _make_api_error(status_code: int, message: str = "rate limited"):
     """Create an openai.APIError with a status_code attribute."""
-    err = openai.APIError(message, request=None, body=None)
+    err = openai.APIError(
+        message,
+        request=httpx.Request("POST", "https://example.invalid/v1/chat/completions"),
+        body=None,
+    )
     err.status_code = status_code
     return err
 
@@ -69,7 +74,7 @@ class TestModelFallbackContract:
             fallback_models=["gpt-3.5", "local"],
         )
         client = FakeAIClient(
-            errors={"gpt-4": _make_retryable_error(429, "rate limited")},
+            errors={"gpt-4": _make_api_error(429, "rate limited")},
             responses={"gpt-3.5": "fallback-response"},
         )
         chain = FallbackChain(config, client)
@@ -88,8 +93,8 @@ class TestModelFallbackContract:
         )
         client = FakeAIClient(
             errors={
-                "gpt-4": _make_retryable_error(503, "down"),
-                "gpt-3.5": _make_retryable_error(503, "down"),
+                "gpt-4": _make_api_error(503, "down"),
+                "gpt-3.5": _make_api_error(503, "down"),
             },
             responses={"local": "local-response"},
         )
@@ -109,8 +114,8 @@ class TestModelFallbackContract:
         )
         client = FakeAIClient(
             errors={
-                "gpt-4": _make_retryable_error(429, "rate limited"),
-                "gpt-3.5": _make_retryable_error(429, "also rate limited"),
+                "gpt-4": _make_api_error(429, "rate limited"),
+                "gpt-3.5": _make_api_error(429, "also rate limited"),
             },
         )
         chain = FallbackChain(config, client)
@@ -122,8 +127,7 @@ class TestModelFallbackContract:
 
     def test_non_retryable_error_raises_immediately(self):
         """Non-retryable error (e.g. 400) should not trigger fallback."""
-        bad_req = openai.APIError("bad request", request=None, body=None)
-        bad_req.status_code = 400
+        bad_req = _make_api_error(400, "bad request")
 
         config = ModelFallbackConfig(
             primary_model="gpt-4",
@@ -144,7 +148,7 @@ class TestModelFallbackContract:
             fallback_models=["gpt-3.5"],
         )
         client = FakeAIClient(
-            errors={"gpt-4": _make_retryable_error(429, "rate limited")},
+            errors={"gpt-4": _make_api_error(429, "rate limited")},
             responses={"gpt-3.5": "ok"},
         )
         chain = FallbackChain(config, client)
@@ -179,8 +183,8 @@ class TestModelFallbackContract:
         )
         client = FakeAIClient(
             errors={
-                "gpt-4": _make_retryable_error(503, "down"),
-                "gpt-3.5": _make_retryable_error(503, "down"),
+                "gpt-4": _make_api_error(503, "down"),
+                "gpt-3.5": _make_api_error(503, "down"),
             },
         )
         chain = FallbackChain(config, client)

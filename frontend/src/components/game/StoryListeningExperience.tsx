@@ -1243,8 +1243,20 @@ export function StoryListeningExperience({
     setNetworkRetryRequired(false);
     setNetworkRetryVisible(false);
     recordAudioDiagnostic("manual_recovery");
+    // Reuse data from the automatic retry when it has already buffered the
+    // saved position. WebKit may reject play() issued during a new load.
+    if (
+      !audio.error &&
+      !audio.seeking &&
+      audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
+      Math.abs(audio.currentTime * 1000 - pendingResumePositionRef.current) < 1
+    ) {
+      pendingResumePositionRef.current = null;
+      playAudio(audio, source, true);
+      return;
+    }
+    // Metadata restores the pending position; canplay starts playback.
     audio.load();
-    playAudio(audio, source, true);
   };
 
   const statusLabel =
@@ -1336,7 +1348,9 @@ export function StoryListeningExperience({
               audioRef.current = node;
             }}
             src={activeAudioSource}
-            preload="auto"
+            // Defer full buffering to playback. Mobile WebKit can reject
+            // eager media loads before it reads the source metadata.
+            preload="metadata"
             aria-hidden="true"
             data-active="true"
             onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget, activeAudioSource)}

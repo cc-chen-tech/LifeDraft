@@ -269,6 +269,11 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(transcriptAction).toBeVisible();
   await expect(transcriptAction).toHaveAttribute('aria-expanded', 'false');
   await expect(transcriptAction.getByText('展开阅读，也可从任意段落开始朗读')).toBeVisible();
+  // Take the pre-toggle snapshot after fonts and Playwright's actionability
+  // scroll settle. Compare to the frame the user actually clicks.
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  await transcriptAction.evaluate((element) => element.scrollIntoView({ block: 'center' }));
+  await transcriptAction.click({ trial: true });
   const transcriptActionMetrics = await transcriptAction.evaluate((element) => {
     const bounds = element.getBoundingClientRect();
     return {
@@ -276,19 +281,18 @@ test('daily choice settles once and automatically opens the next calendar day', 
       height: bounds.height,
       width: bounds.width,
       containerWidth: element.parentElement?.getBoundingClientRect().width ?? 0,
+      scrollY: window.scrollY,
     };
   });
   expect(transcriptActionMetrics.height).toBeGreaterThanOrEqual(64);
   expect(transcriptActionMetrics.width).toBeGreaterThanOrEqual(transcriptActionMetrics.containerWidth - 1);
-  await transcriptAction.evaluate((element) => element.scrollIntoView({ block: 'center' }));
-  const scrollYBeforeExpand = await page.evaluate(() => window.scrollY);
   await transcriptAction.click();
   const collapseAction = page.getByRole('button', { name: '收起故事正文' }).first();
   await expect(collapseAction).toBeVisible();
   await expect(collapseAction).toHaveAttribute('aria-expanded', 'true');
   await expect(collapseAction.getByText('返回专注聆听')).toBeVisible();
   await expect(page.getByRole('button', { name: '收起正文', exact: true })).toHaveCount(0);
-  expect(await page.evaluate(() => window.scrollY)).toBeCloseTo(scrollYBeforeExpand, 0);
+  expect(await page.evaluate(() => window.scrollY)).toBeCloseTo(transcriptActionMetrics.scrollY, 0);
   expect(
     await collapseAction.evaluate((element) => element.nextElementSibling?.id),
   ).toBe('story-transcript-content');
