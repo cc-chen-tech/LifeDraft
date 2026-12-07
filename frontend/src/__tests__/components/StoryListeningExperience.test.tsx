@@ -1317,7 +1317,7 @@ describe("StoryListeningExperience", () => {
     expect(play).toHaveBeenCalledTimes(1);
   });
 
-  it("recovers one stalled paragraph after exactly eight seconds, then offers a manual continuation", async () => {
+  it.each([false, true])("recovers a stall and resumes manually (already buffered: %s)", async (buffered) => {
     jest.useFakeTimers();
     renderExperience();
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledWith(19, expect.any(AbortSignal)));
@@ -1350,12 +1350,17 @@ describe("StoryListeningExperience", () => {
     });
 
     expect(await screen.findByRole("button", { name: "网络不稳定，继续朗读" })).toBeInTheDocument();
+    if (buffered) {
+      Object.defineProperty(audio, "readyState", { configurable: true, value: HTMLMediaElement.HAVE_FUTURE_DATA });
+    }
     fireEvent.click(screen.getByRole("button", { name: "网络不稳定，继续朗读" }));
-    expect(load).toHaveBeenCalledTimes(2);
-    expect(play).toHaveBeenCalledTimes(2);
-    fireEvent.loadedMetadata(audio);
+    expect(load).toHaveBeenCalledTimes(buffered ? 1 : 2);
+    expect(play).toHaveBeenCalledTimes(buffered ? 2 : 1);
+    if (!buffered) {
+      fireEvent.loadedMetadata(audio);
+      fireEvent.canPlay(audio);
+    }
     expect(audio.currentTime).toBe(1.75);
-    fireEvent.canPlay(audio);
     expect(play).toHaveBeenCalledTimes(2);
     jest.useRealTimers();
   });
@@ -1450,6 +1455,9 @@ describe("StoryListeningExperience", () => {
     const retry = screen.getByRole("button", { name: "网络不稳定，继续朗读" });
     fireEvent.click(retry);
     expect(load).toHaveBeenCalledTimes(2);
+    expect(play).toHaveBeenCalledTimes(1);
+    fireEvent.loadedMetadata(audio);
+    fireEvent.canPlay(audio);
     expect(play).toHaveBeenCalledTimes(2);
   });
 
@@ -1681,6 +1689,7 @@ describe("StoryListeningExperience", () => {
       jest.advanceTimersByTime(8_000);
     });
     fireEvent.click(screen.getByRole("button", { name: "网络不稳定，继续朗读" }));
+    fireEvent.canPlay(audio);
     expect(play).toHaveBeenCalledTimes(2);
 
     pause.mockClear();
