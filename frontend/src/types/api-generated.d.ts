@@ -996,6 +996,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/story-video/{game_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Story Video */
+        get: operations["get_story_video_api_story_video__game_id__get"];
+        put?: never;
+        /** Create Story Video */
+        post: operations["create_story_video_api_story_video__game_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/images/scene/events/{game_id}": {
         parameters: {
             query?: never;
@@ -3352,6 +3370,42 @@ export interface components {
             /** World Context */
             world_context: string;
         };
+        /** StoryVideoJobResponse */
+        StoryVideoJobResponse: {
+            /** Event Id */
+            event_id: string;
+            /** Revision */
+            revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "submitting" | "processing" | "ready" | "failed";
+            /** Story Date */
+            story_date: string;
+            /** Playback Url */
+            playback_url?: string | null;
+        };
+        /** StoryVideoRequest */
+        StoryVideoRequest: {
+            /** Event Id */
+            event_id: string;
+            /** Revision */
+            revision: number;
+        };
+        /** StoryVideoResponse */
+        StoryVideoResponse: {
+            /** Member */
+            member: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Daily Limit Reached
+             * @default false
+             */
+            daily_limit_reached: boolean;
+            job?: components["schemas"]["StoryVideoJobResponse"] | null;
+        };
         /** StoryVoiceReadingRequest */
         StoryVoiceReadingRequest: {
             context: components["schemas"]["ReadingContext"];
@@ -5352,6 +5406,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StoryChatResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_story_video_api_story_video__game_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryVideoResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_story_video_api_story_video__game_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoryVideoRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryVideoResponse"];
                 };
             };
             /** @description Validation Error */

@@ -23,6 +23,7 @@ import type {
   PublicStory,
   PublicStoryList,
 } from './types';
+import type { components } from '@/types/api-generated';
 import { resolveApiBase } from './apiBase';
 import { reportDiagnostic } from './remote-log';
 
@@ -82,7 +83,7 @@ function handle401Redirect() {
 }
 
 export function shouldRetryApiResponse(status: number, url: string, attemptIndex: number): boolean {
-  if (url.includes('/voice-reading/')) return false;
+  if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
   if (isChoiceMutation(url)) return false;
   if (isImageGenerationMutation(url)) return false;
@@ -94,7 +95,7 @@ export function shouldRetryApiResponse(status: number, url: string, attemptIndex
 }
 
 export function shouldRetryApiError(url: string, attemptIndex: number, retries: number): boolean {
-  if (url.includes('/voice-reading/')) return false;
+  if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
   if (isChoiceMutation(url)) return false;
   if (isImageGenerationMutation(url)) return false;
@@ -1148,3 +1149,17 @@ export default api;
 
 // Named exports for convenience
 export const { gameplay, games } = api;
+
+export const storyVideoApi = {
+  get(gameId: number, signal?: AbortSignal) {
+    return fetchJson<components['schemas']['StoryVideoResponse']>(
+      `/story-video/${gameId}`, { signal, timeout: 30_000 },
+    );
+  },
+  create(gameId: number, scene: components['schemas']['StoryVideoRequest']) {
+    return fetchJson<components['schemas']['StoryVideoResponse']>(
+      `/story-video/${gameId}`,
+      { method: 'POST', body: JSON.stringify(scene), timeout: 30_000 },
+    );
+  },
+};

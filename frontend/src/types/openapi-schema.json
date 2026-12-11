@@ -2508,6 +2508,108 @@
         }
       }
     },
+    "/api/story-video/{game_id}": {
+      "get": {
+        "tags": [
+          "StoryVideo"
+        ],
+        "summary": "Get Story Video",
+        "operationId": "get_story_video_api_story_video__game_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoryVideoResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "StoryVideo"
+        ],
+        "summary": "Create Story Video",
+        "operationId": "create_story_video_api_story_video__game_id__post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoryVideoRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoryVideoResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/images/scene/events/{game_id}": {
       "get": {
         "tags": [
@@ -8253,6 +8355,108 @@
           "world_context"
         ],
         "title": "StoryOriginPayload"
+      },
+      "StoryVideoJobResponse": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Event Id"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "submitting",
+              "processing",
+              "ready",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "story_date": {
+            "type": "string",
+            "title": "Story Date"
+          },
+          "playback_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Playback Url"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "revision",
+          "status",
+          "story_date"
+        ],
+        "title": "StoryVideoJobResponse"
+      },
+      "StoryVideoRequest": {
+        "properties": {
+          "event_id": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Event Id"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "event_id",
+          "revision"
+        ],
+        "title": "StoryVideoRequest"
+      },
+      "StoryVideoResponse": {
+        "properties": {
+          "member": {
+            "type": "boolean",
+            "title": "Member"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "daily_limit_reached": {
+            "type": "boolean",
+            "title": "Daily Limit Reached",
+            "default": false
+          },
+          "job": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoryVideoJobResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "member",
+          "enabled"
+        ],
+        "title": "StoryVideoResponse"
       },
       "StoryVoiceReadingRequest": {
         "properties": {

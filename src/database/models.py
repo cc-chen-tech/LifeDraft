@@ -196,6 +196,33 @@ class StoryPublication(Base):
     game = relationship("Game", back_populates="story_publication")
 
 
+class StoryVideoJob(Base):
+    """Records a paid submission and its provider task across app restarts."""
+
+    __tablename__ = "story_video_jobs"
+
+    job_id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False)
+    # Keep the daily submission record when a player deletes their save.
+    game_id = Column(Integer, ForeignKey("games.game_id", ondelete="SET NULL"), nullable=True)
+    event_id = Column(String(100), nullable=False)
+    revision = Column(Integer, nullable=False)
+    story_date = Column(String(10), nullable=False)
+    quota_day = Column(String(10), nullable=False)
+    status = Column(String(20), nullable=False)
+    task_id = Column(String(128), nullable=True)
+    file_id = Column(String(128), nullable=True)
+    provider_model = Column(String(40), nullable=True)
+    playback_url = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    next_check_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_story_video_user_quota", "user_id", "quota_day", unique=True),
+        Index("ix_story_video_scene", "game_id", "event_id", "revision", unique=True),
+    )
+
+
 class Decision(Base):
     """Decision record model."""
 
@@ -912,6 +939,7 @@ def init_db() -> None:
 def _ensure_legacy_columns() -> None:
     """Add compatible columns to existing SQLite and PostgreSQL databases."""
     legacy_columns = {
+        "story_video_jobs": {"provider_model": "VARCHAR(40)", "playback_url": "TEXT"},
         "games": {
             "narrative_style_id": "VARCHAR",
             "constraint_level": "VARCHAR DEFAULT 'expert'",
