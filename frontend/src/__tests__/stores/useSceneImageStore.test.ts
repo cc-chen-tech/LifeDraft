@@ -233,6 +233,24 @@ describe('useSceneImageStore', () => {
       expect(global.fetch).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps review guidance scoped to the scene and clears it on recovery', async () => {
+      const store = useSceneImageStore.getState();
+      const message = '场景插画未通过内容审核，请调整场景描述或更换参考图后再生成。';
+      (global.fetch as jest.Mock).mockResolvedValueOnce(errorResponse(422, {
+        code: 'image_content_rejected', message, retryable: false,
+      }));
+      await store.fetchRoundSceneImage(9, 2, 0, 'event');
+      expect(useSceneImageStore.getState().reviewFailures['9-2-0-event']?.message).toBe(message);
+      expect(useSceneImageStore.getState().roundSceneError).toBeNull();
+
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({
+        scene_id: 7, week: 0, round_number: 2, stage: 'event', image_url: '/new.png',
+        scene_description: '新场景', created_at: '2026-12-12',
+      }));
+      await store.fetchRoundSceneImage(9, 2, 0, 'event');
+      expect(useSceneImageStore.getState().reviewFailures['9-2-0-event']).toBeUndefined();
+    });
+
     it('does not repeat a failed automatic scene fetch until explicit retry', async () => {
       (global.fetch as jest.Mock)
         .mockResolvedValueOnce(errorResponse(503, {

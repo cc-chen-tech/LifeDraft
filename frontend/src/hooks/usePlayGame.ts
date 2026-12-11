@@ -1,5 +1,6 @@
 "use client";
 
+import { useImageStore } from "@/stores/useImageStore";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useGameStore } from "@/stores/useGameStore";
@@ -42,6 +43,7 @@ function isNotFoundError(err: unknown): boolean {
  * External API remains unchanged for backwards compatibility.
  */
 export function usePlayGame() {
+  const sceneReferenceId = useImageStore(s => s.selectedImageId);
   const router = useRouter();
   const {
     gameId,
@@ -532,7 +534,7 @@ export function usePlayGame() {
       const sceneRound = phase === 'result' || phase === 'summary' ? Math.max(0, currentRound - 1) : currentRound;
       fetchRoundSceneImage(sceneRound, stage);
     }
-  }, [gameId, currentRound, phase, storyText, currentEvent, fetchRoundSceneImage]);
+  }, [gameId, currentRound, phase, storyText, currentEvent, sceneReferenceId, fetchRoundSceneImage]);
 
   // 初始加载所有场景插画
   useEffect(() => {

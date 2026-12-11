@@ -77,6 +77,12 @@ describe('RoundSceneImageDisplay', () => {
       expect(mockOnRefresh).toHaveBeenCalledTimes(1);
     });
 
+    it('shows the content review guidance without an unchanged-input retry', () => {
+      render(<RoundSceneImageDisplay {...defaultProps} error="请调整场景描述或更换参考图" retryable={false} />);
+      expect(screen.getByText('请调整场景描述或更换参考图')).toBeVisible();
+      expect(screen.queryByRole('button', { name: /重试/ })).toBeNull();
+    });
+
     it('calls onRefresh when generate button clicked', () => {
       render(<RoundSceneImageDisplay {...defaultProps} />);
 

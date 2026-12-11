@@ -130,6 +130,17 @@ describe('useSceneImageStore SSE contracts', () => {
     expect(state.roundSceneImages).toEqual([currentScene]);
   });
 
+  it('keeps content review events scoped to the rejected stage', () => {
+    useSceneImageStore.getState().subscribeToSceneImageEvents(42);
+    FakeEventSource.instances[0].emit({
+      type: 'scene_image_failed', game_id: 42, week: 4, round_number: 1, stage: 'event',
+      code: 'image_content_rejected', message: '请调整场景描述或更换参考图', retryable: false,
+    });
+    const { reviewFailures } = useSceneImageStore.getState();
+    expect(reviewFailures['42-1-4-event']?.message).toBe('请调整场景描述或更换参考图');
+    expect(reviewFailures['42-1-4-result']).toBeUndefined();
+  });
+
   it('keeps state unchanged for heartbeat messages', () => {
     useSceneImageStore.setState({
       roundSceneError: 'existing error',

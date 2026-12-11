@@ -8,8 +8,11 @@ import { cn } from "@/lib/utils";
 import { FormField } from "@/components/story101";
 import type { SceneImageInfo } from "./RoundHistoryDrawer";
 import { useGameStore } from "@/stores/useGameStore";
+import { sceneKey, useSceneImageStore } from "@/stores/useSceneImageStore";
+import { useImageStore } from "@/stores/useImageStore";
 
 interface HistorySceneImageProps {
+  gameId?: number;
   sceneImage: SceneImageInfo | null;
   isLoading: boolean;
   isGenerating?: boolean;
@@ -22,6 +25,7 @@ interface HistorySceneImageProps {
 }
 
 export function HistorySceneImage({
+  gameId,
   sceneImage,
   isLoading,
   isGenerating = false,
@@ -38,6 +42,9 @@ export function HistorySceneImage({
   const [retryCount, setRetryCount] = useState(0);
   const [imageError, setImageError] = useState(false);
 
+  const reviewFailure = useSceneImageStore(s => gameId ? s.reviewFailures[sceneKey(gameId, round, week)] : undefined);
+  const referenceId = useImageStore(s => s.selectedImageId);
+  const reviewMessage = reviewFailure?.referenceId === referenceId ? reviewFailure?.message : undefined;
   const enableSceneImage = useGameStore((s) => s.enableSceneImage);
   const clearImageCache = useGameStore((s) => s.clearImageCache);
 
@@ -114,16 +121,18 @@ export function HistorySceneImage({
       >
         <div className="flex flex-col items-center justify-center gap-3 text-muted-foreground py-6">
           <ImageIcon className="w-8 h-8 opacity-50" />
-          <span className="text-sm">该轮次暂无场景插画</span>
-          <Button
-            variant="narrative"
-            size="touch"
-            onClick={() => onGenerate(week, round, storyText)}
-            disabled={isLoading || isGenerating}
-          >
-            <Wand2 className="w-4 h-4 mr-2" />
-            生成场景插画
-          </Button>
+          <span className="text-sm" role={reviewMessage ? "status" : undefined}>{reviewMessage || "该轮次暂无场景插画"}</span>
+          {!reviewMessage && (
+            <Button
+              variant="narrative"
+              size="touch"
+              onClick={() => onGenerate(week, round, storyText)}
+              disabled={isLoading || isGenerating}
+            >
+              <Wand2 className="w-4 h-4 mr-2" />
+              生成场景插画
+            </Button>
+          )}
         </div>
       </section>
     );
