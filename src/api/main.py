@@ -29,6 +29,7 @@ from src.api.routers import (
     images,
     presets,
     story,
+    story_video,
     voice_reading,
 )
 from src.database.models import init_db
@@ -279,6 +280,7 @@ app.include_router(character.router, prefix="/api/character", tags=["Character"]
 app.include_router(presets.router, prefix="/api/presets", tags=["Presets"])
 app.include_router(gameplay.router, prefix="/api/games", tags=["Gameplay"])
 app.include_router(story.router, prefix="/api/games", tags=["Story"])
+app.include_router(story_video.router, prefix="/api/story-video", tags=["StoryVideo"])
 app.include_router(images.router, prefix="/api/images", tags=["Images"])
 app.include_router(collection.router, prefix="/api/collection", tags=["Collection"])
 app.include_router(

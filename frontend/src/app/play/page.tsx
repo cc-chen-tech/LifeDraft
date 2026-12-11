@@ -20,6 +20,7 @@ import { RoundHistoryDrawer } from "@/components/game/RoundHistoryDrawer";
 import { RoundSceneImageDisplay } from "@/components/game/RoundSceneImage";
 import { HistorySceneImage } from "@/components/game/HistorySceneImage";
 import { CollectionPanel } from "@/components/game/CollectionPanel";
+import { StoryVideoPanel } from "@/components/game/StoryVideoPanel";
 import { StoryListeningExperience } from "@/components/game/StoryListeningExperience";
 import { DailyTransitionLayer } from "@/components/game/DailyTransitionLayer";
 import { getSceneImageDisplayMode } from "@/components/game/sceneImageStagePolicy";
@@ -926,6 +927,15 @@ export default function PlayPage() {
             onRetry: handleRetryGeneration,
           }}
         />
+        )}
+
+        {isDailyTimeline && !isViewingHistory && Number(gameId) > 0 && (
+          <StoryVideoPanel
+            key={gameId}
+            gameId={Number(gameId)}
+            eventId={phase === "options" ? currentEvent?.event_id : undefined}
+            revision={currentEvent?.revision ?? 1}
+          />
         )}
 
         {currentEvent?.delivery_notice && phase === "options" && !isViewingHistory && (

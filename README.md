@@ -104,6 +104,17 @@ npm run dev
 - `STORY_TTS_AUTO_READ_DEFAULT_ENABLED`（默认 `true`，用户可在播放器中关闭）
 - `ENABLE_*` 叙事与实验开关（feature flags：constraint_harness, narrative_style_engine, creative_enhancement, epic_narrative, model_fallback, truncation_recovery, reactive_compression, parallel_postprocessing, generation_state_tracking）
 
+### 会员故事短片（内测）
+
+功能默认关闭。内测时，在后端 `.env` 中设置 `ENABLE_STORY_VIDEO=true`、
+`STORY_VIDEO_MEMBER_PUBLIC_IDS`（逗号分隔的账号公开 ID），然后重启后端。H3 优先使用 `STORY_VIDEO_MINIMAX_API_KEY`，官方 API 地址也可复用后端已有的 `MINIMAX_API_KEY`。国际站账号可将
+`STORY_VIDEO_MINIMAX_BASE_URL` 设为 `https://api.minimax.io`。
+符合条件的账号打开自己的日更故事后，可在剧情选择页使用 MiniMax H3 生成 6 秒、768P 的短片。
+
+每个账号每天最多提交一次，北京时间零点重置。相同剧情版本复用已有任务。
+为了避免重复计费，提交失败或结果不明也会占用当天额度。任务记录保存在数据库中，
+页面会显示该故事最新一次生成的短片。播放使用 MiniMax 返回的链接，视频文件由供应商保管。
+
 ## 开发与测试
 
 ### 后端
