@@ -1202,13 +1202,15 @@ describe("StoryListeningExperience", () => {
   });
 
   it("shows a one-tap action when the browser blocks automatic playback", async () => {
-    play.mockRejectedValueOnce(new Error("autoplay blocked"));
+    play.mockRejectedValueOnce(new DOMException("User gesture required", "NotAllowedError"));
     renderExperience();
 
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledWith(19, expect.any(AbortSignal)));
     fireEvent.canPlay(document.querySelector("audio") as HTMLAudioElement);
 
-    expect(await screen.findByText("点击播放，开启自动朗读")).toBeInTheDocument();
+    expect(await screen.findByText("语音已就绪，点播放继续朗读")).toBeInTheDocument();
+    fireEvent.canPlay(document.querySelector("audio") as HTMLAudioElement);
+    expect(play).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
 
     await waitFor(() => expect(play).toHaveBeenCalledTimes(2));

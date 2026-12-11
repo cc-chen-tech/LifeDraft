@@ -79,7 +79,7 @@ function parseRange(range: string | undefined, byteLength: number): { start: num
 
 async function fulfillRangeAudio(route: Route, wav: Buffer, fixture: AudioFixture, shouldFail: boolean): Promise<void> {
   const request = route.request();
-  const range = request.headers().range;
+  const range = (await request.headerValue('range')) ?? undefined;
   const path = new URL(request.url()).pathname;
   fixture.audioRequests.push(path);
   // Browser diagnostic Date.now() and this test-process Date.now() use the
@@ -312,6 +312,14 @@ test.describe('StoryListeningExperience audio transport', () => {
     // Allow the 20s request deadline, the 15s hidden-page retry backoff, and
     // enough scheduler margin for a loaded full-suite run.
     await expect.poll(() => fixture.audioRequests.length, { timeout: 45_000 }).toBeGreaterThan(0);
+    // A long wait can outlive WebKit's autoplay permission. Only take the
+    // gesture path when the player explicitly reports a browser policy denial.
+    const blocked = page.getByText('语音已就绪，点播放继续朗读', { exact: true });
+    const playing = page.getByRole('button', { name: '暂停朗读', exact: true });
+    await expect(blocked.or(playing).first()).toBeVisible();
+    if (await blocked.isVisible()) {
+      await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+    }
     await expectRealPlayback(page);
     await expect(page.getByText('高质量语音暂时不可用，已切换浏览器朗读')).toHaveCount(0);
     expect(new Set(fixture.audioRequests)).toEqual(new Set([FIXTURE_AUDIO_PATH]));
@@ -359,7 +367,24 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(page.getByRole('heading', { name: '听故事' })).toBeVisible();
     await expectRealPlayback(page);
     await expect.poll(() => fixture.audioRequests.length).toBeGreaterThan(0);
-    await expect.poll(() => fixture.rangeRequests.length).toBeGreaterThan(0);
+    // A small WAV can arrive in one 200 response. Request its RIFF signature
+    // explicitly so the partial-response check is independent of buffering.
+    const prefix = await page.locator('audio[data-active="true"]').evaluate(async element => {
+      const response = await fetch((element as HTMLAudioElement).currentSrc, {
+        headers: { Range: 'bytes=0-3' },
+      });
+      return {
+        status: response.status,
+        contentRange: response.headers.get('content-range'),
+        signature: await response.text(),
+      };
+    });
+    expect(prefix).toEqual({
+      status: 206,
+      contentRange: `bytes 0-3/${createPlayableWav().length}`,
+      signature: 'RIFF',
+    });
+    expect(fixture.rangeRequests).toContain('bytes=0-3');
     expect(new Set(fixture.audioRequests)).toEqual(new Set([FIXTURE_AUDIO_PATH]));
 
     const audio = page.locator('audio[data-active="true"]');
@@ -367,7 +392,6 @@ test.describe('StoryListeningExperience audio transport', () => {
       const media = element as HTMLAudioElement;
       media.dataset.continuityToken = 'same-chapter-node';
       media.currentTime = 4.05;
-      media.dispatchEvent(new Event('timeupdate'));
     });
     await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     await expect(audio).toHaveAttribute('data-continuity-token', 'same-chapter-node');
