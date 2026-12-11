@@ -4,6 +4,7 @@ Tests FallbackChain behavior with a hand-rolled stub AIClient.
 No unittest.mock usage.
 """
 
+import httpx
 import openai
 import pytest
 
@@ -39,7 +40,7 @@ class FakeAIClient:
 
 def _make_retryable_error(status_code: int, message: str = "rate limited"):
     """Create an openai.APIError with a status_code attribute."""
-    err = openai.APIError(message, request=None, body=None)
+    err = openai.APIError(message, request=httpx.Request("POST", "https://example.test/v1/chat/completions"), body=None)
     err.status_code = status_code
     return err
 
@@ -122,7 +123,7 @@ class TestModelFallbackContract:
 
     def test_non_retryable_error_raises_immediately(self):
         """Non-retryable error (e.g. 400) should not trigger fallback."""
-        bad_req = openai.APIError("bad request", request=None, body=None)
+        bad_req = openai.APIError("bad request", request=httpx.Request("POST", "https://example.test/v1/chat/completions"), body=None)
         bad_req.status_code = 400
 
         config = ModelFallbackConfig(

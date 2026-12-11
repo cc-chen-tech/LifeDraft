@@ -2,7 +2,7 @@
 
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -26,14 +26,14 @@ class StoryVideoRequest(BaseModel):
 class StoryVideoJobResponse(StoryVideoRequest):
     status: Literal["submitting", "processing", "ready", "failed"]
     story_date: str
-    playback_url: str | None = None
+    playback_url: Optional[str] = None
 
 
 class StoryVideoResponse(BaseModel):
     member: bool
     enabled: bool
     daily_limit_reached: bool = False
-    job: StoryVideoJobResponse | None = None
+    job: Optional[StoryVideoJobResponse] = None
 
 
 def _now() -> datetime:
