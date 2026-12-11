@@ -501,7 +501,7 @@
   max-height: 86dvh;
   margin-inline: auto;
   width: 100%;
-  max-width: 54rem;
+  max-width: var(--settings-width, 54rem);
   border-radius: var(--radius-overlay) var(--radius-overlay) 0 0;
   padding-bottom: max(.75rem, env(safe-area-inset-bottom));
 }

@@ -72,9 +72,9 @@ export interface PlayToolsProps {
 const PLAY_TOOLS_SHEET_ID = "play-tools-sheet";
 
 const toolSections = [
-  { id: "settings", title: "叙事设置" },
   { id: "current", title: "当前人生" },
   { id: "story", title: "故事工具" },
+  { id: "settings", title: "叙事设置" },
 ] as const;
 
 const QUALITY_OPTIONS: readonly {
@@ -309,286 +309,285 @@ export function PlayTools({
               const top = pane.getBoundingClientRect().top + 24;
               const headings = Array.from(pane.querySelectorAll<HTMLElement>("[data-section]"));
               const current = headings.filter(heading => heading.getBoundingClientRect().top <= top).at(-1);
-              setActiveSection(current?.dataset.section ?? "settings");
+              const atEnd = pane.scrollTop > 0 && pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 1;
+              setActiveSection((atEnd ? headings.at(-1) : current)?.dataset.section ?? "settings");
             }}>
-            <section
-              aria-labelledby="play-tools-settings-heading"
-              className="py-5"
-            >
-              <h3
-                id="play-tools-settings-heading" data-section="settings" tabIndex={-1}
-                className="mb-5 font-serif text-xl text-[var(--text-primary)]"
+              <section
+                aria-labelledby="play-tools-settings-heading"
+                className="py-5"
               >
-                叙事设置
-              </h3>
-
-              <fieldset>
-                <legend className="text-sm text-[var(--text-primary)]">
-                  叙事质量
-                </legend>
-                <div className="mt-2">
-                  {QUALITY_OPTIONS.map((option) => {
-                    const selected = constraintLevel === option.value;
-
-                    return (
-                      <label
-                        key={option.value}
-                        data-state={selected ? "selected" : "idle"}
-                        className="relative flex min-h-16 cursor-pointer items-center justify-between gap-4 py-2 text-sm hover:text-[var(--text-primary)] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-[var(--ring)]"
-                      >
-                        <input
-                          type="radio"
-                          name="play-constraint-level"
-                          value={option.value}
-                          aria-label={option.label}
-                          checked={selected}
-                          className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
-                          onChange={() =>
-                            onConstraintLevelChange(option.value)
-                          }
-                        />
-                        <span className="min-w-0">
-                          <span className="block font-medium text-[var(--text-primary)]">
-                            {option.label}
-                          </span>
-                          <span className="mt-0.5 block text-xs leading-5 text-[var(--text-secondary)]">
-                            {option.description}
-                          </span>
-                        </span>
-                        {selected && (
-                          <span
-                            aria-hidden="true"
-                            className="shrink-0 text-[var(--success-foreground)]"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            <span className="sr-only">当前</span>
-                          </span>
-                        )}
-                      </label>
-                    );
-                  })}
-                </div>
-              </fieldset>
-
-              <fieldset className="mt-5">
-                <legend className="sr-only">叙事风格</legend>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className="w-full justify-between px-0"
-                  aria-expanded={stylesOpen}
-                  aria-controls="play-narrative-style-options"
-                  onClick={() => handleStylesOpenChange(!stylesOpen)}
+                <h3
+                  id="play-tools-settings-heading" data-section="settings" tabIndex={-1}
+                  className="mb-5 font-serif text-xl text-[var(--text-primary)]"
                 >
-                  叙事风格
-                  <ChevronDown
-                    aria-hidden="true"
-                    className={cn(
-                      "h-4 w-4 transition-transform",
-                      stylesOpen && "rotate-180",
-                    )}
-                  />
-                </Button>
-                {stylesOpen && (
-                  <div
-                    id="play-narrative-style-options"
-                    className="space-y-1"
-                  >
-                  {narrativeStylesLoading ? (
-                    <p className="py-3 text-sm text-[var(--text-secondary)]" role="status">
-                      正在加载叙事风格
-                    </p>
-                  ) : narrativeStyles.length > 0 ? (
-                    narrativeStyles.map((style) => (
-                      <label
-                        key={style.style_id}
-                        className="flex min-h-11 cursor-pointer items-start gap-3 py-2 text-sm"
-                      >
-                        <input
-                          type="radio"
-                          name="play-narrative-style"
-                          value={style.style_id}
-                          checked={narrativeStyleId === style.style_id}
-                          className="mt-1"
-                          onChange={() => onNarrativeStyleChange(style.style_id)}
-                        />
-                        <span className="min-w-0">
-                          <span className="block text-[var(--text-primary)]">
-                            {style.style_name}
+                  叙事设置
+                </h3>
+
+                <fieldset>
+                  <legend className="text-sm text-[var(--text-primary)]">
+                    叙事质量
+                  </legend>
+                  <div className="mt-2">
+                    {QUALITY_OPTIONS.map((option) => {
+                      const selected = constraintLevel === option.value;
+
+                      return (
+                        <label
+                          key={option.value}
+                          data-state={selected ? "selected" : "idle"}
+                          className="relative flex min-h-16 cursor-pointer items-center justify-between gap-4 py-2 text-sm hover:text-[var(--text-primary)] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-[var(--ring)]"
+                        >
+                          <input
+                            type="radio"
+                            name="play-constraint-level"
+                            value={option.value}
+                            aria-label={option.label}
+                            checked={selected}
+                            className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+                            onChange={() =>
+                              onConstraintLevelChange(option.value)
+                            }
+                          />
+                          <span className="min-w-0">
+                            <span className="block font-medium text-[var(--text-primary)]">
+                              {option.label}
+                            </span>
+                            <span className="mt-0.5 block text-xs leading-5 text-[var(--text-secondary)]">
+                              {option.description}
+                            </span>
                           </span>
-                          {style.description && (
-                            <span className="block text-xs leading-5 text-[var(--text-secondary)]">
-                              {style.description}
+                          {selected && (
+                            <span
+                              aria-hidden="true"
+                              className="shrink-0 text-[var(--success-foreground)]"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              <span className="sr-only">当前</span>
                             </span>
                           )}
-                        </span>
-                      </label>
-                    ))
-                  ) : (
-                    <p className="py-3 text-sm text-[var(--text-secondary)]">
-                      暂无可选叙事风格
-                    </p>
-                  )}
+                        </label>
+                      );
+                    })}
                   </div>
-                )}
-              </fieldset>
+                </fieldset>
 
-              <BinarySettingRow
-                className="mt-5"
-                label="场景插画"
-                description="为故事生成关键场景"
-                checked={enableSceneImage}
-                icon={
-                  <ImageIcon
-                    className="h-4 w-4 shrink-0 text-[var(--text-primary)]"
-                    aria-hidden="true"
-                  />
-                }
-                onChange={(event) =>
-                  onSceneImageChange(event.currentTarget.checked)
-                }
-              />
-            </section>
+                <fieldset className="mt-5">
+                  <legend className="sr-only">叙事风格</legend>
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="touch"
+                    className="w-full justify-between px-0"
+                    aria-expanded={stylesOpen}
+                    aria-controls="play-narrative-style-options"
+                    onClick={() => handleStylesOpenChange(!stylesOpen)}
+                  >
+                    叙事风格
+                    <ChevronDown
+                      aria-hidden="true"
+                      className={cn(
+                        "h-4 w-4 transition-transform",
+                        stylesOpen && "rotate-180",
+                      )}
+                    />
+                  </Button>
+                  {stylesOpen && (
+                    <div
+                      id="play-narrative-style-options"
+                      className="space-y-1"
+                    >
+                    {narrativeStylesLoading ? (
+                      <p className="py-3 text-sm text-[var(--text-secondary)]" role="status">
+                        正在加载叙事风格
+                      </p>
+                    ) : narrativeStyles.length > 0 ? (
+                      narrativeStyles.map((style) => (
+                        <label
+                          key={style.style_id}
+                          className="flex min-h-11 cursor-pointer items-start gap-3 py-2 text-sm"
+                        >
+                          <input
+                            type="radio"
+                            name="play-narrative-style"
+                            value={style.style_id}
+                            checked={narrativeStyleId === style.style_id}
+                            className="mt-1"
+                            onChange={() => onNarrativeStyleChange(style.style_id)}
+                          />
+                          <span className="min-w-0">
+                            <span className="block text-[var(--text-primary)]">
+                              {style.style_name}
+                            </span>
+                            {style.description && (
+                              <span className="block text-xs leading-5 text-[var(--text-secondary)]">
+                                {style.description}
+                              </span>
+                            )}
+                          </span>
+                        </label>
+                      ))
+                    ) : (
+                      <p className="py-3 text-sm text-[var(--text-secondary)]">
+                        暂无可选叙事风格
+                      </p>
+                    )}
+                    </div>
+                  )}
+                </fieldset>
 
-            <section aria-labelledby="play-tools-current-heading" className="py-5">
-              <h3
-                id="play-tools-current-heading" data-section="current" tabIndex={-1}
-                className="mb-3 font-serif text-xl text-[var(--text-primary)]"
-              >
-                当前人生
-              </h3>
-              <div className="space-y-1">
-                {onShare ? (
+                <BinarySettingRow
+                  className="mt-5"
+                  label="场景插画"
+                  description="为故事生成关键场景"
+                  checked={enableSceneImage}
+                  icon={
+                    <ImageIcon
+                      className="h-4 w-4 shrink-0 text-[var(--text-primary)]"
+                      aria-hidden="true"
+                    />
+                  }
+                  onChange={(event) =>
+                    onSceneImageChange(event.currentTarget.checked)
+                  }
+                />
+              </section>
+
+              <section aria-labelledby="play-tools-current-heading" className="py-5">
+                <h3
+                  id="play-tools-current-heading" data-section="current" tabIndex={-1}
+                  className="mb-3 font-serif text-xl text-[var(--text-primary)]"
+                >
+                  当前人生
+                </h3>
+                <div className="space-y-1">
+                  {onShare ? (
+                    <Button
+                      type="button"
+                      variant="quiet"
+                      size="touch"
+                      className={toolRowClassName}
+                      onClick={() => closeBefore(onShare)}
+                    >
+                      <BookOpen className="h-4 w-4" />
+                      分享我的故事
+                    </Button>
+                  ) : null}
                   <Button
                     type="button"
                     variant="quiet"
                     size="touch"
                     className={toolRowClassName}
-                    onClick={() => closeBefore(onShare)}
+                    disabled={isSaving}
+                    aria-busy={isSaving}
+                    onClick={() => closeBefore(onSave)}
+                  >
+                    <Save className="h-4 w-4" />
+                    保存游戏
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="touch"
+                    className={toolRowClassName}
+                    onClick={() => closeBefore(onOpenHistory)}
+                  >
+                    <History className="h-4 w-4" />
+                    打开历史回顾
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="touch"
+                    className={toolRowClassName}
+                    onClick={() => closeBefore(onOpenCollection)}
                   >
                     <BookOpen className="h-4 w-4" />
-                    分享我的故事
+                    打开收集
                   </Button>
-                ) : null}
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  disabled={isSaving}
-                  aria-busy={isSaving}
-                  onClick={() => closeBefore(onSave)}
-                >
-                  <Save className="h-4 w-4" />
-                  保存游戏
-                </Button>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  onClick={() => closeBefore(onOpenHistory)}
-                >
-                  <History className="h-4 w-4" />
-                  打开历史回顾
-                </Button>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  onClick={() => closeBefore(onOpenCollection)}
-                >
-                  <BookOpen className="h-4 w-4" />
-                  打开收集
-                </Button>
-              </div>
-            </section>
+                </div>
+              </section>
 
-            <section
-              aria-labelledby="play-tools-story-heading"
-              className="py-5"
-            >
-              <h3
-                id="play-tools-story-heading" data-section="story" tabIndex={-1}
-                className="mb-3 font-serif text-xl text-[var(--text-primary)]"
+              <section
+                aria-labelledby="play-tools-story-heading"
+                className="py-5"
               >
-                故事工具
-              </h3>
-              {storyToolsDisabled && (
-                <p
-                  id={unavailableDescriptionId}
-                  className="mb-3 text-xs text-[var(--text-secondary)]"
+                <h3
+                  id="play-tools-story-heading" data-section="story" tabIndex={-1}
+                  className="mb-3 font-serif text-xl text-[var(--text-primary)]"
                 >
-                  {isViewingHistory
-                    ? "历史回顾为只读模式"
-                    : "故事生成完成后可使用这些工具"}
-                </p>
-              )}
-              {rewriteUnavailableDescriptionId && (
-                <p
-                  id={rewriteUnavailableDescriptionId}
-                  className="mb-3 text-xs text-[var(--text-secondary)]"
-                >
-                  {rewriteDisabledReason ?? "当前故事暂时不能改写"}
-                </p>
-              )}
-              <div className="space-y-1">
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  disabled={storyToolsDisabled}
-                  aria-describedby={unavailableDescriptionId}
-                  onClick={() => closeBefore(onOpenChat)}
-                >
-                  <MessageCircle className="h-4 w-4" />
-                  打开剧情助手
-                </Button>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  disabled={storyToolsDisabled || rewriteDisabled}
-                  aria-describedby={
-                    unavailableDescriptionId ?? rewriteUnavailableDescriptionId
-                  }
-                  onClick={() => closeBefore(onOpenRewrite)}
-                >
-                  <Pencil className="h-4 w-4" />
-                  {isDailyTimeline ? "改写今天" : "改写当前故事"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  disabled={storyToolsDisabled}
-                  aria-describedby={unavailableDescriptionId}
-                  onClick={() => closeBefore(onOpenSummary)}
-                >
-                  <FileText className="h-4 w-4" />
-                  生成人生总结
-                </Button>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  disabled={storyToolsDisabled}
-                  aria-describedby={unavailableDescriptionId}
-                  onClick={() => closeBefore(onRegenerate)}
-                >
-                  <RotateCcw className="h-4 w-4" />
-                  {isDailyTimeline ? "重新生成今天" : "重新生成当前故事"}
-                </Button>
-              </div>
-            </section>
-
-
+                  故事工具
+                </h3>
+                {storyToolsDisabled && (
+                  <p
+                    id={unavailableDescriptionId}
+                    className="mb-3 text-xs text-[var(--text-secondary)]"
+                  >
+                    {isViewingHistory
+                      ? "历史回顾为只读模式"
+                      : "故事生成完成后可使用这些工具"}
+                  </p>
+                )}
+                {rewriteUnavailableDescriptionId && (
+                  <p
+                    id={rewriteUnavailableDescriptionId}
+                    className="mb-3 text-xs text-[var(--text-secondary)]"
+                  >
+                    {rewriteDisabledReason ?? "当前故事暂时不能改写"}
+                  </p>
+                )}
+                <div className="space-y-1">
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="touch"
+                    className={toolRowClassName}
+                    disabled={storyToolsDisabled}
+                    aria-describedby={unavailableDescriptionId}
+                    onClick={() => closeBefore(onOpenChat)}
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                    打开剧情助手
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="touch"
+                    className={toolRowClassName}
+                    disabled={storyToolsDisabled || rewriteDisabled}
+                    aria-describedby={
+                      unavailableDescriptionId ?? rewriteUnavailableDescriptionId
+                    }
+                    onClick={() => closeBefore(onOpenRewrite)}
+                  >
+                    <Pencil className="h-4 w-4" />
+                    {isDailyTimeline ? "改写今天" : "改写当前故事"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="touch"
+                    className={toolRowClassName}
+                    disabled={storyToolsDisabled}
+                    aria-describedby={unavailableDescriptionId}
+                    onClick={() => closeBefore(onOpenSummary)}
+                  >
+                    <FileText className="h-4 w-4" />
+                    生成人生总结
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="touch"
+                    className={toolRowClassName}
+                    disabled={storyToolsDisabled}
+                    aria-describedby={unavailableDescriptionId}
+                    onClick={() => closeBefore(onRegenerate)}
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    {isDailyTimeline ? "重新生成今天" : "重新生成当前故事"}
+                  </Button>
+                </div>
+              </section>
             </div>
           </div>
         </SheetContent>
