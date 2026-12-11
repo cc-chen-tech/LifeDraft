@@ -1,6 +1,7 @@
 """MiniMax text-to-video transport for the story preview."""
 
 import os
+from typing import Optional
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -65,7 +66,7 @@ class MiniMaxStoryVideoProvider:
             return task_id
         raise StoryVideoProviderError
 
-    def query_h3(self, task_id: str) -> tuple[str, str | None]:
+    def query_h3(self, task_id: str) -> tuple[str, Optional[str]]:
         result = self._request("GET", f"v2/query/video_generation/{quote(task_id, safe='')}")
         task = result.get("task")
         if not isinstance(task, dict) or task.get("id") != task_id:
@@ -81,7 +82,7 @@ class MiniMaxStoryVideoProvider:
             return "processing", None
         raise StoryVideoProviderError
 
-    def query_legacy(self, task_id: str) -> tuple[str, str | None]:
+    def query_legacy(self, task_id: str) -> tuple[str, Optional[str]]:
         result = self._request("GET", "v1/query/video_generation", params={"task_id": task_id})
         status = result.get("status")
         file_id = result.get("file_id")

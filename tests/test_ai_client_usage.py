@@ -4,6 +4,7 @@ import logging
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+import httpx
 import openai
 import pytest
 
@@ -159,7 +160,7 @@ def test_ai_client_emits_terminal_failure_event_for_provider_error(caplog, monke
     monkeypatch.setenv("ENABLE_MODEL_FALLBACK", "false")
     error = openai.APIError(
         "Authorization: Bearer sk-secret; private story",
-        request=None,
+        request=httpx.Request("POST", "https://example.test/v1/chat/completions"),
         body=None,
     )
     error.status_code = 429
@@ -189,7 +190,7 @@ def test_ai_client_emits_terminal_failure_event_for_provider_error(caplog, monke
 
 def test_outer_retry_index_is_preserved_in_terminal_events(caplog, monkeypatch):
     monkeypatch.setenv("ENABLE_MODEL_FALLBACK", "false")
-    retry_error = openai.APIError("temporary provider failure", request=None, body=None)
+    retry_error = openai.APIError("temporary provider failure", request=httpx.Request("POST", "https://example.test/v1/chat/completions"), body=None)
     responses = iter([retry_error, _response("recovered")])
 
     def create(**_kwargs):
