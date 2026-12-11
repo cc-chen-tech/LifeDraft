@@ -282,6 +282,11 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
         });
       }
 
+      // A failed optional video lookup must not interrupt the active game session.
+      if (response.status === 401 && url.startsWith('/story-video/')) {
+        throw Object.assign(new Error(errorMessage), { status: response.status });
+      }
+
       if (response.status === 401 && url.includes('/voice-reading/')) {
         console.warn(`[API] Voice reading API 401 — falling back without redirect: ${url}`);
         throw Object.assign(new Error(error.message || 'Authentication required'), {
