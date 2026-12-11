@@ -743,7 +743,7 @@ export function StoryListeningExperience({
         audio.pause();
         return;
       }
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (playRequestRef.current?.id === request.id) playRequestRef.current = null;
       const ownsLatestRequest = latestPlayRequestIdRef.current === request.id;
       if (
@@ -755,7 +755,12 @@ export function StoryListeningExperience({
       }
       if (!ownsLatestRequest) return;
       setStatus("ready");
-      setErrorMessage("点击播放，开启自动朗读");
+      if (error instanceof Error && error.name === "NotAllowedError") {
+        autoPlayRequestedRef.current = false;
+        setErrorMessage("语音已就绪，点播放继续朗读");
+      } else {
+        setErrorMessage("朗读未能开始，请点播放重试");
+      }
     });
   };
 

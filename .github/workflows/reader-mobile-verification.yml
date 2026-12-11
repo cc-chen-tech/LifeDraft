@@ -12,8 +12,12 @@ jobs:
         include:
           - project: "Mobile Safari"
             engine: webkit
-            suite: "e2e/story-listening-audio-transport.spec.ts"
-            version: audio-diagnostics
+            suite: "e2e/daily-timeline.spec.ts e2e/quality-level.spec.ts e2e/4d-resources-visible.spec.ts e2e/story-listening-audio-transport.spec.ts"
+            version: mobile
+          - project: "core"
+            engine: chromium
+            suite: "e2e/daily-timeline.spec.ts e2e/quality-level.spec.ts e2e/4d-resources-visible.spec.ts e2e/story-listening-audio-transport.spec.ts"
+            version: desktop
     name: ${{ matrix.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -35,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d79f57bb83d4ff043b3494c6dba4a023a39076fc
+          ref: 2e36ed42ca2239852ee5edbae3c2789bcc45e43c
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -50,34 +54,6 @@ jobs:
         working-directory: frontend
       - run: npx playwright install --with-deps ${{ matrix.engine }}
         working-directory: frontend
-      - name: Instrument synthetic playback and request headers
-        working-directory: frontend
-        run: |
-          python - <<'PY'
-          from pathlib import Path
-          p=Path('e2e/story-listening-audio-transport.spec.ts')
-          s=p.read_text().replace('  observeAudioDiagnostics(page, fixture);', '''  observeAudioDiagnostics(page, fixture);
-            page.on('console', message => {
-              if (message.text().startsWith('audio-probe')) console.log(message.text());
-            });
-            await page.addInitScript(() => {
-              const play = HTMLMediaElement.prototype.play;
-              HTMLMediaElement.prototype.play = function () {
-                const audio = this;
-                console.log('audio-probe play', audio.readyState, audio.paused, audio.currentTime, document.visibilityState);
-                return play.call(audio).then(() => console.log('audio-probe playing', audio.currentTime),
-                  err => { console.log('audio-probe rejected', err.name, err.message); throw err; });
-              };
-              for (const event of ['loadedmetadata','playing','pause','canplay','ended','error','stalled']) {
-                document.addEventListener(event, e => {
-                  const a = e.target;
-                  if (a instanceof HTMLAudioElement) console.log('audio-probe', event, a.readyState, a.currentTime, a.paused, a.error?.code);
-                }, true);
-              }
-            });''').replace('const range = request.headers().range;', '''const range = request.headers().range;
-            console.log('audio-probe ranges', range, await request.headerValue('range'));''').replace('    polls += 1;', "    polls += 1; console.log('audio-probe job poll', polls, Date.now());")
-          p.write_text(s)
-          PY
       - run: npm run build
         working-directory: frontend
       - name: Verify story choices, paragraph seeking and real audio progress
@@ -91,7 +67,8 @@ jobs:
           trap 'kill "$backend" "$frontend" 2>/dev/null || true' EXIT
           curl -fsS --retry 40 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health
           curl -fsS --retry 40 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/ >/dev/null
-          npx playwright test ${{ matrix.suite }} --project="${{ matrix.project }}" --grep "20s job poll|Range-aware" --no-deps --workers=1 --retries=0 --reporter=line
+          npx playwright test ${{ matrix.suite }} --project="${{ matrix.project }}" --no-deps --workers=1 --retries=0 --reporter=line
+          npx playwright test e2e/story-listening-audio-transport.spec.ts --project="${{ matrix.project }}" --grep "20s job poll|Range-aware" --repeat-each=2 --output=test-results/audio-repeat --no-deps --workers=1 --retries=0 --reporter=line
       - name: Show visible controls for failed checks
         if: failure()
         working-directory: frontend
