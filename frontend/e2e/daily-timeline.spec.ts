@@ -267,6 +267,22 @@ test('daily choice settles once and automatically opens the next calendar day', 
 
   const story = page.getByRole('region', { name: '故事正文' });
   await expect(story.getByText('林舟把追索失落往事的愿望，压进无名信带来的迟疑里。')).toBeVisible();
+  const settingsTrigger = page.getByRole('button', { name: '朗读设置' });
+  await settingsTrigger.click();
+  const settings = page.getByRole('dialog', { name: '朗读设置' });
+  await expect(settings.getByRole('checkbox', { name: '下一章自动播放' })).toBeChecked();
+  const libraryTrigger = settings.getByRole('button', { name: '查看全部中文音色' });
+  await libraryTrigger.click();
+  const library = page.getByRole('dialog', { name: '全部中文音色' });
+  await expect(library.getByRole('searchbox')).toBeVisible();
+  await library.getByRole('button', { name: '关闭全部中文音色' }).click();
+  await expect(libraryTrigger).toBeFocused();
+  const screenshot = test.info().outputPath('reading-preferences.png');
+  await page.screenshot({ path: screenshot });
+  await test.info().attach('reading-preferences', { path: screenshot, contentType: 'image/png' });
+  await settings.getByRole('button', { name: '关闭朗读设置' }).click();
+  await expect(settingsTrigger).toBeFocused();
+
   const collapse = page.getByRole('button', { name: '收起故事正文' });
   const before = await collapse.boundingBox();
   expect(before!.height).toBeGreaterThanOrEqual(44);

@@ -145,11 +145,8 @@ export default function WelcomePage() {
         </p>
       </header>
 
-      <Surface variant="reading" className="w-full p-4 sm:p-6">
+      <Surface variant="reading" className="w-full border-0 p-4 sm:p-6">
         <div className="grid gap-3">
-          <Button variant="narrative" size="touch" className="w-full text-base" asChild>
-            <Link href="/plaza"><BookOpen className="size-5" /> 浏览故事广场</Link>
-          </Button>
           {hasActiveGame && (
             <Button
               size="touch"
@@ -186,11 +183,14 @@ export default function WelcomePage() {
             )}
           </Button>
 
-          <div className="grid gap-3 border-t border-[var(--border-default)] pt-3 sm:grid-cols-2">
+          <div className="mt-2 grid gap-1 sm:grid-cols-3">
+            <Button variant="quiet" size="touch" className="w-full justify-start sm:justify-center" asChild>
+              <Link href="/plaza"><BookOpen className="size-4" /> 浏览故事广场</Link>
+            </Button>
             <Button
-              variant="narrative"
+              variant="quiet"
               size="touch"
-              className="w-full text-base"
+              className="w-full justify-start sm:justify-center"
               onClick={() => {
                 if (!isAuthenticated) {
                   setAuthMode("login");
@@ -204,9 +204,9 @@ export default function WelcomePage() {
             </Button>
 
             <Button
-              variant="narrative"
+              variant="quiet"
               size="touch"
-              className="w-full text-base"
+              className="w-full justify-start sm:justify-center"
               onClick={() => {
                 if (!isAuthenticated) {
                   setAuthMode("login");

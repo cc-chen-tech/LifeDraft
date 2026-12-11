@@ -15,6 +15,7 @@ import {
 import {
   BookOpenText,
   SlidersHorizontal,
+  X,
   ChevronLeft,
   ChevronRight,
   Loader2,
@@ -41,6 +42,7 @@ import { cn } from "@/lib/utils";
 
 import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
+import { Sheet, SheetClose, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { StoryReadingPane } from "./StoryReadingPane";
 import { VoicePicker } from "./VoicePicker";
 
@@ -207,7 +209,6 @@ export function StoryListeningExperience({
   const [transcriptOpen, setTranscriptOpen] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const transcriptId = useId();
-  const settingsId = useId();
   const [retryNonce, setRetryNonce] = useState(0);
   const [chapterMediaDurationMs, setChapterMediaDurationMs] = useState<number | null>(null);
   const [networkRetryRequired, setNetworkRetryRequired] = useState(false);
@@ -1347,18 +1348,32 @@ export function StoryListeningExperience({
             <Button type="button" variant="quiet" size="touch" className="px-1 text-xs" onClick={handleRestart}>
               <RotateCcw />从头朗读
             </Button>
-            <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
-              aria-controls={settingsId} aria-expanded={settingsOpen} onClick={() => setSettingsOpen(!settingsOpen)}>
-              <SlidersHorizontal />朗读设置
-            </Button>
-          </div>
-          <div id={settingsId} hidden={!settingsOpen}>
-            {settingsOpen && <>
-              <VoicePicker voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
-                onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
-              <BinarySettingRow label="下一章自动播放" description="章节结束后继续朗读"
-                checked={autoRead} onChange={handleAutoReadChange} />
-            </>}
+            <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
+              <SheetTrigger asChild>
+                <Button type="button" variant="quiet" size="touch" className="px-1 text-xs">
+                  <SlidersHorizontal />朗读设置
+                </Button>
+              </SheetTrigger>
+              <SheetContent side="bottom" showCloseButton={false} overlayClassName="z-[60]"
+                className="settings-sheet z-[61] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 sm:max-w-lg sm:px-8">
+                <div className="mb-5 mt-3 flex items-center justify-between">
+                  <SheetTitle className="font-serif text-2xl font-medium">朗读设置</SheetTitle>
+                  <SheetClose asChild>
+                    <Button variant="quiet" size="icon-touch" aria-label="关闭朗读设置"><X /></Button>
+                  </SheetClose>
+                </div>
+                <VoicePicker voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
+                  onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
+                <label className="mt-3 flex min-h-12 items-center justify-between text-sm">
+                  语速
+                  <select aria-label="语速" value={speed} onChange={handleSpeedChange} className="min-h-11 bg-transparent">
+                    {SPEEDS.map(value => <option key={value} value={value}>{value}×</option>)}
+                  </select>
+                </label>
+                <BinarySettingRow label="下一章自动播放" description="章节结束后继续朗读"
+                  checked={autoRead} onChange={handleAutoReadChange} />
+              </SheetContent>
+            </Sheet>
           </div>
           {errorMessage ? (
             <p role="status" className={cn("mt-4 text-center text-sm", status === "failed" ? "text-[var(--danger-foreground)]" : "text-[var(--text-secondary)]")}>{errorMessage}</p>

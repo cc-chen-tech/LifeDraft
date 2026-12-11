@@ -422,7 +422,8 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
     const signal = (voiceApi.getJob.mock.calls[0] as unknown as [number, AbortSignal])[1];
     fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
-    fireEvent.click(screen.getByRole("button", { name: "选择青涩青年音色" }));
+    fireEvent.click(screen.getByRole("button", { name: "查看全部中文音色" }));
+    fireEvent.click(screen.getByRole("button", { name: "使用推荐音色：青涩青年音色" }));
     await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(2));
     expect(signal?.aborted).toBe(true);
     await act(async () => { old.resolve({ job_id: 19, status: "ready", segments: [{ ...segments[0], audio_url: "/obsolete.mp3" }] } as never); });
@@ -1197,8 +1198,7 @@ describe("StoryListeningExperience", () => {
     expect(autoRead).not.toBeChecked();
     expect(autoReadRow).not.toBeNull();
     expect(autoReadRow).toHaveTextContent("已关闭");
-    expect(within(autoReadRow!).getByText("关")).toBeInTheDocument();
-    expect(within(autoReadRow!).getByText("开")).toBeInTheDocument();
+    expect(autoReadRow).toHaveAttribute("data-state", "off");
   });
 
   it("shows a one-tap action when the browser blocks automatic playback", async () => {
@@ -1221,7 +1221,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     fireEvent.click(screen.getByRole("button", { name: "查看全部中文音色" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "全部中文音色" })).getByRole("button", { name: "选择青涩青年音色" }));
-    fireEvent.change(screen.getByLabelText("语速"), { target: { value: "1.25" } });
+    fireEvent.change(within(screen.getByRole("dialog", { name: "朗读设置" })).getByRole("combobox"), { target: { value: "1.25" } });
 
     expect(voiceApi.updateSettings).toHaveBeenCalledWith({ selected_voice_color: "male-qn-qingse" });
     expect(voiceApi.updateSettings).toHaveBeenCalledWith({ selected_speed: 1.25 });
@@ -1232,7 +1232,7 @@ describe("StoryListeningExperience", () => {
     renderExperience();
 
     fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
-    expect((await screen.findAllByText("少女音色")).length).toBeGreaterThanOrEqual(2);
+    expect(await screen.findByText("少女音色")).toBeVisible();
     expect(screen.queryByText("warm_female")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "查看全部中文音色" }));

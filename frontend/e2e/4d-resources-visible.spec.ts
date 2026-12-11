@@ -129,7 +129,7 @@ test.describe("内部资源隐藏", () => {
     await page.waitForSelector("[data-testid='status-bar']", { timeout: 20000 });
     const statusBar = page.locator("[data-testid='status-bar']").first();
     await expect(statusBar).toBeVisible();
-    await expect(page.getByRole("button", { name: /继续当前生活/ })).toBeVisible();
+    await expect(page.getByRole("region", { name: "故事选择" }).getByRole("button", { name: /选择 1：继续当前生活/ })).toBeVisible();
 
     await expect(statusBar).toContainText("岁");
     await expect(statusBar.locator("text=/精力|情绪|学识|财富|energy|mood|knowledge|wealth/i")).toHaveCount(0);
@@ -154,7 +154,7 @@ test.describe("内部资源隐藏", () => {
 
     // 等待状态栏加载完成
     await page.waitForSelector("[data-testid='status-bar']", { timeout: 15000 });
-    await expect(page.getByRole("button", { name: /继续当前生活/ })).toBeVisible();
+    await expect(page.getByRole("region", { name: "故事选择" }).getByRole("button", { name: /选择 1：继续当前生活/ })).toBeVisible();
 
     expect(playerState).toHaveProperty("energy");
     expect(playerState).toHaveProperty("mood");
