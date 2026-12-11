@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7abb7a745f032b3280d1d76b28580aec72002128
+          ref: d79f57bb83d4ff043b3494c6dba4a023a39076fc
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -72,6 +72,11 @@ jobs:
           curl -fsS --retry 40 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health
           curl -fsS --retry 40 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/ >/dev/null
           npx playwright test ${{ matrix.suite }} --project="${{ matrix.project }}" --no-deps --workers=1 --retries=0 --reporter=line
+      - name: Show visible controls for failed checks
+        if: failure()
+        working-directory: frontend
+        run: |
+          find test-results -name error-context.md -exec grep -E "button|heading|dialog|radio|checkbox" {} \; | head -100 || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
