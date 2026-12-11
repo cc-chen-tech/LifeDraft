@@ -42,7 +42,6 @@ import { cn } from "@/lib/utils";
 import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
 import { StoryReadingPane } from "./StoryReadingPane";
-import "./storyReader.css";
 import { VoicePicker } from "./VoicePicker";
 
 type ListeningStatus =
@@ -1323,7 +1322,7 @@ export function StoryListeningExperience({
 
         <div className="reader-transport">
           <div role="group" aria-label="朗读控制" className="flex items-center gap-3">
-            <Button type="button" variant="narrative" size="icon-touch" className="reader-play"
+            <Button type="button" variant="default" size="icon-touch" className="reader-play"
               disabled={status === "preparing" || (!currentSegment?.audio_url && !browserFallback)}
               onClick={handlePrimaryAction} aria-label={status === "playing" ? "暂停朗读" : "播放朗读"}>
               {status === "preparing" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> :

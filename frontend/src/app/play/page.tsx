@@ -657,6 +657,7 @@ export default function PlayPage() {
   const sceneMedia = isViewingHistory ? (
     currentHistoryRound ? (
       <HistorySceneImage
+        compact={isDailyTimeline && phase === "options"}
         sceneImage={historySceneImage}
         isLoading={isLoadingHistoryImage}
         isGenerating={isGeneratingHistoryImage}
