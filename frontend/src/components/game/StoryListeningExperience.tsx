@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -13,15 +14,13 @@ import {
 } from "react";
 import {
   BookOpenText,
-  ChevronDown,
+  SlidersHorizontal,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Loader2,
   Pause,
   Play,
   RotateCcw,
-  Volume2,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -42,6 +41,8 @@ import { cn } from "@/lib/utils";
 
 import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
+import { StoryReadingPane } from "./StoryReadingPane";
+import "./storyReader.css";
 import { VoicePicker } from "./VoicePicker";
 
 type ListeningStatus =
@@ -84,6 +85,11 @@ const FALLBACK_VOICE_IDS = new Set([
   "female-chengshu",
 ]);
 const STALL_WATCHDOG_MS = 8_000;
+
+function clockTime(milliseconds: number) {
+  const seconds = Math.floor(Math.max(0, milliseconds) / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
 
 function splitParagraphs(text: string): string[] {
   return text
@@ -199,7 +205,10 @@ export function StoryListeningExperience({
   const [autoRead, setAutoRead] = useState(true);
   const [activeParagraph, setActiveParagraph] = useState(0);
   const [positionMs, setPositionMs] = useState(0);
-  const [transcriptOpen, setTranscriptOpen] = useState(Boolean(historyNavigation));
+  const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const transcriptId = useId();
+  const settingsId = useId();
   const [retryNonce, setRetryNonce] = useState(0);
   const [chapterMediaDurationMs, setChapterMediaDurationMs] = useState<number | null>(null);
   const [networkRetryRequired, setNetworkRetryRequired] = useState(false);
@@ -265,7 +274,7 @@ export function StoryListeningExperience({
     totalDurationMs,
     elapsedBeforeCurrent + positionMs,
   );
-  const progressRatio = totalDurationMs > 0 ? chapterPositionMs / totalDurationMs : 0;
+
 
   const locateChapterPosition = (milliseconds: number) => {
     if (!mediaIsChapter) return { paragraphIndex: activeParagraphRef.current, paragraphPositionMs: milliseconds };
@@ -1265,69 +1274,31 @@ export function StoryListeningExperience({
   return (
     <section
       data-testid="story-listening-experience"
-      className={cn(
-        "relative -mx-4 overflow-hidden border-y border-[var(--border-default)] bg-[var(--surface-reading)] px-4 sm:-mx-8 sm:px-8",
-        historyNavigation
-          ? "min-h-0 py-6 sm:py-8"
-          : "min-h-[calc(100svh-9rem)] py-8",
-      )}
+      className="story-reader"
     >
-      <div className="mx-auto flex w-full max-w-3xl flex-col items-center">
-        {historyNavigation ? (
-          <header className="w-full max-w-2xl border-b border-[var(--border-default)] pb-6 text-center">
-            <div className="flex items-center justify-between gap-4">
-              <div className="h-px flex-1 bg-[var(--border-default)]" aria-hidden="true" />
-              <p className="text-xs tracking-[0.24em] text-[var(--text-secondary)]">
-                历史回顾 · 只读
-              </p>
-              <div className="h-px flex-1 bg-[var(--border-default)]" aria-hidden="true" />
-            </div>
-            <h1 className="mt-5 font-serif text-2xl font-semibold tracking-[0.08em] text-[var(--text-primary)] sm:text-3xl">
-              {formatStoryDate(historyNavigation.storyDate) ?? `第 ${historyNavigation.currentIndex + 1} 章`}
-            </h1>
-            <div className="mt-3 flex items-center justify-center gap-3 text-xs text-[var(--text-secondary)]">
-              <span>第 {historyNavigation.currentIndex + 1} 章 / 共 {historyNavigation.total} 章</span>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                className="underline decoration-[var(--border-strong)] underline-offset-4 transition-colors hover:text-[var(--text-primary)]"
-                onClick={historyNavigation.onBackToCurrent}
-              >
-                返回当前
-              </button>
-            </div>
-          </header>
-        ) : (
-          <header className="w-full text-center">
-            <h1 className="font-serif text-3xl font-semibold tracking-[0.12em] text-[var(--text-primary)] sm:text-4xl">
-              听故事
-            </h1>
-          </header>
-        )}
-
-        <div
-          className={cn(
-            "relative grid place-items-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-canvas)]",
-            historyNavigation
-              ? "my-6 h-40 w-40 sm:h-44 sm:w-44"
-              : "my-9 h-56 w-56 sm:h-64 sm:w-64",
-          )}
-          style={{
-            background: `conic-gradient(var(--text-primary) ${Math.round(progressRatio * 360)}deg, var(--surface-canvas) 0deg)`,
-            padding: "1px",
-          }}
-          aria-hidden="true"
-        >
-          <div className="grid h-full w-full place-items-center rounded-full bg-[var(--surface-canvas)]">
-            <div className="text-center">
-              <Volume2 className="mx-auto h-7 w-7 text-[var(--text-secondary)]" />
-              <p className="mt-4 font-serif text-xl text-[var(--text-primary)]">
-                第 {activeParagraph + 1} 段
-              </p>
-              <p className="mt-2 text-xs text-[var(--text-secondary)]">{statusLabel}</p>
-            </div>
+      <div>
+        {historyNavigation && (
+          <div className="reader-history">
+            <span>历史回顾 · 只读</span>
+            <span>第 {historyNavigation.currentIndex + 1} 章 / 共 {historyNavigation.total} 章</span>
+            <Button variant="quiet" size="touch" onClick={historyNavigation.onBackToCurrent}>返回当前</Button>
           </div>
+        )}
+        <div className="reader-cover">
+          {media}
+          <header className="reader-heading">
+            <h1>{!historyNavigation && context.day_index != null && <span className="sr-only">听故事 · </span>}{historyNavigation
+              ? formatStoryDate(historyNavigation.storyDate) ?? `第 ${historyNavigation.currentIndex + 1} 章`
+              : context.day_index != null ? `第 ${context.day_index + 1} 天` : "听故事"}</h1>
+            {!historyNavigation && context.story_date && <p>{formatStoryDate(context.story_date)}</p>}
+          </header>
         </div>
+        <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
+          aria-expanded={transcriptOpen} aria-controls={transcriptId} onClick={() => setTranscriptOpen(!transcriptOpen)}>
+          <BookOpenText aria-hidden="true" />{transcriptOpen ? "收起故事正文" : "查看故事正文"}
+        </Button>
+        <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
+          open={transcriptOpen} onListen={chooseParagraph} />
 
         {activeAudioSource ? (
           <audio
@@ -1350,140 +1321,46 @@ export function StoryListeningExperience({
           />
         ) : null}
 
-        <div className="w-full max-w-xl">
-          <label className="sr-only" htmlFor="chapter-progress">朗读进度</label>
-          <input
-            id="chapter-progress"
-            type="range"
-            min={0}
-            max={Math.max(1, totalDurationMs)}
-            value={chapterPositionMs}
-            onChange={handleSeek}
-            className="h-1 w-full accent-[var(--text-primary)]"
-          />
-          <div
-            role="group"
-            aria-label="朗读控制"
-            className="mt-5 grid grid-cols-[1fr_auto_1fr] items-center gap-4"
-          >
-            <Button
-              type="button"
-              variant="quiet"
-              size="icon-touch"
-              className="justify-self-end"
-              onClick={handleRestart}
-              aria-label="从头朗读"
-            >
-              <RotateCcw className="h-4 w-4" />
-            </Button>
-            <Button
-              type="button"
-              variant="narrative"
-              size="icon-touch"
-              className="h-16 w-16 rounded-full"
+        <div className="reader-transport">
+          <div role="group" aria-label="朗读控制" className="flex items-center gap-3">
+            <Button type="button" variant="narrative" size="icon-touch" className="reader-play"
               disabled={status === "preparing" || (!currentSegment?.audio_url && !browserFallback)}
-              onClick={handlePrimaryAction}
-              aria-label={status === "playing" ? "暂停朗读" : "播放朗读"}
-            >
-              {status === "preparing" ? (
-                <Loader2 className="h-6 w-6 animate-spin" />
-              ) : status === "playing" ? (
-                <Pause className="h-6 w-6" />
-              ) : (
-                <Play className="ml-0.5 h-6 w-6" />
-              )}
+              onClick={handlePrimaryAction} aria-label={status === "playing" ? "暂停朗读" : "播放朗读"}>
+              {status === "preparing" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> :
+                status === "playing" ? <Pause /> : <Play />}
             </Button>
-            <span aria-hidden="true" />
-          </div>
-
-          <Button
-            type="button"
-            variant="narrative"
-            size="touch"
-            className="mt-7 min-h-16 w-full justify-between rounded-md bg-[var(--surface-raised)] px-4 py-3 text-left shadow-sm hover:bg-[var(--surface-overlay)]"
-            aria-label={transcriptOpen ? "收起故事正文" : "查看故事正文"}
-            aria-expanded={transcriptOpen}
-            aria-controls="story-transcript-content"
-            aria-describedby="story-transcript-hint"
-            onClick={() => setTranscriptOpen((open) => !open)}
-          >
-            <span className="flex min-w-0 items-center gap-3">
-              <BookOpenText className="h-5 w-5 text-[var(--text-primary)]" />
-              <span className="min-w-0 whitespace-normal">
-                <span className="block text-base font-medium text-[var(--text-primary)]">
-                  {transcriptOpen ? "收起故事正文" : "查看故事正文"}
-                </span>
-                <span
-                  id="story-transcript-hint"
-                  className="mt-1 block text-xs font-normal leading-5 text-[var(--text-secondary)]"
-                >
-                  {transcriptOpen
-                    ? "返回专注聆听"
-                    : "展开阅读，也可从任意段落开始朗读"}
-                </span>
-              </span>
-            </span>
-            {transcriptOpen ? (
-              <ChevronUp className="h-5 w-5 text-[var(--text-secondary)]" />
-            ) : (
-              <ChevronDown className="h-5 w-5 text-[var(--text-secondary)]" />
-            )}
-          </Button>
-
-          <section
-            id="story-transcript-content"
-            className="mt-6 w-full border-t border-[var(--border-default)] pt-7"
-            aria-label="故事正文"
-            hidden={!transcriptOpen}
-          >
-            <h2 className="mb-5 font-serif text-lg text-[var(--text-primary)]">
-              故事正文
-            </h2>
-            <div className="space-y-1">
-              {paragraphs.map((paragraph, index) => (
-                <button
-                  key={`${index}-${paragraph.slice(0, 18)}`}
-                  type="button"
-                  aria-label={`从第 ${index + 1} 段开始朗读`}
-                  aria-current={index === activeParagraph ? "true" : undefined}
-                  onClick={() => chooseParagraph(index)}
-                  className={cn(
-                    "w-full border-l-2 px-4 py-4 text-left font-serif text-base leading-8 transition-colors",
-                    index === activeParagraph
-                      ? "border-[var(--text-primary)] bg-[var(--surface-raised)] text-[var(--text-primary)]"
-                      : "border-transparent text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]",
-                  )}
-                >
-                  {paragraph}
-                </button>
-              ))}
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap justify-between gap-x-2 text-xs text-[var(--text-supporting)]">
+                <span>第 {activeParagraph + 1} 段</span><span>{statusLabel}</span>
+                <span className="tabular-nums">{clockTime(chapterPositionMs)} / {totalDurationMs ? clockTime(totalDurationMs) : "—"}</span>
+              </div>
+              <input type="range" aria-label="朗读进度" min={0} max={Math.max(1, totalDurationMs)}
+                value={chapterPositionMs} disabled={totalDurationMs <= 0} onChange={handleSeek}
+                aria-valuetext={clockTime(chapterPositionMs)} className="h-7 w-full accent-[var(--success-foreground)]" />
             </div>
-          </section>
-
-          <VoicePicker
-            voices={voiceCatalog}
-            selectedVoiceId={selectedVoice}
-            previewingVoice={previewingVoice}
-            onSelectVoice={handleVoiceSelect}
-            onPreviewVoice={(voiceId) => void previewVoice(voiceId)}
-          />
-
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <label className="text-xs text-[var(--text-secondary)]">
-              语速
-              <select value={speed} onChange={handleSpeedChange} className="mt-1 block w-full bg-transparent py-2 text-sm text-[var(--text-primary)]">
+            <label><span className="sr-only">语速</span>
+              <select value={speed} onChange={handleSpeedChange} className="min-h-11 bg-transparent text-sm">
                 {SPEEDS.map((value) => <option key={value} value={value}>{value}×</option>)}
               </select>
             </label>
-            <BinarySettingRow
-              className="col-span-2"
-              label="下一章自动播放"
-              description="章节结束后继续朗读"
-              checked={autoRead}
-              onChange={handleAutoReadChange}
-            />
           </div>
-
+          <div className="flex justify-between">
+            <Button type="button" variant="quiet" size="touch" className="px-1 text-xs" onClick={handleRestart}>
+              <RotateCcw />从头朗读
+            </Button>
+            <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
+              aria-controls={settingsId} aria-expanded={settingsOpen} onClick={() => setSettingsOpen(!settingsOpen)}>
+              <SlidersHorizontal />朗读设置
+            </Button>
+          </div>
+          <div id={settingsId} hidden={!settingsOpen}>
+            {settingsOpen && <>
+              <VoicePicker voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
+                onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
+              <BinarySettingRow label="下一章自动播放" description="章节结束后继续朗读"
+                checked={autoRead} onChange={handleAutoReadChange} />
+            </>}
+          </div>
           {errorMessage ? (
             <p role="status" className={cn("mt-4 text-center text-sm", status === "failed" ? "text-[var(--danger-foreground)]" : "text-[var(--text-secondary)]")}>{errorMessage}</p>
           ) : null}
@@ -1522,11 +1399,11 @@ export function StoryListeningExperience({
           ) : null}
         </div>
 
-        {media ? <div className="mt-8 w-full">{media}</div> : null}
 
         {options.length > 0 ? (
-          <section className="sticky bottom-0 z-20 mt-10 w-full max-w-2xl border-t border-[var(--border-strong)] bg-[var(--surface-reading)]/95 pb-[calc(1rem+var(--safe-area-inset-bottom))] pt-5 backdrop-blur">
+          <section aria-label="故事选择" className="reader-choices pb-[var(--safe-area-inset-bottom)]">
             <OptionCards
+              readingLayout
               options={options}
               onSelect={handleChoice}
               allowCustomChoice={false}

@@ -21,6 +21,7 @@ interface OptionCardsProps {
   allowCustomChoice?: boolean;
   disabled?: boolean;
   className?: string;
+  readingLayout?: boolean;
 }
 
 /**
@@ -36,6 +37,7 @@ export function OptionCards({
   allowCustomChoice = true,
   disabled = false,
   className,
+  readingLayout = false,
 }: OptionCardsProps) {
   const [customText, setCustomText] = useState("");
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
@@ -77,7 +79,8 @@ export function OptionCards({
   };
 
   return (
-    <div className={cn("grid gap-0", className)}>
+    <div className={cn("grid gap-0", readingLayout && "reader-options", className)}
+      data-paired={readingLayout && options.length === 2 && options.every(option => Array.from(option.text).length <= 14) || undefined}>
       {/* Section hint */}
       <p className="mb-2 text-xs tracking-[0.16em] text-[var(--text-secondary)]">
         你的选择

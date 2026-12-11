@@ -192,7 +192,7 @@ describe("StoryListeningExperience", () => {
   it("queues the completed chapter and automatically starts high-quality audio", async () => {
     renderExperience();
 
-    expect(await screen.findByRole("heading", { name: "听故事" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /听故事/ })).toBeInTheDocument();
     await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledWith(19, expect.any(AbortSignal)));
     fireEvent.canPlay(document.querySelector("audio") as HTMLAudioElement);
@@ -421,6 +421,7 @@ describe("StoryListeningExperience", () => {
     renderExperience();
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
     const signal = (voiceApi.getJob.mock.calls[0] as unknown as [number, AbortSignal])[1];
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     fireEvent.click(screen.getByRole("button", { name: "选择青涩青年音色" }));
     await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(2));
     expect(signal?.aborted).toBe(true);
@@ -508,7 +509,7 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
 
     if (intent === "selection") {
-      fireEvent.click(screen.getByRole("button", { name: "查看故事正文" }));
+      fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
       fireEvent.click(screen.getByRole("button", { name: "从第 2 段开始朗读" }));
     } else if (intent === "seek") {
       fireEvent.change(screen.getByRole("slider"), { target: { value: "6000" } });
@@ -736,68 +737,42 @@ describe("StoryListeningExperience", () => {
 
   it("lets the listener start from a selected paragraph", async () => {
     renderExperience();
-    const transcriptLabel = await screen.findByText("查看故事正文");
-    fireEvent.click(transcriptLabel.closest("button") as HTMLButtonElement);
+    await waitFor(() => expect(document.querySelector("audio")).not.toBeNull());
     const secondParagraph = await screen.findByRole("button", {
-      name: "从第 2 段开始朗读",
+      name: "第二段故事。",
     });
 
     fireEvent.click(secondParagraph);
+    fireEvent.click(screen.getByRole("button", { name: "从第 2 段开始朗读" }));
     fireEvent.canPlay(document.querySelector("audio") as HTMLAudioElement);
 
     expect(secondParagraph).toHaveAttribute("aria-current", "true");
     await waitFor(() => expect(play).toHaveBeenCalled());
   });
 
-  it("keeps the same transcript action anchored while toggling its state", async () => {
+  it("opens with readable paragraphs and keeps focus on the transcript toggle", async () => {
     renderExperience();
-
-    const transcriptAction = await screen.findByRole("button", { name: "查看故事正文" });
-    expect(transcriptAction).toHaveAttribute("aria-expanded", "false");
-    const transcriptRegion = document.getElementById(
-      transcriptAction.getAttribute("aria-controls") ?? "",
-    );
-    expect(transcriptRegion).not.toBeNull();
-    expect(transcriptRegion).toHaveAttribute("hidden");
-    transcriptAction.focus();
-    fireEvent.click(transcriptAction);
-
-    expect(screen.queryByRole("button", { name: "查看故事正文" })).not.toBeInTheDocument();
-    const collapseAction = screen.getByRole("button", { name: "收起故事正文" });
-    expect(collapseAction).toBe(transcriptAction);
-    expect(collapseAction).toHaveFocus();
-    expect(collapseAction).toHaveAttribute("aria-expanded", "true");
-    expect(transcriptRegion).not.toHaveAttribute("hidden");
-    expect(within(collapseAction).getByText("返回专注聆听")).toBeVisible();
-    expect(screen.queryByRole("button", { name: "收起正文" })).not.toBeInTheDocument();
-    fireEvent.click(collapseAction);
-
-    expect(screen.getByRole("button", { name: "查看故事正文" })).toBe(transcriptAction);
-    expect(transcriptAction).toHaveAttribute("aria-expanded", "false");
-    expect(transcriptRegion).toHaveAttribute("hidden");
+    const toggle = await screen.findByRole("button", { name: "收起故事正文" });
+    const text = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(text).toBeVisible();
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "查看故事正文" })).toBe(toggle);
+    expect(toggle).toHaveFocus();
+    expect(text).not.toBeVisible();
+    fireEvent.click(toggle);
+    expect(text).toBeVisible();
+    expect(toggle).toHaveFocus();
   });
 
-  it("presents the transcript as a dedicated full-width reading action", async () => {
+  it("lets readers browse and return without moving playback", async () => {
     renderExperience();
-
-    const transcriptAction = await screen.findByRole("button", { name: "查看故事正文" });
-    expect(transcriptAction).toHaveAttribute("data-variant", "narrative");
-    expect(transcriptAction).toHaveAttribute("data-size", "touch");
-    expect(transcriptAction).toHaveClass("min-h-16", "w-full", "justify-between");
-    expect(
-      within(transcriptAction).getByText("展开阅读，也可从任意段落开始朗读"),
-    ).toBeVisible();
-    expect(
-      within(screen.getByRole("group", { name: "朗读控制" })).queryByRole("button", {
-        name: "查看故事正文",
-      }),
-    ).not.toBeInTheDocument();
-
-    fireEvent.click(transcriptAction);
-    const closeAction = screen.getByRole("button", { name: "收起故事正文" });
-    expect(closeAction).toBe(transcriptAction);
-    expect(closeAction).toHaveAttribute("data-size", "touch");
-    expect(closeAction).toHaveClass("min-h-16", "w-full", "justify-between");
+    const first = await screen.findByRole("button", { name: "第一段故事。" });
+    fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
+    expect(first).toHaveAttribute("aria-current", "true");
+    fireEvent.click(screen.getByRole("button", { name: "回到正在朗读" }));
+    expect(first).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "从第 2 段开始朗读" })).toBeNull();
   });
 
   it("keeps paragraph position separate from the playback status", async () => {
@@ -830,11 +805,11 @@ describe("StoryListeningExperience", () => {
     voiceApi.getJob.mockReturnValueOnce(readyJob.promise);
     renderExperience();
 
-    fireEvent.click((await screen.findByText("查看故事正文")).closest("button") as HTMLButtonElement);
     const secondParagraph = await screen.findByRole("button", {
-      name: "从第 2 段开始朗读",
+      name: "第二段故事。",
     });
     fireEvent.click(secondParagraph);
+    fireEvent.click(screen.getByRole("button", { name: "从第 2 段开始朗读" }));
     expect(secondParagraph).toHaveAttribute("aria-current", "true");
 
     readyJob.resolve({
@@ -1166,7 +1141,7 @@ describe("StoryListeningExperience", () => {
     Object.defineProperty(first, "readyState", { configurable: true, value: HTMLMediaElement.HAVE_ENOUGH_DATA });
     first.currentTime = 1;
     await act(async () => completion.resolve({ job_id: 19, status: "ready", audio_url: "/chapter.mp3", segments: segments.map(s => ({ ...s, audio_url: "/chapter.mp3" })) } as never));
-    fireEvent.click(screen.getByRole("button", { name: "查看故事正文" }));
+    fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
     fireEvent.click(screen.getByRole("button", { name: "从第 2 段开始朗读" }));
     const chapter = document.querySelector("audio")!;
     expect(chapter).toHaveAttribute("src", "/chapter.mp3");
@@ -1192,10 +1167,8 @@ describe("StoryListeningExperience", () => {
 
     renderExperience();
 
-    const transcriptLabel = await screen.findByText("查看故事正文");
-    fireEvent.click(transcriptLabel.closest("button") as HTMLButtonElement);
     const secondParagraph = await screen.findByRole("button", {
-      name: "从第 2 段开始朗读",
+      name: "第二段故事。",
     });
 
     await waitFor(() => expect(secondParagraph).toHaveAttribute("aria-current", "true"));
@@ -1218,6 +1191,7 @@ describe("StoryListeningExperience", () => {
 
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledWith(19, expect.any(AbortSignal)));
     expect(play).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     const autoRead = screen.getByRole("checkbox", { name: "下一章自动播放" });
     const autoReadRow = autoRead.closest("label");
     expect(autoRead).not.toBeChecked();
@@ -1244,6 +1218,7 @@ describe("StoryListeningExperience", () => {
     renderExperience();
     await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(1));
 
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     fireEvent.click(screen.getByRole("button", { name: "查看全部中文音色" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "全部中文音色" })).getByRole("button", { name: "选择青涩青年音色" }));
     fireEvent.change(screen.getByLabelText("语速"), { target: { value: "1.25" } });
@@ -1256,6 +1231,7 @@ describe("StoryListeningExperience", () => {
   it("shows a clean Chinese voice picker with searchable Mandarin and Cantonese catalog", async () => {
     renderExperience();
 
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     expect((await screen.findAllByText("少女音色")).length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText("warm_female")).not.toBeInTheDocument();
 
@@ -1475,7 +1451,7 @@ describe("StoryListeningExperience", () => {
 
     const firstAudio = document.querySelector("audio") as HTMLAudioElement;
     fireEvent.playing(firstAudio);
-    fireEvent.click(screen.getByText("查看故事正文").closest("button") as HTMLButtonElement);
+    fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
     fireEvent.click(await screen.findByRole("button", { name: "从第 2 段开始朗读" }));
     await waitFor(() => expect(screen.getByText("第 2 段", { exact: true })).toBeInTheDocument());
     const chapterAudio = document.querySelector('audio[data-active="true"]');
@@ -1495,6 +1471,7 @@ describe("StoryListeningExperience", () => {
 
     const audio = document.querySelector("audio") as HTMLAudioElement;
     fireEvent.playing(audio);
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     fireEvent.click(screen.getByRole("button", { name: "查看全部中文音色" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "全部中文音色" })).getByRole("button", { name: "选择青涩青年音色" }));
     await act(async () => {
@@ -1618,7 +1595,7 @@ describe("StoryListeningExperience", () => {
 
     fireEvent.canPlay(audio);
     expect(play).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByText("查看故事正文").closest("button") as HTMLButtonElement);
+    fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
     fireEvent.click(await screen.findByRole("button", { name: "从第 2 段开始朗读" }));
     expect(audio.currentTime).toBe(4);
     expect(play).toHaveBeenCalledTimes(2);
@@ -1822,12 +1799,11 @@ describe("StoryListeningExperience", () => {
     });
     renderExperience();
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledWith(19, expect.any(AbortSignal)));
-    fireEvent.click((await screen.findByText("查看故事正文")).closest("button") as HTMLButtonElement);
     const firstParagraph = await screen.findByRole("button", {
-      name: "从第 1 段开始朗读",
+      name: "第一段故事。",
     });
     const secondParagraph = await screen.findByRole("button", {
-      name: "从第 2 段开始朗读",
+      name: "第二段故事。",
     });
     const audio = document.querySelector("audio") as HTMLAudioElement;
     Object.defineProperty(audio, "currentTime", {
