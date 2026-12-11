@@ -8,7 +8,6 @@ import {
   ChevronDown,
   FileText,
   History,
-  Home,
   ImageIcon,
   Loader2,
   MessageCircle,
@@ -72,6 +71,12 @@ export interface PlayToolsProps {
 
 const PLAY_TOOLS_SHEET_ID = "play-tools-sheet";
 
+const toolSections = [
+  { id: "settings", title: "叙事设置" },
+  { id: "current", title: "当前人生" },
+  { id: "story", title: "故事工具" },
+] as const;
+
 const QUALITY_OPTIONS: readonly {
   value: PlayConstraintLevel;
   label: string;
@@ -83,7 +88,7 @@ const QUALITY_OPTIONS: readonly {
 ];
 
 const toolRowClassName =
-  "w-full justify-start rounded-none border-b border-[var(--border-default)] px-0";
+  "w-full justify-start px-1 font-normal";
 
 export function PlayTools({
   isSaving,
@@ -116,6 +121,8 @@ export function PlayTools({
 }: PlayToolsProps) {
   const [toolsOpen, setToolsOpen] = React.useState(false);
   const [stylesOpen, setStylesOpen] = React.useState(false);
+  const [activeSection, setActiveSection] = React.useState("settings");
+  const sectionsRef = React.useRef<HTMLDivElement>(null);
   const desktopTriggerRef = React.useRef<HTMLButtonElement>(null);
   const mobileMoreTriggerRef = React.useRef<HTMLButtonElement>(null);
   const returnFocusRef = React.useRef<HTMLButtonElement | null>(null);
@@ -136,6 +143,7 @@ export function PlayTools({
   const handleOpenChange = React.useCallback(
     (open: boolean) => {
       if (open) {
+        setActiveSection("settings");
         onOpenTools?.();
       } else {
         setStylesOpen(false);
@@ -256,7 +264,7 @@ export function PlayTools({
           side="bottom"
           showCloseButton={false}
           overlayClassName="z-[60]"
-          className="z-[61] max-h-[88dvh] gap-0 overflow-y-auto rounded-t-[var(--radius-overlay)] border-[var(--border-default)] bg-[var(--surface-overlay)] p-0"
+          className="settings-sheet z-[61] gap-0 border-0 bg-[var(--surface-reading)] p-0"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (restoreFocusOnCloseRef.current) {
@@ -264,9 +272,9 @@ export function PlayTools({
             }
           }}
         >
-          <SheetHeader className="border-b border-[var(--border-default)] px-5 py-4 pr-16 text-left">
-            <SheetTitle>游戏工具</SheetTitle>
-            <SheetDescription>
+          <SheetHeader className="px-6 pb-3 pt-5 pr-16 text-left sm:px-8 sm:pr-16">
+            <SheetTitle className="font-serif text-2xl font-medium">游戏工具</SheetTitle>
+            <SheetDescription className="sr-only">
               管理当前故事、阅读工具与叙事设置
             </SheetDescription>
           </SheetHeader>
@@ -281,15 +289,176 @@ export function PlayTools({
             <X className="h-4 w-4" />
           </Button>
 
-          <div className="grid gap-0 px-5 pb-[max(1.25rem,var(--safe-area-inset-bottom))]">
+          <div className="settings-layout">
+            <nav aria-label="工具分组" className="settings-index">
+              {toolSections.map(({ id, title }) => (
+                <button key={id} type="button" aria-current={activeSection === id ? "location" : undefined}
+                  onClick={() => {
+                    const heading = document.getElementById(`play-tools-${id}-heading`);
+                    heading?.scrollIntoView({ block: "start" });
+                    heading?.focus({ preventScroll: true });
+                  }}>{title}</button>
+              ))}
+              <Button type="button" variant="quiet" size="touch" className="justify-start px-0" onClick={() => closeBefore(onHome)}>
+                返回首页
+              </Button>
+            </nav>
+            <div className="settings-sections" ref={sectionsRef} onScroll={() => {
+              const pane = sectionsRef.current;
+              if (!pane) return;
+              const top = pane.getBoundingClientRect().top + 24;
+              const headings = Array.from(pane.querySelectorAll<HTMLElement>("[data-section]"));
+              const current = headings.filter(heading => heading.getBoundingClientRect().top <= top).at(-1);
+              setActiveSection(current?.dataset.section ?? "settings");
+            }}>
+            <section
+              aria-labelledby="play-tools-settings-heading"
+              className="py-5"
+            >
+              <h3
+                id="play-tools-settings-heading" data-section="settings" tabIndex={-1}
+                className="mb-5 font-serif text-xl text-[var(--text-primary)]"
+              >
+                叙事设置
+              </h3>
+
+              <fieldset>
+                <legend className="text-sm text-[var(--text-primary)]">
+                  叙事质量
+                </legend>
+                <div className="mt-2">
+                  {QUALITY_OPTIONS.map((option) => {
+                    const selected = constraintLevel === option.value;
+
+                    return (
+                      <label
+                        key={option.value}
+                        data-state={selected ? "selected" : "idle"}
+                        className="relative flex min-h-16 cursor-pointer items-center justify-between gap-4 py-2 text-sm hover:text-[var(--text-primary)] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-[var(--ring)]"
+                      >
+                        <input
+                          type="radio"
+                          name="play-constraint-level"
+                          value={option.value}
+                          aria-label={option.label}
+                          checked={selected}
+                          className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
+                          onChange={() =>
+                            onConstraintLevelChange(option.value)
+                          }
+                        />
+                        <span className="min-w-0">
+                          <span className="block font-medium text-[var(--text-primary)]">
+                            {option.label}
+                          </span>
+                          <span className="mt-0.5 block text-xs leading-5 text-[var(--text-secondary)]">
+                            {option.description}
+                          </span>
+                        </span>
+                        {selected && (
+                          <span
+                            aria-hidden="true"
+                            className="shrink-0 text-[var(--success-foreground)]"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            <span className="sr-only">当前</span>
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                </div>
+              </fieldset>
+
+              <fieldset className="mt-5">
+                <legend className="sr-only">叙事风格</legend>
+                <Button
+                  type="button"
+                  variant="quiet"
+                  size="touch"
+                  className="w-full justify-between px-0"
+                  aria-expanded={stylesOpen}
+                  aria-controls="play-narrative-style-options"
+                  onClick={() => handleStylesOpenChange(!stylesOpen)}
+                >
+                  叙事风格
+                  <ChevronDown
+                    aria-hidden="true"
+                    className={cn(
+                      "h-4 w-4 transition-transform",
+                      stylesOpen && "rotate-180",
+                    )}
+                  />
+                </Button>
+                {stylesOpen && (
+                  <div
+                    id="play-narrative-style-options"
+                    className="space-y-1"
+                  >
+                  {narrativeStylesLoading ? (
+                    <p className="py-3 text-sm text-[var(--text-secondary)]" role="status">
+                      正在加载叙事风格
+                    </p>
+                  ) : narrativeStyles.length > 0 ? (
+                    narrativeStyles.map((style) => (
+                      <label
+                        key={style.style_id}
+                        className="flex min-h-11 cursor-pointer items-start gap-3 py-2 text-sm"
+                      >
+                        <input
+                          type="radio"
+                          name="play-narrative-style"
+                          value={style.style_id}
+                          checked={narrativeStyleId === style.style_id}
+                          className="mt-1"
+                          onChange={() => onNarrativeStyleChange(style.style_id)}
+                        />
+                        <span className="min-w-0">
+                          <span className="block text-[var(--text-primary)]">
+                            {style.style_name}
+                          </span>
+                          {style.description && (
+                            <span className="block text-xs leading-5 text-[var(--text-secondary)]">
+                              {style.description}
+                            </span>
+                          )}
+                        </span>
+                      </label>
+                    ))
+                  ) : (
+                    <p className="py-3 text-sm text-[var(--text-secondary)]">
+                      暂无可选叙事风格
+                    </p>
+                  )}
+                  </div>
+                )}
+              </fieldset>
+
+              <BinarySettingRow
+                className="mt-5"
+                label="场景插画"
+                description="为故事生成关键场景"
+                checked={enableSceneImage}
+                icon={
+                  <ImageIcon
+                    className="h-4 w-4 shrink-0 text-[var(--text-primary)]"
+                    aria-hidden="true"
+                  />
+                }
+                onChange={(event) =>
+                  onSceneImageChange(event.currentTarget.checked)
+                }
+              />
+            </section>
+
             <section aria-labelledby="play-tools-current-heading" className="py-5">
               <h3
-                id="play-tools-current-heading"
-                className="mb-2 text-sm font-medium text-[var(--text-primary)]"
+                id="play-tools-current-heading" data-section="current" tabIndex={-1}
+                className="mb-3 font-serif text-xl text-[var(--text-primary)]"
               >
                 当前人生
               </h3>
-              <div className="border-t border-[var(--border-default)]">
+              <div className="space-y-1">
                 {onShare ? (
                   <Button
                     type="button"
@@ -339,11 +508,11 @@ export function PlayTools({
 
             <section
               aria-labelledby="play-tools-story-heading"
-              className="border-t border-[var(--border-default)] py-5"
+              className="py-5"
             >
               <h3
-                id="play-tools-story-heading"
-                className="mb-2 text-sm font-medium text-[var(--text-primary)]"
+                id="play-tools-story-heading" data-section="story" tabIndex={-1}
+                className="mb-3 font-serif text-xl text-[var(--text-primary)]"
               >
                 故事工具
               </h3>
@@ -365,7 +534,7 @@ export function PlayTools({
                   {rewriteDisabledReason ?? "当前故事暂时不能改写"}
                 </p>
               )}
-              <div className="border-t border-[var(--border-default)]">
+              <div className="space-y-1">
                 <Button
                   type="button"
                   variant="quiet"
@@ -419,175 +588,8 @@ export function PlayTools({
               </div>
             </section>
 
-            <section
-              aria-labelledby="play-tools-settings-heading"
-              className="border-t border-[var(--border-default)] py-5"
-            >
-              <h3
-                id="play-tools-settings-heading"
-                className="mb-4 text-sm font-medium text-[var(--text-primary)]"
-              >
-                叙事设置
-              </h3>
 
-              <fieldset>
-                <legend className="text-sm text-[var(--text-primary)]">
-                  叙事质量
-                </legend>
-                <div className="mt-3 divide-y divide-[var(--border-default)] border-y border-[var(--border-default)]">
-                  {QUALITY_OPTIONS.map((option) => {
-                    const selected = constraintLevel === option.value;
-
-                    return (
-                      <label
-                        key={option.value}
-                        data-state={selected ? "selected" : "idle"}
-                        className={cn(
-                          "relative flex min-h-16 cursor-pointer items-center justify-between gap-4 border-l-[3px] px-3 py-2 text-sm transition-colors",
-                          "hover:bg-[var(--surface-subtle)] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--ring)]",
-                          selected
-                            ? "border-l-[var(--text-primary)] bg-[var(--surface-subtle)]"
-                            : "border-l-transparent",
-                        )}
-                      >
-                        <input
-                          type="radio"
-                          name="play-constraint-level"
-                          value={option.value}
-                          aria-label={option.label}
-                          checked={selected}
-                          className="absolute inset-0 z-10 h-full w-full cursor-pointer opacity-0"
-                          onChange={() =>
-                            onConstraintLevelChange(option.value)
-                          }
-                        />
-                        <span className="min-w-0">
-                          <span className="block font-medium text-[var(--text-primary)]">
-                            {option.label}
-                          </span>
-                          <span className="mt-0.5 block text-xs leading-5 text-[var(--text-secondary)]">
-                            {option.description}
-                          </span>
-                        </span>
-                        {selected && (
-                          <span
-                            aria-hidden="true"
-                            className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--text-primary)]"
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            当前
-                          </span>
-                        )}
-                      </label>
-                    );
-                  })}
-                </div>
-              </fieldset>
-
-              <fieldset className="mt-5">
-                <legend className="sr-only">叙事风格</legend>
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className="w-full justify-between rounded-none border-y border-[var(--border-default)] px-0"
-                  aria-expanded={stylesOpen}
-                  aria-controls="play-narrative-style-options"
-                  onClick={() => handleStylesOpenChange(!stylesOpen)}
-                >
-                  叙事风格
-                  <ChevronDown
-                    aria-hidden="true"
-                    className={cn(
-                      "h-4 w-4 transition-transform",
-                      stylesOpen && "rotate-180",
-                    )}
-                  />
-                </Button>
-                {stylesOpen && (
-                  <div
-                    id="play-narrative-style-options"
-                    className="border-t border-[var(--border-default)]"
-                  >
-                  {narrativeStylesLoading ? (
-                    <p className="py-3 text-sm text-[var(--text-secondary)]" role="status">
-                      正在加载叙事风格
-                    </p>
-                  ) : narrativeStyles.length > 0 ? (
-                    narrativeStyles.map((style) => (
-                      <label
-                        key={style.style_id}
-                        className="flex min-h-11 cursor-pointer items-start gap-3 border-b border-[var(--border-default)] py-2 text-sm"
-                      >
-                        <input
-                          type="radio"
-                          name="play-narrative-style"
-                          value={style.style_id}
-                          checked={narrativeStyleId === style.style_id}
-                          className="mt-1"
-                          onChange={() => onNarrativeStyleChange(style.style_id)}
-                        />
-                        <span className="min-w-0">
-                          <span className="block text-[var(--text-primary)]">
-                            {style.style_name}
-                          </span>
-                          {style.description && (
-                            <span className="block text-xs leading-5 text-[var(--text-secondary)]">
-                              {style.description}
-                            </span>
-                          )}
-                        </span>
-                      </label>
-                    ))
-                  ) : (
-                    <p className="py-3 text-sm text-[var(--text-secondary)]">
-                      暂无可选叙事风格
-                    </p>
-                  )}
-                  </div>
-                )}
-              </fieldset>
-
-              <BinarySettingRow
-                className="mt-5"
-                label="场景插画"
-                description="为故事生成关键场景"
-                checked={enableSceneImage}
-                icon={
-                  <ImageIcon
-                    className="h-4 w-4 shrink-0 text-[var(--text-primary)]"
-                    aria-hidden="true"
-                  />
-                }
-                onChange={(event) =>
-                  onSceneImageChange(event.currentTarget.checked)
-                }
-              />
-            </section>
-
-            <section
-              aria-labelledby="play-tools-other-heading"
-              className="border-t border-[var(--border-default)] py-5"
-            >
-              <h3
-                id="play-tools-other-heading"
-                className="mb-2 text-sm font-medium text-[var(--text-primary)]"
-              >
-                其他
-              </h3>
-              <div className="border-t border-[var(--border-default)]">
-                <Button
-                  type="button"
-                  variant="quiet"
-                  size="touch"
-                  className={toolRowClassName}
-                  onClick={() => closeBefore(onHome)}
-                >
-                  <Home className="h-4 w-4" />
-                  返回首页
-                </Button>
-              </div>
-            </section>
+            </div>
           </div>
         </SheetContent>
       </Sheet>

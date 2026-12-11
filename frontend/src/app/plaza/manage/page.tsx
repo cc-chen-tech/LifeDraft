@@ -112,27 +112,27 @@ export default function ManagePlazaPage() {
         ) : (
           <ul className="mt-8 space-y-3">
             {stories.map((story) => (
-              <li key={story.game_id} className={`border bg-[var(--surface-reading)] p-5 sm:p-7 ${story.enabled ? "border-[var(--success-border)]" : "border-[var(--border-default)]"}`}>
+              <li key={story.game_id} className="border-b border-[var(--border-default)] py-6 sm:py-8">
                 <div className="flex flex-col gap-5 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0 flex-1">
                     <h2 className="break-words font-serif text-2xl">{story.title}</h2>
                     <p className="mt-2 text-sm text-[var(--text-primary)]">{story.chapter_count} 章已完成</p>
                   </div>
                   <div className="flex shrink-0 flex-col items-start gap-3 sm:items-end">
-                    <button type="button" disabled={busyId !== null || (!story.can_publish && !story.enabled)} onClick={() => void toggle(story)} className={`inline-flex min-h-11 items-center justify-center rounded-[var(--radius-control)] border px-5 py-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[var(--text-primary)] disabled:cursor-not-allowed ${story.enabled ? "border-[var(--danger-border)] bg-[var(--danger-subtle)] text-[var(--danger-foreground)] hover:bg-[var(--danger-border)] hover:text-[var(--text-primary)]" : story.can_publish ? "border-[var(--text-primary)] bg-[var(--text-primary)] text-[var(--surface-canvas)] hover:bg-[var(--text-secondary)]" : "border-[var(--border-strong)] bg-[var(--surface-raised)] text-[var(--text-primary)]"}`}>
+                    <button type="button" disabled={busyId !== null || (!story.can_publish && !story.enabled)} onClick={() => void toggle(story)} className={`inline-flex min-h-11 items-center justify-center rounded-[var(--radius-control)] border px-5 py-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[var(--text-primary)] disabled:cursor-not-allowed ${story.enabled ? "border-[var(--danger-border)] bg-[var(--danger-subtle)] text-[var(--danger-foreground)] hover:bg-[var(--danger-border)] hover:text-[var(--text-primary)]" : story.can_publish ? "border-[var(--text-primary)] bg-[var(--text-primary)] text-[var(--surface-canvas)] hover:bg-[var(--text-secondary)]" : "text-[var(--text-supporting)]"}`}>
                       {busyId === story.game_id ? (story.enabled ? "正在关闭分享…" : "正在分享…") : story.enabled ? "关闭分享" : story.can_publish ? "分享到故事广场" : "完成第一章后可分享"}
                     </button>
-                    <span className={`rounded-[var(--radius-control)] border px-3 py-1 text-xs font-medium ${story.enabled ? "border-[var(--success-border)] bg-[var(--success-subtle)] text-[var(--success-foreground)]" : "border-[var(--border-strong)] bg-[var(--surface-raised)] text-[var(--text-primary)]"}`}>
+                    <span className={`py-1 text-xs font-medium ${story.enabled ? "text-[var(--success-foreground)]" : "text-[var(--text-supporting)]"}`}>
                       {story.enabled ? "已分享到故事广场" : "仅自己可见"}
                     </span>
                   </div>
                 </div>
-                <p className="mt-5 border-t border-[var(--border-default)] pt-4 text-sm leading-6 text-[var(--text-supporting)]">
+                <p className="mt-4 text-sm leading-6 text-[var(--text-supporting)]">
                   {story.enabled ? "已完成章节全部公开，后续完成的章节会自动更新。" : story.can_publish ? "分享后，整个故事的已完成章节都会在广场公开。" : "完成第一章后，就能把整个故事分享到广场。"}
                 </p>
                 {story.enabled && story.public_id ? (
                   <div className="mt-4 flex flex-wrap gap-3">
-                    <Link href={`/plaza/${story.public_id}`} className="inline-flex min-h-11 items-center gap-2 rounded-[var(--radius-control)] border border-[var(--border-interactive)] px-4 text-sm hover:bg-[var(--surface-raised)]" aria-label="查看公开故事"><ExternalLink className="size-4" /> 查看公开故事</Link>
+                    <Link href={`/plaza/${story.public_id}`} className="inline-flex min-h-11 items-center gap-2 text-sm text-[var(--text-supporting)] underline-offset-4 hover:underline" aria-label="查看公开故事"><ExternalLink className="size-4" /> 查看公开故事</Link>
                     <Button type="button" variant="narrative" size="touch" onClick={() => void copyLink(story.game_id, story.public_id!)}><Copy className="size-4" /> 复制链接</Button>
                   </div>
                 ) : null}

@@ -10,13 +10,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - revision: "a3b70109d325bf8a5d124eb454bc1f1e4ac4b53e"
-            suite: "e2e/daily-timeline.spec.ts e2e/story-listening-audio-transport.spec.ts"
-            version: reader-A
-          - revision: "251db4eb7cd565a5307166a824590978e55fa673"
+          - project: "Mobile Safari"
+            engine: webkit
+            suite: "e2e/daily-timeline.spec.ts e2e/quality-level.spec.ts e2e/4d-resources-visible.spec.ts"
+            version: mobile-settings
+          - project: "core"
+            engine: chromium
+            suite: "e2e/daily-timeline.spec.ts e2e/quality-level.spec.ts e2e/4d-resources-visible.spec.ts"
+            version: desktop-settings
+          - project: "Mobile Safari"
+            engine: webkit
             suite: "e2e/story-listening-audio-transport.spec.ts"
-            version: original
-    name: Mobile Safari ${{ matrix.version }}
+            version: mobile-audio
+    name: ${{ matrix.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -37,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.revision }}
+          ref: 969e46f4efa92a2b02dd487df8cf8091c15a64eb
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -50,7 +56,7 @@ jobs:
       - run: pip install -r requirements.txt
       - run: npm ci
         working-directory: frontend
-      - run: npx playwright install --with-deps webkit
+      - run: npx playwright install --with-deps ${{ matrix.engine }}
         working-directory: frontend
       - run: npm run build
         working-directory: frontend
@@ -65,10 +71,12 @@ jobs:
           trap 'kill "$backend" "$frontend" 2>/dev/null || true' EXIT
           curl -fsS --retry 40 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health
           curl -fsS --retry 40 --retry-connrefused --retry-delay 1 http://127.0.0.1:3000/ >/dev/null
-          npx playwright test ${{ matrix.suite }} --project="Mobile Safari" --no-deps --workers=1 --retries=0 --reporter=line
+          npx playwright test ${{ matrix.suite }} --project="${{ matrix.project }}" --no-deps --workers=1 --retries=0 --reporter=line
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: always()
         with:
           name: reader-browser-${{ matrix.version }}
-          path: frontend/test-results
+          path: |
+            frontend/test-results/**/*.png
+            frontend/test-results/**/error-context.md
           retention-days: 5

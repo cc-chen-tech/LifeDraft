@@ -97,18 +97,17 @@ export default function PlazaPage() {
           </div>
         ) : (
           <>
-            <ul className="grid gap-3 md:grid-cols-2">
+            <ul className="grid gap-x-10 gap-y-6 md:grid-cols-2">
               {items.map((story) => (
                 <li key={story.public_id} className="min-w-0">
-                  <Link href={`/plaza/${story.public_id}`} className="group flex h-full min-h-56 flex-col border border-[var(--border-default)] bg-[var(--surface-reading)] p-6 transition-colors hover:border-[var(--border-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--text-primary)] sm:p-8" aria-label={`阅读${story.title}，作者${story.author_name}`}>
+                  <Link href={`/plaza/${story.public_id}`} className="group flex h-full min-h-48 flex-col py-5 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--text-primary)] sm:py-6" aria-label={`阅读${story.title}，作者${story.author_name}`}>
                     <div className="flex items-start justify-between gap-4">
-                      <span aria-hidden="true" className="mt-2 h-px w-9 bg-[var(--border-strong)]" />
                       <span className="text-xs text-[var(--text-secondary)]">{story.chapter_count} 章</span>
                     </div>
                     <h3 className="mt-4 break-words font-serif text-2xl leading-tight">{story.title}</h3>
                     <p className="mt-2 text-sm text-[var(--text-secondary)]">{story.author_name}</p>
-                    <p className="mt-5 line-clamp-3 flex-1 break-words font-serif text-sm leading-7 text-[var(--text-secondary)]">{story.excerpt}</p>
-                    <span className="mt-6 flex items-center gap-2 border-t border-[var(--border-default)] pt-4 text-sm group-hover:text-white">开始阅读 <ArrowRight className="size-4" /></span>
+                    <p className="mt-5 line-clamp-3 flex-1 break-words font-serif text-base leading-7 text-[var(--text-supporting)]">{story.excerpt}</p>
+                    <span className="mt-5 flex items-center gap-2 text-sm text-[var(--text-supporting)] group-hover:text-[var(--text-primary)]">开始阅读 <ArrowRight className="size-4" /></span>
                   </Link>
                 </li>
               ))}
