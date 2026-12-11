@@ -42,7 +42,7 @@ import { cn } from "@/lib/utils";
 
 import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
-import { Sheet, SheetClose, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { StoryReadingPane } from "./StoryReadingPane";
 import { VoicePicker } from "./VoicePicker";
 
@@ -1355,13 +1355,14 @@ export function StoryListeningExperience({
                 </Button>
               </SheetTrigger>
               <SheetContent side="bottom" showCloseButton={false} overlayClassName="z-[60]"
-                className="settings-sheet z-[61] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 sm:max-w-lg sm:px-8">
+                className="settings-sheet z-[61] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 [--settings-width:32rem] sm:px-8">
                 <div className="mb-5 mt-3 flex items-center justify-between">
                   <SheetTitle className="font-serif text-2xl font-medium">朗读设置</SheetTitle>
                   <SheetClose asChild>
                     <Button variant="quiet" size="icon-touch" aria-label="关闭朗读设置"><X /></Button>
                   </SheetClose>
                 </div>
+                <SheetDescription className="sr-only">调整本故事的旁白、语速和自动播放。</SheetDescription>
                 <VoicePicker voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
                   onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
                 <label className="mt-3 flex min-h-12 items-center justify-between text-sm">

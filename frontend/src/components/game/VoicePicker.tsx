@@ -4,7 +4,7 @@ import { Check, Headphones, Play, Search, X } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import type { MiniMaxVoiceOption } from "@/lib/types";
-import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { cn } from "@/lib/utils";
 
 interface VoicePickerProps {
@@ -90,7 +90,8 @@ export function VoicePicker({
           </button>
         </SheetTrigger>
         <SheetContent side="bottom" showCloseButton={false} overlayClassName="z-[64]"
-          className="settings-sheet z-[65] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 pb-6 sm:px-8">
+          className="settings-sheet z-[65] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 pb-6 [--settings-width:32rem] sm:px-8">
+          <SheetDescription className="sr-only">搜索、试听或选择普通话和粤语旁白。</SheetDescription>
             <div className="mb-5 flex items-start justify-between gap-4">
               <div>
                 <p className="text-xs tracking-[0.16em] text-[var(--text-secondary)]">官方音色</p>
