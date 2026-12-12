@@ -132,6 +132,23 @@ function recoverCurrentEvent(rawEvent: CurrentEventData | null): RecoveredCurren
   };
 }
 
+// The active-session and explicit save endpoints both return GameStateResponse.
+export function prepareGameSnapshot(state: GameStateResponse) {
+  const rawEvent = state.current_event as (CurrentEventData & { story?: string }) | null;
+  const event = recoverCurrentEvent(rawEvent);
+  if (event && !event.story && typeof rawEvent?.story === "string") {
+    event.story = rawEvent.story;
+  }
+  const playerState = stripRetiredWealthKeys(state.player_state) as PlayerState;
+  const storyText = resolveRecoveredStoryText({
+    eventStory: event?.story,
+    playerState,
+    progress: state.progress,
+    roundInfo: state.round_info,
+  });
+  return { event, playerState, storyText };
+}
+
 // 浅比较辅助函数
 const KEY_FIELDS = [
   "energy", "mood", "knowledge", "wealth", "age", "week", "current_round",
@@ -215,17 +232,7 @@ export const useSessionStore = create<SessionState>()(
     loadGameState: async (gameId) => {
       console.log(`[loadGameState] Loading game ${gameId}...`);
       const state: GameStateResponse = await api.games.load(gameId);
-      const rawEvent = state.current_event as CurrentEventData | null;
-      const event = recoverCurrentEvent(rawEvent);
-
-      const playerState = stripRetiredWealthKeys(state.player_state) as PlayerState;
-
-      const storyText = resolveRecoveredStoryText({
-        eventStory: event?.story,
-        playerState,
-        progress: state.progress,
-        roundInfo: state.round_info,
-      });
+      const { event, playerState, storyText } = prepareGameSnapshot(state);
 
       console.log(`[loadGameState] Backend event: hasEvent=${!!event}, storyLen=${event?.story.length || 0}`);
       console.log(`[loadGameState] Final storyText: ${storyText.length} chars`);

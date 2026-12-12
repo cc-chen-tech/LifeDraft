@@ -131,6 +131,8 @@ export default function PlayPage() {
     recoverChoiceGeneration,
 
     // Utilities
+    restoreFailed,
+    retryRestore,
     hydrated,
     router,
     
@@ -610,10 +612,30 @@ export default function PlayPage() {
         data-testid="play-hydration-shell"
         aria-busy="true"
       >
-        {isHydrationLoadingVisible && (
+        {isHydrationLoadingVisible ? (
           <NarrativeLoadingState context="hydrate" layout="screen" />
+        ) : (
+          <div className="play-startup flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
+            <p className="font-serif text-lg text-foreground">正在打开这一页</p>
+            <a className="inline-flex min-h-11 items-center text-sm text-primary underline underline-offset-4" href="">
+              加载太慢？重新打开
+            </a>
+          </div>
         )}
       </div>
+    );
+  }
+
+  if (restoreFailed) {
+    return (
+      <main className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-background px-6 text-center">
+        <h1 role="alert" className="font-serif text-xl text-foreground">暂时无法读取故事进度</h1>
+        <p className="text-sm text-muted-foreground">请检查网络连接，再试一次。</p>
+        <div className="flex items-center gap-3">
+          <Button variant="narrative" size="touch" onClick={retryRestore}>重新连接</Button>
+          <Button variant="ghost" size="touch" onClick={() => router.replace("/")}>返回首页</Button>
+        </div>
+      </main>
     );
   }
 
