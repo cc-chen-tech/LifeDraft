@@ -292,8 +292,19 @@ export function usePlayGame() {
   const redirectCheckedRef = useRef(false);
   const activeRecoveryEpochRef = useRef(0);
 
+  // GameIdSync handles subsequent navigations, but is only mounted inside the
+  // game. Resolve an explicit deep link before either startup request can run.
   useEffect(() => {
-    if (!hydrated || restoreFailed) return;
+    if (!hydrated) return;
+    const target = Number(new URLSearchParams(window.location.search).get("gameId"));
+    const session = useGameStore.getState();
+    if (Number.isSafeInteger(target) && target > 0 && target !== session.gameId) {
+      session.setGameId(target);
+    }
+  }, [hydrated]);
+
+  useEffect(() => {
+    if (!hydrated || restoreFailed || useGameStore.getState().gameId !== gameId) return;
 
     const recoveryEpoch = activeRecoveryEpochRef.current + 1;
     activeRecoveryEpochRef.current = recoveryEpoch;
@@ -385,7 +396,7 @@ export function usePlayGame() {
   const initializationEpochRef = useRef(0);
 
   useEffect(() => {
-    if (!hydrated || restoreFailed) return;
+    if (!hydrated || restoreFailed || useGameStore.getState().gameId !== gameId) return;
 
     if (gameId === lastInitializedGameIdRef.current) {
       return;
