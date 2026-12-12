@@ -360,6 +360,36 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(page.getByText('高质量语音暂时不可用，已切换浏览器朗读')).toHaveCount(0);
   });
 
+  test('thin seek track keeps its touch area and chapter-wide keyboard controls', async ({ page, isMobile }) => {
+    const fixture = await installFixture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.getByRole('button', { name: '暂停朗读', exact: true }).click();
+    const controls = page.getByRole('group', { name: '朗读控制' });
+    const slider = controls.getByRole('slider', { name: '朗读进度' });
+    await expect(slider).toBeEnabled();
+    await expect(controls.locator('.reader-track')).toHaveCSS('height', '3px');
+    await expect(controls.getByRole('combobox', { name: '语速' })).toBeVisible();
+    await expect(controls.getByRole('button', { name: '从头朗读' })).toBeVisible();
+    await expect(controls.getByRole('button', { name: '朗读设置' })).toBeVisible();
+    expect(await controls.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await slider.scrollIntoViewIfNeeded();
+    const box = await slider.boundingBox();
+    expect(box!.height).toBeGreaterThanOrEqual(44);
+    const position = { x: box!.width / 2, y: box!.height / 2 };
+    if (isMobile) await slider.tap({ position });
+    else await slider.click({ position });
+    await expect.poll(async () => Math.abs(Number(await slider.inputValue()) - 6000)).toBeLessThan(150);
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    await slider.press('ArrowLeft');
+    await expect.poll(async () => Math.abs(Number(await slider.inputValue()) - 1000)).toBeLessThan(150);
+    await expect(page.getByText('第 1 段', { exact: true })).toBeVisible();
+    await slider.press('ArrowRight');
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '播放朗读', exact: true })).toBeVisible();
+    expect(fixture.choiceRequests).toBe(0);
+  });
+
   test('autoplays generated WAV audio through the Range-aware fixture', async ({ page }) => {
     const fixture = await installFixture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
