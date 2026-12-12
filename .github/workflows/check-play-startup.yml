@@ -1,4 +1,4 @@
-name: Play startup verification
+name: Reader audio verification
 on:
   push:
     branches: [codex/check-play-startup-401]
@@ -9,11 +9,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - name: Check public transport without credentials
-        continue-on-error: true
-        run: |
-          curl -sS --compressed --max-time 20 -o /dev/null -w 'play code=%{http_code} dns=%{time_namelookup} tls=%{time_appconnect} ttfb=%{time_starttransfer} total=%{time_total}\n' https://story101.live/play
-          curl -sS --max-time 20 -o /dev/null -w 'health code=%{http_code} tls=%{time_appconnect} ttfb=%{time_starttransfer} total=%{time_total}\n' https://story101.live/api/health
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -22,7 +17,7 @@ jobs:
           node-version: '20'
           cache: npm
           cache-dependency-path: frontend/package-lock.json
-      - name: Build and test play recovery in both browsers
+      - name: Build and test reader audio in both browsers
         working-directory: frontend
         env:
           CI: 'true'
@@ -36,4 +31,4 @@ jobs:
           server=$!
           trap 'kill "$server" || true' EXIT
           curl --retry 12 --retry-connrefused --retry-delay 1 -fsS http://localhost:3000/play -o /tmp/page.html
-          npx playwright test e2e/play-startup.spec.ts --project=core --project='Mobile Safari' --no-deps --retries=0
+          npx playwright test e2e/story-listening-audio-transport.spec.ts --project=core --project='Mobile Safari' --no-deps --retries=0

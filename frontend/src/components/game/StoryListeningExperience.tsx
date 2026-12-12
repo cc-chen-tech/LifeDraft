@@ -1071,8 +1071,7 @@ export function StoryListeningExperience({
     chooseParagraph(0);
   };
 
-  const handleSeek = (event: ChangeEvent<HTMLInputElement>) => {
-    const target = Number(event.target.value);
+  const handleSeek = (target: number) => {
     const segment = segments.find((candidate, index) => {
       const startMs = (sceneQueueMode ? undefined : candidate.start_ms)
         ?? segments
@@ -1327,59 +1326,82 @@ export function StoryListeningExperience({
         ) : null}
 
         <div className="reader-transport">
-          <div role="group" aria-label="朗读控制" className="flex items-center gap-3">
+          <div role="group" aria-label="朗读控制" className="reader-player">
             <Button type="button" variant="default" size="icon-touch" className="reader-play"
               disabled={status === "preparing" || (!currentSegment?.audio_url && !browserFallback)}
               onClick={handlePrimaryAction} aria-label={status === "playing" ? "暂停朗读" : "播放朗读"}>
               {status === "preparing" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> :
                 status === "playing" ? <Pause /> : <Play />}
             </Button>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap justify-between gap-x-2 text-xs text-[var(--text-supporting)]">
-                <span>第 {activeParagraph + 1} 段</span><span>{statusLabel}</span>
-                <span className="tabular-nums">{clockTime(chapterPositionMs)} / {totalDurationMs ? clockTime(totalDurationMs) : "—"}</span>
-              </div>
-              <input type="range" aria-label="朗读进度" min={0} max={Math.max(1, totalDurationMs)}
-                value={chapterPositionMs} disabled={totalDurationMs <= 0} onChange={handleSeek}
-                aria-valuetext={clockTime(chapterPositionMs)} className="h-7 w-full accent-[var(--success-foreground)]" />
-            </div>
-            <label><span className="sr-only">语速</span>
-              <select value={speed} onChange={handleSpeedChange} className="min-h-11 bg-transparent text-sm">
-                {SPEEDS.map((value) => <option key={value} value={value}>{value}×</option>)}
-              </select>
-            </label>
-          </div>
-          <div className="flex justify-between">
-            <Button type="button" variant="quiet" size="touch" className="px-1 text-xs" onClick={handleRestart}>
-              <RotateCcw />从头朗读
-            </Button>
-            <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
-              <SheetTrigger asChild>
-                <Button type="button" variant="quiet" size="touch" className="px-1 text-xs">
-                  <SlidersHorizontal />朗读设置
-                </Button>
-              </SheetTrigger>
-              <SheetContent side="bottom" showCloseButton={false} overlayClassName="z-[60]"
-                className="settings-sheet z-[61] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 [--settings-width:32rem] sm:px-8">
-                <div className="mb-5 mt-3 flex items-center justify-between">
-                  <SheetTitle className="font-serif text-2xl font-medium">朗读设置</SheetTitle>
-                  <SheetClose asChild>
-                    <Button variant="quiet" size="icon-touch" aria-label="关闭朗读设置"><X /></Button>
-                  </SheetClose>
+            <div className="reader-timeline">
+              <div className="reader-meta">
+                <div className="reader-caption">
+                  <span className="reader-state">
+                    {status === "playing" && <span aria-hidden="true" className="reader-wave"><i /><i /><i /><i /></span>}
+                    <span>{statusLabel}</span>
+                  </span>
+                  <span>第 {activeParagraph + 1} 段</span>
                 </div>
-                <SheetDescription className="sr-only">调整本故事的旁白、语速和自动播放。</SheetDescription>
-                <VoicePicker voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
-                  onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
-                <label className="mt-3 flex min-h-12 items-center justify-between text-sm">
-                  语速
-                  <select aria-label="语速" value={speed} onChange={handleSpeedChange} className="min-h-11 bg-transparent">
-                    {SPEEDS.map(value => <option key={value} value={value}>{value}×</option>)}
-                  </select>
-                </label>
-                <BinarySettingRow label="下一章自动播放" description="章节结束后继续朗读"
-                  checked={autoRead} onChange={handleAutoReadChange} />
-              </SheetContent>
-            </Sheet>
+                <span className="reader-clock">
+                  <span>{clockTime(chapterPositionMs)}</span> / {totalDurationMs ? clockTime(totalDurationMs) : "—"}
+                </span>
+              </div>
+              <div className="reader-seek">
+                <input type="range" aria-label="朗读进度" min={0} max={Math.max(1, totalDurationMs)}
+                  value={chapterPositionMs} disabled={totalDurationMs <= 0}
+                  onChange={(event) => handleSeek(event.currentTarget.valueAsNumber)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                    event.preventDefault();
+                    const delta = event.key === "ArrowRight" ? 5000 : -5000;
+                    handleSeek(Math.max(0, Math.min(totalDurationMs, chapterPositionMs + delta)));
+                  }}
+                  aria-valuetext={clockTime(chapterPositionMs)} />
+                <span className="reader-track" aria-hidden="true">
+                  <span style={{ width: totalDurationMs ? `${100 * chapterPositionMs / totalDurationMs}%` : "0%" }} />
+                </span>
+              </div>
+            </div>
+            <div className="reader-actions">
+              <label className="reader-speed" title="语速">
+                <span className="sr-only">语速</span>
+                <select value={speed} onChange={handleSpeedChange}>
+                  {SPEEDS.map((value) => <option key={value} value={value}>{value}×</option>)}
+                </select>
+              </label>
+              <Button type="button" variant="quiet" size="touch" className="reader-restart px-1 text-xs"
+                onClick={handleRestart} aria-label="从头朗读" title="从头朗读">
+                <RotateCcw /><span>从头朗读</span>
+              </Button>
+              <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
+                <SheetTrigger asChild>
+                  <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
+                    aria-label="朗读设置" title="朗读设置">
+                    <SlidersHorizontal /><span>朗读设置</span>
+                  </Button>
+                </SheetTrigger>
+                <SheetContent side="bottom" showCloseButton={false} overlayClassName="z-[60]"
+                  className="settings-sheet z-[61] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 [--settings-width:32rem] sm:px-8">
+                  <div className="mb-5 mt-3 flex items-center justify-between">
+                    <SheetTitle className="font-serif text-2xl font-medium">朗读设置</SheetTitle>
+                    <SheetClose asChild>
+                      <Button variant="quiet" size="icon-touch" aria-label="关闭朗读设置"><X /></Button>
+                    </SheetClose>
+                  </div>
+                  <SheetDescription className="sr-only">调整本故事的旁白、语速和自动播放。</SheetDescription>
+                  <VoicePicker voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
+                    onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
+                  <label className="mt-3 flex min-h-12 items-center justify-between text-sm">
+                    语速
+                    <select aria-label="语速" value={speed} onChange={handleSpeedChange} className="min-h-11 bg-transparent">
+                      {SPEEDS.map(value => <option key={value} value={value}>{value}×</option>)}
+                    </select>
+                  </label>
+                  <BinarySettingRow label="下一章自动播放" description="章节结束后继续朗读"
+                    checked={autoRead} onChange={handleAutoReadChange} />
+                </SheetContent>
+              </Sheet>
+            </div>
           </div>
           {errorMessage ? (
             <p role="status" className={cn("mt-4 text-center text-sm", status === "failed" ? "text-[var(--danger-foreground)]" : "text-[var(--text-secondary)]")}>{errorMessage}</p>
