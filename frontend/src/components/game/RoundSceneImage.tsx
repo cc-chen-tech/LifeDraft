@@ -16,6 +16,7 @@ interface RoundSceneImageProps {
   error?: string | null;
   isRegenerating?: boolean;
   announceError?: boolean;
+  compact?: boolean;
   currentRound: number;
   label?: string;  // ★ 可选标签：事件场景 | 结果场景
   onRefresh: () => void;
@@ -29,6 +30,7 @@ export function RoundSceneImageDisplay({
   error,
   isRegenerating = false,
   announceError = true,
+  compact = false,
   currentRound,
   label,
   onRefresh,
@@ -169,13 +171,14 @@ export function RoundSceneImageDisplay({
     setRegeneratePrompt("");
   };
 
+  const Caption = compact ? "details" : "div";
   return (
     <figure
       data-slot="round-scene-figure"
       className="mb-6 overflow-hidden rounded-none border-y border-[var(--border-default)] bg-transparent shadow-none"
     >
       {/* 图片区域 */}
-      <div className="relative aspect-video bg-[var(--surface-subtle)]">
+      <div data-reader-image={imageLoaded && !imageError ? "ready" : undefined} className="relative aspect-video bg-[var(--surface-subtle)]">
         {!imageLoaded && (
           <div className="absolute inset-0 flex items-center justify-center">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
@@ -219,6 +222,8 @@ export function RoundSceneImageDisplay({
 
       {/* 描述区域 */}
       <figcaption className="border-t border-[var(--border-default)] py-3">
+        <Caption>
+          {compact && <summary className="reader-image-details">{error ? "插画错误与操作" : "插画详情"}</summary>}
         <div className="mb-2 flex items-center justify-between gap-4 text-xs text-[var(--text-secondary)]">
           <span>{label || "场景插画"}</span>
           <span>第 {sceneImage.round_number + 1} 轮</span>
@@ -323,6 +328,7 @@ export function RoundSceneImageDisplay({
             </Button>
           </div>
         </div>
+        </Caption>
       </figcaption>
     </figure>
   );

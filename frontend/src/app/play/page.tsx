@@ -657,6 +657,7 @@ export default function PlayPage() {
   const sceneMedia = isViewingHistory ? (
     currentHistoryRound ? (
       <HistorySceneImage
+        compact={isDailyTimeline && phase === "options"}
         sceneImage={historySceneImage}
         isLoading={isLoadingHistoryImage}
         isGenerating={isGeneratingHistoryImage}
@@ -672,6 +673,7 @@ export default function PlayPage() {
     <>
       {sceneImageDisplayMode === "event" && eventSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={eventSceneImage}
           isLoading={isLoadingRoundSceneImage && phase === "options"}
           error={roundSceneError}
@@ -689,6 +691,7 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "result" && resultSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={resultSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
@@ -706,6 +709,7 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "result-loading" && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={null}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
@@ -723,6 +727,7 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "event-fallback" && eventSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={eventSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
@@ -740,6 +745,7 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "current" && currentRoundSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={currentRoundSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
@@ -774,6 +780,7 @@ export default function PlayPage() {
       {sceneImageDisplayMode === "none" &&
         (roundSceneError || isLoadingRoundSceneImage) && (
           <RoundSceneImageDisplay
+            compact={isDailyTimeline && phase === "options"}
             sceneImage={null}
             isLoading={isLoadingRoundSceneImage}
             error={roundSceneError}

@@ -581,7 +581,8 @@ def test_story_voice_production_settings_do_not_duplicate_test_controls() -> Non
     assert "VoicePicker" in component
     assert "VOICES.map" not in component
     assert "查看全部中文音色" in picker
-    assert 'role="dialog"' in picker
+    assert '<SheetContent' in picker
+    assert '<SheetTitle' in picker
 
 
 def test_preflight_runs_dialog_and_sheet_a11y_regressions() -> None:
