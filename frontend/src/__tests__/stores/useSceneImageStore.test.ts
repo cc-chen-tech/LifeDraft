@@ -6,6 +6,7 @@ jest.mock('@/lib/remote-log', () => ({ reportDiagnostic: jest.fn() }));
  * ★ 关键测试场景：跨周次同轮次图片不混淆
  */
 
+import { useImageStore } from '@/stores/useImageStore';
 import { useSceneImageStore } from '@/stores/useSceneImageStore';
 import { jsonResponse, errorResponse } from '@/__tests__/helpers/fetch';
 
@@ -537,6 +538,44 @@ describe('useSceneImageStore', () => {
       const state = useSceneImageStore.getState();
       // 应该有两个独立的条目
       expect(state.roundSceneImages).toHaveLength(2);
+    });
+  });
+
+  it('associates a delayed history rejection with the portrait sent to generation', async () => {
+    useImageStore.getState().setPlayerImages([
+      { image_id: 11, image_url: '/a.png' }, { image_id: 22, image_url: '/b.png' },
+    ]);
+    let finish!: (response: Response) => void;
+    (global.fetch as jest.Mock).mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+    const request = useSceneImageStore.getState().generateHistorySceneImage({
+      gameId: 9, week: 0, round: 2, storyText: '公园', characterSettings: {},
+      playerName: '主角', enableSceneImage: true,
+    });
+    expect(JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body).player_image_id).toBe(11);
+    useImageStore.getState().setSelectedImageIndex(1);
+    finish(jsonResponse({ detail: { code: 'image_content_rejected', message: '调整参考图' } }, 422));
+    await expect(request).rejects.toMatchObject({ code: 'image_content_rejected' });
+    expect(useSceneImageStore.getState().reviewFailures['9-2-0-result'].referenceId).toBe(11);
+  });
+
+  it('starts a separate read after switching portraits and ignores the older rejection', async () => {
+    const store = useSceneImageStore.getState();
+    useImageStore.setState({ selectedImageId: 11 });
+    let finish!: (response: Response) => void;
+    (global.fetch as jest.Mock)
+      .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(jsonResponse({ detail: {
+        code: 'image_content_rejected', message: '新参考图审核失败',
+      } }, 422));
+    const earlier = store.fetchRoundSceneImage(9, 2, 0, 'event');
+    useImageStore.setState({ selectedImageId: 22 });
+    const later = store.fetchRoundSceneImage(9, 2, 0, 'event');
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    await later;
+    finish(jsonResponse({ detail: { code: 'image_content_rejected', message: '旧参考图审核失败' } }, 422));
+    await earlier;
+    expect(useSceneImageStore.getState().reviewFailures['9-2-0-event']).toEqual({
+      referenceId: 22, message: '新参考图审核失败',
     });
   });
 

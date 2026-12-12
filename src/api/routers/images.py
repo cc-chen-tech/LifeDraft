@@ -1703,6 +1703,7 @@ def _trigger_scene_generation_in_background(
             except ImageProviderServiceError as e:
                 failure = public_image_failure(e)
                 if e.code == "image_content_rejected":
+                    failure["player_image_id"] = player_image_id
                     failure["_input_digest"] = _scene_input_digest(
                         story_text, character_settings, player_name, player_image_id
                     )

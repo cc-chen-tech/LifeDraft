@@ -29,6 +29,7 @@ interface SceneImageSSEEvent {
   message?: string;
   retryable?: boolean;
   provider_trace_id?: string;
+  player_image_id?: number | null;
   timestamp: string;
 }
 
@@ -141,16 +142,24 @@ export const useSceneImageStore = create<SceneImageState>()(
       gameId: number,
       roundNumber: number,
       week: number,
+      referenceId: number | null,
       stage?: string,
       retry = false
-    ) => `${gameId}-${roundNumber}-${week}-${stage || 'default'}-${retry ? 'retry' : 'read'}`;
+    ) => `${gameId}-${roundNumber}-${week}-${stage || 'default'}-${referenceId}-${retry ? 'retry' : 'read'}`;
 
-    function recordReviewFailure(key: string, error: { code?: string; message?: string }) {
+    function recordReviewFailure(
+      key: string,
+      referenceId: number | null,
+      error: { code?: string; message?: string },
+    ) {
       if (error?.code !== 'image_content_rejected') return false;
+      // A delayed response for an old portrait must not replace a newer rejection.
+      const currentId = useImageStore.getState().selectedImageId;
+      if (referenceId !== currentId && get().reviewFailures[key]?.referenceId === currentId) return true;
       failedSceneRequests.delete(key);
       const failure = {
         message: error.message || '场景插画未通过内容审核，请调整场景描述或更换参考图后再生成。',
-        referenceId: useImageStore.getState().selectedImageId,
+        referenceId,
       };
       set(state => ({ reviewFailures: { ...state.reviewFailures, [key]: failure } }));
       return true;
@@ -239,10 +248,8 @@ export const useSceneImageStore = create<SceneImageState>()(
 
       console.log(`[generateRoundSceneImage] Generating scene for week ${week}, round ${roundNumber}, stage=${stage}...`);
 
+      const playerImageId = (playerImages[selectedImageIndex] || playerImages[0])?.image_id;
       try {
-        const selectedImage = playerImages[selectedImageIndex] || playerImages[0];
-        const playerImageId = selectedImage?.image_id;
-
         const result = await api.images.generateRoundSceneImage({
           game_id: gameId,
           round_number: roundNumber,
@@ -281,7 +288,7 @@ export const useSceneImageStore = create<SceneImageState>()(
         clearReviewFailure(sceneKey(gameId, roundNumber, week, stage));
         console.log(`[generateRoundSceneImage] Scene generated: scene_id=${result.scene_id}`);
       } catch (err) {
-        recordReviewFailure(sceneKey(gameId, roundNumber, week, stage), err as Error);
+        recordReviewFailure(sceneKey(gameId, roundNumber, week, stage), playerImageId ?? null, err as Error);
         console.error(`[generateRoundSceneImage] Failed:`, err);
       }
     },
@@ -289,7 +296,9 @@ export const useSceneImageStore = create<SceneImageState>()(
     fetchRoundSceneImage: async (gameId, roundNumber, week, stage, options) => {
       if (!gameId) return;
 
-      const key = makeRequestKey(gameId, roundNumber, week, stage, options?.retry);
+      const referenceId = useImageStore.getState().selectedImageId;
+      const isCurrentReference = () => useImageStore.getState().selectedImageId === referenceId;
+      const key = makeRequestKey(gameId, roundNumber, week, referenceId, stage, options?.retry);
       const failureKey = sceneKey(gameId, roundNumber, week, stage);
       if (options?.retry) {
         failedSceneRequests.delete(failureKey);
@@ -367,9 +376,11 @@ export const useSceneImageStore = create<SceneImageState>()(
 
           for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
             await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+            if (!isCurrentReference()) return;
 
             try {
               const polledScene = await fetchRoundSceneOnce();
+              if (!isCurrentReference()) return;
               if (polledScene && 'scene_id' in polledScene) {
                 applyRoundScene(polledScene);
                 return;
@@ -408,6 +419,7 @@ export const useSceneImageStore = create<SceneImageState>()(
 
         try {
           const scene = await fetchRoundSceneOnce(Boolean(options?.retry));
+          if (!isCurrentReference()) return;
 
           if (scene && 'scene_id' in scene) {
             applyRoundScene(scene);
@@ -422,7 +434,8 @@ export const useSceneImageStore = create<SceneImageState>()(
           }
         } catch (err) {
           const error = err as { status?: number; code?: string; message?: string };
-          if (recordReviewFailure(failureKey, error)) {
+          if (!isCurrentReference()) return;
+          if (recordReviewFailure(failureKey, referenceId, error)) {
             set({ isLoadingRoundSceneImage: false, roundSceneError: null });
           } else if (error.status === 202) {
             // ★ 202 Accepted - 后端已触发生成，保持加载状态
@@ -554,6 +567,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     fetchHistorySceneImage: async (gameId, week, round, stage) => {
       if (!gameId) return;
 
+      const referenceId = useImageStore.getState().selectedImageId;
       const requestId = ++latestHistoryImageRequestId;
       set({ isLoadingHistoryImage: true });
 
@@ -599,7 +613,7 @@ export const useSceneImageStore = create<SceneImageState>()(
         if (requestId !== latestHistoryImageRequestId) return;
 
         const error = err as { status?: number; code?: string; message?: string };
-        recordReviewFailure(sceneKey(gameId, round, week, stage), error);
+        recordReviewFailure(sceneKey(gameId, round, week, stage), referenceId, error);
         if (error.status !== 404) {
           console.error(`[fetchHistorySceneImage] Failed:`, err);
         }
@@ -622,10 +636,8 @@ export const useSceneImageStore = create<SceneImageState>()(
 
       set({ isGeneratingHistoryImage: true });
 
+      const playerImageId = (playerImages[selectedImageIndex] || playerImages[0])?.image_id;
       try {
-        const selectedImage = playerImages[selectedImageIndex] || playerImages[0];
-        const playerImageId = selectedImage?.image_id;
-
         const result = await api.images.generateRoundSceneImage({
           game_id: gameId,
           round_number: round,
@@ -662,7 +674,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       } catch (err) {
         console.error(`[generateHistorySceneImage] Failed:`, err);
         set({ isGeneratingHistoryImage: false });
-        if (recordReviewFailure(sceneKey(gameId, round, week, stage), err as Error)) throw err;
+        if (recordReviewFailure(sceneKey(gameId, round, week, stage), playerImageId ?? null, err as Error)) throw err;
       }
     },
 
@@ -811,7 +823,9 @@ export const useSceneImageStore = create<SceneImageState>()(
           if (data.type === "scene_image_failed") {
             console.warn(`[SSE] Scene generation failed: code=${data.code}`);
             const key = sceneKey(data.game_id, data.round_number, data.week, data.stage);
-            if (recordReviewFailure(key, data)) {
+            const referenceId = data.player_image_id ?? null;
+            if (data.code === 'image_content_rejected' && referenceId !== useImageStore.getState().selectedImageId) return;
+            if (recordReviewFailure(key, referenceId, data)) {
               set({ isLoadingRoundSceneImage: false, roundSceneError: null });
               return;
             }

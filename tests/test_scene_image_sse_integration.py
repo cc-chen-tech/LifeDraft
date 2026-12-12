@@ -371,6 +371,7 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
                 assert response.json()["detail"]["code"] == "image_content_rejected"
             event = client.get(f"/api/images/scene/events/{game_id}?once=true")
             assert "image_content_rejected" in event.text and "_input_digest" not in event.text
+            assert json.loads(event.text.removeprefix("data: "))["player_image_id"] == 10
             assert len(calls) == 1
 
             if changed == "story":

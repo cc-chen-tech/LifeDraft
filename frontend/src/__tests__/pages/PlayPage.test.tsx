@@ -6,6 +6,8 @@ import { webcrypto } from 'node:crypto';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import PlayPage from '@/app/play/page';
+import { useImageStore } from '@/stores/useImageStore';
+import { useSceneImageStore } from '@/stores/useSceneImageStore';
 import { useGameStore } from '@/stores/useGameStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { jsonResponse } from '@/__tests__/helpers/fetch';
@@ -1620,6 +1622,22 @@ describe('PlayPage', () => {
       fireEvent.click(screen.getByText('刷新'));
 
       expect(mockFetch).toHaveBeenCalledWith(3, 'result', { retry: true });
+    });
+
+    it('only shows the review notice for the rejected portrait', () => {
+      const originalHook = jest.requireMock('@/hooks/usePlayGame');
+      originalHook.usePlayGame = () => ({ ...mockUsePlayGame, currentRound: 2 });
+      useImageStore.setState({ selectedImageId: 11 });
+      useSceneImageStore.setState({
+        reviewFailures: { '123-2-5-event': { referenceId: 11, message: '请更换参考图' } },
+      });
+      const view = render(<PlayPage />);
+      expect(screen.getByText('请更换参考图')).toBeVisible();
+      act(() => useImageStore.setState({ selectedImageId: 22 }));
+      expect(screen.queryByText('请更换参考图')).toBeNull();
+      view.unmount();
+      useImageStore.setState({ selectedImageId: null });
+      useSceneImageStore.setState({ reviewFailures: {} });
     });
 
     it('shows a scene provider failure and retries only from the explicit button', () => {

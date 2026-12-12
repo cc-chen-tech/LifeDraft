@@ -35,6 +35,7 @@ import { useDailyTransition } from "@/hooks/game/useDailyTransition";
 import { INITIAL_DAILY_GENERATION_COMMAND } from "@/hooks/game/dailyGenerationCommand";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
+import { useImageStore } from "@/stores/useImageStore";
 import { sceneKey, useSceneImageStore } from "@/stores/useSceneImageStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { api } from "@/lib/api";
@@ -178,9 +179,11 @@ export default function PlayPage() {
   const sceneStage = phase === 'options' ? 'event' : 'result';
   const sceneRound = dayIndex ?? (sceneStage === 'event' ? currentRound : resultSceneRound);
   const sceneWeek = dayIndex == null ? Number(progress?.week ?? 0) : Math.floor(dayIndex / 7);
-  const reviewFailure = useSceneImageStore(s =>
+  const referenceId = useImageStore(s => s.selectedImageId);
+  const sceneFailure = useSceneImageStore(s =>
     s.reviewFailures[sceneKey(Number(gameId), sceneRound, sceneWeek, sceneStage)]
   );
+  const reviewFailure = sceneFailure?.referenceId === referenceId ? sceneFailure : undefined;
   const roundSceneError = reviewFailure?.message || sceneError;
   const dailyTransition = useDailyTransition({
     isDailyTimeline,
