@@ -6,6 +6,7 @@ jest.mock('@/lib/remote-log', () => ({ reportDiagnostic: jest.fn() }));
  * ★ 关键测试场景：跨周次同轮次图片不混淆
  */
 
+import { useImageStore } from '@/stores/useImageStore';
 import { useSceneImageStore } from '@/stores/useSceneImageStore';
 import { jsonResponse, errorResponse } from '@/__tests__/helpers/fetch';
 
@@ -231,6 +232,24 @@ describe('useSceneImageStore', () => {
         roundSceneError: '图片生成额度暂时不可用，请稍后再试',
       });
       expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps review guidance scoped to the scene and clears it on recovery', async () => {
+      const store = useSceneImageStore.getState();
+      const message = '场景插画未通过内容审核，请调整场景描述或更换参考图后再生成。';
+      (global.fetch as jest.Mock).mockResolvedValueOnce(errorResponse(422, {
+        code: 'image_content_rejected', message, retryable: false,
+      }));
+      await store.fetchRoundSceneImage(9, 2, 0, 'event');
+      expect(useSceneImageStore.getState().reviewFailures['9-2-0-event']?.message).toBe(message);
+      expect(useSceneImageStore.getState().roundSceneError).toBeNull();
+
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({
+        scene_id: 7, week: 0, round_number: 2, stage: 'event', image_url: '/new.png',
+        scene_description: '新场景', created_at: '2026-12-12',
+      }));
+      await store.fetchRoundSceneImage(9, 2, 0, 'event');
+      expect(useSceneImageStore.getState().reviewFailures['9-2-0-event']).toBeUndefined();
     });
 
     it('does not repeat a failed automatic scene fetch until explicit retry', async () => {
@@ -522,6 +541,46 @@ describe('useSceneImageStore', () => {
     });
   });
 
+  it('associates a delayed history rejection with the portrait sent to generation', async () => {
+    useImageStore.getState().setPlayerImages([
+      { image_id: 11, image_url: '/a.png' }, { image_id: 22, image_url: '/b.png' },
+    ]);
+    let finish!: (response: Response) => void;
+    (global.fetch as jest.Mock).mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+    const request = useSceneImageStore.getState().generateHistorySceneImage({
+      gameId: 9, week: 0, round: 2, storyText: '公园', characterSettings: {},
+      playerName: '主角', enableSceneImage: true,
+    });
+    expect(JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body).player_image_id).toBe(11);
+    useImageStore.getState().setSelectedImageIndex(1);
+    finish(jsonResponse({ detail: { code: 'image_content_rejected', message: '调整参考图' } }, 422));
+    await expect(request).rejects.toMatchObject({ code: 'image_content_rejected' });
+    expect(useSceneImageStore.getState().reviewFailures['history:9-2-0-result']).toMatchObject({
+      referenceId: 11, storyText: '公园',
+    });
+  });
+
+  it('starts a separate read after switching portraits and ignores the older rejection', async () => {
+    const store = useSceneImageStore.getState();
+    useImageStore.setState({ selectedImageId: 11 });
+    let finish!: (response: Response) => void;
+    (global.fetch as jest.Mock)
+      .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(jsonResponse({ detail: {
+        code: 'image_content_rejected', message: '新参考图审核失败',
+      } }, 422));
+    const earlier = store.fetchRoundSceneImage(9, 2, 0, 'event');
+    useImageStore.setState({ selectedImageId: 22 });
+    const later = store.fetchRoundSceneImage(9, 2, 0, 'event');
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+    await later;
+    finish(jsonResponse({ detail: { code: 'image_content_rejected', message: '旧参考图审核失败' } }, 422));
+    await earlier;
+    expect(useSceneImageStore.getState().reviewFailures['9-2-0-event']).toEqual({
+      referenceId: 22, message: '新参考图审核失败',
+    });
+  });
+
   describe('fetchHistorySceneImage', () => {
     it('should fetch history scene image with correct week and round', async () => {
       const mockScene = {
@@ -539,7 +598,7 @@ describe('useSceneImageStore', () => {
 
       await useSceneImageStore.getState().fetchHistorySceneImage(1, 0, 1);
 
-      expect(global.fetch).toHaveBeenCalledWith('/api/images/scene/1/1?week=0', expect.objectContaining({ credentials: 'include' }));
+      expect(global.fetch).toHaveBeenCalledWith('/api/images/scene/1/1?week=0&lookup_only=true', expect.objectContaining({ credentials: 'include' }));
       
       const state = useSceneImageStore.getState();
       expect(state.historySceneImage?.scene_id).toBe(1);

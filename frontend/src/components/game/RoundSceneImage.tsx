@@ -14,6 +14,7 @@ interface RoundSceneImageProps {
   sceneImage: RoundSceneImage | null;
   isLoading: boolean;
   error?: string | null;
+  retryable?: boolean;
   isRegenerating?: boolean;
   announceError?: boolean;
   compact?: boolean;
@@ -30,6 +31,7 @@ export function RoundSceneImageDisplay({
   error,
   isRegenerating = false,
   announceError = true,
+  retryable = true,
   compact = false,
   currentRound,
   label,
@@ -104,15 +106,17 @@ export function RoundSceneImageDisplay({
         <div className="flex flex-col items-center justify-center gap-3 py-6 text-center text-muted-foreground">
           <ImageIcon className="w-8 h-8 opacity-50" />
           <span className="max-w-md text-sm leading-relaxed">{error}</span>
-          <Button
-            variant="narrative"
-            size="touch"
-            onClick={handleExplicitGenerationRetry}
-            disabled={isLoading}
-          >
-            <RefreshCw className={cn("w-4 h-4 mr-2", isLoading && "animate-spin")} />
-            重试生成场景插画
-          </Button>
+          {retryable && (
+            <Button
+              variant="narrative"
+              size="touch"
+              onClick={handleExplicitGenerationRetry}
+              disabled={isLoading}
+            >
+              <RefreshCw className={cn("w-4 h-4 mr-2", isLoading && "animate-spin")} />
+              重试生成场景插画
+            </Button>
+          )}
         </div>
       </section>
     );
@@ -239,16 +243,18 @@ export function RoundSceneImageDisplay({
             aria-live={announceError ? "polite" : undefined}
           >
             <p>{error}</p>
-            <Button
-              variant="narrative"
-              size="touch"
-              className="mt-2"
-              onClick={handleExplicitGenerationRetry}
-              disabled={isLoading || isRegenerating}
-            >
-              <RefreshCw className="mr-1 h-3 w-3" />
-              重试生成场景插画
-            </Button>
+            {retryable && (
+              <Button
+                variant="narrative"
+                size="touch"
+                className="mt-2"
+                onClick={handleExplicitGenerationRetry}
+                disabled={isLoading || isRegenerating}
+              >
+                <RefreshCw className="mr-1 h-3 w-3" />
+                重试生成场景插画
+              </Button>
+            )}
           </div>
         )}
 
@@ -321,7 +327,7 @@ export function RoundSceneImageDisplay({
               variant="quiet"
               size="touch"
               onClick={handleExplicitGenerationRetry}
-              disabled={isLoading || isRegenerating}
+              disabled={isLoading || isRegenerating || !retryable}
             >
               <RefreshCw className={cn("w-3 h-3 mr-1", isLoading && "animate-spin")} />
               刷新

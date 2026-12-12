@@ -1,6 +1,7 @@
 """Image generation router - 图片生成API路由"""
 
 import asyncio
+import hashlib
 import json
 import logging
 import threading
@@ -61,6 +62,17 @@ SCENE_EVENT_CACHE_MAX_ENTRIES = 1000
 def _get_event_key(game_id: int, week: int, round_number: int, stage: str) -> str:
     """Return the stable SSE cache key for a scene image event."""
     return f"{game_id}:{week}:{round_number}:{stage}"
+
+
+def _scene_input_digest(
+    story_text: str, character_settings: dict, player_name: str, player_image_id: Optional[int]
+) -> str:
+    inputs = json.dumps(
+        [story_text, character_settings, player_name, player_image_id],
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(inputs.encode()).hexdigest()
 
 
 def _prune_scene_image_cache_locked() -> None:
@@ -125,16 +137,18 @@ async def scene_image_events(
     verify_game_ownership(db, game_id, user)
 
     async def event_stream():
-        emitted_keys: set[str] = set()
+        emitted_at: Dict[str, str] = {}
         emitted_events = 0
         while True:
             emitted_this_tick = False
             for key, event in list(_scene_image_latest.items()):
-                if int(event.get("game_id", -1)) != game_id or key in emitted_keys:
+                timestamp = str(event.get("timestamp", ""))
+                if int(event.get("game_id", -1)) != game_id or emitted_at.get(key) == timestamp:
                     continue
                 emitted_this_tick = True
-                emitted_keys.add(key)
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                emitted_at[key] = timestamp
+                public_event = {k: v for k, v in event.items() if k != "_input_digest"}
+                yield f"data: {json.dumps(public_event, ensure_ascii=False)}\n\n"
                 emitted_events += 1
 
             if once and emitted_this_tick:
@@ -1153,6 +1167,7 @@ async def get_round_scene_image(
     week: int,  # ★ 必需：周数，防止返回错误的图片
     stage: Optional[str] = None,  # ★ 可选：指定阶段 (event/result)
     retry: bool = False,  # 仅显式用户操作可清除终态失败并重试
+    lookup_only: bool = False,
     db: Session = Depends(get_session),
     user: Optional[User] = Depends(get_current_user_optional),
 ):
@@ -1163,7 +1178,9 @@ async def get_round_scene_image(
     - week: 必需，指定周数。防止返回其他周次的同轮次图片
     - stage: 可选，指定阶段 (event/result)。如果不指定，返回该轮次最新的插画
 
-    如果插画尚未生成，自动触发生成并返回 202 Accepted，前端可以轮询查询
+    - lookup_only: 历史回顾只查询已有插画，缺图返回 404
+
+    默认在缺图时自动触发生成并返回 202 Accepted，前端可以轮询查询
     """
     from src.database.models import Game, GameState, SceneImage
 
@@ -1215,19 +1232,24 @@ async def get_round_scene_image(
             "created_at": (scene_image.created_at.isoformat() if scene_image.created_at else None),
         }
 
+    # Historical reads have no current story input and must not start generation.
+    if lookup_only:
+        raise HTTPException(status_code=404, detail="该轮次暂无场景插画")
+
     event_stage = stage or "result"
     event_key = _get_event_key(game_id, week, round_number, event_stage)
     cached_failure: Optional[Dict[str, Any]] = None
     with _scene_image_state_lock:
+        _prune_scene_image_cache_locked()
         cached_event = _scene_image_latest.get(event_key)
         if cached_event and cached_event.get("type") == "scene_image_failed":
-            if retry:
+            if retry and cached_event.get("code") != "image_content_rejected":
                 _scene_image_latest.pop(event_key, None)
                 _scene_image_published_at.pop(event_key, None)
             else:
                 cached_failure = dict(cached_event)
 
-    if cached_failure is not None:
+    if cached_failure is not None and cached_failure.get("code") != "image_content_rejected":
         raise HTTPException(status_code=503, detail=_scene_failure_detail(cached_failure))
 
     # ★ 场景插画不存在，尝试自动触发生成
@@ -1288,6 +1310,17 @@ async def get_round_scene_image(
             detail="该轮次场景插画尚未生成，且无法获取故事文本进行自动生成",
         )
 
+    portrait = selected_portrait(db, game_id)
+    player_image_id = int(portrait.image_id) if portrait is not None else None
+    if cached_failure is not None:
+        digest = _scene_input_digest(story_text, character_settings, player_name, player_image_id)
+        if cached_failure.get("_input_digest") == digest:
+            raise HTTPException(status_code=422, detail=_scene_failure_detail(cached_failure))
+        with _scene_image_state_lock:
+            if _scene_image_latest.get(event_key) == cached_failure:
+                _scene_image_latest.pop(event_key, None)
+                _scene_image_published_at.pop(event_key, None)
+
     # ★ 后台触发生成
     try:
         generation_kwargs = dict(
@@ -1299,6 +1332,8 @@ async def get_round_scene_image(
             character_settings=character_settings,
             player_name=player_name,
         )
+        if player_image_id is not None:
+            generation_kwargs["player_image_id"] = player_image_id
         if is_daily:
             generation_kwargs.update(story_date=story_date, day_index=day_index)
         _trigger_scene_generation_in_background(**generation_kwargs)
@@ -1590,6 +1625,7 @@ def _trigger_scene_generation_in_background(
     player_name: str,
     story_date: Optional[str] = None,
     day_index: Optional[int] = None,
+    player_image_id: Optional[int] = None,
 ) -> None:
     """
     在后台线程中触发场景插画生成
@@ -1636,6 +1672,8 @@ def _trigger_scene_generation_in_background(
                     stage=stage,
                     week=week,
                 )
+                if player_image_id is not None:
+                    generation_kwargs["player_image_id"] = player_image_id
                 if story_date is not None or day_index is not None:
                     generation_kwargs.update(story_date=story_date, day_index=day_index)
                 scene_image = service.generate_round_scene_image(**generation_kwargs)
@@ -1671,6 +1709,11 @@ def _trigger_scene_generation_in_background(
 
             except ImageProviderServiceError as e:
                 failure = public_image_failure(e)
+                if e.code == "image_content_rejected":
+                    failure["player_image_id"] = player_image_id
+                    failure["_input_digest"] = _scene_input_digest(
+                        story_text, character_settings, player_name, player_image_id
+                    )
                 _publish_scene_image_event(
                     {
                         "type": "scene_image_failed",

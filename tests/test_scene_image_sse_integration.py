@@ -171,6 +171,26 @@ class TestSceneImageSSEIntegration:
             _scene_image_latest.pop(key, None)
             _delete_game(game_id)
 
+    def test_history_lookup_never_generates_from_the_latest_story(self, monkeypatch):
+        from src.api.routers import images
+
+        game_id = 999983
+        starts = []
+        monkeypatch.setattr(
+            images, "_trigger_scene_generation_in_background", lambda **kw: starts.append(kw)
+        )
+        _create_game(game_id, initial_state={"current_event_data": {"story_text": "当前章节"}})
+        try:
+            with TestClient(app, headers=_auth_headers()) as client:
+                for stage in ("", "&stage=result"):
+                    response = client.get(
+                        f"/api/images/scene/{game_id}/1?week=2&lookup_only=true{stage}"
+                    )
+                    assert response.status_code == 404
+            assert starts == []
+        finally:
+            _delete_game(game_id)
+
     def test_scene_get_does_not_restart_cached_terminal_failure(self, monkeypatch):
         from src.api.routers import images
 
@@ -322,3 +342,70 @@ class TestSceneImageSSEIntegration:
             assert expected_key == f"{game_id}:2:3:result"
         finally:
             _scene_image_latest.pop(expected_key, None)
+
+
+@pytest.mark.parametrize("changed", ["story", "reference"])
+def test_scene_review_replays_until_input_changes(monkeypatch, changed):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from src.ai.image_exceptions import ImageProviderError
+    from src.api.routers import images
+    from src.services.image import ImageProviderServiceError
+
+    game_id = 999984
+    key = images._get_event_key(game_id, 2, 1, "event")
+    calls = []
+    published = Event()
+    original_publish = images._publish_scene_image_event
+
+    def publish(event):
+        original_publish(event)
+        published.set()
+
+    class RejectScene:
+        def __init__(self, db):
+            pass
+
+        def generate_round_scene_image(self, **kwargs):
+            calls.append(kwargs)
+            raise ImageProviderServiceError.from_provider(ImageProviderError(
+                code="image_content_rejected", category="invalid_request", retryable=False,
+                public_message="请调整场景描述或更换参考图后再生成。",
+            ))
+
+    portrait = SimpleNamespace(image_id=10)
+    monkeypatch.setattr(images, "selected_portrait", lambda *_: portrait)
+    monkeypatch.setattr(images, "ImageService", RejectScene)
+    monkeypatch.setattr(images, "_publish_scene_image_event", publish)
+    _create_game(game_id, initial_state={"current_event_data": {"story_text": "原场景"}})
+    path = f"/api/images/scene/{game_id}/1?week=2&stage=event"
+    try:
+        with TestClient(app, headers=_auth_headers()) as client:
+            assert client.get(path).status_code == 202
+            assert published.wait(3)
+            for url in (path, path + "&retry=true"):
+                response = client.get(url)
+                assert response.status_code == 422
+                assert response.json()["detail"]["retryable"] is False
+                assert response.json()["detail"]["code"] == "image_content_rejected"
+            event = client.get(f"/api/images/scene/events/{game_id}?once=true")
+            assert "image_content_rejected" in event.text and "_input_digest" not in event.text
+            assert json.loads(event.text.removeprefix("data: "))["player_image_id"] == 10
+            assert len(calls) == 1
+
+            if changed == "story":
+                with SessionLocal() as db:
+                    db.get(Game, game_id).initial_state = {"current_event_data": {"story_text": "新的公园场景"}}
+                    db.commit()
+            else:
+                portrait.image_id = 11
+            published.clear()
+            assert client.get(path).status_code == 202
+            assert published.wait(3)
+            assert len(calls) == 2
+            assert calls[-1]["story_text"] != calls[0]["story_text"] or calls[-1]["player_image_id"] != calls[0]["player_image_id"]
+    finally:
+        images._scene_image_latest.pop(key, None)
+        images._scene_image_published_at.pop(key, None)
+        _delete_game(game_id)

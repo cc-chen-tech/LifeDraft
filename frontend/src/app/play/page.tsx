@@ -35,7 +35,8 @@ import { useDailyTransition } from "@/hooks/game/useDailyTransition";
 import { INITIAL_DAILY_GENERATION_COMMAND } from "@/hooks/game/dailyGenerationCommand";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
-import { useSceneImageStore } from "@/stores/useSceneImageStore";
+import { useImageStore } from "@/stores/useImageStore";
+import { sceneKey, useSceneImageStore } from "@/stores/useSceneImageStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { api } from "@/lib/api";
 import type { EventOption, GameEvent, StoryDeliveryNotice } from "@/lib/types";
@@ -159,7 +160,7 @@ export default function PlayPage() {
     eventSceneImage,  // ★ 事件插画
     resultSceneImage,  // ★ 结果插画
     isLoadingRoundSceneImage,
-    roundSceneError,
+    roundSceneError: sceneError,
     isRegeneratingRoundScene,
     fetchRoundSceneImage,
     regenerateRoundSceneImage,
@@ -174,6 +175,16 @@ export default function PlayPage() {
   const processingMessage = useUIStore((state) => state.processingMessage);
   const resultSceneRound = Math.max(0, currentRound - 1);
   const isDailyTimeline = playerState?.timeline?.version === 2;
+  const dayIndex = isDailyTimeline ? playerState?.timeline?.day_index : undefined;
+  const sceneStage = phase === 'options' ? 'event' : 'result';
+  const sceneRound = dayIndex ?? (sceneStage === 'event' ? currentRound : resultSceneRound);
+  const sceneWeek = dayIndex == null ? Number(progress?.week ?? 0) : Math.floor(dayIndex / 7);
+  const referenceId = useImageStore(s => s.selectedImageId);
+  const sceneFailure = useSceneImageStore(s =>
+    s.reviewFailures[sceneKey(Number(gameId), sceneRound, sceneWeek, sceneStage)]
+  );
+  const reviewFailure = sceneFailure?.referenceId === referenceId ? sceneFailure : undefined;
+  const roundSceneError = reviewFailure?.message || sceneError;
   const dailyTransition = useDailyTransition({
     isDailyTimeline,
     phase,
@@ -662,6 +673,7 @@ export default function PlayPage() {
         isLoading={isLoadingHistoryImage}
         isGenerating={isGeneratingHistoryImage}
         isRegenerating={isRegeneratingHistoryImage}
+        gameId={Number(gameId)}
         week={currentHistoryRound.week}
         round={currentHistoryRound.round}
         storyText={historyDisplayText || ""}
@@ -677,6 +689,7 @@ export default function PlayPage() {
           sceneImage={eventSceneImage}
           isLoading={isLoadingRoundSceneImage && phase === "options"}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={currentRound}
@@ -695,6 +708,7 @@ export default function PlayPage() {
           sceneImage={resultSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={resultSceneRound}
@@ -713,6 +727,7 @@ export default function PlayPage() {
           sceneImage={null}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={resultSceneRound}
@@ -731,6 +746,7 @@ export default function PlayPage() {
           sceneImage={eventSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={resultSceneRound}
@@ -749,6 +765,7 @@ export default function PlayPage() {
           sceneImage={currentRoundSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={currentRound}
@@ -784,6 +801,7 @@ export default function PlayPage() {
             sceneImage={null}
             isLoading={isLoadingRoundSceneImage}
             error={roundSceneError}
+            retryable={!reviewFailure}
             announceError={announceSceneImageError}
             isRegenerating={isRegeneratingRoundScene}
             currentRound={
