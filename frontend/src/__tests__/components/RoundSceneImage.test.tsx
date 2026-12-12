@@ -102,6 +102,17 @@ describe('RoundSceneImageDisplay', () => {
       created_at: '2024-01-01',
     };
 
+    it('keeps refresh and editing available inside the compact cover', () => {
+      render(<RoundSceneImageDisplay {...defaultProps} compact sceneImage={mockSceneImage} />);
+      const summary = screen.getByText('插画详情');
+      fireEvent.click(summary);
+      expect(summary.closest('details')).toHaveAttribute('open');
+      fireEvent.click(screen.getByRole('button', { name: '刷新' }));
+      expect(mockOnRefresh).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: '重新生成插画' }));
+      expect(screen.getByRole('textbox')).toBeVisible();
+    });
+
     it('renders a scene generation error once with one standalone live region', () => {
       const { container } = render(
         <RoundSceneImageDisplay

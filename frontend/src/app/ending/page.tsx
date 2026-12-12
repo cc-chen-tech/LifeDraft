@@ -380,7 +380,7 @@ export default function EndingPage() {
       <Surface
         variant="reading"
         aria-labelledby="ending-title"
-        className="mx-auto w-full max-w-3xl overflow-hidden"
+        className="mx-auto w-full max-w-3xl overflow-hidden border-0"
       >
         <header className="px-5 py-8 text-center sm:px-8 sm:py-10">
           <h1
@@ -555,7 +555,7 @@ export default function EndingPage() {
             {showReview && (
               <div
                 id="ending-life-review"
-                className="mt-7 space-y-7 border-t border-[var(--border-default)] pt-7"
+                className="mt-8 space-y-8"
               >
                 <LifeReviewCard data={lifeReview} />
                 {lifeReview.play_duration_minutes !== undefined && (

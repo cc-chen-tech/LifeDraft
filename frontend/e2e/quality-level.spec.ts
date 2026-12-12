@@ -59,5 +59,8 @@ test.describe("叙事质量设置", () => {
 
     // 验证"大师"原生 radio 已选中
     await expect(masterItem).toBeChecked();
+    const screenshot = test.info().outputPath('game-settings.png');
+    await page.screenshot({ path: screenshot });
+    await test.info().attach('game-settings', { path: screenshot, contentType: 'image/png' });
   });
 });

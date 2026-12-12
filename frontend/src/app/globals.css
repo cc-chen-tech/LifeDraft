@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "../components/game/storyReader.css";
 
 .plaza-prose p + p,
 .plaza-prose ul + p,
@@ -493,4 +494,39 @@
   .narrative-loading-divider {
     animation: none;
   }
+}
+
+/* Shared sheets keep the chapter behind the controls. */
+.settings-sheet {
+  max-height: 86dvh;
+  margin-inline: auto;
+  width: 100%;
+  max-width: var(--settings-width, 54rem);
+  border-radius: var(--radius-overlay) var(--radius-overlay) 0 0;
+  padding-bottom: max(.75rem, env(safe-area-inset-bottom));
+}
+.settings-sheet::before {
+  content: "";
+  flex: none;
+  align-self: center;
+  width: 2.25rem;
+  height: .2rem;
+  margin-top: .6rem;
+  border-radius: 1rem;
+  background: var(--border-strong);
+}
+.settings-layout { display: flex; min-height: 0; }
+.settings-index { display: flex; flex-wrap: wrap; gap: .75rem; padding-inline: 1.5rem; }
+.settings-index button { min-height: 44px; color: var(--text-secondary); font-size: .875rem; }
+.settings-index [aria-current] { color: var(--text-primary); }
+@media (max-width: 47.999rem) { .settings-layout { flex-direction: column; } }
+.settings-sections { flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 1.5rem 1rem; }
+.settings-sections [data-section] { scroll-margin-top: 1rem; }
+@media (min-width: 48rem) {
+  .settings-sheet { max-height: 76dvh; }
+  .settings-index { display: flex; width: 12rem; flex-direction: column; align-items: stretch; padding: 1rem 1rem 0 2rem; }
+  .settings-index button { position: relative; min-height: 44px; text-align: left; font-size: .875rem; color: var(--text-secondary); }
+  .settings-index [aria-current] { color: var(--text-primary); }
+  .settings-index [aria-current]::before { content: ""; position: absolute; left: -.75rem; top: 50%; width: .35rem; height: .35rem; transform: translateY(-50%); background: var(--success-foreground); border-radius: 50%; }
+  .settings-sections { padding-inline: 1.5rem 2rem; }
 }

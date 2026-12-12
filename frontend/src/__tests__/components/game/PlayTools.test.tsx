@@ -144,8 +144,8 @@ describe("PlayTools", () => {
     const sceneImageRow = sceneImage.closest("label");
     expect(sceneImageRow).not.toBeNull();
     expect(sceneImageRow).toHaveTextContent("已开启");
-    expect(within(sceneImageRow!).getByText("关")).toBeInTheDocument();
-    expect(within(sceneImageRow!).getByText("开")).toBeInTheDocument();
+    expect(sceneImageRow).toHaveAttribute("data-state", "on");
+    expect(sceneImage).toBeChecked();
   });
 
   it("loads narrative styles only when their disclosure is explicitly opened", async () => {

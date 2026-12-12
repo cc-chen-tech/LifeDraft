@@ -94,8 +94,9 @@ describe('WelcomePage', () => {
       const presets = within(surface).getByRole('button', { name: /角色预设/i });
 
       expect(newGame).toHaveAttribute('data-variant', 'default');
-      expect(loadGame).toHaveAttribute('data-variant', 'narrative');
-      expect(presets).toHaveAttribute('data-variant', 'narrative');
+      expect(loadGame).toHaveAttribute('data-variant', 'quiet');
+      expect(presets).toHaveAttribute('data-variant', 'quiet');
+      expect(surface.querySelector('button, a')).toBe(newGame);
       for (const action of [newGame, loadGame, presets]) {
         expect(action).toHaveAttribute('data-size', 'touch');
       }

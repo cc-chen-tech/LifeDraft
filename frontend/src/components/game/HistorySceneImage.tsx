@@ -13,6 +13,7 @@ import { useImageStore } from "@/stores/useImageStore";
 
 interface HistorySceneImageProps {
   gameId?: number;
+  compact?: boolean;
   sceneImage: SceneImageInfo | null;
   isLoading: boolean;
   isGenerating?: boolean;
@@ -26,6 +27,7 @@ interface HistorySceneImageProps {
 
 export function HistorySceneImage({
   gameId,
+  compact = false,
   sceneImage,
   isLoading,
   isGenerating = false,
@@ -146,6 +148,7 @@ export function HistorySceneImage({
     setRegeneratePrompt("");
   };
 
+  const Caption = compact ? "details" : "div";
   const weekDisplay = week + 1;
   const roundDisplay = round + 1;
 
@@ -155,7 +158,7 @@ export function HistorySceneImage({
       className="mb-6 overflow-hidden rounded-none border-y border-[var(--border-default)] bg-transparent shadow-none"
     >
       {/* 图片区域 */}
-      <div className="relative aspect-video bg-[var(--surface-subtle)]">
+      <div data-reader-image={imageLoaded && !imageError ? "ready" : undefined} className="relative aspect-video bg-[var(--surface-subtle)]">
         {!imageLoaded && (
           <div className="absolute inset-0 flex items-center justify-center">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
@@ -199,74 +202,77 @@ export function HistorySceneImage({
 
       {/* 描述区域 */}
       <figcaption className="border-t border-[var(--border-default)] py-3">
-        <div className="mb-2 flex items-center justify-between gap-4 text-xs text-[var(--text-secondary)]">
-          <span>历史场景插画</span>
-          <span>第 {weekDisplay} 周 · 第 {roundDisplay} 轮</span>
-        </div>
-        <p className="whitespace-normal break-words text-sm text-muted-foreground">
-          {sceneImage.scene_description}
-        </p>
+        <Caption>
+          {compact && <summary className="reader-image-details">插画详情</summary>}
+          <div className="mb-2 flex items-center justify-between gap-4 text-xs text-[var(--text-secondary)]">
+            <span>历史场景插画</span>
+            <span>第 {weekDisplay} 周 · 第 {roundDisplay} 轮</span>
+          </div>
+          <p className="whitespace-normal break-words text-sm text-muted-foreground">
+            {sceneImage.scene_description}
+          </p>
 
-        {/* 重新生成输入框 */}
-        {showRegenerateInput && (
-          <div className="mt-3 space-y-2 border-t border-border/50 pt-3">
-            <FormField
-              id={`history-scene-regenerate-${sceneImage.scene_id}`}
-              label="插画修改要求"
-              description="说明想保留和调整的画面内容。"
-            >
-              {({ describedBy }) => (
-                <Input
-                  id={`history-scene-regenerate-${sceneImage.scene_id}`}
-                  placeholder="例如：让场景更明亮一些，增加更多人物..."
-                  value={regeneratePrompt}
-                  onChange={(e) => setRegeneratePrompt(e.target.value)}
-                  surface="underline"
-                  controlSize="touch"
-                  className="text-sm"
+          {/* 重新生成输入框 */}
+          {showRegenerateInput && (
+            <div className="mt-3 space-y-2 border-t border-border/50 pt-3">
+              <FormField
+                id={`history-scene-regenerate-${sceneImage.scene_id}`}
+                label="插画修改要求"
+                description="说明想保留和调整的画面内容。"
+              >
+                {({ describedBy }) => (
+                  <Input
+                    id={`history-scene-regenerate-${sceneImage.scene_id}`}
+                    placeholder="例如：让场景更明亮一些，增加更多人物..."
+                    value={regeneratePrompt}
+                    onChange={(e) => setRegeneratePrompt(e.target.value)}
+                    surface="underline"
+                    controlSize="touch"
+                    className="text-sm"
+                    disabled={isRegenerating}
+                    aria-describedby={describedBy}
+                  />
+                )}
+              </FormField>
+              <div className="flex gap-2">
+                <Button
+                  variant="narrative"
+                  size="touch"
+                  onClick={handleRegenerate}
+                  disabled={isRegenerating || !regeneratePrompt.trim()}
+                >
+                  {isRegenerating && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
+                  确认生成
+                </Button>
+                <Button
+                  variant="quiet"
+                  size="touch"
+                  onClick={() => setShowRegenerateInput(false)}
                   disabled={isRegenerating}
-                  aria-describedby={describedBy}
-                />
+                >
+                  取消
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* 操作按钮 */}
+          <div className="mt-3 flex items-center justify-end">
+            <div className="flex gap-1">
+              {onRegenerate && !showRegenerateInput && (
+                <Button
+                  variant="quiet"
+                  size="touch"
+                  onClick={() => setShowRegenerateInput(true)}
+                  disabled={isLoading || isRegenerating}
+                >
+                  <RefreshCw className="w-3 h-3 mr-1" />
+                  修改图片
+                </Button>
               )}
-            </FormField>
-            <div className="flex gap-2">
-              <Button
-                variant="narrative"
-                size="touch"
-                onClick={handleRegenerate}
-                disabled={isRegenerating || !regeneratePrompt.trim()}
-              >
-                {isRegenerating && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
-                确认生成
-              </Button>
-              <Button
-                variant="quiet"
-                size="touch"
-                onClick={() => setShowRegenerateInput(false)}
-                disabled={isRegenerating}
-              >
-                取消
-              </Button>
             </div>
           </div>
-        )}
-
-        {/* 操作按钮 */}
-        <div className="mt-3 flex items-center justify-end">
-          <div className="flex gap-1">
-            {onRegenerate && !showRegenerateInput && (
-              <Button
-                variant="quiet"
-                size="touch"
-                onClick={() => setShowRegenerateInput(true)}
-                disabled={isLoading || isRegenerating}
-              >
-                <RefreshCw className="w-3 h-3 mr-1" />
-                修改图片
-              </Button>
-            )}
-          </div>
-        </div>
+        </Caption>
       </figcaption>
     </figure>
   );

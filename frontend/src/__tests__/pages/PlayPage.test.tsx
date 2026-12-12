@@ -172,7 +172,7 @@ describe('PlayPage', () => {
 
       render(<PlayPage />);
 
-      expect(await screen.findByRole('heading', { name: '听故事' })).toBeInTheDocument();
+      expect(await screen.findByRole('heading', { name: /听故事/ })).toBeInTheDocument();
       expect(screen.getAllByText('公元 2026 年 8 月 15 日 · 第 8 天 · 28 岁')).toHaveLength(1);
       expect(screen.queryByText(/第1周|周一|第1轮\/3|共 365 天/)).not.toBeInTheDocument();
       expect(screen.queryByText('story101 · 人生草稿本')).not.toBeInTheDocument();
