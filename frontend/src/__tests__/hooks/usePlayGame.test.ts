@@ -76,6 +76,7 @@ describe('usePlayGame', () => {
   });
 
   afterEach(() => {
+    jest.useRealTimers();
     storeSpy.restore();
   });
 
@@ -105,6 +106,58 @@ describe('usePlayGame', () => {
   });
 
   describe('Session Recovery', () => {
+    it('times out a stalled active read, retries once and ignores the late old response', async () => {
+      jest.useFakeTimers();
+      const pending = deferred<Response>();
+      (global.fetch as jest.Mock).mockReturnValueOnce(pending.promise);
+      const { result } = renderHook(() => usePlayGame());
+      const signal = (global.fetch as jest.Mock).mock.calls[0][1].signal;
+      act(() => { jest.advanceTimersByTime(15_000); });
+      expect(signal.aborted).toBe(true);
+      expect(result.current.restoreFailed).toBe(true);
+      expect(mockReplace).not.toHaveBeenCalled();
+
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({
+        game_id: 42, player_state: { player_name: 'A', wealth: 20 },
+        progress: { week: 1 }, round_info: { current_round: 1 },
+        current_event: { story: '新进度', options: [{ text: '继续' }] },
+      }));
+      await act(async () => { result.current.retryRestore(); });
+      await act(async () => { pending.resolve(jsonResponse({ game_id: 99 })); });
+      expect(result.current.restoreFailed).toBe(false);
+      expect(result.current.gameId).toBe(42);
+      expect(result.current.phase).toBe('options');
+      expect(result.current.storyText).toBe('新进度');
+      expect(result.current.playerState).not.toHaveProperty('wealth');
+      expect(storeSpy.spies.syncState).not.toHaveBeenCalled();
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('retries the same saved game after a stalled read without starting generation', async () => {
+      jest.useFakeTimers();
+      useGameStore.setState({ gameId: 42, currentEvent: { story: '上次进度', options: [{ text: '继续' }] } } as never);
+      storeSpy.spies.syncState.mockReturnValueOnce(deferred<void>().promise);
+      const { result } = renderHook(() => usePlayGame());
+      act(() => { jest.advanceTimersByTime(15_000); });
+      expect(storeSpy.spies.syncState.mock.calls[0][0].signal.aborted).toBe(true);
+      expect(result.current.restoreFailed).toBe(true);
+      await act(async () => { result.current.retryRestore(); });
+      expect(storeSpy.spies.syncState).toHaveBeenCalledTimes(2);
+      expect(result.current.gameId).toBe(42);
+      expect(result.current.phase).toBe('options');
+      expect(result.current.restoreFailed).toBe(false);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    it('does not submit a new story when initial sync fails', async () => {
+      useGameStore.setState({ gameId: 42 } as never);
+      storeSpy.spies.syncState.mockRejectedValueOnce(new Error('network down'));
+      const { result } = renderHook(() => usePlayGame());
+      await waitFor(() => expect(result.current.restoreFailed).toBe(true));
+      expect(result.current.gameId).toBe(42);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
     it('redirects to home when no gameId and no active game on server', async () => {
       (global.fetch as jest.Mock).mockResolvedValue(errorResponse(404));
 
@@ -383,6 +436,7 @@ describe('usePlayGame', () => {
         expect(result.current.phase).toBe('error');
       });
       expect(result.current.transport).toBe('failed');
+      expect(result.current.restoreFailed).toBe(true);
       expect(mockReplace).not.toHaveBeenCalled();
       expect(global.fetch).not.toHaveBeenCalledWith(
         expect.stringContaining('/api/games/46/event'),
