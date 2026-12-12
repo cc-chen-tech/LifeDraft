@@ -1097,7 +1097,7 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
             # Invalidation and promotion share the live game lock. Re-read the
             # row after acquiring it so a waiting promotion cannot resurrect a
             # task that a semantic setting edit just fenced.
-            task = db.get(DailyRecommendedPrefetch, task_id)
+            task = db.get(DailyRecommendedPrefetch, task_id, populate_existing=True)
             if (
                 task is None
                 or not task.demanded
@@ -1120,6 +1120,7 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
                 != normalize_daily_timeline(timeline)["current_date"]
             ):
                 return False
+            user_id = int(task.user_id) if task.user_id is not None else None
             state.current_event_data = next_event.model_dump()
             game_loop.current_event = next_event
             if not get_game_db().save_game_progress(game_id, state):
@@ -1141,10 +1142,21 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
                     "Promoted recommended prefetch bookkeeping failed after save: task=%s",
                     task_id,
                 )
-            return True
     except Exception:
         db.rollback()
         logger.exception("Failed to promote demanded recommended prefetch")
         return False
     finally:
         db.close()
+
+    # A reader who chose while generation was running may receive this event
+    # directly from the waiting request, without a new /event subscription.
+    # Continue one day ahead only after the live choice was saved.
+    try:
+        if game_loop.current_event is next_event:
+            ensure_daily_recommended_prefetch(
+                game_id=game_id, user_id=user_id, game_loop=game_loop,
+            )
+    except Exception:
+        logger.exception("Failed to enqueue the next recommendation after task %s", task_id)
+    return True

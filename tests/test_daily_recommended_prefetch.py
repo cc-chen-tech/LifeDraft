@@ -1320,7 +1320,7 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
     setup = Session()
     task = DailyRecommendedPrefetchRepository(setup).enqueue(
         game_id=73,
-        user_id=None,
+        user_id=9,
         event_id=event.event_id,
         revision=event.revision,
         day_index=0,
@@ -1373,6 +1373,16 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
     assert len(callbacks) == 1
 
     images = []
+    following = []
+    monkeypatch.setattr(
+        "config.feature_flags.get_feature",
+        lambda flag: flag in {"daily_recommended_prefetch", "daily_recommended_tts_prefetch"},
+    )
+    monkeypatch.setattr(
+        "src.services.daily_recommended_prefetch._get_prefetch_executor",
+        lambda: SimpleNamespace(submit=following.append),
+    )
+    monkeypatch.setattr("src.services.story_voice_reading.story_auto_read_default_enabled", lambda: True)
     monkeypatch.setattr(
         "src.services.daily_recommended_prefetch._prefetch_story_image",
         lambda **kwargs: images.append(kwargs["event"].event_id),
@@ -1387,6 +1397,14 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
         assert stored.next_event_json["event_id"] == "day-1-recovered"
         assert source_loop.current_event.event_id == "day-1-recovered"
         assert saves == [(73, "day-1-recovered")]
+        # No new event request is needed to start the following day's media.
+        assert len(following) == 1
+        pending_next = observer.query(DailyRecommendedPrefetch).filter_by(
+            game_id=73, event_id="day-1-recovered", day_index=1,
+        ).one()
+        assert pending_next.status == "queued"
+        assert pending_next.user_id == 9
+        assert pending_next.voice_id is not None
     finally:
         observer.close()
 
