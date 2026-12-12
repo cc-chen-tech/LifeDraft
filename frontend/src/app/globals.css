@@ -308,6 +308,15 @@
   animation: page-enter 0.3s ease-in-out;
 }
 
+/* The server-rendered play page must remain usable even if its JS never arrives. */
+@keyframes play-startup-reveal {
+  from { visibility: hidden; }
+  to { visibility: visible; }
+}
+
+.play-startup { animation: play-startup-reveal 1ms 250ms backwards; }
+.play-startup a { animation: play-startup-reveal 1ms 8s backwards; }
+
 @keyframes story101-page-enter {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }

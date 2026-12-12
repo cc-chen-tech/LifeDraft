@@ -253,6 +253,8 @@ describe('PlayPage', () => {
 
       render(<PlayPage />);
 
+      expect(screen.getByTestId('play-hydration-shell')).toHaveTextContent('正在打开这一页');
+      expect(screen.getByText('加载太慢？重新打开')).toHaveAttribute('href', '');
       expect(screen.getByTestId('play-hydration-shell')).toHaveAttribute('aria-busy', 'true');
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
       expect(screen.queryByTestId('narrative-loading-screen')).not.toBeInTheDocument();
@@ -277,6 +279,17 @@ describe('PlayPage', () => {
       expect(screen.getAllByRole('status')).toHaveLength(1);
       expect(screen.getByRole('status')).toHaveTextContent('正在打开这一页');
       expect(document.querySelector('.animate-spin')).not.toBeInTheDocument();
+    });
+
+    it.each([null, 42])('offers safe recovery before gameplay for game %s', (gameId) => {
+      const originalHook = jest.requireMock('@/hooks/usePlayGame');
+      const retryRestore = jest.fn();
+      originalHook.usePlayGame = () => ({ ...mockUsePlayGame, gameId, restoreFailed: true, retryRestore });
+      render(<PlayPage />);
+      expect(screen.getByRole('alert')).toHaveTextContent('暂时无法读取故事进度');
+      fireEvent.click(screen.getByRole('button', { name: '重新连接' }));
+      expect(retryRestore).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('button', { name: '返回首页' })).toBeVisible();
     });
 
     it('keeps the no-game recovery action at a named 44px touch target', () => {

@@ -4,13 +4,12 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
-import { useSessionStore } from "@/stores/useSessionStore";
+import { prepareGameSnapshot, useSessionStore } from "@/stores/useSessionStore";
 import { useHydration } from "@/hooks/useHydration";
 import { games } from "@/lib/api";
-import type { CurrentEventData, EventOption } from "@/lib/types";
+import type { EventOption } from "@/lib/types";
 import {
   resolveRecoveredGenerationFailure,
-  resolveRecoveredStoryText,
   resolveRecoveredView,
 } from "@/lib/sessionRecovery";
 
@@ -20,7 +19,6 @@ import { useEventGenerator } from "./game/useEventGenerator";
 import { useChoiceHandler } from "./game/useChoiceHandler";
 import { useGameState } from "./game/useGameState";
 import { useHistoryViewer } from "./game/useHistoryViewer";
-import { isAbortError } from "./game/gameplayRun";
 import type { NarrativeLoadingOperation } from "@/components/narrative-loading/NarrativeLoadingState";
 import {
   INITIAL_DAILY_GENERATION_COMMAND,
@@ -29,6 +27,8 @@ import {
 
 // Re-export types for backwards compatibility
 export type { Phase, ConnectionStatus };
+
+const RESTORE_TIMEOUT_MS = 15_000;
 
 function isNotFoundError(err: unknown): boolean {
   const error = err as { status?: number; message?: string } | null;
@@ -286,11 +286,25 @@ export function usePlayGame() {
   });
 
   // ===== Session Recovery (remains in main hook) =====
+  const [failedRestore, setFailedRestore] = useState<{ gameId: number | null } | null>(null);
+  const restoreFailed = failedRestore !== null && failedRestore.gameId === gameId;
+  const restoredActiveId = useRef<number | null>(null);
   const redirectCheckedRef = useRef(false);
   const activeRecoveryEpochRef = useRef(0);
 
+  // GameIdSync handles subsequent navigations, but is only mounted inside the
+  // game. Resolve an explicit deep link before either startup request can run.
   useEffect(() => {
     if (!hydrated) return;
+    const target = Number(new URLSearchParams(window.location.search).get("gameId"));
+    const session = useGameStore.getState();
+    if (Number.isSafeInteger(target) && target > 0 && target !== session.gameId) {
+      session.setGameId(target);
+    }
+  }, [hydrated]);
+
+  useEffect(() => {
+    if (!hydrated || restoreFailed || useGameStore.getState().gameId !== gameId) return;
 
     const recoveryEpoch = activeRecoveryEpochRef.current + 1;
     activeRecoveryEpochRef.current = recoveryEpoch;
@@ -301,6 +315,7 @@ export function usePlayGame() {
       activeRecoveryEpochRef.current === recoveryEpoch &&
       useGameStore.getState().gameId === recoveryStartGameId;
 
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     const attemptRecovery = async () => {
       if (!gameId) {
         if (redirectCheckedRef.current) {
@@ -310,67 +325,53 @@ export function usePlayGame() {
         console.warn("[play] No gameId in localStorage, attempting server-side recovery...");
 
         try {
+          deadline = setTimeout(() => {
+            if (!isCurrentRecovery()) return;
+            recoveryController.abort();
+            setFailedRestore({ gameId: null });
+          }, RESTORE_TIMEOUT_MS);
           const state = await games.getActive(recoveryController.signal);
           if (!isCurrentRecovery()) return;
           if (state && state.game_id) {
             console.log("[play] ✅ Recovered active game from server:", state.game_id);
 
-            const rawEvent = state.current_event as Record<string, unknown> | null;
-            const event = rawEvent
-              ? {
-                  story:
-                    (rawEvent.event_description as string) ||
-                    (rawEvent.story_text as string) ||
-                    (rawEvent.story as string) ||
-                    "",
-                  options: ((rawEvent.options as EventOption[]) || []),
-                  ...(typeof rawEvent.event_id === "string" ? { event_id: rawEvent.event_id } : {}),
-                  ...(typeof rawEvent.revision === "number" ? { revision: rawEvent.revision } : {}),
-                  ...(typeof rawEvent.story_date === "string" ? { story_date: rawEvent.story_date } : {}),
-                  ...(rawEvent.delivery_notice && typeof rawEvent.delivery_notice === "object"
-                    ? { delivery_notice: rawEvent.delivery_notice as NonNullable<CurrentEventData["delivery_notice"]> }
-                    : {}),
-                }
-              : null;
-
-            let recoveredStoryText = event?.story || "";
-            if (!recoveredStoryText) {
-              recoveredStoryText = resolveRecoveredStoryText({
-                eventStory: event?.story,
-                playerState: state.player_state,
-                progress: state.progress,
-                roundInfo: state.round_info,
-              });
-            }
-
+            const { playerState, event, storyText } = prepareGameSnapshot(state);
+            // Consume this complete snapshot once, only for the game we just restored.
+            restoredActiveId.current = state.game_id;
             useSessionStore.setState({
               gameId: state.game_id,
-              playerState: state.player_state,
+              playerState,
               progress: state.progress,
               roundInfo: state.round_info,
-              constraintLevel: ((state as { constraint_level?: string }).constraint_level || "expert") as "fast" | "expert" | "master",
+              constraintLevel: state.constraint_level || "expert",
             });
             useEventStore.setState({
               currentEvent: event
                 ? {
                     ...event,
-                    story: event.story || recoveredStoryText,
+                    story: event.story || storyText,
                   }
                 : null,
-              storyText: recoveredStoryText,
+              storyText,
             });
 
             console.log("[play] State restored, will continue game");
             return;
           }
         } catch (err) {
-          if (isAbortError(err) || !isCurrentRecovery()) return;
+          if (!isCurrentRecovery()) return;
           const error = err as { status?: number };
           if (error.status === 404) {
             console.log("[play] No active game on server, redirecting to home");
-          } else {
-            console.error("[play] Failed to recover session:", err);
+          } else if (error.status === 401) {
+            // The API client already handles expired sessions.
+            return;
+          } else if (!error.status || error.status >= 500 || error.status === 429) {
+            setFailedRestore({ gameId: null });
+            return;
           }
+        } finally {
+          clearTimeout(deadline);
         }
 
         if (isCurrentRecovery()) router.replace("/");
@@ -382,19 +383,20 @@ export function usePlayGame() {
 
     void attemptRecovery();
     return () => {
+      clearTimeout(deadline);
       recoveryController.abort();
       if (activeRecoveryEpochRef.current === recoveryEpoch) {
         activeRecoveryEpochRef.current += 1;
       }
     };
-  }, [hydrated, gameId, router]);
+  }, [hydrated, gameId, router, restoreFailed]);
 
   // ===== Initial Load =====
   const lastInitializedGameIdRef = useRef<number | null>(null);
   const initializationEpochRef = useRef(0);
 
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || restoreFailed || useGameStore.getState().gameId !== gameId) return;
 
     if (gameId === lastInitializedGameIdRef.current) {
       return;
@@ -425,12 +427,24 @@ export function usePlayGame() {
       runTokenRef.current === initialRunToken &&
       useGameStore.getState().gameId === initializedGameId;
 
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     const doInit = async () => {
       try {
-        await useGameStore.getState().syncState({
-          gameId: initializedGameId,
-          signal: initializationController.signal,
-        });
+        const alreadyRestored = restoredActiveId.current === initializedGameId;
+        restoredActiveId.current = null;
+        if (!alreadyRestored) {
+          // Only bound the initial read. A story stream can legitimately take longer.
+          deadline = setTimeout(() => {
+            if (!isCurrentInitialization()) return;
+            initializationController.abort();
+            setFailedRestore({ gameId: initializedGameId });
+          }, RESTORE_TIMEOUT_MS);
+          await useGameStore.getState().syncState({
+            gameId: initializedGameId,
+            signal: initializationController.signal,
+          });
+          clearTimeout(deadline);
+        }
         if (!isCurrentInitialization()) return;
         const state = useGameStore.getState();
         const recoveredView = resolveRecoveredView({
@@ -479,34 +493,37 @@ export function usePlayGame() {
           await generateEvent();
         }
       } catch (err) {
-        if (isAbortError(err) || initializationController.signal.aborted) return;
+        clearTimeout(deadline);
         if (!isCurrentInitialization()) return;
         if (isNotFoundError(err)) {
           console.warn("[play] Stored game no longer exists, clearing session; retry recovery remains available");
           useGameStore.getState().resetGame();
+          setFailedRestore({ gameId: null });
           setProcessing(false);
           setTransport("failed");
           setPhase("error");
           return;
         }
-        console.error("[play] syncState failed:", err);
-        if (!isCurrentInitialization()) return;
-        await generateEvent();
+        console.error("[play] Failed to restore game:", err);
+        setFailedRestore({ gameId: initializedGameId });
       }
     };
 
     void doInit();
     return () => {
+      clearTimeout(deadline);
       if (abortRef.current === initializationController) {
         initializationController.abort();
         abortRef.current = null;
       }
       if (initializationEpochRef.current === initializationEpoch) {
+        lastInitializedGameIdRef.current = null;
         initializationEpochRef.current += 1;
       }
     };
   }, [
     hydrated,
+    restoreFailed,
     gameId,
     generateEvent,
     setStoryText,
@@ -749,6 +766,11 @@ export function usePlayGame() {
     currentRound,
 
     // Utilities
+    restoreFailed,
+    retryRestore: () => {
+      if (!gameId) redirectCheckedRef.current = false;
+      setFailedRestore(null);
+    },
     hydrated,
     router,
   };
