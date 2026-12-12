@@ -106,6 +106,22 @@ describe('usePlayGame', () => {
   });
 
   describe('Session Recovery', () => {
+    it.each([null, 13])('opens the explicit save before consulting local game %s or active game', async (gameId) => {
+      const previousUrl = window.location.href;
+      try {
+        window.history.replaceState(null, '', '/play?gameId=42');
+        useSessionStore.setState({ gameId });
+        storeSpy.spies.syncState.mockReturnValueOnce(deferred<void>().promise);
+        const { result } = renderHook(() => usePlayGame());
+        expect(result.current.gameId).toBe(42);
+        expect(storeSpy.spies.syncState).toHaveBeenCalledTimes(1);
+        expect(storeSpy.spies.syncState).toHaveBeenCalledWith(expect.objectContaining({ gameId: 42 }));
+        expect(global.fetch).not.toHaveBeenCalled();
+      } finally {
+        window.history.replaceState(null, '', previousUrl);
+      }
+    });
+
     it('times out a stalled active read, retries once and ignores the late old response', async () => {
       jest.useFakeTimers();
       const pending = deferred<Response>();
