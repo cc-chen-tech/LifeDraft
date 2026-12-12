@@ -1167,6 +1167,7 @@ async def get_round_scene_image(
     week: int,  # ★ 必需：周数，防止返回错误的图片
     stage: Optional[str] = None,  # ★ 可选：指定阶段 (event/result)
     retry: bool = False,  # 仅显式用户操作可清除终态失败并重试
+    lookup_only: bool = False,
     db: Session = Depends(get_session),
     user: Optional[User] = Depends(get_current_user_optional),
 ):
@@ -1177,7 +1178,9 @@ async def get_round_scene_image(
     - week: 必需，指定周数。防止返回其他周次的同轮次图片
     - stage: 可选，指定阶段 (event/result)。如果不指定，返回该轮次最新的插画
 
-    如果插画尚未生成，自动触发生成并返回 202 Accepted，前端可以轮询查询
+    - lookup_only: 历史回顾只查询已有插画，缺图返回 404
+
+    默认在缺图时自动触发生成并返回 202 Accepted，前端可以轮询查询
     """
     from src.database.models import Game, GameState, SceneImage
 
@@ -1228,6 +1231,10 @@ async def get_round_scene_image(
             "referenced_images": scene_image.referenced_images,
             "created_at": (scene_image.created_at.isoformat() if scene_image.created_at else None),
         }
+
+    # Historical reads have no current story input and must not start generation.
+    if lookup_only:
+        raise HTTPException(status_code=404, detail="该轮次暂无场景插画")
 
     event_stage = stage or "result"
     event_key = _get_event_key(game_id, week, round_number, event_stage)

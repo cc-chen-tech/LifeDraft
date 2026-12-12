@@ -171,6 +171,26 @@ class TestSceneImageSSEIntegration:
             _scene_image_latest.pop(key, None)
             _delete_game(game_id)
 
+    def test_history_lookup_never_generates_from_the_latest_story(self, monkeypatch):
+        from src.api.routers import images
+
+        game_id = 999983
+        starts = []
+        monkeypatch.setattr(
+            images, "_trigger_scene_generation_in_background", lambda **kw: starts.append(kw)
+        )
+        _create_game(game_id, initial_state={"current_event_data": {"story_text": "当前章节"}})
+        try:
+            with TestClient(app, headers=_auth_headers()) as client:
+                for stage in ("", "&stage=result"):
+                    response = client.get(
+                        f"/api/images/scene/{game_id}/1?week=2&lookup_only=true{stage}"
+                    )
+                    assert response.status_code == 404
+            assert starts == []
+        finally:
+            _delete_game(game_id)
+
     def test_scene_get_does_not_restart_cached_terminal_failure(self, monkeypatch):
         from src.api.routers import images
 

@@ -3,10 +3,15 @@
  * Tests the historical scene image display with all states
  */
 import React from "react";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { HistorySceneImage } from "@/components/game/HistorySceneImage";
+import { useSceneImageStore } from "@/stores/useSceneImageStore";
+import { useImageStore } from "@/stores/useImageStore";
+import { jsonResponse } from "@/__tests__/helpers/fetch";
 import { useGameStore } from "@/stores/useGameStore";
+
+jest.mock("@/lib/remote-log", () => ({ reportDiagnostic: jest.fn() }));
 
 describe("HistorySceneImage", () => {
   const baseProps = {
@@ -67,6 +72,41 @@ describe("HistorySceneImage", () => {
   });
 
   describe("Empty state (no image)", () => {
+    it("only blocks the rejected historical story and portrait, even after a current scene failure", async () => {
+      const originalFetch = global.fetch;
+      const images = useImageStore.getState();
+      images.setPlayerImages([{ image_id: 11, image_url: "/portrait.png" }]);
+      const store = useSceneImageStore.getState();
+      const rejection = (message: string) => jsonResponse({
+        detail: { code: "image_content_rejected", retryable: false, message },
+      }, 422);
+      global.fetch = jest.fn()
+        .mockResolvedValueOnce(rejection("当前章节审核失败"))
+        .mockResolvedValueOnce(rejection("历史章节审核失败"))
+        .mockResolvedValueOnce(rejection("当前章节再次审核失败"));
+      try {
+        await store.fetchRoundSceneImage(9, 0, 0, "result");
+        const view = render(<HistorySceneImage {...baseProps} gameId={9} />);
+        expect(screen.getByRole("button", { name: "生成场景插画" })).toBeEnabled();
+
+        await act(async () => {
+          await expect(store.generateHistorySceneImage({
+            gameId: 9, week: 0, round: 0, storyText: baseProps.storyText,
+            characterSettings: {}, playerName: "主角", enableSceneImage: true,
+          })).rejects.toMatchObject({ code: "image_content_rejected" });
+          await store.fetchRoundSceneImage(9, 0, 0, "result");
+        });
+        expect(screen.getByText("历史章节审核失败")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "生成场景插画" })).toBeNull();
+
+        view.rerender(<HistorySceneImage {...baseProps} gameId={9} storyText="改过的章节" />);
+        expect(screen.getByRole("button", { name: "生成场景插画" })).toBeEnabled();
+      } finally {
+        global.fetch = originalFetch;
+        act(() => store.clearImageCache());
+      }
+    });
+
     it("shows generate button when no scene image", () => {
       const { container } = render(<HistorySceneImage {...baseProps} />);
       expect(screen.getByText("该轮次暂无场景插画")).toBeInTheDocument();

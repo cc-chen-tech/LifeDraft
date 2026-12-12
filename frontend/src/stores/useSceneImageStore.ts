@@ -37,7 +37,12 @@ export function sceneKey(gameId: number, round: number, week: number, stage = 'r
   return `${gameId}-${round}-${week}-${stage}`;
 }
 
+export function historySceneKey(gameId: number, round: number, week: number, stage = 'result') {
+  return `history:${sceneKey(gameId, round, week, stage)}`;
+}
+
 interface SceneReviewFailure {
+  storyText?: string;
   message: string;
   referenceId: number | null;
 }
@@ -151,6 +156,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       key: string,
       referenceId: number | null,
       error: { code?: string; message?: string },
+      storyText?: string,
     ) {
       if (error?.code !== 'image_content_rejected') return false;
       // A delayed response for an old portrait must not replace a newer rejection.
@@ -160,6 +166,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       const failure = {
         message: error.message || '场景插画未通过内容审核，请调整场景描述或更换参考图后再生成。',
         referenceId,
+        storyText,
       };
       set(state => ({ reviewFailures: { ...state.reviewFailures, [key]: failure } }));
       return true;
@@ -567,19 +574,18 @@ export const useSceneImageStore = create<SceneImageState>()(
     fetchHistorySceneImage: async (gameId, week, round, stage) => {
       if (!gameId) return;
 
-      const referenceId = useImageStore.getState().selectedImageId;
       const requestId = ++latestHistoryImageRequestId;
       set({ isLoadingHistoryImage: true });
 
       try {
         const scene = stage
-          ? await api.images.getRoundSceneImageByStage(gameId, round, stage, week)
-          : await api.images.getRoundSceneImage(gameId, round, week);
+          ? await api.images.getRoundSceneImageByStage(gameId, round, stage, week, { lookupOnly: true })
+          : await api.images.getRoundSceneImage(gameId, round, week, { lookupOnly: true });
 
         if (requestId !== latestHistoryImageRequestId) return;
 
         if (scene && scene.scene_id) {
-          clearReviewFailure(sceneKey(gameId, round, week, stage));
+          clearReviewFailure(historySceneKey(gameId, round, week, stage));
           const sceneWithStage: RoundSceneImage = {
             scene_id: scene.scene_id,
             week: scene.week ?? week,
@@ -612,8 +618,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       } catch (err) {
         if (requestId !== latestHistoryImageRequestId) return;
 
-        const error = err as { status?: number; code?: string; message?: string };
-        recordReviewFailure(sceneKey(gameId, round, week, stage), referenceId, error);
+        const error = err as { status?: number };
         if (error.status !== 404) {
           console.error(`[fetchHistorySceneImage] Failed:`, err);
         }
@@ -669,12 +674,13 @@ export const useSceneImageStore = create<SceneImageState>()(
             : [...state.roundSceneImages, newScene],
           isGeneratingHistoryImage: false,
         }));
-        clearReviewFailure(sceneKey(gameId, round, week, stage));
+        clearReviewFailure(historySceneKey(gameId, round, week, stage));
         console.log(`[generateHistorySceneImage] Scene generated: scene_id=${result.scene_id}`);
       } catch (err) {
         console.error(`[generateHistorySceneImage] Failed:`, err);
         set({ isGeneratingHistoryImage: false });
-        if (recordReviewFailure(sceneKey(gameId, round, week, stage), playerImageId ?? null, err as Error)) throw err;
+        const key = historySceneKey(gameId, round, week, stage);
+        if (recordReviewFailure(key, playerImageId ?? null, err as Error, storyText)) throw err;
       }
     },
 

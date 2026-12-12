@@ -555,7 +555,9 @@ describe('useSceneImageStore', () => {
     useImageStore.getState().setSelectedImageIndex(1);
     finish(jsonResponse({ detail: { code: 'image_content_rejected', message: '调整参考图' } }, 422));
     await expect(request).rejects.toMatchObject({ code: 'image_content_rejected' });
-    expect(useSceneImageStore.getState().reviewFailures['9-2-0-result'].referenceId).toBe(11);
+    expect(useSceneImageStore.getState().reviewFailures['history:9-2-0-result']).toMatchObject({
+      referenceId: 11, storyText: '公园',
+    });
   });
 
   it('starts a separate read after switching portraits and ignores the older rejection', async () => {
@@ -596,7 +598,7 @@ describe('useSceneImageStore', () => {
 
       await useSceneImageStore.getState().fetchHistorySceneImage(1, 0, 1);
 
-      expect(global.fetch).toHaveBeenCalledWith('/api/images/scene/1/1?week=0', expect.objectContaining({ credentials: 'include' }));
+      expect(global.fetch).toHaveBeenCalledWith('/api/images/scene/1/1?week=0&lookup_only=true', expect.objectContaining({ credentials: 'include' }));
       
       const state = useSceneImageStore.getState();
       expect(state.historySceneImage?.scene_id).toBe(1);

@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils";
 import { FormField } from "@/components/story101";
 import type { SceneImageInfo } from "./RoundHistoryDrawer";
 import { useGameStore } from "@/stores/useGameStore";
-import { sceneKey, useSceneImageStore } from "@/stores/useSceneImageStore";
+import { historySceneKey, useSceneImageStore } from "@/stores/useSceneImageStore";
 import { useImageStore } from "@/stores/useImageStore";
 
 interface HistorySceneImageProps {
@@ -44,9 +44,11 @@ export function HistorySceneImage({
   const [retryCount, setRetryCount] = useState(0);
   const [imageError, setImageError] = useState(false);
 
-  const reviewFailure = useSceneImageStore(s => gameId ? s.reviewFailures[sceneKey(gameId, round, week)] : undefined);
+  const reviewFailure = useSceneImageStore(s => gameId ? s.reviewFailures[historySceneKey(gameId, round, week)] : undefined);
   const referenceId = useImageStore(s => s.selectedImageId);
-  const reviewMessage = reviewFailure?.referenceId === referenceId ? reviewFailure?.message : undefined;
+  const reviewMessage = reviewFailure?.referenceId === referenceId && reviewFailure.storyText === storyText
+    ? reviewFailure.message
+    : undefined;
   const enableSceneImage = useGameStore((s) => s.enableSceneImage);
   const clearImageCache = useGameStore((s) => s.clearImageCache);
 

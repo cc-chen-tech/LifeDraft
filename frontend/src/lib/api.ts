@@ -336,6 +336,34 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
   }
 }
 
+interface SceneReadOptions {
+  retry?: boolean;
+  lookupOnly?: boolean;
+}
+
+function fetchSceneImage(
+  gameId: number, roundNumber: number, week?: number, stage?: string, options?: SceneReadOptions,
+) {
+  const params = new URLSearchParams();
+  if (stage !== undefined) params.set('stage', stage);
+  if (week !== undefined) params.set('week', String(week));
+  if (options?.lookupOnly) params.set('lookup_only', 'true');
+  else if (options?.retry) params.set('retry', 'true');
+  const query = params.toString();
+  return fetchJson<{
+    scene_id: number;
+    week: number;
+    round_number: number;
+    story_date?: string;
+    day_index?: number;
+    stage: string;
+    image_url: string;
+    scene_description: string;
+    referenced_images?: number[];
+    created_at: string;
+  }>(`/images/scene/${gameId}/${roundNumber}${query ? `?${query}` : ''}`);
+}
+
 export const api = {
   plaza: {
     list: (q = '', offset = 0, limit = 20) => {
@@ -800,50 +828,11 @@ export const api = {
         body: JSON.stringify(data),
       }),
     getRoundSceneImage: (
-      gameId: number,
-      roundNumber: number,
-      week?: number,
-      options?: { retry?: boolean }
-    ) =>
-      fetchJson<{
-        scene_id: number;
-        week: number;
-        round_number: number;
-        story_date?: string;
-        day_index?: number;
-        stage: string;
-        image_url: string;
-        scene_description: string;
-        referenced_images?: number[];
-        created_at: string;
-      }>(
-        `/images/scene/${gameId}/${roundNumber}` +
-        `${week !== undefined ? `?week=${week}` : ''}` +
-        `${options?.retry ? `${week !== undefined ? '&' : '?'}retry=true` : ''}`
-      ),
+      gameId: number, roundNumber: number, week?: number, options?: SceneReadOptions,
+    ) => fetchSceneImage(gameId, roundNumber, week, undefined, options),
     getRoundSceneImageByStage: (
-      gameId: number,
-      roundNumber: number,
-      stage: string,
-      week?: number,
-      options?: { retry?: boolean }
-    ) =>
-      fetchJson<{
-        scene_id: number;
-        week: number;
-        round_number: number;
-        story_date?: string;
-        day_index?: number;
-        stage: string;
-        image_url: string;
-        scene_description: string;
-        referenced_images?: number[];
-        created_at: string;
-      }>(
-        `/images/scene/${gameId}/${roundNumber}?stage=${encodeURIComponent(stage)}` +
-        `${week !== undefined ? `&week=${week}` : ''}` +
-        `${options?.retry ? '&retry=true' : ''}`
-      ),
+      gameId: number, roundNumber: number, stage: string, week?: number, options?: SceneReadOptions,
+    ) => fetchSceneImage(gameId, roundNumber, week, stage, options),
     getAllRoundSceneImages: (gameId: number) =>
       fetchJson<{
         scenes: Array<{
