@@ -52,7 +52,11 @@ export function StoryVideoPanel({ gameId, eventId, revision }: StoryVideoPanelPr
           // Use request start time so a response crossing midnight cannot skip a day.
           const dayMs = 24 * 60 * 60 * 1000;
           const offsetMs = 8 * 60 * 60 * 1000;
-          quotaRefreshAt = (Math.floor((requestedAt + offsetMs) / dayMs) + 1) * dayMs - offsetMs;
+          const midnight = Math.floor((requestedAt + offsetMs) / dayMs) * dayMs - offsetMs;
+          // A slightly fast device may see yesterday's quota at midnight. Check once
+          // at 00:00:30 before waiting for the next day if the limit still applies.
+          const recheckAt = midnight + 30_000;
+          quotaRefreshAt = requestedAt < recheckAt ? recheckAt : midnight + dayMs;
           timer = setTimeout(() => void refresh(false), Math.max(0, quotaRefreshAt - Date.now()));
         }
       } catch {

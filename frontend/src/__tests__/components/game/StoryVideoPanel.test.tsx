@@ -55,6 +55,45 @@ describe("StoryVideoPanel Beijing daily quota", () => {
     expect(get).toHaveBeenCalledTimes(2);
   });
 
+  it("checks again once if a fast device clock reaches midnight before the server", async () => {
+    const serverReset = beforeMidnight.getTime() + 10_000;
+    get.mockImplementation(async () => (Date.now() - 1_000 < serverReset ? exhausted : available));
+    render(panel());
+    await settle();
+    await advance(10_000);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(button()).not.toBeInTheDocument();
+    await advance(29_999);
+    expect(get).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(button()).toBeEnabled();
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("keeps the limit if the new day's quota was already used and stops retrying", async () => {
+    get.mockResolvedValue(exhausted);
+    render(panel());
+    await settle();
+    await advance(10_000);
+    await advance(30_000);
+    expect(get).toHaveBeenCalledTimes(3);
+    await advance(12 * 60 * 60 * 1000);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(button()).not.toBeInTheDocument();
+  });
+
+  it("catches up when a suspended tab becomes visible without a window focus event", async () => {
+    get.mockResolvedValueOnce(exhausted).mockResolvedValueOnce(available);
+    render(panel());
+    await settle();
+    jest.setSystemTime(new Date("2026-12-13T16:01:00Z"));
+    await act(async () => { fireEvent(document, new Event("visibilitychange")); });
+    expect(button()).toBeEnabled();
+    await advance(10_000);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps a previously generated scene blocked after the quota resets", async () => {
     get.mockResolvedValueOnce(exhausted).mockResolvedValueOnce({ ...exhausted, daily_limit_reached: false });
     const view = render(panel("old-scene", 1));
