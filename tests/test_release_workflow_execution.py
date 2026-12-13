@@ -55,17 +55,24 @@ const github = {rest: {git: {
 
 
 @pytest.mark.parametrize(
-    "event,trigger,bypass,smoke,allowed",
+    "event,trigger,bypass,smoke,push_e2e,scheduled_e2e,allowed",
     [
-        ("workflow_run", "E2E Tests", False, None, True),
-        ("workflow_run", "Model Smoke", False, "success", True),
-        ("workflow_run", "Model Smoke", False, "failure", False),
-        ("workflow_dispatch", "", True, "failure", False),
-        ("workflow_dispatch", "", True, "success", True),
-        ("workflow_dispatch", "", True, None, False),
+        ("workflow_run", "E2E Tests", False, None, "success", None, True),
+        ("workflow_run", "Model Smoke", False, "success", "success", None, True),
+        ("workflow_run", "Model Smoke", False, "failure", "success", None, False),
+        ("workflow_dispatch", "", True, "failure", "success", None, False),
+        ("workflow_dispatch", "", True, "success", "success", None, True),
+        ("workflow_dispatch", "", True, None, "success", None, False),
+        ("workflow_run", "E2E Tests", False, None, "success", "in_progress", True),
+        ("workflow_run", "Model Smoke", False, "success", "success", "failure", True),
+        ("workflow_run", "Model Smoke", False, "success", "failure", "success", False),
+        ("workflow_run", "Model Smoke", False, "success", None, "success", False),
+        ("workflow_run", "Model Smoke", False, "success", "in_progress", "success", False),
     ],
 )
-def test_release_gate_requires_smoke_for_every_deployment(event, trigger, bypass, smoke, allowed):
+def test_release_gate_requires_smoke_for_every_deployment(
+    event, trigger, bypass, smoke, push_e2e, scheduled_e2e, allowed
+):
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
     script = workflow["jobs"]["verify-ci"]["steps"][1]["with"]["script"]
     script = script.replace("${{ github.event_name }}", event)
@@ -73,9 +80,22 @@ def test_release_gate_requires_smoke_for_every_deployment(event, trigger, bypass
     script = script.replace("${{ steps.resolve.outputs.deploy_sha }}", "candidate")
     names = [
         "Backend Tests", "Python Code Quality", "Frontend Build", "Frontend Code Quality",
-        "Frontend Tests", "Coverage Report", "CI", "Wiki Check", "E2E Tests",
+        "Frontend Tests", "Coverage Report", "CI", "Wiki Check",
     ]
-    runs = [{"name": name, "status": "completed", "conclusion": "success"} for name in names]
+    runs = [
+        {"name": name, "event": "push", "status": "completed", "conclusion": "success"}
+        for name in names
+    ]
+    # GitHub returns newer scheduled runs ahead of the push run for the same SHA.
+    for source, result in [("schedule", scheduled_e2e), ("push", push_e2e)]:
+        if result is not None:
+            pending = result == "in_progress"
+            runs.append({
+                "name": "E2E Tests",
+                "event": source,
+                "status": "in_progress" if pending else "completed",
+                "conclusion": None if pending else result,
+            })
     smoke_runs = [] if smoke is None else [
         {"name": "Model Smoke", "head_sha": "candidate", "status": "completed", "conclusion": smoke}
     ]
