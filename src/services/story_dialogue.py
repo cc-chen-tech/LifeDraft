@@ -16,6 +16,12 @@ QUOTE = re.compile(r'“[^“”]+”|「[^「」]+」|"[^"]+"')
 SPEECH = re.compile(
     r"(?:说|问|喊|叫|回答|答|道|开口|回应|嘀咕|提醒|打断|叹|笑|吼|低语|嘟囔|补充|反驳|解释|安慰|催促|应声|念叨|回了|骂|嚷|惊呼|招呼|接话|说了句|表示)"
 )
+# An action between two names can make the last name the object, even
+# when it immediately precedes a speech verb ("拉住你的手，低声说").
+OBJECT_PREFIX = re.compile(
+    r"(?:对|向|朝|问|告诉|跟|冲|望向|看向|看着|望着|盯着|看了|瞥了|望了|"
+    r"拉住|握住|抓住|牵着|抱住|拍了拍|指着|走到|转向|面对|拉着|握着)\s*$"
+)
 EXCLUDE = re.compile("心想|暗想|心里|写着|标着|所谓|名叫|称为|提到|印着|短信|屏幕|想起|纸条")
 EXTRAS = {
     "服务员": ("", "热情"),
@@ -57,9 +63,7 @@ def attribution(
             or (after and re.search("惊讶|诧异|看着|望着|摇头|点头", tail))
         ):
             continue
-        if fragment[: hit.start()].endswith(
-            ("对", "向", "看着", "望着", "朝", "问", "告诉", "跟", "冲")
-        ):
+        if OBJECT_PREFIX.search(fragment[: hit.start()]):
             continue
         return aliases[hit[0]]
     return None
@@ -186,8 +190,10 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
     for part in plan["groups"][index]:
         actor = plan["voices"].get(part["speaker"])
         voice = actor["voice"] if actor else narrator
+        pitch = actor.get("pitch", 0) if actor else 0
         if output and (
-            not re.search(r"\w", part["text"]) or (output[-1]["voice"] == voice and not actor)
+            not re.search(r"\w", part["text"])
+            or (output[-1]["voice"] == voice and output[-1]["pitch"] == pitch and not actor)
         ):
             output[-1]["text"] += part["text"]
             continue
@@ -200,6 +206,7 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
             dict(
                 text=part["text"],
                 voice=voice,
+                pitch=pitch,
                 emotion=emotion,
                 speed=round(max(0.5, min(2, speed * rate)), 3),
                 pause_after_ms=0,

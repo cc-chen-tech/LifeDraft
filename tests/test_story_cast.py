@@ -278,8 +278,10 @@ def test_real_mp3_cache_only_resynthesizes_changed_speaker(story, tmp_path):
         timeout=10,
     )
     calls = []
+    pitches = []
 
     def write_clip(payload, output_path, on_progress):
+        pitches.append(payload["voice_setting"]["pitch"])
         calls.append(payload["text"])
         output_path.write_bytes(source.read_bytes())
 
@@ -309,6 +311,15 @@ def test_real_mp3_cache_only_resynthesizes_changed_speaker(story, tmp_path):
     second = render(2)
     assert first.audio_url != second.audio_url
     assert calls == ["“你疯了吗？”"]
+    game = db.get(Game, gid)
+    game.initial_state = {**STATE, "characters": {"小雨": {"age": 7, "gender": "女"}}}
+    db.commit()
+    calls.clear()
+    pitches.clear()
+    twins = service.request_reading(uid, request(text="小雨说：“好。”小满说：“好。”", revision=2))
+    db.commit()
+    assert service.process_job(uid, twins.job_id).status == "ready"
+    assert sorted(p for t, p in zip(calls, pitches) if t == "“好。”") == [0, 2]
 
 
 def test_age_ranges_and_cross_chapter_stability():
@@ -335,3 +346,61 @@ def test_legacy_relationship_name_uses_age_from_text_then_keeps_voice():
     assert PROFILES[first["voices"][key]["voice"]].high == 12
     later = assign(people(state), ["小满问：“明天呢？”"], actors, NARRATOR)
     assert later["voices"][key] == first["voices"][key]
+
+
+@pytest.mark.parametrize(
+    "line,expected",
+    [
+        ("陈建国看了你一眼，低声说：“你想清楚了吗？”", "陈建国"),
+        ("苏晴拉住你的手，低声说：“别走。”", "苏晴"),
+        ("你拉住苏晴的手，问：“怎么了？”", "林远"),
+        ("陈建国回过头，你说：“我决定了。”", "林远"),
+    ],
+)
+def test_subject_before_action_is_speaker(line, expected):
+    plan = assign(people(STATE), [line], {}, NARRATOR)
+    key = plan["groups"][0][-1]["speaker"]
+    assert plan["voices"][key]["name"] == expected
+
+
+def test_switching_narrator_cannot_replace_a_saved_actor():
+    actors = {}
+
+    def cast(voice):
+        plan = assign(people(STATE), ["陈建国说：“好。”"], actors, voice)
+        return plan["voices"][plan["groups"][0][1]["speaker"]]
+
+    first = cast(NARRATOR)
+    assert cast(first["voice"])["voice"] == first["voice"]
+    assert cast(NARRATOR) == first
+
+
+def test_limited_child_pool_has_stable_distinct_delivery_and_preview(story, monkeypatch):
+    db, uid, gid, service, provider, request = story
+    game = db.get(Game, gid)
+    game.initial_state = {**STATE, "characters": {"小雨": {"age": 7, "gender": "女"}}}
+    db.commit()
+    text = "小满问：“走！”小雨答：“走！”"
+    job = service.request_reading(uid, request(text=text))
+    db.commit()
+    plan = db.get(VoiceReadingJob, job.job_id).context_json["cast_plan"]
+    lines = [c for c in clips(plan, 0, NARRATOR, 1, {}) if c["text"] == "“走！”"]
+    assert len(lines) == 2
+    assert {c["voice"] for c in lines} == {LABELS["萌萌女童"]}
+    assert len({c.get("pitch", 0) for c in lines}) == 2
+    assert service.process_job(uid, job.job_id).status == "ready"
+    assert len({key for line, _, key in provider.calls if line == "“走！”"}) == 2
+    monkeypatch.setattr("src.api.routers.voice_reading.get_service", lambda db: service)
+    samples = []
+    for actor in get_cast(gid, uid, db)["actors"]:
+        response = preview_voice(
+            VoicePreviewRequest(voice_id=actor["voice_id"], game_id=gid, actor_id=actor["id"]),
+            uid,
+            db,
+        )
+        samples.append(response.audio_url)
+        solo = service.request_reading(uid, request(text=actor["name"] + "说：“走！”"))
+        db.commit()
+        solo_plan = db.get(VoiceReadingJob, solo.job_id).context_json["cast_plan"]
+        assert solo_plan["voices"][actor["id"]] == plan["voices"][actor["id"]]
+    assert len(set(samples)) == 2

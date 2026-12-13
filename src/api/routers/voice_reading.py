@@ -30,6 +30,7 @@ from src.api.schemas import (
 )
 from src.services import story_cast
 from src.services.minimax_config import build_minimax_config
+from src.services.minimax_voice_catalog import canonical_voice_id
 from src.services.story_tts_provider import generated_voice_file_path
 from src.services.story_voice_reading import StoryVoiceReadingService, build_deterministic_wav
 from src.services.story_voice_repository import StoryVoiceReadingRepository
@@ -118,11 +119,15 @@ def preview_voice(
         if request.game_id is None:
             raise HTTPException(422, "缺少故事编号")
         _, row = story_cast.owned(db, user_id, request.game_id)
-        sample = row.actors.get(request.actor_id, {}).get("sample") if row else None
-        if not sample:
+        actor = row.actors.get(request.actor_id) if row else None
+        if not row or not actor or not actor.get("sample"):
             raise HTTPException(404, "角色不存在")
+        voice = canonical_voice_id(request.voice_id)
+        pitch = story_cast.voice_pitch(row.actors, request.actor_id, voice)
+        if voice == (actor.get("manual") or actor["voice"]):
+            pitch = actor.get("active_pitch", pitch)
         db.rollback()
-        result = service.preview_voice(request.voice_id, sample)
+        result = service.preview_voice(voice, actor["sample"], pitch=pitch)
     else:
         result = service.preview_voice(request.voice_id)
     # Preview bytes can be cached physically, but each listener gets an owned

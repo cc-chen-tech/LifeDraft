@@ -548,6 +548,7 @@ class MiniMaxTTSProvider:
                 emotion=scene_context.get("emotion"),
                 vocal_cue=scene_context.get("vocal_cue"),
             )
+            payload["voice_setting"]["pitch"] = int(scene_context.get("pitch", 0))
             descriptor, temporary_name = tempfile.mkstemp(
                 dir=self.config.voice_asset_dir,
                 prefix=f".{file_name}.",

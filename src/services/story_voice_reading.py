@@ -195,7 +195,9 @@ class StoryVoiceReadingService:
         self.repository.upsert_settings(user_id, canonical_voice, auto_read_enabled, selected_speed)
         return self.get_settings(user_id)
 
-    def preview_voice(self, voice_id: str, sample: Optional[str] = None) -> Dict[str, Any]:
+    def preview_voice(
+        self, voice_id: str, sample: Optional[str] = None, *, pitch: int = 0
+    ) -> Dict[str, Any]:
         """Generate/cache a short preview without creating a reading job."""
         if not is_story_voice_supported(voice_id):
             raise HTTPException(
@@ -222,7 +224,8 @@ class StoryVoiceReadingService:
             "source_type": "voice_preview",
             "game_id": 0,
             "text": text,
-            "text_hash": normalize_text_hash(text),
+            "text_hash": story_cast.fingerprint([text, pitch]) if pitch else normalize_text_hash(text),
+            "pitch": pitch,
             "paragraphs": [text],
         }
         synthesize_scene = getattr(provider, "synthesize_scene", None)

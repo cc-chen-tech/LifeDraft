@@ -325,10 +325,26 @@ def edit(db: Session, user_id: int, game_id: int, request: StoryCastUpdate) -> R
         if request.voice_id is not None and not is_story_voice_supported(request.voice_id):
             raise HTTPException(422, "音色不可用")
         a["manual"] = canonical_voice_id(request.voice_id) if request.voice_id else None
+        voice = a["manual"] or a["voice"]
+        a["active_pitch"] = voice_pitch(actors, request.actor_id, voice)
+        a.setdefault("pitches", {})[voice] = a["active_pitch"]
         row.actors = actors
     row.revision += 1
     save(db)
     return view(row)
+
+
+def voice_pitch(actors: Roster, key: str, voice: str) -> int:
+    """Keep the same variant for previews, solo appearances and ensemble scenes."""
+    claimed = set()
+    for other_key, actor in actors.items():
+        variants = actor.get("pitches", {})
+        if other_key == key:
+            if voice in variants:
+                return int(variants[voice])
+        elif voice in variants or voice in (actor.get("voice"), actor.get("manual")):
+            claimed.add(variants.get(voice, 0))
+    return next((pitch for pitch in (0, 2, -2, 1) if pitch not in claimed), 0)
 
 
 def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str) -> Record:
@@ -373,21 +389,30 @@ def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str)
         options.sort(key=lambda option: option in in_scene)
         # Keep the actor throughout a life stage, even at the edge of a
         # profile's estimated range. Carry over a fitting voice between stages.
+        if not options:
+            # The only suitable profile may already be the selected narrator.
+            options = candidates(p, used, "")
         auto = history.get(phase)
-        if auto not in PROFILES or auto == narrator:
+        if auto not in PROFILES:
             prior = previous.get("voice")
-            if phase == "unknown" and prior in PROFILES and prior != narrator:
+            if prior in options or (phase == "unknown" and prior in PROFILES):
                 auto = prior
             else:
-                auto = prior if prior in options else (options[0] if options else narrator)
-        if auto != narrator:
-            history[phase] = auto
+                auto = options[0] if options else narrator
+        history[phase] = auto
         voice = previous.get("manual") or auto
+        pitch = voice_pitch(actors, key, voice)
+        pitches = {**previous.get("pitches", {}), voice: pitch}
+        # A narrator change may temporarily overlap a saved role. Never overwrite
+        # the actor's original voice or its normal pitch to resolve that overlap.
+        if voice == narrator and not pitch:
+            pitch = -1
         in_scene.add(voice)
         used.add(voice)
         voices[key] = dict(
             name=p["name"],
             voice=voice,
+            pitch=pitch,
             pace=PROFILES[voice].pace if voice in PROFILES else 1.0,
         )
         if not key.startswith("extra:"):
@@ -397,6 +422,8 @@ def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str)
                 "age": p["age"] if p.get("known_age") else None,
                 "history": history,
                 "voice": auto,
+                "pitches": pitches,
+                "active_pitch": pitch,
                 "suggestions": list(dict.fromkeys([auto] + options))[:4],
             }
     plan = dict(groups=groups, voices=voices)
