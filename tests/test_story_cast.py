@@ -812,3 +812,16 @@ def test_direct_reply_uses_gender_only_when_both_participants_are_clear():
     )
     assert plan["voices"][plan["groups"][0][-1]["speaker"]]["name"] == "苏晴"
     assert not plan["groups"][1][-1]["speaker"]
+
+
+@pytest.mark.parametrize(
+    ("text", "emotions"),
+    [
+        ("“出门吗？”苏晴问。陈建国笑道：“走。”", ["calm", "happy"]),
+        ("“走吧。”苏晴笑着说。陈建国回答：“好。”", ["happy", "calm"]),
+    ],
+)
+def test_postposed_delivery_stops_at_the_next_sentence(text, emotions):
+    plan = assign(people(STATE), [text], {}, NARRATOR)
+    spoken = clips(plan, 0, NARRATOR, 1, {})
+    assert [p["emotion"] for p in spoken if p["voice"] != NARRATOR] == emotions

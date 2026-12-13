@@ -228,9 +228,11 @@ def split(paragraphs: list[str], roster: dict[str, Record]) -> list[list[Record]
                     age=age,
                     aliases=[role],
                 )
-            cue = before[-20:]
+            # Tags on either side can share a fragment. Never carry the next
+            # speaker's emotion backward, or the previous speaker's forward.
+            cue = re.split("[。！？；\n]", before)[-1][-20:]
             if speaker and not attribution(before, matcher, aliases) and after:
-                cue = after[:20]
+                cue = re.split("[。！？；\n]", after, 1)[0][:20]
             part = dict(text=m[0], speaker=speaker, quote=quote_id, cue=cue)
             # A short uninterrupted reading cue ties two lines to the same
             # speaker, even when the first line needs contextual resolution.
