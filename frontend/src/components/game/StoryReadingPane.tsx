@@ -9,9 +9,10 @@ interface Props {
   active: number;
   open: boolean;
   onListen: (index: number) => void;
+  onReadingEnd?: () => void;
 }
 
-export function StoryReadingPane({ id, paragraphs, active, open, onListen }: Props) {
+export function StoryReadingPane({ id, paragraphs, active, open, onListen, onReadingEnd }: Props) {
   const pane = useRef<HTMLElement>(null);
   const playing = useRef<HTMLButtonElement>(null);
   const selection = useRef<HTMLButtonElement>(null);
@@ -36,6 +37,11 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen }: Pro
   return <>
     <section ref={pane} id={id} hidden={!open} aria-label="故事正文" className="reader-passages" tabIndex={0}
       onWheel={() => setBrowsing(true)} onTouchMove={() => setBrowsing(true)}
+      onScrollEnd={({ currentTarget }) => {
+        if (!browsing || selected !== null || !onReadingEnd) return;
+        const { scrollTop, scrollHeight, clientHeight } = currentTarget;
+        if (scrollTop > 0 && scrollHeight - clientHeight - scrollTop <= 1) onReadingEnd();
+      }}
       onPointerDown={event => { if (event.target === pane.current) setBrowsing(true); }}
       onKeyDown={event => {
         if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", "Tab", " "].includes(event.key)) setBrowsing(true);
