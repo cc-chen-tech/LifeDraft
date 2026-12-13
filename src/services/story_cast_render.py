@@ -23,7 +23,7 @@ def render_plan(context: Record, narrator: str, speed: float) -> tuple[list[list
         cast["resolved"] = True
     entries = context["narration_plan"]["segments"]
     scenes = [clips(cast, i, narrator, speed, entry) for i, entry in enumerate(entries)]
-    return scenes, fingerprint(["cast-chapter-v1", scenes])
+    return scenes, fingerprint(["cast-chapter-v2", scenes])
 
 
 def render_scene(
@@ -52,5 +52,7 @@ def render_scene(
         paths.append(audio.storage_path)
     if len(paths) == 1:
         return audio
-    audio = provider.assemble_scenes(paths, context, narrator, speed, on_progress=commit)
+    audio = provider.assemble_scenes(
+        paths, {**context, "cast_join": True}, narrator, speed, on_progress=commit
+    )
     return audio

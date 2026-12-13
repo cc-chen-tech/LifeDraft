@@ -321,17 +321,20 @@ def resolve_unknown(plan: Record, client: Any = None) -> None:
         return
 
 
-def delivery(cue: str, line: str) -> tuple[str, float]:
-    for pattern, emotion, pace in [
-        ("愤怒|生气|怒吼|吼道|怒道|疯了", "angry", 1.06),
-        ("悲伤|哭|哽咽|难过|失望|叹气|低声", "sad", 0.91),
-        ("开心|高兴|笑|太好了|欣慰", "happy", 1.03),
-        ("惊讶|惊呼|震惊|居然|怎么会", "surprised", 1.04),
-        ("害怕|发抖|恐惧", "fearful", 0.96),
-    ]:
-        if re.search(pattern, cue + line):
-            return emotion, pace
-    return "calm", 1.0
+def delivery(cue: str) -> Optional[str]:
+    """Let the voice read ordinary dialogue without a forced acting preset."""
+    # Mentioning fear or anger is not a direction to sound afraid or angry.
+    # Only explicit, emphatic speech tags warrant an emotion override.
+    for pattern, emotion in (
+        ("怒吼|愤怒地喊|气愤地吼", "angry"),
+        ("哭喊|哽咽着说|泣不成声", "sad"),
+        ("开怀大笑|欢呼道|兴奋地喊", "happy"),
+        ("惊呼道|震惊地问", "surprised"),
+        ("惊恐地喊|吓得尖叫", "fearful"),
+    ):
+        if re.search(pattern, cue):
+            return emotion
+    return None
 
 
 def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) -> list[Record]:
@@ -353,8 +356,8 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
             output[-1]["text"] += part["text"]
             continue
         if actor:
-            emotion, rate = delivery(part.get("cue", ""), part["text"])
-            rate *= actor["pace"]
+            emotion = delivery(part.get("cue", ""))
+            rate = min(1.03, max(0.97, actor["pace"]))
         else:
             emotion, rate = entry.get("emotion", "calm"), 1.0
         output.append(
@@ -371,6 +374,4 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
     for i, clip in enumerate(output):
         if i == len(output) - 1:
             clip["pause_after_ms"] = entry.get("pause_after_ms", 0)
-        elif clip["text"].rstrip().endswith(("。”", "！”", "？”", "」")):
-            clip["pause_after_ms"] = 100
     return output

@@ -55,10 +55,11 @@ PROFILES = {
         "精英青年音色": Profile("男", 22, 35, "冷静 果断", "低沉"),
         "柔和少女": Profile("女", 18, 28, "温柔 敏感", "柔和"),
         "温柔学姐": Profile("女", 19, 32, "温柔 内敛", "温润", 0.98),
+        "淡雅学姐": Profile("女", 21, 35, "文静 淡雅 从容", "柔和"),
         "温暖闺蜜": Profile("女", 21, 35, "热情 开朗", "明快"),
         "御姐音色": Profile("女", 23, 38, "冷静 理性", "清亮"),
-        "沉稳高管": Profile("男", 35, 65, "沉稳 强势 威严 严肃", "低沉", 0.95),
-        "温润男声": Profile("男", 29, 64, "温和 儒雅 亲切", "温润", 0.98),
+        "沉稳高管": Profile("男", 35, 120, "沉稳 强势 威严 严肃", "低沉", 0.95),
+        "温润男声": Profile("男", 29, 120, "温和 儒雅 亲切", "温润", 0.98),
         "电台男主播": Profile("男", 32, 65, "从容 克制", "浑厚", 0.97),
         "播报男声": Profile("男", 35, 64, "严谨 理性", "清亮"),
         "成熟女性音色": Profile("女", 30, 60, "成熟 冷静", "温润"),
@@ -92,17 +93,87 @@ def stage(age: Optional[int]) -> str:
     )
 
 
+# Keep performance-heavy voices available for manual selection. A birthday
+# alone should never turn a grandfather into a comedian or a witness into a host.
+SPECIALTY = {
+    LABELS["播报男声"]: "播音员|播报员",
+    LABELS["新闻女声"]: "新闻主播|播音员|播报员",
+    LABELS["电台男主播"]: "电台主播|主持人",
+    LABELS["搞笑大爷"]: "幽默|风趣|诙谐|滑稽|喜剧演员|相声演员",
+    LABELS["热心大婶"]: "爽朗|热心|大嗓门",
+    LABELS["温暖闺蜜"]: "闺蜜|开朗|热情",
+}
+
+# These are tie-breakers, not overrides of an individual's own description.
+ROLE_HINTS = (
+    ("外公|外婆|爷爷|奶奶|父亲|母亲|老师|师傅", "温和 亲切 温柔 慈祥"),
+    ("将军|统领|舰长|管家|长老|山君|校长|尚宫", "沉稳 威严 从容 成熟"),
+    ("法官|律师|警官|侦探|医生|研究员|工程师", "理性 冷静 沉稳"),
+)
+STYLE_HINTS = {
+    **dict.fromkeys(
+        ("childrens_literature", "folktale_fairytale", "chinese_domestic_realism"),
+        "亲切 温柔 温和",
+    ),
+    **dict.fromkeys(
+        (
+            "chinese_classic_saga",
+            "chinese_mythic_journey",
+            "historical_romance",
+            "western_epic_fantasy",
+            "norse_saga",
+            "indian_epic_myth",
+            "african_oral_epic",
+        ),
+        "沉稳 威严 从容 内敛",
+    ),
+    **dict.fromkeys(
+        (
+            "courtroom_drama",
+            "police_procedural",
+            "hardboiled_detective",
+            "scifi_space_opera",
+            "cyberpunk",
+            "classic_whodunit",
+        ),
+        "冷静 理性 沉稳",
+    ),
+    **dict.fromkeys(
+        (
+            "gothic_horror",
+            "gothic_romance",
+            "psychological_suspense",
+            "chinese_wuxia",
+            "japanese_monogatari",
+            "minimalist_fiction",
+        ),
+        "内敛 从容 沉稳 文静",
+    ),
+}
+
+
 def candidates(person: Record, used: set[str], narrator: str) -> list[str]:
     age = person["age"]
+    description = person["description"]
+    identity = str(person.get("identity_label") or person.get("name") or "")
+    role = " ".join(hint for pattern, hint in ROLE_HINTS if re.search(pattern, identity))
+    style = STYLE_HINTS.get(person.get("style", ""), "")
+    # Prefer a conversational adult over a commanding one when little is known.
+    if not role and not style and age is not None and age >= 35:
+        style = "温和 温润 亲切 成熟"
 
-    def score(pair: tuple[str, Profile]) -> tuple[bool, int, bool, float, str]:
+    def score(pair: tuple[str, Profile]) -> tuple[int, bool, bool, bool, bool, float, str]:
         voice, profile = pair
-        traits = sum(1 for t in profile.traits.split() if t in person["description"])
-        center = (profile.low + min(80, profile.high)) / 2
+        traits = profile.traits.split()
+        # A relevant specialty needs positive evidence and wins over generic traits.
+        direct = sum(t in description for t in traits) + 2 * (voice in SPECIALTY)
+        center = (profile.low + min(65, profile.high)) / 2
         return (
+            -direct,
+            profile.pitch not in description,
+            not any(t in role for t in traits),
+            not any(t in style for t in traits),
             voice in used,
-            -traits,
-            profile.pitch not in person["description"],
             abs((age if age is not None else 32) - center),
             voice,
         )
@@ -111,8 +182,9 @@ def candidates(person: Record, used: set[str], narrator: str) -> list[str]:
         (v, p)
         for v, p in PROFILES.items()
         if (not person["gender"] or p.gender == person["gender"])
-        and (p.low <= age <= p.high if age is not None else p.low >= 18 and p.high < 70)
+        and (p.low <= age <= p.high if age is not None else 18 <= p.low < 60)
         and v != narrator
+        and (v not in SPECIALTY or re.search(SPECIALTY[v], identity + " " + description))
     ]
     return [v for v, _ in sorted(eligible, key=score)]
 
@@ -166,6 +238,9 @@ def people(state: Record, years: int = 0) -> Roster:
         gender=settings.get("gender"),
         age=settings.get("age") if settings.get("age") is not None else state.get("age"),
         personality_traits=settings.get("traits"),
+        occupation=settings.get("occupation") or settings.get("profession"),
+        temperament=settings.get("temperament"),
+        personality=settings.get("personality"),
         aliases=["你", "主角"],
     )
     result: Roster = {}
@@ -268,6 +343,8 @@ def people(state: Record, years: int = 0) -> Roster:
             age=min(120, age + years) if age is not None else None,
             known_age=known_age,
             description=desc,
+            identity_label=" ".join([*labels, str(row.get("occupation") or "")]),
+            style=str(state.get("narrative_style_id") or state.get("narrative_style") or ""),
         )
     return result
 
@@ -477,6 +554,8 @@ def prepare(
     data = {**initial, **state}
     if initial.get("age") is not None:
         data["age"] = initial["age"]
+    if game.narrative_style_id:
+        data["narrative_style_id"] = game.narrative_style_id
     roster = people(data, years)
     actors = deepcopy(row.actors)
     # Autosaves are pruned. Keep a minimal first-seen identity so later

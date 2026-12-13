@@ -672,21 +672,13 @@ class MiniMaxTTSProvider:
                 ffmpeg_binary = shutil.which("ffmpeg")
                 if ffmpeg_binary is None:
                     raise FileNotFoundError("ffmpeg is required to assemble scene audio")
+                # Limit concurrently open decoders for unusual, very dense paragraphs.
+                if context.get("cast_join") and 1 < len(scene_paths) <= 32:
+                    inputs = _cast_join_args(scene_paths)
+                else:
+                    inputs = ["-f", "concat", "-safe", "0", "-i", str(list_path), "-c", "copy"]
                 _run_ffmpeg(
-                    [
-                        ffmpeg_binary,
-                        "-nostdin",
-                        "-y",
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        str(list_path),
-                        "-c",
-                        "copy",
-                        str(temporary_path),
-                    ],
+                    [ffmpeg_binary, "-nostdin", "-y", *inputs, str(temporary_path)],
                     timeout_seconds=self.config.request_timeout_seconds,
                     on_progress=on_progress,
                 )
@@ -702,12 +694,15 @@ class MiniMaxTTSProvider:
                 list_path.unlink(missing_ok=True)
         duration_ms = _validated_audio_duration_ms(output_path, "mp3")
         cues: list[ParagraphCue] = []
-        cursor = 0
-        for index, path in enumerate(scene_paths):
-            _report_progress(on_progress)
-            scene_duration = _validated_audio_duration_ms(path, "mp3")
-            cues.append(ParagraphCue(index, cursor, cursor + scene_duration))
-            cursor += scene_duration
+        if context.get("cast_join"):
+            cues.append(ParagraphCue(0, 0, duration_ms))
+        else:
+            cursor = 0
+            for index, path in enumerate(scene_paths):
+                _report_progress(on_progress)
+                scene_duration = _validated_audio_duration_ms(path, "mp3")
+                cues.append(ParagraphCue(index, cursor, cursor + scene_duration))
+                cursor += scene_duration
         _report_progress(on_progress)
         return GeneratedSpeech(
             storage_path=f"/api/voice-reading/audio/{file_name}",
@@ -807,6 +802,24 @@ def _validated_audio_duration_ms(audio_path: Path, extension: str) -> int:
     except Exception as error:
         raise RuntimeError("MiniMax TTS generated invalid audio") from error
     return max(1, int(round(float(duration_seconds) * 1000)))
+
+
+def _cast_join_args(paths: list[Path]) -> list[str]:
+    """Trim only facing edges. Preserve breaths, inner pauses and paragraph timing."""
+    trim = "silenceremove=start_periods=1:start_threshold=-55dB:start_silence=0.16:detection=peak"
+    filters = []
+    inputs = []
+    for i, path in enumerate(paths):
+        inputs.extend(["-i", str(path)])
+        effects = []
+        if i:
+            effects.append(trim)
+        if i < len(paths) - 1:
+            effects.extend(["areverse", trim, "areverse"])
+        filters.append(f"[{i}:a]{','.join(effects)},asetpts=PTS-STARTPTS[line{i}]")
+    tracks = "".join(f"[line{i}]" for i in range(len(paths)))
+    filters.append(f"{tracks}concat=n={len(paths)}:v=0:a=1[joined]")
+    return [*inputs, "-filter_complex", ";".join(filters), "-map", "[joined]", "-b:a", "128k"]
 
 
 def _run_ffmpeg(

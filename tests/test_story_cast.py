@@ -60,7 +60,7 @@ def test_split_and_aliases_and_safe_unknown():
     output = clips(cast, 0, NARRATOR, 1, {})
     assert "".join(p["text"] for p in output) == text
     assert output[-1]["voice"] == NARRATOR
-    assert output[3]["emotion"] == "happy"
+    assert output[3]["emotion"] is None
 
 
 @pytest.mark.parametrize(
@@ -817,11 +817,121 @@ def test_direct_reply_uses_gender_only_when_both_participants_are_clear():
 @pytest.mark.parametrize(
     ("text", "emotions"),
     [
-        ("“出门吗？”苏晴问。陈建国笑道：“走。”", ["calm", "happy"]),
-        ("“走吧。”苏晴笑着说。陈建国回答：“好。”", ["happy", "calm"]),
+        ("“出门吗？”苏晴问。陈建国欢呼道：“走。”", [None, "happy"]),
+        ("“走吧。”苏晴兴奋地喊。陈建国回答：“好。”", ["happy", None]),
     ],
 )
 def test_postposed_delivery_stops_at_the_next_sentence(text, emotions):
     plan = assign(people(STATE), [text], {}, NARRATOR)
     spoken = clips(plan, 0, NARRATOR, 1, {})
     assert [p["emotion"] for p in spoken if p["voice"] != NARRATOR] == emotions
+
+
+def test_senior_cast_respects_identity_instead_of_defaulting_to_comedy():
+    def choose(name, **data):
+        state = {"characters": {name: dict(gender="男", age=69, **data)}}
+        plan = assign(people(state), [f"{name}说：“明天见。”"], {}, NARRATOR)
+        return next(a["voice"] for a in plan["voices"].values() if a["name"] == name)
+
+    assert choose("外公") == LABELS["温润男声"]
+    assert choose("管家") == LABELS["沉稳高管"]
+    assert choose("周伯", personality="幽默风趣") == LABELS["搞笑大爷"]
+    assert choose("老校长", personality="温和亲切") == LABELS["温润男声"]
+
+
+def test_cast_uses_style_as_a_hint_and_keeps_existing_and_manual_choices():
+    def choose(style, actors, **settings):
+        state = dict(
+            player_name="江明",
+            character_settings=dict(gender="男", age=48, **settings),
+            narrative_style_id=style,
+        )
+        return assign(people(state), ["江明问：“到了吗？”"], actors, NARRATOR)["voices"]["hero"]
+
+    cast = {}
+    general = choose("chinese_classic_saga", cast)
+    assert general["voice"] == LABELS["沉稳高管"]
+    assert choose("childrens_literature", {})["voice"] == LABELS["温润男声"]
+    assert choose("childrens_literature", cast) == general
+    assert choose("childrens_literature", {}, occupation="舰长") == general
+    assert (
+        choose("chinese_classic_saga", {}, traits=["温和", "亲切"])["voice"] == LABELS["温润男声"]
+    )
+    cast["hero"]["manual"] = LABELS["电台男主播"]
+    assert choose("chinese_classic_saga", cast)["voice"] == LABELS["电台男主播"]
+
+
+def test_offstage_actor_cannot_force_a_bad_cast_or_a_broadcast_voice():
+    state = {"characters": {"林叔": dict(age=48, gender="男", personality="温和亲切")}}
+    actors = {"absent": {"voice": LABELS["温润男声"]}}
+    plan = assign(people(state), ["林叔说：“好。”"], actors, NARRATOR)
+    actor = plan["voices"][plan["groups"][0][-1]["speaker"]]
+    assert actor["voice"] == LABELS["温润男声"]
+    assert actor["pitch"] != 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "苏晴低声说：“别怕，我在。”",
+        "苏晴笑着问：“你怎么会在这里？”",
+        "苏晴问：“生气了？我没有不开心。”",
+        "苏晴冷笑道：“你真幽默。”",
+    ],
+)
+def test_conversational_delivery_does_not_force_a_mood_from_keywords(text):
+    plan = assign(people(STATE), [text], {}, NARRATOR)
+    line = clips(plan, 0, NARRATOR, 1, {})[-1]
+    assert line["emotion"] is None
+    assert 0.97 <= line["speed"] <= 1.03
+
+
+def test_broadcast_voices_are_not_generic_dialogue_defaults():
+    from src.services.story_cast import candidates
+
+    for age in (34, 49, 62, 81):
+        p = dict(age=age, name="林川", gender="男", description="")
+        options = candidates(p, set(), NARRATOR)
+        assert options
+        assert not set(options) & {LABELS[n] for n in ("播报男声", "电台男主播", "搞笑大爷")}
+
+
+def test_cast_join_trims_only_the_silence_between_speakers(tmp_path):
+    import shutil
+    import subprocess
+
+    from src.services.minimax_config import MiniMaxConfig
+    from src.services.minimax_story_tts_provider import MiniMaxTTSProvider
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("requires ffmpeg")
+    provider = MiniMaxTTSProvider(
+        config=MiniMaxConfig.from_env(env={"MINIMAX_API_KEY": "test"}, voice_asset_dir=tmp_path)
+    )
+    # 400ms silence at both edges and a 400ms pause between the two tones.
+    source = tmp_path / "line.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc='if(between(t,0.4,0.6)+between(t,1,1.2),0.2*sin(440*2*PI*t),0)':s=32000:d=1.6",
+            str(source),
+        ],
+        check=True,
+        timeout=10,
+    )
+    paths = [source.name, source.name]
+    joined = provider.assemble_scenes(
+        paths, dict(text_hash="paragraph", cast_join=True), NARRATOR, 1
+    )
+    assert 2600 <= joined.duration_ms <= 2900
+    assert len(joined.paragraph_cues) == 1
+    assert joined.paragraph_cues[0].end_ms == joined.duration_ms
+    chapter = provider.assemble_scenes(paths, dict(text_hash="chapter"), NARRATOR, 1)
+    assert chapter.duration_ms >= 3200
+    assert len(chapter.paragraph_cues) == 2
