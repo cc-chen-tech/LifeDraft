@@ -534,7 +534,7 @@ def publish_samples(db: Session, context: Record) -> None:
         str(p["quote"]): p["speaker"]
         for group in plan["groups"]
         for p in group
-        if "quote" in p and p["speaker"] in plan["voices"]
+        if "quote" in p and (p["speaker"] == "narrator" or p["speaker"] in plan["voices"])
     }
     if actors != row.actors or choices != row.dialogue[key]:
         db.query(StoryCast).filter_by(

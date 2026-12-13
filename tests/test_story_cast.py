@@ -658,3 +658,45 @@ def test_same_speaker_reading_aloud_continues_after_ai_attribution():
     )
     resolve_unknown(plan, SimpleNamespace(call=lambda **kw: '{"0":"' + su + '","1":"hero"}'))
     assert [p["speaker"] for p in plan["groups"][0] if "quote" in p] == [su, su]
+
+
+def test_resolver_can_decline_an_unlisted_speaker_and_keep_narration(story, monkeypatch):
+    import json
+    import src.services.story_cast_render as renderer
+
+    calls = []
+
+    def classify(**kw):
+        names = json.loads(kw["user_prompt"])["人物"]
+        calls.append(names)
+        return '{"0":"narrator"}'
+
+    db, uid, gid, service, _, request = story
+    monkeypatch.setattr(
+        renderer,
+        "resolve_unknown",
+        lambda plan: resolve_unknown(plan, SimpleNamespace(call=classify)),
+    )
+    for rate in (1.0, 1.25):
+        req = request(text="雾中响起一个陌生的声音：“慢着。”")
+        req.speed = rate
+        job = service.request_reading(uid, req)
+        db.commit()
+        assert service.process_job(uid, job.job_id).status == "ready"
+        plan = db.get(VoiceReadingJob, job.job_id).context_json["cast_plan"]
+        assert plan["groups"][0][-1]["speaker"] == "narrator"
+    assert len(calls) == 1 and "narrator" in calls[0]
+    assert get_cast(gid, uid, db)["actors"] == []
+
+
+def test_older_temporary_role_does_not_displace_a_known_actor():
+    text = "老师傅问：“有人吗？”"
+    plan = assign(people(STATE), [text], {}, NARRATOR)
+    speaker = plan["groups"][0][-1]["speaker"]
+    assert speaker == "extra:老师傅"
+    profile = PROFILES[plan["voices"][speaker]["voice"]]
+    assert profile.low <= 55 <= profile.high
+    saved = {**STATE, "characters": {"老吴": {"aliases": ["老师傅"], "age": 58, "gender": "男"}}}
+    plan = assign(people(saved), [text], {}, NARRATOR)
+    key = plan["groups"][0][-1]["speaker"]
+    assert plan["voices"][key]["name"] == "老吴"

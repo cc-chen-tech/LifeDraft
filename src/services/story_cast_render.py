@@ -16,7 +16,7 @@ def render_plan(context: Record, narrator: str, speed: float) -> tuple[list[list
         for group in cast["groups"]:
             for part in group:
                 speaker = choices.get(str(part.get("quote")))
-                if not part["speaker"] and speaker in cast["voices"]:
+                if not part["speaker"] and (speaker == "narrator" or speaker in cast["voices"]):
                     part["speaker"] = speaker
         if any(not part["speaker"] for group in cast["groups"] for part in group):
             resolve_unknown(cast)
