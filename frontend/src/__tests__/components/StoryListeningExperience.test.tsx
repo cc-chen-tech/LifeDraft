@@ -200,6 +200,27 @@ describe("StoryListeningExperience", () => {
     expect(screen.queryByText("浏览器语音")).not.toBeInTheDocument();
   });
 
+  it("opens choices after manual playback and preserves completed progress when choosing", async () => {
+    voiceApi.getSettings.mockResolvedValueOnce({
+      ...(await voiceApi.getSettings()),
+      auto_read_enabled: false,
+    });
+    const { onSelectChoice } = renderExperience();
+    const audio = await waitFor(() => {
+      expect(document.querySelector("audio")).not.toBeNull();
+      return document.querySelector("audio")!;
+    });
+    fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+    fireEvent.playing(audio);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.ended(audio);
+    const choices = screen.getByRole("dialog", { name: "你的选择" });
+    expect(within(choices).getByRole("button", { name: "关闭选项" })).toHaveFocus();
+    fireEvent.click(within(choices).getByRole("button", { name: /留在原地/ }));
+    expect(onSelectChoice).toHaveBeenCalledWith(1);
+    expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ completed: true }));
+  });
+
   it("notifies the history reader once when an automatically-read chapter finishes", async () => {
     const onChapterComplete = jest.fn();
     renderExperience(jest.fn(), {
@@ -223,6 +244,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.ended(audio);
 
     expect(onChapterComplete).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("retries completed history progress after automatic chapter navigation unmounts the listener", async () => {
@@ -949,6 +971,7 @@ describe("StoryListeningExperience", () => {
       expect(speechSynthesis.speak).toHaveBeenCalledTimes(2);
       act(() => spoken[1].onend?.());
       expect(onChapterComplete).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("dialog", { name: "你的选择" })).toBeVisible();
     } finally {
       if (previousSynthesis === undefined) delete (window as Window & { speechSynthesis?: unknown }).speechSynthesis;
       else Object.defineProperty(window, "speechSynthesis", { configurable: true, value: previousSynthesis });
@@ -997,6 +1020,7 @@ describe("StoryListeningExperience", () => {
     const first = await waitFor(() => { expect(document.querySelector("audio")).not.toBeNull(); return document.querySelector("audio")!; });
     fireEvent.ended(first);
     expect(screen.getByText("准备中")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
     await act(async () => next.resolve({ job_id: 19, status: "ready", segments: [{ ...segments[0], audio_url: "/first.mp3" }, { ...segments[1], audio_url: "/second.mp3" }] } as never));
     const second = document.querySelector("audio")!;
     expect(second).toHaveAttribute("src", "/second.mp3");
@@ -1006,6 +1030,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.timeUpdate(second);
     expect(screen.getByText("第 2 段")).toBeInTheDocument();
     fireEvent.ended(second);
+    expect(screen.getByRole("dialog", { name: "你的选择" })).toBeVisible();
     expect(screen.getByText("已就绪")).toBeInTheDocument();
     await waitFor(() => expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ paragraph_index: 1, completed: true })));
   });
@@ -1101,6 +1126,7 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByRole("slider")).toHaveValue("6000");
     fireEvent.ended(chapter);
     expect(screen.getByText("已就绪")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "关闭选项" }));
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
     expect(document.querySelector("audio")).toHaveAttribute("src", "/first.mp3");
   });
@@ -1111,6 +1137,7 @@ describe("StoryListeningExperience", () => {
     const first = await waitFor(() => { expect(document.querySelector("audio")).not.toBeNull(); return document.querySelector("audio")!; });
     fireEvent.ended(first);
     fireEvent.ended(document.querySelector("audio")!);
+    fireEvent.click(screen.getByRole("button", { name: "关闭选项" }));
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
     expect(document.querySelector("audio")).toHaveAttribute("src", "/first.mp3");
     expect(screen.getByText("第 1 段")).toBeInTheDocument();
@@ -1682,6 +1709,9 @@ describe("StoryListeningExperience", () => {
     Object.defineProperty(audio, "currentTime", { configurable: true, writable: true, value: 9 });
 
     fireEvent.ended(audio);
+    fireEvent.click(screen.getByRole("button", { name: "关闭选项" }));
+    fireEvent.ended(audio);
+    expect(screen.queryByRole("dialog")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
 
     expect(audio.currentTime).toBe(0);

@@ -66,6 +66,9 @@ async function stubHighQualityNarration(page: Page): Promise<void> {
 
 test('daily choice settles once and automatically opens the next calendar day', async ({ page }) => {
   const gameId = 880001;
+  await page.route(`**/api/story-video/${gameId}`, (route) =>
+    route.fulfill({ json: { member: false, enabled: false } }),
+  );
   const playableAudio = createPlayableWav();
   let dayIndex = 0;
   let currentEvent: Record<string, unknown> | null = {
@@ -75,7 +78,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
     event_description: '林舟把追索失落往事的愿望，压进无名信带来的迟疑里。\n\n雨后的书铺里，他发现了一封没有署名的信，窗外的雨声渐渐停了。',
     options: [
       { text: '拆开信封', effects: { knowledge: 2 } },
-      { text: '先询问掌柜', effects: { mood: 1 } },
+      { text: '先询问掌柜', likely_choice: true, effects: { mood: 1 } },
     ],
   };
   let choiceCalls = 0;
@@ -211,7 +214,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   );
   await page.route('**/api/voice-reading/progress**', async (route) => {
     if (route.request().method() === 'GET') {
-      await route.fulfill({ status: 404, contentType: 'application/json', body: '{}' });
+      await route.fulfill({ json: { paragraph_index: 0, position_ms: 0, completed: false } });
       return;
     }
     await route.fulfill({
@@ -294,9 +297,20 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(collapse).toHaveAttribute('aria-expanded', 'true');
   await story.getByRole('button', { name: '雨后的书铺里，他发现了一封没有署名的信，窗外的雨声渐渐停了。' }).click();
   await page.getByRole('button', { name: '从第 2 段开始朗读' }).click();
+  const choices = page.getByRole('dialog', { name: '你的选择' });
+  await expect(choices).toHaveCount(0);
+  await page.locator('audio[data-active="true"]').dispatchEvent('ended');
+  await expect(choices.getByRole('button', { name: /拆开信封/ })).toBeInViewport({ ratio: 1 });
+  await expect(choices.getByRole('button', { name: /推荐.*先询问掌柜/ })).toBeInViewport({ ratio: 1 });
+  const choiceScreenshot = test.info().outputPath('chapter-choices.png');
+  await page.screenshot({ path: choiceScreenshot });
+  await test.info().attach('chapter-choices', { path: choiceScreenshot, contentType: 'image/png' });
+  await choices.getByRole('button', { name: '关闭选项' }).click();
+  await expect(choices).toHaveCount(0);
+  await page.getByRole('button', { name: '查看选项' }).click();
   const pausesBeforeChoice = await page.evaluate(() => (window as unknown as { __storyAudioEvents: { pause: number } }).__storyAudioEvents.pause);
   const transitionStartedAt = Date.now();
-  await page.getByRole('button', { name: '拆开信封' }).click();
+  await choices.getByRole('button', { name: /拆开信封/ }).click();
 
   await expect(page.getByText('信封尚未拆尽沉默，时间已携着余韵走向明日。')).toBeVisible();
   await expect(page.getByText('公元 2026 年 8 月 14 日')).toHaveCount(1);
@@ -309,6 +323,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   expect(narrationCalls).toBe(1);
   await expect(page.getByRole('heading', { name: '听故事' })).toBeVisible();
   await expect(page.getByRole('button', { name: '进入仓库' })).toBeVisible();
+  await expect(choices).toHaveCount(0);
   expect(Date.now() - transitionStartedAt).toBeGreaterThanOrEqual(900);
   await expect(page.getByRole('button', { name: /进入周中|进入周末|确认并继续/ })).toHaveCount(0);
   await expect.poll(() => narrationCalls).toBe(2);
@@ -347,7 +362,10 @@ test('migrated save resumes on its mapped calendar date without legacy controls'
       event_id: 'day:9',
       revision: 1,
       story_date: '2026-01-14',
-      event_description: '迁移后的未选择事件仍停留在原周中映射日期。',
+      event_description: [
+        '迁移后的未选择事件仍停留在原周中映射日期。',
+        '他把整捆旧信按日期摊开，逐一辨认信封上褪色的字迹。'.repeat(16),
+      ].join('\n\n'),
       options: [{ text: '查看旧信' }, { text: '暂时收起' }],
     },
     constraint_level: 'expert',
@@ -372,6 +390,14 @@ test('migrated save resumes on its mapped calendar date without legacy controls'
   await expect(page.getByText('迁移后的未选择事件仍停留在原周中映射日期。')).toBeVisible();
   await expect(page.getByRole('button', { name: '查看旧信' })).toBeVisible();
   await expect(page.getByRole('button', { name: /进入周中|进入周末|确认并继续/ })).toHaveCount(0);
+  const passages = page.getByRole('region', { name: '故事正文' });
+  await passages.focus();
+  await passages.press('End');
+  const choices = page.getByRole('dialog', { name: '你的选择' });
+  await expect(choices.getByRole('button', { name: /查看旧信/ })).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Escape');
+  await expect(choices).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '查看选项' })).toBeFocused();
 });
 
 test('refresh after a saved choice safely retries generation on the advanced day', async ({ page }) => {
