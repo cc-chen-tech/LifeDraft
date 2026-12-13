@@ -541,3 +541,51 @@ def test_nonspeech_and_leading_punctuation_preserve_the_original_text():
     assert parts[0]["text"] == "——“先走。”"
     assert parts[0]["voice"] != NARRATOR
     assert "".join(p["text"] for p in parts) == "——“先走。”苏晴说道。"
+
+
+@pytest.mark.parametrize(
+    "intro",
+    [
+        "他拿出红笔写了个",
+        "你低头望着刚才写上去的",
+        "她又追了一条文字：",
+        "屏幕上被判定为",
+        "她把这句话写在纸上：",
+        "文件的最后一行写着：",
+    ],
+)
+def test_written_quote_never_becomes_dialogue(intro):
+    text = "陈建国说：“你看。”" + intro + "“合格”。"
+    plan = assign(people(STATE), [text], {}, NARRATOR)
+    resolve_unknown(plan, SimpleNamespace(call=lambda **kw: '{"1":"hero"}'))
+    assert [p["speaker"] for p in plan["groups"][0] if "quote" in p][-1] == "narrator"
+    assert "".join(p["text"] for p in clips(plan, 0, NARRATOR, 1, {})) == text
+
+
+def test_recalled_direct_speech_is_distinct_from_quoted_words():
+    text = "你想起昨天和苏晴争到深夜，她说“明天就走”，你回答“那我也去”。你想起她那句“明天就走”。"
+    roster = people(STATE)
+    su = next(k for k, p in roster.items() if p["name"] == "苏晴")
+    plan = assign(roster, [text], {}, NARRATOR)
+    resolve_unknown(plan, SimpleNamespace(call=lambda **kw: '{"0":"' + su + '","2":"hero"}'))
+    assert [p["speaker"] for p in plan["groups"][0] if "quote" in p] == [su, "hero", "narrator"]
+
+
+def test_speaker_followed_by_voice_and_direct_speech_after_message():
+    plan = assign(
+        people(STATE),
+        ["“等一等。”苏晴的声音从后面传来。", "你放下手机看了看短信，陈建国问：“怎么了？”"],
+        {},
+        NARRATOR,
+    )
+    assert [
+        plan["voices"][p["speaker"]]["name"]
+        for group in plan["groups"]
+        for p in group
+        if "quote" in p
+    ] == ["苏晴", "陈建国"]
+
+
+def test_phone_recipient_is_not_the_speaker():
+    plan = assign(people(STATE), ["你拨通陈建国的电话，只说了一句：“我到了。”"], {}, NARRATOR)
+    assert plan["groups"][0][-1]["speaker"] == "hero"
