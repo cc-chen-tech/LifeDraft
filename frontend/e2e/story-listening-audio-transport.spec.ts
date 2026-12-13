@@ -132,7 +132,6 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     choiceRequests: 0,
     diagnostics: [],
   };
-  observeAudioDiagnostics(page, fixture);
   const wav = createPlayableWav();
   let failNextAudioRequest = options.failFirstAudioRequest === true;
   const story = [
@@ -454,6 +453,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('offers a retry when real playback silently stops advancing', async ({ page }) => {
     const fixture = await installFixture(page);
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expectRealPlayback(page);
 
@@ -486,6 +486,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('reloads and resumes after the first real audio request fails', async ({ page }) => {
     const fixture = await installFixture(page, { failFirstAudioRequest: true });
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
 
     await expect.poll(() => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length).toBe(1);
@@ -562,6 +563,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('a choice during recovery prevents the old failed audio from being restarted', async ({ page }) => {
     const fixture = await installFixture(page, { failFirstAudioRequest: true });
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
 
     await expect.poll(() => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length).toBe(1);
