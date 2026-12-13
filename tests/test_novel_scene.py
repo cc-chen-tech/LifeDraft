@@ -133,3 +133,78 @@ def test_rotating_risk_can_be_closed_during_compression():
     causes = pending_causes(s["day_history"])
     assert len(causes) <= 6
     assert all(f"选择{i}号" in causes for i in range(12) if f"选择{i}号" in p)
+
+
+def test_evidence_drives_the_arc_pressure_and_supporting_action_without_mutation():
+    from copy import deepcopy
+    from src.ai.summary_generator import normalize_narrative_memory
+
+    s = state(29)
+    for i in (0, 7, 14, 21, 28):
+        day = s["day_history"][i]
+        day["postprocessing_status"] = "complete"
+        day["postprocessing"] = {
+            "narrative": {
+                "storyline_updates": [{"storyline_id": "key", "action": "continues"}],
+                "narrative_memory": {},
+            }
+        }
+    s["day_history"][7]["postprocessing"]["narrative"]["narrative_memory"] = (
+        normalize_narrative_memory(
+            {"characters": [{"name": "林岚", "turn": "不肯再求母亲", "fear": "失去自由"}]},
+            "林岚不肯再求母亲。",
+        )
+    )
+    s["day_history"][28]["postprocessing"]["narrative"]["narrative_memory"] = (
+        normalize_narrative_memory(
+            {"characters": [{"name": "李红", "intention": "先去见铺主"}]},
+            "李红想先去见铺主。",
+        )
+    )
+    s["day_history"][21]["postprocessing"]["narrative"]["narrative_memory"] = {
+        "consequences": [
+            {
+                "cause": "他隐瞒了铺租",
+                "possible_effect": "母亲误以为铺子免费",
+                "status": "pending",
+                "involved": ["李红"],
+            }
+        ]
+    }
+    s["day_history"][28]["event_description"] = "李红关掉了手机。"
+    snapshot = deepcopy(s)
+
+    def render():
+        return get_round_event_prompt(
+            s,
+            "zh",
+            0,
+            "",
+            s["character_settings"],
+            pending_storylines=[
+                {"storyline_id": "key", "description": "店铺的租约", "importance": "high"}
+            ],
+        )
+
+    p = render()
+    assert "不肯再求母亲" in p and "触发" in p and "先去见铺主" in p
+    assert "升级代价" in p and "母亲误以为铺子免费" in p and "场外行动" in p
+    assert s == snapshot and render() == p
+    s["day_history"][21]["postprocessing"]["narrative"]["storyline_updates"] = []
+    assert "升级代价" not in render()
+    assert not normalize_narrative_memory(
+        {"characters": [{"name": "林岚", "turn": "编造"}]}, "林岚。"
+    )
+
+
+def test_narrative_structure_follows_aftermath_and_legacy_is_unchanged():
+    from src.ai.story_generator import StoryGenerator
+    from types import SimpleNamespace
+
+    generator = StoryGenerator(SimpleNamespace())
+    s = state()
+    s["day_history"][-1]["effects_applied"] = {"mood": -18}
+    hints = generator._gather_narrative_hints(s, language="zh")
+    assert hints["three_act_hint"] and "余波" in hints["pacing_intervention"]
+    assert "余波" in get_round_event_prompt(s, "zh", 0, "", s["character_settings"], **hints)
+    assert generator._gather_narrative_hints({"timeline": None}) == {}

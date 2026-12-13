@@ -48,7 +48,7 @@ from src.ai.long_story_context import (
     prepend_history_prefix,
 )
 from src.ai.generation_budget import get_daily_generation_budget, get_generation_budget
-from src.ai.daily_scene import recent_decisions
+from src.ai.daily_scene import aftershock, daily_records, recent_decisions
 from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
@@ -811,6 +811,7 @@ class StoryGenerator:
             overused_phrases=overused_phrases,  # ★ 注入动态禁用列表
             style_constraints=style_constraints,
             quality_level=self.quality_level.value,
+            **self._gather_narrative_hints(player_state, character_settings, language=language),
         )
         generation_budget = (
             get_daily_generation_budget(self.quality_level.value)
@@ -2270,10 +2271,31 @@ class StoryGenerator:
         self,
         player_state: Dict[str, Any],
         character_settings: Optional[Dict[str, Any]] = None,
+        *,
+        language: str = "zh",
     ) -> Dict[str, Any]:
-        """Return optional narrative hints for legacy extension points."""
-        del player_state, character_settings
-        return {}
+        """Choose a scene structure without predicting the player's response."""
+        days = daily_records(player_state)
+        if not days:
+            return {}
+        zh = language == "zh"
+        if aftershock(days[-1]):
+            return {
+                "pacing_intervention": (
+                    "先呈现昨日余波，允许用微小的行动承载今天的抉择。"
+                    if zh else "Show yesterday's aftermath first. A small gesture can carry today's decision."
+                ),
+                "three_act_hint": (
+                    "从一件日常小事落笔，让昨日改变某个习惯，把未说出口的话留给玩家。"
+                    if zh else "Begin in a routine, show how yesterday altered it and leave a response unspoken."
+                ),
+            }
+        return {
+            "three_act_hint": (
+                "可从上次行动的结果切入，让人物尝试达成目的，停在尝试改变处境的那一刻。不要写出结构标签。"
+                if zh else "Start from a consequence, follow an attempt at a goal and pause when the situation shifts. Omit structural labels."
+            )
+        }
 
     def _log_constraint_completeness(self, *args: Any, **kwargs: Any) -> None:
         """Legacy diagnostics hook retained for tests and extension callers."""

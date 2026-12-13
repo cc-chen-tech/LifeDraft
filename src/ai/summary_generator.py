@@ -57,6 +57,9 @@ def normalize_narrative_memory(raw: Any, source: str) -> Dict[str, Any]:
             for key in ("desire", "fear", "secret", "belief", "intention")
             if (value := clean(item.get(key)))
         }
+        turn = clean(item.get("turn"))
+        if turn and len(turn) <= 40 and turn in source:
+            profile["turn"] = turn
         if profile:
             characters.append({"name": name, **profile})
 

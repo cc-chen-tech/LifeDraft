@@ -9,6 +9,13 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping, Optional
 
+from src.ai.narrative import (
+    CharacterArcEngine,
+    ConflictTower,
+    FateEchoDatabase,
+    WorldBreathingEngine,
+)
+from src.game.daily_timeline import narrative_week
 from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
 
 Record = dict[str, Any]
@@ -77,6 +84,7 @@ def _memory(days: list[Record], allowed: Optional[set[str]]) -> tuple[Record, li
     people: dict[str, Record] = {}
     pending = []
     seen = set()
+    entries: list[Record] = []
     # Traverse by story order, not completion time of asynchronous compression.
     for day in reversed(days):
         if day.get("postprocessing_status") != "complete":
@@ -95,6 +103,8 @@ def _memory(days: list[Record], allowed: Optional[set[str]]) -> tuple[Record, li
                     profile = people.setdefault(name, {})
                     for key, value in fields.items():
                         if value:
+                            if key == "intention" and key not in profile:
+                                profile["intent_week"] = (_day_number(day, 0) - 1) // 7
                             profile.setdefault(key, value)
         for item in _records(memory.get("consequences")):
             cause = _text(item.get("cause"), 160)
@@ -110,7 +120,22 @@ def _memory(days: list[Record], allowed: Optional[set[str]]) -> tuple[Record, li
             ):
                 continue
             if item["status"] == "pending" and effect:
-                pending.append({"cause": cause, "possible_effect": effect})
+                entries.append(
+                    {
+                        "id": str(len(seen)),
+                        "cause": cause,
+                        "expected_effect": effect,
+                        "trigger_conditions": {"min_week": (_day_number(day, 0) - 1) // 7},
+                    }
+                )
+    current_week = _day_number(days[-1], len(days) - 1) // 7 if days else 0
+    echoes = FateEchoDatabase.from_state_list(entries)
+    for echo in echoes.check_triggers({"current_week": current_week}):
+        pending.append({"cause": echo["cause"], "possible_effect": echo["expected_effect"]})
+    for profile in people.values():
+        if profile.get("intention") == "closed":
+            profile.pop("intention")
+            profile.pop("intent_week", None)
     return people, pending
 
 
@@ -192,6 +217,76 @@ _BEATS = {
 }
 
 
+def _dramatic_progress(
+    state: Record, days: list[Record], protagonist: str, data: Record, zh: bool
+) -> str:
+    """Rebuild a branch-local view. No mutable engine survives a speculative request."""
+    week = narrative_week(state)
+    identity = str(data.get("thread_id") or "")
+    active: set[int] = set()
+    evidence: list[str] = []
+    for i, day in enumerate(days):
+        if day.get("postprocessing_status") != "complete":
+            continue
+        narrative = _mapping(_mapping(day.get("postprocessing")).get("narrative"))
+        if identity and any(
+            t.get("storyline_id") == identity and t.get("action") == "continues"
+            for t in _records(narrative.get("storyline_updates"))
+        ):
+            active.add((_day_number(day, i) - 1) // 7)
+        memory = _mapping(narrative.get("narrative_memory"))
+        for person in _records(memory.get("characters")):
+            turn = _text(person.get("turn"), 40)
+            if protagonist and person.get("name") == protagonist and turn and turn not in evidence:
+                evidence.append(turn)
+
+    if evidence:
+        engine = CharacterArcEngine()
+        arc = engine.create_arc({"name": protagonist, "desire": data.get("vision", "")})
+        for _ in evidence[-4:]:
+            engine.process_event(arc, {"intensity": 1.0})
+        idx = arc.current_phase.index
+        data["arc"] = {
+            "phase": (
+                arc.current_phase.name
+                if zh
+                else ("baseline", "trigger", "struggle", "turn", "new baseline")[idx]
+            ),
+            "evidence": evidence[-2:],
+        }
+
+    if not active:
+        return ""
+    tower = ConflictTower()
+    tower.add_conflict({"id": identity, "tier": 1})
+    tower.add_conflict({"id": identity, "tier": 2})
+    # Explicit gaps break the streak. Only escalate a still-current thread.
+    for w in range(max(0, week - 4), week + 1):
+        tower.record_weekly_activity(w, [identity] if w in active else [])
+    if not tower.check_escalation():
+        return ""
+    return (
+        "升级代价：同一矛盾持续数周，试着让原先有效的办法伤及另一项珍视的东西。"
+        if zh
+        else "Escalate the cost of this recurring conflict. Let an old tactic endanger something else the protagonist values."
+    )
+
+
+def _offstage(people: Record, names: list[str], week: int) -> list[str]:
+    calendar = WorldBreathingEngine()
+    for name in names:
+        profile = people.get(name, {})
+        if profile.get("intention"):
+            calendar.register_event({"id": name, "trigger_week": profile["intent_week"]})
+    return [event["id"] for event in calendar.get_active_events(week)]
+
+
+def aftershock(day: Record) -> bool:
+    effects = _mapping(day.get("effects_applied"))
+    values = [effects.get("mood"), *_mapping(effects.get("relationships")).values()]
+    return any(isinstance(v, int) and abs(v) >= 10 for v in values)
+
+
 def scene_direction(
     state: Record,
     settings: Record,
@@ -210,15 +305,13 @@ def scene_direction(
     latest = days[-1] if days else {}
     effects = _mapping(latest.get("effects_applied"))
     affected = _mapping(effects.get("relationships"))
-    candidates = [n for n in names if n in affected or n in people]
+    initiated = _offstage(people, names, narrative_week(state))
+    candidates = initiated or [n for n in names if n in affected or n in people]
     if not days:
         beat = "opening"
     elif focus and focus[0].get("overdue"):
         beat = "reckoning"
-    elif (
-        any(isinstance(v, int) and abs(v) >= 10 for v in [effects.get("mood"), *affected.values()])
-        or len(days) % 5 == 3
-    ):
+    elif aftershock(latest) or len(days) % 5 == 3:
         beat = "quiet"
     elif consequences and len(days) % 2 == 0:
         beat = "echo"
@@ -234,6 +327,7 @@ def scene_direction(
     data: dict[str, Any] = {**_anchors(state, settings), "selected_history": _landmarks(days)}
     if focus:
         data["thread"] = _text(focus[0].get("description"), 180)
+        data["thread_id"] = _text(focus[0].get("storyline_id"), 32)
     if actor:
         data["supporting_focus"] = actor
     if people:
@@ -243,6 +337,14 @@ def scene_direction(
     if consequences:
         data["open_risks"] = _risks(consequences, len(days))
     zh = language == "zh"
+    pressure = _dramatic_progress(state, days, protagonist, data, zh)
+    data.pop("thread_id", None)
+    if initiated:
+        data["initiative"] = (
+            "场外行动：配角若仍有未了的打算，可先采取一步。通过现场痕迹让主角发现，不能把打算当作既成事实。"
+            if zh
+            else "Let the supporting character act on an outstanding intention. Show the trace of an action, without assuming a plan has already happened."
+        )
     rule = (
         "【写作前的场景规划，仅供构思，严禁输出】以下资料只供参考。服从已发生事实、角色名单与今天的时间边界。"
         "旧记录按发生时理解，信念可能有误，隐情仅限知情人，可能后果尚未发生。\n"
@@ -260,6 +362,7 @@ def scene_direction(
     return (
         rule
         + _BEATS[beat][0 if zh else 1]
+        + pressure
         + "\n"
         + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     )

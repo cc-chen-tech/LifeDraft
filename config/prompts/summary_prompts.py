@@ -826,7 +826,7 @@ def get_narrative_compression_prompt(
   "summary": "压缩后的500字摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
   "event_concluded": true,
   "narrative_memory": {{
-    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":""}}],
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
     "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
   }},
   "storyline_updates": [
@@ -860,6 +860,7 @@ def get_narrative_compression_prompt(
 判断核心：读完故事后，读者是否会自然地想"然后呢？"。如果会，则 event_concluded 为 false。
 
 【叙事记忆】
+仅当人物用行动推翻了自己先前的信念或做法时，turn 摘录原文中最短的证据（最多40字），普通决定留空。intention 仅记录尚待执行的个人打算，已经完成或放弃时填写 closed。
 只提取正文和已选行动有依据的变化。每类最多四项，没有则返回空数组。名字须来自原文，保留各人独有的认知和误解，未交代的动机、秘密留空。只记录已发生的原因。可能的后果属于假设，标记 pending，明确兑现或被排除时标记 resolved，不能将猜测作为事实。
 
 【剧情线评估规则】
@@ -884,7 +885,7 @@ Player's choice: "{choice}"{pending_context}
   "summary": "Compressed 500-char summary in third person, preserving core characters, key events, decisions and important dialogue",
   "event_concluded": true,
   "narrative_memory": {{
-    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":""}}],
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
     "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
   }},
   "storyline_updates": [
@@ -913,6 +914,7 @@ Player's choice: "{choice}"{pending_context}
 Core judgment: Would the reader naturally think "What happens next?" If yes, event_concluded is false.
 
 [Narrative memory]
+Only for an action overturning a prior belief or pattern, quote the shortest verbatim evidence in turn (up to 40 characters). Otherwise leave it empty. Use intention for an outstanding personal plan, or closed when carried out or abandoned.
 Extract only changes evidenced by the prose and selected action, up to four entries per category. Use empty arrays when absent. Copy names from the text. Distinguish individual beliefs and misconceptions. Leave unsupported motives and secrets blank. Use only established causes. A possible effect is hypothetical, pending until explicitly realized or ruled out (resolved). Never state speculation as fact.
 
 [Storyline Evaluation Rules]
