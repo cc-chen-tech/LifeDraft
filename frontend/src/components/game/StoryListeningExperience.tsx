@@ -528,13 +528,14 @@ export function StoryListeningExperience({
           try {
             const progress = await api.voice_reading.getProgress(identity);
             if (!active || generation !== generationRef.current) return;
-            setActiveParagraph(Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1)));
-            setPositionMs(progress.position_ms);
-            pendingSavedProgressRef.current = {
-              paragraphIndex: progress.paragraph_index,
-              positionMs: progress.position_ms,
-            };
-            pendingResumePositionRef.current = null;
+            // A completed chapter should reopen at the beginning, never seek straight to ended.
+            if (!progress.completed) {
+              const paragraphIndex = Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1));
+              setActiveParagraph(paragraphIndex);
+              setPositionMs(progress.position_ms);
+              pendingSavedProgressRef.current = { paragraphIndex, positionMs: progress.position_ms };
+              pendingResumePositionRef.current = null;
+            }
           } catch (error) {
             if ((error as { status?: number }).status !== 404) {
               console.warn("[StoryListeningExperience] Progress recovery unavailable", error);
@@ -743,7 +744,7 @@ export function StoryListeningExperience({
     latestPlayRequestIdRef.current = request.id;
     playRequestRef.current = request;
     void audio.play().then(() => {
-      if (playRequestRef.current?.id === request.id) playRequestRef.current = null;
+      // Keep canplay from starting a second request until the playing event takes ownership.
       const ownsLatestRequest = latestPlayRequestIdRef.current === request.id;
       if (
         !isCurrentAudio(audio, source) ||
@@ -764,7 +765,8 @@ export function StoryListeningExperience({
       }
       if (!ownsLatestRequest) return;
       setStatus("ready");
-      if (error instanceof Error && error.name === "NotAllowedError") {
+      if ((error instanceof DOMException || error instanceof Error) && error.name === "NotAllowedError") {
+        clearRecoveryWatchdog();
         autoPlayRequestedRef.current = false;
         setErrorMessage("语音已就绪，点播放继续朗读");
       } else {
@@ -804,11 +806,8 @@ export function StoryListeningExperience({
         pendingResumePositionRef.current = null;
       }
     }
-    if (
-      audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
-      autoPlayRequestedRef.current &&
-      !networkRetryRequired
-    ) {
+    // Some browsers defer buffering until play() is requested. Metadata still restores the saved position.
+    if (autoPlayRequestedRef.current && !networkRetryRequired) {
       playAudio(audio, source);
     }
   });
@@ -1297,48 +1296,6 @@ export function StoryListeningExperience({
             <Button variant="quiet" size="touch" onClick={historyNavigation.onBackToCurrent}>返回当前</Button>
           </div>
         )}
-        <div className="reader-cover">
-          {media}
-          <header className="reader-heading">
-            <h1>{!historyNavigation && context.day_index != null && <span className="sr-only">听故事 · </span>}{historyNavigation
-              ? formatStoryDate(historyNavigation.storyDate) ?? `第 ${historyNavigation.currentIndex + 1} 章`
-              : context.day_index != null ? `第 ${context.day_index + 1} 天` : "听故事"}</h1>
-            {!historyNavigation && context.story_date && <p>{formatStoryDate(context.story_date)}</p>}
-          </header>
-        </div>
-        <div className="flex flex-wrap items-center justify-between">
-          <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
-            aria-expanded={transcriptOpen} aria-controls={transcriptId} onClick={() => setTranscriptOpen(!transcriptOpen)}>
-            <BookOpenText aria-hidden="true" />{transcriptOpen ? "收起故事正文" : "查看故事正文"}
-          </Button>
-          {hasChoices && (
-            <Sheet open={choiceSheet === "open" && !settingsOpen}
-              onOpenChange={(open) => setChoiceSheet(open ? "open" : "dismissed")}>
-              <SheetTrigger asChild>
-                <Button type="button" variant="quiet" size="touch" className="px-1 text-xs">
-                  查看选项<ChevronRight aria-hidden="true" />
-                </Button>
-              </SheetTrigger>
-              <SheetContent side="bottom" showCloseButton={false}
-                overlayClassName="z-[80] motion-reduce:animate-none"
-                className="settings-sheet z-[81] gap-0 border-0 bg-[var(--surface-reading)] px-5 [--settings-width:36rem] motion-reduce:animate-none sm:px-8">
-                <div className="my-2 flex shrink-0 items-center justify-between">
-                  <SheetTitle className="font-serif text-2xl font-medium">你的选择</SheetTitle>
-                  <SheetClose asChild>
-                    <Button variant="quiet" size="icon-touch" aria-label="关闭选项"><X /></Button>
-                  </SheetClose>
-                </div>
-                <SheetDescription className="sr-only">选择接下来的行动，或关闭选项回看正文。</SheetDescription>
-                <OptionCards options={options} onSelect={handleChoice} allowCustomChoice={false}
-                  showHeading={false} className="min-h-0 overflow-y-auto overscroll-contain p-1" />
-              </SheetContent>
-            </Sheet>
-          )}
-        </div>
-        <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
-          open={transcriptOpen} onListen={chooseParagraph}
-          onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
-
         {activeAudioSource ? (
           <audio
             key={activeAudioSource}
@@ -1432,7 +1389,7 @@ export function StoryListeningExperience({
                       {SPEEDS.map(value => <option key={value} value={value}>{value}×</option>)}
                     </select>
                   </label>
-                  <BinarySettingRow label="下一章自动播放" description="章节结束后继续朗读"
+                  <BinarySettingRow label="下一章自动播放" description="打开或刷新故事时自动朗读，回顾时连续播放"
                     checked={autoRead} onChange={handleAutoReadChange} />
                 </SheetContent>
               </Sheet>
@@ -1476,10 +1433,51 @@ export function StoryListeningExperience({
           ) : null}
         </div>
 
+        <div className="reader-cover">
+          {media}
+          <header className="reader-heading">
+            <h1>{!historyNavigation && context.day_index != null && <span className="sr-only">听故事 · </span>}{historyNavigation
+              ? formatStoryDate(historyNavigation.storyDate) ?? `第 ${historyNavigation.currentIndex + 1} 章`
+              : context.day_index != null ? `第 ${context.day_index + 1} 天` : "听故事"}</h1>
+            {!historyNavigation && context.story_date && <p>{formatStoryDate(context.story_date)}</p>}
+          </header>
+        </div>
+        <div className="flex flex-wrap items-center justify-between">
+          <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
+            aria-expanded={transcriptOpen} aria-controls={transcriptId} onClick={() => setTranscriptOpen(!transcriptOpen)}>
+            <BookOpenText aria-hidden="true" />{transcriptOpen ? "收起故事正文" : "查看故事正文"}
+          </Button>
+          {hasChoices && (
+            <Sheet open={choiceSheet === "open" && !settingsOpen}
+              onOpenChange={(open) => setChoiceSheet(open ? "open" : "dismissed")}>
+              <SheetTrigger asChild>
+                <Button type="button" variant="quiet" size="touch" className="px-1 text-xs">
+                  查看选项<ChevronRight aria-hidden="true" />
+                </Button>
+              </SheetTrigger>
+              <SheetContent side="bottom" showCloseButton={false}
+                overlayClassName="z-[80] motion-reduce:animate-none"
+                className="settings-sheet z-[81] gap-0 border-0 bg-[var(--surface-reading)] px-5 [--settings-width:36rem] motion-reduce:animate-none sm:px-8">
+                <div className="my-2 flex shrink-0 items-center justify-between">
+                  <SheetTitle className="font-serif text-2xl font-medium">你的选择</SheetTitle>
+                  <SheetClose asChild>
+                    <Button variant="quiet" size="icon-touch" aria-label="关闭选项"><X /></Button>
+                  </SheetClose>
+                </div>
+                <SheetDescription className="sr-only">选择接下来的行动，或关闭选项回看正文。</SheetDescription>
+                <OptionCards options={options} onSelect={handleChoice} allowCustomChoice={false}
+                  showHeading={false} className="min-h-0 overflow-y-auto overscroll-contain p-1" />
+              </SheetContent>
+            </Sheet>
+          )}
+        </div>
+        <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
+          open={transcriptOpen} onListen={chooseParagraph}
+          onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
 
         {hasChoices ? (
           <section aria-label="故事选择" className={cn(
-            "reader-choices pb-[var(--safe-area-inset-bottom)]",
+            "reader-choices mt-5 border-t border-[var(--border-default)] pt-5 pb-[var(--safe-area-inset-bottom)]",
             choiceSheet === "open" && "invisible",
           )}>
             <OptionCards

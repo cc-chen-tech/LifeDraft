@@ -603,7 +603,7 @@ describe("StoryListeningExperience", () => {
       completed: ending === "completed",
     });
     expect(document.querySelector("audio")).toBe(audio);
-    expect(play).not.toHaveBeenCalled();
+    expect(play).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("浏览器语音")).not.toBeInTheDocument();
     await act(async () => { await jest.advanceTimersByTimeAsync(60_000); });
     expect(voiceApi.updateProgress).toHaveBeenCalledTimes(2);
@@ -1233,6 +1233,29 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(play).toHaveBeenCalled());
   });
 
+  it("requests playback before canplay and restarts a completed story at the beginning", async () => {
+    voiceApi.getProgress.mockResolvedValue({
+      game_id: context.game_id,
+      day_index: context.day_index,
+      story_date: context.story_date,
+      text_hash: "chapter-text-hash",
+      voice_id: "warm_female",
+      speed: 1,
+      paragraph_index: 1,
+      position_ms: 5_000,
+      completed: true,
+      updated_at: "2026-08-15T12:00:00",
+    });
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { configurable: true, value: 9 });
+    fireEvent.loadedMetadata(audio);
+    fireEvent.canPlay(audio);
+    expect(audio.currentTime).toBe(0);
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
   it("respects a disabled next-chapter auto-read setting", async () => {
     voiceApi.getSettings.mockResolvedValue({
       ...(await voiceApi.getSettings()),
@@ -1367,11 +1390,11 @@ describe("StoryListeningExperience", () => {
     });
     expect(load).toHaveBeenCalledTimes(1);
     expect(reportDiagnostic).toHaveBeenCalledWith("voice_media_automatic_recovery", expect.objectContaining({ gameId: 42, jobId: 19, phase: "playback" }));
-    expect(play).not.toHaveBeenCalled();
+    expect(play).toHaveBeenCalledTimes(1);
     fireEvent.loadedMetadata(audio);
     expect(audio.currentTime).toBe(1.75);
     fireEvent.canPlay(audio);
-    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
 
     fireEvent.stalled(audio);
     await act(async () => {
@@ -1381,11 +1404,11 @@ describe("StoryListeningExperience", () => {
     expect(await screen.findByRole("button", { name: "网络不稳定，继续朗读" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "网络不稳定，继续朗读" }));
     expect(load).toHaveBeenCalledTimes(2);
-    expect(play).toHaveBeenCalledTimes(2);
+    expect(play).toHaveBeenCalledTimes(3);
     fireEvent.loadedMetadata(audio);
     expect(audio.currentTime).toBe(1.75);
     fireEvent.canPlay(audio);
-    expect(play).toHaveBeenCalledTimes(2);
+    expect(play).toHaveBeenCalledTimes(3);
     jest.useRealTimers();
   });
 
@@ -1479,7 +1502,7 @@ describe("StoryListeningExperience", () => {
     const retry = screen.getByRole("button", { name: "网络不稳定，继续朗读" });
     fireEvent.click(retry);
     expect(load).toHaveBeenCalledTimes(2);
-    expect(play).toHaveBeenCalledTimes(2);
+    expect(play).toHaveBeenCalledTimes(3);
   });
 
   it("cancels the silent-stall deadline when the listener pauses", async () => {
@@ -1739,7 +1762,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
 
     expect(audio.currentTime).toBe(0);
-    expect(play).toHaveBeenCalledTimes(1);
+    expect(play).toHaveBeenCalledTimes(2);
   });
 
   it("uses a user click to supersede pending autoplay without letting its old promise pause playback", async () => {
