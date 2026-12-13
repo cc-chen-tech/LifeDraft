@@ -715,3 +715,34 @@ def test_older_temporary_role_does_not_displace_a_known_actor():
 def test_pronoun_subject_does_not_give_listeners_its_lines(action):
     plan = assign(people(STATE), [f"他{action}：“慢着。”"], {}, NARRATOR)
     assert plan["groups"][0][-1]["speaker"] is None
+
+
+def test_written_draft_and_quoted_note_are_not_dialogue():
+    plan = assign(
+        people(STATE),
+        [
+            "苏晴把想法写在纸上，最后定成一句：“明天见。”",
+            "陈建国讲到附注里那句“明天见”时停了下来。",
+        ],
+        {},
+        NARRATOR,
+    )
+    assert [p["speaker"] for g in plan["groups"] for p in g if "quote" in p] == ["narrator"] * 2
+
+
+def test_action_before_colon_can_establish_the_speaker():
+    plan = assign(
+        people(STATE),
+        [
+            "苏晴点了点头，从口袋中取出一张纸，递到陈建国面前：“给您。”",
+            "陈建国神色一凛，手中的笔在桌上一顿，匆匆拿起一张报纸，将它放在身前：“怎么回事？”",
+            "苏晴点了点头，陈建国问：“你明白了吗？”",
+        ],
+        {},
+        NARRATOR,
+    )
+    assert [plan["voices"][g[-1]["speaker"]]["name"] for g in plan["groups"]] == [
+        "苏晴",
+        "陈建国",
+        "陈建国",
+    ]

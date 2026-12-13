@@ -34,7 +34,11 @@ TEXT_REPLY = re.compile(
 # Protect writing and labels even if the resolver returns a speaker for them.
 WRITTEN = re.compile(
     r"(?:写(?:下|上去|在纸上|在本子上|出|上)?(?:了)?(?:个|一句|一行|的)?|"
+    r"(?:附注|注释|备注|正文)(?:里|中|上)?(?:那|这)句|写在[^。！？；]{0,30}定成一句|"
     r"判定为|标记为|发过去一句|发来的那句|(?:发来|发出|发送|追了?)(?:一条|一则)?(?:消息|文字|短信))[：:]?\s*$"
+)
+ACTION_CUE = re.compile(
+    r"^(?:点了点头|摇了摇头|神色一(?:凛|变|沉)|脸色一(?:变|沉))[，,].{1,46}[：:]\s*$"
 )
 DIRECT = re.compile(
     r"(?:说|说道|问|问道|回答|答道|喊|喊道|回了|开口|道|低语)(?:了一句|一句)?[：:]?\s*$"
@@ -93,6 +97,17 @@ def attribution(
         ):
             listeners.add(hit.start())
             previous_end = hit.end()
+    # A colon can follow a continuous action without a speech verb. Leave
+    # changes of subject or an intervening voice for the context model.
+    first = hits[0]
+    if (
+        not after
+        and not fragment[: first.start()].strip()
+        and all(hit.start() in listeners for hit in hits[1:])
+        and ACTION_CUE.match(fragment[first.end() :])
+        and not re.search(r"却|忽然|传来|响起|开口|[他她它]说|[，,][他她它]", fragment)
+    ):
+        return aliases[first[0]]
     for hit in (hits if after else reversed(hits)):
         tail = fragment[hit.end() :]
         if after and fragment[: hit.start()].strip("，,、。… "):
