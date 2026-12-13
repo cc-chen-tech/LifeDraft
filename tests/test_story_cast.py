@@ -935,3 +935,84 @@ def test_cast_join_trims_only_the_silence_between_speakers(tmp_path):
     chapter = provider.assemble_scenes(paths, dict(text_hash="chapter"), NARRATOR, 1)
     assert chapter.duration_ms >= 3200
     assert len(chapter.paragraph_cues) == 2
+
+
+def test_cast_balances_quiet_dialogue_including_single_line_paragraphs(tmp_path):
+    import array
+    import math
+    import shutil
+    import subprocess
+    from src.services.minimax_config import MiniMaxConfig
+    from src.services.minimax_story_tts_provider import MiniMaxTTSProvider
+    from src.services.story_cast_render import render_scene
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("requires ffmpeg")
+    provider = MiniMaxTTSProvider(
+        config=MiniMaxConfig.from_env(env={"MINIMAX_API_KEY": "test"}, voice_asset_dir=tmp_path)
+    )
+    for name, amplitude in [("quiet", 0.032), ("normal", 0.16)]:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"aevalsrc='{amplitude}*sin(440*2*PI*t)':s=32000:d=1",
+                str(tmp_path / f"{name}.mp3"),
+            ],
+            check=True,
+            timeout=10,
+        )
+
+    def levels(asset):
+        pcm = subprocess.check_output(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                str(tmp_path / asset.storage_path.split("/")[-1]),
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-f",
+                "s16le",
+                "-",
+            ],
+            timeout=10,
+        )
+        samples = array.array("h", pcm)
+        return [
+            10 * math.log10(sum(x * x for x in samples[n + 3200 : n + 12800]) / 9600 / 32768**2)
+            for n in range(0, len(samples) - 12800, 16000)
+        ]
+
+    mixed = provider.assemble_scenes(
+        ["normal.mp3", "quiet.mp3"], dict(text_hash="mix", cast_join=True), NARRATOR, 1
+    )
+    a, b = levels(mixed)
+    assert abs(a - b) < 2 and -25 < a < -17
+
+    def synthesize(payload, output_path, on_progress):
+        output_path.write_bytes((tmp_path / "quiet.mp3").read_bytes())
+
+    provider.websocket_client = SimpleNamespace(synthesize_to_file=synthesize)
+    single = render_scene(
+        provider,
+        dict(text="你好", text_hash="solo"),
+        [dict(text="你好", voice=LABELS["温润男声"], speed=1)],
+        NARRATOR,
+        1,
+        None,
+    )
+    assert abs(levels(single)[0] - a) < 2
+    plain = provider.assemble_scenes(
+        ["normal.mp3", "quiet.mp3"], dict(text_hash="plain"), NARRATOR, 1
+    )
+    assert levels(plain)[0] - levels(plain)[1] > 10

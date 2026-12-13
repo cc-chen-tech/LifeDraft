@@ -673,8 +673,14 @@ class MiniMaxTTSProvider:
                 if ffmpeg_binary is None:
                     raise FileNotFoundError("ffmpeg is required to assemble scene audio")
                 # Limit concurrently open decoders for unusual, very dense paragraphs.
-                if context.get("cast_join") and 1 < len(scene_paths) <= 32:
-                    inputs = _cast_join_args(scene_paths)
+                if context.get("cast_join") and len(scene_paths) <= 32:
+                    gains = [
+                        _cast_gain(
+                            ffmpeg_binary, path, self.config.request_timeout_seconds, on_progress
+                        )
+                        for path in scene_paths
+                    ]
+                    inputs = _cast_join_args(scene_paths, gains)
                 else:
                     inputs = ["-f", "concat", "-safe", "0", "-i", str(list_path), "-c", "copy"]
                 _run_ffmpeg(
@@ -804,7 +810,28 @@ def _validated_audio_duration_ms(audio_path: Path, extension: str) -> int:
     return max(1, int(round(float(duration_seconds) * 1000)))
 
 
-def _cast_join_args(paths: list[Path]) -> list[str]:
+def _cast_gain(
+    binary: str, path: Path, timeout_seconds: float, on_progress: Optional[ProgressCallback]
+) -> float:
+    """Measure once and use a constant gain so the delivery within each line survives."""
+    report = _run_ffmpeg(
+        [
+            binary, "-nostdin", "-hide_banner", "-nostats", "-i", str(path),
+            "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-",
+        ],
+        timeout_seconds=timeout_seconds,
+        on_progress=on_progress,
+    )
+    summary = report.rpartition(b"Summary:")[2]
+    integrated = re.search(rb"\bI:\s*(-?\d+(?:\.\d+)?) LUFS", summary)
+    peak = re.search(rb"Peak:\s*(-?\d+(?:\.\d+)?) dBFS", summary)
+    # Silence and clips shorter than the measurement window have no useful level.
+    if not integrated or not peak or float(integrated[1]) <= -60:
+        return 0.0
+    return max(-12.0, min(12.0, -21.0 - float(integrated[1]), -2.0 - float(peak[1])))
+
+
+def _cast_join_args(paths: list[Path], gains: list[float]) -> list[str]:
     """Trim only facing edges. Preserve breaths, inner pauses and paragraph timing."""
     trim = "silenceremove=start_periods=1:start_threshold=-55dB:start_silence=0.16:detection=peak"
     filters = []
@@ -816,6 +843,7 @@ def _cast_join_args(paths: list[Path]) -> list[str]:
             effects.append(trim)
         if i < len(paths) - 1:
             effects.extend(["areverse", trim, "areverse"])
+        effects.append(f"volume={gains[i]:.2f}dB")
         filters.append(f"[{i}:a]{','.join(effects)},asetpts=PTS-STARTPTS[line{i}]")
     tracks = "".join(f"[line{i}]" for i in range(len(paths)))
     filters.append(f"{tracks}concat=n={len(paths)}:v=0:a=1[joined]")
@@ -824,7 +852,7 @@ def _cast_join_args(paths: list[Path]) -> list[str]:
 
 def _run_ffmpeg(
     argv: list[str], *, timeout_seconds: float, on_progress: Optional[ProgressCallback]
-) -> None:
+) -> bytes:
     """Poll progress while owning, and always reap, the audio conversion child."""
     _report_progress(on_progress)
     deadline = time.monotonic() + timeout_seconds
@@ -844,7 +872,7 @@ def _run_ffmpeg(
                 if process.returncode:
                     raise subprocess.CalledProcessError(process.returncode, argv, stderr=stderr)
                 _report_progress(on_progress)
-                return
+                return stderr
         finally:
             if process.poll() is None:
                 process.terminate()
