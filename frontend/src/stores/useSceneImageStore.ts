@@ -29,7 +29,22 @@ interface SceneImageSSEEvent {
   message?: string;
   retryable?: boolean;
   provider_trace_id?: string;
+  player_image_id?: number | null;
   timestamp: string;
+}
+
+export function sceneKey(gameId: number, round: number, week: number, stage = 'result') {
+  return `${gameId}-${round}-${week}-${stage}`;
+}
+
+export function historySceneKey(gameId: number, round: number, week: number, stage = 'result') {
+  return `history:${sceneKey(gameId, round, week, stage)}`;
+}
+
+interface SceneReviewFailure {
+  storyText?: string;
+  message: string;
+  referenceId: number | null;
 }
 
 interface SceneImageState {
@@ -40,6 +55,7 @@ interface SceneImageState {
   resultSceneImage: RoundSceneImage | null;
   isLoadingRoundSceneImage: boolean;
   roundSceneError: string | null;
+  reviewFailures: Record<string, SceneReviewFailure>;
   isRegeneratingRoundScene: boolean;
   roundSceneRegenerateError: string | null;
 
@@ -111,7 +127,8 @@ interface SceneImageState {
   setHistorySceneImage: (image: RoundSceneImage | null) => void;
 
   // Actions — SSE
-  subscribeToSceneImageEvents: (gameId: number) => void;
+  subscribeToSceneImageEvents: (gameId: number, notify?: (event: SceneImageSSEEvent) => void) => void;
+  cancelSceneRead: () => void;
   unsubscribeFromSceneImageEvents: () => void;
 
   // Actions — Cache
@@ -122,8 +139,11 @@ interface SceneImageState {
 
 export const useSceneImageStore = create<SceneImageState>()(
   (set, get) => {
-    // ★ 请求去重：跟踪进行中的 fetchRoundSceneImage 请求
-    const pendingRequests = new Map<string, Promise<void>>();
+    // Only one chapter owns the visible loading indicator and notification stream.
+    type SceneRead = { key: string; done?: Promise<void>; cancel: () => void };
+    let activeRead: SceneRead | undefined;
+    let galleryVersion = 0;
+    let sceneReadVersion = 0;
     const failedSceneRequests = new Set<string>();
     let latestHistoryImageRequestId = 0;
 
@@ -131,16 +151,39 @@ export const useSceneImageStore = create<SceneImageState>()(
       gameId: number,
       roundNumber: number,
       week: number,
+      referenceId: number | null,
       stage?: string,
       retry = false
-    ) => `${gameId}-${roundNumber}-${week}-${stage || 'default'}-${retry ? 'retry' : 'read'}`;
+    ) => `${gameId}-${roundNumber}-${week}-${stage || 'default'}-${referenceId}-${retry ? 'retry' : 'read'}`;
 
-    const makeSceneFailureKey = (
-      gameId: number,
-      roundNumber: number,
-      week: number,
-      stage?: string | null
-    ) => `${gameId}-${roundNumber}-${week}-${stage || 'result'}`;
+    function recordReviewFailure(
+      key: string,
+      referenceId: number | null,
+      error: { code?: string; message?: string },
+      storyText?: string,
+    ) {
+      if (error?.code !== 'image_content_rejected') return false;
+      // A delayed response for an old portrait must not replace a newer rejection.
+      const currentId = useImageStore.getState().selectedImageId;
+      if (referenceId !== currentId && get().reviewFailures[key]?.referenceId === currentId) return true;
+      failedSceneRequests.delete(key);
+      const failure = {
+        message: error.message || '场景插画未通过内容审核，请调整场景描述或更换参考图后再生成。',
+        referenceId,
+        storyText,
+      };
+      set(state => ({ reviewFailures: { ...state.reviewFailures, [key]: failure } }));
+      return true;
+    }
+
+    function clearReviewFailure(key: string) {
+      if (!get().reviewFailures[key]) return;
+      set(state => {
+        const reviewFailures = { ...state.reviewFailures };
+        delete reviewFailures[key];
+        return { reviewFailures };
+      });
+    }
 
     const matchesSceneKey = (
       image: RoundSceneImage | null | undefined,
@@ -162,6 +205,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     resultSceneImage: null,
     isLoadingRoundSceneImage: false,
     roundSceneError: null,
+    reviewFailures: {},
     isRegeneratingRoundScene: false,
     roundSceneRegenerateError: null,
 
@@ -215,10 +259,8 @@ export const useSceneImageStore = create<SceneImageState>()(
 
       console.log(`[generateRoundSceneImage] Generating scene for week ${week}, round ${roundNumber}, stage=${stage}...`);
 
+      const playerImageId = (playerImages[selectedImageIndex] || playerImages[0])?.image_id;
       try {
-        const selectedImage = playerImages[selectedImageIndex] || playerImages[0];
-        const playerImageId = selectedImage?.image_id;
-
         const result = await api.images.generateRoundSceneImage({
           game_id: gameId,
           round_number: roundNumber,
@@ -254,17 +296,31 @@ export const useSceneImageStore = create<SceneImageState>()(
             : [...state.roundSceneImages, newScene],
         }));
 
+        clearReviewFailure(sceneKey(gameId, roundNumber, week, stage));
         console.log(`[generateRoundSceneImage] Scene generated: scene_id=${result.scene_id}`);
       } catch (err) {
+        recordReviewFailure(sceneKey(gameId, roundNumber, week, stage), playerImageId ?? null, err as Error);
         console.error(`[generateRoundSceneImage] Failed:`, err);
       }
+    },
+
+    cancelSceneRead: () => {
+      galleryVersion++;
+      if (!activeRead && !get().isLoadingRoundSceneImage) return;
+      activeRead?.cancel();
+      activeRead = undefined;
+      set({ isLoadingRoundSceneImage: false });
     },
 
     fetchRoundSceneImage: async (gameId, roundNumber, week, stage, options) => {
       if (!gameId) return;
 
-      const key = makeRequestKey(gameId, roundNumber, week, stage, options?.retry);
-      const failureKey = makeSceneFailureKey(gameId, roundNumber, week, stage);
+      const referenceId = useImageStore.getState().selectedImageId;
+      const key = makeRequestKey(gameId, roundNumber, week, referenceId, stage, options?.retry);
+      const failureKey = sceneKey(gameId, roundNumber, week, stage);
+      if (activeRead?.key === key) return activeRead.done;
+      activeRead?.cancel();
+      activeRead = undefined;
       if (options?.retry) {
         failedSceneRequests.delete(failureKey);
       } else if (failedSceneRequests.has(failureKey)) {
@@ -272,12 +328,31 @@ export const useSceneImageStore = create<SceneImageState>()(
         return;
       }
 
-      const existing = pendingRequests.get(key);
-      if (existing) {
-        return existing;
-      }
-
-      const promise = (async () => {
+      const controller = new AbortController();
+      sceneReadVersion++;
+      let wake: (() => void) | undefined;
+      let checkRequested = false;
+      let stream: EventSource | null = null;
+      const checkNow = () => {
+        if (wake) wake();
+        else checkRequested = true;
+      };
+      const onVisible = () => {
+        if (!document.hidden) checkNow();
+      };
+      const read: SceneRead = {
+        key,
+        cancel: () => {
+          controller.abort();
+          wake?.();
+          if (stream && stream === get().sseConnection) get().unsubscribeFromSceneImageEvents();
+          document.removeEventListener('visibilitychange', onVisible);
+          window.removeEventListener('online', checkNow);
+        },
+      };
+      const isCurrent = () => activeRead === read && useImageStore.getState().selectedImageId === referenceId;
+      activeRead = read;
+      read.done = (async () => {
         const applyRoundScene = (scene: { scene_id: number; week?: number; round_number?: number; story_date?: string; day_index?: number; stage?: string | null; image_url: string; scene_description: string; created_at: string; referenced_images?: number[] }) => {
           const sceneWeek = scene.week ?? week;
           const sceneRound = scene.round_number ?? roundNumber;
@@ -316,54 +391,42 @@ export const useSceneImageStore = create<SceneImageState>()(
             isLoadingRoundSceneImage: false,
             roundSceneError: null,
           }));
-          failedSceneRequests.delete(makeSceneFailureKey(gameId, sceneRound, sceneWeek, sceneStage));
+          clearReviewFailure(failureKey);
+          failedSceneRequests.delete(sceneKey(gameId, sceneRound, sceneWeek, sceneStage));
         };
 
-        const fetchRoundSceneOnce = async (retry = false) => stage
-          ? await api.images.getRoundSceneImageByStage(
-              gameId,
-              roundNumber,
-              stage,
-              week,
-              retry ? { retry: true } : undefined
-            )
-          : await api.images.getRoundSceneImage(
-              gameId,
-              roundNumber,
-              week,
-              retry ? { retry: true } : undefined
-            );
+        const fetchRoundSceneOnce = (retry = false) => {
+          const request = { retry, signal: controller.signal };
+          return stage
+            ? api.images.getRoundSceneImageByStage(gameId, roundNumber, stage, week, request)
+            : api.images.getRoundSceneImage(gameId, roundNumber, week, request);
+        };
 
-        const pollForSceneImage = async () => {
-          const maxAttempts = 12;
-          const pollIntervalMs = 5000;
+        const startWatching = () => {
+          // A stream may replay an obsolete attempt. Fetch the canonical scene
+          // on notification instead of displaying an unverified replay.
+          get().subscribeToSceneImageEvents(gameId, event => {
+            if (event.week === week && event.round_number === roundNumber &&
+                event.stage === (stage || 'result')) checkNow();
+          });
+          stream = get().sseConnection;
+          document.addEventListener('visibilitychange', onVisible);
+          window.addEventListener('online', checkNow);
+        };
 
-          for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-            await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
-
-            try {
-              const polledScene = await fetchRoundSceneOnce();
-              if (polledScene && 'scene_id' in polledScene) {
-                applyRoundScene(polledScene);
-                return;
-              }
-
-              if (polledScene && 'detail' in polledScene) {
-                console.log(`[fetchRoundSceneImage] Generation still in progress on poll attempt #${attempt + 1}`);
-                continue;
-              }
-            } catch (err) {
-              const error = err as { status?: number; message?: string };
-              if (error.status === 404) {
-                console.log("[fetchRoundSceneImage] Scene not ready yet while polling, keep waiting");
-                continue;
-              }
-              throw err;
-            }
+        const waitForCheck = (delay: number) => new Promise<void>(resolve => {
+          if (checkRequested) {
+            checkRequested = false;
+            resolve();
+            return;
           }
-
-          set({ isLoadingRoundSceneImage: false });
-        };
+          const timer = setTimeout(checkNow, delay);
+          wake = () => {
+            clearTimeout(timer);
+            wake = undefined;
+            resolve();
+          };
+        });
 
         set((state) => ({
           isLoadingRoundSceneImage: true,
@@ -380,26 +443,43 @@ export const useSceneImageStore = create<SceneImageState>()(
         }));
 
         try {
-          const scene = await fetchRoundSceneOnce(Boolean(options?.retry));
-
-          if (scene && 'scene_id' in scene) {
-            applyRoundScene(scene);
-            return;
-          } else if (scene && 'detail' in scene) {
-            console.log(`[fetchRoundSceneImage] Generation is in progress for week=${week}, round=${roundNumber}, stage=${stage || 'result'}`);
-            set({ isLoadingRoundSceneImage: true });
-            await pollForSceneImage();
-          } else {
-            set({ isLoadingRoundSceneImage: false });
+          let missingReads = 0;
+          for (let attempt = 0; isCurrent(); attempt++) {
+            if (attempt > 0) {
+              if (attempt === 1) startWatching();
+              // Stay subscribed until delivery, a terminal error, or departure.
+              // Slow down fallback reads after the first minute.
+              await waitForCheck(attempt <= 12 ? 5000 : 10000);
+              if (!isCurrent()) return;
+            }
+            try {
+              const scene = await fetchRoundSceneOnce(attempt === 0 && options?.retry);
+              if (!isCurrent()) return;
+              if (scene && 'scene_id' in scene) {
+                applyRoundScene(scene);
+                return;
+              }
+              if (!scene || !('detail' in scene)) throw new Error("插画响应不完整");
+              missingReads = 0;
+              clearReviewFailure(failureKey);
+            } catch (err) {
+              if (!isCurrent()) return;
+              const { status } = err as { status?: number };
+              if (status === 202) continue;
+              if (attempt > 0 && status === 404 && ++missingReads <= 3) continue;
+              // Recover interrupted reads without retrying a generation failure.
+              if (err instanceof TypeError || (err instanceof Error && err.name === 'AbortError')) continue;
+              throw err;
+            }
           }
         } catch (err) {
-          const error = err as { status?: number; message?: string };
-          if (error.status === 202) {
-            // ★ 202 Accepted - 后端已触发生成，保持加载状态
-            console.log(`[fetchRoundSceneImage] Generation triggered by backend, waiting...`);
-            // 保持 isLoadingRoundSceneImage = true，前端会继续轮询
+          if (!isCurrent()) return;
+          const error = err as { status?: number; code?: string; message?: string };
+          if (recordReviewFailure(failureKey, referenceId, error)) {
+            set({ isLoadingRoundSceneImage: false, roundSceneError: null });
           } else if (error.status !== 404) {
             console.error(`[fetchRoundSceneImage] Failed:`, err);
+            clearReviewFailure(failureKey);
             failedSceneRequests.add(failureKey);
             set({
               isLoadingRoundSceneImage: false,
@@ -410,29 +490,46 @@ export const useSceneImageStore = create<SceneImageState>()(
             set({ isLoadingRoundSceneImage: false });
           }
         } finally {
-          pendingRequests.delete(key);
+          if (activeRead === read) {
+            read.cancel();
+            activeRead = undefined;
+            if (get().isLoadingRoundSceneImage) set({ isLoadingRoundSceneImage: false });
+          }
         }
       })();
 
-      pendingRequests.set(key, promise);
-      return promise;
+      return read.done;
     },
 
     fetchAllRoundSceneImages: async (gameId, currentRound, currentWeek) => {
       if (!gameId) return;
 
+      const version = ++galleryVersion;
+      const readVersion = sceneReadVersion;
+      const duringRead = Boolean(activeRead);
       set({ isLoadingRoundSceneImage: true });
 
       try {
         const result = await api.images.getAllRoundSceneImages(gameId);
+        if (version !== galleryVersion) return;
         const scenes: RoundSceneImage[] = (result.scenes || []).map(s => ({
           ...s,
           stage: s.stage || 'result',
           referenced_images: s.referenced_images || [],
         }));
 
+        // A late gallery snapshot must not clear a pending or just-delivered scene.
+        if (duringRead || activeRead || sceneReadVersion !== readVersion) {
+          const latest = get().roundSceneImages;
+          const missing = scenes.filter(scene => !latest.some(item =>
+            matchesSceneKey(item, scene.round_number, scene.week, scene.stage)));
+          set({ roundSceneImages: [...latest, ...missing], isLoadingRoundSceneImage: Boolean(activeRead) });
+          return;
+        }
+
         scenes.forEach(scene => {
-          failedSceneRequests.delete(makeSceneFailureKey(gameId, scene.round_number, scene.week, scene.stage));
+          clearReviewFailure(sceneKey(gameId, scene.round_number, scene.week, scene.stage));
+          failedSceneRequests.delete(sceneKey(gameId, scene.round_number, scene.week, scene.stage));
         });
 
         const currentEventScene = scenes.find(
@@ -454,7 +551,7 @@ export const useSceneImageStore = create<SceneImageState>()(
         });
       } catch (err) {
         console.error("[fetchAllRoundSceneImages] Failed:", err);
-        set({ isLoadingRoundSceneImage: false });
+        if (!activeRead && version === galleryVersion) set({ isLoadingRoundSceneImage: false });
       }
     },
 
@@ -527,12 +624,13 @@ export const useSceneImageStore = create<SceneImageState>()(
 
       try {
         const scene = stage
-          ? await api.images.getRoundSceneImageByStage(gameId, round, stage, week)
-          : await api.images.getRoundSceneImage(gameId, round, week);
+          ? await api.images.getRoundSceneImageByStage(gameId, round, stage, week, { lookupOnly: true })
+          : await api.images.getRoundSceneImage(gameId, round, week, { lookupOnly: true });
 
         if (requestId !== latestHistoryImageRequestId) return;
 
         if (scene && scene.scene_id) {
+          clearReviewFailure(historySceneKey(gameId, round, week, stage));
           const sceneWithStage: RoundSceneImage = {
             scene_id: scene.scene_id,
             week: scene.week ?? week,
@@ -588,10 +686,8 @@ export const useSceneImageStore = create<SceneImageState>()(
 
       set({ isGeneratingHistoryImage: true });
 
+      const playerImageId = (playerImages[selectedImageIndex] || playerImages[0])?.image_id;
       try {
-        const selectedImage = playerImages[selectedImageIndex] || playerImages[0];
-        const playerImageId = selectedImage?.image_id;
-
         const result = await api.images.generateRoundSceneImage({
           game_id: gameId,
           round_number: round,
@@ -623,10 +719,13 @@ export const useSceneImageStore = create<SceneImageState>()(
             : [...state.roundSceneImages, newScene],
           isGeneratingHistoryImage: false,
         }));
+        clearReviewFailure(historySceneKey(gameId, round, week, stage));
         console.log(`[generateHistorySceneImage] Scene generated: scene_id=${result.scene_id}`);
       } catch (err) {
         console.error(`[generateHistorySceneImage] Failed:`, err);
         set({ isGeneratingHistoryImage: false });
+        const key = historySceneKey(gameId, round, week, stage);
+        if (recordReviewFailure(key, playerImageId ?? null, err as Error, storyText)) throw err;
       }
     },
 
@@ -695,9 +794,11 @@ export const useSceneImageStore = create<SceneImageState>()(
 
     // ==================== Cache Actions ====================
     clearImageCache: () => {
+      get().cancelSceneRead();
       console.log("[clearImageCache] Clearing image cache...");
       failedSceneRequests.clear();
       set({
+        reviewFailures: {},
         roundSceneImages: [],
         currentRoundSceneImage: null,
         eventSceneImage: null,
@@ -733,6 +834,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     },
 
     clearCurrentRoundImages: () => {
+      get().cancelSceneRead();
       set({
         roundSceneImages: [],
         currentRoundSceneImage: null,
@@ -743,7 +845,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     },
 
     // ==================== SSE Actions ====================
-    subscribeToSceneImageEvents: (gameId) => {
+    subscribeToSceneImageEvents: (gameId, notify) => {
       const { sseConnection } = get();
 
       // 关闭已有连接
@@ -756,7 +858,13 @@ export const useSceneImageStore = create<SceneImageState>()(
       const url = `/api/images/scene/events/${gameId}`;
       console.log(`[SSE] Connecting to ${url}`);
 
-      const es = new EventSource(url);
+      let es: EventSource;
+      try {
+        es = new EventSource(url);
+      } catch {
+        // Browsers may disable streaming. The timed reads still run.
+        return;
+      }
 
       es.onopen = () => {
         console.log(`[SSE] Connected for game ${gameId}`);
@@ -767,13 +875,21 @@ export const useSceneImageStore = create<SceneImageState>()(
           const data: SceneImageSSEEvent = JSON.parse(event.data);
           console.log(`[SSE] Received event: type=${data.type}, game=${data.game_id}, round=${data.round_number}, stage=${data.stage}`);
 
-          if (data.type === "heartbeat") {
-            return;
-          }
+          if (get().sseConnection !== es || data.game_id !== gameId) return;
+          if (data.type !== "scene_image_ready" && data.type !== "scene_image_failed") return;
+          if (notify) return notify(data);
 
           if (data.type === "scene_image_failed") {
             console.warn(`[SSE] Scene generation failed: code=${data.code}`);
-            failedSceneRequests.add(makeSceneFailureKey(data.game_id, data.round_number, data.week, data.stage));
+            const key = sceneKey(data.game_id, data.round_number, data.week, data.stage);
+            const referenceId = data.player_image_id ?? null;
+            if (data.code === 'image_content_rejected' && referenceId !== useImageStore.getState().selectedImageId) return;
+            if (recordReviewFailure(key, referenceId, data)) {
+              set({ isLoadingRoundSceneImage: false, roundSceneError: null });
+              return;
+            }
+            clearReviewFailure(key);
+            failedSceneRequests.add(key);
             set({
               isLoadingRoundSceneImage: false,
               roundSceneError: data.message || "场景插画生成失败，请稍后重试",
@@ -782,7 +898,8 @@ export const useSceneImageStore = create<SceneImageState>()(
           }
 
           if (data.type === "scene_image_ready") {
-            failedSceneRequests.delete(makeSceneFailureKey(data.game_id, data.round_number, data.week, data.stage));
+            clearReviewFailure(sceneKey(data.game_id, data.round_number, data.week, data.stage));
+            failedSceneRequests.delete(sceneKey(data.game_id, data.round_number, data.week, data.stage));
             const newScene: RoundSceneImage = {
               scene_id: data.scene_id ?? 0,
               week: data.week,

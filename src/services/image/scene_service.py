@@ -22,7 +22,9 @@ from src.services.image.appearance_anchor import CharacterAppearanceAnchor
 from src.services.image.style_manager import style_manager
 from src.services.image_storage import ImageStorageService
 
-from src.observability.diagnostics import emit_diagnostic
+from src.observability.diagnostics import diagnostic_context, emit_diagnostic
+from src.services.image.scene_prefetch import DailyScene, RenderedScene, scene_prefetch
+from src.services.portrait_selection import selected_portrait
 
 logger = logging.getLogger(__name__)
 
@@ -109,80 +111,13 @@ class SceneImageService:
         self.image_client = image_client or ImageClient()
         self.storage_service = storage_service or ImageStorageService()
 
-    def generate_round_scene_image(
-        self,
-        game_id: int,
-        round_number: int,
-        story_text: str,
-        character_settings: Dict[str, Any],
-        player_name: str,
-        player_image_id: Optional[int] = None,
-        stage: str = "result",
-        week: Optional[int] = None,
-        get_week_func: Optional[Callable[[], int]] = None,
-        get_player_image_func: Optional[Callable[[int, Optional[int]], tuple]] = None,
-        story_date: Optional[str] = None,
-        day_index: Optional[int] = None,
-    ) -> "SceneImage":
-        """
-        自动生成每轮场景插画
-
-        Args:
-            game_id: 游戏ID
-            round_number: 轮次
-            story_text: 故事文本
-            character_settings: 角色设定
-            player_name: 玩家角色名称
-            player_image_id: 可选的玩家形象图片ID
-            stage: 场景阶段
-            week: 周数
-            get_week_func: 获取周数的函数
-            get_player_image_func: 获取玩家图片的函数
-
-        Returns:
-            SceneImage 实例
-        """
-        from src.database.models import SceneImage
-
-        week_display = f"第{week + 1}周" if week is not None else "未知周"
-        logger.info(
-            f"生成场景插画: game={game_id}, {week_display}, round {round_number}, stage={stage}"
-        )
-
-        if week is None and get_week_func:
-            week = get_week_func()
-
-        # 检查是否已存在
-        existing = (
-            self.db.query(SceneImage)
-            .filter(
-                SceneImage.game_id == game_id,
-                SceneImage.week == week,
-                SceneImage.round_number == round_number,
-                SceneImage.stage == stage,
-            )
-            .first()
-        )
-        if existing:
-            # ★ 验证文件是否真实存在，如果不存在则删除记录并重新生成
-            if existing.storage_path and self.storage_service.image_exists(
-                str(existing.storage_path),  # type: ignore[arg-type]
-                str(existing.storage_type) if existing.storage_type else None,  # type: ignore[arg-type]
-            ):
-                week_display = f"第{week + 1}周" if week is not None else "未知周"
-                logger.info(
-                    f"场景插画已存在: {week_display}, round {round_number}, stage={stage}, 跳过"
-                )
-                return existing
-            else:
-                # 文件不存在，删除数据库记录并重新生成
-                week_display = f"第{week + 1}周" if week is not None else "未知周"
-                logger.warning(
-                    f"场景插画记录存在但文件丢失: {week_display}, round {round_number}, stage={stage}, 重新生成"
-                )
-                self.db.delete(existing)
-                self.db.commit()
-
+    def render_round_scene(
+        self, *, game_id: int, story_text: str, character_settings: Dict[str, Any],
+        player_name: str, player_image_id: Optional[int], week: Optional[int],
+        get_player_image_func: Optional[Callable[[int, Optional[int]], tuple[Optional[str], Optional[int]]]],
+        speculative: bool = False,
+    ) -> RenderedScene:
+        """Render without writing a file or making the branch visible."""
         char_info = self._build_char_info(character_settings, player_name)
 
         # ★ 从故事文本检测情感基调
@@ -195,7 +130,8 @@ class SceneImageService:
             logger.info(f"Using game palette: {palette.name}")
         else:
             palette = style_manager.get_palette(detected_mood)
-            style_manager.set_game_palette(game_id, detected_mood)
+            if not speculative:
+                style_manager.set_game_palette(game_id, detected_mood)
             logger.info(f"Setting new palette for game: {palette.name}")
 
         # ★ 应用时序色彩变化（如果有周数信息）
@@ -207,8 +143,7 @@ class SceneImageService:
             temporal_hint = temporal_palette.atmosphere
             logger.info(f"Applied temporal progression: week {week}, hint: {temporal_hint[:50]}...")
 
-        diagnostic_phase = "generation"
-        try:
+        with diagnostic_context(game_id=game_id):
             # Step 1: 分析故事选择场景
             scene_desc, illustration_prompt = self.image_client.analyze_story_for_illustration(
                 story_text=story_text[:2000],
@@ -285,13 +220,13 @@ class SceneImageService:
                 color_palette=palette.build_prompt_segment(),
             )
 
-            def generate_image():
+            def scene_prompt() -> str:
                 if reference_url:
                     # ★ 使用锚点构建更精确的编辑提示词
                     if appearance_anchor:
                         anchor_desc = appearance_anchor.build_prompt_segment()
                         facial_sig = appearance_anchor.facial_signature or ""
-                        edit_prompt = f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
+                        return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
 {era_constraints}
 
@@ -319,8 +254,7 @@ class SceneImageService:
 - 多人物区分要求：同性别同年龄段的人物必须有至少3处明显不同的外貌特征
 - 人物与新场景的光影要自然融合，投影方向一致
 - 色调要与场景整体调性协调"""
-                    else:
-                        edit_prompt = f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
+                    return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
 {era_constraints}
 
@@ -340,69 +274,152 @@ class SceneImageService:
 - 人物与新场景的光影要自然融合，投影方向一致
 - 色调要与场景整体调性协调"""
 
+                return final_prompt
+
+            def generate_image(prompt: str, use_reference: bool):
+                if use_reference and reference_url:
                     results = self.image_client.edit_image(
                         reference_image=reference_url,
-                        prompt=edit_prompt,
+                        prompt=prompt,
                         size="1664*928",
                         num_images=1,
                         extra_params={"negative_prompt": self.SCENE_EDIT_NEGATIVE_PROMPT},
                     )
 
-                    if results:
-                        return results[0][0], edit_prompt
-                    else:
+                    if not results:
                         raise ImageGenerationError("Failed to generate scene image with reference")
-                else:
-                    image_data, _ = self.image_client.generate_image(
-                        prompt=final_prompt,
-                        size="1664*928",
-                        extra_params={"prompt_extend": True},
-                    )
-                    return image_data, final_prompt
+                    return results[0][0], prompt
 
-            # 尝试生成，如果触发内容审核则改写后重试
-            # ★ 如果edit_image无法保持面部一致性，回退到generate_image使用详细面部描述
-            try:
-                image_data, used_prompt = generate_image()
-            except ImageProviderError:
-                raise
-            except ImageGenerationError as e:
-                # edit_image可能无法保持面部特征，回退到generate_image
-                if reference_url and appearance_anchor:
-                    logger.warning(
-                        f"edit_image failed or may not preserve face well, "
-                        f"falling back to generate_image with explicit facial description: {e}"
-                    )
-                    image_data, used_prompt = self.image_client.generate_image(
-                        prompt=final_prompt,
-                        size="1664*928",
-                        extra_params={"prompt_extend": True},
-                    )
-                else:
-                    raise
-            except ContentInspectionError as e:
-                logger.warning("Content inspection failed, attempting prompt rewrite and retry...")
-                api_error = e.api_error_message or str(e)
-                logger.info(f"API error message: {api_error}")
-
-                new_scene_desc, new_prompt = self.image_client.rewrite_prompt_for_content_safety(
-                    original_prompt=final_prompt,
-                    scene_desc=scene_desc,
-                    character_info=char_info,
-                    api_error_message=api_error,
+                return self.image_client.generate_image(
+                    prompt=prompt,
+                    size="1664*928",
+                    extra_params={"prompt_extend": True},
                 )
 
-                scene_desc = new_scene_desc
-                final_prompt = new_prompt
-                illustration_prompt = new_prompt
-
-                logger.debug(f"Retrying with rewritten prompt: {new_prompt[:100]}...")
-
+            prompt = scene_prompt()
+            use_reference = bool(reference_url)
+            try:
                 try:
-                    image_data, used_prompt = generate_image()
-                except ContentInspectionError as e2:
-                    logger.error(f"Content inspection still failed after rewrite: {e2}")
-                    raise ImageContentError("内容审核未通过，请尝试使用其他描述方式", new_prompt)
+                    image_data, used_prompt = generate_image(prompt, use_reference)
+                except (ContentInspectionError, ImageProviderError):
+                    raise
+                except ImageGenerationError:
+                    if not (use_reference and appearance_anchor):
+                        raise
+                    # Preserve the text-only fallback for an ordinary editing failure.
+                    use_reference = False
+                    prompt = final_prompt
+                    image_data, used_prompt = generate_image(prompt, use_reference)
+            except ContentInspectionError as e:
+                scene_desc, revised_prompt = self.image_client.rewrite_prompt_for_content_safety(
+                    original_prompt=prompt,
+                    scene_desc=scene_desc,
+                    character_info=char_info,
+                    api_error_message=e.api_error_message or str(e),
+                )
+                if not revised_prompt.strip() or revised_prompt.strip() == prompt.strip():
+                    raise
+                image_data, used_prompt = generate_image(revised_prompt, use_reference)
+
+            return RenderedScene(image_data, scene_desc, used_prompt, referenced_image_ids)
+
+    def generate_round_scene_image(
+        self,
+        game_id: int,
+        round_number: int,
+        story_text: str,
+        character_settings: Dict[str, Any],
+        player_name: str,
+        player_image_id: Optional[int] = None,
+        stage: str = "result",
+        week: Optional[int] = None,
+        get_week_func: Optional[Callable[[], int]] = None,
+        get_player_image_func: Optional[Callable[[int, Optional[int]], tuple]] = None,
+        story_date: Optional[str] = None,
+        day_index: Optional[int] = None,
+    ) -> "SceneImage":
+        """
+        自动生成每轮场景插画
+
+        Args:
+            game_id: 游戏ID
+            round_number: 轮次
+            story_text: 故事文本
+            character_settings: 角色设定
+            player_name: 玩家角色名称
+            player_image_id: 可选的玩家形象图片ID
+            stage: 场景阶段
+            week: 周数
+            get_week_func: 获取周数的函数
+            get_player_image_func: 获取玩家图片的函数
+
+        Returns:
+            SceneImage 实例
+        """
+        from src.database.models import SceneImage
+
+        week_display = f"第{week + 1}周" if week is not None else "未知周"
+        logger.info(
+            f"生成场景插画: game={game_id}, {week_display}, round {round_number}, stage={stage}"
+        )
+
+        if week is None and get_week_func:
+            week = get_week_func()
+
+        # 检查是否已存在
+        existing = (
+            self.db.query(SceneImage)
+            .filter(
+                SceneImage.game_id == game_id,
+                SceneImage.week == week,
+                SceneImage.round_number == round_number,
+                SceneImage.stage == stage,
+            )
+            .first()
+        )
+        if existing:
+            # ★ 验证文件是否真实存在，如果不存在则删除记录并重新生成
+            if existing.storage_path and self.storage_service.image_exists(
+                str(existing.storage_path),  # type: ignore[arg-type]
+                str(existing.storage_type) if existing.storage_type else None,  # type: ignore[arg-type]
+            ):
+                week_display = f"第{week + 1}周" if week is not None else "未知周"
+                logger.info(
+                    f"场景插画已存在: {week_display}, round {round_number}, stage={stage}, 跳过"
+                )
+                return existing
+            else:
+                # 文件不存在，删除数据库记录并重新生成
+                week_display = f"第{week + 1}周" if week is not None else "未知周"
+                logger.warning(
+                    f"场景插画记录存在但文件丢失: {week_display}, round {round_number}, stage={stage}, 重新生成"
+                )
+                self.db.delete(existing)
+                self.db.commit()
+
+        diagnostic_phase = "generation"
+        try:
+            rendered = None
+            if (stage == "event" and day_index is not None and story_date
+                    and round_number == day_index and week == day_index // 7):
+                def current_portrait() -> Optional[int]:
+                    if player_image_id is not None:
+                        return player_image_id
+                    portrait = selected_portrait(self.db, game_id)
+                    return int(portrait.image_id) if portrait is not None else None
+
+                rendered = scene_prefetch.take(
+                    DailyScene(game_id, day_index, story_date, story_text,
+                               character_settings, player_name),
+                    current_portrait,
+                )
+            if rendered is None:
+                rendered = self.render_round_scene(
+                    game_id=game_id, story_text=story_text, character_settings=character_settings,
+                    player_name=player_name, player_image_id=player_image_id, week=week,
+                    get_player_image_func=get_player_image_func,
+                )
+            image_data, scene_desc, used_prompt, referenced_image_ids = rendered
 
             diagnostic_phase = "storage"
             # Step 4: 保存图片
@@ -473,8 +490,12 @@ class SceneImageService:
                 raise ImageServiceError("场景插画创建失败：无法获取或创建记录")
 
         except ContentInspectionError as e:
-            logger.warning(f"Content inspection failed for round scene: {e}")
-            raise ImageContentError(str(e), e.original_prompt or "")
+            raise ImageProviderServiceError.from_provider(ImageProviderError(
+                code="image_content_rejected",
+                category="invalid_request",
+                retryable=False,
+                public_message="场景插画未通过内容审核，请调整场景描述或更换参考图后再生成。",
+            )) from e
         except ImageProviderError as e:
             self.db.rollback()
             raise ImageProviderServiceError.from_provider(e) from e

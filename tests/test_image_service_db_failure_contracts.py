@@ -103,3 +103,62 @@ def test_provider_failure_rolls_back_scene_slot_and_preserves_safe_metadata(db_s
         .count()
         == 0
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reject_again", [False, True])
+def test_reference_scene_rewrites_rejected_input_once(db_session, tmp_path, reject_again):
+    from unittest.mock import Mock
+    from src.ai.image_exceptions import ContentInspectionError
+
+    provider = Mock(spec=["analyze_story_for_illustration", "edit_image", "rewrite_prompt_for_content_safety"])
+    provider.analyze_story_for_illustration.return_value = ("原场景", "原画面")
+    rejection = ContentInspectionError("审核未通过")
+    provider.edit_image.side_effect = [
+        rejection, rejection if reject_again else [(b"image", "公园的长椅")],
+    ]
+    provider.rewrite_prompt_for_content_safety.return_value = ("公园", "公园的长椅")
+    service = SceneImageService(db_session, image_client=provider, storage_service=ImageStorageService(local_path=tmp_path))
+    game = _game(db_session)
+    kwargs = dict(game_id=game.game_id, week=0, round_number=1, story_text="故事",
+                  character_settings={}, player_name="主角", get_player_image_func=lambda *_: ("ref", None))
+
+    if reject_again:
+        with pytest.raises(ImageProviderServiceError) as raised:
+            service.generate_round_scene_image(**kwargs)
+        assert raised.value.code == "image_content_rejected"
+        assert raised.value.retryable is False
+        assert "场景描述" in raised.value.public_message and "参考图" in raised.value.public_message
+        assert db_session.query(SceneImage).filter_by(game_id=game.game_id).count() == 0
+    else:
+        scene = service.generate_round_scene_image(**kwargs)
+        assert scene.scene_description == "公园"
+        assert scene.final_prompt == "公园的长椅"
+
+    first, second = provider.edit_image.call_args_list
+    provider.rewrite_prompt_for_content_safety.assert_called_once()
+    assert provider.rewrite_prompt_for_content_safety.call_args.kwargs["original_prompt"] == first.kwargs["prompt"]
+    assert second.kwargs["prompt"] == "公园的长椅"
+    assert second.kwargs["reference_image"] == first.kwargs["reference_image"]
+
+
+@pytest.mark.integration
+def test_text_scene_does_not_resubmit_an_unchanged_rewrite(db_session, tmp_path):
+    from unittest.mock import Mock
+    from src.ai.image_exceptions import ContentInspectionError
+
+    provider = Mock(spec=_SceneProvider)
+    provider.analyze_story_for_illustration.return_value = ("原场景", "原画面")
+    provider.generate_image.side_effect = ContentInspectionError("审核未通过")
+    provider.rewrite_prompt_for_content_safety = Mock(
+        side_effect=lambda **kwargs: ("原场景", kwargs["original_prompt"]),
+    )
+    service = SceneImageService(db_session, image_client=provider, storage_service=ImageStorageService(local_path=tmp_path))
+    with pytest.raises(ImageProviderServiceError) as raised:
+        service.generate_round_scene_image(
+            game_id=_game(db_session).game_id, week=0, round_number=1, story_text="故事",
+            character_settings={}, player_name="主角",
+        )
+    assert raised.value.code == "image_content_rejected"
+    provider.generate_image.assert_called_once()
+    provider.rewrite_prompt_for_content_safety.assert_called_once()
