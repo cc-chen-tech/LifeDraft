@@ -864,6 +864,30 @@ describe("StoryListeningExperience", () => {
     expect(toggle).toHaveFocus();
   });
 
+  it("ignores automatic scrolling and cancels a pending reveal when the reader scrolls back", async () => {
+    jest.useFakeTimers();
+    renderExperience();
+    const pane = await screen.findByRole("region", { name: "故事正文" });
+    Object.defineProperties(pane, { scrollHeight: { value: 800 }, clientHeight: { value: 300 } });
+    fireEvent.scroll(pane, { target: { scrollTop: 500 } });
+    await act(async () => { await jest.advanceTimersByTimeAsync(500); });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.touchStart(pane, { touches: [{ clientY: 250 }] });
+    fireEvent.touchMove(pane, { touches: [{ clientY: 150 }] });
+    fireEvent.scroll(pane, { target: { scrollTop: 250 } });
+    await act(async () => { await jest.advanceTimersByTimeAsync(500); });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.scroll(pane, { target: { scrollTop: 497 } });
+    await act(async () => { await jest.advanceTimersByTimeAsync(500); });
+    expect(screen.getByRole("dialog", { name: "你的选择" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "关闭选项" }));
+    fireEvent.scroll(pane, { target: { scrollTop: 500 } });
+    await act(async () => { await jest.advanceTimersByTimeAsync(500); });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("lets readers browse and return without moving playback", async () => {
     renderExperience();
     const first = await screen.findByRole("button", { name: "第一段故事。" });

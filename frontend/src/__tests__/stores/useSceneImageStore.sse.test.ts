@@ -1,3 +1,4 @@
+import { useImageStore } from '@/stores/useImageStore';
 import { useSceneImageStore } from '@/stores/useSceneImageStore';
 
 class FakeEventSource {
@@ -128,6 +129,30 @@ describe('useSceneImageStore SSE contracts', () => {
     expect(state.roundSceneError).toBe('图片生成额度暂时不可用，请稍后再试');
     expect(state.resultSceneImage).toBe(currentScene);
     expect(state.roundSceneImages).toEqual([currentScene]);
+  });
+
+  it('keeps content review events scoped to the rejected stage', () => {
+    useSceneImageStore.getState().subscribeToSceneImageEvents(42);
+    FakeEventSource.instances[0].emit({
+      type: 'scene_image_failed', game_id: 42, week: 4, round_number: 1, stage: 'event',
+      code: 'image_content_rejected', message: '请调整场景描述或更换参考图', retryable: false,
+    });
+    const { reviewFailures } = useSceneImageStore.getState();
+    expect(reviewFailures['42-1-4-event']?.message).toBe('请调整场景描述或更换参考图');
+    expect(reviewFailures['42-1-4-result']).toBeUndefined();
+  });
+
+  it('ignores a replayed review failure from a previously selected portrait', () => {
+    useImageStore.setState({ selectedImageId: 22 });
+    useSceneImageStore.getState().subscribeToSceneImageEvents(44);
+    useSceneImageStore.setState({ isLoadingRoundSceneImage: true });
+    FakeEventSource.instances[0].emit({
+      type: 'scene_image_failed', game_id: 44, week: 0, round_number: 1, stage: 'event',
+      code: 'image_content_rejected', player_image_id: 11, retryable: false,
+    });
+    expect(useSceneImageStore.getState().reviewFailures['44-1-0-event']).toBeUndefined();
+    expect(useSceneImageStore.getState().isLoadingRoundSceneImage).toBe(true);
+    useImageStore.setState({ selectedImageId: null });
   });
 
   it('keeps state unchanged for heartbeat messages', () => {

@@ -1,5 +1,6 @@
 """Provider-free contracts for image router local delivery boundaries."""
 
+import asyncio
 import json
 from unittest.mock import MagicMock
 
@@ -100,6 +101,37 @@ async def test_owned_scene_event_stream_preserves_cached_payload(db_session) -> 
         assert payload == event
     finally:
         _scene_image_latest.pop(event_key, None)
+
+
+@pytest.mark.asyncio
+async def test_live_scene_stream_wakes_on_background_publication(db_session) -> None:
+    owner, game = _owner_game(db_session)
+    game_id = int(game.game_id)
+    event = {
+        "type": "scene_image_ready", "game_id": game_id, "week": 1,
+        "round_number": 9, "stage": "event", "timestamp": "2026-12-12T14:41:22",
+        "image_url": "/api/images/file/late.webp",
+    }
+    key = _get_event_key(game_id, 1, 9, "event")
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    request = Request({"type": "http", "headers": []}, receive=receive)
+    response = await scene_image_events(
+        request, game_id, once=False, db=db_session, user=int(owner.user_id),
+    )
+    stream = response.body_iterator
+    try:
+        assert "heartbeat" in await anext(stream)
+        # The publisher runs in the image worker, not the asyncio thread.
+        result = asyncio.create_task(anext(stream))
+        await asyncio.to_thread(_publish_scene_image_event, event)
+        chunk = await asyncio.wait_for(result, timeout=2)
+        assert json.loads(chunk.removeprefix("data: ")) == event
+    finally:
+        await stream.aclose()
+        _scene_image_latest.pop(key, None)
 
 
 def test_image_ownership_rejects_missing_and_foreign_resources(db_session) -> None:

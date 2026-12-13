@@ -697,6 +697,9 @@ def _run_prefetch_worker_impl(
             int((time.monotonic() - generation_started) * 1000),
         )
 
+        _prefetch_story_image(
+            task_id=task_id, game_id=game_id, projected_state=projection.state, event=next_event,
+        )
         phase = "promotion"
         _promote_demanded_prefetch(
             task_id=task_id,
@@ -788,6 +791,9 @@ def _run_demanded_prefetch_worker_impl(
                 task_id,
                 game_id,
                 int((time.monotonic() - generation_started) * 1000),
+            )
+            _prefetch_story_image(
+                task_id=task_id, game_id=game_id, projected_state=projected_state, event=next_event,
             )
             phase = "promotion"
             _promote_demanded_prefetch(
@@ -950,6 +956,47 @@ def probe_demanded_prefetch(
     return DemandedPrefetchProbe(task_id, status, True, None)
 
 
+def _prefetch_story_image(
+    *, task_id: int, game_id: int, projected_state: Any, event: GameEvent,
+) -> None:
+    from config.feature_flags import get_feature
+
+    if not get_feature("daily_recommended_prefetch"):
+        return
+    try:
+        from src.database.models import DailyRecommendedPrefetch, SessionLocal
+        from src.services.image.scene_prefetch import DailyScene, PreparedScene, scene_prefetch
+        from src.services.image_service import ImageService, get_image_thread_pool
+
+        state = projected_state.model_dump(
+            mode="json", include={"character_settings", "player_name", "timeline"},
+        )
+        settings = state.get("character_settings") or {}
+        identity = settings.get("identity")
+        name = identity.get("name") if isinstance(identity, dict) else None
+        scene = DailyScene(
+            game_id=game_id, day_index=int(state["timeline"]["day_index"]),
+            story_date=str(event.story_date), story_text=event.event_description,
+            character_settings=settings, player_name=state.get("player_name") or name or "主角",
+        )
+
+        payload = event.model_dump(mode="json")
+
+        def render() -> Optional[PreparedScene]:
+            with SessionLocal() as db:
+                task = db.get(DailyRecommendedPrefetch, task_id)
+                if (task is None or task.game_id != game_id
+                        or task.status not in {"story_ready", "ready", "consumed"}
+                        or task.next_event_json != payload):
+                    return None
+                return ImageService(db).prepare_daily_scene(scene)
+
+        scene_prefetch.submit(scene, get_image_thread_pool(), render)
+    except Exception as error:
+        emit_diagnostic("prefetch_postprocess", phase="image_enqueue", outcome="failed",
+                        error=error, job_id=task_id, game_id=game_id)
+
+
 def _prefetch_story_voice(
     *,
     task_id: int,
@@ -963,6 +1010,7 @@ def _prefetch_story_voice(
     from config.feature_flags import get_feature
     from src.api.schemas import ReadingContext, StoryVoiceReadingRequest
     from src.database.models import SessionLocal
+    from src.services.minimax_voice_catalog import normalize_story_voice_id
     from src.services.story_voice_reading import (
         StoryVoiceReadingService,
         normalize_text_hash,
@@ -992,7 +1040,7 @@ def _prefetch_story_voice(
                 text_hash=normalize_text_hash(event.event_description),
                 text=event.event_description,
             ),
-            voice_id=voice_id,
+            voice_id=normalize_story_voice_id(voice_id),
             speed=speed,
             auto_play=False,
         )
@@ -1054,7 +1102,7 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
             # Invalidation and promotion share the live game lock. Re-read the
             # row after acquiring it so a waiting promotion cannot resurrect a
             # task that a semantic setting edit just fenced.
-            task = db.get(DailyRecommendedPrefetch, task_id)
+            task = db.get(DailyRecommendedPrefetch, task_id, populate_existing=True)
             if (
                 task is None
                 or not task.demanded
@@ -1077,6 +1125,7 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
                 != normalize_daily_timeline(timeline)["current_date"]
             ):
                 return False
+            user_id = int(task.user_id) if task.user_id is not None else None
             state.current_event_data = next_event.model_dump()
             game_loop.current_event = next_event
             if not get_game_db().save_game_progress(game_id, state):
@@ -1098,10 +1147,21 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
                     "Promoted recommended prefetch bookkeeping failed after save: task=%s",
                     task_id,
                 )
-            return True
     except Exception:
         db.rollback()
         logger.exception("Failed to promote demanded recommended prefetch")
         return False
     finally:
         db.close()
+
+    # A reader who chose while generation was running may receive this event
+    # directly from the waiting request, without a new /event subscription.
+    # Continue one day ahead only after the live choice was saved.
+    try:
+        if game_loop.current_event is next_event:
+            ensure_daily_recommended_prefetch(
+                game_id=game_id, user_id=user_id, game_loop=game_loop,
+            )
+    except Exception:
+        logger.exception("Failed to enqueue the next recommendation after task %s", task_id)
+    return True

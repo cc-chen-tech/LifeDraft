@@ -26,6 +26,7 @@ type AudioFixture = {
 };
 
 type FixtureOptions = {
+  longStory?: boolean;
   failFirstAudioRequest?: boolean;
   progress?: { paragraphIndex: number; positionMs: number };
   stallFirstJobPoll?: boolean;
@@ -136,7 +137,7 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
   let failNextAudioRequest = options.failFirstAudioRequest === true;
   const story = [
     '第一段：雨后的书铺里，林舟发现了一封没有署名的信。',
-    '第二段：他沿着墨迹留下的线索走向河边仓库。',
+    '第二段：他沿着墨迹留下的线索走向河边仓库。' + (options.longStory ? '雨点落在信封上，字迹渐渐洇开。'.repeat(20) : ''),
     '第三段：晨雾散去时，仓门后传来熟悉的脚步声。',
   ].join('\n\n');
   const timeline = {
@@ -308,6 +309,28 @@ async function expectErrorWatchdogArmed(
 }
 
 test.describe('StoryListeningExperience audio transport', () => {
+  test('manual reading reveals choices while narration continues after selecting a paragraph', async ({ page, isMobile }) => {
+    const fixture = await installFixture(page, { longStory: true });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const story = page.getByRole('region', { name: '故事正文' });
+    const first = story.getByRole('button').first();
+    await first.click();
+    const choices = page.getByRole('dialog', { name: '你的选择' });
+    await expect(choices).toHaveCount(0);
+    if (isMobile) {
+      await story.press('End');
+    } else {
+      await story.hover();
+      await page.mouse.wheel(0, 1600);
+    }
+    await expect(choices.getByRole('button', { name: /拆开信封/ })).toBeInViewport({ ratio: 1 });
+    await expectRealPlayback(page);
+    await choices.getByRole('button', { name: '关闭选项' }).click();
+    await expect(choices).toHaveCount(0);
+    expect(fixture.choiceRequests).toBe(0);
+  });
+
   test('recovers the original voice after a real 20s job poll timeout', async ({ page }) => {
     const fixture = await installFixture(page, { stallFirstJobPoll: true });
     await page.goto(`/play?gameId=${GAME_ID}`);
