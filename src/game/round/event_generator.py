@@ -228,7 +228,7 @@ class RoundEventGenerator:
         )
         self._player_state_override = staged_state
         self.event_callback = None
-        live_commit_started = False
+        written: Optional[set[tuple[str, Optional[str]]]] = None
         try:
             with self.character_introduction_service.use_player_state(staged_state):
                 event = self._generate_round_event_impl(
@@ -257,8 +257,7 @@ class RoundEventGenerator:
             if getattr(live_state, "timeline", None) != original_timeline:
                 raise StoryGenerationFailure("stale daily generation transaction")
 
-            live_commit_started = True
-            self._apply_daily_changes(live_state, original_state, staged_state)
+            written = self._apply_daily_changes(live_state, original_state, staged_state)
             self._current_event = event.model_copy(deep=True)
             if original_callback:
                 original_callback(self._current_event, live_state)
@@ -275,8 +274,8 @@ class RoundEventGenerator:
                 stream_callback(self._current_event.event_description)
             return self._current_event
         except Exception:
-            if live_commit_started:
-                self._apply_daily_changes(live_state, staged_state, original_state)
+            if written:
+                self._apply_daily_changes(live_state, staged_state, original_state, written)
             self._current_event = original_event
             logger.info(
                 "Daily generation transaction rolled back operation_id=%s game_id=%s",
@@ -289,13 +288,40 @@ class RoundEventGenerator:
             self._player_state_override = None
 
     @staticmethod
-    def _apply_daily_changes(target: Any, before: Any, after: Any) -> None:
-        """Commit or undo only candidate changes, preserving concurrent enrichment."""
+    def _apply_daily_changes(
+        target: Any,
+        before: Any,
+        after: Any,
+        only: Optional[set[tuple[str, Optional[str]]]] = None,
+    ) -> set[tuple[str, Optional[str]]]:
+        """Merge disjoint affinity changes and undo only writes this candidate owns."""
+        written: set[tuple[str, Optional[str]]] = set()
+        missing = object()
         for field_name in type(target).model_fields:
             old = getattr(before, field_name)
             new = getattr(after, field_name)
-            if old != new and getattr(target, field_name) == old:
+            if old == new:
+                continue
+            live = getattr(target, field_name)
+            if field_name == "relationships":
+                # Background recognition and new cast introductions share this
+                # dictionary. Preserve live edits even during callback rollback.
+                for name in old.keys() | new.keys():
+                    if only is not None and (field_name, name) not in only:
+                        continue
+                    previous = old.get(name, missing)
+                    value = new.get(name, missing)
+                    if previous == value or live.get(name, missing) != previous:
+                        continue
+                    if value is missing:
+                        live.pop(name, None)
+                    else:
+                        live[name] = value
+                    written.add((field_name, name))
+            elif live == old and (only is None or (field_name, None) in only):
                 setattr(target, field_name, deepcopy(new))
+                written.add((field_name, None))
+        return written
 
     @staticmethod
     def _relationship_people_names(player_state: Any) -> set[str]:

@@ -128,3 +128,17 @@ def test_daily_transaction_keeps_completed_history_through_commit_and_rollback()
     assert live.current_event_data is None
     assert live.day_history[0]["summary"] == "母亲等他回家"
     assert live.pending_storylines == [{"description": "母亲还在等"}]
+
+
+def test_character_introduction_merges_live_recognition_and_undo_is_scoped():
+    from src.game.round.event_generator import RoundEventGenerator
+
+    live = PlayerState(relationships={"林岚": 40})
+    before = live.model_copy(deep=True)
+    staged = before.model_copy(deep=True)
+    staged.relationships.update({"林岚": 48, "陈诚": 55, "李明": 41})
+    live.relationships.update({"林岚": 45, "陆远": 60, "李明": 41})
+    written = RoundEventGenerator._apply_daily_changes(live, before, staged)
+    assert live.relationships == {"林岚": 45, "陆远": 60, "陈诚": 55, "李明": 41}
+    RoundEventGenerator._apply_daily_changes(live, staged, before, written)
+    assert live.relationships == {"林岚": 45, "陆远": 60, "李明": 41}
