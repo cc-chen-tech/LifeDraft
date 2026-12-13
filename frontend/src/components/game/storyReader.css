@@ -38,10 +38,18 @@
 .reader-passages :focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .reader-transport {
   container: transport / inline-size;
-  border-block: 1px solid var(--border-default);
-  margin-block: 1.25rem;
-  padding-block: 1rem;
+  border-bottom: 1px solid var(--border-default);
+  margin-bottom: 1.25rem;
+  background: var(--surface-reading);
+  padding-block: .5rem 1rem;
   color: var(--text-supporting);
+}
+@media (min-height: 600px) {
+  .reader-transport {
+    position: sticky;
+    top: var(--safe-area-inset-top);
+    z-index: 10;
+  }
 }
 .reader-player, .reader-meta, .reader-caption, .reader-state, .reader-actions {
   display: flex;

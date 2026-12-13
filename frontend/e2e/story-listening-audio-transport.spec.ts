@@ -132,7 +132,6 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     choiceRequests: 0,
     diagnostics: [],
   };
-  observeAudioDiagnostics(page, fixture);
   const wav = createPlayableWav();
   let failNextAudioRequest = options.failFirstAudioRequest === true;
   const story = [
@@ -454,6 +453,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('offers a retry when real playback silently stops advancing', async ({ page }) => {
     const fixture = await installFixture(page);
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expectRealPlayback(page);
 
@@ -486,6 +486,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('reloads and resumes after the first real audio request fails', async ({ page }) => {
     const fixture = await installFixture(page, { failFirstAudioRequest: true });
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
 
     await expect.poll(() => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length).toBe(1);
@@ -511,9 +512,44 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expectRealPlayback(page);
   });
 
+  test('keeps playback in the first viewport on refresh when audible autoplay is denied', async ({ page }) => {
+    await installFixture(page, { longStory: true, progress: { paragraphIndex: 1, positionMs: 500 } });
+    const scene = {
+      scene_id: 1, week: 0, round_number: 0, stage: 'event', day_index: 0,
+      image_url: '/api/images/reader-fixture.png', scene_description: '书铺',
+    };
+    await page.route('**/api/images/reader-fixture.png', route => route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+    }));
+    await page.route('**/api/images/scenes/**', route => route.fulfill({ json: { scenes: [scene] } }));
+    await page.route('**/api/images/scene/**', route => route.fulfill({ json: scene }));
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.addInitScript(() => {
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (!this.matches('audio[data-active]')) return play.call(this);
+        HTMLMediaElement.prototype.play = play;
+        return Promise.reject(new DOMException('Tap to play', 'NotAllowedError'));
+      };
+    });
+    await page.reload();
+    await expect(page.locator('[data-reader-image="ready"]')).toBeVisible();
+    await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeInViewport({ ratio: 1 });
+    const button = page.getByRole('button', { name: '播放朗读', exact: true });
+    await expect(button).toBeInViewport({ ratio: 1 });
+    await button.click();
+    await expectRealPlayback(page);
+    await expect(page.getByRole('button', { name: '暂停朗读', exact: true })).toBeInViewport({ ratio: 1 });
+    expect(await page.locator('audio[data-active]').evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
+  });
+
   test('autoplays the persisted middle paragraph rather than restarting from the first', async ({ page }) => {
     const fixture = await installFixture(page, { progress: { paragraphIndex: 1, positionMs: 0 } });
     await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.reload();
 
     await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     const audio = page.locator('audio[data-active="true"]');
@@ -527,6 +563,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('a choice during recovery prevents the old failed audio from being restarted', async ({ page }) => {
     const fixture = await installFixture(page, { failFirstAudioRequest: true });
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
 
     await expect.poll(() => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length).toBe(1);
