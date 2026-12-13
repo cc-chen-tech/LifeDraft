@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from fastapi import HTTPException
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
@@ -463,7 +464,7 @@ def prepare(
         )
         if day is not None:
             saved_day = GameState.state_json["timeline"]["day_index"].as_integer()
-            query = query.filter(saved_day.is_(None) | (saved_day <= day)).order_by(
+            query = query.filter(or_(saved_day.is_(None), saved_day <= day)).order_by(
                 saved_day.desc()
             )
         snapshot = query.order_by(GameState.week.desc(), GameState.state_id.desc()).first()
