@@ -589,3 +589,72 @@ def test_speaker_followed_by_voice_and_direct_speech_after_message():
 def test_phone_recipient_is_not_the_speaker():
     plan = assign(people(STATE), ["你拨通陈建国的电话，只说了一句：“我到了。”"], {}, NARRATOR)
     assert plan["groups"][0][-1]["speaker"] == "hero"
+
+
+def test_action_clauses_are_not_thoughts_or_labels():
+    text = [
+        "陈建国把钥匙塞进你手心里，“拿好了。”",
+        "苏晴摸出一张纸，上面写着电话号码，“记得打给我。”",
+        "苏晴忽然想起一件事：“谁拿了钥匙？”",
+        "苏晴想起她那句话：“不要忘了我。”",
+        "苏晴心里说：“我不会忘记。”",
+    ]
+    plan = assign(people(STATE), text, {}, NARRATOR)
+    assert [g[-1]["speaker"] == "narrator" for g in plan["groups"]] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+    ]
+
+
+def test_offscreen_voice_and_listener_do_not_steal_lines():
+    plan = assign(
+        people(STATE),
+        [
+            "你正要开口，楼上传来苏晴的声音：“等我！”",
+            "她见陈建国进来，放下书，低声道：“快坐。”",
+        ],
+        {},
+        NARRATOR,
+    )
+    key = plan["groups"][0][-1]["speaker"]
+    assert plan["voices"][key]["name"] == "苏晴"
+    assert plan["groups"][1][-1]["speaker"] is None
+
+
+def test_text_exchange_stays_narration_but_audio_message_can_be_spoken():
+    plan = assign(
+        people(STATE),
+        [
+            "你打开对话框，找到昨天苏晴发来的那句“下周见”。",
+            "你打了几个字，发过去一句：“几点？”",
+            "消息发出去不久，手机震了一下。苏晴回得很快：“周一九点。”",
+            "苏晴发来一条语音：“明天聊。”",
+        ],
+        {},
+        NARRATOR,
+    )
+    assert [g[-1]["speaker"] == "narrator" for g in plan["groups"]] == [True, True, True, False]
+
+
+def test_a_new_speaker_can_interrupt_a_pending_response():
+    plan = assign(people(STATE), ["你正要开口，却见苏晴上前一步，笑道：“我来吧。”"], {}, NARRATOR)
+    assert plan["voices"][plan["groups"][0][-1]["speaker"]]["name"] == "苏晴"
+
+
+@pytest.mark.parametrize("action", ["又看了看苏晴", "目光落在苏晴脸上"])
+def test_gaze_does_not_assign_dialogue_to_listener(action):
+    plan = assign(people(STATE), [f"陈建国沉默片刻，{action}，低声道：“我知道了。”"], {}, NARRATOR)
+    assert plan["voices"][plan["groups"][0][-1]["speaker"]]["name"] == "陈建国"
+
+
+def test_same_speaker_reading_aloud_continues_after_ai_attribution():
+    roster = people(STATE)
+    su = next(k for k, p in roster.items() if p["name"] == "苏晴")
+    plan = assign(
+        roster, ["苏晴走进来。“收到信了。”她说着，打开信封，念道：“一切顺利。”"], {}, NARRATOR
+    )
+    resolve_unknown(plan, SimpleNamespace(call=lambda **kw: '{"0":"' + su + '","1":"hero"}'))
+    assert [p["speaker"] for p in plan["groups"][0] if "quote" in p] == [su, su]

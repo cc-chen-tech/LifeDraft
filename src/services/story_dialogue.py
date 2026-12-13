@@ -19,14 +19,20 @@ SPEECH = re.compile(
 # An action between two names can make the last name the object, even
 # when it immediately precedes a speech verb ("拉住你的手，低声说").
 OBJECT_PREFIX = re.compile(
-    r"(?:对|向|朝|问|告诉|跟|冲|拨通了?|致电|打电话给|望向|看向|看着|望着|盯着|看了|瞥了|望了|"
+    r"(?:对|向|朝|问|告诉|跟|冲|[他她你]见|拨通了?|致电|打电话给|望向|看向|看着|望着|盯着|看了看|落在|看了|瞥了|望了|"
     r"拉住|握住|抓住|牵着|抱住|拍了拍|指着|走到|转向|面对|拉着|握着)\s*$"
 )
-EXCLUDE = re.compile("心想|暗想|心里|写着|标着|所谓|名叫|称为|提到|印着|短信|屏幕|想起|纸条")
+EXCLUDE = re.compile(
+    r"心想|暗想|(?<![手掌])心里|写着(?=[：:]?\s*$)|标着|所谓|名叫|称为|提到|印着|短信|屏幕|"
+    r"想起(?!了?(?:一件?事|什么))|纸条|对话框"
+)
+TEXT_REPLY = re.compile(
+    r"(?:消息|短信|手机.{0,7}震|对话框).{0,42}?(?:回复|回得|回了|发过去)[^。！？；]{0,10}[：:]\s*$"
+)
 # Protect writing and labels even if the resolver returns a speaker for them.
 WRITTEN = re.compile(
     r"(?:写(?:下|上去|在纸上|在本子上|出|上)?(?:了)?(?:个|一句|一行|的)?|"
-    r"判定为|标记为|(?:发来|发出|发送|追了?)(?:一条|一则)?(?:消息|文字|短信))[：:]?\s*$"
+    r"判定为|标记为|发过去一句|发来的那句|(?:发来|发出|发送|追了?)(?:一条|一则)?(?:消息|文字|短信))[：:]?\s*$"
 )
 DIRECT = re.compile(
     r"(?:说|说道|问|问道|回答|答道|喊|喊道|回了|开口|道|低语)(?:了一句|一句)?[：:]?\s*$"
@@ -53,8 +59,12 @@ def attribution(
     if after:
         fragment = re.split("[。！？；\\n]", fragment, 1)[0][:45]
     else:
-        fragment = re.split("[。！？；\\n]", fragment)[-1][-64:]
-    if not after:
+        # A phone vibrating in the preceding sentence can introduce a text
+        # reply. Voice messages still belong to the original speaker.
+        recent = fragment[-80:]
+        if TEXT_REPLY.search(recent) and "语音" not in recent:
+            return "narrator"
+        fragment = re.split("[。！？；\\n]", recent)[-1][-64:]
         if WRITTEN.search(fragment):
             return "narrator"
         # A recollection or message can introduce a new speaking clause.
@@ -77,6 +87,8 @@ def attribution(
             continue
         if len(tail) > 32:
             continue
+        if not after and re.fullmatch(r"的声音[：:]\s*", tail):
+            return aliases[hit[0]]
         if not (
             SPEECH.search(tail)
             or (not after and re.fullmatch(r"\s*[：:]\s*", tail))
@@ -148,7 +160,21 @@ def split(paragraphs: list[str], roster: dict[str, Record]) -> list[list[Record]
             cue = before[-20:]
             if speaker and not attribution(before, matcher, aliases) and after:
                 cue = after[:20]
-            parts.append(dict(text=m[0], speaker=speaker, quote=quote_id, cue=cue))
+            part = dict(text=m[0], speaker=speaker, quote=quote_id, cue=cue)
+            # A short uninterrupted reading cue ties two lines to the same
+            # speaker, even when the first line needs contextual resolution.
+            if (
+                not speaker
+                and i
+                and re.fullmatch(
+                    r"[他她]说着[，,][^。！？；]{0,24}(?:念道|读道|接着说|继续说道)[：:]?", before
+                )
+                and not matcher.search(before)
+                and not re.search("却听|却见|忽然传来", before)
+            ):
+                part["continues"] = True
+                part["speaker"] = parts[-2]["speaker"]
+            parts.append(part)
             quote_id += 1
             cursor = m.end()
         if cursor < len(text):
@@ -197,6 +223,10 @@ def resolve_unknown(plan: Record, client: Any = None) -> None:
             for key, value in result.items():
                 if key in unknown and isinstance(value, str) and value in names:
                     unknown[key]["speaker"] = value
+            for group in plan["groups"]:
+                for i, part in enumerate(group):
+                    if i >= 2 and part.get("continues") and group[i - 2]["speaker"] in names:
+                        part["speaker"] = group[i - 2]["speaker"]
     except Exception:
         # A model timeout or malformed response never prevents local narration.
         return
