@@ -746,3 +746,27 @@ def test_action_before_colon_can_establish_the_speaker():
         "陈建国",
         "陈建国",
     ]
+
+
+def test_an_interrupted_speaker_does_not_own_an_unidentified_voice():
+    plan = assign(
+        people(STATE),
+        ["陈建国正要说话，却听身后那人影急声道：“慢着。”", "苏晴正要走，却听陈建国喊道：“等等。”"],
+        {},
+        NARRATOR,
+    )
+    assert plan["groups"][0][-1]["speaker"] is None
+    assert plan["voices"][plan["groups"][1][-1]["speaker"]]["name"] == "陈建国"
+
+
+def test_written_followups_and_forwarded_messages_keep_narration():
+    plan = assign(
+        people(STATE),
+        [
+            "苏晴写得简短，末尾加了一句：“可以吗？”手机屏幕亮了，陈建国回了两个字：“可以。”后面又追了一条：“明天见。”",
+            "苏晴的回复很短：“好。”你把这条消息转给陈建国时，附了一句：“定了。”他回过来一个字：“行。”",
+        ],
+        {},
+        NARRATOR,
+    )
+    assert [p["speaker"] for g in plan["groups"] for p in g if "quote" in p] == ["narrator"] * 6

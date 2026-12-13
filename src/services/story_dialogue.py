@@ -35,6 +35,8 @@ TEXT_REPLY = re.compile(
 WRITTEN = re.compile(
     r"(?:写(?:下|上去|在纸上|在本子上|出|上)?(?:了)?(?:个|一句|一行|的)?|"
     r"(?:附注|注释|备注|正文)(?:里|中|上)?(?:那|这)句|写在[^。！？；]{0,30}定成一句|"
+    r"写[^。！？；]{0,20}末尾加了一句|(?:这条消息|短信)[^。！？；]{0,16}附了一句|"
+    r"追了一条|回过来[一两二三四五六七八九十几]个字|"
     r"判定为|标记为|发过去一句|发来的那句|(?:发来|发出|发送|追了?)(?:一条|一则)?(?:消息|文字|短信))[：:]?\s*$"
 )
 ACTION_CUE = re.compile(
@@ -72,6 +74,8 @@ def attribution(
         if TEXT_REPLY.search(recent) and "语音" not in recent:
             return "narrator"
         fragment = re.split("[。！？；\\n]", recent)[-1][-64:]
+        # A new voice can interrupt someone who was just about to speak.
+        fragment = fragment.rsplit("却听", 1)[-1]
         if WRITTEN.search(fragment):
             return "narrator"
         # A recollection or message can introduce a new speaking clause.
@@ -157,6 +161,12 @@ def split(paragraphs: list[str], roster: dict[str, Record]) -> list[list[Record]
             if before:
                 parts.append(dict(text=before, speaker="narrator"))
             speaker = attribution(before, matcher, aliases)
+            if (
+                re.search(r"的回复[^。！？；]{0,8}[：:]\s*$", before)
+                and re.search(r"(?:这条消息|这条短信)", after[:20])
+                and "语音" not in before
+            ):
+                speaker = "narrator"
             # In 她说“...”，你回答“...” the second tag belongs to the
             # next line. Leave unresolved pronouns for the context resolver.
             next_intro = i + 1 < len(quotes) and (
