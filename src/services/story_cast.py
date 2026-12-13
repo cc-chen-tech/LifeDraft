@@ -468,19 +468,53 @@ def voice_pitch(actors: Roster, key: str, voice: str) -> int:
     return next((pitch for pitch in (0, 2, -2, 1) if pitch not in claimed), 0)
 
 
-def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str) -> Record:
+# Require an explicit identification in narration. Nearby elders, kin and
+# characters mentioned in another speaker's dialogue are not evidence.
+SENIOR_INTRO = re.compile(
+    r"(?:老者|老人|老翁|老妪|老妇人)(?:[，,][^，,。！？；：:]{1,12}){0,2}"
+    r"[，,](?:正是|便是|原来是)([\u4e00-\u9fff]{2,16})(?=[。！？；，,：:]|$)"
+)
+
+
+def _identified_seniors(groups: list[list[Record]], roster: Roster) -> set[str]:
+    result = set()
+    for group in groups:
+        for part in group:
+            if part["speaker"] != "narrator" or "quote" in part:
+                continue
+            for match in SENIOR_INTRO.finditer(part["text"]):
+                title = match[1]
+                if "的" in title:
+                    continue
+                # A title may precede the name. Never assign the same introduction
+                # to a second character whose name is a suffix of the first.
+                keys = [k for k, p in roster.items() if title.endswith(p["name"])]
+                if keys:
+                    result.add(max(keys, key=lambda k: len(roster[k]["name"])))
+    return result
+
+
+def assign(
+    roster: Roster, paragraphs: list[str], actors: Roster, narrator: str, *, position: int = 0
+) -> Record:
     from src.services.story_dialogue import split
 
     narrator = canonical_voice_id(narrator)
     groups = split(paragraphs, roster)
     hints = speaking_styles(groups, roster)
-    voices = {}
+    seniors = _identified_seniors(groups, roster)
+    voices: Roster = {}
     # Reserve recurring voices before newcomers. Only consider people in this scene.
-    relevant = {"hero"} | {p["speaker"] for g in groups for p in g if p["speaker"]}
+    speaking = {p["speaker"] for g in groups for p in g if p["speaker"] in roster}
+    relevant = {"hero"} | speaking
     text = "".join(paragraphs)
     relevant.update(k for k, a in roster.items() if any(alias in text for alias in a["aliases"]))
     used = {a.get("manual") or a["voice"] for a in actors.values()}
     in_scene = {actors[k].get("manual") or actors[k]["voice"] for k in relevant if k in actors}
+
+    speaking_voices = {
+        actors[k].get("manual") or actors[k]["voice"] for k in speaking if k in actors
+    }
 
     def rank(k: str) -> tuple[bool, bool, bool, int, bool, str]:
         return (
@@ -506,10 +540,23 @@ def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str)
                 age = number(matched[1] or matched[3])
                 if age is not None:
                     p = {**p, "age": age, "known_age": not (matched[2] or matched[4])}
+        # A mere mention can reserve a voice before the character first speaks.
+        # Keep the old phase for earlier chapters, including after reverse replay.
+        if p["age"] is None:
+            since = previous.get("senior_since")
+            if not previous.get("sample") or since is not None:
+                if key in seniors:
+                    since = min(position, since) if since is not None else position
+                    previous = {**previous, "senior_since": since}
+                if since is not None and position >= since:
+                    p = {**p, "age": 68, "known_age": False}
         phase = stage(p["age"])
         history = previous.get("history", {})
         options = candidates(p, used, narrator)
-        options.sort(key=lambda option: option in in_scene)
+        # When all eligible voices are reserved, prefer sharing with a mentioned
+        # character over a current speaker, and protect the lead's timbre last.
+        lead = voices.get("hero", {}).get("voice")
+        options.sort(key=lambda v: (v == lead, v in speaking_voices, v in in_scene))
         # Keep the actor throughout a life stage, even at the edge of a
         # profile's estimated range. Carry over a fitting voice between stages.
         if not options:
@@ -531,6 +578,8 @@ def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str)
         if voice == narrator and not pitch:
             pitch = -1
         in_scene.add(voice)
+        if key in speaking:
+            speaking_voices.add(voice)
         used.add(voice)
         voices[key] = dict(
             name=p["name"],
@@ -610,7 +659,7 @@ def prepare(
             if p["age"] is not None:
                 p["age"] = min(120, p["age"] + years - identity["years"])
             roster[key] = p
-    plan = assign(roster, paragraphs, actors, narrator)
+    plan = assign(roster, paragraphs, actors, narrator, position=position)
     context["cast_scope"] = row.scope
     context["cast_plan"] = plan
     formal = context["source_type"] != "recommended_prefetch"

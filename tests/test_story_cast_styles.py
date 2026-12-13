@@ -49,3 +49,14 @@ def test_two_scene_cast_without_context_model(row):
                 assert (
                     "旁白" if speaker == "narrator" else plan["voices"][speaker]["name"]
                 ) == name
+
+
+def test_every_available_style_has_exactly_one_two_scene_fixture():
+    import json
+
+    folder = Path(__file__).parents[1] / "config" / "styles"
+    configured = [
+        json.loads(p.read_text(encoding="utf-8"))["style_id"] for p in folder.glob("*.style.json")
+    ]
+    assert sorted(configured) == sorted(row["style_id"] for row in SAMPLES)
+    assert len(configured) == len(set(configured))

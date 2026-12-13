@@ -661,33 +661,29 @@ class MiniMaxTTSProvider:
             os.close(descriptor)
             temporary_path = Path(temporary_name)
             try:
-                list_path.write_text(
-                    "\n".join(
-                        "file '" + str(path).replace("'", "'\\''") + "'"
-                        for path in scene_paths
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
                 ffmpeg_binary = shutil.which("ffmpeg")
                 if ffmpeg_binary is None:
                     raise FileNotFoundError("ffmpeg is required to assemble scene audio")
-                # Limit concurrently open decoders for unusual, very dense paragraphs.
-                if context.get("cast_join") and len(scene_paths) <= 32:
-                    gains = [
-                        _cast_gain(
-                            ffmpeg_binary, path, self.config.request_timeout_seconds, on_progress
-                        )
-                        for path in scene_paths
-                    ]
-                    inputs = _cast_join_args(scene_paths, gains)
+                if context.get("cast_join"):
+                    _assemble_cast(
+                        ffmpeg_binary, scene_paths, temporary_path,
+                        self.config.request_timeout_seconds, on_progress,
+                    )
                 else:
+                    list_path.write_text(
+                        "\n".join(
+                            "file '" + str(path).replace("'", "'\\''") + "'"
+                            for path in scene_paths
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
                     inputs = ["-f", "concat", "-safe", "0", "-i", str(list_path), "-c", "copy"]
-                _run_ffmpeg(
-                    [ffmpeg_binary, "-nostdin", "-y", *inputs, str(temporary_path)],
-                    timeout_seconds=self.config.request_timeout_seconds,
-                    on_progress=on_progress,
-                )
+                    _run_ffmpeg(
+                        [ffmpeg_binary, "-nostdin", "-y", *inputs, str(temporary_path)],
+                        timeout_seconds=self.config.request_timeout_seconds,
+                        on_progress=on_progress,
+                    )
                 os.replace(temporary_path, output_path)
             except Exception as error:
                 temporary_path.unlink(missing_ok=True)
@@ -831,7 +827,40 @@ def _cast_gain(
     return max(-12.0, min(12.0, -21.0 - float(integrated[1]), -2.0 - float(peak[1])))
 
 
-def _cast_join_args(paths: list[Path], gains: list[float]) -> list[str]:
+def _assemble_cast(
+    binary: str, paths: list[Path], output: Path, timeout: float, progress: Optional[ProgressCallback]
+) -> None:
+    """Limit open decoders while encoding the whole paragraph to MP3 only once."""
+    batch_size = 32
+
+    def run(args: list[str], destination: Path) -> None:
+        _run_ffmpeg(
+            [binary, "-nostdin", "-y", *args, str(destination)],
+            timeout_seconds=timeout, on_progress=progress,
+        )
+
+    def filters(start: int) -> list[str]:
+        batch = paths[start:start + batch_size]
+        gains = [_cast_gain(binary, path, timeout, progress) for path in batch]
+        return _cast_join_args(batch, gains, start, len(paths))
+
+    if len(paths) <= batch_size:
+        run([*filters(0), "-b:a", "128k"], output)
+        return
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".cast-") as folder:
+        entries = []
+        for start in range(0, len(paths), batch_size):
+            part = Path(folder) / f"{start}.wav"
+            run([*filters(start), "-ar", "32000", "-ac", "1", "-c:a", "pcm_s16le"], part)
+            entries.append(f"file {part.name}\n")
+        playlist = Path(folder) / "parts.txt"
+        playlist.write_text("".join(entries), encoding="utf-8")
+        run(["-f", "concat", "-i", str(playlist), "-b:a", "128k"], output)
+
+
+def _cast_join_args(
+    paths: list[Path], gains: list[float], start: int, total: int
+) -> list[str]:
     """Trim only facing edges. Preserve breaths, inner pauses and paragraph timing."""
     trim = "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.10:detection=peak"
     filters = []
@@ -839,15 +868,15 @@ def _cast_join_args(paths: list[Path], gains: list[float]) -> list[str]:
     for i, path in enumerate(paths):
         inputs.extend(["-i", str(path)])
         effects = []
-        if i:
+        if start + i:
             effects.append(trim)
-        if i < len(paths) - 1:
+        if start + i < total - 1:
             effects.extend(["areverse", trim, "areverse"])
         effects.append(f"volume={gains[i]:.2f}dB")
         filters.append(f"[{i}:a]{','.join(effects)},asetpts=PTS-STARTPTS[line{i}]")
     tracks = "".join(f"[line{i}]" for i in range(len(paths)))
     filters.append(f"{tracks}concat=n={len(paths)}:v=0:a=1[joined]")
-    return [*inputs, "-filter_complex", ";".join(filters), "-map", "[joined]", "-b:a", "128k"]
+    return [*inputs, "-filter_complex", ";".join(filters), "-map", "[joined]"]
 
 
 def _run_ffmpeg(
