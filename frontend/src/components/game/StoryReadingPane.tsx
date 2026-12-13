@@ -1,6 +1,6 @@
 "use client";
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 
 interface Props {
@@ -18,6 +18,22 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen, onRea
   const selection = useRef<HTMLButtonElement>(null);
   const [browsing, setBrowsing] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
+  const [atEnd, setAtEnd] = useState(false);
+  const touchStartY = useRef(0);
+
+  function checkEnd(element: HTMLElement) {
+    // Touch scrolling can settle a few CSS pixels short of the exact bottom.
+    const remaining = element.scrollHeight - element.clientHeight - element.scrollTop;
+    setAtEnd(remaining <= 4);
+  }
+
+  const notifyEnd = useEffectEvent(() => onReadingEnd?.());
+  const canReveal = open && browsing && atEnd && !!onReadingEnd;
+  useEffect(() => {
+    if (!canReveal) return;
+    const timer = window.setTimeout(notifyEnd, 350);
+    return () => window.clearTimeout(timer);
+  }, [canReveal]);
 
   useLayoutEffect(() => {
     if (!open || browsing || !playing.current || !pane.current) return;
@@ -32,19 +48,27 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen, onRea
     target?.focus({ preventScroll: true });
     setSelected(null);
     setBrowsing(false);
+    setAtEnd(false);
   }
 
   return <>
     <section ref={pane} id={id} hidden={!open} aria-label="故事正文" className="reader-passages" tabIndex={0}
-      onWheel={() => setBrowsing(true)} onTouchMove={() => setBrowsing(true)}
-      onScrollEnd={({ currentTarget }) => {
-        if (!browsing || selected !== null || !onReadingEnd) return;
-        const { scrollTop, scrollHeight, clientHeight } = currentTarget;
-        if (scrollTop > 0 && scrollHeight - clientHeight - scrollTop <= 1) onReadingEnd();
+      onWheel={event => {
+        setBrowsing(true);
+        if (event.deltaY > 0) checkEnd(event.currentTarget);
+      }}
+      onTouchStart={event => { touchStartY.current = event.touches[0].clientY; }}
+      onTouchMove={event => {
+        setBrowsing(true);
+        if (event.touches[0].clientY < touchStartY.current) checkEnd(event.currentTarget);
+      }}
+      onScroll={event => {
+        if (browsing) checkEnd(event.currentTarget);
       }}
       onPointerDown={event => { if (event.target === pane.current) setBrowsing(true); }}
       onKeyDown={event => {
         if (["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Home", "End", "Tab", " "].includes(event.key)) setBrowsing(true);
+        if (["ArrowDown", "PageDown", "End"].includes(event.key)) checkEnd(event.currentTarget);
       }}>
       {paragraphs.map((paragraph, index) => (
         <button type="button" key={index} ref={index === active ? playing : undefined}

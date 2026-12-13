@@ -1337,7 +1337,7 @@ export function StoryListeningExperience({
         </div>
         <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
           open={transcriptOpen} onListen={chooseParagraph}
-          onReadingEnd={status === "playing" ? undefined : revealChoices} />
+          onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
 
         {activeAudioSource ? (
           <audio
