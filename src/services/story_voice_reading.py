@@ -333,7 +333,7 @@ class StoryVoiceReadingService:
                 self.repository.db, user_id, context, paragraphs, request.voice_id,
                 projected=projected, revision=request.cast_revision,
             )
-            cast_identity = ["cast-v3", context["cast_scope"], story_cast.fingerprint(
+            cast_identity = ["cast-v4", context["cast_scope"], story_cast.fingerprint(
                 [context["cast_plan"], context.get("narration_plan")]
             )]
         dedupe_key = normalize_text_hash(
@@ -541,7 +541,7 @@ class StoryVoiceReadingService:
                     if cast_scenes:
                         scene_context.pop("cast_plan", None)
                         scene_context["text_hash"] = story_cast.fingerprint(
-                            ["cast-paragraph-v3", cast_scenes[index]]
+                            ["cast-paragraph-v4", cast_scenes[index]]
                         )
                         scene_speed = speed
                     asset = segment.asset

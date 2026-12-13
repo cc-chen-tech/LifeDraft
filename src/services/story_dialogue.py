@@ -356,8 +356,16 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
             output[-1]["text"] += part["text"]
             continue
         if actor:
-            emotion = delivery(part.get("cue", ""))
+            cue = part.get("cue", "")
+            emotion = delivery(cue)
             rate = min(1.03, max(0.97, actor["pace"]))
+            if re.search(r"(?:急忙|急切|飞快|赶忙|连忙)(?:地)?(?:说|道|问|答|喊|开口)", cue):
+                rate = 1.03
+            elif re.search(
+                r"(?:慢慢|缓缓|慢条斯理|不紧不慢)(?:地)?(?:说|道|问|答|开口)|声音.{0,12}不紧不慢",
+                cue,
+            ):
+                rate = 0.97
         else:
             emotion, rate = entry.get("emotion", "calm"), 1.0
         output.append(

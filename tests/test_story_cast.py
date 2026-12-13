@@ -929,7 +929,7 @@ def test_cast_join_trims_only_the_silence_between_speakers(tmp_path):
     joined = provider.assemble_scenes(
         paths, dict(text_hash="paragraph", cast_join=True), NARRATOR, 1
     )
-    assert 2600 <= joined.duration_ms <= 2900
+    assert 2550 <= joined.duration_ms <= 2720
     assert len(joined.paragraph_cues) == 1
     assert joined.paragraph_cues[0].end_ms == joined.duration_ms
     chapter = provider.assemble_scenes(paths, dict(text_hash="chapter"), NARRATOR, 1)
@@ -1016,3 +1016,43 @@ def test_cast_balances_quiet_dialogue_including_single_line_paragraphs(tmp_path)
         ["normal.mp3", "quiet.mp3"], dict(text_hash="plain"), NARRATOR, 1
     )
     assert levels(plain)[0] - levels(plain)[1] > 10
+
+
+def test_sparse_cast_uses_speaking_style_without_guessing_an_age_or_recasting():
+    state = dict(
+        player_name="陆远",
+        character_settings={"gender": "男"},
+        characters={"林川": {"gender": "男"}, "齐岳": {"gender": "男"}},
+    )
+    actors = {}
+    text = ["陆远问：“什么？”“喝水。”林川的声音从门外传来，不紧不慢。齐岳说：“好。”"]
+    plan = assign(people(state), text, actors, NARRATOR)
+    voices = {v["name"]: v["voice"] for v in plan["voices"].values()}
+    assert voices["林川"] == LABELS["温润男声"]
+    assert {voices["陆远"], voices["齐岳"]} == {LABELS["温润青年"], LABELS["真诚青年"]}
+    assert all(p["age"] is None for p in actors.values())
+    again = assign(people(state), ["林川急忙说：“快走！”"], actors, NARRATOR)
+    assert (
+        next(v for v in again["voices"].values() if v["name"] == "林川")["voice"] == voices["林川"]
+    )
+
+
+def test_voice_cues_respect_the_biography_age_and_quoted_mentions():
+    def choose(text, **settings):
+        state = dict(player_name="林川", character_settings={"gender": "男", **settings})
+        return assign(people(state), [text], {}, NARRATOR)["voices"]["hero"]["voice"]
+
+    assert choose("林川不紧不慢地说：“走吧。”") == LABELS["温润男声"]
+    assert choose("他说：“林川不紧不慢地说了两句。”") == choose("林川说：“好。”")
+    assert choose("林川不紧不慢地说：“好。”", age=9) in {LABELS["聪明男童"], LABELS["可爱男童"]}
+    assert choose("林川不紧不慢地说：“好。”", traits=["冷静", "果断"]) == LABELS["精英青年音色"]
+    assert choose("林川的声音低沉：“走。”") == LABELS["精英青年音色"]
+
+
+def test_explicit_dialogue_tempo_stays_local_and_respects_selected_speed():
+    plan = assign(people(STATE), ["苏晴急忙问：“慢点？”苏晴慢慢地说：“快走。”"], {}, NARRATOR)
+    lines = clips(plan, 0, NARRATOR, 1.2, {})
+    spoken = [line for line in lines if line["voice"] != NARRATOR]
+    assert [line["speed"] for line in spoken] == [1.236, 1.164]
+    assert all(line["emotion"] is None for line in spoken)
+    assert all(line["speed"] == 1.2 for line in lines if line["voice"] == NARRATOR)

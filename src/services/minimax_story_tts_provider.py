@@ -833,7 +833,7 @@ def _cast_gain(
 
 def _cast_join_args(paths: list[Path], gains: list[float]) -> list[str]:
     """Trim only facing edges. Preserve breaths, inner pauses and paragraph timing."""
-    trim = "silenceremove=start_periods=1:start_threshold=-55dB:start_silence=0.16:detection=peak"
+    trim = "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.10:detection=peak"
     filters = []
     inputs = []
     for i, path in enumerate(paths):

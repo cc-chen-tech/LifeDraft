@@ -152,6 +152,34 @@ STYLE_HINTS = {
 }
 
 
+# Neutral choices for incomplete saves. Avoid deriving a character type from
+# the catalogue's age midpoint when the story never supplied an age.
+CONVERSATIONAL = {
+    LABELS[label] for label in ("温润青年", "真诚青年", "温润男声", "淡雅学姐", "阅历姐姐")
+}
+
+
+def speaking_styles(groups: list[list[Record]], roster: Roster) -> dict[str, str]:
+    """Read only explicit, named voice descriptions outside quoted speech."""
+    names = {p["name"]: key for key, p in roster.items() if p.get("name")}
+    if not names:
+        return {}
+    subject = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    pattern = re.compile(
+        rf"({subject})(?:(?:的)?(?:声音|嗓音|语调|语气)(?:很|有些|听起来|从[^，。！？；]{{1,12}}[，,])?"
+        r"(低沉|清亮|温润|柔和|不紧不慢|从容)|"
+        r"(不紧不慢|慢条斯理|从容不迫)(?:地)?(?:说|问|答|开口|道))"
+    )
+    hints: dict[str, str] = {}
+    for group in groups:
+        for part in group:
+            if part["speaker"] != "narrator" or "quote" in part:
+                continue
+            for m in pattern.finditer(part["text"]):
+                hints.setdefault(names[m[1]], m[2] or m[3])
+    return hints
+
+
 def candidates(person: Record, used: set[str], narrator: str) -> list[str]:
     age = person["age"]
     description = person["description"]
@@ -162,7 +190,11 @@ def candidates(person: Record, used: set[str], narrator: str) -> list[str]:
     if not role and not style and age is not None and age >= 35:
         style = "温和 温润 亲切 成熟"
 
-    def score(pair: tuple[str, Profile]) -> tuple[int, bool, bool, bool, bool, float, str]:
+    cue = person.get("speaking_style", "")
+
+    def score(
+        pair: tuple[str, Profile],
+    ) -> tuple[int, bool, bool, bool, bool, bool, bool, float, str]:
         voice, profile = pair
         traits = profile.traits.split()
         # A relevant specialty needs positive evidence and wins over generic traits.
@@ -171,9 +203,17 @@ def candidates(person: Record, used: set[str], narrator: str) -> list[str]:
         return (
             -direct,
             profile.pitch not in description,
+            not (
+                cue == profile.pitch
+                or (
+                    cue in {"不紧不慢", "慢条斯理", "从容不迫", "从容"}
+                    and ("儒雅" in traits or "从容" in traits)
+                )
+            ),
             not any(t in role for t in traits),
             not any(t in style for t in traits),
             voice in used,
+            age is None and voice not in CONVERSATIONAL,
             abs((age if age is not None else 32) - center),
             voice,
         )
@@ -433,6 +473,7 @@ def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str)
 
     narrator = canonical_voice_id(narrator)
     groups = split(paragraphs, roster)
+    hints = speaking_styles(groups, roster)
     voices = {}
     # Reserve recurring voices before newcomers. Only consider people in this scene.
     relevant = {"hero"} | {p["speaker"] for g in groups for p in g if p["speaker"]}
@@ -441,17 +482,18 @@ def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str)
     used = {a.get("manual") or a["voice"] for a in actors.values()}
     in_scene = {actors[k].get("manual") or actors[k]["voice"] for k in relevant if k in actors}
 
-    def rank(k: str) -> tuple[bool, bool, bool, int, str]:
+    def rank(k: str) -> tuple[bool, bool, bool, int, bool, str]:
         return (
             k not in actors,
             k != "hero",
             k.startswith("extra:"),
             len(candidates(roster[k], set(), narrator)),
+            k not in hints,
             k,
         )
 
     for key in sorted(relevant.intersection(roster), key=rank):
-        p = roster[key]
+        p = {**roster[key], "speaking_style": hints.get(key, "")}
         previous = actors.get(key, {})
         # A legacy save may have a name but no biography. Only use an age
         # explicitly attached to this character, never a nearby person's age.
