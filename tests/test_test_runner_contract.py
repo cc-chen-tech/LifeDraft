@@ -45,6 +45,10 @@ def test_scheduled_e2e_cannot_trigger_production_deploy():
 
     assert "github.event.workflow_run.event != 'schedule'" in deploy_workflow
     assert "github.event.workflow_run.conclusion == 'success'" in deploy_workflow
+    # A scheduled run on the same SHA must not replace the push result during lookup.
+    push_guard = "if (run.name === 'E2E Tests' && run.event !== 'push') continue;"
+    assert push_guard in deploy_workflow
+    assert deploy_workflow.index(push_guard) < deploy_workflow.index("byName.set(run.name, run)")
 
 
 def test_scheduled_mobile_e2e_installs_webkit_dependencies():
