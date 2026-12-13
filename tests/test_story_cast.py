@@ -1,0 +1,337 @@
+"""Story casting contracts, including persistence and real worker execution."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from src.api.routers.voice_reading import get_cast, preview_voice, update_cast
+from src.api.schemas import (
+    StoryCastUpdate,
+    StoryVoiceReadingRequest,
+    VoicePreviewRequest,
+)
+from src.database.models import Game, StoryCast, VoiceReadingJob
+from src.services.story_cast import LABELS, PROFILES, assign, people
+from src.services.story_dialogue import clips, resolve_unknown
+from src.services.story_tts_provider import DeterministicTTSProvider
+from src.services.story_voice_reading import (
+    StoryVoiceReadingService,
+    normalize_text_hash,
+)
+from src.services.story_voice_repository import StoryVoiceReadingRepository
+
+pytestmark = pytest.mark.unit
+STATE = dict(
+    player_name="林远",
+    age=26,
+    character_settings={
+        "gender": {"gender": "男"},
+        "relationships": {
+            "key_people": [
+                dict(
+                    name="陈建国",
+                    age=46,
+                    gender="男",
+                    description="沉稳 威严",
+                    relationship="父亲",
+                ),
+                dict(name="苏晴", age=24, gender="女", description="温柔"),
+                dict(name="小满", age=7, gender="女"),
+            ]
+        },
+    },
+)
+TEXT = "陈总问：“你想清楚了吗？”你回答：“想好了。”\n\n苏晴生气地说：“你疯了吗？”"
+NARRATOR = LABELS["新闻女声"]
+
+
+def test_split_and_aliases_and_safe_unknown():
+    text = "陈叔对你说：“过来。”父亲笑道：“坐。”你说：“好。”门上写着“暂停营业”。“谁？”"
+    cast = assign(people(STATE), [text], {}, NARRATOR)
+    parts = cast["groups"][0]
+    names = cast["voices"]
+    assert "".join(x["text"] for x in parts) == text
+    a, b, c, d, e = [p["speaker"] for p in parts if "quote" in p]
+    assert a == b and names[a]["name"] == "陈建国"
+    assert c == "hero" and d == "narrator" and e is None
+    output = clips(cast, 0, NARRATOR, 1, {})
+    assert "".join(p["text"] for p in output) == text
+    assert output[-1]["voice"] == NARRATOR
+    assert output[3]["emotion"] == "happy"
+
+
+@pytest.mark.parametrize(
+    "reply", ['{"1":"hero","0":"hero"}', '{"1":"invented"}', "not json", '{"1":[]}']
+)
+def test_ai_can_only_assign_known_people_to_unresolved_quotes(reply):
+    text = "苏晴问：“你怎么来了？”“想早点见你。”"
+    plan = assign(people(STATE), [text], {}, NARRATOR)
+    resolve_unknown(plan, SimpleNamespace(call=lambda **kw: reply))
+    parts = plan["groups"][0]
+    assert "".join(p["text"] for p in parts) == text
+    assert plan["voices"][parts[1]["speaker"]]["name"] == "苏晴"
+    assert parts[2]["speaker"] == ("hero" if reply.startswith('{"1":"hero"') else None)
+
+
+def test_life_stage_replay_extras_and_age_guards():
+    actors = {}
+    text = ["小满喊：“好！”陈建国回答：“好。”服务员问：“需要什么？”"]
+
+    def cast(years):
+        plan = assign(people(STATE, years), text, actors, NARRATOR)
+        return {v["name"]: v["voice"] for v in plan["voices"].values()}
+
+    first = cast(0)
+    assert first["陈建国"] == LABELS["沉稳高管"]
+    assert PROFILES[first["小满"]].high <= 12
+    assert len(set(first.values())) == len(first)
+    assert not any(a["name"] == "服务员" for a in actors.values())
+    assert cast(1) == first
+    assert cast(20)["小满"] != first["小满"]
+    assert cast(0)["小满"] == first["小满"]
+    row = next(
+        p
+        for p in people({"characters": {"路明": {"age": 25, "mood_stability": 70}}}).values()
+        if p["name"] == "路明"
+    )
+    assert row["age"] is None
+
+
+class Recorder(DeterministicTTSProvider):
+    def __init__(self):
+        self.calls = []
+        self.assembled = []
+
+    def synthesize_scene(self, context, voice, speed, on_progress=None):
+        self.calls.append((context["text"], voice, context["text_hash"]))
+        return self.synthesize(context, voice, speed, on_progress)
+
+    def assemble_scenes(self, paths, context, voice, speed, on_progress=None):
+        self.assembled.append(paths)
+        return self.synthesize(context, voice, speed, on_progress)
+
+
+@pytest.fixture
+def story(db_session, sample_user, monkeypatch):
+    monkeypatch.setenv("STORY_TTS_DISABLE_NARRATION_PLAN_AI", "1")
+    db = db_session
+    game = Game(user_id=sample_user.user_id, initial_state=STATE)
+    db.add(game)
+    db.commit()
+    uid, gid = sample_user.user_id, game.game_id
+    assert get_cast(gid, uid, db) == dict(enabled=False, revision=0, actors=[])
+    update_cast(gid, StoryCastUpdate(revision=0, enabled=True), uid, db)
+    provider = Recorder()
+    service = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider)
+
+    def request(text=TEXT, source="current_story", revision=1, day=0):
+        return StoryVoiceReadingRequest(
+            context=dict(
+                game_id=gid,
+                week=1,
+                round_number=1,
+                stage="event",
+                day_index=day,
+                source_type=source,
+                text=text,
+                text_hash=normalize_text_hash(text),
+            ),
+            voice_id=NARRATOR,
+            cast_revision=revision,
+        )
+
+    return db, uid, gid, service, provider, request
+
+
+def test_worker_renders_by_speaker_and_reuses_only_matching_clips(story):
+    db, uid, gid, service, provider, request = story
+
+    def run(req):
+        response = service.request_reading(uid, req)
+        db.commit()
+        final = service.process_job(uid, response.job_id)
+        assert final.status == "ready", db.get(VoiceReadingJob, response.job_id).error_message
+        assert len(final.segments) == 2
+        return final
+
+    first = run(request())
+    assert "".join(t for t, _, _ in provider.calls) == TEXT.replace("\n\n", "")
+    assert len(set(v for _, v, _ in provider.calls)) == 4
+    assert len(provider.assembled[-1]) == 2
+    assert run(request(source="history_round")).job_id == first.job_id
+    actors = get_cast(gid, uid, db)["actors"]
+    father = next(a for a in actors if a["name"] == "陈建国")
+    assert not any(a["name"] == "小满" for a in actors)
+    update_cast(
+        gid,
+        StoryCastUpdate(revision=1, actor_id=father["id"], voice_id=LABELS["温润男声"]),
+        uid,
+        db,
+    )
+    before = provider.calls[:]
+    provider.calls.clear()
+    second = run(request(revision=2))
+    assert first.audio_url != second.audio_url
+    assert [i for i, (a, b) in enumerate(zip(before, provider.calls)) if a != b] == [1]
+    assert provider.calls[1][1] == LABELS["温润男声"]
+    update_cast(gid, StoryCastUpdate(revision=2, actor_id=father["id"]), uid, db)
+    assert run(request(revision=3)).job_id == first.job_id
+    assert service.request_reading(uid, request(revision=None)).job_id != first.job_id
+
+
+def test_prefetch_cast_is_private_until_read(story):
+    db, uid, gid, service, _, request = story
+    job = service.request_recommended_prefetch(
+        uid, request(source="recommended_prefetch"), projected=STATE
+    )
+    db.commit()
+    assert not db.get(StoryCast, gid).actors
+    assert service.process_job(uid, job.job_id).status == "ready"
+    assert not get_cast(gid, uid, db)["actors"]
+    assert service.request_reading(uid, request()).job_id == job.job_id
+    assert len(get_cast(gid, uid, db)["actors"]) == 3
+
+
+def test_ownership_preview_and_stale_setting(story, monkeypatch):
+    db, uid, gid, service, provider, request = story
+    service.request_reading(uid, request())
+    db.commit()
+    with pytest.raises(HTTPException) as denied:
+        get_cast(gid, uid + 1, db)
+    assert denied.value.status_code == 404
+    with pytest.raises(HTTPException) as stale:
+        service.request_reading(uid, request(revision=0))
+    assert stale.value.status_code == 409
+    actor = get_cast(gid, uid, db)["actors"][0]
+    with pytest.raises(HTTPException):
+        update_cast(
+            gid,
+            StoryCastUpdate(revision=1, actor_id=actor["id"], voice_id="invalid"),
+            uid,
+            db,
+        )
+    monkeypatch.setattr("src.api.routers.voice_reading.get_service", lambda db: service)
+    preview_voice(
+        VoicePreviewRequest(voice_id=NARRATOR, game_id=gid, actor_id=actor["id"]),
+        uid,
+        db,
+    )
+    assert provider.calls[-1][0] == actor["sample"]
+
+
+def test_postposed_speaker_interrupts_own_line_and_aliases_share_identity():
+    text = "“你怎么来了？”苏晴有些惊讶地看着你，“不是说明天才回来吗？”"
+    roster = people(
+        {
+            **STATE,
+            "characters": {"小晴": {"age": 24}},
+            "continuity_ledger": {"immutable_identities": {"苏晴": {"aliases": ["小晴"]}}},
+        }
+    )
+    assert len(roster) == 4
+    plan = assign(roster, [text, "小晴说：“再见。”"], {}, NARRATOR)
+    keys = [q["speaker"] for g in plan["groups"] for q in g if "quote" in q]
+    assert len(set(keys)) == 1 and plan["voices"][keys[0]]["name"] == "苏晴"
+
+
+def test_ai_only_dialogue_appears_after_worker_resolution(story, monkeypatch):
+    db, uid, gid, service, _, request = story
+
+    def resolve(plan):
+        plan["groups"][0][0]["speaker"] = "hero"
+
+    monkeypatch.setattr("src.services.story_cast_render.resolve_unknown", resolve)
+    job = service.request_reading(uid, request(text="“嗯。”"))
+    db.commit()
+    assert not get_cast(gid, uid, db)["actors"]
+    assert service.process_job(uid, job.job_id).status == "ready"
+    assert get_cast(gid, uid, db)["actors"][0]["sample"] == "“嗯。”"
+
+
+def test_real_mp3_cache_only_resynthesizes_changed_speaker(story, tmp_path):
+    import shutil
+    import subprocess
+
+    from src.services.minimax_config import MiniMaxConfig
+    from src.services.minimax_story_tts_provider import MiniMaxTTSProvider
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("requires ffmpeg")
+    db, uid, gid, service, _, request = story
+    source = tmp_path / "fixture.mp3"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=32000:duration=0.25",
+            str(source),
+        ],
+        check=True,
+        timeout=10,
+    )
+    calls = []
+
+    def write_clip(payload, output_path, on_progress):
+        calls.append(payload["text"])
+        output_path.write_bytes(source.read_bytes())
+
+    provider = MiniMaxTTSProvider(
+        config=MiniMaxConfig.from_env(env={"MINIMAX_API_KEY": "test"}, voice_asset_dir=tmp_path)
+    )
+    provider.websocket_client = SimpleNamespace(synthesize_to_file=write_clip)
+    service.provider = provider
+
+    def render(rev):
+        job = service.request_reading(uid, request(revision=rev))
+        db.commit()
+        result = service.process_job(uid, job.job_id)
+        assert result.status == "ready", db.get(VoiceReadingJob, job.job_id).error_message
+        assert provider.is_valid_cached_asset(result.audio_url)
+        assert result.segments[0].end_ms == result.segments[1].start_ms
+        assert result.segments[-1].end_ms <= result.duration_ms
+        return result
+
+    first = render(1)
+    assert len(calls) == 6
+    actor = next(a for a in get_cast(gid, uid, db)["actors"] if a["name"] == "苏晴")
+    update_cast(
+        gid, StoryCastUpdate(revision=1, actor_id=actor["id"], voice_id=LABELS["温暖闺蜜"]), uid, db
+    )
+    calls.clear()
+    second = render(2)
+    assert first.audio_url != second.audio_url
+    assert calls == ["“你疯了吗？”"]
+
+
+def test_age_ranges_and_cross_chapter_stability():
+    actors = {}
+    for desc in ("四十多岁，温和儒雅", "40多岁，温和儒雅"):
+        state = {"characters": {"何川": {"description": desc, "gender": "男"}}}
+        roster = people(state)
+        plan = assign(roster, ["何川说：“好。”"], actors, NARRATOR)
+        key = plan["groups"][0][1]["speaker"]
+        assert PROFILES[plan["voices"][key]["voice"]].low >= 29
+        assert actors[key]["age"] is None
+    text = ["苏晴说：“好。”"]
+    first = assign(people(STATE), text, actors, NARRATOR)
+    later = assign(people(STATE, years=6), text, actors, NARRATOR)
+    key = first["groups"][0][1]["speaker"]
+    assert first["voices"][key] == later["voices"][key]
+
+
+def test_legacy_relationship_name_uses_age_from_text_then_keeps_voice():
+    actors = {}
+    state = {"relationships": {"小满": 50}}
+    first = assign(people(state), ["7岁的小满说：“你好！”"], actors, NARRATOR)
+    key = first["groups"][0][1]["speaker"]
+    assert PROFILES[first["voices"][key]["voice"]].high == 12
+    later = assign(people(state), ["小满问：“明天呢？”"], actors, NARRATOR)
+    assert later["voices"][key] == first["voices"][key]

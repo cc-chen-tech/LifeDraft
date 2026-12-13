@@ -1865,6 +1865,24 @@ export interface paths {
         patch: operations["update_voice_reading_settings_api_voice_reading_settings_patch"];
         trace?: never;
     };
+    "/api/voice-reading/cast/{game_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Cast */
+        get: operations["get_cast_api_voice_reading_cast__game_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Cast */
+        patch: operations["update_cast_api_voice_reading_cast__game_id__patch"];
+        trace?: never;
+    };
     "/api/voice-reading/preview": {
         parameters: {
             query?: never;
@@ -3340,6 +3358,43 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** StoryCastActor */
+        StoryCastActor: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Age */
+            age?: number | null;
+            /** Voice Id */
+            voice_id: string;
+            /** Manual */
+            manual: boolean;
+            /** Suggestions */
+            suggestions: string[];
+            /** Sample */
+            sample: string;
+        };
+        /** StoryCastResponse */
+        StoryCastResponse: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: number;
+            /** Actors */
+            actors: components["schemas"]["StoryCastActor"][];
+        };
+        /** StoryCastUpdate */
+        StoryCastUpdate: {
+            /** Revision */
+            revision: number;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Actor Id */
+            actor_id?: string | null;
+            /** Voice Id */
+            voice_id?: string | null;
+        };
         /** StoryChatRequest */
         StoryChatRequest: {
             /** Message */
@@ -3408,6 +3463,8 @@ export interface components {
         };
         /** StoryVoiceReadingRequest */
         StoryVoiceReadingRequest: {
+            /** Cast Revision */
+            cast_revision?: number | null;
             context: components["schemas"]["ReadingContext"];
             /**
              * Voice Id
@@ -3528,6 +3585,10 @@ export interface components {
         VoicePreviewRequest: {
             /** Voice Id */
             voice_id: string;
+            /** Game Id */
+            game_id?: number | null;
+            /** Actor Id */
+            actor_id?: string | null;
         };
         /** VoicePreviewResponse */
         VoicePreviewResponse: {
@@ -6937,6 +6998,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VoiceReadingSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cast_api_voice_reading_cast__game_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryCastResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_cast_api_voice_reading_cast__game_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoryCastUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryCastResponse"];
                 };
             };
             /** @description Validation Error */

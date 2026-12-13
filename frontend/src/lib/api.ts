@@ -644,10 +644,17 @@ export const api = {
   voice_reading: {
     getSettings: () =>
       fetchJson<VoiceReadingSettingsResponse>('/voice-reading/settings'),
-    preview: (voice_id: string) =>
+    getCast: (gameId: number) =>
+      fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`),
+    updateCast: (gameId: number, data: components["schemas"]["StoryCastUpdate"]) =>
+      fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }),
+    preview: (voice_id: string, actor?: { game_id: number; actor_id: string }) =>
       fetchJson<VoicePreviewResponse>('/voice-reading/preview', {
         method: 'POST',
-        body: JSON.stringify({ voice_id }),
+        body: JSON.stringify({ voice_id, ...actor }),
       }),
     updateSettings: (data: VoiceReadingSettingsUpdateRequest) =>
       fetchJson<VoiceReadingSettingsResponse>('/voice-reading/settings', {

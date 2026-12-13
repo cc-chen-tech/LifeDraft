@@ -1,0 +1,469 @@
+"""Save-scoped casting. A voice represents an identity, never a mood."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from fastapi import HTTPException
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
+
+from src.api.schemas import StoryCastUpdate
+from src.database.models import Game, GameState, StoryCast
+from src.services.minimax_voice_catalog import (
+    MINIMAX_VOICES,
+    canonical_voice_id,
+    is_story_voice_supported,
+)
+
+Record = dict[str, Any]
+Roster = dict[str, Record]
+
+
+# Editorial estimates from the catalogue. Keep stylised/cartoon voices manual only.
+@dataclass(frozen=True)
+class Profile:
+    gender: str
+    low: int
+    high: int
+    traits: str
+    pitch: str
+    pace: float = 1.0
+
+
+LABELS = {v.label: v.voice_id for v in MINIMAX_VOICES}
+PROFILES = {
+    LABELS[label]: profile
+    for label, profile in {
+        "聪明男童": Profile("男", 0, 12, "聪明 好奇", "清亮"),
+        "可爱男童": Profile("男", 0, 12, "可爱 活泼", "明快", 1.04),
+        "萌萌女童": Profile("女", 0, 12, "可爱 好奇", "明快"),
+        "清澈邻家弟弟": Profile("男", 13, 19, "单纯 开朗", "清亮"),
+        "率真弟弟": Profile("男", 13, 20, "率真 活泼", "明快", 1.04),
+        "清脆少女": Profile("女", 13, 21, "活泼 开朗", "明快", 1.04),
+        "温暖少女": Profile("女", 13, 21, "温柔 内向", "柔和"),
+        "温润青年": Profile("男", 18, 34, "内敛 理性 温和", "温润", 0.98),
+        "真诚青年": Profile("男", 18, 34, "真诚 热情", "清亮"),
+        "不羁青年": Profile("男", 18, 34, "外向 不羁", "明快", 1.04),
+        "精英青年音色": Profile("男", 22, 35, "冷静 果断", "低沉"),
+        "柔和少女": Profile("女", 18, 28, "温柔 敏感", "柔和"),
+        "温柔学姐": Profile("女", 19, 32, "温柔 内敛", "温润", 0.98),
+        "温暖闺蜜": Profile("女", 21, 35, "热情 开朗", "明快"),
+        "御姐音色": Profile("女", 23, 38, "冷静 理性", "清亮"),
+        "沉稳高管": Profile("男", 35, 65, "沉稳 强势 威严 严肃", "低沉", 0.95),
+        "温润男声": Profile("男", 29, 64, "温和 儒雅 亲切", "温润", 0.98),
+        "电台男主播": Profile("男", 32, 65, "从容 克制", "浑厚", 0.97),
+        "播报男声": Profile("男", 35, 64, "严谨 理性", "清亮"),
+        "成熟女性音色": Profile("女", 30, 60, "成熟 冷静", "温润"),
+        "阅历姐姐": Profile("女", 34, 64, "理性 沉稳", "柔和", 0.97),
+        "热心大婶": Profile("女", 41, 67, "热心 爽朗 热情", "明快"),
+        "新闻女声": Profile("女", 32, 60, "严肃 干练", "清亮"),
+        "搞笑大爷": Profile("男", 60, 120, "幽默 爽朗", "浑厚", 0.94),
+        "花甲奶奶": Profile("女", 60, 120, "慈祥 温柔", "温润", 0.93),
+    }.items()
+}
+
+
+def fingerprint(value: object) -> str:
+    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def stage(age: Optional[int]) -> str:
+    if age is None:
+        return "unknown"
+    return next(
+        name
+        for end, name in [
+            (12, "child"),
+            (17, "teen"),
+            (34, "young"),
+            (59, "middle"),
+            (999, "senior"),
+        ]
+        if age <= end
+    )
+
+
+def candidates(person: Record, used: set[str], narrator: str) -> list[str]:
+    age = person["age"]
+
+    def score(pair: tuple[str, Profile]) -> tuple[bool, int, bool, float, str]:
+        voice, profile = pair
+        traits = sum(1 for t in profile.traits.split() if t in person["description"])
+        center = (profile.low + min(80, profile.high)) / 2
+        return (
+            voice in used,
+            -traits,
+            profile.pitch not in person["description"],
+            abs((age if age is not None else 32) - center),
+            voice,
+        )
+
+    eligible = [
+        (v, p)
+        for v, p in PROFILES.items()
+        if (not person["gender"] or p.gender == person["gender"])
+        and (p.low <= age <= p.high if age is not None else p.low >= 18 and p.high < 70)
+        and v != narrator
+    ]
+    return [v for v, _ in sorted(eligible, key=score)]
+
+
+def number(value: Any) -> Optional[int]:
+    if isinstance(value, dict):
+        value = value.get("age")
+    match = re.fullmatch(r"(\d{1,3})岁?", str(value).strip())
+    return int(match[1]) if match and int(match[1]) <= 120 else None
+
+
+def people(state: Record, years: int = 0) -> Roster:
+    settings = state.get("character_settings") or {}
+    family = settings.get("family") or {}
+    if isinstance(family, list):
+        family = {"members": family}
+    relations = settings.get("relationships") or {}
+    identities = (state.get("continuity_ledger") or {}).get("immutable_identities") or {}
+    hero = state.get("player_name") or settings.get("name") or "主角"
+    if isinstance(hero, dict):
+        hero = hero.get("name") or "主角"
+    rows: Roster = {name: dict(info) for name, info in identities.items() if isinstance(info, dict)}
+    # Avoid spawning a second actor when the snapshot used an established alias.
+    by_alias: dict[str, str] = {}
+    for name, identity in rows.items():
+        for alias in identity.get("aliases") or []:
+            if isinstance(alias, str):
+                by_alias[alias] = name if by_alias.get(alias, name) == name else ""
+    relationships = state.get("relationships")
+    if isinstance(relationships, dict):
+        for name in relationships:
+            if name and name not in by_alias:
+                rows.setdefault(name, {})
+    for name, info in (state.get("characters") or {}).items():
+        if isinstance(info, dict):
+            data = dict(info)
+            # CharacterState used 25 for absent ages in legacy snapshots.
+            if data.get("age") == 25 and "mood_stability" in data:
+                data.pop("age")
+            canonical = name if name in rows else by_alias.get(name) or name
+            rows.setdefault(canonical, {}).update(data)
+    for item in [
+        *(relations if isinstance(relations, list) else relations.get("key_people") or []),
+        *(family.get("family_members") or family.get("members") or []),
+    ]:
+        if isinstance(item, dict) and item.get("name"):
+            rows.setdefault(item["name"], {}).update(
+                {k: v for k, v in item.items() if v not in ("", None)}
+            )
+    rows[hero] = dict(
+        gender=settings.get("gender"),
+        age=settings.get("age") or state.get("age"),
+        personality_traits=settings.get("traits"),
+        aliases=["你", "主角"],
+    )
+    result: Roster = {}
+    for name, row in rows.items():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        name = name.strip()
+        key = "hero" if name == hero else fingerprint(name)[:20]
+        role = str(row.get("relationship") or row.get("relation") or row.get("role") or "")
+        desc = (
+            " ".join(
+                str(row.get(k) or "")
+                for k in (
+                    "description",
+                    "relationship_desc",
+                    "background",
+                    "appearance",
+                    "personality_traits",
+                    "personality",
+                    "temperament",
+                    "roles",
+                    "relationships",
+                    "occupation",
+                )
+            )
+            + " "
+            + role
+        )
+        gender = row.get("gender")
+        if isinstance(gender, dict):
+            gender = gender.get("gender") or gender.get("value")
+        sex = {
+            "male": "男",
+            "female": "女",
+            "m": "男",
+            "f": "女",
+            "男": "男",
+            "女": "女",
+            "男性": "男",
+            "女性": "女",
+        }.get(str(gender).lower(), "")
+        if not sex:
+            sex = (
+                "女"
+                if re.search(
+                    "妈妈|母亲|姐姐|妹妹|阿姨|奶奶|女儿|妻子|外婆|女友|女[孩性]",
+                    desc + name,
+                )
+                else (
+                    "男"
+                    if re.search(
+                        "爸爸|父亲|哥哥|弟弟|叔叔|爷爷|儿子|丈夫|外公|男友|男[孩性]",
+                        desc + name,
+                    )
+                    else ""
+                )
+            )
+        age = number(row.get("age"))
+        if age is None:
+            age = number(row.get("age_baseline"))
+        if age is None:
+            found = re.search(r"(\d{1,3})岁", desc)
+            age = number(found[1]) if found else None
+        known_age = age is not None
+        if age is None:
+            decade = re.search(r"([二三四五六七八九]十|[2-9]0)多岁", desc)
+            if decade:
+                token = decade[1]
+                age = (
+                    int(token) if token.isdigit() else "零一二三四五六七八九".index(token[0]) * 10
+                ) + 5
+        if age is None:
+            if re.search("爷爷|奶奶|外公|外婆|老年", role + name + desc):
+                age = 68
+            elif re.search("爸爸|父亲|妈妈|母亲|阿姨|叔叔|中年", role + name + desc):
+                age = 48
+            elif re.search("小学生|儿童|小孩", role):
+                age = 8
+        aliases = {name}
+        for field in ("aliases", "relationships", "roles"):
+            values = row.get(field)
+            if isinstance(values, list):
+                aliases.update(v for v in values if isinstance(v, str) and v)
+        if role and len(role) <= 6:
+            aliases.add(role)
+        for group in ({"父亲", "爸爸", "爸"}, {"母亲", "妈妈", "妈"}):
+            if aliases & group:
+                aliases.update(group)
+        if name != hero and len(name) > 1:
+            aliases.update([name[0] + "总", name[0] + "老师", "老" + name[0]])
+            if sex != "女":
+                aliases.add(name[0] + "叔")
+        result[key] = dict(
+            name=name,
+            aliases=sorted(aliases),
+            gender=sex,
+            age=min(120, age + years) if age is not None else None,
+            known_age=known_age,
+            description=desc,
+        )
+    return result
+
+
+def owned(db: Session, user_id: int, game_id: int) -> tuple[Game, Optional[StoryCast]]:
+    game = db.query(Game).filter_by(game_id=game_id, user_id=user_id).one_or_none()
+    if game is None:
+        raise HTTPException(404, "故事不存在")
+    return game, db.get(StoryCast, game_id)
+
+
+def save(db: Session) -> None:
+    try:
+        db.flush()
+    except (StaleDataError, IntegrityError) as error:
+        db.rollback()
+        raise HTTPException(409, "配音已更新，请刷新后重试") from error
+
+
+def view(row: Optional[StoryCast]) -> Record:
+    actors = row.actors if row else {}
+    return dict(
+        enabled=bool(row and row.enabled),
+        revision=row.revision if row else 0,
+        actors=[
+            dict(
+                id=k,
+                name=a["name"],
+                age=a["age"],
+                voice_id=a.get("manual") or a["voice"],
+                manual=bool(a.get("manual")),
+                sample=a["sample"],
+                suggestions=a["suggestions"],
+            )
+            for k, a in actors.items()
+            if a.get("sample")
+        ],
+    )
+
+
+def edit(db: Session, user_id: int, game_id: int, request: StoryCastUpdate) -> Record:
+    _, row = owned(db, user_id, game_id)
+    if not row:
+        row = StoryCast(game_id=game_id, actors={}, revision=0, enabled=False)
+        db.add(row)
+    if request.revision != row.revision:
+        raise HTTPException(409, "配音已更新，请刷新后重试")
+    if (request.enabled is None) == (not request.actor_id) or (
+        request.voice_id is not None and not request.actor_id
+    ):
+        raise HTTPException(422, "请指定朗读模式或需要换声的角色")
+    if request.enabled is not None:
+        row.enabled = request.enabled
+    if request.actor_id:
+        actors = deepcopy(row.actors)
+        a = actors.get(request.actor_id)
+        if not a or not a.get("sample"):
+            raise HTTPException(404, "角色不存在")
+        if request.voice_id is not None and not is_story_voice_supported(request.voice_id):
+            raise HTTPException(422, "音色不可用")
+        a["manual"] = canonical_voice_id(request.voice_id) if request.voice_id else None
+        row.actors = actors
+    row.revision += 1
+    save(db)
+    return view(row)
+
+
+def assign(roster: Roster, paragraphs: list[str], actors: Roster, narrator: str) -> Record:
+    from src.services.story_dialogue import split
+
+    narrator = canonical_voice_id(narrator)
+    groups = split(paragraphs, roster)
+    voices = {}
+    # Reserve recurring voices before newcomers. Only consider people in this scene.
+    relevant = {"hero"} | {p["speaker"] for g in groups for p in g if p["speaker"]}
+    text = "".join(paragraphs)
+    relevant.update(k for k, a in roster.items() if any(alias in text for alias in a["aliases"]))
+    used = {a.get("manual") or a["voice"] for a in actors.values()}
+    in_scene = {actors[k].get("manual") or actors[k]["voice"] for k in relevant if k in actors}
+
+    def rank(k: str) -> tuple[bool, bool, bool, int, str]:
+        return (
+            k not in actors,
+            k != "hero",
+            k.startswith("extra:"),
+            len(candidates(roster[k], set(), narrator)),
+            k,
+        )
+
+    for key in sorted(relevant.intersection(roster), key=rank):
+        p = roster[key]
+        previous = actors.get(key, {})
+        # A legacy save may have a name but no biography. Only use an age
+        # explicitly attached to this character, never a nearby person's age.
+        if p["age"] is None:
+            name = re.escape(p["name"])
+            matched = re.search(
+                rf"(\d{{1,3}})(多?)岁的{name}|{name}(?:今年|已经|年仅)(\d{{1,3}})(多?)岁", text
+            )
+            if matched:
+                age = number(matched[1] or matched[3])
+                if age is not None:
+                    p = {**p, "age": age, "known_age": not (matched[2] or matched[4])}
+        phase = stage(p["age"])
+        history = previous.get("history", {})
+        options = candidates(p, used, narrator)
+        options.sort(key=lambda option: option in in_scene)
+        # Keep the actor throughout a life stage, even at the edge of a
+        # profile's estimated range. Carry over a fitting voice between stages.
+        auto = history.get(phase)
+        if auto not in PROFILES or auto == narrator:
+            prior = previous.get("voice")
+            if phase == "unknown" and prior in PROFILES and prior != narrator:
+                auto = prior
+            else:
+                auto = prior if prior in options else (options[0] if options else narrator)
+        if auto != narrator:
+            history[phase] = auto
+        voice = previous.get("manual") or auto
+        in_scene.add(voice)
+        used.add(voice)
+        voices[key] = dict(
+            name=p["name"],
+            voice=voice,
+            pace=PROFILES[voice].pace if voice in PROFILES else 1.0,
+        )
+        if not key.startswith("extra:"):
+            actors[key] = {
+                **previous,
+                "name": p["name"],
+                "age": p["age"] if p.get("known_age") else None,
+                "history": history,
+                "voice": auto,
+                "suggestions": list(dict.fromkeys([auto] + options))[:4],
+            }
+    plan = dict(groups=groups, voices=voices)
+    remember_lines(actors, plan)
+    return plan
+
+
+def remember_lines(actors: Roster, plan: Record) -> None:
+    for group in plan["groups"]:
+        for part in group:
+            if part["speaker"] in actors:
+                actors[part["speaker"]].setdefault("sample", part["text"][:80])
+
+
+def prepare(
+    db: Session,
+    user_id: int,
+    context: Record,
+    paragraphs: list[str],
+    narrator: str,
+    *,
+    projected: Optional[Record] = None,
+    revision: Optional[int] = None,
+) -> None:
+    game, row = owned(db, user_id, context["game_id"])
+    if not row or not row.enabled or row.revision != revision:
+        raise HTTPException(409, "配音设置已更新，请刷新后重试")
+    initial = dict(game.initial_state or {})
+    state = projected
+    if state is None:
+        snapshot = (
+            db.query(GameState)
+            .filter(GameState.game_id == game.game_id, GameState.week <= context["week"])
+            .order_by(GameState.week.desc(), GameState.state_id.desc())
+            .first()
+        )
+        state = dict(snapshot.state_json) if snapshot else initial
+    years = (
+        max(0, (context.get("day_index") or 0) // 365)
+        if context.get("day_index") is not None
+        else max(0, context["week"] // 52)
+    )
+    data = {**initial, **state}
+    if initial.get("age") is not None:
+        data["age"] = initial["age"]
+    roster = people(data, years)
+    actors = deepcopy(row.actors)
+    plan = assign(roster, paragraphs, actors, narrator)
+    context["cast_plan"] = plan
+    if context["source_type"] != "recommended_prefetch" and actors != row.actors:
+        row.actors = actors
+        save(db)
+
+
+def publish_samples(db: Session, game_id: int, plan: Record) -> None:
+    """Publish AI-resolved samples in the same transaction as the job lease.
+
+    A concurrent manual edit wins. Never write a stale copy of the actor list.
+    """
+    row = db.get(StoryCast, game_id)
+    if row is None or not row.enabled:
+        return
+    actors = deepcopy(row.actors)
+    remember_lines(actors, plan)
+    if actors != row.actors:
+        db.query(StoryCast).filter_by(game_id=game_id, version=row.version).update(
+            {StoryCast.actors: actors, StoryCast.version: row.version + 1},
+            synchronize_session=False,
+        )
+        db.expire(row)

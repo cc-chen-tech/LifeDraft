@@ -11,6 +11,9 @@ jest.mock("@/lib/api", () => ({
   api: {
     voice_reading: {
       getSettings: jest.fn(),
+      getCast: jest.fn(),
+      updateCast: jest.fn(),
+      preview: jest.fn(),
       updateSettings: jest.fn(),
       requestReading: jest.fn(),
       getJob: jest.fn(),
@@ -73,6 +76,7 @@ function deferred<T>() {
 }
 
 function setupApi() {
+  voiceApi.getCast.mockResolvedValue({ enabled: false, revision: 0, actors: [] });
   voiceApi.getSettings.mockResolvedValue({
     member_required: false,
     enabled: true,
@@ -188,6 +192,55 @@ describe("StoryListeningExperience", () => {
     );
     return { ...view, onSelectChoice };
   }
+
+  it("enables cast mode, previews the actor's line, overrides and resets the voice", async () => {
+    const actor = {
+      id: "father", name: "陈建国", age: 46, sample: "“你想清楚了吗？”",
+      voice_id: "Chinese (Mandarin)_Gentleman", manual: false,
+      suggestions: ["Chinese (Mandarin)_Gentleman"],
+    };
+    const enabled = { enabled: true, revision: 1, actors: [actor] };
+    voiceApi.updateCast.mockResolvedValueOnce(enabled);
+    voiceApi.preview.mockResolvedValue({ audio_url: "/preview.mp3" } as never);
+    renderExperience();
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    voiceApi.getCast.mockResolvedValue(enabled);
+    fireEvent.click(screen.getByRole("button", { name: "多人配音" }));
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cast_revision: 1 }), expect.any(AbortSignal)));
+    expect(voiceApi.updateCast).toHaveBeenCalledWith(42, { enabled: true, revision: 0 });
+    expect(screen.getByText("旁白音色")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("陈建国").closest("summary")!);
+    expect(screen.getByText(actor.sample)).toBeVisible();
+    fireEvent.change(screen.getByLabelText("陈建国的音色"), { target: { value: "male-qn-qingse" } });
+    fireEvent.click(screen.getByLabelText("试听陈建国"));
+    expect(voiceApi.preview).toHaveBeenCalledWith("male-qn-qingse", { game_id: 42, actor_id: "father" });
+    const manual = { ...enabled, revision: 2, actors: [{ ...actor, manual: true, voice_id: "male-qn-qingse" }] };
+    voiceApi.updateCast.mockResolvedValueOnce(manual);
+    voiceApi.getCast.mockResolvedValue(manual);
+    fireEvent.click(screen.getByRole("button", { name: "使用此声音" }));
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cast_revision: 2 }), expect.any(AbortSignal)));
+    expect(voiceApi.updateCast).toHaveBeenLastCalledWith(42, { revision: 1, actor_id: "father", voice_id: "male-qn-qingse" });
+    fireEvent.click(screen.getByText("陈建国").closest("summary")!);
+    voiceApi.updateCast.mockResolvedValueOnce({ ...enabled, revision: 3 });
+    fireEvent.click(screen.getByRole("button", { name: "恢复自动匹配" }));
+    await waitFor(() => expect(voiceApi.updateCast).toHaveBeenLastCalledWith(42, { revision: 2, actor_id: "father", voice_id: null }));
+    await waitFor(() => expect(voiceApi.getProgress).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text_hash: "chapter-text-hash-cast-3" })));
+  });
+
+  it("keeps the current mode and explains a failed settings update", async () => {
+    voiceApi.updateCast.mockRejectedValueOnce(new Error("conflict"));
+    renderExperience();
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "多人配音" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("未能保存配音");
+    expect(screen.getByRole("button", { name: "单人朗读" })).toHaveAttribute("aria-pressed", "true");
+    expect(voiceApi.requestReading).toHaveBeenCalledTimes(1);
+  });
 
   it("queues the completed chapter and automatically starts high-quality audio", async () => {
     renderExperience();

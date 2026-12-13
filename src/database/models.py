@@ -19,7 +19,7 @@ from sqlalchemy import (
     inspect,
     text,
 )
-from sqlalchemy.orm import DeclarativeBase, Session, relationship, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session, relationship, sessionmaker
 
 from config.settings import settings
 
@@ -491,6 +491,18 @@ class GamePlaylist(Base):
 
     # Relationships
     game = relationship("Game", back_populates="playlist")
+
+
+class StoryCast(Base):
+    """Optimistic version protects assignments against concurrent chapter requests."""
+
+    __tablename__ = "story_casts"
+    game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.game_id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actors: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    __mapper_args__ = {"version_id_col": version}
 
 
 class VoiceReadingSetting(Base):

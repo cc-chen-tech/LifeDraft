@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
@@ -15,6 +15,8 @@ from src.database.models import GeneratedVoiceAsset
 from src.observability.diagnostics import emit_diagnostic
 from src.api.schemas import (
     MessageResponse,
+    StoryCastResponse,
+    StoryCastUpdate,
     StoryVoiceReadingRequest,
     StoryVoiceReadingResponse,
     VoiceReadingJobResponse,
@@ -26,6 +28,7 @@ from src.api.schemas import (
     VoicePreviewResponse,
     VoiceUploadConsentRequest,
 )
+from src.services import story_cast
 from src.services.minimax_config import build_minimax_config
 from src.services.story_tts_provider import generated_voice_file_path
 from src.services.story_voice_reading import StoryVoiceReadingService, build_deterministic_wav
@@ -82,6 +85,28 @@ def update_voice_reading_settings(
     return response
 
 
+@router.get("/cast/{game_id}", response_model=StoryCastResponse)
+def get_cast(
+    game_id: int,
+    user_id: int = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    _, row = story_cast.owned(db, user_id, game_id)
+    return story_cast.view(row)
+
+
+@router.patch("/cast/{game_id}", response_model=StoryCastResponse)
+def update_cast(
+    game_id: int,
+    request: StoryCastUpdate,
+    user_id: int = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> dict[str, Any]:
+    result = story_cast.edit(db, user_id, game_id, request)
+    db.commit()
+    return result
+
+
 @router.post("/preview", response_model=VoicePreviewResponse)
 def preview_voice(
     request: VoicePreviewRequest,
@@ -89,7 +114,17 @@ def preview_voice(
     db: Session = Depends(get_session),
 ) -> VoicePreviewResponse:
     service = get_service(db)
-    result = service.preview_voice(request.voice_id)
+    if request.actor_id:
+        if request.game_id is None:
+            raise HTTPException(422, "缺少故事编号")
+        _, row = story_cast.owned(db, user_id, request.game_id)
+        sample = row.actors.get(request.actor_id, {}).get("sample") if row else None
+        if not sample:
+            raise HTTPException(404, "角色不存在")
+        db.rollback()
+        result = service.preview_voice(request.voice_id, sample)
+    else:
+        result = service.preview_voice(request.voice_id)
     # Preview bytes can be cached physically, but each listener gets an owned
     # asset record so the same authenticated audio route serves all playback.
     existing = db.query(GeneratedVoiceAsset).filter_by(
