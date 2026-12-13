@@ -285,13 +285,13 @@ class SceneImageService:
                 color_palette=palette.build_prompt_segment(),
             )
 
-            def generate_image():
+            def scene_prompt() -> str:
                 if reference_url:
                     # ★ 使用锚点构建更精确的编辑提示词
                     if appearance_anchor:
                         anchor_desc = appearance_anchor.build_prompt_segment()
                         facial_sig = appearance_anchor.facial_signature or ""
-                        edit_prompt = f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
+                        return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
 {era_constraints}
 
@@ -319,8 +319,7 @@ class SceneImageService:
 - 多人物区分要求：同性别同年龄段的人物必须有至少3处明显不同的外貌特征
 - 人物与新场景的光影要自然融合，投影方向一致
 - 色调要与场景整体调性协调"""
-                    else:
-                        edit_prompt = f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
+                    return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
 {era_constraints}
 
@@ -340,69 +339,52 @@ class SceneImageService:
 - 人物与新场景的光影要自然融合，投影方向一致
 - 色调要与场景整体调性协调"""
 
+                return final_prompt
+
+            def generate_image(prompt: str, use_reference: bool):
+                if use_reference and reference_url:
                     results = self.image_client.edit_image(
                         reference_image=reference_url,
-                        prompt=edit_prompt,
+                        prompt=prompt,
                         size="1664*928",
                         num_images=1,
                         extra_params={"negative_prompt": self.SCENE_EDIT_NEGATIVE_PROMPT},
                     )
 
-                    if results:
-                        return results[0][0], edit_prompt
-                    else:
+                    if not results:
                         raise ImageGenerationError("Failed to generate scene image with reference")
-                else:
-                    image_data, _ = self.image_client.generate_image(
-                        prompt=final_prompt,
-                        size="1664*928",
-                        extra_params={"prompt_extend": True},
-                    )
-                    return image_data, final_prompt
+                    return results[0][0], prompt
 
-            # 尝试生成，如果触发内容审核则改写后重试
-            # ★ 如果edit_image无法保持面部一致性，回退到generate_image使用详细面部描述
-            try:
-                image_data, used_prompt = generate_image()
-            except ImageProviderError:
-                raise
-            except ImageGenerationError as e:
-                # edit_image可能无法保持面部特征，回退到generate_image
-                if reference_url and appearance_anchor:
-                    logger.warning(
-                        f"edit_image failed or may not preserve face well, "
-                        f"falling back to generate_image with explicit facial description: {e}"
-                    )
-                    image_data, used_prompt = self.image_client.generate_image(
-                        prompt=final_prompt,
-                        size="1664*928",
-                        extra_params={"prompt_extend": True},
-                    )
-                else:
-                    raise
-            except ContentInspectionError as e:
-                logger.warning("Content inspection failed, attempting prompt rewrite and retry...")
-                api_error = e.api_error_message or str(e)
-                logger.info(f"API error message: {api_error}")
-
-                new_scene_desc, new_prompt = self.image_client.rewrite_prompt_for_content_safety(
-                    original_prompt=final_prompt,
-                    scene_desc=scene_desc,
-                    character_info=char_info,
-                    api_error_message=api_error,
+                return self.image_client.generate_image(
+                    prompt=prompt,
+                    size="1664*928",
+                    extra_params={"prompt_extend": True},
                 )
 
-                scene_desc = new_scene_desc
-                final_prompt = new_prompt
-                illustration_prompt = new_prompt
-
-                logger.debug(f"Retrying with rewritten prompt: {new_prompt[:100]}...")
-
+            prompt = scene_prompt()
+            use_reference = bool(reference_url)
+            try:
                 try:
-                    image_data, used_prompt = generate_image()
-                except ContentInspectionError as e2:
-                    logger.error(f"Content inspection still failed after rewrite: {e2}")
-                    raise ImageContentError("内容审核未通过，请尝试使用其他描述方式", new_prompt)
+                    image_data, used_prompt = generate_image(prompt, use_reference)
+                except (ContentInspectionError, ImageProviderError):
+                    raise
+                except ImageGenerationError:
+                    if not (use_reference and appearance_anchor):
+                        raise
+                    # Preserve the text-only fallback for an ordinary editing failure.
+                    use_reference = False
+                    prompt = final_prompt
+                    image_data, used_prompt = generate_image(prompt, use_reference)
+            except ContentInspectionError as e:
+                scene_desc, revised_prompt = self.image_client.rewrite_prompt_for_content_safety(
+                    original_prompt=prompt,
+                    scene_desc=scene_desc,
+                    character_info=char_info,
+                    api_error_message=e.api_error_message or str(e),
+                )
+                if not revised_prompt.strip() or revised_prompt.strip() == prompt.strip():
+                    raise
+                image_data, used_prompt = generate_image(revised_prompt, use_reference)
 
             diagnostic_phase = "storage"
             # Step 4: 保存图片
@@ -473,8 +455,12 @@ class SceneImageService:
                 raise ImageServiceError("场景插画创建失败：无法获取或创建记录")
 
         except ContentInspectionError as e:
-            logger.warning(f"Content inspection failed for round scene: {e}")
-            raise ImageContentError(str(e), e.original_prompt or "")
+            raise ImageProviderServiceError.from_provider(ImageProviderError(
+                code="image_content_rejected",
+                category="invalid_request",
+                retryable=False,
+                public_message="场景插画未通过内容审核，请调整场景描述或更换参考图后再生成。",
+            )) from e
         except ImageProviderError as e:
             self.db.rollback()
             raise ImageProviderServiceError.from_provider(e) from e
