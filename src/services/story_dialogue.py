@@ -42,6 +42,10 @@ WRITTEN = re.compile(
 ACTION_CUE = re.compile(
     r"^(?:点了点头|摇了摇头|神色一(?:凛|变|沉)|脸色一(?:变|沉))[，,].{1,46}[：:]\s*$"
 )
+SHORT_CUE = re.compile(
+    r"(?:转过身(?:去|来)?|停住脚步|掀开[^，。！？：:]{1,6}|指着[^，。！？：:]{1,8}|"
+    r"的(?:语音|声音)(?:从[^，。！？：:]{1,10})?(?:传来|响起)?)[：:]\s*$"
+)
 DIRECT = re.compile(
     r"(?:说|说道|问|问道|回答|答道|喊|喊道|回了|开口|道|低语)(?:了一句|一句)?[：:]?\s*$"
 )
@@ -118,7 +122,7 @@ def attribution(
             continue
         if len(tail) > 32:
             continue
-        if not after and re.fullmatch(r"的声音[：:]\s*", tail):
+        if not after and hit.start() not in listeners and SHORT_CUE.fullmatch(tail):
             return aliases[hit[0]]
         if not (
             SPEECH.search(tail)
@@ -161,6 +165,10 @@ def split(paragraphs: list[str], roster: dict[str, Record]) -> list[list[Record]
             if before:
                 parts.append(dict(text=before, speaker="narrator"))
             speaker = attribution(before, matcher, aliases)
+            if re.match(r"(?:二|两|[一三四五六七八九十]个?)字", after) and re.search(
+                r"(?:上|里|中|上头|上面|里面)的$", before
+            ):
+                speaker = "narrator"
             if (
                 re.search(r"的回复[^。！？；]{0,8}[：:]\s*$", before)
                 and re.search(r"(?:这条消息|这条短信)", after[:20])
@@ -172,6 +180,17 @@ def split(paragraphs: list[str], roster: dict[str, Record]) -> list[list[Record]
             next_intro = i + 1 < len(quotes) and (
                 after.rstrip().endswith(("：", ":")) or DIRECT.search(before[-32:])
             )
+            # The words between quotes may contain two separate sentences:
+            # “走吗？”小林问。小陈答：“好。” Only the first tag points back.
+            tag = re.match(r"([^。！？；\n]{1,20})[。！？；]", after)
+            if (
+                not speaker
+                and next_intro
+                and tag
+                and DIRECT.search(tag[1])
+                and (not before.strip() or before.rstrip().endswith(("。", "！", "？")))
+            ):
+                speaker = attribution(tag[1], matcher, aliases, after=True)
             if not speaker and not next_intro:
                 speaker = attribution(after, matcher, aliases, after=True)
             if (
@@ -184,6 +203,21 @@ def split(paragraphs: list[str], roster: dict[str, Record]) -> list[list[Record]
                 and attribution(before, matcher, aliases, after=True) == parts[-2]["speaker"]
             ):
                 speaker = parts[-2]["speaker"]
+            # Resolve a short pronoun reply only in an explicit two-person
+            # exchange. A larger or ambiguous cast needs the context model.
+            if not speaker and i and re.fullmatch(r"[他她](?:问|答|回答|说|道)[：:]", before):
+                prior = parts[-2]
+                cue = prior.get("cue", "")
+                participants = [aliases[m[0]] for m in matcher.finditer(cue)]
+                if (
+                    len(participants) == 2
+                    and participants[0] == prior.get("speaker")
+                    and all(k in roster for k in participants)
+                    and re.search(r"看着|望着|对|朝|向", cue)
+                ):
+                    pair = {roster[k].get("gender"): k for k in participants if k}
+                    if set(pair) == {"男", "女"}:
+                        speaker = pair["女" if before[0] == "她" else "男"]
             if speaker and speaker.startswith("extra:"):
                 role = speaker[6:]
                 sex, desc, age = EXTRAS[role]
@@ -265,9 +299,17 @@ def resolve_unknown(plan: Record, client: Any = None) -> None:
         )
         result = json.loads(raw)
         if isinstance(result, dict):
+            # Some providers return display names despite the ID-only prompt.
+            # Never accept a partial name, an ambiguous alias or an invented ID.
+            unique: dict[str, Optional[str]] = {}
+            for actor_id, name in names.items():
+                if name:
+                    unique[name] = actor_id if name not in unique else None
             for key, value in result.items():
-                if key in unknown and isinstance(value, str) and value in payload["人物"]:
-                    unknown[key]["speaker"] = value
+                if key in unknown and isinstance(value, str):
+                    speaker = value if value in payload["人物"] else unique.get(value)
+                    if speaker:
+                        unknown[key]["speaker"] = speaker
             for group in plan["groups"]:
                 for i, part in enumerate(group):
                     if i >= 2 and part.get("continues") and group[i - 2]["speaker"] in names:

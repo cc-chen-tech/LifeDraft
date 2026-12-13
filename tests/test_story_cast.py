@@ -770,3 +770,45 @@ def test_written_followups_and_forwarded_messages_keep_narration():
         NARRATOR,
     )
     assert [p["speaker"] for g in plan["groups"] for p in g if "quote" in p] == ["narrator"] * 6
+
+
+def test_postposed_tag_ends_before_the_next_speakers_intro():
+    plan = assign(people(STATE), ["“走吗？”苏晴问。陈建国看了看表，说：“再等等。”"], {}, NARRATOR)
+    names = [plan["voices"][p["speaker"]]["name"] for p in plan["groups"][0] if "quote" in p]
+    assert names == ["苏晴", "陈建国"]
+
+
+def test_context_resolver_can_only_use_unambiguous_roster_names_or_ids():
+    plan = assign(people(STATE), ["苏晴和陈建国停下脚步。“慢点。”“等等。”“好。”"], {}, NARRATOR)
+    resolve_unknown(plan, SimpleNamespace(call=lambda **kw: '{"0":"苏晴","1":"陌生人","2":"陈"}'))
+    first, second, third = [p for p in plan["groups"][0] if "quote" in p]
+    assert plan["voices"][first["speaker"]]["name"] == "苏晴"
+    assert not second["speaker"] and not third["speaker"]
+    plan["voices"]["duplicate"] = dict(plan["voices"][first["speaker"]])
+    resolve_unknown(plan, SimpleNamespace(call=lambda **kw: '{"1":"苏晴"}'))
+    assert not second["speaker"]
+
+
+@pytest.mark.parametrize("action", ["掀开帘子", "转过身去", "的语音从腕表传来", "停住脚步"])
+def test_short_action_or_recording_before_direct_speech(action):
+    plan = assign(people(STATE), [f"苏晴{action}：“请进。”陈建国答：“好。”"], {}, NARRATOR)
+    assert plan["voices"][plan["groups"][0][1]["speaker"]]["name"] == "苏晴"
+
+
+def test_inscription_and_trailing_speech_in_the_same_sentence():
+    plan = assign(people(STATE), ["苏晴指着账本上的“已付”二字，问道：“钱呢？”"], {}, NARRATOR)
+    assert plan["groups"][0][1]["speaker"] == "narrator"
+
+
+def test_direct_reply_uses_gender_only_when_both_participants_are_clear():
+    plan = assign(
+        people(STATE),
+        [
+            "陈建国看着苏晴，轻声道：“走吧。”她问：“现在？”",
+            "小满看着苏晴，轻声道：“走吧。”她问：“现在？”",
+        ],
+        {},
+        NARRATOR,
+    )
+    assert plan["voices"][plan["groups"][0][-1]["speaker"]]["name"] == "苏晴"
+    assert not plan["groups"][1][-1]["speaker"]
