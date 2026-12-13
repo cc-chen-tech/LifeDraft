@@ -29,6 +29,60 @@ _ZH_SENTENCE_PATTERN = _re.compile(r"[^。！？!?]+[。！？!?](?:[”’\"']*
 _EN_SENTENCE_PATTERN = _re.compile(r"[^.!?]+[.!?](?:[”’\"']*)(?=\s|$)", _re.UNICODE)
 
 
+def normalize_narrative_memory(raw: Any, source: str) -> Dict[str, Any]:
+    """Keep optional, bounded story cues separate from authoritative world facts."""
+    from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
+
+    if not isinstance(raw, dict):
+        return {}
+
+    def clean(value: Any) -> str:
+        if not isinstance(value, str):
+            return ""
+        return sanitize_persisted_life_vision(" ".join(value.split()))[:160]
+
+    def entries(key: str) -> list[Any]:
+        values = raw.get(key)
+        return values[:4] if isinstance(values, list) else []
+
+    characters = []
+    for item in entries("characters"):
+        if not isinstance(item, dict):
+            continue
+        name = clean(item.get("name"))
+        if not name or name not in source:
+            continue
+        profile = {
+            key: value
+            for key in ("desire", "fear", "secret", "belief", "intention")
+            if (value := clean(item.get(key)))
+        }
+        if profile:
+            characters.append({"name": name, **profile})
+
+    consequences = []
+    for item in entries("consequences"):
+        if not isinstance(item, dict) or item.get("status") not in ("pending", "resolved"):
+            continue
+        cause = clean(item.get("cause"))
+        effect = clean(item.get("possible_effect"))
+        if not cause or (item["status"] == "pending" and not effect):
+            continue
+        names = item.get("involved")
+        involved = [
+            name for n in names[:4] if (name := clean(n)) and name in source
+        ] if isinstance(names, list) else []
+        consequences.append({
+            "cause": cause,
+            "possible_effect": effect,
+            "involved": involved,
+            "status": item["status"],
+        })
+    if not characters and not consequences:
+        return {}
+    return {"characters": characters, "consequences": consequences}
+
+
 def display_summary_overflow_fallback(language: str) -> str:
     """Return a complete, non-authoritative placeholder for uncompactable prose."""
     return (
@@ -276,7 +330,8 @@ class SummaryGenerator:
         story: str,
         choice: str,
         language: str,
-        pending_storylines: Optional[list] = None,
+        pending_storylines: Optional[list[Any]] = None,
+        pending_causes: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
         """
         Narrative compression only: summary + event_concluded + storyline_updates.
@@ -294,6 +349,7 @@ class SummaryGenerator:
             choice,
             language,
             pending_storylines,
+            pending_causes=pending_causes,
         )
         sys_prompt = get_system_prompt("story_compressor", language)
 
@@ -329,10 +385,14 @@ class SummaryGenerator:
                         f"{len(storyline_updates)} storyline updates, "
                         f"event_concluded={event_concluded}"
                     )
+                    memory = normalize_narrative_memory(
+                        data.get("narrative_memory"), f"{story}\n{choice}"
+                    )
                     return {
                         "summary": summary,
                         "event_concluded": event_concluded,
                         "storyline_updates": storyline_updates,
+                        **({"narrative_memory": memory} if memory else {}),
                     }
 
                 last_error = f"JSON缺少summary字段，返回keys: {list(data.keys()) if data else 'None'}"

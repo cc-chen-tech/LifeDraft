@@ -5,14 +5,35 @@ All methods accept a PlayerState instance as the first argument instead of
 relying on ``self.player_state``, making the module stateless and testable.
 """
 
+import hashlib
 import logging
 import math
 import random
 from typing import Any, Dict, List, Optional
 
+from src.game.daily_timeline import is_daily_timeline, narrative_week
 from src.utils.financial_narrative import is_authoritative_financial_record
 
 logger = logging.getLogger(__name__)
+
+
+def _storyline_id(source: str, text: str) -> str:
+    return hashlib.sha256(f"{source}:{text}".encode()).hexdigest()[:12]
+
+
+def _related_names(update: dict[str, Any]) -> list[str]:
+    names = update.get("related_characters")
+    return [n for n in names if isinstance(n, str) and n.strip()] if isinstance(names, list) else []
+
+
+def _seed_week(seed: dict[str, Any]) -> int:
+    # Existing projections carry authoritative source dates even when the
+    # former round-based clock stamped every seed with week zero.
+    source = seed.get("source")
+    day = source.get("day_index") if isinstance(source, dict) else None
+    if type(day) is int and day >= 0:
+        return day // 7
+    return int(seed.get("planted_week", 0))
 
 
 class NarrativeManager:
@@ -23,59 +44,95 @@ class NarrativeManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def process_storyline_updates(player_state, storyline_updates: list) -> None:
-        """Process storyline updates from story compression.
+    def daily_storyline_snapshot(player_state: Any) -> list[dict[str, Any]]:
+        """Give pre-ID saves stable references without modifying them during generation."""
+        result = []
+        for index, thread in enumerate(player_state.pending_storylines):
+            if not isinstance(thread, dict):
+                continue
+            snapshot = dict(thread)
+            if not snapshot.get("storyline_id"):
+                snapshot["storyline_id"] = _storyline_id(f"legacy:{index}", str(thread.get("description", "")))
+                # Pre-ID daily saves stamped new threads with the frozen legacy
+                # counter. Start one grace period when assigning durable IDs.
+                if not snapshot.get("last_mentioned_week") and "last_mentioned_day" not in snapshot:
+                    snapshot["last_mentioned_week"] = narrative_week(player_state)
+            result.append(snapshot)
+        return result
 
-        Actions: new / resolved / continues.
-        Also cleans up stale storylines with graduated expiry.
-        """
-        if not player_state or not storyline_updates:
+    @staticmethod
+    def process_storyline_updates(
+        player_state: Any, storyline_updates: list[Any], *, day_index: Optional[int] = None
+    ) -> None:
+        """Apply daily updates by identity and source day, with legacy text fallback."""
+        if not player_state:
             return
+        daily = is_daily_timeline(player_state)
+        if not daily and not storyline_updates:
+            return
+        current_week = narrative_week(player_state)
+        if daily:
+            if day_index is None:
+                day_index = int(player_state.timeline["day_index"])
+            if any(not isinstance(sl, dict) or not sl.get("storyline_id") for sl in player_state.pending_storylines):
+                player_state.pending_storylines = NarrativeManager.daily_storyline_snapshot(player_state)
+        source_week = day_index // 7 if day_index is not None else current_week
+        threads = player_state.pending_storylines
 
-        current_week = player_state.week
-
-        for update in storyline_updates:
-            action = update.get("action", "")
-            description = update.get("description", "")
-
-            if not action or not description:
+        for update in storyline_updates if isinstance(storyline_updates, list) else []:
+            if not isinstance(update, dict):
+                continue
+            action = update.get("action")
+            description = update.get("description")
+            if not isinstance(description, str) or not description.strip():
+                continue
+            description = description.strip()
+            sid = update.get("storyline_id")
+            if action == "new":
+                new_storyline: dict[str, Any] = {
+                    "description": description,
+                    "created_week": source_week,
+                    "importance": "high" if update.get("importance") == "high" else "medium",
+                    "status": "active",
+                    "related_characters": _related_names(update),
+                    "last_mentioned_week": source_week,
+                }
+                if daily:
+                    new_id = _storyline_id(str(day_index), description)
+                    if sid or any(sl.get("storyline_id") == new_id or sl.get("description") == description for sl in threads):
+                        continue
+                    new_storyline.update(storyline_id=new_id, last_mentioned_day=day_index)
+                threads.append(new_storyline)
                 continue
 
-            if action == "new":
-                new_storyline = {
-                    "description": description,
-                    "created_week": current_week,
-                    "importance": update.get("importance", "medium"),
-                    "status": "active",
-                    "related_characters": update.get("related_characters", []),
-                    "last_mentioned_week": current_week,
-                }
-                player_state.pending_storylines.append(new_storyline)
-                logger.info(f"New pending storyline: {description[:50]}...")
-
-            elif action == "resolved":
-                resolved = False
-                for i, sl in enumerate(player_state.pending_storylines):
-                    if (
-                        description.lower() in sl.get("description", "").lower()
-                        or sl.get("description", "").lower() in description.lower()
-                    ):
-                        player_state.pending_storylines.pop(i)
-                        logger.info(f"Resolved storyline: {sl.get('description', '')[:50]}...")
-                        resolved = True
-                        break
-                if not resolved:
-                    logger.debug(f"Could not match resolved storyline: {description[:50]}...")
-
+            if sid:
+                matches = [sl for sl in threads if sl.get("storyline_id") == sid]
+            else:
+                matches = [sl for sl in threads if sl.get("description", "").casefold() == description.casefold()]
+                if not matches:
+                    matches = [
+                        sl for sl in threads if sl.get("description") and (
+                            description.casefold() in sl["description"].casefold()
+                            or sl["description"].casefold() in description.casefold()
+                        )
+                    ]
+            if len(matches) != 1:
+                continue
+            thread = matches[0]
+            if day_index is not None and thread.get("last_mentioned_day", -1) > day_index:
+                continue
+            if action == "resolved":
+                threads.remove(thread)
             elif action == "continues":
-                for sl in player_state.pending_storylines:
-                    if (
-                        description.lower() in sl.get("description", "").lower()
-                        or sl.get("description", "").lower() in description.lower()
-                    ):
-                        sl["last_mentioned_week"] = current_week
-                        logger.info(f"Continued storyline: {sl.get('description', '')[:50]}...")
-                        break
+                thread["last_mentioned_week"] = source_week
+                thread.pop("overdue", None)
+                thread.pop("overdue_since_week", None)
+                if daily:
+                    thread["last_mentioned_day"] = day_index
+                    if sid or len(description) >= len(thread.get("description", "")):
+                        thread["description"] = description
+                    if _related_names(update):
+                        thread["related_characters"] = _related_names(update)
 
         # Clean up stale storylines with graduated approach
         updated_storylines = []
@@ -102,6 +159,8 @@ class NarrativeManager:
             updated_storylines.append(sl)
 
         player_state.pending_storylines = updated_storylines
+        if daily:
+            NarrativeManager.escalate_overdue_storylines(player_state)
 
     # ------------------------------------------------------------------
     # Overdue storyline escalation
@@ -128,7 +187,7 @@ class NarrativeManager:
         if not player_state or not player_state.pending_storylines:
             return 0
 
-        current_week = player_state.week
+        current_week = narrative_week(player_state)
         escalated_count = 0
 
         # 时间相关关键词 — 包含这些词的剧情线更可能有隐含的时间承诺
@@ -201,7 +260,7 @@ class NarrativeManager:
         if not player_state or not fact_updates:
             return
 
-        current_week = player_state.week
+        current_week = narrative_week(player_state)
 
         for update in fact_updates:
             action = update.get("action", "")
@@ -296,7 +355,7 @@ class NarrativeManager:
         if not player_state or not player_state.foreshadowing_seeds:
             return None
 
-        current_week = player_state.week
+        current_week = narrative_week(player_state)
         eligible_seeds: List[tuple] = []
 
         active_characters: set = set()
@@ -311,7 +370,7 @@ class NarrativeManager:
             if seed.get("activated", False):
                 continue
 
-            planted_week = seed.get("planted_week", 0)
+            planted_week = _seed_week(seed)
             base_maturity = seed.get("maturity_weeks", 8)
             obfuscation = seed.get("obfuscation_level", 0.5)
             weight = seed.get("narrative_weight", "supporting")
@@ -326,7 +385,7 @@ class NarrativeManager:
                 continue
 
             overshoot = weeks_since_planted - effective_maturity
-            peak_at = effective_maturity
+            peak_at = max(1, effective_maturity)
 
             base_prob = 0.08
             peak_prob = 0.22
@@ -366,9 +425,10 @@ class NarrativeManager:
             if random.random() < prob:
                 seed["activated"] = True
                 seed["activation_week"] = current_week
+                seed["planted_week"] = _seed_week(seed)
 
                 metrics = player_state.foreshadowing_metrics
-                recovery_distance = current_week - seed.get("planted_week", 0)
+                recovery_distance = current_week - _seed_week(seed)
                 metrics["total_activated"] += 1
                 metrics["recovery_distances"].append(recovery_distance)
                 if len(metrics["recovery_distances"]) > 20:
@@ -394,7 +454,9 @@ class NarrativeManager:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def process_foreshadowing_seeds(player_state, new_seeds: list) -> None:
+    def process_foreshadowing_seeds(
+        player_state: Any, new_seeds: list[Any], *, day_index: Optional[int] = None
+    ) -> None:
         """Process new foreshadowing seeds from story compression.
 
         Adds new seeds, cleans expired/activated seeds, limits total to 20 active.
@@ -402,7 +464,7 @@ class NarrativeManager:
         if not player_state:
             return
 
-        current_week = player_state.week
+        current_week = narrative_week(player_state)
         metrics = player_state.foreshadowing_metrics
 
         # 1. Add new seeds
@@ -465,7 +527,7 @@ class NarrativeManager:
             new_seed = {
                 "description": desc,
                 "original_context": seed.get("original_context", "")[:80],
-                "planted_week": current_week,
+                "planted_week": day_index // 7 if day_index is not None else current_week,
                 "related_characters": seed.get("related_characters", []),
                 "seed_type": seed_type,
                 "maturity_weeks": maturity,
@@ -489,7 +551,7 @@ class NarrativeManager:
         # 2. Clean expired / activated seeds
         cleaned_seeds = []
         for seed in player_state.foreshadowing_seeds:
-            weeks_since_planted = current_week - seed.get("planted_week", 0)
+            weeks_since_planted = current_week - _seed_week(seed)
 
             if seed.get("activated", False):
                 activation_week = seed.get("activation_week", 0)
@@ -542,7 +604,7 @@ class NarrativeManager:
         if not player_state or not habit_updates:
             return
 
-        current_week = player_state.week
+        current_week = narrative_week(player_state)
         strength_order = ["emerging", "moderate", "strong"]
 
         for update in habit_updates:

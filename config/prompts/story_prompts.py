@@ -23,6 +23,7 @@ from config.prompts._helpers import (
     _format_people_names,
     build_realistic_modern_world_boundary,
 )
+from src.ai.daily_scene import option_direction, recent_decisions, scene_direction
 from src.ai.budgets import (
     NarrativeKind,
     resolve_option_length_requirement,
@@ -1339,7 +1340,7 @@ def get_options_only_prompt(
     people_list = "、".join(available_people) if available_people else "无"
 
     recent_choice_texts = []
-    for entry in player_state.get("decision_history", [])[-12:]:
+    for entry in recent_decisions(player_state)[-12:]:
         if not isinstance(entry, dict):
             continue
         choice = str(entry.get("choice") or "").strip()
@@ -1348,6 +1349,7 @@ def get_options_only_prompt(
 
     timeline = player_state.get("timeline")
     daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
+    direction = option_direction(player_state, character_settings or {}, language) if daily_mode else ""
     # Never echo persisted transition prose into a model prompt. The local
     # post-parser enforces the 12-entry exact-duplicate window deterministically.
     recent_transition_texts: list[str] = []
@@ -1423,7 +1425,7 @@ def get_options_only_prompt(
 {story_description}
 
 【可用人物列表】
-{people_list}{char_section}{recent_choices_section}{recent_transitions_section}
+{people_list}{char_section}{recent_choices_section}{recent_transitions_section}{direction}
 
 【核心要求 - 必须严格遵守】
 
@@ -1514,7 +1516,7 @@ def get_options_only_prompt(
 {story_description}
 
 [Available People]
-{people_list}{char_section_en}{recent_choices_section_en}{recent_transitions_section_en}
+{people_list}{char_section_en}{recent_choices_section_en}{recent_transitions_section_en}{direction}
 
 [Requirements]
 1. **Options MUST precisely respond to the decision point at the END of the story**:
@@ -2138,6 +2140,14 @@ def get_round_event_prompt(
     # ★ 构建公共叙事约束（根据质量级别）
     common_constraints = _build_common_story_constraints(language, quality_level)
     pacing_guard = _build_round_pacing_guard(language)
+    direction = ""
+    if daily_mode:
+        direction = scene_direction(
+            player_state, character_settings or {}, protagonist_name or "",
+            available_people, pending_storylines, language,
+        )
+    variation_zh = "让同一矛盾产生新变化。" if daily_mode else "结构和冲突类型必须变化"
+    variation_en = "Develop existing tensions in fresh ways." if daily_mode else "Vary structure and conflict types"
 
     if language == "zh":
         # Build previous rounds context
@@ -2286,8 +2296,9 @@ def get_round_event_prompt(
 3. 人物必须来自可用人物列表，标点禁止中英混用
 4. **场景连贯性**：开头前3句明确当前地点，禁止无故跳跃场景
 5. **只返回故事文本**，不要JSON、选项列表
-6. **反重复红线**：禁止套路开头/万能道具/重复登场方式/回收氛围。结构和冲突类型必须变化
+6. **反重复红线**：禁止套路开头/万能道具/重复登场方式/回收氛围。{variation_zh}
 {overused_phrases}
+{direction}
 {critical_close_zh}
 {prompt_close_zh}"""
     else:
@@ -2440,8 +2451,9 @@ Relationships: {rel_str}{context_section}{rel_events_context}{memory_context}
 3. Characters must come from available people list
 4. **Scene continuity**: First 3 sentences must establish location. No unexplained scene jumps
 5. **Return ONLY story text**, no JSON, no options
-6. **Anti-repetition red lines**: No cliché openings/recycled props/repeated entrances/recycled atmosphere. Vary structure and conflict types
+6. **Anti-repetition red lines**: No cliché openings/recycled props/repeated entrances/recycled atmosphere. {variation_en}
 
+{direction}
 {critical_close_en}
 {prompt_close_en}"""
 

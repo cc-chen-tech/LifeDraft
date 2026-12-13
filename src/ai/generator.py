@@ -443,7 +443,8 @@ class EventGenerator:
         story: str,
         choice: str,
         language: str,
-        pending_storylines: Optional[list] = None,
+        pending_storylines: Optional[list[Any]] = None,
+        pending_causes: Optional[list[str]] = None,
     ) -> Dict[str, Any]:
         """Narrative compression only (parallel-friendly)."""
         return self.summary_gen.compress_narrative(
@@ -451,6 +452,7 @@ class EventGenerator:
             choice=choice,
             language=language,
             pending_storylines=pending_storylines,
+            pending_causes=pending_causes,
         )
 
     def extract_world_updates(

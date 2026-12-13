@@ -10,6 +10,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from config.feature_flags import get_feature
 from src.ai.long_story_context import DynamicContextParts, LongStoryContextBuilder
+from src.game.daily_timeline import narrative_week
 from src.game.world_constraint_freshness import WorldConstraintFreshness
 from src.game.world_model import WorldModel
 
@@ -298,7 +299,7 @@ def _hard_world_model(
             player_name: cleaned_identity,
         }
     proxy = SimpleNamespace(
-        week=int(getattr(player_state, "week", 0) or 0),
+        week=narrative_week(player_state),
         age=getattr(player_state, "age", None),
         player_name=player_name,
         character_settings=character_settings,

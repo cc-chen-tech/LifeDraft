@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Union, cast
 
 from config.feature_flags import get_feature
+from src.ai.daily_scene import daily_prefix_lines
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,25 @@ class LongStoryContextBuilder:
 
     def build(self, player_state: Union[Mapping[str, Any], Any]) -> StoryHistoryContext:
         """Render committed rounds, updating derived snapshots in-place if needed."""
+        timeline = self._value(player_state, "timeline", None)
+        if isinstance(timeline, Mapping) and timeline.get("version") == 2:
+            lines = daily_prefix_lines(self._value(player_state, "day_history", []))
+            prefix = EVENT_LOG_HEADER + "".join(lines)
+            count = self._counter.count(prefix)
+            budget = self._settings.history_token_budget
+            if count > budget:
+                # Small provider budgets retain complete units, newest first.
+                count = self._counter.count(EVENT_LOG_HEADER)
+                keep = []
+                for line in reversed(lines):
+                    size = self._counter.count(line)
+                    if count + size > budget:
+                        break
+                    keep.append(line)
+                    count += size
+                prefix = EVENT_LOG_HEADER + "".join(reversed(keep)) if keep else ""
+                count = self._counter.count(prefix)
+            return StoryHistoryContext(history_prefix=prefix, input_tokens=count, used_snapshot=False)
         events = self._canonical_events(self._value(player_state, "round_history", []))
         source_events = self._events_with_ledger(player_state, events)
         snapshots = self._snapshots(player_state)

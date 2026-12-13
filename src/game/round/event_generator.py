@@ -40,6 +40,7 @@ from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
 from src.ai.option_generator import OptionGenerator
 from src.ai.story_exceptions import StoryGenerationFailure
+from src.game.daily_timeline import narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
     build_required_cast_constraints,
@@ -257,7 +258,7 @@ class RoundEventGenerator:
                 raise StoryGenerationFailure("stale daily generation transaction")
 
             live_commit_started = True
-            self._replace_player_state(live_state, staged_state)
+            self._apply_daily_changes(live_state, original_state, staged_state)
             self._current_event = event.model_copy(deep=True)
             if original_callback:
                 original_callback(self._current_event, live_state)
@@ -275,7 +276,7 @@ class RoundEventGenerator:
             return self._current_event
         except Exception:
             if live_commit_started:
-                self._replace_player_state(live_state, original_state)
+                self._apply_daily_changes(live_state, staged_state, original_state)
             self._current_event = original_event
             logger.info(
                 "Daily generation transaction rolled back operation_id=%s game_id=%s",
@@ -288,10 +289,13 @@ class RoundEventGenerator:
             self._player_state_override = None
 
     @staticmethod
-    def _replace_player_state(target: Any, source: Any) -> None:
-        """Commit a staged Pydantic state while preserving live object identity."""
+    def _apply_daily_changes(target: Any, before: Any, after: Any) -> None:
+        """Commit or undo only candidate changes, preserving concurrent enrichment."""
         for field_name in type(target).model_fields:
-            setattr(target, field_name, deepcopy(getattr(source, field_name)))
+            old = getattr(before, field_name)
+            new = getattr(after, field_name)
+            if old != new and getattr(target, field_name) == old:
+                setattr(target, field_name, deepcopy(new))
 
     @staticmethod
     def _relationship_people_names(player_state: Any) -> set[str]:
@@ -702,7 +706,7 @@ class RoundEventGenerator:
                         "hard_foreshadowing_seeds",
                         [],
                     ),
-                    week=player_state.week,
+                    week=narrative_week(player_state),
                     pending_storylines=player_state.pending_storylines,
                     foreshadowing_metrics=player_state.foreshadowing_metrics,
                 )

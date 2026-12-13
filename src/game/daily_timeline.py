@@ -20,6 +20,17 @@ def is_daily_timeline(value: Any) -> bool:
     return isinstance(timeline, dict) and timeline.get("version") == 2
 
 
+def narrative_week(state: Any) -> int:
+    """Zero-based story week, independent of legacy round counters and UI labels."""
+    timeline = state.get("timeline") if isinstance(state, dict) else getattr(state, "timeline", None)
+    if isinstance(timeline, dict) and timeline.get("version") == DAILY_TIMELINE_VERSION:
+        index = timeline.get("day_index")
+        if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            return index // 7
+    week = state.get("week") if isinstance(state, dict) else getattr(state, "week", 0)
+    return int(week or 0)
+
+
 def _parse_start_date(value: str) -> date:
     try:
         return date.fromisoformat(str(value))
