@@ -12,7 +12,14 @@ from src.services.story_tts_provider import GeneratedSpeech, ProgressCallback
 def render_plan(context: Record, narrator: str, speed: float) -> tuple[list[list[Record]], str]:
     cast = context["cast_plan"]
     if not cast.get("resolved"):
-        resolve_unknown(cast)
+        choices = context.get("speaker_choices", {})
+        for group in cast["groups"]:
+            for part in group:
+                speaker = choices.get(str(part.get("quote")))
+                if not part["speaker"] and speaker in cast["voices"]:
+                    part["speaker"] = speaker
+        if any(not part["speaker"] for group in cast["groups"] for part in group):
+            resolve_unknown(cast)
         cast["resolved"] = True
     entries = context["narration_plan"]["segments"]
     scenes = [clips(cast, i, narrator, speed, entry) for i, entry in enumerate(entries)]

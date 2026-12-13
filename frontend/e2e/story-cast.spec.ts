@@ -56,6 +56,7 @@ test('a reader can recast a speaker and reopen the saved cast', async ({ page })
       return route.fulfill({ json: cast });
     }
     if (path.endsWith('/read')) {
+      expect(request.postDataJSON().context).toMatchObject({ week: 1, round_number: 0, stage: 'event', day_index: 0 });
       revisions.push(request.postDataJSON().cast_revision ?? 0);
       return route.fulfill({ json: {
         job_id: revisions.length, status: 'ready', playback_mode: 'audio', provider: 'minimax',

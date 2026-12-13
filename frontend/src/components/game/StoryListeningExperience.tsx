@@ -210,6 +210,9 @@ export function StoryListeningExperience({
   const [transcriptOpen, setTranscriptOpen] = useState(true);
   const [cast, setCast] = useState<Cast | null>(null);
   const [castGame, setCastGame] = useState<number | null>(null);
+  const settingsGeneration = useRef(0);
+  const [settingsRetry, setSettingsRetry] = useState(0);
+  const [reloadRequired, setReloadRequired] = useState(false);
   const [savingCast, setSavingCast] = useState(false);
   const [castError, setCastError] = useState("");
   const castRevision = cast?.enabled ? cast.revision : undefined;
@@ -239,6 +242,10 @@ export function StoryListeningExperience({
   }, []);
   const previewVoice = async (voiceId: string, actorId?: string) => {
     if (status === "playing") handlePrimaryAction();
+    else {
+      autoPlayRequestedRef.current = false;
+      cancelActivePlayback();
+    }
     const token = ++previewGeneration.current;
     previewAudioRef.current?.pause();
     setPreviewingVoice(actorId ? actorId + "/" + voiceId : voiceId);
@@ -360,10 +367,15 @@ export function StoryListeningExperience({
     let active = true;
     chapterCompletionNotifiedRef.current = false;
     setChoiceSheet("waiting");
+    setSettingsLoaded(false);
+    setReloadRequired(false);
+    setSavingCast(false);
+    setCast(null);
+    setCastGame(null);
     const audio = audioRef.current;
     void Promise.all([
       api.voice_reading.getSettings(), storyVoiceTextToHash(storyText),
-      api.voice_reading.getCast(context.game_id).catch(() => null),
+      api.voice_reading.getCast(context.game_id),
     ])
       .then(([settings, hash, savedCast]) => {
         if (!active) return;
@@ -384,7 +396,7 @@ export function StoryListeningExperience({
         autoPlayRequestedRef.current = settings.auto_read_enabled;
         setCast(savedCast);
         setCastGame(context.game_id);
-        setCastError(savedCast ? "" : "暂时无法读取人物配音，请稍后重试。");
+        setCastError("");
         setTextHash(hash);
         setHashedStory(storyText);
         setSettingsLoaded(true);
@@ -392,10 +404,12 @@ export function StoryListeningExperience({
       .catch((error) => {
         if (!active) return;
         setStatus("failed");
+        setReloadRequired(true);
         setErrorMessage(error instanceof Error ? error.message : "无法读取朗读设置");
       });
     return () => {
       active = false;
+      settingsGeneration.current += 1;
       generationRef.current += 1;
       clearRecoveryWatchdog();
       playbackGenerationRef.current += 1;
@@ -406,7 +420,7 @@ export function StoryListeningExperience({
       if (browserSpeechAvailable()) window.speechSynthesis.cancel();
       browserUtteranceRef.current = null;
     };
-  }, [context.game_id, storyText, stopPreview]);
+  }, [context.game_id, storyText, stopPreview, settingsRetry]);
 
   useEffect(() => {
     if (!settingsOpen || !cast?.enabled || !jobId) return;
@@ -609,6 +623,12 @@ export function StoryListeningExperience({
       } catch (error) {
         if (!active || generation !== generationRef.current) return;
         reportDiagnostic("voice_request_failed", { phase: "request", gameId: context.game_id });
+        if ((error as { status?: number })?.status === 409 && castRevision != null) {
+          setReloadRequired(true);
+          setStatus("failed");
+          setErrorMessage("人物配音已更新，请重新读取朗读设置。");
+          return;
+        }
         setProviderFailed(true);
         setStatus((current) => providerSegmentsRef.current.some((segment) => segment.audio_url) ? current : "failed");
         setErrorMessage(error instanceof Error ? error.message : "高质量语音生成失败");
@@ -1173,21 +1193,33 @@ export function StoryListeningExperience({
     }
   };
 
+  const reloadSettings = () => {
+    cancelActivePlayback();
+    previousIdentityRef.current = "";
+    setErrorMessage("");
+    setStatus("preparing");
+    setSettingsRetry(value => value + 1);
+  };
+
   const changeCast = async (change: CastChange) => {
-    if (!cast || savingCast) return;
-    const generation = generationRef.current;
+    if (!cast || savingCast || castGame !== context.game_id) return;
+    const generation = settingsGeneration.current;
     setSavingCast(true);
     setCastError("");
     stopPreview();
     try {
       const updated = await api.voice_reading.updateCast(context.game_id, { ...change, revision: cast.revision });
-      if (generation !== generationRef.current) return;
+      if (generation !== settingsGeneration.current) return;
       cancelActivePlayback();
       setCast(updated);
-    } catch {
-      if (generation === generationRef.current) setCastError("未能保存配音，请刷新后重试。");
+    } catch (error) {
+      if (generation !== settingsGeneration.current) return;
+      if ((error as { status?: number })?.status === 409) {
+        setCastError("人物配音已在别处更新。请重新读取设置后再选择。");
+        setReloadRequired(true);
+      } else setCastError("未能保存配音，请稍后重试。");
     } finally {
-      setSavingCast(false);
+      if (generation === settingsGeneration.current) setSavingCast(false);
     }
   };
 
@@ -1482,6 +1514,7 @@ export function StoryListeningExperience({
                   </div>
                   <SheetDescription className="sr-only">调整本故事的旁白、语速和自动播放。</SheetDescription>
                   {castError && <p role="alert" className="mb-2 text-sm">{castError}</p>}
+                  {reloadRequired && <Button type="button" variant="quiet" onClick={reloadSettings}>重新读取朗读设置</Button>}
                   {cast && castGame === context.game_id && (
                     <StoryCastSettings key={cast.revision} cast={cast} voices={voiceCatalog} saving={savingCast}
                       previewing={previewingVoice} onChange={changeCast} onPreview={previewVoice} />
@@ -1515,7 +1548,11 @@ export function StoryListeningExperience({
               } else restoreProvider(activeParagraphRef.current);
             }}>恢复原音色</Button>
           ) : null}
-          {networkRetryVisible ? (
+          {reloadRequired ? (
+            <Button type="button" variant="narrative" size="touch" className="mx-auto mt-4 flex" onClick={reloadSettings}>
+              重新读取朗读设置
+            </Button>
+          ) : networkRetryVisible ? (
             <Button
               type="button"
               variant="narrative"

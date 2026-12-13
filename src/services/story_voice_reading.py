@@ -333,7 +333,7 @@ class StoryVoiceReadingService:
                 self.repository.db, user_id, context, paragraphs, request.voice_id,
                 projected=projected, revision=request.cast_revision,
             )
-            cast_identity = ["cast-v1", str(context["game_id"]), story_cast.fingerprint(
+            cast_identity = ["cast-v1", context["cast_scope"], story_cast.fingerprint(
                 [context["cast_plan"], context.get("narration_plan")]
             )]
         dedupe_key = normalize_text_hash(
@@ -369,6 +369,19 @@ class StoryVoiceReadingService:
                 job = self.repository.find_job_by_dedupe_key(dedupe_key)
                 if job is None:
                     raise
+        elif cast_identity and str(job.status) == "ready" and (
+            job.asset is None or str(job.asset.status) != "ready" or not self._is_valid_cached_asset(job.asset)
+        ):
+            # A completed chapter may have been evicted since the last read.
+            # Do not return its dead URL while the worker rebuilds it.
+            if job.asset is not None:
+                self.repository.invalidate_asset(job.asset, "Cached cast chapter unavailable")
+            job.asset = None
+            for segment in job.segments:
+                segment.asset = None
+                segment.status = "queued"
+                segment.start_ms = segment.end_ms = None
+            self.repository.mark_job_queued_for_retry(job)
         elif str(job.status) == "failed":
             self.repository.mark_job_queued_for_retry(job)
         elif str(job.status) == "processing":
@@ -382,7 +395,7 @@ class StoryVoiceReadingService:
         if cast_identity and not allow_recommended_prefetch:
             resolved = job.context_json.get("cast_plan")
             if resolved and resolved.get("resolved"):
-                story_cast.publish_samples(self.repository.db, context["game_id"], resolved)
+                story_cast.publish_samples(self.repository.db, dict(job.context_json))
         if not provider_metadata.backend_audio_enabled:
             setattr(job, "status", "failed")
             setattr(job, "error_code", "tts_provider_unavailable")
@@ -475,10 +488,7 @@ class StoryVoiceReadingService:
             if chapter_context.get("cast_plan"):
                 self.repository.db.rollback()
                 cast_scenes, text_hash = render_plan(chapter_context, voice_id, speed)
-                if chapter_context["source_type"] != "recommended_prefetch":
-                    story_cast.publish_samples(
-                        self.repository.db, chapter_context["game_id"], chapter_context["cast_plan"]
-                    )
+                story_cast.publish_samples(self.repository.db, chapter_context)
                 if not callable(getattr(self.provider, "assemble_scenes", None)) or not callable(
                     getattr(self.provider, "synthesize_scene", None)
                 ):

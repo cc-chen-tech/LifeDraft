@@ -191,6 +191,9 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     contentType: 'application/json',
     body: JSON.stringify({ detail: 'fixture' }),
   }));
+  await page.route('**/api/voice-reading/cast/*', route => route.fulfill({
+    json: { enabled: false, revision: 0, actors: [] },
+  }));
   await page.route('**/api/voice-reading/settings', (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',

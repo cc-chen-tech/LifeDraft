@@ -193,6 +193,29 @@ describe("StoryListeningExperience", () => {
     return { ...view, onSelectChoice };
   }
 
+  it("waits for saved casting on network failures and retries without starting solo audio", async () => {
+    voiceApi.getCast.mockRejectedValueOnce(new Error("配音读取超时"))
+      .mockResolvedValue({ enabled: true, revision: 7, actors: [] });
+    renderExperience();
+    const retry = await screen.findByRole("button", { name: "重新读取朗读设置" });
+    expect(voiceApi.requestReading).not.toHaveBeenCalled();
+    fireEvent.click(retry);
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledWith(
+      expect.objectContaining({ cast_revision: 7 }), expect.any(AbortSignal)));
+    expect(voiceApi.requestReading).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads a stale cast revision on conflict without retrying the obsolete job", async () => {
+    voiceApi.getCast.mockResolvedValueOnce({ enabled: true, revision: 1, actors: [] })
+      .mockResolvedValue({ enabled: true, revision: 2, actors: [] });
+    voiceApi.requestReading.mockRejectedValueOnce(Object.assign(new Error("conflict"), { status: 409 }));
+    renderExperience();
+    fireEvent.click(await screen.findByRole("button", { name: "重新读取朗读设置" }));
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cast_revision: 2, force_retry: false }), expect.any(AbortSignal)));
+    expect(voiceApi.requestReading).toHaveBeenCalledTimes(2);
+  });
+
   it("enables cast mode, previews the actor's line, overrides and resets the voice", async () => {
     const actor = {
       id: "father", name: "陈建国", age: 46, sample: "“你想清楚了吗？”",

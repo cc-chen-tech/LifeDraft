@@ -303,6 +303,14 @@ def test_real_mp3_cache_only_resynthesizes_changed_speaker(story, tmp_path):
 
     first = render(1)
     assert len(calls) == 6
+    # A ready database row must not make a deleted chapter URL permanent.
+    (tmp_path / first.audio_url.split("/")[-1]).unlink()
+    retry = service.request_reading(uid, request())
+    assert retry.status == "queued" and not retry.audio_url
+    db.commit()
+    recovered = service.process_job(uid, retry.job_id)
+    assert recovered.status == "ready" and provider.is_valid_cached_asset(recovered.audio_url)
+    assert len(calls) == 6
     actor = next(a for a in get_cast(gid, uid, db)["actors"] if a["name"] == "苏晴")
     update_cast(
         gid, StoryCastUpdate(revision=1, actor_id=actor["id"], voice_id=LABELS["温暖闺蜜"]), uid, db
@@ -404,3 +412,132 @@ def test_limited_child_pool_has_stable_distinct_delivery_and_preview(story, monk
         solo_plan = db.get(VoiceReadingJob, solo.job_id).context_json["cast_plan"]
         assert solo_plan["voices"][actor["id"]] == plan["voices"][actor["id"]]
     assert len(set(samples)) == 2
+
+
+def test_deleted_game_cannot_leak_cast_or_receive_old_jobs(story, monkeypatch):
+    db, uid, gid, service, _, request = story
+    original = service.request_reading(uid, request(text="“旧存档台词。”"))
+    db.commit()
+    db.delete(db.get(Game, gid))
+    db.commit()
+    assert db.get(StoryCast, gid) is None
+    db.add(Game(game_id=gid, user_id=uid, initial_state=STATE))
+    db.commit()
+    update_cast(gid, StoryCastUpdate(revision=0, enabled=True), uid, db)
+    fresh = service.request_reading(uid, request(text="“旧存档台词。”"))
+    db.commit()
+    assert fresh.job_id != original.job_id
+
+    def resolve(plan):
+        plan["groups"][0][0]["speaker"] = "hero"
+
+    monkeypatch.setattr("src.services.story_cast_render.resolve_unknown", resolve)
+    assert service.process_job(uid, original.job_id).status == "ready"
+    assert get_cast(gid, uid, db)["actors"] == []
+
+
+def test_history_uses_day_snapshot_and_retains_known_cast_after_pruning(story):
+    from src.database.models import GameState
+
+    db, uid, gid, service, _, request = story
+    state = GameState(
+        game_id=gid,
+        week=1,
+        age=26,
+        state_json={
+            "timeline": {"day_index": 5},
+            "characters": {"晓晓": {"age": 7, "gender": "女"}},
+        },
+    )
+    db.add(state)
+    db.commit()
+
+    def voices(day, text, revision=1):
+        job = service.request_reading(
+            uid, request(day=day, text=text, source="history_round", revision=revision)
+        )
+        db.commit()
+        return {
+            v["name"]: v["voice"]
+            for v in db.get(VoiceReadingJob, job.job_id)
+            .context_json["cast_plan"]["voices"]
+            .values()
+        }
+
+    voice = voices(5, "晓晓说：“今天。”")["晓晓"]
+    assert "晓晓" not in voices(2, "晓晓说：“过去。”")
+    db.delete(state)
+    db.commit()
+    assert voices(6, "晓晓说：“明天。”")["晓晓"] == voice
+    actor = next(a for a in get_cast(gid, uid, db)["actors"] if a["name"] == "晓晓")
+    manual = LABELS["温柔学姐"]
+    update_cast(gid, StoryCastUpdate(revision=1, actor_id=actor["id"], voice_id=manual), uid, db)
+    assert voices(5, "晓晓说：“今天。”", revision=2)["晓晓"] == manual
+
+
+@pytest.mark.parametrize(
+    "role,desc,sex",
+    [
+        ("父亲", "照顾7岁的女儿", "男"),
+        ("母亲", "儿子今年15岁，父亲也住在家里", "女"),
+        ("父亲", "有个四十多岁的姐姐", "男"),
+    ],
+)
+def test_relatives_are_not_the_actors_age_or_gender(role, desc, sex):
+    person = next(
+        p
+        for p in people(
+            {"characters": {"周明": {"relationship": role, "description": desc}}}
+        ).values()
+        if p["name"] == "周明"
+    )
+    assert person["gender"] == sex
+    assert 40 <= person["age"] < 60
+    assert not person["known_age"]
+
+
+def test_formal_read_joins_pending_prefetch_with_ai_dialogue(story, monkeypatch):
+    db, uid, gid, service, _, request = story
+    text = "“等一下。”"
+    job = service.request_recommended_prefetch(
+        uid, request(text=text, source="recommended_prefetch"), projected=STATE
+    )
+    db.commit()
+    assert service.request_reading(uid, request(text=text)).job_id == job.job_id
+    db.commit()
+
+    def resolve(plan):
+        plan["groups"][0][0]["speaker"] = "hero"
+
+    monkeypatch.setattr("src.services.story_cast_render.resolve_unknown", resolve)
+    assert service.process_job(uid, job.job_id).status == "ready"
+    assert get_cast(gid, uid, db)["actors"][0]["sample"] == text
+
+
+def test_changing_speed_keeps_confirmed_speaker(story, monkeypatch):
+    db, uid, _, service, _, request = story
+    attempts = []
+
+    def resolve(plan):
+        attempts.append(True)
+        plan["groups"][0][0]["speaker"] = "hero"
+
+    monkeypatch.setattr("src.services.story_cast_render.resolve_unknown", resolve)
+    for speed in (1.0, 1.2):
+        req = request(text="“等一下。”")
+        req.speed = speed
+        job = service.request_reading(uid, req)
+        db.commit()
+        assert service.process_job(uid, job.job_id).status == "ready"
+        plan = db.get(VoiceReadingJob, job.job_id).context_json["cast_plan"]
+        assert plan["groups"][0][0]["speaker"] == "hero"
+    assert len(attempts) == 1
+
+
+def test_nonspeech_and_leading_punctuation_preserve_the_original_text():
+    plan = assign(people(STATE), ["你知道“北方”是什么意思。", "——“先走。”苏晴说道。"], {}, NARRATOR)
+    assert not plan["groups"][0][1]["speaker"]
+    parts = clips(plan, 1, NARRATOR, 1.0, {})
+    assert parts[0]["text"] == "——“先走。”"
+    assert parts[0]["voice"] != NARRATOR
+    assert "".join(p["text"] for p in parts) == "——“先走。”苏晴说道。"

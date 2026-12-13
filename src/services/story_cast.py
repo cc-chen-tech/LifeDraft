@@ -163,7 +163,7 @@ def people(state: Record, years: int = 0) -> Roster:
             )
     rows[hero] = dict(
         gender=settings.get("gender"),
-        age=settings.get("age") or state.get("age"),
+        age=settings.get("age") if settings.get("age") is not None else state.get("age"),
         personality_traits=settings.get("traits"),
         aliases=["你", "主角"],
     )
@@ -206,42 +206,45 @@ def people(state: Record, years: int = 0) -> Roster:
             "男性": "男",
             "女性": "女",
         }.get(str(gender).lower(), "")
-        if not sex:
-            sex = (
-                "女"
-                if re.search(
-                    "妈妈|母亲|姐姐|妹妹|阿姨|奶奶|女儿|妻子|外婆|女友|女[孩性]",
-                    desc + name,
-                )
-                else (
-                    "男"
-                    if re.search(
-                        "爸爸|父亲|哥哥|弟弟|叔叔|爷爷|儿子|丈夫|外公|男友|男[孩性]",
-                        desc + name,
-                    )
-                    else ""
-                )
-            )
+        # A biography often describes the actor's relatives. Only infer
+        # demographics from labels and ages attached to the actor.
+        labels = [role, name, *(v for v in (row.get("roles") or []) if isinstance(v, str))]
+        for label in labels:
+            if sex:
+                break
+            if re.search(r"妈妈|母亲|姐姐|妹妹|阿姨|奶奶|女儿|妻子|外婆|女友|女[孩性]", label):
+                sex = "女"
+            elif re.search(r"爸爸|父亲|哥哥|弟弟|叔叔|爷爷|儿子|丈夫|外公|男友|男[孩性]", label):
+                sex = "男"
         age = number(row.get("age"))
         if age is None:
             age = number(row.get("age_baseline"))
-        if age is None:
-            found = re.search(r"(\d{1,3})岁", desc)
-            age = number(found[1]) if found else None
         known_age = age is not None
         if age is None:
-            decade = re.search(r"([二三四五六七八九]十|[2-9]0)多岁", desc)
-            if decade:
-                token = decade[1]
+            bio = str(
+                row.get("description") or row.get("appearance") or row.get("background") or ""
+            ).strip()
+            found = re.search(
+                rf"(?:^|[，,。；;]|{re.escape(name)})\s*(?:今年|现年|年龄[：:]?|年仅|已)?(\d{{1,3}}|[二三四五六七八九]十)(多?)岁(?!的(?!{re.escape(name)}))",
+                bio,
+            )
+            if found:
+                token = found[1]
                 age = (
-                    int(token) if token.isdigit() else "零一二三四五六七八九".index(token[0]) * 10
-                ) + 5
+                    number(token)
+                    if token.isdigit()
+                    else "零一二三四五六七八九".index(token[0]) * 10
+                )
+                known_age = age is not None and not found[2]
+                if age is not None and found[2]:
+                    age += 5
         if age is None:
-            if re.search("爷爷|奶奶|外公|外婆|老年", role + name + desc):
+            identity_labels = " ".join(labels)
+            if re.search("爷爷|奶奶|外公|外婆|老年", identity_labels):
                 age = 68
-            elif re.search("爸爸|父亲|妈妈|母亲|阿姨|叔叔|中年", role + name + desc):
+            elif re.search("爸爸|父亲|妈妈|母亲|阿姨|叔叔|中年", identity_labels):
                 age = 48
-            elif re.search("小学生|儿童|小孩", role):
+            elif re.search("小学生|儿童|小孩", identity_labels):
                 age = 8
         aliases = {name}
         for field in ("aliases", "relationships", "roles"):
@@ -253,7 +256,7 @@ def people(state: Record, years: int = 0) -> Roster:
         for group in ({"父亲", "爸爸", "爸"}, {"母亲", "妈妈", "妈"}):
             if aliases & group:
                 aliases.update(group)
-        if name != hero and len(name) > 1:
+        if name != hero and len(name) > 1 and (age is None or age + years >= 18):
             aliases.update([name[0] + "总", name[0] + "老师", "老" + name[0]])
             if sex != "女":
                 aliases.add(name[0] + "叔")
@@ -453,13 +456,17 @@ def prepare(
         raise HTTPException(409, "配音设置已更新，请刷新后重试")
     initial = dict(game.initial_state or {})
     state = projected
+    day = context.get("day_index")
     if state is None:
-        snapshot = (
-            db.query(GameState)
-            .filter(GameState.game_id == game.game_id, GameState.week <= context["week"])
-            .order_by(GameState.week.desc(), GameState.state_id.desc())
-            .first()
+        query = db.query(GameState).filter(
+            GameState.game_id == game.game_id, GameState.week <= context["week"]
         )
+        if day is not None:
+            saved_day = GameState.state_json["timeline"]["day_index"].as_integer()
+            query = query.filter(saved_day.is_(None) | (saved_day <= day)).order_by(
+                saved_day.desc()
+            )
+        snapshot = query.order_by(GameState.week.desc(), GameState.state_id.desc()).first()
         state = dict(snapshot.state_json) if snapshot else initial
     years = (
         max(0, (context.get("day_index") or 0) // 365)
@@ -471,26 +478,72 @@ def prepare(
         data["age"] = initial["age"]
     roster = people(data, years)
     actors = deepcopy(row.actors)
+    # Autosaves are pruned. Keep a minimal first-seen identity so later
+    # chapters still recognise a recurring speaker without leaking future names.
+    position = day if day is not None else context["week"] * 7
+    for key, actor in actors.items():
+        identity = actor.get("identity")
+        if key not in roster and identity and identity["since"] <= position:
+            p = dict(identity["person"])
+            if p["age"] is not None:
+                p["age"] = min(120, p["age"] + years - identity["years"])
+            roster[key] = p
     plan = assign(roster, paragraphs, actors, narrator)
+    context["cast_scope"] = row.scope
     context["cast_plan"] = plan
-    if context["source_type"] != "recommended_prefetch" and actors != row.actors:
-        row.actors = actors
-        save(db)
-
-
-def publish_samples(db: Session, game_id: int, plan: Record) -> None:
-    """Publish AI-resolved samples in the same transaction as the job lease.
-
-    A concurrent manual edit wins. Never write a stale copy of the actor list.
-    """
-    row = db.get(StoryCast, game_id)
-    if row is None or not row.enabled:
+    formal = context["source_type"] != "recommended_prefetch"
+    if any(not p["speaker"] for group in plan["groups"] for p in group):
+        # Keep the original plan for job deduplication. Changing the narrator
+        # or rate must not force another guess at who said a line.
+        key = fingerprint([plan["groups"], sorted(plan["voices"])])
+        context["dialogue_key"] = key
+        context["speaker_choices"] = row.dialogue.get(key, {})
+        if formal and key not in row.dialogue:
+            row.dialogue = {**dict(list(row.dialogue.items())[-63:]), key: {}}
+    if not formal:
         return
+    for key in plan["voices"].keys() & actors.keys():
+        actor = actors[key]
+        if "identity" not in actor or actor["identity"]["since"] > position:
+            actor["identity"] = dict(
+                since=position, years=years, person={**roster[key], "description": ""}
+            )
+    if actors != row.actors:
+        row.actors = actors
+    save(db)
+
+
+def publish_samples(db: Session, context: Record) -> None:
+    """Record only confirmed dialogue, fenced by the save and job lease."""
+    key = context.get("dialogue_key")
+    if not key:
+        return
+    row = db.get(StoryCast, context["game_id"])
+    if (
+        not row
+        or not row.enabled
+        or row.scope != context.get("cast_scope")
+        or key not in row.dialogue
+    ):
+        return
+    plan = context["cast_plan"]
     actors = deepcopy(row.actors)
     remember_lines(actors, plan)
-    if actors != row.actors:
-        db.query(StoryCast).filter_by(game_id=game_id, version=row.version).update(
-            {StoryCast.actors: actors, StoryCast.version: row.version + 1},
+    choices = {
+        str(p["quote"]): p["speaker"]
+        for group in plan["groups"]
+        for p in group
+        if "quote" in p and p["speaker"] in plan["voices"]
+    }
+    if actors != row.actors or choices != row.dialogue[key]:
+        db.query(StoryCast).filter_by(
+            game_id=row.game_id, scope=row.scope, version=row.version
+        ).update(
+            {
+                StoryCast.actors: actors,
+                StoryCast.dialogue: {**row.dialogue, key: choices},
+                StoryCast.version: row.version + 1,
+            },
             synchronize_session=False,
         )
         db.expire(row)

@@ -14,7 +14,7 @@ Record = dict[str, Any]
 
 QUOTE = re.compile(r'“[^“”]+”|「[^「」]+」|"[^"]+"')
 SPEECH = re.compile(
-    r"(?:说|问|喊|叫|回答|答|道|开口|回应|嘀咕|提醒|打断|叹|笑|吼|低语|嘟囔|补充|反驳|解释|安慰|催促|应声|念叨|回了|骂|嚷|惊呼|招呼|接话|说了句|表示)"
+    r"(?:说|问|喊|叫|回答|答|(?<![知街走隧轨车味])道(?!路)|开口|回应|嘀咕|提醒|打断|叹|笑|吼|低语|嘟囔|补充|反驳|解释|安慰|催促|应声|念叨|回了|骂|嚷|惊呼|招呼|接话|说了句|表示)"
 )
 # An action between two names can make the last name the object, even
 # when it immediately precedes a speech verb ("拉住你的手，低声说").
@@ -187,7 +187,13 @@ def delivery(cue: str, line: str) -> tuple[str, float]:
 
 def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) -> list[Record]:
     output: list[Record] = []
-    for part in plan["groups"][index]:
+    prefix = ""
+    group = plan["groups"][index]
+    for i, part in enumerate(group):
+        # A leading dash, ellipsis or quotation separator has no voice of its own.
+        if not output and i < len(group) - 1 and not re.search(r"\w", part["text"]):
+            prefix += part["text"]
+            continue
         actor = plan["voices"].get(part["speaker"])
         voice = actor["voice"] if actor else narrator
         pitch = actor.get("pitch", 0) if actor else 0
@@ -204,7 +210,7 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
             emotion, rate = entry.get("emotion", "calm"), 1.0
         output.append(
             dict(
-                text=part["text"],
+                text=prefix + part["text"],
                 voice=voice,
                 pitch=pitch,
                 emotion=emotion,
@@ -212,6 +218,7 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
                 pause_after_ms=0,
             )
         )
+        prefix = ""
     for i, clip in enumerate(output):
         if i == len(output) - 1:
             clip["pause_after_ms"] = entry.get("pause_after_ms", 0)

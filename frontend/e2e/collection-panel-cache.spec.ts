@@ -307,6 +307,9 @@ test.describe('真实游戏页收集自动识别', () => {
         body: JSON.stringify({ detail: 'No scene image in this fixture' }),
       });
     });
+    await page.route('**/api/voice-reading/cast/*', route => route.fulfill({
+      json: { enabled: false, revision: 0, actors: [] },
+    }));
     await page.route('**/api/voice-reading/settings', async (route) => {
       await route.fulfill({
         status: 200,
