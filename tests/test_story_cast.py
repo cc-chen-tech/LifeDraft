@@ -700,3 +700,18 @@ def test_older_temporary_role_does_not_displace_a_known_actor():
     plan = assign(people(saved), [text], {}, NARRATOR)
     key = plan["groups"][0][-1]["speaker"]
     assert plan["voices"][key]["name"] == "老吴"
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "看了一眼小满与苏晴，低声道",
+        "目光扫过小满和苏晴，低声道",
+        "把材料递还给苏晴",
+        "对身旁的苏晴道",
+        "见了苏晴，拱手道",
+    ],
+)
+def test_pronoun_subject_does_not_give_listeners_its_lines(action):
+    plan = assign(people(STATE), [f"他{action}：“慢着。”"], {}, NARRATOR)
+    assert plan["groups"][0][-1]["speaker"] is None
