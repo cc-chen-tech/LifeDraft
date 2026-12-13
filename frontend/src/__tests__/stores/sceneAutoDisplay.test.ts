@@ -114,4 +114,70 @@ describe('automatic scene delivery', () => {
     expect(global.fetch).toHaveBeenCalledTimes(4);
     expect(store().eventSceneImage).toBeNull();
   });
+
+  it('catches up when the page becomes visible after a lost network read', async () => {
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(pending())
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockResolvedValueOnce(jsonResponse(scene));
+    const done = read();
+    await jest.advanceTimersByTimeAsync(5000);
+    expect(store().isLoadingRoundSceneImage).toBe(true);
+    document.dispatchEvent(new Event('visibilitychange'));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(store().eventSceneImage?.scene_id).toBe(710);
+    await done;
+    window.dispatchEvent(new Event('online'));
+    expect(global.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not erase a just delivered picture with an older gallery snapshot', async () => {
+    let finish!: (response: Response) => void;
+    (global.fetch as jest.Mock)
+      .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(jsonResponse(scene));
+    const gallery = store().fetchAllRoundSceneImages(159, 9, 1);
+    await read();
+    finish(jsonResponse({ scenes: [] }));
+    await gallery;
+    expect(store().eventSceneImage).toMatchObject(scene);
+    expect(store().roundSceneImages).toHaveLength(1);
+  });
+
+  it('remembers a completion notification received while a poll is in flight', async () => {
+    let finish!: (response: Response) => void;
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(pending())
+      .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(jsonResponse(scene));
+    const done = read();
+    await jest.advanceTimersByTimeAsync(5000);
+    Stream.latest!.emit();
+    Stream.latest!.emit();
+    finish(pending());
+    await jest.advanceTimersByTimeAsync(0);
+    expect(store().eventSceneImage?.scene_id).toBe(710);
+    await done;
+    expect(global.fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it('aborts a pending HTTP read and detaches its notification stream on departure', async () => {
+    const aborted = jest.fn();
+    (global.fetch as jest.Mock)
+      .mockResolvedValueOnce(pending())
+      .mockImplementationOnce((_url, { signal }) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          aborted();
+          reject(new DOMException('cancelled', 'AbortError'));
+        });
+      }));
+    const done = read();
+    await jest.advanceTimersByTimeAsync(5000);
+    store().cancelSceneRead();
+    expect(aborted).toHaveBeenCalledTimes(1);
+    await done;
+    expect(store().roundSceneError).toBeNull();
+    expect(Stream.latest?.close).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
 });

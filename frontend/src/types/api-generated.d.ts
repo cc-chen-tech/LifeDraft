@@ -1377,7 +1377,9 @@ export interface paths {
          *     - week: 必需，指定周数。防止返回其他周次的同轮次图片
          *     - stage: 可选，指定阶段 (event/result)。如果不指定，返回该轮次最新的插画
          *
-         *     如果插画尚未生成，自动触发生成并返回 202 Accepted，前端可以轮询查询
+         *     - lookup_only: 历史回顾只查询已有插画，缺图返回 404
+         *
+         *     默认在缺图时自动触发生成并返回 202 Accepted，前端可以轮询查询
          */
         get: operations["get_round_scene_image_api_images_scene__game_id___round_number__get"];
         put?: never;
@@ -6109,6 +6111,7 @@ export interface operations {
                 week: number;
                 stage?: string | null;
                 retry?: boolean;
+                lookup_only?: boolean;
             };
             header?: never;
             path: {

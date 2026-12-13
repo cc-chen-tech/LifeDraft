@@ -1,5 +1,6 @@
 "use client";
 
+import { useImageStore } from "@/stores/useImageStore";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useSceneImageStore } from "@/stores/useSceneImageStore";
@@ -43,6 +44,7 @@ function isNotFoundError(err: unknown): boolean {
  * External API remains unchanged for backwards compatibility.
  */
 export function usePlayGame() {
+  const sceneReferenceId = useImageStore(s => s.selectedImageId);
   const router = useRouter();
   const {
     gameId,
@@ -555,7 +557,7 @@ export function usePlayGame() {
       const sceneRound = phase === 'result' || phase === 'summary' ? Math.max(0, currentRound - 1) : currentRound;
       fetchRoundSceneImage(sceneRound, stage);
     }
-  }, [gameId, currentRound, phase, storyText, currentEvent, fetchRoundSceneImage]);
+  }, [gameId, currentRound, phase, storyText, currentEvent, sceneReferenceId, fetchRoundSceneImage]);
 
   // 初始加载所有场景插画
   useEffect(() => {
@@ -566,7 +568,7 @@ export function usePlayGame() {
   
   // ★ 场景插画自动生成已由后端 GET 端点处理
   // 当调用 fetchRoundSceneImage 时，如果图片不存在，后端会自动触发生成并返回 202
-  // 前端只需轮询等待即可，无需主动触发生成
+  // 从生成通知和定时查询获取最终图片
 
   // ===== Grouped Return Objects =====
   // M-04: Organized return values into logical groups
