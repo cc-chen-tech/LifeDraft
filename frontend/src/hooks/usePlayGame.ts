@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { useSceneImageStore } from "@/stores/useSceneImageStore";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
 import { prepareGameSnapshot, useSessionStore } from "@/stores/useSessionStore";
@@ -539,6 +540,11 @@ export function usePlayGame() {
   // ===== Round Scene Images =====
   const currentRound = (roundInfo?.current_round as number) ?? 0;
   
+  // Release the pending scene even when the reader leaves during generation.
+  useEffect(() => () => {
+    useSceneImageStore.getState().cancelSceneRead();
+  }, [gameId, currentRound, phase]);
+
   // 当轮次变化时，获取当前轮次的场景插画
   // ★ 根据 phase 决定获取哪个 stage 的插画
   useEffect(() => {

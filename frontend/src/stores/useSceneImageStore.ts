@@ -111,7 +111,8 @@ interface SceneImageState {
   setHistorySceneImage: (image: RoundSceneImage | null) => void;
 
   // Actions — SSE
-  subscribeToSceneImageEvents: (gameId: number) => void;
+  subscribeToSceneImageEvents: (gameId: number, notify?: (event: SceneImageSSEEvent) => void) => void;
+  cancelSceneRead: () => void;
   unsubscribeFromSceneImageEvents: () => void;
 
   // Actions — Cache
@@ -122,8 +123,10 @@ interface SceneImageState {
 
 export const useSceneImageStore = create<SceneImageState>()(
   (set, get) => {
-    // ★ 请求去重：跟踪进行中的 fetchRoundSceneImage 请求
-    const pendingRequests = new Map<string, Promise<void>>();
+    // Only one chapter owns the visible loading indicator and notification stream.
+    type SceneRead = { key: string; done?: Promise<void>; cancel: () => void };
+    let activeRead: SceneRead | undefined;
+    let galleryVersion = 0;
     const failedSceneRequests = new Set<string>();
     let latestHistoryImageRequestId = 0;
 
@@ -260,11 +263,22 @@ export const useSceneImageStore = create<SceneImageState>()(
       }
     },
 
+    cancelSceneRead: () => {
+      galleryVersion++;
+      if (!activeRead && !get().isLoadingRoundSceneImage) return;
+      activeRead?.cancel();
+      activeRead = undefined;
+      set({ isLoadingRoundSceneImage: false });
+    },
+
     fetchRoundSceneImage: async (gameId, roundNumber, week, stage, options) => {
       if (!gameId) return;
 
       const key = makeRequestKey(gameId, roundNumber, week, stage, options?.retry);
       const failureKey = makeSceneFailureKey(gameId, roundNumber, week, stage);
+      if (activeRead?.key === key) return activeRead.done;
+      activeRead?.cancel();
+      activeRead = undefined;
       if (options?.retry) {
         failedSceneRequests.delete(failureKey);
       } else if (failedSceneRequests.has(failureKey)) {
@@ -272,12 +286,23 @@ export const useSceneImageStore = create<SceneImageState>()(
         return;
       }
 
-      const existing = pendingRequests.get(key);
-      if (existing) {
-        return existing;
-      }
-
-      const promise = (async () => {
+      let wake: (() => void) | undefined;
+      let stream: EventSource | null = null;
+      const checkNow = () => wake?.();
+      const onVisible = () => {
+        if (!document.hidden) checkNow();
+      };
+      const read: SceneRead = {
+        key,
+        cancel: () => {
+          checkNow();
+          if (stream && stream === get().sseConnection) get().unsubscribeFromSceneImageEvents();
+          document.removeEventListener('visibilitychange', onVisible);
+          window.removeEventListener('online', checkNow);
+        },
+      };
+      activeRead = read;
+      read.done = (async () => {
         const applyRoundScene = (scene: { scene_id: number; week?: number; round_number?: number; story_date?: string; day_index?: number; stage?: string | null; image_url: string; scene_description: string; created_at: string; referenced_images?: number[] }) => {
           const sceneWeek = scene.week ?? week;
           const sceneRound = scene.round_number ?? roundNumber;
@@ -335,14 +360,32 @@ export const useSceneImageStore = create<SceneImageState>()(
             );
 
         const pollForSceneImage = async () => {
-          const maxAttempts = 12;
-          const pollIntervalMs = 5000;
+          // The stream also replays previous attempts. Use it as a prompt to
+          // re-read this exact scene, never as a replacement for its current data.
+          get().subscribeToSceneImageEvents(gameId, event => {
+            if (event.week === week && event.round_number === roundNumber &&
+                event.stage === (stage || 'result')) checkNow();
+          });
+          stream = get().sseConnection;
+          document.addEventListener('visibilitychange', onVisible);
+          window.addEventListener('online', checkNow);
 
-          for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-            await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+          let misses = 0;
+          for (let attempt = 0; activeRead === read; attempt++) {
+            await new Promise<void>(resolve => {
+              const timer = setTimeout(checkNow, attempt < 12 ? 5000 : 10000);
+              wake = () => {
+                clearTimeout(timer);
+                wake = undefined;
+                resolve();
+              };
+            });
+            if (activeRead !== read) return;
 
             try {
               const polledScene = await fetchRoundSceneOnce();
+              if (activeRead !== read) return;
+              misses = 0;
               if (polledScene && 'scene_id' in polledScene) {
                 applyRoundScene(polledScene);
                 return;
@@ -354,15 +397,14 @@ export const useSceneImageStore = create<SceneImageState>()(
               }
             } catch (err) {
               const error = err as { status?: number; message?: string };
-              if (error.status === 404) {
-                console.log("[fetchRoundSceneImage] Scene not ready yet while polling, keep waiting");
-                continue;
-              }
+              if (activeRead !== read) return;
+              if (error.status === 404 && ++misses <= 3) continue;
+              // Lost connectivity is not a failed generation. A provider or
+              // moderation response must still reach the normal error handler.
+              if (err instanceof TypeError || (err instanceof Error && err.name === 'AbortError')) continue;
               throw err;
             }
           }
-
-          set({ isLoadingRoundSceneImage: false });
         };
 
         set((state) => ({
@@ -381,6 +423,7 @@ export const useSceneImageStore = create<SceneImageState>()(
 
         try {
           const scene = await fetchRoundSceneOnce(Boolean(options?.retry));
+          if (activeRead !== read) return;
 
           if (scene && 'scene_id' in scene) {
             applyRoundScene(scene);
@@ -393,6 +436,7 @@ export const useSceneImageStore = create<SceneImageState>()(
             set({ isLoadingRoundSceneImage: false });
           }
         } catch (err) {
+          if (activeRead !== read) return;
           const error = err as { status?: number; message?: string };
           if (error.status === 202) {
             // ★ 202 Accepted - 后端已触发生成，保持加载状态
@@ -410,26 +454,40 @@ export const useSceneImageStore = create<SceneImageState>()(
             set({ isLoadingRoundSceneImage: false });
           }
         } finally {
-          pendingRequests.delete(key);
+          if (activeRead === read) {
+            read.cancel();
+            activeRead = undefined;
+          }
         }
       })();
 
-      pendingRequests.set(key, promise);
-      return promise;
+      return read.done;
     },
 
     fetchAllRoundSceneImages: async (gameId, currentRound, currentWeek) => {
       if (!gameId) return;
 
+      const version = ++galleryVersion;
+      const priorScenes = get().roundSceneImages;
       set({ isLoadingRoundSceneImage: true });
 
       try {
         const result = await api.images.getAllRoundSceneImages(gameId);
+        if (version !== galleryVersion) return;
         const scenes: RoundSceneImage[] = (result.scenes || []).map(s => ({
           ...s,
           stage: s.stage || 'result',
           referenced_images: s.referenced_images || [],
         }));
+
+        // A late gallery snapshot must not clear a pending or just-delivered scene.
+        if (activeRead || get().roundSceneImages !== priorScenes) {
+          const latest = get().roundSceneImages;
+          const missing = scenes.filter(scene => !latest.some(item =>
+            matchesSceneKey(item, scene.round_number, scene.week, scene.stage)));
+          set({ roundSceneImages: [...latest, ...missing] });
+          return;
+        }
 
         scenes.forEach(scene => {
           failedSceneRequests.delete(makeSceneFailureKey(gameId, scene.round_number, scene.week, scene.stage));
@@ -454,7 +512,7 @@ export const useSceneImageStore = create<SceneImageState>()(
         });
       } catch (err) {
         console.error("[fetchAllRoundSceneImages] Failed:", err);
-        set({ isLoadingRoundSceneImage: false });
+        if (!activeRead && version === galleryVersion) set({ isLoadingRoundSceneImage: false });
       }
     },
 
@@ -695,6 +753,7 @@ export const useSceneImageStore = create<SceneImageState>()(
 
     // ==================== Cache Actions ====================
     clearImageCache: () => {
+      get().cancelSceneRead();
       console.log("[clearImageCache] Clearing image cache...");
       failedSceneRequests.clear();
       set({
@@ -733,6 +792,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     },
 
     clearCurrentRoundImages: () => {
+      get().cancelSceneRead();
       set({
         roundSceneImages: [],
         currentRoundSceneImage: null,
@@ -743,7 +803,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     },
 
     // ==================== SSE Actions ====================
-    subscribeToSceneImageEvents: (gameId) => {
+    subscribeToSceneImageEvents: (gameId, notify) => {
       const { sseConnection } = get();
 
       // 关闭已有连接
@@ -756,7 +816,13 @@ export const useSceneImageStore = create<SceneImageState>()(
       const url = `/api/images/scene/events/${gameId}`;
       console.log(`[SSE] Connecting to ${url}`);
 
-      const es = new EventSource(url);
+      let es: EventSource;
+      try {
+        es = new EventSource(url);
+      } catch {
+        // Browsers may disable streaming. The timed reads still run.
+        return;
+      }
 
       es.onopen = () => {
         console.log(`[SSE] Connected for game ${gameId}`);
@@ -767,9 +833,9 @@ export const useSceneImageStore = create<SceneImageState>()(
           const data: SceneImageSSEEvent = JSON.parse(event.data);
           console.log(`[SSE] Received event: type=${data.type}, game=${data.game_id}, round=${data.round_number}, stage=${data.stage}`);
 
-          if (data.type === "heartbeat") {
-            return;
-          }
+          if (get().sseConnection !== es || data.game_id !== gameId) return;
+          if (data.type !== "scene_image_ready" && data.type !== "scene_image_failed") return;
+          if (notify) return notify(data);
 
           if (data.type === "scene_image_failed") {
             console.warn(`[SSE] Scene generation failed: code=${data.code}`);
