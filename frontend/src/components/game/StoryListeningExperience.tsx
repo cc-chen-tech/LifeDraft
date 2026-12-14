@@ -1353,6 +1353,19 @@ export function StoryListeningExperience({
     setNetworkRetryRequired(false);
     setNetworkRetryVisible(false);
     recordAudioDiagnostic("manual_recovery");
+    // Reuse data from the automatic retry when it has already buffered the
+    // saved position. WebKit may reject play() issued during a new load.
+    if (
+      !audio.error &&
+      !audio.seeking &&
+      audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
+      Math.abs(audio.currentTime * 1000 - pendingResumePositionRef.current) < 1
+    ) {
+      pendingResumePositionRef.current = null;
+      playAudio(audio, source, true);
+      return;
+    }
+    // Keep the user gesture for a reload when the saved position is not buffered.
     audio.load();
     playAudio(audio, source, true);
   };

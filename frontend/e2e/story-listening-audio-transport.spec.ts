@@ -337,6 +337,7 @@ test.describe('StoryListeningExperience audio transport', () => {
     // Allow the 20s request deadline, the 15s hidden-page retry backoff, and
     // enough scheduler margin for a loaded full-suite run.
     await expect.poll(() => fixture.audioRequests.length, { timeout: 45_000 }).toBeGreaterThan(0);
+    await expect(page.locator('audio[data-active="true"]')).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
     // A long wait can outlive WebKit's autoplay permission. Only take the
     // gesture path when the player explicitly reports a browser policy denial.
     const blocked = page.getByText('语音已就绪，点播放继续朗读', { exact: true });
@@ -451,7 +452,38 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     await expect(audio).toHaveAttribute('data-continuity-token', 'same-chapter-node');
     await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
+    await expect.poll(() => audio.evaluate((element) => (element as HTMLAudioElement).currentTime))
+      .toBeGreaterThan(4.05);
     expect(new Set(fixture.audioRequests)).toEqual(new Set([FIXTURE_AUDIO_PATH]));
+  });
+
+  test('audio fixture serves exact byte ranges and rejects unsatisfiable ranges', async ({ page }) => {
+    const fixture = await installFixture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    // Check the browser fixture explicitly, independent of native autoplay or
+    // media-loader request strategy. This is not a production endpoint test:
+    // tests/test_tts_audio_transport.py owns the real HTTP Range contract.
+    const result = await page.evaluate(async (path) => {
+      const partial = await fetch(path, { headers: { Range: 'bytes=0-43' } });
+      const bytes = Array.from(new Uint8Array(await partial.arrayBuffer()));
+      const invalid = await fetch(path, { headers: { Range: 'bytes=999999-' } });
+      return {
+        status: partial.status,
+        range: partial.headers.get('content-range'),
+        accepts: partial.headers.get('accept-ranges'),
+        length: partial.headers.get('content-length'),
+        bytes,
+        invalidStatus: invalid.status,
+        invalidRange: invalid.headers.get('content-range'),
+      };
+    }, FIXTURE_AUDIO_PATH);
+    const wav = createPlayableWav();
+    expect(result).toEqual({
+      status: 206, range: `bytes 0-43/${wav.length}`, accepts: 'bytes', length: '44',
+      bytes: Array.from(wav.subarray(0, 44)),
+      invalidStatus: 416, invalidRange: `bytes */${wav.length}`,
+    });
+    expect(fixture.rangeRequests).toEqual(expect.arrayContaining(['bytes=0-43', 'bytes=999999-']));
   });
 
   test('offers a retry when real playback silently stops advancing', async ({ page }) => {
@@ -483,8 +515,11 @@ test.describe('StoryListeningExperience audio transport', () => {
     await activeAudio.evaluate((element) => {
       Reflect.deleteProperty(element, 'play');
     });
+    const resumeAt = await activeAudio.evaluate((element) => (element as HTMLAudioElement).currentTime);
     await retryButton.click();
     await expectRealPlayback(page);
+    await expect.poll(() => activeAudio.evaluate((element) => (element as HTMLAudioElement).currentTime))
+      .toBeGreaterThan(resumeAt + 0.05);
   });
 
   test('reloads and resumes after the first real audio request fails', async ({ page }) => {
