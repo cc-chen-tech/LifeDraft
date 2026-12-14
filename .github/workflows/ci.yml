@@ -65,3 +65,53 @@ jobs:
           python scripts/export_openapi.py
           cd frontend && npx openapi-typescript src/types/openapi-schema.json -o src/types/api-generated.d.ts && cd ..
           git diff --exit-code frontend/src/types/api-generated.d.ts || (echo "::error::API types are out of date. Run 'cd frontend && npm run sync:api-types' to update." && exit 1)
+
+  # Explicit opt-in for a billed comparison between the two trusted main revisions.
+  # No model access on PRs, tags, ordinary merges or schedules.
+  novel-blind:
+    name: Blind daily novel comparison
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, '[novel-blind] ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    environment: model-smoke
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Prepare the previous main revision
+        run: |
+          set -euo pipefail
+          python -m pip install -r requirements.txt
+          mkdir "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/reading"
+          git archive HEAD^1 config data src scripts | tar -x -C "$RUNNER_TEMP/baseline"
+      - name: Compare two fictional timelines in both reading orders
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL || 'https://api.deepseek.com/v1' }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL || 'deepseek-v4-flash' }}
+          E2E_DETERMINISTIC_STORY: "0"
+          ENABLE_CONSTRAINT_HARNESS: "true"
+          ENABLE_SOFT_NARRATIVE_LENGTHS: "true"
+          ENABLE_UNIFIED_NARRATIVE_BUDGETS: "false"
+        run: |
+          set -euo pipefail
+          script="$GITHUB_WORKSPACE/scripts/compare_daily_novel.py"
+          out="$RUNNER_TEMP/reading"
+          (cd "$RUNNER_TEMP/baseline" && PYTHONPATH=. python "$script" generate "$out/baseline.json")
+          PYTHONPATH=. python "$script" generate "$out/candidate.json"
+          PYTHONPATH=. python "$script" judge "$out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily-novel-blind
+          path: |
+            ${{ runner.temp }}/reading/blind/*.txt
+            ${{ runner.temp }}/reading/review.json
+          if-no-files-found: error
+          retention-days: 7
