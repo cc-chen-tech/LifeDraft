@@ -889,6 +889,45 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByText("第 1 段")).toBeVisible();
   });
 
+  it("does not mistake a restored clock for audible playback while play is pending", async () => {
+    jest.useFakeTimers();
+    voiceApi.getProgress.mockResolvedValueOnce({ paragraph_index: 1, position_ms: 500 } as never);
+    play.mockImplementationOnce(() => new Promise(() => {}));
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { configurable: true, value: 9 });
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(4.5);
+    fireEvent.timeUpdate(audio);
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    expect(screen.getByText("第 2 段")).toBeVisible();
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(4.5);
+  });
+
+  it("recovers when the source already failed before the player effect ran", async () => {
+    jest.useFakeTimers();
+    const proto = HTMLAudioElement.prototype;
+    const old = Object.getOwnPropertyDescriptor(proto, "error");
+    Object.defineProperty(proto, "error", { configurable: true, value: { code: 2 } });
+    try {
+      renderExperience();
+      await waitFor(() => expect(document.querySelector("audio")).not.toBeNull());
+      expect(play).not.toHaveBeenCalled();
+    } finally {
+      if (old) Object.defineProperty(proto, "error", old);
+      else Reflect.deleteProperty(proto, "error");
+    }
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    fireEvent.canPlay(document.querySelector("audio")!);
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
   it("recovers a play request that never starts or emits a media event", async () => {
     jest.useFakeTimers();
     play.mockImplementationOnce(() => new Promise(() => {}));
