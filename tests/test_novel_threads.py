@@ -129,3 +129,64 @@ def test_legacy_frozen_week_gets_one_grace_period():
     state.timeline = build_daily_timeline(start_date="2026-01-01", day_index=182)
     NarrativeManager.process_storyline_updates(state, [], day_index=181)
     assert state.pending_storylines[0]["last_mentioned_week"] == 25
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_compression_closes_only_the_referenced_cause_after_rewording(lang):
+    import json
+    from unittest.mock import Mock
+
+    from src.ai.daily_scene import pending_causes
+    from src.ai.summary_generator import SummaryGenerator
+
+    first = "把父亲的铜怀表押给房东"
+    second = "把父亲的银怀表押给房东"
+
+    def day(memory):
+        return {
+            "postprocessing_status": "complete",
+            "postprocessing": {"narrative": {"narrative_memory": memory}},
+        }
+
+    history = [
+        day(
+            {
+                "consequences": [
+                    {"cause": cause, "possible_effect": "拿不到表", "status": "pending"}
+                    for cause in (first, second)
+                ]
+            }
+        )
+    ]
+    client = Mock()
+    client.call.return_value = json.dumps(
+        {
+            "summary": "铜怀表已赎回。",
+            "narrative_memory": {
+                "consequences": [
+                    {"status": "resolved", "cause_id": "C1", "cause": "把父亲的铜怀表押给了房东"}
+                ]
+            },
+        }
+    )
+    result = SummaryGenerator(client).compress_narrative(
+        "铜怀表已赎回。", "回家", lang, pending_causes=pending_causes(history)
+    )
+    prompt = client.call.call_args.kwargs["user_prompt"]
+    assert f"[cause_id=C1] {first}" in prompt and f"[cause_id=C2] {second}" in prompt
+    memory = result["narrative_memory"]
+    assert "cause_id" not in memory["consequences"][0]
+    assert pending_causes(history + [day(memory)]) == [second]
+    assert pending_causes(history) == [first, second]
+
+
+def test_resolution_rejects_wrong_or_unlisted_references():
+    causes = [f"前因{i}" for i in range(1, 8)]
+    for ref, cause in (("C7", "前因1"), ("C2", "前因1"), (["C1"], "前因2"), ("", "前因7")):
+        item = {"status": "resolved", "cause_id": ref, "cause": cause}
+        assert not normalize_narrative_memory({"consequences": [item]}, "", causes)
+    for item in ({"cause_id": "C2"}, {"cause": "前因2"}):
+        memory = normalize_narrative_memory(
+            {"consequences": [{"status": "resolved", **item}]}, "", causes
+        )
+        assert memory["consequences"][0]["cause"] == "前因2"

@@ -86,7 +86,8 @@ def _memory(days: list[Record], allowed: Optional[set[str]]) -> tuple[Record, li
     seen = set()
     entries: list[Record] = []
     # Traverse by story order, not completion time of asynchronous compression.
-    for day in reversed(days):
+    for index in reversed(range(len(days))):
+        day = days[index]
         if day.get("postprocessing_status") != "complete":
             continue
         narrative = _mapping(_mapping(day.get("postprocessing")).get("narrative"))
@@ -125,13 +126,20 @@ def _memory(days: list[Record], allowed: Optional[set[str]]) -> tuple[Record, li
                         "id": str(len(seen)),
                         "cause": cause,
                         "expected_effect": effect,
+                        "source_day": _day_number(day, index),
                         "trigger_conditions": {"min_week": (_day_number(day, 0) - 1) // 7},
                     }
                 )
     current_week = _day_number(days[-1], len(days) - 1) // 7 if days else 0
     echoes = FateEchoDatabase.from_state_list(entries)
     for echo in echoes.check_triggers({"current_week": current_week}):
-        pending.append({"cause": echo["cause"], "possible_effect": echo["expected_effect"]})
+        pending.append(
+            {
+                "cause": echo["cause"],
+                "possible_effect": echo["expected_effect"],
+                "source_day": echo["source_day"],
+            }
+        )
     for profile in people.values():
         if profile.get("intention") == "closed":
             profile.pop("intention")
@@ -142,7 +150,16 @@ def _memory(days: list[Record], allowed: Optional[set[str]]) -> tuple[Record, li
 def _risks(pending: list[Record], count: int) -> list[Record]:
     if len(pending) < 2:
         return pending
-    return [pending[0], pending[1 + (count // 2) % (len(pending) - 1)]]
+    # With daily arrivals, a cursor measured only from the newest entry
+    # can never catch the oldest. Reserve one turn per week for it.
+    if len(pending) == 2 or count % 7 == 0:
+        return [pending[0], pending[-1]]
+    # Walk from the old end in passes of 1, 2, 4, ... turns. Every pass
+    # starts over, so even a growing queue revisits earlier entries.
+    turn = count - count // 7
+    pass_start = 1 << (turn.bit_length() - 1)
+    offset = (turn - pass_start) % (len(pending) - 2)
+    return [pending[0], pending[-2 - offset]]
 
 
 def pending_causes(days: list[Record]) -> list[str]:
@@ -150,7 +167,7 @@ def pending_causes(days: list[Record]) -> list[str]:
     _, pending = _memory(_records(days), None)
     return list(
         dict.fromkeys(
-            item["cause"] for item in _risks(pending, len(days)) + pending[:5] + pending[-1:]
+            item["cause"] for item in _risks(pending, len(days)) + pending[-1:] + pending[:5]
         )
     )[:6]
 
@@ -160,16 +177,17 @@ def _day_number(day: Record, ordinal: int) -> int:
     return index + 1 if type(index) is int and index >= 0 else ordinal + 1
 
 
-def _landmarks(days: list[Record]) -> list[Record]:
+def _landmarks(days: list[Record], risk_days: set[int]) -> list[Record]:
     # Preserve both the first commitment and a consequential, older turning
     # point. The scene ending usually tells us more than the first 200 chars.
-    def importance(index: int) -> int:
+    def importance(index: int) -> tuple[int, bool]:
         d = days[index]
         changes = _mapping(d.get("effects_applied"))
         values = [*changes.values(), *_mapping(changes.get("relationships")).values()]
-        return sum(abs(v) for v in values if isinstance(v, int)) + (
+        score = sum(abs(v) for v in values if isinstance(v, int)) + (
             10 if d.get("recommendation_selected") is False else 0
         )
+        return score, _day_number(d, index) in risk_days
 
     indices = set(range(max(0, len(days) - 4), len(days)))
     if len(days) > 4:
@@ -324,7 +342,11 @@ def scene_direction(
     actor = next((n for n in candidates if n in affected), None)
     if not actor and candidates:
         actor = candidates[len(days) % len(candidates)]
-    data: dict[str, Any] = {**_anchors(state, settings), "selected_history": _landmarks(days)}
+    risks = _risks(consequences, len(days))
+    data: dict[str, Any] = {
+        **_anchors(state, settings),
+        "selected_history": _landmarks(days, {risk["source_day"] for risk in risks}),
+    }
     if focus:
         data["thread"] = _text(focus[0].get("description"), 180)
         data["thread_id"] = _text(focus[0].get("storyline_id"), 32)
@@ -334,8 +356,8 @@ def scene_direction(
         data["motives"] = {
             name: people[name] for name in (protagonist, actor) if name and name in people
         }
-    if consequences:
-        data["open_risks"] = _risks(consequences, len(days))
+    if risks:
+        data["open_risks"] = risks
     zh = language == "zh"
     pressure = _dramatic_progress(state, days, protagonist, data, zh)
     data.pop("thread_id", None)

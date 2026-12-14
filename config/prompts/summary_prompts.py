@@ -771,6 +771,11 @@ Identify actions or decisions that may cause chain reactions, and resolution of 
 7. Return ONLY JSON, no other text"""
 
 
+def numbered_causes(causes: Optional[list[str]]) -> dict[str, str]:
+    """References are valid only for the current compression request."""
+    return {f"C{i}": cause for i, cause in enumerate((causes or [])[:6], 1)}
+
+
 def get_narrative_compression_prompt(
     story: str,
     choice: str,
@@ -805,12 +810,12 @@ def get_narrative_compression_prompt(
 
     if pending_causes:
         label = (
-            "待确认的前因。仅当本次明确兑现或排除某项后果，原样复制对应 cause 并标为 resolved。未变化的省略。"
+            "待确认的前因。仅当本次明确兑现或排除某项后果，在 consequences 中填写对应的 cause_id 和 status='resolved'，可省略 cause。未变化的省略，新增事项不填编号。"
             if language == "zh"
-            else "Prior causes. Copy the exact cause with status resolved only if its effect is now realized or ruled out. Omit unchanged causes."
+            else "Prior causes. In consequences, return the listed cause_id and status 'resolved' only when the effect is realized or ruled out. The cause text is optional. Omit unchanged causes and leave new ones unnumbered."
         )
         pending_context += "\n" + label + "\n" + "\n".join(
-            f"- {cause}" for cause in pending_causes[:6]
+            f"- [cause_id={key}] {cause}" for key, cause in numbered_causes(pending_causes).items()
         )
 
     if language == "zh":

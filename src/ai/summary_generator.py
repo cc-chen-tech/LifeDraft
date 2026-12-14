@@ -29,8 +29,11 @@ _ZH_SENTENCE_PATTERN = _re.compile(r"[^。！？!?]+[。！？!?](?:[”’\"']*
 _EN_SENTENCE_PATTERN = _re.compile(r"[^.!?]+[.!?](?:[”’\"']*)(?=\s|$)", _re.UNICODE)
 
 
-def normalize_narrative_memory(raw: Any, source: str) -> Dict[str, Any]:
+def normalize_narrative_memory(
+    raw: Any, source: str, pending_causes: Optional[list[str]] = None
+) -> Dict[str, Any]:
     """Keep optional, bounded story cues separate from authoritative world facts."""
+    from config.prompts.summary_prompts import numbered_causes
     from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
 
     if not isinstance(raw, dict):
@@ -63,11 +66,24 @@ def normalize_narrative_memory(raw: Any, source: str) -> Dict[str, Any]:
         if profile:
             characters.append({"name": name, **profile})
 
+    references = numbered_causes(pending_causes)
     consequences = []
     for item in entries("consequences"):
         if not isinstance(item, dict) or item.get("status") not in ("pending", "resolved"):
             continue
         cause = clean(item.get("cause"))
+        if item["status"] == "resolved":
+            # Persist the original wording so existing saves and readers can
+            # continue matching by exact cause. Never persist a temporary ID.
+            ref = item.get("cause_id")
+            if ref is not None and ref != "":
+                if not isinstance(ref, str) or ref not in references:
+                    continue
+                if cause in references.values() and cause != references[ref]:
+                    continue
+                cause = references[ref]
+            elif pending_causes is not None and cause not in references.values():
+                continue
         effect = clean(item.get("possible_effect"))
         if not cause or (item["status"] == "pending" and not effect):
             continue
@@ -389,7 +405,7 @@ class SummaryGenerator:
                         f"event_concluded={event_concluded}"
                     )
                     memory = normalize_narrative_memory(
-                        data.get("narrative_memory"), f"{story}\n{choice}"
+                        data.get("narrative_memory"), f"{story}\n{choice}", pending_causes
                     )
                     return {
                         "summary": summary,
