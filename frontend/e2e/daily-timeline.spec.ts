@@ -301,8 +301,11 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(story).toHaveCount(0);
   await expand.click();
   await expect(collapse).toHaveAttribute('aria-expanded', 'true');
-  await story.getByRole('button', { name: '雨后的书铺里，他发现了一封没有署名的信，窗外的雨声渐渐停了。' }).click();
-  await page.getByRole('button', { name: '从第 2 段开始朗读' }).click();
+  const second = story.getByRole('button', { name: '雨后的书铺里，他发现了一封没有署名的信，窗外的雨声渐渐停了。' });
+  await expect(second).toHaveAttribute('title', '从第 2 段开始朗读');
+  await second.click();
+  await expect(second).toHaveAttribute('aria-current', 'true');
+  await expect(page.locator('audio[data-active="true"]')).toHaveAttribute('src', `/api/voice-reading/audio/day-${dayIndex}-1.wav`);
   const choices = page.getByRole('dialog', { name: '你的选择' });
   await expect(choices).toHaveCount(0);
   await page.locator('audio[data-active="true"]').dispatchEvent('ended');

@@ -162,6 +162,11 @@ export function StoryListeningExperience({
   } | null>(null);
   const lastProgressWriteRef = useRef(0);
   const activeParagraphRef = useRef(0);
+  // A tap can arrive before either the settings or saved progress response.
+  const requestedParagraphRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    requestedParagraphRef.current = null;
+  }, [context.game_id, context.day_index, context.attempt_id, context.source_type, storyText]);
   const playbackGenerationRef = useRef(0);
   const recoveryTimerRef = useRef<number | null>(null);
   const recoveryStartPositionMsRef = useRef<number | null>(null);
@@ -393,7 +398,7 @@ export function StoryListeningExperience({
         setSpeed(settings.selected_speed || 1);
         setAutoRead(settings.auto_read_enabled);
         autoReadRef.current = settings.auto_read_enabled;
-        autoPlayRequestedRef.current = settings.auto_read_enabled;
+        autoPlayRequestedRef.current = requestedParagraphRef.current !== null || settings.auto_read_enabled;
         setCast(savedCast);
         setCastGame(context.game_id);
         setCastError("");
@@ -552,10 +557,11 @@ export function StoryListeningExperience({
       browserFallbackRef.current = false;
       setBrowserFallback(false);
       setSegments([]);
-      setActiveParagraph(0);
+      const requested = requestedParagraphRef.current;
+      setActiveParagraph(requested ?? 0);
       setPositionMs(0);
-      pendingResumePositionRef.current = 0;
-      pendingSavedProgressRef.current = null;
+      pendingResumePositionRef.current = requested === null ? 0 : null;
+      pendingSavedProgressRef.current = requested === null ? null : { paragraphIndex: requested, positionMs: 0 };
       recoveredParagraphsRef.current.clear();
       finalSegmentEndedRef.current = false;
       setChapterMediaDurationMs(null);
@@ -578,7 +584,7 @@ export function StoryListeningExperience({
             const progress = await api.voice_reading.getProgress(identity);
             if (!active || generation !== generationRef.current) return;
             // A completed chapter should reopen at the beginning, never seek straight to ended.
-            if (!progress.completed) {
+            if (requestedParagraphRef.current === null && !progress.completed) {
               const paragraphIndex = Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1));
               setActiveParagraph(paragraphIndex);
               setPositionMs(progress.position_ms);
@@ -802,6 +808,8 @@ export function StoryListeningExperience({
     };
     latestPlayRequestIdRef.current = request.id;
     playRequestRef.current = request;
+    // play() can stay pending indefinitely without waiting, error or playing.
+    armRecoveryWatchdog(audio, source);
     void audio.play().then(() => {
       // Keep canplay from starting a second request until the playing event takes ownership.
       const ownsLatestRequest = latestPlayRequestIdRef.current === request.id;
@@ -875,6 +883,7 @@ export function StoryListeningExperience({
     const audio = audioRef.current;
     const source = activeAudioSource;
     if (!audio || !source) return;
+    requestedParagraphRef.current = null;
     clearRecoveryWatchdog();
     playbackGenerationRef.current += 1;
     activateBufferedAudio(audio, source);
@@ -906,7 +915,11 @@ export function StoryListeningExperience({
 
   const chooseParagraph = (index: number) => {
     const targetSegment = segments.find((segment) => segment.paragraph_index === index);
-    const targetPositionMs = sceneQueueMode && targetSegment?.audio_url !== providerChapterSource ? 0 : targetSegment?.start_ms;
+    const targetPositionMs = !targetSegment?.audio_url ? null
+      : sceneQueueMode && targetSegment.audio_url !== providerChapterSource ? 0 : targetSegment.start_ms;
+    requestedParagraphRef.current = browserFallback || targetSegment?.audio_url ? null : index;
+    setQueueAdvancePending(false);
+    if (!browserFallback) setStatus(targetSegment?.audio_url ? "ready" : "preparing");
     cancelActivePlayback();
     setActiveParagraph(index);
     activeParagraphRef.current = index;
@@ -928,12 +941,13 @@ export function StoryListeningExperience({
     if (
       audio &&
       activeAudioSource &&
-      targetSegment?.audio_url === activeAudioSource &&
-      targetPositionMs != null &&
-      audio.readyState >= HTMLMediaElement.HAVE_METADATA
+      targetSegment?.audio_url === activeAudioSource
     ) {
-      audio.currentTime = targetPositionMs / 1000;
-      pendingResumePositionRef.current = null;
+      if (targetPositionMs != null && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+        audio.currentTime = targetPositionMs / 1000;
+        pendingResumePositionRef.current = null;
+      }
+      // Preserve the user gesture even if metadata still needs to arrive.
       playAudio(audio, activeAudioSource, true);
     }
   };
@@ -1003,10 +1017,7 @@ export function StoryListeningExperience({
         playbackGeneration !== playbackGenerationRef.current ||
         paragraphIndex !== activeParagraphRef.current ||
         !isCurrentAudio(audio, source)
-      ) {
-        audio.pause();
-        return;
-      }
+      ) return;
       setNetworkRetryVisible(true);
       if (recoveredParagraphsRef.current.has(paragraphIndex)) {
         autoPlayRequestedRef.current = false;
@@ -1017,14 +1028,18 @@ export function StoryListeningExperience({
         return;
       }
       recoveredParagraphsRef.current.add(paragraphIndex);
-      pendingResumePositionRef.current = resumePositionMs;
+      pendingResumePositionRef.current = pendingResumePositionRef.current
+        ?? Math.max(resumePositionMs, audio.currentTime * 1000);
       autoPlayRequestedRef.current = true;
       setStatus("ready");
       setErrorMessage("网络不稳定，正在重新连接朗读");
       recordAudioDiagnostic("automatic_recovery");
       if (playRequestRef.current?.audio === audio) playRequestRef.current = null;
       if (playingAudioRef.current?.audio === audio) playingAudioRef.current = null;
+      // Invalidate a late rejection from the play interrupted by load().
+      latestPlayRequestIdRef.current += 1;
       audio.load();
+      armRecoveryWatchdog(audio, source);
     }, STALL_WATCHDOG_MS);
   };
 
@@ -1153,6 +1168,7 @@ export function StoryListeningExperience({
         .filter((candidate) => candidate.paragraph_index < segment.paragraph_index)
         .reduce((total, value) => total + segmentDuration(value), 0);
     const paragraphPositionMs = Math.max(0, target - startMs);
+    setQueueAdvancePending(false);
     const wasPlaying = status === "playing";
     if (browserFallback) {
       cancelActivePlayback();
@@ -1224,12 +1240,14 @@ export function StoryListeningExperience({
 
   const handleVoiceSelect = (value: string) => {
     cancelActivePlayback();
+    requestedParagraphRef.current = null;
     setSelectedVoice(value);
     void api.voice_reading.updateSettings({ selected_voice_color: value });
   };
 
   const handleSpeedChange = (event: ChangeEvent<HTMLSelectElement>) => {
     cancelActivePlayback();
+    requestedParagraphRef.current = null;
     const value = Number(event.target.value);
     setSpeed(value);
     void api.voice_reading.updateSettings({ selected_speed: value });
@@ -1271,6 +1289,7 @@ export function StoryListeningExperience({
       audio.pause();
       return;
     }
+    if (!autoPlayRequestedRef.current) return;
     recordAudioDiagnostic(mediaState);
     armRecoveryWatchdog(audio, source);
   };

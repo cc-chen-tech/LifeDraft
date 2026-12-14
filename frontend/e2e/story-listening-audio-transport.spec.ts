@@ -583,6 +583,23 @@ test.describe('StoryListeningExperience audio transport', () => {
     expect(await page.locator('audio[data-active]').evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
   });
 
+  test('one tap seeks forward and back and resumes real playback from pause', async ({ page }) => {
+    await installFixture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.getByRole('button', { name: '暂停朗读', exact: true }).click();
+    const rows = page.getByRole('region', { name: '故事正文' }).getByRole('button');
+    const audio = page.locator('audio[data-active="true"]');
+    for (const index of [1, 0]) {
+      await rows.nth(index).click();
+      await expect(rows.nth(index)).toHaveAttribute('aria-current', 'true');
+      await expect.poll(() => audio.evaluate((element, start) => {
+        const player = element as HTMLAudioElement;
+        return !player.paused && player.currentTime > start + 0.1 && player.currentTime < start + 4;
+      }, index * 4)).toBe(true);
+    }
+  });
+
   test('autoplays the persisted middle paragraph rather than restarting from the first', async ({ page }) => {
     const fixture = await installFixture(page, { progress: { paragraphIndex: 1, positionMs: 0 } });
     await page.goto(`/play?gameId=${GAME_ID}`);
