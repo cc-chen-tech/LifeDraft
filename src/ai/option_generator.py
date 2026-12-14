@@ -21,6 +21,7 @@ from src.ai.long_story_context import (
     is_deepseek_v4_model,
     prepend_history_prefix,
 )
+from src.ai.daily_scene import recent_decisions
 from src.ai.models import EventOption, GameEvent
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
@@ -194,7 +195,7 @@ class OptionGenerator:
                         retained_options,
                         parsed_options,
                         display_budget=display_budget,
-                        decision_history=player_state.get("decision_history", []),
+                        decision_history=recent_decisions(player_state),
                         language=language,
                     )
                     logger.info(f"Retained {len(retained_options)} valid options:")
@@ -231,7 +232,7 @@ class OptionGenerator:
             retained_options,
             story_description=story_description,
             language=language,
-            decision_history=player_state.get("decision_history", []),
+            decision_history=recent_decisions(player_state),
             display_budget=display_budget,
         )
         return GameEvent(

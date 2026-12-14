@@ -150,7 +150,9 @@ def test_daily_listener_uses_chapter_audio_with_browser_speech_fallback() -> Non
     assert "crypto.subtle.digest" in hash_helper
     assert "speechSynthesis" in component
     assert "SpeechSynthesisUtterance" in component
-    assert "从第 ${index + 1} 段开始朗读" in component
+    pane = (ROOT / "frontend/src/components/game/StoryReadingPane.tsx").read_text(encoding="utf-8")
+    assert "onListen={chooseParagraph}" in component
+    assert "从第 ${selected + 1} 段开始朗读" in pane
 
 
 def test_story_voice_reading_routes_are_registered_before_browser_e2e() -> None:

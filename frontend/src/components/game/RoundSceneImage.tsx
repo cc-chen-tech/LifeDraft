@@ -14,8 +14,10 @@ interface RoundSceneImageProps {
   sceneImage: RoundSceneImage | null;
   isLoading: boolean;
   error?: string | null;
+  retryable?: boolean;
   isRegenerating?: boolean;
   announceError?: boolean;
+  compact?: boolean;
   currentRound: number;
   label?: string;  // ★ 可选标签：事件场景 | 结果场景
   onRefresh: () => void;
@@ -29,6 +31,8 @@ export function RoundSceneImageDisplay({
   error,
   isRegenerating = false,
   announceError = true,
+  retryable = true,
+  compact = false,
   currentRound,
   label,
   onRefresh,
@@ -102,15 +106,17 @@ export function RoundSceneImageDisplay({
         <div className="flex flex-col items-center justify-center gap-3 py-6 text-center text-muted-foreground">
           <ImageIcon className="w-8 h-8 opacity-50" />
           <span className="max-w-md text-sm leading-relaxed">{error}</span>
-          <Button
-            variant="narrative"
-            size="touch"
-            onClick={handleExplicitGenerationRetry}
-            disabled={isLoading}
-          >
-            <RefreshCw className={cn("w-4 h-4 mr-2", isLoading && "animate-spin")} />
-            重试生成场景插画
-          </Button>
+          {retryable && (
+            <Button
+              variant="narrative"
+              size="touch"
+              onClick={handleExplicitGenerationRetry}
+              disabled={isLoading}
+            >
+              <RefreshCw className={cn("w-4 h-4 mr-2", isLoading && "animate-spin")} />
+              重试生成场景插画
+            </Button>
+          )}
         </div>
       </section>
     );
@@ -169,13 +175,14 @@ export function RoundSceneImageDisplay({
     setRegeneratePrompt("");
   };
 
+  const Caption = compact ? "details" : "div";
   return (
     <figure
       data-slot="round-scene-figure"
       className="mb-6 overflow-hidden rounded-none border-y border-[var(--border-default)] bg-transparent shadow-none"
     >
       {/* 图片区域 */}
-      <div className="relative aspect-video bg-[var(--surface-subtle)]">
+      <div data-reader-image={imageLoaded && !imageError ? "ready" : undefined} className="relative aspect-video bg-[var(--surface-subtle)]">
         {!imageLoaded && (
           <div className="absolute inset-0 flex items-center justify-center">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
@@ -219,6 +226,8 @@ export function RoundSceneImageDisplay({
 
       {/* 描述区域 */}
       <figcaption className="border-t border-[var(--border-default)] py-3">
+        <Caption>
+          {compact && <summary className="reader-image-details">{error ? "插画错误与操作" : "插画详情"}</summary>}
         <div className="mb-2 flex items-center justify-between gap-4 text-xs text-[var(--text-secondary)]">
           <span>{label || "场景插画"}</span>
           <span>第 {sceneImage.round_number + 1} 轮</span>
@@ -234,16 +243,18 @@ export function RoundSceneImageDisplay({
             aria-live={announceError ? "polite" : undefined}
           >
             <p>{error}</p>
-            <Button
-              variant="narrative"
-              size="touch"
-              className="mt-2"
-              onClick={handleExplicitGenerationRetry}
-              disabled={isLoading || isRegenerating}
-            >
-              <RefreshCw className="mr-1 h-3 w-3" />
-              重试生成场景插画
-            </Button>
+            {retryable && (
+              <Button
+                variant="narrative"
+                size="touch"
+                className="mt-2"
+                onClick={handleExplicitGenerationRetry}
+                disabled={isLoading || isRegenerating}
+              >
+                <RefreshCw className="mr-1 h-3 w-3" />
+                重试生成场景插画
+              </Button>
+            )}
           </div>
         )}
 
@@ -316,13 +327,14 @@ export function RoundSceneImageDisplay({
               variant="quiet"
               size="touch"
               onClick={handleExplicitGenerationRetry}
-              disabled={isLoading || isRegenerating}
+              disabled={isLoading || isRegenerating || !retryable}
             >
               <RefreshCw className={cn("w-3 h-3 mr-1", isLoading && "animate-spin")} />
               刷新
             </Button>
           </div>
         </div>
+        </Caption>
       </figcaption>
     </figure>
   );

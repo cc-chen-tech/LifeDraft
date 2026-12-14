@@ -306,8 +306,33 @@ class VoiceReadingSettingsResponse(BaseModel):
     voice_catalog: List[Dict[str, Any]] = Field(default_factory=list)
 
 
+class StoryCastActor(BaseModel):
+    id: str
+    name: str
+    age: Optional[int] = None
+    voice_id: str
+    manual: bool
+    suggestions: List[str]
+    sample: str
+
+
+class StoryCastResponse(BaseModel):
+    enabled: bool
+    revision: int
+    actors: List[StoryCastActor]
+
+
+class StoryCastUpdate(BaseModel):
+    revision: int = Field(ge=0)
+    enabled: Optional[bool] = None
+    actor_id: Optional[str] = None
+    voice_id: Optional[str] = None
+
+
 class VoicePreviewRequest(BaseModel):
     voice_id: str
+    game_id: Optional[int] = None
+    actor_id: Optional[str] = None
 
 
 class VoicePreviewResponse(BaseModel):
@@ -343,6 +368,7 @@ class ReadingContext(BaseModel):
 
 
 class StoryVoiceReadingRequest(BaseModel):
+    cast_revision: Optional[int] = Field(default=None, ge=0)
     context: ReadingContext
     voice_id: str = "warm_female"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)

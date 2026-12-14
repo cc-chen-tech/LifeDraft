@@ -996,6 +996,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/story-video/{game_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Story Video */
+        get: operations["get_story_video_api_story_video__game_id__get"];
+        put?: never;
+        /** Create Story Video */
+        post: operations["create_story_video_api_story_video__game_id__post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/images/scene/events/{game_id}": {
         parameters: {
             query?: never;
@@ -1359,7 +1377,9 @@ export interface paths {
          *     - week: 必需，指定周数。防止返回其他周次的同轮次图片
          *     - stage: 可选，指定阶段 (event/result)。如果不指定，返回该轮次最新的插画
          *
-         *     如果插画尚未生成，自动触发生成并返回 202 Accepted，前端可以轮询查询
+         *     - lookup_only: 历史回顾只查询已有插画，缺图返回 404
+         *
+         *     默认在缺图时自动触发生成并返回 202 Accepted，前端可以轮询查询
          */
         get: operations["get_round_scene_image_api_images_scene__game_id___round_number__get"];
         put?: never;
@@ -1845,6 +1865,24 @@ export interface paths {
         head?: never;
         /** Update Voice Reading Settings */
         patch: operations["update_voice_reading_settings_api_voice_reading_settings_patch"];
+        trace?: never;
+    };
+    "/api/voice-reading/cast/{game_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Cast */
+        get: operations["get_cast_api_voice_reading_cast__game_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Cast */
+        patch: operations["update_cast_api_voice_reading_cast__game_id__patch"];
         trace?: never;
     };
     "/api/voice-reading/preview": {
@@ -3322,6 +3360,43 @@ export interface components {
             /** Total */
             total: number;
         };
+        /** StoryCastActor */
+        StoryCastActor: {
+            /** Id */
+            id: string;
+            /** Name */
+            name: string;
+            /** Age */
+            age?: number | null;
+            /** Voice Id */
+            voice_id: string;
+            /** Manual */
+            manual: boolean;
+            /** Suggestions */
+            suggestions: string[];
+            /** Sample */
+            sample: string;
+        };
+        /** StoryCastResponse */
+        StoryCastResponse: {
+            /** Enabled */
+            enabled: boolean;
+            /** Revision */
+            revision: number;
+            /** Actors */
+            actors: components["schemas"]["StoryCastActor"][];
+        };
+        /** StoryCastUpdate */
+        StoryCastUpdate: {
+            /** Revision */
+            revision: number;
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Actor Id */
+            actor_id?: string | null;
+            /** Voice Id */
+            voice_id?: string | null;
+        };
         /** StoryChatRequest */
         StoryChatRequest: {
             /** Message */
@@ -3352,8 +3427,46 @@ export interface components {
             /** World Context */
             world_context: string;
         };
+        /** StoryVideoJobResponse */
+        StoryVideoJobResponse: {
+            /** Event Id */
+            event_id: string;
+            /** Revision */
+            revision: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "submitting" | "processing" | "ready" | "failed";
+            /** Story Date */
+            story_date: string;
+            /** Playback Url */
+            playback_url?: string | null;
+        };
+        /** StoryVideoRequest */
+        StoryVideoRequest: {
+            /** Event Id */
+            event_id: string;
+            /** Revision */
+            revision: number;
+        };
+        /** StoryVideoResponse */
+        StoryVideoResponse: {
+            /** Member */
+            member: boolean;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Daily Limit Reached
+             * @default false
+             */
+            daily_limit_reached: boolean;
+            job?: components["schemas"]["StoryVideoJobResponse"] | null;
+        };
         /** StoryVoiceReadingRequest */
         StoryVoiceReadingRequest: {
+            /** Cast Revision */
+            cast_revision?: number | null;
             context: components["schemas"]["ReadingContext"];
             /**
              * Voice Id
@@ -3474,6 +3587,10 @@ export interface components {
         VoicePreviewRequest: {
             /** Voice Id */
             voice_id: string;
+            /** Game Id */
+            game_id?: number | null;
+            /** Actor Id */
+            actor_id?: string | null;
         };
         /** VoicePreviewResponse */
         VoicePreviewResponse: {
@@ -5365,6 +5482,72 @@ export interface operations {
             };
         };
     };
+    get_story_video_api_story_video__game_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryVideoResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_story_video_api_story_video__game_id__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoryVideoRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryVideoResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     scene_image_events_api_images_scene_events__game_id__get: {
         parameters: {
             query?: {
@@ -5989,6 +6172,7 @@ export interface operations {
                 week: number;
                 stage?: string | null;
                 retry?: boolean;
+                lookup_only?: boolean;
             };
             header?: never;
             path: {
@@ -6817,6 +7001,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["VoiceReadingSettingsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cast_api_voice_reading_cast__game_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryCastResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_cast_api_voice_reading_cast__game_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoryCastUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryCastResponse"];
                 };
             };
             /** @description Validation Error */

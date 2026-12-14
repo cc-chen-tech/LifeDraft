@@ -62,10 +62,13 @@ test.describe('protected real-provider release smoke evidence', () => {
     for (let visit = 0; visit < 2; visit += 1) {
       if (visit === 0) await page.goto(`/play?gameId=${session.game_id}`);
       else await page.reload();
-      const expand = page.getByRole('button', { name: '查看故事正文' }).first();
+      const storyRegion = page.getByRole('region', { name: '故事正文' });
+      await expect(storyRegion).toContainText(paragraphs[0]);
+      await page.getByRole('button', { name: '收起故事正文' }).click();
+      await expect(storyRegion).toBeHidden();
+      const expand = page.getByRole('button', { name: '查看故事正文' });
       await expect(expand).toBeVisible();
       await expand.click();
-      const storyRegion = page.getByRole('region', { name: '故事正文' });
       await expect(storyRegion).toContainText(paragraphs[0]);
       for (const [index, option] of event.options.entries()) {
         const choice = page.getByRole('button', { name: `选择 ${index + 1}：${option.text}` });

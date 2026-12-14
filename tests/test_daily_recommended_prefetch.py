@@ -1098,7 +1098,7 @@ def test_tts_validator_accepts_internal_recommended_prefetch_source() -> None:
 
 
 def test_prefetch_worker_persists_story_without_mutating_unselected_live_state(
-    db_engine, monkeypatch
+    db_engine, monkeypatch, tmp_path
 ) -> None:
     from sqlalchemy.orm import sessionmaker
 
@@ -1143,6 +1143,31 @@ def test_prefetch_worker_persists_story_without_mutating_unselected_live_state(
         lambda _loop, projected: next_event,
     )
 
+    from concurrent.futures import Future
+    from src.database.models import SceneImage
+    from src.services.image_service import ImageService
+    from src.services.image_storage import ImageStorageService
+
+    calls = []
+    queued = []
+
+    class Provider:
+        def analyze_story_for_illustration(self, *, story_text, character_info):
+            calls.append((story_text, character_info["name"]))
+            return "书店", "bookshop"
+
+        def generate_image(self, **kwargs):
+            return b"bookshop", kwargs["prompt"]
+
+    def submit(callback):
+        future = Future()
+        queued.append(lambda: future.set_result(callback()))
+        return future
+
+    monkeypatch.setattr("config.feature_flags.get_feature", lambda key: key == "daily_recommended_prefetch")
+    monkeypatch.setattr("src.services.image_service.ImageClient", Provider)
+    monkeypatch.setattr("src.services.image_service.get_image_thread_pool", lambda: SimpleNamespace(submit=submit))
+
     _run_prefetch_worker(
         task_id=task_id,
         source_loop=source_loop,
@@ -1160,6 +1185,19 @@ def test_prefetch_worker_persists_story_without_mutating_unselected_live_state(
         assert stored.status == "story_ready"
         assert stored.next_event_json["event_id"] == "day-1-prefetched"
         assert state.model_dump() == live_before
+        assert len(queued) == 1
+        queued[0]()
+        assert calls == [(next_event.event_description, "林默")]
+        assert observer.query(SceneImage).count() == 0
+        service = ImageService(observer, storage_service=ImageStorageService(local_path=tmp_path))
+        scene = service.generate_round_scene_image(
+            game_id=71, week=0, round_number=1, day_index=1, stage="event",
+            story_date=next_event.story_date, story_text=next_event.event_description,
+            character_settings=state.character_settings or {}, player_name="林默",
+        )
+        assert scene.scene_description == "书店"
+        assert observer.query(SceneImage).count() == 1
+        assert len(calls) == 1
     finally:
         observer.close()
 
@@ -1282,7 +1320,7 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
     setup = Session()
     task = DailyRecommendedPrefetchRepository(setup).enqueue(
         game_id=73,
-        user_id=None,
+        user_id=9,
         event_id=event.event_id,
         revision=event.revision,
         day_index=0,
@@ -1334,7 +1372,23 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
     assert pending.pending is True
     assert len(callbacks) == 1
 
+    images = []
+    following = []
+    monkeypatch.setattr(
+        "config.feature_flags.get_feature",
+        lambda flag: flag in {"daily_recommended_prefetch", "daily_recommended_tts_prefetch"},
+    )
+    monkeypatch.setattr(
+        "src.services.daily_recommended_prefetch._get_prefetch_executor",
+        lambda: SimpleNamespace(submit=following.append),
+    )
+    monkeypatch.setattr("src.services.story_voice_reading.story_auto_read_default_enabled", lambda: True)
+    monkeypatch.setattr(
+        "src.services.daily_recommended_prefetch._prefetch_story_image",
+        lambda **kwargs: images.append(kwargs["event"].event_id),
+    )
     callbacks[0]()
+    assert images == ["day-1-recovered"]
 
     observer = Session()
     try:
@@ -1343,6 +1397,14 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
         assert stored.next_event_json["event_id"] == "day-1-recovered"
         assert source_loop.current_event.event_id == "day-1-recovered"
         assert saves == [(73, "day-1-recovered")]
+        # No new event request is needed to start the following day's media.
+        assert len(following) == 1
+        pending_next = observer.query(DailyRecommendedPrefetch).filter_by(
+            game_id=73, event_id="day-1-recovered", day_index=1,
+        ).one()
+        assert pending_next.status == "queued"
+        assert pending_next.user_id == 9
+        assert pending_next.voice_id is not None
     finally:
         observer.close()
 
@@ -1601,5 +1663,18 @@ def test_tts_prefetch_submits_durable_job_and_worker_marks_audio_ready(
         assert stored.voice_speed == 1.25
         assert job.context_json["source_type"] == "recommended_prefetch"
         assert job.status == "ready"
+        from src.api.schemas import ReadingContext, StoryVoiceReadingRequest
+        from src.services.story_voice_reading import StoryVoiceReadingService
+
+        request = StoryVoiceReadingRequest(
+            context=ReadingContext(**{**job.context_json, "source_type": "current_story"}),
+            voice_id="male-qn-qingse", speed=1.25, auto_play=True,
+        )
+        service = StoryVoiceReadingService(StoryVoiceReadingRepository(observer))
+        actual = service.request_reading(9, request)
+        assert actual.job_id == stored.tts_job_id
+        assert actual.status == "ready"
+        changed = request.model_copy(update={"speed": 0.9})
+        assert service.request_reading(9, changed).job_id != stored.tts_job_id
     finally:
         observer.close()

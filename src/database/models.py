@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime
+from uuid import uuid4
 from typing import Any, Callable, Generator, TypeVar, cast
 
 from sqlalchemy import (
@@ -19,7 +20,7 @@ from sqlalchemy import (
     inspect,
     text,
 )
-from sqlalchemy.orm import DeclarativeBase, Session, relationship, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session, relationship, sessionmaker
 
 from config.settings import settings
 
@@ -145,6 +146,7 @@ class Game(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
+    story_cast = relationship("StoryCast", uselist=False, cascade="all, delete-orphan")
     story_publication = relationship(
         "StoryPublication", back_populates="game", uselist=False, cascade="all, delete-orphan"
     )
@@ -194,6 +196,33 @@ class StoryPublication(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
     game = relationship("Game", back_populates="story_publication")
+
+
+class StoryVideoJob(Base):
+    """Records a paid submission and its provider task across app restarts."""
+
+    __tablename__ = "story_video_jobs"
+
+    job_id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False)
+    # Keep the daily submission record when a player deletes their save.
+    game_id = Column(Integer, ForeignKey("games.game_id", ondelete="SET NULL"), nullable=True)
+    event_id = Column(String(100), nullable=False)
+    revision = Column(Integer, nullable=False)
+    story_date = Column(String(10), nullable=False)
+    quota_day = Column(String(10), nullable=False)
+    status = Column(String(20), nullable=False)
+    task_id = Column(String(128), nullable=True)
+    file_id = Column(String(128), nullable=True)
+    provider_model = Column(String(40), nullable=True)
+    playback_url = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    next_check_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_story_video_user_quota", "user_id", "quota_day", unique=True),
+        Index("ix_story_video_scene", "game_id", "event_id", "revision", unique=True),
+    )
 
 
 class Decision(Base):
@@ -464,6 +493,20 @@ class GamePlaylist(Base):
 
     # Relationships
     game = relationship("Game", back_populates="playlist")
+
+
+class StoryCast(Base):
+    """Optimistic version protects assignments against concurrent chapter requests."""
+
+    __tablename__ = "story_casts"
+    game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.game_id", ondelete="CASCADE"), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(32), nullable=False, default=lambda: uuid4().hex)
+    dialogue: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actors: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    __mapper_args__ = {"version_id_col": version}
 
 
 class VoiceReadingSetting(Base):
@@ -912,6 +955,7 @@ def init_db() -> None:
 def _ensure_legacy_columns() -> None:
     """Add compatible columns to existing SQLite and PostgreSQL databases."""
     legacy_columns = {
+        "story_video_jobs": {"provider_model": "VARCHAR(40)", "playback_url": "TEXT"},
         "games": {
             "narrative_style_id": "VARCHAR",
             "constraint_level": "VARCHAR DEFAULT 'expert'",

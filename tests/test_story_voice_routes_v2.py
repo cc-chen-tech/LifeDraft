@@ -14,7 +14,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 def _create_user() -> int:
     init_db()
     session = SessionLocal()
@@ -168,3 +167,65 @@ def test_music_runtime_routes_are_not_registered() -> None:
     paths = {getattr(route, "path", "") for route in app.routes}
 
     assert not any(path == "/api/music" or path.startswith("/api/music/") for path in paths)
+
+
+def test_cast_routes_queue_replay_preview_and_isolate_audio(monkeypatch) -> None:
+    from src.database.models import Game
+    from src.services.story_cast import LABELS
+
+    monkeypatch.setenv("MINIMAX_E2E_LOCAL_AUDIO", "true")
+    monkeypatch.setenv("STORY_TTS_DISABLE_NARRATION_PLAN_AI", "1")
+    owner, visitor = _create_user(), _create_user()
+    with SessionLocal() as session:
+        game = Game(
+            user_id=owner,
+            initial_state={
+                "age": 24,
+                "player_name": "林远",
+                "characters": {"陈建国": {"age": 46, "gender": "男", "role": "父亲"}},
+            },
+        )
+        session.add(game)
+        session.commit()
+        gid = game.game_id
+    text = "陈建国问：“明天出发吗？”你说：“好。”"
+    context = dict(
+        game_id=gid,
+        source_type="current_story",
+        week=1,
+        round_number=0,
+        stage="event",
+        day_index=0,
+        text=text,
+        text_hash=normalize_text_hash(text),
+    )
+    payload = dict(context=context, voice_id=LABELS["新闻女声"], cast_revision=1)
+    base = "/api/voice-reading"
+    cast_url = f"{base}/cast/{gid}"
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: owner)
+    with TestClient(app) as client:
+        assert client.patch(cast_url, json={"revision": 0, "enabled": True}).status_code == 200
+        queued = client.post(f"{base}/read", json=payload)
+        assert queued.status_code == 200, queued.text
+        deadline = monotonic() + 8
+        while True:
+            job = client.get(f"{base}/jobs/{queued.json()['job_id']}").json()
+            if job["status"] in {"ready", "failed"} or monotonic() >= deadline:
+                break
+            sleep(0.02)
+        assert job["status"] == "ready", job
+        assert client.get(job["audio_url"], headers={"Range": "bytes=0-15"}).status_code == 206
+        cast = client.get(cast_url).json()
+        actor = next(a for a in cast["actors"] if a["name"] == "陈建国")
+        assert actor["sample"] == "“明天出发吗？”"
+        candidate = {"actor_id": actor["id"], "voice_id": LABELS["温润男声"]}
+        preview = client.post(f"{base}/preview", json={**candidate, "game_id": gid})
+        assert preview.status_code == 200, preview.text
+        url = preview.json()["audio_url"]
+        assert client.get(url).status_code == 200
+        assert client.patch(cast_url, json={**candidate, "revision": 1}).status_code == 200
+        assert client.post(f"{base}/read", json=payload).status_code == 409
+        monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: visitor)
+        assert client.get(cast_url).status_code == 404
+        assert client.get(job["audio_url"]).status_code == 404
+        assert client.get(url).status_code == 404

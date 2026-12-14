@@ -132,6 +132,8 @@ jobs:
 
               const byName = new Map();
               for (const run of data.workflow_runs) {
+                // Scheduled E2E can share the push suite's name and SHA, but cannot certify main.
+                if (run.name === 'E2E Tests' && run.event !== 'push') continue;
                 if (!byName.has(run.name)) byName.set(run.name, run);
               }
 

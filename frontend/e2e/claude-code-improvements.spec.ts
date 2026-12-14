@@ -340,10 +340,9 @@ test.describe('Claude Code Improvements - E2E Validation', () => {
     expect(persistedStory.trim().length).toBeGreaterThan(100);
     expect(state.current_event.options.length).toBeGreaterThan(0);
 
-    await listening.getByRole('button', { name: '查看故事正文', exact: true }).click();
     const transcript = listening.getByRole('region', { name: '故事正文', exact: true });
     await expect(transcript).toBeVisible();
-    const paragraphs = transcript.getByRole('button', { name: /^从第 \d+ 段开始朗读$/ });
+    const paragraphs = transcript.getByRole('button');
     await expect(paragraphs).toHaveText(persistedStory.split(/\n\s*\n/).map((text: string) => text.trim()).filter(Boolean));
     expect(persistedStory.trim()).toMatch(/[。！？….!?"」）]$/);
     expect(monitor.get5xxErrors()).toHaveLength(0);

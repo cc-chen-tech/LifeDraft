@@ -39,6 +39,8 @@ from src.services.minimax_voice_catalog import (
     preview_text_for_voice,
     voice_options,
 )
+from src.services import story_cast
+from src.services.story_cast_render import render_plan, render_scene
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_tts_provider import (
     DeterministicTTSProvider,
@@ -193,7 +195,9 @@ class StoryVoiceReadingService:
         self.repository.upsert_settings(user_id, canonical_voice, auto_read_enabled, selected_speed)
         return self.get_settings(user_id)
 
-    def preview_voice(self, voice_id: str) -> Dict[str, Any]:
+    def preview_voice(
+        self, voice_id: str, sample: Optional[str] = None, *, pitch: int = 0
+    ) -> Dict[str, Any]:
         """Generate/cache a short preview without creating a reading job."""
         if not is_story_voice_supported(voice_id):
             raise HTTPException(
@@ -215,12 +219,13 @@ class StoryVoiceReadingService:
                     "message": "High-quality narration is temporarily unavailable",
                 },
             )
-        text = preview_text_for_voice(canonical_voice)
+        text = sample or preview_text_for_voice(canonical_voice)
         context = {
             "source_type": "voice_preview",
             "game_id": 0,
             "text": text,
-            "text_hash": normalize_text_hash(text),
+            "text_hash": story_cast.fingerprint([text, pitch]) if pitch else normalize_text_hash(text),
+            "pitch": pitch,
             "paragraphs": [text],
         }
         synthesize_scene = getattr(provider, "synthesize_scene", None)
@@ -259,6 +264,7 @@ class StoryVoiceReadingService:
         self,
         user_id: int,
         request: StoryVoiceReadingRequest,
+        projected: Optional[Dict[str, Any]] = None,
     ) -> StoryVoiceReadingResponse:
         """Internal-only path for speculative narration generation."""
 
@@ -266,6 +272,7 @@ class StoryVoiceReadingService:
             user_id,
             request,
             allow_recommended_prefetch=True,
+            projected=projected,
         )
 
     def _request_reading(
@@ -274,6 +281,7 @@ class StoryVoiceReadingService:
         request: StoryVoiceReadingRequest,
         *,
         allow_recommended_prefetch: bool,
+        projected: Optional[Dict[str, Any]] = None,
     ) -> StoryVoiceReadingResponse:
         if not is_supported_voice(request.voice_id):
             raise HTTPException(
@@ -319,6 +327,15 @@ class StoryVoiceReadingService:
                 ],
                 "source": "request",
             }
+        cast_identity = []
+        if request.cast_revision is not None:
+            story_cast.prepare(
+                self.repository.db, user_id, context, paragraphs, request.voice_id,
+                projected=projected, revision=request.cast_revision,
+            )
+            cast_identity = ["cast-v5", context["cast_scope"], story_cast.fingerprint(
+                [context["cast_plan"], context.get("narration_plan")]
+            )]
         dedupe_key = normalize_text_hash(
             ":".join(
                 [
@@ -329,6 +346,7 @@ class StoryVoiceReadingService:
                     provider_metadata.provider,
                     provider_metadata.model,
                     f"asset-v{VOICE_ASSET_VERSION}",
+                    *cast_identity,
                 ]
             )
         )
@@ -351,6 +369,19 @@ class StoryVoiceReadingService:
                 job = self.repository.find_job_by_dedupe_key(dedupe_key)
                 if job is None:
                     raise
+        elif cast_identity and str(job.status) == "ready" and (
+            job.asset is None or str(job.asset.status) != "ready" or not self._is_valid_cached_asset(job.asset)
+        ):
+            # A completed chapter may have been evicted since the last read.
+            # Do not return its dead URL while the worker rebuilds it.
+            if job.asset is not None:
+                self.repository.invalidate_asset(job.asset, "Cached cast chapter unavailable")
+            job.asset = None
+            for segment in job.segments:
+                segment.asset = None
+                segment.status = "queued"
+                segment.start_ms = segment.end_ms = None
+            self.repository.mark_job_queued_for_retry(job)
         elif str(job.status) == "failed":
             self.repository.mark_job_queued_for_retry(job)
         elif str(job.status) == "processing":
@@ -361,6 +392,10 @@ class StoryVoiceReadingService:
             job = self.repository.get_job(int(job.job_id), user_id)
             if job is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
+        if cast_identity and not allow_recommended_prefetch:
+            resolved = job.context_json.get("cast_plan")
+            if resolved and resolved.get("resolved"):
+                story_cast.publish_samples(self.repository.db, dict(job.context_json))
         if not provider_metadata.backend_audio_enabled:
             setattr(job, "status", "failed")
             setattr(job, "error_code", "tts_provider_unavailable")
@@ -449,6 +484,15 @@ class StoryVoiceReadingService:
             chapter_context["narration_plan"] = plan
             chapter_context["narration_plan_metrics"] = metrics
             self._log_narration_plan_decision(job_id, metrics)
+            cast_scenes = None
+            if chapter_context.get("cast_plan"):
+                self.repository.db.rollback()
+                cast_scenes, text_hash = render_plan(chapter_context, voice_id, speed)
+                story_cast.publish_samples(self.repository.db, chapter_context)
+                if not callable(getattr(self.provider, "assemble_scenes", None)) or not callable(
+                    getattr(self.provider, "synthesize_scene", None)
+                ):
+                    raise RuntimeError("Provider does not support multiple speakers")
             # JSON and heartbeat update share the exact lease comparison. Never
             # flush a job mutation that changes updated_at before this check.
             commit(context_json=chapter_context)
@@ -494,13 +538,19 @@ class StoryVoiceReadingService:
                         scene_context.update(entries[index])
                         if isinstance(entries[index].get("speed"), (int, float)):
                             scene_speed = float(entries[index]["speed"])
+                    if cast_scenes:
+                        scene_context.pop("cast_plan", None)
+                        scene_context["text_hash"] = story_cast.fingerprint(
+                            ["cast-paragraph-v5", cast_scenes[index]]
+                        )
+                        scene_speed = speed
                     asset = segment.asset
                     if (
                         str(segment.status) == "ready"
                         and asset is not None
                         and str(asset.status) == "ready"
                         and int(asset.user_id) == user_id
-                        and str(asset.text_hash) == str(segment.text_hash)
+                        and str(asset.text_hash) == str(scene_context["text_hash"])
                         and float(asset.speed) == scene_speed
                         and str(asset.voice_id) == voice_id
                         and str(asset.provider) == metadata.provider
@@ -523,9 +573,14 @@ class StoryVoiceReadingService:
                     # load or open transaction is needed while MiniMax responds.
                     with diagnostic_context(segment_index=index):
                         emit_diagnostic("voice_stage", phase="synthesis", outcome="started")
-                        speech = synthesize_scene(
-                            scene_context, voice_id, scene_speed, on_progress=commit
-                        )
+                        if cast_scenes:
+                            speech = render_scene(
+                                self.provider, scene_context, cast_scenes[index], voice_id, speed, commit
+                            )
+                        else:
+                            speech = synthesize_scene(
+                                scene_context, voice_id, scene_speed, on_progress=commit
+                            )
                     if (
                         speech.playback_mode != "audio"
                         or speech.storage_path is None
@@ -584,7 +639,7 @@ class StoryVoiceReadingService:
                 phase = "assembly"
                 emit_diagnostic("voice_stage", phase=phase, outcome="started", count=len(paths))
                 speech = assemble_scenes(
-                    paths, chapter_context, voice_id, speed, on_progress=commit
+                    paths, {**chapter_context, "text_hash": text_hash}, voice_id, speed, on_progress=commit
                 )
             else:
                 speech = self.provider.synthesize(
@@ -598,7 +653,7 @@ class StoryVoiceReadingService:
                 raise RuntimeError("provider returned no high-quality chapter audio")
             if len(speech.paragraph_cues) != len(paragraphs):
                 raise RuntimeError("provider returned incomplete paragraph cues")
-            asset_context = dict(chapter_context)
+            asset_context = dict(chapter_context, text_hash=text_hash)
             asset_context["paragraph_cues"] = [
                 {
                     "paragraph_index": cue.paragraph_index,

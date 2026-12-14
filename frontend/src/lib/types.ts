@@ -71,6 +71,7 @@ export interface ReadingContext {
 }
 
 export interface StoryVoiceReadingRequest {
+  cast_revision?: number;
   context: ReadingContext;
   voice_id: string;
   speed: number;

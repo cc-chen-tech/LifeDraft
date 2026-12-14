@@ -20,6 +20,7 @@ import { RoundHistoryDrawer } from "@/components/game/RoundHistoryDrawer";
 import { RoundSceneImageDisplay } from "@/components/game/RoundSceneImage";
 import { HistorySceneImage } from "@/components/game/HistorySceneImage";
 import { CollectionPanel } from "@/components/game/CollectionPanel";
+import { StoryVideoPanel } from "@/components/game/StoryVideoPanel";
 import { StoryListeningExperience } from "@/components/game/StoryListeningExperience";
 import { DailyTransitionLayer } from "@/components/game/DailyTransitionLayer";
 import { getSceneImageDisplayMode } from "@/components/game/sceneImageStagePolicy";
@@ -34,7 +35,8 @@ import { useDailyTransition } from "@/hooks/game/useDailyTransition";
 import { INITIAL_DAILY_GENERATION_COMMAND } from "@/hooks/game/dailyGenerationCommand";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
-import { useSceneImageStore } from "@/stores/useSceneImageStore";
+import { useImageStore } from "@/stores/useImageStore";
+import { sceneKey, useSceneImageStore } from "@/stores/useSceneImageStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { api } from "@/lib/api";
 import type { EventOption, GameEvent, StoryDeliveryNotice } from "@/lib/types";
@@ -130,6 +132,8 @@ export default function PlayPage() {
     recoverChoiceGeneration,
 
     // Utilities
+    restoreFailed,
+    retryRestore,
     hydrated,
     router,
     
@@ -158,7 +162,7 @@ export default function PlayPage() {
     eventSceneImage,  // ★ 事件插画
     resultSceneImage,  // ★ 结果插画
     isLoadingRoundSceneImage,
-    roundSceneError,
+    roundSceneError: sceneError,
     isRegeneratingRoundScene,
     fetchRoundSceneImage,
     regenerateRoundSceneImage,
@@ -173,6 +177,16 @@ export default function PlayPage() {
   const processingMessage = useUIStore((state) => state.processingMessage);
   const resultSceneRound = Math.max(0, currentRound - 1);
   const isDailyTimeline = playerState?.timeline?.version === 2;
+  const dayIndex = isDailyTimeline ? playerState?.timeline?.day_index : undefined;
+  const sceneStage = phase === 'options' ? 'event' : 'result';
+  const sceneRound = dayIndex ?? (sceneStage === 'event' ? currentRound : resultSceneRound);
+  const sceneWeek = dayIndex == null ? Number(progress?.week ?? 0) : Math.floor(dayIndex / 7);
+  const referenceId = useImageStore(s => s.selectedImageId);
+  const sceneFailure = useSceneImageStore(s =>
+    s.reviewFailures[sceneKey(Number(gameId), sceneRound, sceneWeek, sceneStage)]
+  );
+  const reviewFailure = sceneFailure?.referenceId === referenceId ? sceneFailure : undefined;
+  const roundSceneError = reviewFailure?.message || sceneError;
   const dailyTransition = useDailyTransition({
     isDailyTimeline,
     phase,
@@ -609,10 +623,30 @@ export default function PlayPage() {
         data-testid="play-hydration-shell"
         aria-busy="true"
       >
-        {isHydrationLoadingVisible && (
+        {isHydrationLoadingVisible ? (
           <NarrativeLoadingState context="hydrate" layout="screen" />
+        ) : (
+          <div className="play-startup flex min-h-dvh flex-col items-center justify-center gap-4 px-6 text-center">
+            <p className="font-serif text-lg text-foreground">正在打开这一页</p>
+            <a className="inline-flex min-h-11 items-center text-sm text-primary underline underline-offset-4" href="">
+              加载太慢？重新打开
+            </a>
+          </div>
         )}
       </div>
+    );
+  }
+
+  if (restoreFailed) {
+    return (
+      <main className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-background px-6 text-center">
+        <h1 role="alert" className="font-serif text-xl text-foreground">暂时无法读取故事进度</h1>
+        <p className="text-sm text-muted-foreground">请检查网络连接，再试一次。</p>
+        <div className="flex items-center gap-3">
+          <Button variant="narrative" size="touch" onClick={retryRestore}>重新连接</Button>
+          <Button variant="ghost" size="touch" onClick={() => router.replace("/")}>返回首页</Button>
+        </div>
+      </main>
     );
   }
 
@@ -656,10 +690,12 @@ export default function PlayPage() {
   const sceneMedia = isViewingHistory ? (
     currentHistoryRound ? (
       <HistorySceneImage
+        compact={isDailyTimeline && phase === "options"}
         sceneImage={historySceneImage}
         isLoading={isLoadingHistoryImage}
         isGenerating={isGeneratingHistoryImage}
         isRegenerating={isRegeneratingHistoryImage}
+        gameId={Number(gameId)}
         week={currentHistoryRound.week}
         round={currentHistoryRound.round}
         storyText={historyDisplayText || ""}
@@ -671,9 +707,11 @@ export default function PlayPage() {
     <>
       {sceneImageDisplayMode === "event" && eventSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={eventSceneImage}
           isLoading={isLoadingRoundSceneImage && phase === "options"}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={currentRound}
@@ -688,9 +726,11 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "result" && resultSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={resultSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={resultSceneRound}
@@ -705,9 +745,11 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "result-loading" && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={null}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={resultSceneRound}
@@ -722,9 +764,11 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "event-fallback" && eventSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={eventSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={resultSceneRound}
@@ -739,9 +783,11 @@ export default function PlayPage() {
 
       {sceneImageDisplayMode === "current" && currentRoundSceneImage && (
         <RoundSceneImageDisplay
+          compact={isDailyTimeline && phase === "options"}
           sceneImage={currentRoundSceneImage}
           isLoading={isLoadingRoundSceneImage}
           error={roundSceneError}
+          retryable={!reviewFailure}
           announceError={announceSceneImageError}
           isRegenerating={isRegeneratingRoundScene}
           currentRound={currentRound}
@@ -773,9 +819,11 @@ export default function PlayPage() {
       {sceneImageDisplayMode === "none" &&
         (roundSceneError || isLoadingRoundSceneImage) && (
           <RoundSceneImageDisplay
+            compact={isDailyTimeline && phase === "options"}
             sceneImage={null}
             isLoading={isLoadingRoundSceneImage}
             error={roundSceneError}
+            retryable={!reviewFailure}
             announceError={announceSceneImageError}
             isRegenerating={isRegeneratingRoundScene}
             currentRound={
@@ -917,7 +965,7 @@ export default function PlayPage() {
             context={{
               source_type: "current_story",
               game_id: Number(gameId),
-              week: progress?.week ?? null,
+              week: progress?.week ?? playerState?.timeline?.week_number ?? null,
               round_number: currentRound ?? null,
               stage: "event",
               attempt_id: `${playerState?.timeline?.current_date}-${playerState?.timeline?.day_index}`,
@@ -977,6 +1025,15 @@ export default function PlayPage() {
             onRetry: handleRetryGeneration,
           }}
         />
+        )}
+
+        {isDailyTimeline && !isViewingHistory && Number(gameId) > 0 && (
+          <StoryVideoPanel
+            key={gameId}
+            gameId={Number(gameId)}
+            eventId={phase === "options" ? currentEvent?.event_id : undefined}
+            revision={currentEvent?.revision ?? 1}
+          />
         )}
 
         {currentEvent?.delivery_notice && phase === "options" && !isViewingHistory && (

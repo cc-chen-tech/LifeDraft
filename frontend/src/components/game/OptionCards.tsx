@@ -21,6 +21,8 @@ interface OptionCardsProps {
   allowCustomChoice?: boolean;
   disabled?: boolean;
   className?: string;
+  readingLayout?: boolean;
+  showHeading?: boolean;
 }
 
 /**
@@ -36,6 +38,8 @@ export function OptionCards({
   allowCustomChoice = true,
   disabled = false,
   className,
+  readingLayout = false,
+  showHeading = true,
 }: OptionCardsProps) {
   const [customText, setCustomText] = useState("");
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
@@ -77,11 +81,11 @@ export function OptionCards({
   };
 
   return (
-    <div className={cn("grid gap-0", className)}>
-      {/* Section hint */}
-      <p className="mb-2 text-xs tracking-[0.16em] text-[var(--text-secondary)]">
+    <div className={cn("grid gap-0", readingLayout && "reader-options", className)}
+      data-paired={readingLayout && options.length === 2 && options.every(option => Array.from(option.text).length <= 14) || undefined}>
+      {showHeading && <p className="mb-2 text-xs tracking-[0.16em] text-[var(--text-secondary)]">
         你的选择
-      </p>
+      </p>}
 
       {/* Story branches */}
       {options.map((option, i) => (
@@ -95,10 +99,11 @@ export function OptionCards({
           }
           title={option.text}
           className={cn(
-            "group flex min-h-14 w-full items-center gap-3 px-0 py-3 text-left",
+            "group flex min-h-14 w-full items-center gap-3 pr-2 py-3 text-left",
             "rounded-none border-x-0 border-t-0 border-b border-[var(--border-default)] bg-transparent shadow-none",
             "transition-colors duration-200 ease-out",
             "hover:border-[var(--border-strong)]",
+            option.likely_choice && "border-[var(--success-border)] bg-[var(--success-subtle)]",
             "focus-visible:relative focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface-reading)]",
             controlsDisabled && selectedIndex !== i && "opacity-40",
             selectedIndex === i &&
@@ -112,8 +117,10 @@ export function OptionCards({
             data-testid={`option-ordinal-${i}`}
             aria-hidden="true"
             className={cn(
-              "w-7 flex-shrink-0 font-mono text-xs font-medium tabular-nums tracking-[0.14em]",
-              "text-[var(--text-secondary)]",
+              "w-7 flex-shrink-0 border-l-[3px] pl-2 font-mono text-xs font-medium tabular-nums tracking-[0.14em]",
+              option.likely_choice
+                ? "border-[var(--success-foreground)] text-[var(--success-foreground)]"
+                : "border-transparent text-[var(--text-secondary)]",
               "transition-colors duration-200",
               "group-hover:text-[var(--text-primary)]",
               selectedIndex === i && "text-[var(--text-primary)]"
@@ -122,19 +129,21 @@ export function OptionCards({
             {i + 1}
           </span>
 
-          {/* Option text and unobtrusive editorial recommendation */}
           <span className="min-w-0 flex-1">
             {option.likely_choice && (
               <span
                 aria-hidden="true"
-                className="mb-0.5 block text-[0.6875rem] font-medium tracking-[0.08em] text-[var(--text-secondary)]"
+                className="mb-1 block text-xs font-semibold tracking-[0.08em] text-[var(--success-foreground)]"
               >
                 推荐 · 更贴近愿景
               </span>
             )}
             <span
               data-testid={`option-text-${i}`}
-              className="block whitespace-normal break-words text-sm leading-7 text-[var(--text-primary)]"
+              className={cn(
+                "block whitespace-normal break-words text-sm leading-7 text-[var(--text-primary)]",
+                option.likely_choice && "font-semibold",
+              )}
             >
               {option.text}
             </span>
@@ -151,7 +160,8 @@ export function OptionCards({
             <ChevronRight
               className={cn(
                 "w-3.5 h-3.5 mt-0.5 flex-shrink-0",
-                "text-[var(--text-secondary)] transition-transform duration-200",
+                option.likely_choice ? "text-[var(--success-foreground)]" : "text-[var(--text-secondary)]",
+                "transition-transform duration-200",
                 "group-hover:translate-x-0.5"
               )}
             />

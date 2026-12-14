@@ -775,7 +775,8 @@ def get_narrative_compression_prompt(
     story: str,
     choice: str,
     language: str,
-    pending_storylines: Optional[list] = None,
+    pending_storylines: Optional[list[Any]] = None,
+    pending_causes: Optional[list[str]] = None,
 ) -> str:
     """
     Generate prompt for narrative compression only:
@@ -791,16 +792,26 @@ def get_narrative_compression_prompt(
             lines = ["\n【当前未完结的剧情线】"]
             for sl in pending_storylines:
                 lines.append(
-                    f"- [{sl.get('importance', 'medium')}] {sl.get('description', '')}"
+                    f"- [{sl.get('importance', 'medium')}] [storyline_id={sl.get('storyline_id', '')}] {sl.get('description', '')}"
                 )
             pending_context = "\n".join(lines)
         else:
             lines = ["\n[Current Pending Storylines]"]
             for sl in pending_storylines:
                 lines.append(
-                    f"- [{sl.get('importance', 'medium')}] {sl.get('description', '')}"
+                    f"- [{sl.get('importance', 'medium')}] [storyline_id={sl.get('storyline_id', '')}] {sl.get('description', '')}"
                 )
             pending_context = "\n".join(lines)
+
+    if pending_causes:
+        label = (
+            "待确认的前因。仅当本次明确兑现或排除某项后果，原样复制对应 cause 并标为 resolved。未变化的省略。"
+            if language == "zh"
+            else "Prior causes. Copy the exact cause with status resolved only if its effect is now realized or ruled out. Omit unchanged causes."
+        )
+        pending_context += "\n" + label + "\n" + "\n".join(
+            f"- {cause}" for cause in pending_causes[:6]
+        )
 
     if language == "zh":
         return f"""请将以下故事压缩为500字以内的摘要，判断事件是否已完结，并评估剧情线状态。
@@ -814,6 +825,10 @@ def get_narrative_compression_prompt(
 {{
   "summary": "压缩后的500字摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
   "event_concluded": true,
+  "narrative_memory": {{
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
+    "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
+  }},
   "storyline_updates": [
     {{
       "action": "new",
@@ -823,10 +838,12 @@ def get_narrative_compression_prompt(
     }},
     {{
       "action": "resolved",
+      "storyline_id": "...",
       "description": "之前的某个剧情线已解决"
     }},
     {{
       "action": "continues",
+      "storyline_id": "...",
       "description": "之前的某个剧情线继续发展中"
     }}
   ]
@@ -842,7 +859,12 @@ def get_narrative_compression_prompt(
   - 人物关系发生了重大变化但未达到新的平衡
 判断核心：读完故事后，读者是否会自然地想"然后呢？"。如果会，则 event_concluded 为 false。
 
+【叙事记忆】
+仅当人物用行动推翻了自己先前的信念或做法时，turn 摘录原文中最短的证据（最多40字），普通决定留空。intention 仅记录尚待执行的个人打算，已经完成或放弃时填写 closed。
+只提取正文和已选行动有依据的变化。每类最多四项，没有则返回空数组。名字须来自原文，保留各人独有的认知和误解，未交代的动机、秘密留空。只记录已发生的原因。可能的后果属于假设，标记 pending，明确兑现或被排除时标记 resolved，不能将猜测作为事实。
+
 【剧情线评估规则】
+延续和解决时原样抄录对应的 storyline_id，description 改写为最新进展和仍未解决的问题。没有编号时沿用原描述。新剧情线不填编号。同一条只更新一次。
 1. 如果本轮故事中有重要事件尚未解决（如冲突未解决、重要决定待续、人物关系变化未完结），添加 action:"new"
 2. 如果本轮故事解决了之前某个未完结的剧情线，添加 action:"resolved"
 3. 如果本轮故事延续了之前某个剧情线，添加 action:"continues"
@@ -862,6 +884,10 @@ Player's choice: "{choice}"{pending_context}
 {{
   "summary": "Compressed 500-char summary in third person, preserving core characters, key events, decisions and important dialogue",
   "event_concluded": true,
+  "narrative_memory": {{
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
+    "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
+  }},
   "storyline_updates": [
     {{
       "action": "new",
@@ -871,10 +897,12 @@ Player's choice: "{choice}"{pending_context}
     }},
     {{
       "action": "resolved",
+      "storyline_id": "...",
       "description": "A previous storyline that got resolved"
     }},
     {{
       "action": "continues",
+      "storyline_id": "...",
       "description": "A previous storyline that continues developing"
     }}
   ]
@@ -885,7 +913,12 @@ Player's choice: "{choice}"{pending_context}
 - **false**: The event is still developing (conflict unresolved, consequences not yet revealed, event interrupted, obvious suspense, or major relationship change hasn't stabilized).
 Core judgment: Would the reader naturally think "What happens next?" If yes, event_concluded is false.
 
+[Narrative memory]
+Only for an action overturning a prior belief or pattern, quote the shortest verbatim evidence in turn (up to 40 characters). Otherwise leave it empty. Use intention for an outstanding personal plan, or closed when carried out or abandoned.
+Extract only changes evidenced by the prose and selected action, up to four entries per category. Use empty arrays when absent. Copy names from the text. Distinguish individual beliefs and misconceptions. Leave unsupported motives and secrets blank. Use only established causes. A possible effect is hypothetical, pending until explicitly realized or ruled out (resolved). Never state speculation as fact.
+
 [Storyline Evaluation Rules]
+For continues and resolved, copy the matching storyline_id exactly and describe the latest development and remaining stakes. If no ID is available, reuse the original description. Omit IDs for new threads. Update each thread only once.
 1. If this round has important unresolved events, add action:"new"
 2. If this round resolved a previous pending storyline, add action:"resolved"
 3. If this round continued a previous storyline, add action:"continues"

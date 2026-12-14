@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -13,15 +14,14 @@ import {
 } from "react";
 import {
   BookOpenText,
-  ChevronDown,
+  SlidersHorizontal,
+  X,
   ChevronLeft,
   ChevronRight,
-  ChevronUp,
   Loader2,
   Pause,
   Play,
   RotateCcw,
-  Volume2,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -42,6 +42,9 @@ import { cn } from "@/lib/utils";
 
 import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
+import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { StoryReadingPane } from "./StoryReadingPane";
+import { StoryCastSettings, type Cast, type CastChange } from "./StoryCastSettings";
 import { VoicePicker } from "./VoicePicker";
 
 type ListeningStatus =
@@ -84,6 +87,11 @@ const FALLBACK_VOICE_IDS = new Set([
   "female-chengshu",
 ]);
 const STALL_WATCHDOG_MS = 8_000;
+
+function clockTime(milliseconds: number) {
+  const seconds = Math.floor(Math.max(0, milliseconds) / 1000);
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
 
 function splitParagraphs(text: string): string[] {
   return text
@@ -199,7 +207,21 @@ export function StoryListeningExperience({
   const [autoRead, setAutoRead] = useState(true);
   const [activeParagraph, setActiveParagraph] = useState(0);
   const [positionMs, setPositionMs] = useState(0);
-  const [transcriptOpen, setTranscriptOpen] = useState(Boolean(historyNavigation));
+  const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [cast, setCast] = useState<Cast | null>(null);
+  const [castGame, setCastGame] = useState<number | null>(null);
+  const settingsGeneration = useRef(0);
+  const [settingsRetry, setSettingsRetry] = useState(0);
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const [savingCast, setSavingCast] = useState(false);
+  const [castError, setCastError] = useState("");
+  const castRevision = cast?.enabled ? cast.revision : undefined;
+  const progressHash = castRevision == null ? textHash : textHash + "-cast-" + castRevision;
+  const previewGeneration = useRef(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [choiceSheet, setChoiceSheet] = useState<"waiting" | "open" | "dismissed">("waiting");
+  const hasChoices = !historyNavigation && options.length > 0;
+  const transcriptId = useId();
   const [retryNonce, setRetryNonce] = useState(0);
   const [chapterMediaDurationMs, setChapterMediaDurationMs] = useState<number | null>(null);
   const [networkRetryRequired, setNetworkRetryRequired] = useState(false);
@@ -213,16 +235,31 @@ export function StoryListeningExperience({
   const currentSegment = segments.find(
     (segment) => segment.paragraph_index === activeParagraph,
   );
-  const previewVoice = async (voiceId: string) => {
+  const stopPreview = useCallback(() => {
+    previewGeneration.current++;
     previewAudioRef.current?.pause();
-    setPreviewingVoice(voiceId);
+    setPreviewingVoice(null);
+  }, []);
+  const previewVoice = async (voiceId: string, actorId?: string) => {
+    if (status === "playing") handlePrimaryAction();
+    else {
+      autoPlayRequestedRef.current = false;
+      cancelActivePlayback();
+    }
+    const token = ++previewGeneration.current;
+    previewAudioRef.current?.pause();
+    setPreviewingVoice(actorId ? actorId + "/" + voiceId : voiceId);
     try {
-      const preview = await api.voice_reading.preview(voiceId);
+      const preview = actorId
+        ? await api.voice_reading.preview(voiceId, { game_id: context.game_id, actor_id: actorId })
+        : await api.voice_reading.preview(voiceId);
+      if (token !== previewGeneration.current) return;
       const audio = new Audio(preview.audio_url);
       previewAudioRef.current = audio;
-      audio.onended = () => setPreviewingVoice(null);
+      audio.onended = () => { if (token === previewGeneration.current) setPreviewingVoice(null); };
       await audio.play();
     } catch (error) {
+      if (token !== previewGeneration.current) return;
       setPreviewingVoice(null);
       setErrorMessage(error instanceof Error ? error.message : "音色试听失败");
     }
@@ -265,7 +302,7 @@ export function StoryListeningExperience({
     totalDurationMs,
     elapsedBeforeCurrent + positionMs,
   );
-  const progressRatio = totalDurationMs > 0 ? chapterPositionMs / totalDurationMs : 0;
+
 
   const locateChapterPosition = (milliseconds: number) => {
     if (!mediaIsChapter) return { paragraphIndex: activeParagraphRef.current, paragraphPositionMs: milliseconds };
@@ -329,9 +366,18 @@ export function StoryListeningExperience({
   useEffect(() => {
     let active = true;
     chapterCompletionNotifiedRef.current = false;
+    setChoiceSheet("waiting");
+    setSettingsLoaded(false);
+    setReloadRequired(false);
+    setSavingCast(false);
+    setCast(null);
+    setCastGame(null);
     const audio = audioRef.current;
-    void Promise.all([api.voice_reading.getSettings(), storyVoiceTextToHash(storyText)])
-      .then(([settings, hash]) => {
+    void Promise.all([
+      api.voice_reading.getSettings(), storyVoiceTextToHash(storyText),
+      api.voice_reading.getCast(context.game_id),
+    ])
+      .then(([settings, hash, savedCast]) => {
         if (!active) return;
         const catalog = (settings.voice_catalog || []).filter((voice) =>
           voice.language === "普通话" || voice.language === "粤语",
@@ -348,6 +394,9 @@ export function StoryListeningExperience({
         setAutoRead(settings.auto_read_enabled);
         autoReadRef.current = settings.auto_read_enabled;
         autoPlayRequestedRef.current = settings.auto_read_enabled;
+        setCast(savedCast);
+        setCastGame(context.game_id);
+        setCastError("");
         setTextHash(hash);
         setHashedStory(storyText);
         setSettingsLoaded(true);
@@ -355,22 +404,39 @@ export function StoryListeningExperience({
       .catch((error) => {
         if (!active) return;
         setStatus("failed");
+        setReloadRequired(true);
         setErrorMessage(error instanceof Error ? error.message : "无法读取朗读设置");
       });
     return () => {
       active = false;
+      settingsGeneration.current += 1;
       generationRef.current += 1;
       clearRecoveryWatchdog();
       playbackGenerationRef.current += 1;
       playRequestRef.current = null;
       playingAudioRef.current = null;
+      stopPreview();
       if (audio) audio.pause();
       if (browserSpeechAvailable()) window.speechSynthesis.cancel();
       browserUtteranceRef.current = null;
     };
-  }, [storyText]);
+  }, [context.game_id, storyText, stopPreview, settingsRetry]);
+
+  useEffect(() => {
+    if (!settingsOpen || !cast?.enabled || !jobId) return;
+    let active = true;
+    void api.voice_reading.getCast(context.game_id).then(data => {
+      if (active && data.revision === castRevision) setCast(data);
+    }).catch(() => { if (active) setCastError("人物列表暂时无法更新"); });
+    return () => { active = false; };
+  }, [settingsOpen, cast?.enabled, castRevision, context.game_id, jobId, providerReady]);
+
+  const revealChoices = () => {
+    if (hasChoices && choiceSheet === "waiting") setChoiceSheet("open");
+  };
 
   const notifyChapterComplete = useEffectEvent(() => {
+    revealChoices();
     if (!autoReadRef.current || chapterCompletionNotifiedRef.current) return;
     chapterCompletionNotifiedRef.current = true;
     void onChapterComplete?.();
@@ -457,7 +523,7 @@ export function StoryListeningExperience({
   useEffect(() => {
     const narratableSource =
       context.source_type === "current_story" || context.source_type === "history_round";
-    if (!settingsLoaded || !textHash || hashedStory !== storyText || !narratableSource) return;
+    if (castGame !== context.game_id || !settingsLoaded || !textHash || hashedStory !== storyText || !narratableSource) return;
     const generation = ++generationRef.current;
     let active = true;
     const controller = new AbortController();
@@ -465,7 +531,7 @@ export function StoryListeningExperience({
     const identity = {
       game_id: context.game_id,
       day_index: context.day_index ?? 0,
-      text_hash: textHash,
+      text_hash: progressHash,
       voice_id: selectedVoice,
       speed,
     };
@@ -511,13 +577,14 @@ export function StoryListeningExperience({
           try {
             const progress = await api.voice_reading.getProgress(identity);
             if (!active || generation !== generationRef.current) return;
-            setActiveParagraph(Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1)));
-            setPositionMs(progress.position_ms);
-            pendingSavedProgressRef.current = {
-              paragraphIndex: progress.paragraph_index,
-              positionMs: progress.position_ms,
-            };
-            pendingResumePositionRef.current = null;
+            // A completed chapter should reopen at the beginning, never seek straight to ended.
+            if (!progress.completed) {
+              const paragraphIndex = Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1));
+              setActiveParagraph(paragraphIndex);
+              setPositionMs(progress.position_ms);
+              pendingSavedProgressRef.current = { paragraphIndex, positionMs: progress.position_ms };
+              pendingResumePositionRef.current = null;
+            }
           } catch (error) {
             if ((error as { status?: number }).status !== 404) {
               console.warn("[StoryListeningExperience] Progress recovery unavailable", error);
@@ -539,6 +606,7 @@ export function StoryListeningExperience({
             text: storyText,
             text_hash: textHash,
           },
+          ...(castRevision == null ? {} : { cast_revision: castRevision }),
           voice_id: selectedVoice,
           speed,
           auto_play: autoReadRef.current,
@@ -556,6 +624,12 @@ export function StoryListeningExperience({
       } catch (error) {
         if (!active || generation !== generationRef.current) return;
         reportDiagnostic("voice_request_failed", { phase: "request", gameId: context.game_id });
+        if ((error as { status?: number })?.status === 409 && castRevision != null) {
+          setReloadRequired(true);
+          setStatus("failed");
+          setErrorMessage("人物配音已更新，请重新读取朗读设置。");
+          return;
+        }
         setProviderFailed(true);
         setStatus((current) => providerSegmentsRef.current.some((segment) => segment.audio_url) ? current : "failed");
         setErrorMessage(error instanceof Error ? error.message : "高质量语音生成失败");
@@ -568,6 +642,9 @@ export function StoryListeningExperience({
     };
   }, [
     applyJob,
+    castGame,
+    castRevision,
+    progressHash,
     context.attempt_id,
     context.day_index,
     context.game_id,
@@ -593,7 +670,7 @@ export function StoryListeningExperience({
       session.release();
       progressSessionRef.current = null;
     };
-  }, [context.attempt_id, context.day_index, context.game_id, context.round_number, context.source_type, context.stage, context.story_date, context.week, selectedVoice, speed, storyText, textHash]);
+  }, [context.attempt_id, context.day_index, context.game_id, context.round_number, context.source_type, context.stage, context.story_date, context.week, selectedVoice, speed, storyText, textHash, progressHash]);
 
   const persistProgress = useCallback(
     (paragraphIndex: number, milliseconds: number, completed = false, retainAfterRelease = false) => {
@@ -602,7 +679,7 @@ export function StoryListeningExperience({
         game_id: context.game_id,
         day_index: context.day_index ?? 0,
         story_date: context.story_date,
-        text_hash: textHash,
+        text_hash: progressHash,
         voice_id: selectedVoice,
         speed,
         paragraph_index: paragraphIndex,
@@ -611,7 +688,7 @@ export function StoryListeningExperience({
       };
       progressSessionRef.current?.write(progress, retainAfterRelease);
     },
-    [context.day_index, context.game_id, context.story_date, hashedStory, selectedVoice, speed, storyText, textHash],
+    [context.day_index, context.game_id, context.story_date, hashedStory, selectedVoice, speed, storyText, textHash, progressHash],
   );
 
   const restoreProvider = (paragraphIndex: number) => {
@@ -675,6 +752,7 @@ export function StoryListeningExperience({
         return;
       }
       autoPlayRequestedRef.current = false;
+      finalSegmentEndedRef.current = chapterComplete;
       setPositionMs(duration);
       setStatus("ready");
       if (paragraphIndex === paragraphs.length - 1) notifyChapterComplete();
@@ -725,7 +803,7 @@ export function StoryListeningExperience({
     latestPlayRequestIdRef.current = request.id;
     playRequestRef.current = request;
     void audio.play().then(() => {
-      if (playRequestRef.current?.id === request.id) playRequestRef.current = null;
+      // Keep canplay from starting a second request until the playing event takes ownership.
       const ownsLatestRequest = latestPlayRequestIdRef.current === request.id;
       if (
         !isCurrentAudio(audio, source) ||
@@ -734,7 +812,7 @@ export function StoryListeningExperience({
         audio.pause();
         return;
       }
-    }).catch(() => {
+    }).catch((error: unknown) => {
       if (playRequestRef.current?.id === request.id) playRequestRef.current = null;
       const ownsLatestRequest = latestPlayRequestIdRef.current === request.id;
       if (
@@ -746,7 +824,13 @@ export function StoryListeningExperience({
       }
       if (!ownsLatestRequest) return;
       setStatus("ready");
-      setErrorMessage("点击播放，开启自动朗读");
+      if ((error instanceof DOMException || error instanceof Error) && error.name === "NotAllowedError") {
+        clearRecoveryWatchdog();
+        autoPlayRequestedRef.current = false;
+        setErrorMessage("语音已就绪，点播放继续朗读");
+      } else {
+        setErrorMessage("朗读未能开始，请点播放重试");
+      }
     });
   };
 
@@ -781,11 +865,8 @@ export function StoryListeningExperience({
         pendingResumePositionRef.current = null;
       }
     }
-    if (
-      audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
-      autoPlayRequestedRef.current &&
-      !networkRetryRequired
-    ) {
+    // Some browsers defer buffering until play() is requested. Metadata still restores the saved position.
+    if (autoPlayRequestedRef.current && !networkRetryRequired) {
       playAudio(audio, source);
     }
   });
@@ -1057,8 +1138,7 @@ export function StoryListeningExperience({
     chooseParagraph(0);
   };
 
-  const handleSeek = (event: ChangeEvent<HTMLInputElement>) => {
-    const target = Number(event.target.value);
+  const handleSeek = (target: number) => {
     const segment = segments.find((candidate, index) => {
       const startMs = (sceneQueueMode ? undefined : candidate.start_ms)
         ?? segments
@@ -1112,6 +1192,36 @@ export function StoryListeningExperience({
     }
   };
 
+  const reloadSettings = () => {
+    cancelActivePlayback();
+    previousIdentityRef.current = "";
+    setErrorMessage("");
+    setStatus("preparing");
+    setSettingsRetry(value => value + 1);
+  };
+
+  const changeCast = async (change: CastChange) => {
+    if (!cast || savingCast || castGame !== context.game_id) return;
+    const generation = settingsGeneration.current;
+    setSavingCast(true);
+    setCastError("");
+    stopPreview();
+    try {
+      const updated = await api.voice_reading.updateCast(context.game_id, { ...change, revision: cast.revision });
+      if (generation !== settingsGeneration.current) return;
+      cancelActivePlayback();
+      setCast(updated);
+    } catch (error) {
+      if (generation !== settingsGeneration.current) return;
+      if ((error as { status?: number })?.status === 409) {
+        setCastError("人物配音已在别处更新。请重新读取设置后再选择。");
+        setReloadRequired(true);
+      } else setCastError("未能保存配音，请稍后重试。");
+    } finally {
+      if (generation === settingsGeneration.current) setSavingCast(false);
+    }
+  };
+
   const handleVoiceSelect = (value: string) => {
     cancelActivePlayback();
     setSelectedVoice(value);
@@ -1136,7 +1246,7 @@ export function StoryListeningExperience({
   const handleChoice = (index: number) => {
     const audio = audioRef.current;
     cancelActivePlayback();
-    if (audio) {
+    if (audio && !finalSegmentEndedRef.current) {
       const startMs = !mediaIsChapter ? 0 : currentSegment?.start_ms ?? elapsedBeforeCurrent;
       persistProgress(
         activeParagraph,
@@ -1255,8 +1365,9 @@ export function StoryListeningExperience({
       playAudio(audio, source, true);
       return;
     }
-    // Metadata restores the pending position; canplay starts playback.
+    // Keep the user gesture for a reload when the saved position is not buffered.
     audio.load();
+    playAudio(audio, source, true);
   };
 
   const statusLabel =
@@ -1277,70 +1388,16 @@ export function StoryListeningExperience({
   return (
     <section
       data-testid="story-listening-experience"
-      className={cn(
-        "relative -mx-4 overflow-hidden border-y border-[var(--border-default)] bg-[var(--surface-reading)] px-4 sm:-mx-8 sm:px-8",
-        historyNavigation
-          ? "min-h-0 py-6 sm:py-8"
-          : "min-h-[calc(100svh-9rem)] py-8",
-      )}
+      className="story-reader"
     >
-      <div className="mx-auto flex w-full max-w-3xl flex-col items-center">
-        {historyNavigation ? (
-          <header className="w-full max-w-2xl border-b border-[var(--border-default)] pb-6 text-center">
-            <div className="flex items-center justify-between gap-4">
-              <div className="h-px flex-1 bg-[var(--border-default)]" aria-hidden="true" />
-              <p className="text-xs tracking-[0.24em] text-[var(--text-secondary)]">
-                历史回顾 · 只读
-              </p>
-              <div className="h-px flex-1 bg-[var(--border-default)]" aria-hidden="true" />
-            </div>
-            <h1 className="mt-5 font-serif text-2xl font-semibold tracking-[0.08em] text-[var(--text-primary)] sm:text-3xl">
-              {formatStoryDate(historyNavigation.storyDate) ?? `第 ${historyNavigation.currentIndex + 1} 章`}
-            </h1>
-            <div className="mt-3 flex items-center justify-center gap-3 text-xs text-[var(--text-secondary)]">
-              <span>第 {historyNavigation.currentIndex + 1} 章 / 共 {historyNavigation.total} 章</span>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                className="underline decoration-[var(--border-strong)] underline-offset-4 transition-colors hover:text-[var(--text-primary)]"
-                onClick={historyNavigation.onBackToCurrent}
-              >
-                返回当前
-              </button>
-            </div>
-          </header>
-        ) : (
-          <header className="w-full text-center">
-            <h1 className="font-serif text-3xl font-semibold tracking-[0.12em] text-[var(--text-primary)] sm:text-4xl">
-              听故事
-            </h1>
-          </header>
-        )}
-
-        <div
-          className={cn(
-            "relative grid place-items-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-canvas)]",
-            historyNavigation
-              ? "my-6 h-40 w-40 sm:h-44 sm:w-44"
-              : "my-9 h-56 w-56 sm:h-64 sm:w-64",
-          )}
-          style={{
-            background: `conic-gradient(var(--text-primary) ${Math.round(progressRatio * 360)}deg, var(--surface-canvas) 0deg)`,
-            padding: "1px",
-          }}
-          aria-hidden="true"
-        >
-          <div className="grid h-full w-full place-items-center rounded-full bg-[var(--surface-canvas)]">
-            <div className="text-center">
-              <Volume2 className="mx-auto h-7 w-7 text-[var(--text-secondary)]" />
-              <p className="mt-4 font-serif text-xl text-[var(--text-primary)]">
-                第 {activeParagraph + 1} 段
-              </p>
-              <p className="mt-2 text-xs text-[var(--text-secondary)]">{statusLabel}</p>
-            </div>
+      <div>
+        {historyNavigation && (
+          <div className="reader-history">
+            <span>历史回顾 · 只读</span>
+            <span>第 {historyNavigation.currentIndex + 1} 章 / 共 {historyNavigation.total} 章</span>
+            <Button variant="quiet" size="touch" onClick={historyNavigation.onBackToCurrent}>返回当前</Button>
           </div>
-        </div>
-
+        )}
         {activeAudioSource ? (
           <audio
             key={activeAudioSource}
@@ -1348,9 +1405,7 @@ export function StoryListeningExperience({
               audioRef.current = node;
             }}
             src={activeAudioSource}
-            // Defer full buffering to playback. Mobile WebKit can reject
-            // eager media loads before it reads the source metadata.
-            preload="metadata"
+            preload="auto"
             aria-hidden="true"
             data-active="true"
             onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget, activeAudioSource)}
@@ -1364,140 +1419,90 @@ export function StoryListeningExperience({
           />
         ) : null}
 
-        <div className="w-full max-w-xl">
-          <label className="sr-only" htmlFor="chapter-progress">朗读进度</label>
-          <input
-            id="chapter-progress"
-            type="range"
-            min={0}
-            max={Math.max(1, totalDurationMs)}
-            value={chapterPositionMs}
-            onChange={handleSeek}
-            className="h-1 w-full accent-[var(--text-primary)]"
-          />
-          <div
-            role="group"
-            aria-label="朗读控制"
-            className="mt-5 grid grid-cols-[1fr_auto_1fr] items-center gap-4"
-          >
-            <Button
-              type="button"
-              variant="quiet"
-              size="icon-touch"
-              className="justify-self-end"
-              onClick={handleRestart}
-              aria-label="从头朗读"
-            >
-              <RotateCcw className="h-4 w-4" />
-            </Button>
-            <Button
-              type="button"
-              variant="narrative"
-              size="icon-touch"
-              className="h-16 w-16 rounded-full"
+        <div className="reader-transport">
+          <div role="group" aria-label="朗读控制" className="reader-player">
+            <Button type="button" variant="default" size="icon-touch" className="reader-play"
               disabled={status === "preparing" || (!currentSegment?.audio_url && !browserFallback)}
-              onClick={handlePrimaryAction}
-              aria-label={status === "playing" ? "暂停朗读" : "播放朗读"}
-            >
-              {status === "preparing" ? (
-                <Loader2 className="h-6 w-6 animate-spin" />
-              ) : status === "playing" ? (
-                <Pause className="h-6 w-6" />
-              ) : (
-                <Play className="ml-0.5 h-6 w-6" />
-              )}
+              onClick={handlePrimaryAction} aria-label={status === "playing" ? "暂停朗读" : "播放朗读"}>
+              {status === "preparing" ? <Loader2 className="animate-spin motion-reduce:animate-none" /> :
+                status === "playing" ? <Pause /> : <Play />}
             </Button>
-            <span aria-hidden="true" />
-          </div>
-
-          <Button
-            type="button"
-            variant="narrative"
-            size="touch"
-            className="mt-7 min-h-16 w-full justify-between rounded-md bg-[var(--surface-raised)] px-4 py-3 text-left shadow-sm hover:bg-[var(--surface-overlay)]"
-            aria-label={transcriptOpen ? "收起故事正文" : "查看故事正文"}
-            aria-expanded={transcriptOpen}
-            aria-controls="story-transcript-content"
-            aria-describedby="story-transcript-hint"
-            onClick={() => setTranscriptOpen((open) => !open)}
-          >
-            <span className="flex min-w-0 items-center gap-3">
-              <BookOpenText className="h-5 w-5 text-[var(--text-primary)]" />
-              <span className="min-w-0 whitespace-normal">
-                <span className="block text-base font-medium text-[var(--text-primary)]">
-                  {transcriptOpen ? "收起故事正文" : "查看故事正文"}
+            <div className="reader-timeline">
+              <div className="reader-meta">
+                <div className="reader-caption">
+                  <span className="reader-state">
+                    {status === "playing" && <span aria-hidden="true" className="reader-wave"><i /><i /><i /><i /></span>}
+                    <span>{statusLabel}</span>
+                  </span>
+                  <span>第 {activeParagraph + 1} 段</span>
+                </div>
+                <span className="reader-clock">
+                  <span>{clockTime(chapterPositionMs)}</span> / {totalDurationMs ? clockTime(totalDurationMs) : "—"}
                 </span>
-                <span
-                  id="story-transcript-hint"
-                  className="mt-1 block text-xs font-normal leading-5 text-[var(--text-secondary)]"
-                >
-                  {transcriptOpen
-                    ? "返回专注聆听"
-                    : "展开阅读，也可从任意段落开始朗读"}
+              </div>
+              <div className="reader-seek">
+                <input type="range" aria-label="朗读进度" min={0} max={Math.max(1, totalDurationMs)}
+                  value={chapterPositionMs} disabled={totalDurationMs <= 0}
+                  onChange={(event) => handleSeek(event.currentTarget.valueAsNumber)}
+                  onKeyDown={(event) => {
+                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                    event.preventDefault();
+                    const delta = event.key === "ArrowRight" ? 5000 : -5000;
+                    handleSeek(Math.max(0, Math.min(totalDurationMs, chapterPositionMs + delta)));
+                  }}
+                  aria-valuetext={clockTime(chapterPositionMs)} />
+                <span className="reader-track" aria-hidden="true">
+                  <span style={{ width: totalDurationMs ? `${100 * chapterPositionMs / totalDurationMs}%` : "0%" }} />
                 </span>
-              </span>
-            </span>
-            {transcriptOpen ? (
-              <ChevronUp className="h-5 w-5 text-[var(--text-secondary)]" />
-            ) : (
-              <ChevronDown className="h-5 w-5 text-[var(--text-secondary)]" />
-            )}
-          </Button>
-
-          <section
-            id="story-transcript-content"
-            className="mt-6 w-full border-t border-[var(--border-default)] pt-7"
-            aria-label="故事正文"
-            hidden={!transcriptOpen}
-          >
-            <h2 className="mb-5 font-serif text-lg text-[var(--text-primary)]">
-              故事正文
-            </h2>
-            <div className="space-y-1">
-              {paragraphs.map((paragraph, index) => (
-                <button
-                  key={`${index}-${paragraph.slice(0, 18)}`}
-                  type="button"
-                  aria-label={`从第 ${index + 1} 段开始朗读`}
-                  aria-current={index === activeParagraph ? "true" : undefined}
-                  onClick={() => chooseParagraph(index)}
-                  className={cn(
-                    "w-full border-l-2 px-4 py-4 text-left font-serif text-base leading-8 transition-colors",
-                    index === activeParagraph
-                      ? "border-[var(--text-primary)] bg-[var(--surface-raised)] text-[var(--text-primary)]"
-                      : "border-transparent text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]",
-                  )}
-                >
-                  {paragraph}
-                </button>
-              ))}
+              </div>
             </div>
-          </section>
-
-          <VoicePicker
-            voices={voiceCatalog}
-            selectedVoiceId={selectedVoice}
-            previewingVoice={previewingVoice}
-            onSelectVoice={handleVoiceSelect}
-            onPreviewVoice={(voiceId) => void previewVoice(voiceId)}
-          />
-
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <label className="text-xs text-[var(--text-secondary)]">
-              语速
-              <select value={speed} onChange={handleSpeedChange} className="mt-1 block w-full bg-transparent py-2 text-sm text-[var(--text-primary)]">
-                {SPEEDS.map((value) => <option key={value} value={value}>{value}×</option>)}
-              </select>
-            </label>
-            <BinarySettingRow
-              className="col-span-2"
-              label="下一章自动播放"
-              description="章节结束后继续朗读"
-              checked={autoRead}
-              onChange={handleAutoReadChange}
-            />
+            <div className="reader-actions">
+              <label className="reader-speed" title="语速">
+                <span className="sr-only">语速</span>
+                <select value={speed} onChange={handleSpeedChange}>
+                  {SPEEDS.map((value) => <option key={value} value={value}>{value}×</option>)}
+                </select>
+              </label>
+              <Button type="button" variant="quiet" size="touch" className="reader-restart px-1 text-xs"
+                onClick={handleRestart} aria-label="从头朗读" title="从头朗读">
+                <RotateCcw /><span>从头朗读</span>
+              </Button>
+              <Sheet open={settingsOpen} onOpenChange={open => { setSettingsOpen(open); if (!open) stopPreview(); }}>
+                <SheetTrigger asChild>
+                  <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
+                    aria-label="朗读设置" title="朗读设置">
+                    <SlidersHorizontal /><span>朗读设置</span>
+                  </Button>
+                </SheetTrigger>
+                <SheetContent side="bottom" showCloseButton={false} overlayClassName="z-[60]"
+                  className="settings-sheet z-[61] gap-0 overflow-y-auto border-0 bg-[var(--surface-reading)] px-6 [--settings-width:32rem] sm:px-8">
+                  <div className="mb-5 mt-3 flex items-center justify-between">
+                    <SheetTitle className="font-serif text-2xl font-medium">朗读设置</SheetTitle>
+                    <SheetClose asChild>
+                      <Button variant="quiet" size="icon-touch" aria-label="关闭朗读设置"><X /></Button>
+                    </SheetClose>
+                  </div>
+                  <SheetDescription className="sr-only">调整本故事的旁白、语速和自动播放。</SheetDescription>
+                  {castError && <p role="alert" className="mb-2 text-sm">{castError}</p>}
+                  {reloadRequired && <Button type="button" variant="quiet" onClick={reloadSettings}>重新读取朗读设置</Button>}
+                  {cast && castGame === context.game_id && (
+                    <StoryCastSettings key={cast.revision} cast={cast} voices={voiceCatalog} saving={savingCast}
+                      previewing={previewingVoice} onChange={changeCast} onPreview={previewVoice} />
+                  )}
+                  <VoicePicker narrator={cast?.enabled} voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
+                    onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
+                  <label className="mt-3 flex min-h-12 items-center justify-between text-sm">
+                    语速
+                    <select aria-label="语速" value={speed} onChange={handleSpeedChange} className="min-h-11 bg-transparent">
+                      {SPEEDS.map(value => <option key={value} value={value}>{value}×</option>)}
+                    </select>
+                  </label>
+                  <BinarySettingRow label="下一章自动播放" description="打开或刷新故事时自动朗读，回顾时连续播放"
+                    checked={autoRead} onChange={handleAutoReadChange} />
+                </SheetContent>
+              </Sheet>
+            </div>
           </div>
-
           {errorMessage ? (
             <p role="status" className={cn("mt-4 text-center text-sm", status === "failed" ? "text-[var(--danger-foreground)]" : "text-[var(--text-secondary)]")}>{errorMessage}</p>
           ) : null}
@@ -1513,7 +1518,11 @@ export function StoryListeningExperience({
               } else restoreProvider(activeParagraphRef.current);
             }}>恢复原音色</Button>
           ) : null}
-          {networkRetryVisible ? (
+          {reloadRequired ? (
+            <Button type="button" variant="narrative" size="touch" className="mx-auto mt-4 flex" onClick={reloadSettings}>
+              重新读取朗读设置
+            </Button>
+          ) : networkRetryVisible ? (
             <Button
               type="button"
               variant="narrative"
@@ -1536,11 +1545,55 @@ export function StoryListeningExperience({
           ) : null}
         </div>
 
-        {media ? <div className="mt-8 w-full">{media}</div> : null}
+        <div className="reader-cover">
+          {media}
+          <header className="reader-heading">
+            <h1>{!historyNavigation && context.day_index != null && <span className="sr-only">听故事 · </span>}{historyNavigation
+              ? formatStoryDate(historyNavigation.storyDate) ?? `第 ${historyNavigation.currentIndex + 1} 章`
+              : context.day_index != null ? `第 ${context.day_index + 1} 天` : "听故事"}</h1>
+            {!historyNavigation && context.story_date && <p>{formatStoryDate(context.story_date)}</p>}
+          </header>
+        </div>
+        <div className="flex flex-wrap items-center justify-between">
+          <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
+            aria-expanded={transcriptOpen} aria-controls={transcriptId} onClick={() => setTranscriptOpen(!transcriptOpen)}>
+            <BookOpenText aria-hidden="true" />{transcriptOpen ? "收起故事正文" : "查看故事正文"}
+          </Button>
+          {hasChoices && (
+            <Sheet open={choiceSheet === "open" && !settingsOpen}
+              onOpenChange={(open) => setChoiceSheet(open ? "open" : "dismissed")}>
+              <SheetTrigger asChild>
+                <Button type="button" variant="quiet" size="touch" className="px-1 text-xs">
+                  查看选项<ChevronRight aria-hidden="true" />
+                </Button>
+              </SheetTrigger>
+              <SheetContent side="bottom" showCloseButton={false}
+                overlayClassName="z-[80] motion-reduce:animate-none"
+                className="settings-sheet z-[81] gap-0 border-0 bg-[var(--surface-reading)] px-5 [--settings-width:36rem] motion-reduce:animate-none sm:px-8">
+                <div className="my-2 flex shrink-0 items-center justify-between">
+                  <SheetTitle className="font-serif text-2xl font-medium">你的选择</SheetTitle>
+                  <SheetClose asChild>
+                    <Button variant="quiet" size="icon-touch" aria-label="关闭选项"><X /></Button>
+                  </SheetClose>
+                </div>
+                <SheetDescription className="sr-only">选择接下来的行动，或关闭选项回看正文。</SheetDescription>
+                <OptionCards options={options} onSelect={handleChoice} allowCustomChoice={false}
+                  showHeading={false} className="min-h-0 overflow-y-auto overscroll-contain p-1" />
+              </SheetContent>
+            </Sheet>
+          )}
+        </div>
+        <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
+          open={transcriptOpen} onListen={chooseParagraph}
+          onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
 
-        {options.length > 0 ? (
-          <section className="sticky bottom-0 z-20 mt-10 w-full max-w-2xl border-t border-[var(--border-strong)] bg-[var(--surface-reading)]/95 pb-[calc(1rem+var(--safe-area-inset-bottom))] pt-5 backdrop-blur">
+        {hasChoices ? (
+          <section aria-label="故事选择" className={cn(
+            "reader-choices mt-5 border-t border-[var(--border-default)] pt-5 pb-[var(--safe-area-inset-bottom)]",
+            choiceSheet === "open" && "invisible",
+          )}>
             <OptionCards
+              readingLayout
               options={options}
               onSelect={handleChoice}
               allowCustomChoice={false}

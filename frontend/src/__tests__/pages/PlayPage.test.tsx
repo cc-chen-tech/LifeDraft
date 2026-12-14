@@ -6,6 +6,8 @@ import { webcrypto } from 'node:crypto';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import PlayPage from '@/app/play/page';
+import { useImageStore } from '@/stores/useImageStore';
+import { useSceneImageStore } from '@/stores/useSceneImageStore';
 import { useGameStore } from '@/stores/useGameStore';
 import { useUIStore } from '@/stores/useUIStore';
 import { jsonResponse } from '@/__tests__/helpers/fetch';
@@ -172,7 +174,7 @@ describe('PlayPage', () => {
 
       render(<PlayPage />);
 
-      expect(await screen.findByRole('heading', { name: '听故事' })).toBeInTheDocument();
+      expect(await screen.findByRole('heading', { name: /听故事/ })).toBeInTheDocument();
       expect(screen.getAllByText('公元 2026 年 8 月 15 日 · 第 8 天 · 28 岁')).toHaveLength(1);
       expect(screen.queryByText(/第1周|周一|第1轮\/3|共 365 天/)).not.toBeInTheDocument();
       expect(screen.queryByText('story101 · 人生草稿本')).not.toBeInTheDocument();
@@ -253,6 +255,8 @@ describe('PlayPage', () => {
 
       render(<PlayPage />);
 
+      expect(screen.getByTestId('play-hydration-shell')).toHaveTextContent('正在打开这一页');
+      expect(screen.getByText('加载太慢？重新打开')).toHaveAttribute('href', '');
       expect(screen.getByTestId('play-hydration-shell')).toHaveAttribute('aria-busy', 'true');
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
       expect(screen.queryByTestId('narrative-loading-screen')).not.toBeInTheDocument();
@@ -277,6 +281,17 @@ describe('PlayPage', () => {
       expect(screen.getAllByRole('status')).toHaveLength(1);
       expect(screen.getByRole('status')).toHaveTextContent('正在打开这一页');
       expect(document.querySelector('.animate-spin')).not.toBeInTheDocument();
+    });
+
+    it.each([null, 42])('offers safe recovery before gameplay for game %s', (gameId) => {
+      const originalHook = jest.requireMock('@/hooks/usePlayGame');
+      const retryRestore = jest.fn();
+      originalHook.usePlayGame = () => ({ ...mockUsePlayGame, gameId, restoreFailed: true, retryRestore });
+      render(<PlayPage />);
+      expect(screen.getByRole('alert')).toHaveTextContent('暂时无法读取故事进度');
+      fireEvent.click(screen.getByRole('button', { name: '重新连接' }));
+      expect(retryRestore).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('button', { name: '返回首页' })).toBeVisible();
     });
 
     it('keeps the no-game recovery action at a named 44px touch target', () => {
@@ -1620,6 +1635,22 @@ describe('PlayPage', () => {
       fireEvent.click(screen.getByText('刷新'));
 
       expect(mockFetch).toHaveBeenCalledWith(3, 'result', { retry: true });
+    });
+
+    it('only shows the review notice for the rejected portrait', () => {
+      const originalHook = jest.requireMock('@/hooks/usePlayGame');
+      originalHook.usePlayGame = () => ({ ...mockUsePlayGame, currentRound: 2 });
+      useImageStore.setState({ selectedImageId: 11 });
+      useSceneImageStore.setState({
+        reviewFailures: { '123-2-5-event': { referenceId: 11, message: '请更换参考图' } },
+      });
+      const view = render(<PlayPage />);
+      expect(screen.getByText('请更换参考图')).toBeVisible();
+      act(() => useImageStore.setState({ selectedImageId: 22 }));
+      expect(screen.queryByText('请更换参考图')).toBeNull();
+      view.unmount();
+      useImageStore.setState({ selectedImageId: null });
+      useSceneImageStore.setState({ reviewFailures: {} });
     });
 
     it('shows a scene provider failure and retries only from the explicit button', () => {

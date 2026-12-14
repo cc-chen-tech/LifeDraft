@@ -325,7 +325,8 @@ def apply_world_projection_patch(
     option_patch = WorldPatch.model_validate(raw_option_patch)
 
     previous = _sanitize_materialized_world(layer["world"])
-    adapter = _ProjectionStateAdapter(previous, int(getattr(state, "week", 0)))
+    # A delayed projection belongs to its source day, not the day it was applied.
+    adapter = _ProjectionStateAdapter(previous, source["day_index"] // 7)
     _apply_patch(adapter, story_patch)
     _apply_patch(adapter, option_patch)
     candidate_world = _sanitize_materialized_world(adapter.materialized_world())

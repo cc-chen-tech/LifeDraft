@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
 from config.settings import settings
+from src.ai.daily_scene import pending_causes
 from src.ai.generator import EventGenerator
 from src.ai.harness.quality_level import QualityLevel
 from src.ai.models import EventOption, GameEvent
@@ -426,25 +427,42 @@ class GameLoop(RoundSystemMixin):
         state = self.player_state
         if state is None:
             return
-        record = next(
-            (
-                item
-                for item in state.day_history
-                if isinstance(item, dict) and item.get("event_id") == event_id
-            ),
-            None,
-        )
+        # Daily settlements replace history entries while the model calls run.
+        # Hold the settlement lock only while applying results, never during model I/O.
+        lock = getattr(self, "_daily_mutation_lock", None) or RLock()
+
+        def find_record() -> Optional[dict[str, Any]]:
+            if self.player_state is not state:
+                return None
+            return next(
+                (
+                    item
+                    for item in state.day_history
+                    if isinstance(item, dict) and item.get("event_id") == event_id
+                ),
+                None,
+            )
+
+        with lock:
+            record = find_record()
+            threads = NarrativeManager.daily_storyline_snapshot(state)
         if record is None or record.get("postprocessing_status") == "complete":
             return
         try:
             story = str(record.get("event_description") or "")
             choice = str(record.get("choice") or "")
+            day_index = record.get("day_index", 0)
+            causes = pending_causes([
+                day for day in state.day_history
+                if isinstance(day, dict) and day.get("day_index", 0) < day_index
+            ])
             with ThreadPoolExecutor(max_workers=3) as executor:
                 narrative_future = executor.submit(
                     self.story_service.compress_narrative,
                     story,
                     choice,
-                    state.pending_storylines,
+                    threads,
+                    **({"pending_causes": causes} if causes else {}),
                 )
                 world_future = executor.submit(
                     self.story_service.extract_world_updates,
@@ -460,63 +478,79 @@ class GameLoop(RoundSystemMixin):
                 narrative = narrative_future.result()
                 world = world_future.result()
                 entities = entities_future.result()
-            NarrativeManager.process_storyline_updates(
-                state, narrative.get("storyline_updates", [])
-            )
-            NarrativeManager.process_fact_updates(state, world.get("fact_updates", []))
-            NarrativeManager.process_foreshadowing_seeds(
-                state, world.get("foreshadowing_seeds", [])
-            )
-            NarrativeManager.process_habit_updates(
-                state, world.get("habit_updates", [])
-            )
-            WorldModelUpdater.process_location_updates(
-                state, world.get("location_updates", [])
-            )
-            WorldModelUpdater.process_career_updates(
-                state, world.get("career_updates", [])
-            )
-            WorldModelUpdater.process_commitment_updates(
-                state, world.get("commitment_updates", [])
-            )
-            WorldModelUpdater.process_causal_updates(
-                state, world.get("causal_updates", [])
-            )
-            from src.services.entity_recognition_materializer import (
-                materialize_recognized_entities,
-            )
+            with lock:
+                record = find_record()
+                if record is None or record.get("postprocessing_status") == "complete":
+                    return
+                NarrativeManager.process_storyline_updates(
+                    state, narrative.get("storyline_updates", []), day_index=record.get("day_index")
+                )
+                NarrativeManager.process_fact_updates(state, world.get("fact_updates", []))
+                NarrativeManager.process_foreshadowing_seeds(
+                    state, world.get("foreshadowing_seeds", []), day_index=record.get("day_index")
+                )
+                NarrativeManager.process_habit_updates(
+                    state, world.get("habit_updates", [])
+                )
+                WorldModelUpdater.process_location_updates(
+                    state, world.get("location_updates", [])
+                )
+                WorldModelUpdater.process_career_updates(
+                    state, world.get("career_updates", [])
+                )
+                WorldModelUpdater.process_commitment_updates(
+                    state, world.get("commitment_updates", [])
+                )
+                WorldModelUpdater.process_causal_updates(
+                    state, world.get("causal_updates", [])
+                )
+                from src.services.entity_recognition_materializer import (
+                    materialize_recognized_entities,
+                )
 
-            entities_materialized = materialize_recognized_entities(
-                state,
-                entities,
-                source_event_id=event_id,
-            )
-            record["summary"] = narrative.get("summary", "")
-            record["postprocessing"] = {
-                "narrative": narrative,
-                "world": world,
-                "entities": entities,
-                "entities_materialized": entities_materialized,
-            }
+                entities_materialized = materialize_recognized_entities(
+                    state,
+                    entities,
+                    source_event_id=event_id,
+                )
+                record["summary"] = narrative.get("summary", "")
+                record["postprocessing"] = {
+                    "narrative": narrative,
+                    "world": world,
+                    "entities": entities,
+                    "entities_materialized": entities_materialized,
+                }
             self._generate_daily_milestone_summaries(record)
-            record["postprocessing_status"] = "complete"
-            record.pop("postprocessing_error", None)
         except Exception as exc:
-            record["postprocessing_status"] = "failed"
-            record["postprocessing_error"] = str(exc)
+            with lock:
+                record = find_record()
+                if record is None:
+                    return
+                record["postprocessing_status"] = "failed"
+                record["postprocessing_error"] = str(exc)
             logger.warning("Daily post-processing failed for %s: %s", event_id, exc)
-        finally:
-            persisted = self._persist_daily_postprocess_state()
-            if not persisted and record.get("postprocessing_status") == "complete":
+        else:
+            with lock:
+                record = find_record()
+                if record is None:
+                    return
+                record["postprocessing_status"] = "complete"
+                record.pop("postprocessing_error", None)
+
+        if not self._persist_daily_postprocess_state():
+            with lock:
+                record = find_record()
+                if record is None or record.get("postprocessing_status") != "complete":
+                    return
                 record["postprocessing_status"] = "failed"
                 record["postprocessing_error"] = (
                     "daily post-processing persistence was not confirmed"
                 )
-                if not self._persist_daily_postprocess_state():
-                    logger.warning(
-                        "Daily post-processing failure state was not persisted for %s",
-                        event_id,
-                    )
+            if not self._persist_daily_postprocess_state():
+                logger.warning(
+                    "Daily post-processing failure state was not persisted for %s",
+                    event_id,
+                )
 
     def _persist_daily_postprocess_state(self) -> bool:
         """Persist enrichment state and require an explicit success result."""

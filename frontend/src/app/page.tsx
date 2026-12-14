@@ -53,13 +53,8 @@ export default function WelcomePage() {
   // 页面加载时检查 session（从 Cookie 恢复登录状态）
   useEffect(() => {
     if (!hydrated) return;
-    if (isAuthenticated) {
-      // 已经登录（可能是 store hydration 恢复），调用 fetchMe 验证 session 有效性
-      Promise.resolve(fetchMe?.()).finally(() => setAuthChecked(true));
-    } else {
-      // 未登录，尝试从 cookie 恢复
-      Promise.resolve(fetchMe?.()).catch(() => {}).finally(() => setAuthChecked(true));
-    }
+    // Verify the cookie once, regardless of the locally cached sign-in hint.
+    Promise.resolve(fetchMe?.()).catch(() => {}).finally(() => setAuthChecked(true));
   }, [hydrated, fetchMe]);
 
   // Whether there's an active game to continue
@@ -145,11 +140,8 @@ export default function WelcomePage() {
         </p>
       </header>
 
-      <Surface variant="reading" className="w-full p-4 sm:p-6">
+      <Surface variant="reading" className="w-full border-0 p-4 sm:p-6">
         <div className="grid gap-3">
-          <Button variant="narrative" size="touch" className="w-full text-base" asChild>
-            <Link href="/plaza"><BookOpen className="size-5" /> 浏览故事广场</Link>
-          </Button>
           {hasActiveGame && (
             <Button
               size="touch"
@@ -186,11 +178,14 @@ export default function WelcomePage() {
             )}
           </Button>
 
-          <div className="grid gap-3 border-t border-[var(--border-default)] pt-3 sm:grid-cols-2">
+          <div className="mt-2 grid gap-1 sm:grid-cols-3">
+            <Button variant="quiet" size="touch" className="w-full justify-start sm:justify-center" asChild>
+              <Link href="/plaza" prefetch={false}><BookOpen className="size-4" /> 浏览故事广场</Link>
+            </Button>
             <Button
-              variant="narrative"
+              variant="quiet"
               size="touch"
-              className="w-full text-base"
+              className="w-full justify-start sm:justify-center"
               onClick={() => {
                 if (!isAuthenticated) {
                   setAuthMode("login");
@@ -204,9 +199,9 @@ export default function WelcomePage() {
             </Button>
 
             <Button
-              variant="narrative"
+              variant="quiet"
               size="touch"
-              className="w-full text-base"
+              className="w-full justify-start sm:justify-center"
               onClick={() => {
                 if (!isAuthenticated) {
                   setAuthMode("login");

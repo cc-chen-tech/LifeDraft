@@ -23,7 +23,7 @@ export function BinarySettingRow({
     <label
       data-state={checked ? "on" : "off"}
       className={cn(
-        "flex min-h-[4.5rem] cursor-pointer items-center justify-between gap-4 border-y border-[var(--border-default)] px-3 py-2 text-sm",
+        "flex min-h-[4.5rem] cursor-pointer items-center justify-between gap-4 px-0 py-2 text-sm",
         "transition-colors hover:bg-[var(--surface-subtle)]",
         "has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--ring)]",
         className,
@@ -51,26 +51,11 @@ export function BinarySettingRow({
 
       <span
         aria-hidden="true"
-        className="grid min-h-9 shrink-0 grid-cols-2 overflow-hidden rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface-canvas)]"
+        className={cn("relative h-6 w-11 shrink-0 rounded-full transition-colors motion-reduce:transition-none",
+          checked ? "bg-[var(--success-foreground)]" : "bg-[var(--border-strong)]")}
       >
-        <span
-          className={cn(
-            "grid min-w-10 place-items-center px-2 text-xs text-[var(--text-secondary)] transition-colors",
-            !checked &&
-              "bg-[var(--text-primary)] font-semibold text-[var(--surface-canvas)]",
-          )}
-        >
-          关
-        </span>
-        <span
-          className={cn(
-            "grid min-w-10 place-items-center border-l border-[var(--border-default)] px-2 text-xs text-[var(--text-secondary)] transition-colors",
-            checked &&
-              "bg-[var(--text-primary)] font-semibold text-[var(--surface-canvas)]",
-          )}
-        >
-          开
-        </span>
+        <span className={cn("absolute left-1 top-1 size-4 rounded-full bg-[var(--surface-canvas)] transition-transform motion-reduce:transition-none",
+          checked && "translate-x-5")} />
       </span>
     </label>
   );

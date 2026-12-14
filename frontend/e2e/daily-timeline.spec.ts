@@ -22,6 +22,9 @@ function createPlayableWav(): Buffer {
 }
 
 async function stubHighQualityNarration(page: Page): Promise<void> {
+  await page.route('**/api/voice-reading/cast/*', route => route.fulfill({
+    json: { enabled: false, revision: 0, actors: [] },
+  }));
   await page.route('**/api/voice-reading/settings', (route) =>
     route.fulfill({
       status: 200,
@@ -66,6 +69,9 @@ async function stubHighQualityNarration(page: Page): Promise<void> {
 
 test('daily choice settles once and automatically opens the next calendar day', async ({ page }) => {
   const gameId = 880001;
+  await page.route(`**/api/story-video/${gameId}`, (route) =>
+    route.fulfill({ json: { member: false, enabled: false } }),
+  );
   const playableAudio = createPlayableWav();
   let dayIndex = 0;
   let currentEvent: Record<string, unknown> | null = {
@@ -75,7 +81,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
     event_description: '林舟把追索失落往事的愿望，压进无名信带来的迟疑里。\n\n雨后的书铺里，他发现了一封没有署名的信，窗外的雨声渐渐停了。',
     options: [
       { text: '拆开信封', effects: { knowledge: 2 } },
-      { text: '先询问掌柜', effects: { mood: 1 } },
+      { text: '先询问掌柜', likely_choice: true, effects: { mood: 1 } },
     ],
   };
   let choiceCalls = 0;
@@ -193,6 +199,9 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await page.route(`**/api/images/scene/${gameId}/**`, (route) =>
     route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ detail: 'fixture' }) }),
   );
+  await page.route('**/api/voice-reading/cast/*', route => route.fulfill({
+    json: { enabled: false, revision: 0, actors: [] },
+  }));
   await page.route('**/api/voice-reading/settings', (route) =>
     route.fulfill({
       status: 200,
@@ -211,7 +220,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   );
   await page.route('**/api/voice-reading/progress**', async (route) => {
     if (route.request().method() === 'GET') {
-      await route.fulfill({ status: 404, contentType: 'application/json', body: '{}' });
+      await route.fulfill({ json: { paragraph_index: 0, position_ms: 0, completed: false } });
       return;
     }
     await route.fulfill({
@@ -265,53 +274,49 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect.poll(() => narrationCalls).toBe(1);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __storyAudioEvents: { play: number } }).__storyAudioEvents.play)).toBeGreaterThan(0);
 
-  const transcriptAction = page.getByRole('button', { name: '查看故事正文' }).first();
-  await expect(transcriptAction).toBeVisible();
-  await expect(transcriptAction).toHaveAttribute('aria-expanded', 'false');
-  await expect(transcriptAction.getByText('展开阅读，也可从任意段落开始朗读')).toBeVisible();
-  // Take the pre-toggle snapshot after fonts and Playwright's actionability
-  // scroll settle. Compare to the frame the user actually clicks.
-  await page.evaluate(() => document.fonts.ready.then(() => undefined));
-  await transcriptAction.evaluate((element) => element.scrollIntoView({ block: 'center' }));
-  await transcriptAction.click({ trial: true });
-  const transcriptActionMetrics = await transcriptAction.evaluate((element) => {
-    const bounds = element.getBoundingClientRect();
-    return {
-      documentY: bounds.top + window.scrollY,
-      height: bounds.height,
-      width: bounds.width,
-      containerWidth: element.parentElement?.getBoundingClientRect().width ?? 0,
-      scrollY: window.scrollY,
-    };
-  });
-  expect(transcriptActionMetrics.height).toBeGreaterThanOrEqual(64);
-  expect(transcriptActionMetrics.width).toBeGreaterThanOrEqual(transcriptActionMetrics.containerWidth - 1);
-  await transcriptAction.click();
-  const collapseAction = page.getByRole('button', { name: '收起故事正文' }).first();
-  await expect(collapseAction).toBeVisible();
-  await expect(collapseAction).toHaveAttribute('aria-expanded', 'true');
-  await expect(collapseAction.getByText('返回专注聆听')).toBeVisible();
-  await expect(page.getByRole('button', { name: '收起正文', exact: true })).toHaveCount(0);
-  expect(await page.evaluate(() => window.scrollY)).toBeCloseTo(transcriptActionMetrics.scrollY, 0);
-  expect(
-    await collapseAction.evaluate((element) => element.nextElementSibling?.id),
-  ).toBe('story-transcript-content');
-  const collapseActionMetrics = await collapseAction.evaluate((element) => {
-    const bounds = element.getBoundingClientRect();
-    return {
-      documentY: bounds.top + window.scrollY,
-      height: bounds.height,
-      width: bounds.width,
-    };
-  });
-  expect(collapseActionMetrics.documentY).toBeCloseTo(transcriptActionMetrics.documentY, 0);
-  expect(collapseActionMetrics.width).toBeCloseTo(transcriptActionMetrics.width, 0);
-  expect(collapseActionMetrics.height).toBeCloseTo(transcriptActionMetrics.height, 0);
-  await expect(page.getByText('林舟把追索失落往事的愿望，压进无名信带来的迟疑里。')).toBeVisible();
+  const story = page.getByRole('region', { name: '故事正文' });
+  await expect(story.getByText('林舟把追索失落往事的愿望，压进无名信带来的迟疑里。')).toBeVisible();
+  const settingsTrigger = page.getByRole('button', { name: '朗读设置' });
+  await settingsTrigger.click();
+  const settings = page.getByRole('dialog', { name: '朗读设置' });
+  await expect(settings.getByRole('checkbox', { name: '下一章自动播放' })).toBeChecked();
+  const libraryTrigger = settings.getByRole('button', { name: '查看全部中文音色' });
+  await libraryTrigger.click();
+  const library = page.getByRole('dialog', { name: '全部中文音色' });
+  await expect(library.getByRole('searchbox')).toBeVisible();
+  await library.getByRole('button', { name: '关闭全部中文音色' }).click();
+  await expect(libraryTrigger).toBeFocused();
+  const screenshot = test.info().outputPath('reading-preferences.png');
+  await page.screenshot({ path: screenshot });
+  await test.info().attach('reading-preferences', { path: screenshot, contentType: 'image/png' });
+  await settings.getByRole('button', { name: '关闭朗读设置' }).click();
+  await expect(settingsTrigger).toBeFocused();
+
+  const collapse = page.getByRole('button', { name: '收起故事正文' });
+  const before = await collapse.boundingBox();
+  expect(before!.height).toBeGreaterThanOrEqual(44);
+  await collapse.click();
+  const expand = page.getByRole('button', { name: '查看故事正文' });
+  await expect(expand).toHaveAttribute('aria-expanded', 'false');
+  await expect(story).toHaveCount(0);
+  await expand.click();
+  await expect(collapse).toHaveAttribute('aria-expanded', 'true');
+  await story.getByRole('button', { name: '雨后的书铺里，他发现了一封没有署名的信，窗外的雨声渐渐停了。' }).click();
   await page.getByRole('button', { name: '从第 2 段开始朗读' }).click();
+  const choices = page.getByRole('dialog', { name: '你的选择' });
+  await expect(choices).toHaveCount(0);
+  await page.locator('audio[data-active="true"]').dispatchEvent('ended');
+  await expect(choices.getByRole('button', { name: /拆开信封/ })).toBeInViewport({ ratio: 1 });
+  await expect(choices.getByRole('button', { name: /推荐.*先询问掌柜/ })).toBeInViewport({ ratio: 1 });
+  const choiceScreenshot = test.info().outputPath('chapter-choices.png');
+  await page.screenshot({ path: choiceScreenshot });
+  await test.info().attach('chapter-choices', { path: choiceScreenshot, contentType: 'image/png' });
+  await choices.getByRole('button', { name: '关闭选项' }).click();
+  await expect(choices).toHaveCount(0);
+  await page.getByRole('button', { name: '查看选项' }).click();
   const pausesBeforeChoice = await page.evaluate(() => (window as unknown as { __storyAudioEvents: { pause: number } }).__storyAudioEvents.pause);
   const transitionStartedAt = Date.now();
-  await page.getByRole('button', { name: '拆开信封' }).click();
+  await choices.getByRole('button', { name: /拆开信封/ }).click();
 
   await expect(page.getByText('信封尚未拆尽沉默，时间已携着余韵走向明日。')).toBeVisible();
   await expect(page.getByText('公元 2026 年 8 月 14 日')).toHaveCount(1);
@@ -324,6 +329,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   expect(narrationCalls).toBe(1);
   await expect(page.getByRole('heading', { name: '听故事' })).toBeVisible();
   await expect(page.getByRole('button', { name: '进入仓库' })).toBeVisible();
+  await expect(choices).toHaveCount(0);
   expect(Date.now() - transitionStartedAt).toBeGreaterThanOrEqual(900);
   await expect(page.getByRole('button', { name: /进入周中|进入周末|确认并继续/ })).toHaveCount(0);
   await expect.poll(() => narrationCalls).toBe(2);
@@ -362,7 +368,10 @@ test('migrated save resumes on its mapped calendar date without legacy controls'
       event_id: 'day:9',
       revision: 1,
       story_date: '2026-01-14',
-      event_description: '迁移后的未选择事件仍停留在原周中映射日期。',
+      event_description: [
+        '迁移后的未选择事件仍停留在原周中映射日期。',
+        '他把整捆旧信按日期摊开，逐一辨认信封上褪色的字迹。'.repeat(16),
+      ].join('\n\n'),
       options: [{ text: '查看旧信' }, { text: '暂时收起' }],
     },
     constraint_level: 'expert',
@@ -384,10 +393,17 @@ test('migrated save resumes on its mapped calendar date without legacy controls'
 
   await page.goto(`/play?gameId=${gameId}`);
   await expect(page.getByText('公元 2026 年 1 月 14 日')).toBeVisible();
-  await page.getByRole('button', { name: '查看故事正文' }).first().click();
   await expect(page.getByText('迁移后的未选择事件仍停留在原周中映射日期。')).toBeVisible();
   await expect(page.getByRole('button', { name: '查看旧信' })).toBeVisible();
   await expect(page.getByRole('button', { name: /进入周中|进入周末|确认并继续/ })).toHaveCount(0);
+  const passages = page.getByRole('region', { name: '故事正文' });
+  await passages.focus();
+  await passages.press('End');
+  const choices = page.getByRole('dialog', { name: '你的选择' });
+  await expect(choices.getByRole('button', { name: /查看旧信/ })).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Escape');
+  await expect(choices).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '查看选项' })).toBeFocused();
 });
 
 test('refresh after a saved choice safely retries generation on the advanced day', async ({ page }) => {
@@ -464,7 +480,6 @@ test('refresh after a saved choice safely retries generation on the advanced day
       .getByTestId('daily-transition-layer')
       .getByText('公元 2026 年 8 月 14 日', { exact: true }),
   ).toBeVisible();
-  await page.getByRole('button', { name: '查看故事正文' }).first().click();
   await expect(page.getByText('刷新后，第二天故事在正确日期重新生成。')).toBeVisible();
   await expect(page.getByRole('button', { name: '继续调查' })).toBeVisible();
   expect(generationCalls).toBe(1);
@@ -547,7 +562,6 @@ test('a failed first-day save can retry into a playable story', async ({ page })
   const failure = page.getByRole('alert').filter({ hasText: '故事生成未能完成' });
   await expect(failure).toBeVisible();
   await failure.getByRole('button', { name: '再次生成' }).click();
-  await page.getByRole('button', { name: '查看故事正文' }).first().click();
   const storyRegion = page.getByRole('region', { name: '故事正文' });
   await expect(storyRegion.getByText(
     '林岚想开一间社区书店，却还凑不齐租金。她决定先把账目理清。',

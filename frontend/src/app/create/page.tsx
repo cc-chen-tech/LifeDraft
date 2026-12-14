@@ -237,10 +237,10 @@ export default function CreatePage() {
           detail={`第 ${creationStep + 1} 步，共 ${CREATION_STEPS.length} 步`}
         />
 
-        <Surface variant="reading" className="min-w-0 p-5 sm:p-8">
+        <Surface variant="reading" className="min-w-0 border-0 p-5 sm:p-8">
           <nav
             aria-label="角色创建步骤"
-            className="mb-8 border-b border-[var(--border-default)] pb-5"
+            className="mb-8 pb-2"
           >
             <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               {CREATION_STEPS.map((step, index) => {

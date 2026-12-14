@@ -61,10 +61,9 @@ test.describe("古代背景时代验证器无 false positive", () => {
     expect(state.current_event.event_description.length).toBeGreaterThan(100);
     await expect(page.getByTestId("status-bar")).toContainText("公元 1200 年");
 
-    await listening.getByRole("button", { name: "查看故事正文", exact: true }).click();
     const transcript = listening.getByRole("region", { name: "故事正文", exact: true });
     await expect(transcript).toBeVisible();
-    await expect(transcript.getByRole("button", { name: /^从第 \d+ 段开始朗读$/ }))
+    await expect(transcript.getByRole("button"))
       .toHaveText(state.current_event.event_description.split(/\n\s*\n/)
         .map((text: string) => text.trim()).filter(Boolean));
 

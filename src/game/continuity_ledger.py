@@ -980,6 +980,8 @@ def _story_hash(story_text: str) -> str:
 
 
 def _date_label(date_info: Mapping[str, Any]) -> str:
+    if date_info.get("story_date"):
+        return str(date_info["story_date"])
     year = date_info.get("year", "")
     month = date_info.get("month", "")
     week = date_info.get("week_in_month", "")

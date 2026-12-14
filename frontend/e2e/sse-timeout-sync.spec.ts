@@ -185,12 +185,8 @@ test.describe('SSE Timeout Sync E2E', () => {
     expect(streamCursors[0]).toBeUndefined();
     expect(streamCursors[1]).toBe('-1');
     await expect.poll(() => syncStateRequestCount).toBeGreaterThanOrEqual(2);
-    // The default play surface is listening-first; its transcript is collapsed
-    // until the user opens it. Validate the recovered story through that UI,
-    // not the legacy reading surface that is absent in this mode.
     const experience = page.getByTestId('story-listening-experience');
     await expect(experience).toBeVisible();
-    await experience.getByRole('button', { name: '查看故事正文', exact: true }).click();
     const transcript = experience.getByRole('region', { name: '故事正文', exact: true });
     await expect(transcript).toBeVisible();
     await expect(transcript.getByRole('button')).toHaveText(['测试故事内容']);

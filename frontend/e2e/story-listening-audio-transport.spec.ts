@@ -26,6 +26,7 @@ type AudioFixture = {
 };
 
 type FixtureOptions = {
+  longStory?: boolean;
   failFirstAudioRequest?: boolean;
   progress?: { paragraphIndex: number; positionMs: number };
   stallFirstJobPoll?: boolean;
@@ -79,7 +80,7 @@ function parseRange(range: string | undefined, byteLength: number): { start: num
 
 async function fulfillRangeAudio(route: Route, wav: Buffer, fixture: AudioFixture, shouldFail: boolean): Promise<void> {
   const request = route.request();
-  const range = request.headers().range;
+  const range = (await request.headerValue('range')) ?? undefined;
   const path = new URL(request.url()).pathname;
   fixture.audioRequests.push(path);
   // Browser diagnostic Date.now() and this test-process Date.now() use the
@@ -131,12 +132,11 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     choiceRequests: 0,
     diagnostics: [],
   };
-  observeAudioDiagnostics(page, fixture);
   const wav = createPlayableWav();
   let failNextAudioRequest = options.failFirstAudioRequest === true;
   const story = [
     '第一段：雨后的书铺里，林舟发现了一封没有署名的信。',
-    '第二段：他沿着墨迹留下的线索走向河边仓库。',
+    '第二段：他沿着墨迹留下的线索走向河边仓库。' + (options.longStory ? '雨点落在信封上，字迹渐渐洇开。'.repeat(20) : ''),
     '第三段：晨雾散去时，仓门后传来熟悉的脚步声。',
   ].join('\n\n');
   const timeline = {
@@ -190,6 +190,9 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     status: 404,
     contentType: 'application/json',
     body: JSON.stringify({ detail: 'fixture' }),
+  }));
+  await page.route('**/api/voice-reading/cast/*', route => route.fulfill({
+    json: { enabled: false, revision: 0, actors: [] },
   }));
   await page.route('**/api/voice-reading/settings', (route) => route.fulfill({
     status: 200,
@@ -304,48 +307,51 @@ async function expectErrorWatchdogArmed(
   return diagnostic;
 }
 
-// Initial playback depends on the browser's permission policy. In WebKit,
-// only handle the product's explicit autoplay-blocked state after the media
-// loaded; a decode error or a stall must still fail the test.
-async function expectInitialPlayback(page: Page, browserName: string): Promise<void> {
-  if (browserName === 'webkit') {
-    const prompt = page.getByText('点击播放，开启自动朗读', { exact: true });
-    await expect.poll(async () => {
-      const state = await page.locator('audio[data-active="true"]').evaluate(element => {
-        const audio = element as HTMLAudioElement;
-        return { advancing: !audio.paused && audio.currentTime > 0.05, loaded: audio.readyState >= HTMLMediaElement.HAVE_METADATA && !audio.error };
-      }).catch(() => null);
-      return Boolean(state?.advancing || (state?.loaded && await prompt.isVisible()));
-    }, { timeout: 15_000 }).toBe(true);
-    if (await prompt.isVisible()) {
-      try {
-        await page.getByRole('button', { name: '播放朗读', exact: true }).click({ timeout: 2_000 });
-      } catch {
-        // A racing autoplay can remove the Play button. Real playback below
-        // still has to prove success.
-      }
-    }
-    await expect(prompt).toHaveCount(0);
-  }
-  await expectRealPlayback(page);
-}
-
 test.describe('StoryListeningExperience audio transport', () => {
-  test('recovers the original voice after a real 20s job poll timeout', async ({ page, browserName }) => {
+  test('manual reading reveals choices while narration continues after selecting a paragraph', async ({ page, isMobile }) => {
+    const fixture = await installFixture(page, { longStory: true });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const story = page.getByRole('region', { name: '故事正文' });
+    const first = story.getByRole('button').first();
+    await first.click();
+    const choices = page.getByRole('dialog', { name: '你的选择' });
+    await expect(choices).toHaveCount(0);
+    if (isMobile) {
+      await story.press('End');
+    } else {
+      await story.hover();
+      await page.mouse.wheel(0, 1600);
+    }
+    await expect(choices.getByRole('button', { name: /拆开信封/ })).toBeInViewport({ ratio: 1 });
+    await expectRealPlayback(page);
+    await choices.getByRole('button', { name: '关闭选项' }).click();
+    await expect(choices).toHaveCount(0);
+    expect(fixture.choiceRequests).toBe(0);
+  });
+
+  test('recovers the original voice after a real 20s job poll timeout', async ({ page }) => {
     const fixture = await installFixture(page, { stallFirstJobPoll: true });
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expect(page.getByRole('heading', { name: '听故事' })).toBeVisible();
     // Allow the 20s request deadline, the 15s hidden-page retry backoff, and
     // enough scheduler margin for a loaded full-suite run.
     await expect.poll(() => fixture.audioRequests.length, { timeout: 45_000 }).toBeGreaterThan(0);
-    const audio = page.locator('audio[data-active="true"]');
-    await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
-    await expectInitialPlayback(page, browserName);
+    await expect(page.locator('audio[data-active="true"]')).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
+    // A long wait can outlive WebKit's autoplay permission. Only take the
+    // gesture path when the player explicitly reports a browser policy denial.
+    const blocked = page.getByText('语音已就绪，点播放继续朗读', { exact: true });
+    const playing = page.getByRole('button', { name: '暂停朗读', exact: true });
+    await expect(blocked.or(playing).first()).toBeVisible();
+    if (await blocked.isVisible()) {
+      await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+    }
+    await expectRealPlayback(page);
     await expect(page.getByText('高质量语音暂时不可用，已切换浏览器朗读')).toHaveCount(0);
     expect(new Set(fixture.audioRequests)).toEqual(new Set([FIXTURE_AUDIO_PATH]));
   });
 
-  test('retries the final paused progress after HTTP 503 without new playback events', async ({ page, browserName }) => {
+  test('retries the final paused progress after HTTP 503 without new playback events', async ({ page }) => {
     await installFixture(page);
     let failNextWrite = false;
     const writes: { body: unknown; at: number }[] = [];
@@ -365,7 +371,7 @@ test.describe('StoryListeningExperience audio transport', () => {
       return route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
     });
     await page.goto(`/play?gameId=${GAME_ID}`);
-    await expectInitialPlayback(page, browserName);
+    await expectRealPlayback(page);
     const audio = page.locator('audio[data-active="true"]');
     await expect.poll(() => audio.evaluate((element) => (element as HTMLAudioElement).currentTime)).toBeGreaterThan(0.8);
     failNextWrite = true;
@@ -380,16 +386,61 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(page.getByText('高质量语音暂时不可用，已切换浏览器朗读')).toHaveCount(0);
   });
 
-  test('plays generated WAV audio and preserves chapter continuity', async ({ page, browserName }) => {
+  test('thin seek track keeps its touch area and chapter-wide keyboard controls', async ({ page, isMobile }) => {
+    const fixture = await installFixture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.getByRole('button', { name: '暂停朗读', exact: true }).click();
+    const controls = page.getByRole('group', { name: '朗读控制' });
+    const slider = controls.getByRole('slider', { name: '朗读进度' });
+    await expect(slider).toBeEnabled();
+    await expect(controls.locator('.reader-track')).toHaveCSS('height', '3px');
+    await expect(controls.getByRole('combobox', { name: '语速' })).toBeVisible();
+    await expect(controls.getByRole('button', { name: '从头朗读' })).toBeVisible();
+    await expect(controls.getByRole('button', { name: '朗读设置' })).toBeVisible();
+    expect(await controls.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await slider.scrollIntoViewIfNeeded();
+    const box = await slider.boundingBox();
+    expect(box!.height).toBeGreaterThanOrEqual(44);
+    const position = { x: box!.width / 2, y: box!.height / 2 };
+    if (isMobile) await slider.tap({ position });
+    else await slider.click({ position });
+    await expect.poll(async () => Math.abs(Number(await slider.inputValue()) - 6000)).toBeLessThan(150);
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    await slider.press('ArrowLeft');
+    await expect.poll(async () => Math.abs(Number(await slider.inputValue()) - 1000)).toBeLessThan(150);
+    await expect(page.getByText('第 1 段', { exact: true })).toBeVisible();
+    await slider.press('ArrowRight');
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '播放朗读', exact: true })).toBeVisible();
+    expect(fixture.choiceRequests).toBe(0);
+  });
+
+  test('autoplays generated WAV audio through the Range-aware fixture', async ({ page }) => {
     const fixture = await installFixture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
 
     await expect(page.getByRole('heading', { name: '听故事' })).toBeVisible();
-    await expectInitialPlayback(page, browserName);
+    await expectRealPlayback(page);
     await expect.poll(() => fixture.audioRequests.length).toBeGreaterThan(0);
-    // Native media loading may use a full 200 response or byte ranges. The
-    // production Range/206/416 contract is checked independently in
-    // tests/test_tts_audio_transport.py, not inferred from browser strategy.
+    // A small WAV can arrive in one 200 response. Request its RIFF signature
+    // explicitly so the partial-response check is independent of buffering.
+    const prefix = await page.locator('audio[data-active="true"]').evaluate(async element => {
+      const response = await fetch((element as HTMLAudioElement).currentSrc, {
+        headers: { Range: 'bytes=0-3' },
+      });
+      return {
+        status: response.status,
+        contentRange: response.headers.get('content-range'),
+        signature: await response.text(),
+      };
+    });
+    expect(prefix).toEqual({
+      status: 206,
+      contentRange: `bytes 0-3/${createPlayableWav().length}`,
+      signature: 'RIFF',
+    });
+    expect(fixture.rangeRequests).toContain('bytes=0-3');
     expect(new Set(fixture.audioRequests)).toEqual(new Set([FIXTURE_AUDIO_PATH]));
 
     const audio = page.locator('audio[data-active="true"]');
@@ -397,15 +448,12 @@ test.describe('StoryListeningExperience audio transport', () => {
       const media = element as HTMLAudioElement;
       media.dataset.continuityToken = 'same-chapter-node';
       media.currentTime = 4.05;
-      media.dispatchEvent(new Event('timeupdate'));
     });
     await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     await expect(audio).toHaveAttribute('data-continuity-token', 'same-chapter-node');
     await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
-    await expectRealPlayback(page);
-    await expect.poll(() => audio.evaluate((element) => (
-      (element as HTMLAudioElement).currentTime
-    ))).toBeGreaterThan(4.05);
+    await expect.poll(() => audio.evaluate((element) => (element as HTMLAudioElement).currentTime))
+      .toBeGreaterThan(4.05);
     expect(new Set(fixture.audioRequests)).toEqual(new Set([FIXTURE_AUDIO_PATH]));
   });
 
@@ -438,10 +486,11 @@ test.describe('StoryListeningExperience audio transport', () => {
     expect(fixture.rangeRequests).toEqual(expect.arrayContaining(['bytes=0-43', 'bytes=999999-']));
   });
 
-  test('offers a retry when real playback silently stops advancing', async ({ page, browserName }) => {
+  test('offers a retry when real playback silently stops advancing', async ({ page }) => {
     const fixture = await installFixture(page);
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
-    await expectInitialPlayback(page, browserName);
+    await expectRealPlayback(page);
 
     const activeAudio = page.locator('audio[data-active="true"]');
     const frozenAtMs = await activeAudio.evaluate((element) => {
@@ -473,8 +522,9 @@ test.describe('StoryListeningExperience audio transport', () => {
       .toBeGreaterThan(resumeAt + 0.05);
   });
 
-  test('reloads and resumes after the first real audio request fails', async ({ page, browserName }) => {
+  test('reloads and resumes after the first real audio request fails', async ({ page }) => {
     const fixture = await installFixture(page, { failFirstAudioRequest: true });
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
 
     await expect.poll(() => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length).toBe(1);
@@ -488,17 +538,61 @@ test.describe('StoryListeningExperience audio transport', () => {
     const secondSourceRequest = routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH)[1];
     if (!secondSourceRequest) throw new Error('Missing second chapter audio request');
     expect(secondSourceRequest.observedAtMs - errorDiagnostic.observedAtMs).toBeGreaterThanOrEqual(7_950);
-    await expectInitialPlayback(page, browserName);
+    // A delayed retry may lose the browser's autoplay gesture. The transport
+    // recovery is complete once the real source has reloaded; a user click is
+    // then the portable way to resume on both configured browser projects.
+    // Query and click in one browser task. Recovery can start playback between
+    // an isVisible() check and click(), which would turn the same control into
+    // "暂停朗读" and make the test pause healthy playback by mistake.
+    await page.evaluate(() => {
+      document.querySelector<HTMLButtonElement>('button[aria-label="播放朗读"]')?.click();
+    });
+    await expectRealPlayback(page);
   });
 
-  test('plays the persisted middle paragraph rather than restarting from the first', async ({ page, browserName }) => {
+  test('keeps playback in the first viewport on refresh when audible autoplay is denied', async ({ page }) => {
+    await installFixture(page, { longStory: true, progress: { paragraphIndex: 1, positionMs: 500 } });
+    const scene = {
+      scene_id: 1, week: 0, round_number: 0, stage: 'event', day_index: 0,
+      image_url: '/api/images/reader-fixture.png', scene_description: '书铺',
+    };
+    await page.route('**/api/images/reader-fixture.png', route => route.fulfill({
+      contentType: 'image/png',
+      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+    }));
+    await page.route('**/api/images/scenes/**', route => route.fulfill({ json: { scenes: [scene] } }));
+    await page.route('**/api/images/scene/**', route => route.fulfill({ json: scene }));
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.addInitScript(() => {
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (!this.matches('audio[data-active]')) return play.call(this);
+        HTMLMediaElement.prototype.play = play;
+        return Promise.reject(new DOMException('Tap to play', 'NotAllowedError'));
+      };
+    });
+    await page.reload();
+    await expect(page.locator('[data-reader-image="ready"]')).toBeVisible();
+    await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeInViewport({ ratio: 1 });
+    const button = page.getByRole('button', { name: '播放朗读', exact: true });
+    await expect(button).toBeInViewport({ ratio: 1 });
+    await button.click();
+    await expectRealPlayback(page);
+    await expect(page.getByRole('button', { name: '暂停朗读', exact: true })).toBeInViewport({ ratio: 1 });
+    expect(await page.locator('audio[data-active]').evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  test('autoplays the persisted middle paragraph rather than restarting from the first', async ({ page }) => {
     const fixture = await installFixture(page, { progress: { paragraphIndex: 1, positionMs: 0 } });
     await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.reload();
 
     await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     const audio = page.locator('audio[data-active="true"]');
     await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
-    await expectInitialPlayback(page, browserName);
+    await expectRealPlayback(page);
     await expect.poll(
       () => audio.evaluate((element) => (element as HTMLAudioElement).currentTime),
     ).toBeGreaterThanOrEqual(4);
@@ -507,6 +601,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('a choice during recovery prevents the old failed audio from being restarted', async ({ page }) => {
     const fixture = await installFixture(page, { failFirstAudioRequest: true });
+    observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
 
     await expect.poll(() => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length).toBe(1);

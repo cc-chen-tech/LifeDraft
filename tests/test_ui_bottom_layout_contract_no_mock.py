@@ -39,11 +39,11 @@ def test_play_page_no_longer_mounts_story_adjuster() -> None:
     assert "onRewriteComplete" in source
 
 
-def test_daily_listener_keeps_choices_in_a_sticky_bottom_action_area() -> None:
+def test_daily_listener_keeps_choices_in_a_dedicated_safe_area() -> None:
     source = LISTENING_EXPERIENCE.read_text(encoding="utf-8")
 
     assert 'data-testid="story-listening-experience"' in source
-    assert "sticky bottom-0" in source
+    assert '<section aria-label="故事选择"' in source
     assert "safe-area-inset-bottom" in source
     assert "OptionCards" in source
 

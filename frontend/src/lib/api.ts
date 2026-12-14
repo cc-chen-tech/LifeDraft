@@ -23,6 +23,7 @@ import type {
   PublicStory,
   PublicStoryList,
 } from './types';
+import type { components } from '@/types/api-generated';
 import { resolveApiBase } from './apiBase';
 import { reportDiagnostic } from './remote-log';
 
@@ -82,7 +83,7 @@ function handle401Redirect() {
 }
 
 export function shouldRetryApiResponse(status: number, url: string, attemptIndex: number): boolean {
-  if (url.includes('/voice-reading/')) return false;
+  if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
   if (isChoiceMutation(url)) return false;
   if (isImageGenerationMutation(url)) return false;
@@ -94,7 +95,7 @@ export function shouldRetryApiResponse(status: number, url: string, attemptIndex
 }
 
 export function shouldRetryApiError(url: string, attemptIndex: number, retries: number): boolean {
-  if (url.includes('/voice-reading/')) return false;
+  if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
   if (isChoiceMutation(url)) return false;
   if (isImageGenerationMutation(url)) return false;
@@ -281,6 +282,11 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
         });
       }
 
+      // A failed optional video lookup must not interrupt the active game session.
+      if (response.status === 401 && url.startsWith('/story-video/')) {
+        throw Object.assign(new Error(errorMessage), { status: response.status });
+      }
+
       if (response.status === 401 && url.includes('/voice-reading/')) {
         console.warn(`[API] Voice reading API 401 — falling back without redirect: ${url}`);
         throw Object.assign(new Error(error.message || 'Authentication required'), {
@@ -328,6 +334,38 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
   } finally {
     cleanup();
   }
+}
+
+interface SceneReadOptions {
+  signal?: AbortSignal;
+  retry?: boolean;
+  lookupOnly?: boolean;
+}
+
+function fetchSceneImage(
+  gameId: number, roundNumber: number, week?: number, stage?: string, options?: SceneReadOptions,
+) {
+  const params = new URLSearchParams();
+  if (stage !== undefined) params.set('stage', stage);
+  if (week !== undefined) params.set('week', String(week));
+  if (options?.lookupOnly) params.set('lookup_only', 'true');
+  else if (options?.retry) params.set('retry', 'true');
+  const query = params.toString();
+  return fetchJson<{
+    scene_id: number;
+    week: number;
+    round_number: number;
+    story_date?: string;
+    day_index?: number;
+    stage: string;
+    image_url: string;
+    scene_description: string;
+    referenced_images?: number[];
+    created_at: string;
+  }>(`/images/scene/${gameId}/${roundNumber}${query ? `?${query}` : ''}`, {
+    signal: options?.signal,
+    timeout: 15_000,
+  });
 }
 
 export const api = {
@@ -638,10 +676,17 @@ export const api = {
   voice_reading: {
     getSettings: () =>
       fetchJson<VoiceReadingSettingsResponse>('/voice-reading/settings'),
-    preview: (voice_id: string) =>
+    getCast: (gameId: number) =>
+      fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`),
+    updateCast: (gameId: number, data: components["schemas"]["StoryCastUpdate"]) =>
+      fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }),
+    preview: (voice_id: string, actor?: { game_id: number; actor_id: string }) =>
       fetchJson<VoicePreviewResponse>('/voice-reading/preview', {
         method: 'POST',
-        body: JSON.stringify({ voice_id }),
+        body: JSON.stringify({ voice_id, ...actor }),
       }),
     updateSettings: (data: VoiceReadingSettingsUpdateRequest) =>
       fetchJson<VoiceReadingSettingsResponse>('/voice-reading/settings', {
@@ -794,50 +839,11 @@ export const api = {
         body: JSON.stringify(data),
       }),
     getRoundSceneImage: (
-      gameId: number,
-      roundNumber: number,
-      week?: number,
-      options?: { retry?: boolean }
-    ) =>
-      fetchJson<{
-        scene_id: number;
-        week: number;
-        round_number: number;
-        story_date?: string;
-        day_index?: number;
-        stage: string;
-        image_url: string;
-        scene_description: string;
-        referenced_images?: number[];
-        created_at: string;
-      }>(
-        `/images/scene/${gameId}/${roundNumber}` +
-        `${week !== undefined ? `?week=${week}` : ''}` +
-        `${options?.retry ? `${week !== undefined ? '&' : '?'}retry=true` : ''}`
-      ),
+      gameId: number, roundNumber: number, week?: number, options?: SceneReadOptions,
+    ) => fetchSceneImage(gameId, roundNumber, week, undefined, options),
     getRoundSceneImageByStage: (
-      gameId: number,
-      roundNumber: number,
-      stage: string,
-      week?: number,
-      options?: { retry?: boolean }
-    ) =>
-      fetchJson<{
-        scene_id: number;
-        week: number;
-        round_number: number;
-        story_date?: string;
-        day_index?: number;
-        stage: string;
-        image_url: string;
-        scene_description: string;
-        referenced_images?: number[];
-        created_at: string;
-      }>(
-        `/images/scene/${gameId}/${roundNumber}?stage=${encodeURIComponent(stage)}` +
-        `${week !== undefined ? `&week=${week}` : ''}` +
-        `${options?.retry ? '&retry=true' : ''}`
-      ),
+      gameId: number, roundNumber: number, stage: string, week?: number, options?: SceneReadOptions,
+    ) => fetchSceneImage(gameId, roundNumber, week, stage, options),
     getAllRoundSceneImages: (gameId: number) =>
       fetchJson<{
         scenes: Array<{
@@ -1148,3 +1154,17 @@ export default api;
 
 // Named exports for convenience
 export const { gameplay, games } = api;
+
+export const storyVideoApi = {
+  get(gameId: number, signal?: AbortSignal) {
+    return fetchJson<components['schemas']['StoryVideoResponse']>(
+      `/story-video/${gameId}`, { signal, timeout: 30_000 },
+    );
+  },
+  create(gameId: number, scene: components['schemas']['StoryVideoRequest']) {
+    return fetchJson<components['schemas']['StoryVideoResponse']>(
+      `/story-video/${gameId}`,
+      { method: 'POST', body: JSON.stringify(scene), timeout: 30_000 },
+    );
+  },
+};

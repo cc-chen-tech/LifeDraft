@@ -115,7 +115,7 @@ export default function PresetsPage() {
       </header>
 
       <main className="mx-auto w-full max-w-4xl px-4 py-8 sm:px-6 sm:py-12">
-        <div className="mb-6 max-w-2xl">
+        <div className="mb-8 max-w-2xl">
           <h1 className="font-serif text-3xl leading-tight text-[var(--text-primary)] sm:text-4xl">
             角色预设
           </h1>
@@ -130,7 +130,7 @@ export default function PresetsPage() {
           </FeedbackNotice>
         ) : null}
 
-        <Surface variant="reading" className="overflow-hidden">
+        <Surface variant="reading" className="overflow-hidden border-0">
           {isLoading ? (
             <div
               role="status"

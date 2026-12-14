@@ -20,6 +20,7 @@ from src.services.image import ImageProviderServiceError as ImageProviderService
 from src.services.image import ImageServiceError as ImageServiceError
 from src.services.image.character_service import CharacterImageService
 from src.services.image.scene_service import SceneImageService
+from src.services.image.scene_prefetch import DailyScene, PreparedScene
 from src.services.image_storage import ImageStorageService
 from src.services.portrait_selection import selected_portrait
 from src.game.story_origin import canonical_story_settings
@@ -166,6 +167,25 @@ class ImageService:
         self._character_service._delete_image_files(images)
 
     # ==================== 场景插画方法 ====================
+
+    def prepare_daily_scene(self, scene: DailyScene) -> Optional[PreparedScene]:
+        """Stage only the exact portrait used by this speculative request."""
+        portrait = selected_portrait(self.db, scene.game_id)
+        portrait_id = int(portrait.image_id) if portrait is not None else None
+        reference, loaded_id = self._get_player_image_base64(scene.game_id, portrait_id)
+        if loaded_id != portrait_id:
+            return None
+        try:
+            rendered = self._scene_service.render_round_scene(
+                game_id=scene.game_id, story_text=scene.story_text,
+                character_settings=scene.character_settings, player_name=scene.player_name,
+                player_image_id=portrait_id, week=scene.day_index // 7,
+                get_player_image_func=lambda *_: (reference, loaded_id),
+                speculative=True,
+            )
+        except (ContentInspectionError, ImageContentError):
+            return PreparedScene(portrait_id, None)
+        return PreparedScene(portrait_id, rendered)
 
     def generate_round_scene_image(
         self,
