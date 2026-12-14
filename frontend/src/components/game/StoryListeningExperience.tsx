@@ -1044,8 +1044,12 @@ export function StoryListeningExperience({
       if (playingAudioRef.current?.audio === audio) playingAudioRef.current = null;
       // Invalidate a late rejection from the play interrupted by load().
       latestPlayRequestIdRef.current += 1;
+      // load() clears MediaError. Remember it first: a failed preload may
+      // never fetch again until there is an explicit playback request.
+      const failedSource = audio.error !== null;
       audio.load();
-      armRecoveryWatchdog(audio, source);
+      if (failedSource) playAudio(audio, source, true);
+      else armRecoveryWatchdog(audio, source);
     }, STALL_WATCHDOG_MS);
   };
 
@@ -1053,7 +1057,9 @@ export function StoryListeningExperience({
     if (!isCurrentAudio(audio, source)) return;
     // load() emits a zero-time update before metadata restores the old cue.
     // Never persist this transient rewind or move the active paragraph.
-    if (audio.currentTime === 0 && (pendingResumePositionRef.current ?? 0) > 0) return;
+    if (audio.currentTime === 0 && (
+      pendingSavedProgressRef.current !== null || (pendingResumePositionRef.current ?? 0) > 0
+    )) return;
     const chapterMilliseconds = audio.currentTime * 1000;
     const firstSegment = segments.at(0);
     const timedSegment = segments.find((segment, index) => {
