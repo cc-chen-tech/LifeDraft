@@ -23,26 +23,60 @@ export function StoryVideoPanel({ gameId, eventId, revision }: StoryVideoPanelPr
     if (isSubmitting) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
+    let quotaRefreshAt: number | undefined;
+    let refreshing = false;
+
+    function refreshQuotaIfDue() {
+      if (controller.signal.aborted || refreshing ||
+          quotaRefreshAt === undefined || Date.now() < quotaRefreshAt) return;
+      clearTimeout(timer);
+      void refresh(false);
+    }
+
+    function onVisible() {
+      if (document.visibilityState === "visible") refreshQuotaIfDue();
+    }
 
     async function refresh(retry: boolean) {
+      const requestedAt = Date.now();
+      refreshing = true;
       try {
         const state = await storyVideoApi.get(gameId, controller.signal);
         if (controller.signal.aborted) return;
         setVideo(state);
+        quotaRefreshAt = undefined;
         if (state.job?.status === "submitting" || state.job?.status === "processing") {
           timer = setTimeout(() => void refresh(true), 16_000);
+        } else if (state.member && state.enabled && state.daily_limit_reached) {
+          // Match the server's UTC+8 quota day, independent of the browser timezone.
+          // Use request start time so a response crossing midnight cannot skip a day.
+          const dayMs = 24 * 60 * 60 * 1000;
+          const offsetMs = 8 * 60 * 60 * 1000;
+          const midnight = Math.floor((requestedAt + offsetMs) / dayMs) * dayMs - offsetMs;
+          // A slightly fast device may see yesterday's quota at midnight. Check once
+          // at 00:00:30 before waiting for the next day if the limit still applies.
+          const recheckAt = midnight + 30_000;
+          quotaRefreshAt = requestedAt < recheckAt ? recheckAt : midnight + dayMs;
+          timer = setTimeout(() => void refresh(false), Math.max(0, quotaRefreshAt - Date.now()));
         }
       } catch {
         if (retry && !controller.signal.aborted) {
           timer = setTimeout(() => void refresh(true), 20_000);
         }
+        // A failed quota refresh remains due: retry on return, not on an idle poll.
+      } finally {
+        refreshing = false;
       }
     }
 
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", refreshQuotaIfDue);
     void refresh(false);
     return () => {
       controller.abort();
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", refreshQuotaIfDue);
     };
   }, [gameId, isSubmitting, refreshCount]);
 
