@@ -118,3 +118,39 @@ def test_blind_comparison_rejects_exhausted_extraction_even_with_valid_return_sh
             extract()
     else:
         extract()
+
+
+def test_day_retry_restores_prior_state_and_keeps_choice():
+    from types import SimpleNamespace
+    from scripts.compare_daily_novel import checked_attempt, RejectedDay
+    from scripts.evaluate_daily_novel import initial_state
+    from src.ai.story_exceptions import StoryGenerationFailure
+
+    loop = SimpleNamespace(player_state=initial_state(), current_event=None)
+    loop.player_state.day_history.append({"choice": "回家"})
+    retries = []
+
+    def step():
+        assert loop.player_state.day_history == [{"choice": "回家"}]
+        assert loop.current_event is None
+        if not retries:
+            loop.current_event = "discard"
+            loop.player_state.day_history[0]["choice"] = "discard"
+            raise StoryGenerationFailure("rejected")
+        return "accepted"
+
+    assert checked_attempt(loop, 2, "scene", step, retries) == "accepted"
+    assert retries == [{"day": 2, "stage": "scene", "error": "StoryGenerationFailure"}]
+
+    def reject():
+        loop.player_state.day_history.append({"choice": "discard"})
+        raise RejectedDay("invalid")
+
+    with pytest.raises(RejectedDay):
+        checked_attempt(loop, 2, "extraction", reject, retries)
+    assert len(retries) == 4
+    with pytest.raises(RejectedDay):
+        checked_attempt(loop, 2, "scene", reject, retries * 4)
+    assert loop.player_state.day_history == [{"choice": "回家"}]
+    with pytest.raises(KeyError):
+        checked_attempt(loop, 2, "scene", lambda: {}["bug"], retries)

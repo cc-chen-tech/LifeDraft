@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 32
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -90,7 +90,16 @@ jobs:
           set -euo pipefail
           python -m pip install -r requirements.txt
           mkdir "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/reading"
-          git archive HEAD^1 config data src scripts | tar -x -C "$RUNNER_TEMP/baseline"
+          # Harness-only and unrelated frontend merges must not shift the comparison.
+          change="$(git log -1 --format=%H -- src/ai/daily_scene.py)"
+          test -n "$change"
+          base="$(git rev-parse --verify "$change^1")"
+          if git diff --quiet "$base" HEAD -- src/ai/daily_scene.py; then
+            echo "::error::The planner is identical on both sides of the comparison"
+            exit 1
+          fi
+          echo "Comparing $base with $GITHUB_SHA"
+          git archive "$base" config data src scripts | tar -x -C "$RUNNER_TEMP/baseline"
       - name: Compare two fictional timelines in both reading orders
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -104,8 +113,14 @@ jobs:
           set -euo pipefail
           script="$GITHUB_WORKSPACE/scripts/compare_daily_novel.py"
           out="$RUNNER_TEMP/reading"
-          (cd "$RUNNER_TEMP/baseline" && PYTHONPATH=. python "$script" generate "$out/baseline.json")
-          PYTHONPATH=. python "$script" generate "$out/candidate.json"
+          (cd "$RUNNER_TEMP/baseline" && PYTHONPATH=. python "$script" generate "$out/baseline.json") &
+          old_pid=$!
+          PYTHONPATH=. python "$script" generate "$out/candidate.json" &
+          new_pid=$!
+          status=0
+          wait "$old_pid" || status=1
+          wait "$new_pid" || status=1
+          test "$status" -eq 0
           PYTHONPATH=. python "$script" judge "$out"
       - uses: actions/upload-artifact@v4
         with:
