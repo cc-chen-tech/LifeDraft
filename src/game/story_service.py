@@ -506,7 +506,7 @@ class StoryService:
         story: str,
         choice: str,
         pending_storylines: Optional[List[Any]] = None,
-        pending_causes: Optional[list[str]] = None,
+        pending_causes: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """Narrative compression only (parallel-friendly). Returns summary + event_concluded + storyline_updates."""
         return self.ai_generator.compress_narrative(

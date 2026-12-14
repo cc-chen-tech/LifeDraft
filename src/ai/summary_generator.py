@@ -30,7 +30,7 @@ _EN_SENTENCE_PATTERN = _re.compile(r"[^.!?]+[.!?](?:[”’\"']*)(?=\s|$)", _re.
 
 
 def normalize_narrative_memory(
-    raw: Any, source: str, pending_causes: Optional[list[str]] = None
+    raw: Any, source: str, pending_causes: Optional[list[Any]] = None,
 ) -> Dict[str, Any]:
     """Keep optional, bounded story cues separate from authoritative world facts."""
     from config.prompts.summary_prompts import numbered_causes
@@ -63,43 +63,74 @@ def normalize_narrative_memory(
         turn = clean(item.get("turn"))
         if turn and len(turn) <= 40 and turn in source:
             profile["turn"] = turn
+            if item.get("change") in ("growth", "setback", "new_goal"):
+                profile["change"] = item["change"]
         if profile:
             characters.append({"name": name, **profile})
 
+    # Only an ID shown in this branch's compression request can be updated.
+    offered = {
+        row["consequence_id"]: row for row in (pending_causes or [])[:6]
+        if isinstance(row, dict) and isinstance(row.get("consequence_id"), str)
+    }
     references = numbered_causes(pending_causes)
-    consequences = []
+    updated: set[str] = set()
+    consequences: list[Dict[str, Any]] = []
     for item in entries("consequences"):
-        if not isinstance(item, dict) or item.get("status") not in ("pending", "resolved"):
+        if not isinstance(item, dict):
             continue
+        status = item.get("status")
         cause = clean(item.get("cause"))
-        if item["status"] == "resolved":
-            # Persist the original wording so existing saves and readers can
-            # continue matching by exact cause. Never persist a temporary ID.
-            ref = item.get("cause_id")
-            if ref is not None and ref != "":
-                if not isinstance(ref, str) or ref not in references:
-                    continue
-                if cause in references.values() and cause != references[ref]:
-                    continue
-                cause = references[ref]
-            elif pending_causes is not None and cause not in references.values():
-                continue
         effect = clean(item.get("possible_effect"))
-        if not cause or (item["status"] == "pending" and not effect):
+        cid = item.get("consequence_id")
+        ref = item.get("cause_id")
+        if ref is not None and ref != "":
+            if status != "resolved" or cid or not isinstance(ref, str) or ref not in references:
+                continue
+            if cause in references.values() and cause != references[ref]:
+                continue
+            cause = references[ref]
+        if status in ("resolved", "continues") and (cid or offered or status == "continues"):
+            evidence = clean(item.get("evidence"))
+            if (
+                not isinstance(cid, str) or cid not in offered or cid in updated
+                or not evidence or evidence not in source
+                or (cause != offered[cid]["cause"] and any(cause == r["cause"] for r in offered.values()))
+            ):
+                continue
+            updated.add(cid)
+            consequences.append({
+                "consequence_id": cid, "cause": offered[cid]["cause"],
+                "status": status, "evidence": evidence,
+            })
+            continue
+        if status not in ("pending", "resolved") or not cause or cid:
+            continue
+        if status == "pending" and not effect:
+            continue
+        if status == "resolved" and pending_causes is not None and cause not in references.values():
             continue
         names = item.get("involved")
         involved = [
             name for n in names[:4] if (name := clean(n)) and name in source
         ] if isinstance(names, list) else []
         consequences.append({
-            "cause": cause,
-            "possible_effect": effect,
-            "involved": involved,
-            "status": item["status"],
+            "cause": cause, "possible_effect": effect,
+            "involved": involved, "status": status,
         })
-    if not characters and not consequences:
-        return {}
-    return {"characters": characters, "consequences": consequences}
+    result: Dict[str, Any] = {}
+    if characters or consequences:
+        result.update(characters=characters, consequences=consequences)
+    landmark = raw.get("landmark")
+    if isinstance(landmark, dict):
+        category = landmark.get("kind")
+        quote = clean(landmark.get("evidence"))
+        if (
+            category in ("promise", "betrayal", "sacrifice", "secret", "irreversible")
+            and quote and len(quote) <= 60 and quote in source
+        ):
+            result["landmark"] = {"kind": category, "evidence": quote}
+    return result
 
 
 def display_summary_overflow_fallback(language: str) -> str:
@@ -350,7 +381,7 @@ class SummaryGenerator:
         choice: str,
         language: str,
         pending_storylines: Optional[list[Any]] = None,
-        pending_causes: Optional[list[str]] = None,
+        pending_causes: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """
         Narrative compression only: summary + event_concluded + storyline_updates.
@@ -405,7 +436,7 @@ class SummaryGenerator:
                         f"event_concluded={event_concluded}"
                     )
                     memory = normalize_narrative_memory(
-                        data.get("narrative_memory"), f"{story}\n{choice}", pending_causes
+                        data.get("narrative_memory"), f"{story}\n{choice}", pending_causes or []
                     )
                     return {
                         "summary": summary,

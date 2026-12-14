@@ -1,5 +1,6 @@
 """Summary generation prompts."""
 
+import json
 from typing import Any, Dict, List, Optional
 
 from config.prompts._helpers import _build_time_context, _format_people_names
@@ -771,9 +772,9 @@ Identify actions or decisions that may cause chain reactions, and resolution of 
 7. Return ONLY JSON, no other text"""
 
 
-def numbered_causes(causes: Optional[list[str]]) -> dict[str, str]:
-    """References are valid only for the current compression request."""
-    return {f"C{i}": cause for i, cause in enumerate((causes or [])[:6], 1)}
+def numbered_causes(causes: Optional[list[Any]]) -> dict[str, str]:
+    """References are valid only for legacy text lists in this request."""
+    return {f"C{i}": cause for i, cause in enumerate((causes or [])[:6], 1) if isinstance(cause, str)}
 
 
 def get_narrative_compression_prompt(
@@ -781,7 +782,7 @@ def get_narrative_compression_prompt(
     choice: str,
     language: str,
     pending_storylines: Optional[list[Any]] = None,
-    pending_causes: Optional[list[str]] = None,
+    pending_causes: Optional[list[Any]] = None,
 ) -> str:
     """
     Generate prompt for narrative compression only:
@@ -810,12 +811,16 @@ def get_narrative_compression_prompt(
 
     if pending_causes:
         label = (
-            "待确认的前因。仅当本次明确兑现或排除某项后果，在 consequences 中填写对应的 cause_id 和 status='resolved'，可省略 cause。未变化的省略，新增事项不填编号。"
+            "待核对的假设，仅供比对。明确兑现或排除才标 resolved，仅有新进展标 continues。"
+            "逐项复制对应 consequence_id，evidence 必须摘录今日原文或已选行动。旧格式用 cause_id。省略无变化项。"
             if language == "zh"
-            else "Prior causes. In consequences, return the listed cause_id and status 'resolved' only when the effect is realized or ruled out. The cause text is optional. Omit unchanged causes and leave new ones unnumbered."
+            else "Prior hypotheses only. Use resolved only if realized or ruled out, continues for actual progress. "
+            "Copy the exact consequence_id and quote today's prose or selected action in evidence. "
+            "For legacy entries copy cause_id. Omit unchanged items."
         )
         pending_context += "\n" + label + "\n" + "\n".join(
-            f"- [cause_id={key}] {cause}" for key, cause in numbered_causes(pending_causes).items()
+            [f"- [cause_id={key}] {cause}" for key, cause in numbered_causes(pending_causes).items()]
+            + ["- " + json.dumps(row, ensure_ascii=False) for row in pending_causes[:6] if isinstance(row, dict)]
         )
 
     if language == "zh":
@@ -831,8 +836,9 @@ def get_narrative_compression_prompt(
   "summary": "压缩后的500字摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
   "event_concluded": true,
   "narrative_memory": {{
-    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
-    "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":"","change":""}}],
+    "landmark": {{"kind":"","evidence":""}},
+    "consequences": [{{"consequence_id":"","cause":"","possible_effect":"","involved":[],"status":"pending","evidence":""}}]
   }},
   "storyline_updates": [
     {{
@@ -865,6 +871,8 @@ def get_narrative_compression_prompt(
 判断核心：读完故事后，读者是否会自然地想"然后呢？"。如果会，则 event_concluded 为 false。
 
 【叙事记忆】
+有 turn 才填 change，成长用 growth，重犯旧错用 setback，改变目标用 new_goal。landmark 仅记录改变后续可能性的承诺、背叛、牺牲、秘密、不可逆决定（kind 依次为 promise、betrayal、sacrifice、secret、irreversible），evidence 摘录原文或已选行动，最多60字。普通事件留空。
+同一原因的不同可能后果分开记录。新后果用 pending，编号留空。不要重建已列出的后果。
 仅当人物用行动推翻了自己先前的信念或做法时，turn 摘录原文中最短的证据（最多40字），普通决定留空。intention 仅记录尚待执行的个人打算，已经完成或放弃时填写 closed。
 只提取正文和已选行动有依据的变化。每类最多四项，没有则返回空数组。名字须来自原文，保留各人独有的认知和误解，未交代的动机、秘密留空。只记录已发生的原因。可能的后果属于假设，标记 pending，明确兑现或被排除时标记 resolved，不能将猜测作为事实。
 
@@ -890,8 +898,9 @@ Player's choice: "{choice}"{pending_context}
   "summary": "Compressed 500-char summary in third person, preserving core characters, key events, decisions and important dialogue",
   "event_concluded": true,
   "narrative_memory": {{
-    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
-    "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":"","change":""}}],
+    "landmark": {{"kind":"","evidence":""}},
+    "consequences": [{{"consequence_id":"","cause":"","possible_effect":"","involved":[],"status":"pending","evidence":""}}]
   }},
   "storyline_updates": [
     {{
@@ -919,6 +928,8 @@ Player's choice: "{choice}"{pending_context}
 Core judgment: Would the reader naturally think "What happens next?" If yes, event_concluded is false.
 
 [Narrative memory]
+Only with a turn, set change to growth, setback (return to an old pattern), or new_goal. Only for a significant promise, betrayal, sacrifice, secret or irreversible decision use that English keyword as landmark.kind and quote up to 60 characters of prose or chosen action as evidence. Otherwise leave blank.
+Separate distinct effects of one cause. Leave consequence_id blank for new pending effects. Do not recreate listed risks.
 Only for an action overturning a prior belief or pattern, quote the shortest verbatim evidence in turn (up to 40 characters). Otherwise leave it empty. Use intention for an outstanding personal plan, or closed when carried out or abandoned.
 Extract only changes evidenced by the prose and selected action, up to four entries per category. Use empty arrays when absent. Copy names from the text. Distinguish individual beliefs and misconceptions. Leave unsupported motives and secrets blank. Use only established causes. A possible effect is hypothetical, pending until explicitly realized or ruled out (resolved). Never state speculation as fact.
 

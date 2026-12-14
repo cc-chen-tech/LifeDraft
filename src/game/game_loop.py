@@ -8,7 +8,8 @@ from typing import Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
 from config.settings import settings
-from src.ai.daily_scene import pending_causes
+from config.prompts._helpers import _collect_available_people
+from src.ai.daily_scene import assign_consequence_ids, pending_consequences
 from src.ai.generator import EventGenerator
 from src.ai.harness.quality_level import QualityLevel
 from src.ai.models import EventOption, GameEvent
@@ -452,10 +453,15 @@ class GameLoop(RoundSystemMixin):
             story = str(record.get("event_description") or "")
             choice = str(record.get("choice") or "")
             day_index = record.get("day_index", 0)
-            causes = pending_causes([
-                day for day in state.day_history
-                if isinstance(day, dict) and day.get("day_index", 0) < day_index
-            ])
+            cast = _collect_available_people(state.character_settings)
+            allowed = {str(p.get("name")) for p in cast}
+            allowed.add(state.player_name)
+            causes = pending_consequences(
+                [day for day in state.day_history
+                 if isinstance(day, dict) and day.get("day_index", 0) < day_index],
+                scene=f"{story} {choice}",
+                allowed=allowed,
+            )
             with ThreadPoolExecutor(max_workers=3) as executor:
                 narrative_future = executor.submit(
                     self.story_service.compress_narrative,
@@ -513,6 +519,7 @@ class GameLoop(RoundSystemMixin):
                     entities,
                     source_event_id=event_id,
                 )
+                assign_consequence_ids(record, narrative)
                 record["summary"] = narrative.get("summary", "")
                 record["postprocessing"] = {
                     "narrative": narrative,

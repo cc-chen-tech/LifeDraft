@@ -444,7 +444,7 @@ class EventGenerator:
         choice: str,
         language: str,
         pending_storylines: Optional[list[Any]] = None,
-        pending_causes: Optional[list[str]] = None,
+        pending_causes: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """Narrative compression only (parallel-friendly)."""
         return self.summary_gen.compress_narrative(
