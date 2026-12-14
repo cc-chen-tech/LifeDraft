@@ -137,6 +137,16 @@ class ImagePromptBuilder:
         from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 
         safe_name = sanitize_persisted_player_name(name)
+        if candidate_mode:
+            # Reserve space for every required section before MiniMax's 1500-character cut.
+            return (
+                f"【人物】{safe_name[:80]}。写实全身人像，竖版构图，头顶和双脚完整可见。"
+                f"【时代背景】{safe_era[:160]}。"
+                f"【外貌特征】{description[:760]}。"
+                "服饰符合人物年龄与身份，五官清晰，神态自然，背景简洁。"
+                f"【姿势】{(pose_hint or '自然站立，自然光线')[:80]}。"
+                f"【风格】{(style_hint or '按时代设计服装和道具，写实摄影')[:240]}"
+            )
 
         parts = []
 
@@ -156,16 +166,10 @@ class ImagePromptBuilder:
                 "- 禁止品牌Logo：不得出现星巴克、苹果等任何真实商业品牌标识",
             ]
         )
-        if candidate_mode:
-            parts.extend([
-                "- 服装和道具必须符合人物身份、时代和文化",
-                "- 背景必须符合时代和文化，自然光线",
-            ])
-        else:
-            parts.extend([
-                "- 日常服装：穿着普通日常服装（棉质衬衫、T恤、针织外套、牛仔裤、休闲裤、运动鞋等）",
-                "- 真实背景：日常生活场景（街道、公园、室内、办公室、咖啡厅等），自然光线",
-            ])
+        parts.extend([
+            "- 日常服装：穿着普通日常服装（棉质衬衫、T恤、针织外套、牛仔裤、休闲裤、运动鞋等）",
+            "- 真实背景：日常生活场景（街道、公园、室内、办公室、咖啡厅等），自然光线",
+        ])
 
         # 基础信息
         parts.extend(
@@ -227,13 +231,8 @@ class ImagePromptBuilder:
                 "- 面部清晰：五官比例协调，特征鲜明可辨",
             ]
         )
-        if not candidate_mode:
-            parts.append("- 人物一致性：如果此前已有该人物的图片，必须保持相同的脸型、五官比例和发型")
-        parts.append(
-            "- 服装细节：款式、颜色、褶皱、材质都清晰呈现，符合人物所处时代"
-            if candidate_mode else
-            "- 服装细节：款式、颜色、褶皱、材质都清晰呈现，符合2024年日常穿着"
-        )
+        parts.append("- 人物一致性：如果此前已有该人物的图片，必须保持相同的脸型、五官比例和发型")
+        parts.append("- 服装细节：款式、颜色、褶皱、材质都清晰呈现，符合2024年日常穿着")
         parts.extend([
             "- 光影立体：有明显的主光源方向，阴影柔和有层次",
             "- 避免畸形：手指、五官比例正确，没有明显的AI畸变",

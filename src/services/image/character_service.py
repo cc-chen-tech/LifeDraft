@@ -3,6 +3,7 @@
 import base64
 from copy import deepcopy
 import logging
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy.orm import Session
@@ -71,22 +72,21 @@ class CharacterImageService:
         if batch is None or batch.game_id != game_id:
             raise ImageServiceError("候选形象批次不存在")
 
-        # The shared helper's historical branch asks multiple images to retain
-        # one face. Candidate slots deliberately vary faces, while retaining
-        # all period, clothing, and prop restrictions.
-        era_constraints = _build_image_era_constraints(character_settings, "zh")
-        same_face_lines = (
-            "人物一致性：", "【人物一致性要求", "同一人物的多张图片必须是同一个人",
-            "仅允许服装和姿势变化，面部特征必须绝对保持一致",
+        # Keep directions ahead of optional details and omit the shared same-face rules.
+        constrained_style = (
+            "写实摄影，禁止赛博朋克、科幻、奇幻和品牌标识。服饰、发式、道具与背景须符合当地时代文化。"
+            "只使用当时已有的材料、剪裁和器物。"
         )
-        constrained_style = "\n".join(
-            line for line in era_constraints.splitlines()
-            if not any(cue in line for cue in same_face_lines)
+        year = re.match(r"([0-9]{1,4})年", era)
+        historical = int(year[1]) < 1900 if year else re.search(
+            r"古代|中世纪|[秦汉隋唐宋元明清][朝代]|北宋|南宋|ancient|medieval|dynasty", era, re.I
         )
+        if historical:
+            constrained_style += "禁止现代服饰、机动车、现代建筑和电子设备。"
         diagnostic_phase = "generation"
         try:
             images, _ = self.image_client.generate_character_images(
-                name=name, description=f"{description}。{direction}", era=era,
+                name=name, description=f"{direction}。{description}", era=era,
                 style_hint=constrained_style, num_images=1,
                 reference_image_url=None, candidate_mode=True,
             )

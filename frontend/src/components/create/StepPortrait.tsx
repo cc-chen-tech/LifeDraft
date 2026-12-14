@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useId } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { FormField } from "@/components/story101";
@@ -11,6 +11,33 @@ import { INPUT_LIMITS } from "@/types/input-limits.generated";
 import { isWithinInputLimit } from "@/lib/inputLimits";
 
 import type { PortraitCandidateState } from "@/lib/api";
+
+function portraitFailureMessage(code?: string | null): string {
+  switch (code) {
+    case "image_content_rejected":
+      return "未通过内容审核";
+    case "image_provider_timeout":
+    case "minimax_1001":
+      return "生成超时，请稍后重试";
+    case "minimax_1002":
+      return "请求较多，请稍后重试";
+    case "image_provider_network_error":
+      return "服务连接失败，请稍后重试";
+    case "minimax_1008":
+    case "minimax_2056":
+      return "生成额度暂时不可用";
+    case "minimax_2013":
+      return "生成参数无效";
+    case "story_origin_superseded":
+      return "故事起点已更新，请刷新状态";
+    default:
+      if (code?.startsWith("image_provider_http_429_")) return "请求较多，请稍后重试";
+      if (code?.startsWith("image_provider_") || code?.startsWith("minimax_")) {
+        return "图片服务暂时不可用";
+      }
+      return "生成失败，请稍后重试";
+  }
+}
 
 interface StepPortraitProps {
   playerImages: Array<{ image_id: number; image_url: string }>;
@@ -53,6 +80,9 @@ export function StepPortrait({
   onRecover,
   showToast,
 }: StepPortraitProps) {
+  const slotId = useId();
+  const hasSlotFailures = portraitCandidates?.slots.some(slot => slot.status === "failed");
+  const batchFailure = hasSlotFailures && imageGenerationError === portraitCandidates?.error_message;
   const selectedId = selectedImageId === undefined ? playerImages[selectedImageIndex]?.image_id ?? playerImages[0]?.image_id : selectedImageId;
   const playerImage = playerImages.find(image => image.image_id === selectedId) ?? null;
   const [isSelecting, setIsSelecting] = useState(false);
@@ -121,8 +151,8 @@ export function StepPortrait({
           <div className="mx-auto flex aspect-[9/17] w-full max-w-sm items-center justify-center overflow-hidden rounded-[var(--radius-surface)] border border-[var(--border-default)] bg-[var(--surface-subtle)] px-5">
             <div className="flex max-w-xs flex-col items-center gap-3 text-center text-[var(--text-secondary)]">
               <User className="h-10 w-10 opacity-60" />
-              <p className="text-sm leading-relaxed">{imageGenerationError}</p>
-              {onRetryGeneration && (
+              <p className="text-sm leading-relaxed">{batchFailure ? "这次未能生成人物形象，具体原因见下方。" : imageGenerationError}</p>
+              {onRetryGeneration && !portraitCandidates && (
                 <Button
                   type="button"
                   variant="narrative"
@@ -219,19 +249,29 @@ export function StepPortrait({
               const slot = portraitCandidates.slots.find(slot => slot.slot_index === index);
               const image = playerImages.find(image => image.image_id === slot?.image_id);
               const ready = slot?.status === "ready" && image;
+              const failure = slot?.status === "failed" ? portraitFailureMessage(slot.error_code) : null;
+              const statusId = `${slotId}-status-${index}`;
               return (
                 <button key={index} type="button" aria-label={`选择人物形象 ${index + 1}`}
+                  aria-describedby={failure ? statusId : undefined}
                   aria-pressed={!!ready && image.image_id === selectedId}
                   disabled={!ready || isSelecting}
                   onClick={() => { if (ready) void selectImage(image.image_id); }}
                   className={cn("aspect-[9/17] overflow-hidden rounded-[var(--radius-control)] border bg-[var(--surface-subtle)] text-sm focus-visible:ring-2 focus-visible:ring-ring",
                     ready && image.image_id === selectedId ? "border-[var(--border-interactive)]" : "border-[var(--border-default)]")}>
                   {ready ? <img src={image.image_url} alt={`${playerName} - ${index + 1}`} className="h-full w-full object-contain" /> :
-                    <span>{slot?.status === "failed" ? "生成失败" : slot?.status === "running" ? "正在生成" : slot?.status === "ready" ? "正在加载" : "等待生成"}</span>}
+                    <span id={statusId} className={cn("block px-2 leading-relaxed", failure && "text-destructive")}>
+                      {failure ?? (slot?.status === "running" ? "正在生成" : slot?.status === "ready" ? "正在加载" : "等待生成")}
+                    </span>}
                 </button>
               );
             })}
           </div>
+          {portraitCandidates.slots.some(slot => slot.status === "failed" && slot.error_code === "image_content_rejected") && (
+            <p className="text-sm text-[var(--text-secondary)]">
+              审核范围包括系统补充的描述和生成的图片。若多次未通过，请调整角色设定后再生成。
+            </p>
+          )}
           {!isGeneratingImage && portraitCandidates.completed_count < 3 && onRetryMissing && (
             <Button variant="narrative" size="touch" disabled={isRetrying} onClick={async () => {
               setIsRetrying(true);
@@ -250,7 +290,7 @@ export function StepPortrait({
           正在后台重新生成人物形象，完成后会自动更新。
         </div>
       )}
-      {playerImages.length > 0 && imageGenerationError && !isGeneratingImage && (
+      {playerImages.length > 0 && imageGenerationError && !batchFailure && !isGeneratingImage && (
         <p className="text-sm text-destructive" role="alert">{imageGenerationError}</p>
       )}
       
