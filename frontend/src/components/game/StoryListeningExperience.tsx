@@ -154,6 +154,7 @@ export function StoryListeningExperience({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const generationRef = useRef(0);
   const autoPlayRequestedRef = useRef(true);
+  const blockedPreloadRef = useRef<HTMLAudioElement | null>(null);
   const autoReadRef = useRef(true);
   const pendingResumePositionRef = useRef<number | null>(0);
   const pendingSavedProgressRef = useRef<{
@@ -349,6 +350,7 @@ export function StoryListeningExperience({
   };
 
   const cancelActivePlayback = () => {
+    blockedPreloadRef.current = null;
     clearRecoveryWatchdog();
     playbackGenerationRef.current += 1;
     const audio = audioRef.current;
@@ -808,6 +810,7 @@ export function StoryListeningExperience({
     };
     latestPlayRequestIdRef.current = request.id;
     playRequestRef.current = request;
+    blockedPreloadRef.current = null;
     // play() can stay pending indefinitely without waiting, error or playing.
     armRecoveryWatchdog(audio, source);
     void audio.play().then(() => {
@@ -835,7 +838,9 @@ export function StoryListeningExperience({
       if ((error instanceof DOMException || error instanceof Error) && error.name === "NotAllowedError") {
         clearRecoveryWatchdog();
         autoPlayRequestedRef.current = false;
+        blockedPreloadRef.current = audio;
         setErrorMessage("语音已就绪，点播放继续朗读");
+        if (audio.error) scheduleRecoveryWatchdog(audio, source, "error");
       } else {
         setErrorMessage("朗读未能开始，请点播放重试");
       }
@@ -898,6 +903,7 @@ export function StoryListeningExperience({
       playbackGenerationRef.current += 1;
       if (playRequestRef.current?.audio === audio) playRequestRef.current = null;
       if (playingAudioRef.current?.audio === audio) playingAudioRef.current = null;
+      if (blockedPreloadRef.current === audio) blockedPreloadRef.current = null;
       audio.pause();
     };
   }, [activeAudioSource]);
@@ -949,7 +955,9 @@ export function StoryListeningExperience({
       activeAudioSource &&
       targetSegment?.audio_url === activeAudioSource
     ) {
-      if (targetPositionMs != null && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      if (audio.error) {
+        audio.load();
+      } else if (targetPositionMs != null && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
         audio.currentTime = targetPositionMs / 1000;
         pendingResumePositionRef.current = null;
       }
@@ -1024,6 +1032,15 @@ export function StoryListeningExperience({
         paragraphIndex !== activeParagraphRef.current ||
         !isCurrentAudio(audio, source)
       ) return;
+      // A browser policy denial and a failed preload can arrive in either
+      // order. Recover the bytes without attempting audible autoplay again.
+      if (blockedPreloadRef.current === audio) {
+        if (!audio.error || recoveredParagraphsRef.current.has(paragraphIndex)) return;
+        recoveredParagraphsRef.current.add(paragraphIndex);
+        recordAudioDiagnostic("automatic_recovery");
+        audio.load();
+        return;
+      }
       setNetworkRetryVisible(true);
       if (recoveredParagraphsRef.current.has(paragraphIndex)) {
         autoPlayRequestedRef.current = false;
@@ -1044,8 +1061,12 @@ export function StoryListeningExperience({
       if (playingAudioRef.current?.audio === audio) playingAudioRef.current = null;
       // Invalidate a late rejection from the play interrupted by load().
       latestPlayRequestIdRef.current += 1;
+      // load() clears MediaError. Remember it first: a failed preload may
+      // never fetch again until there is an explicit playback request.
+      const failedSource = Boolean(audio.error);
       audio.load();
-      armRecoveryWatchdog(audio, source);
+      if (failedSource) playAudio(audio, source, true);
+      else armRecoveryWatchdog(audio, source);
     }, STALL_WATCHDOG_MS);
   };
 
@@ -1053,7 +1074,9 @@ export function StoryListeningExperience({
     if (!isCurrentAudio(audio, source)) return;
     // load() emits a zero-time update before metadata restores the old cue.
     // Never persist this transient rewind or move the active paragraph.
-    if (audio.currentTime === 0 && (pendingResumePositionRef.current ?? 0) > 0) return;
+    if (audio.currentTime === 0 && (
+      pendingSavedProgressRef.current !== null || (pendingResumePositionRef.current ?? 0) > 0
+    )) return;
     const chapterMilliseconds = audio.currentTime * 1000;
     const firstSegment = segments.at(0);
     const timedSegment = segments.find((segment, index) => {
@@ -1137,7 +1160,13 @@ export function StoryListeningExperience({
       setPositionMs(0);
       finalSegmentEndedRef.current = false;
     }
-    if (activeAudioSource) playAudio(audio, activeAudioSource, true);
+    if (activeAudioSource) {
+      if (audio.error) {
+        clearRecoveryWatchdog();
+        audio.load();
+      }
+      playAudio(audio, activeAudioSource, true);
+    }
   };
 
   const handleRestart = () => {
@@ -1292,7 +1321,9 @@ export function StoryListeningExperience({
       return;
     }
     recordAudioDiagnostic(mediaState);
-    if (!autoPlayRequestedRef.current) return;
+    if (mediaState === "error" && blockedPreloadRef.current === audio) {
+      setErrorMessage("语音加载失败，点播放重试");
+    } else if (!autoPlayRequestedRef.current) return;
     armRecoveryWatchdog(audio, source);
   };
 
@@ -1335,6 +1366,10 @@ export function StoryListeningExperience({
       return;
     }
     recordAudioDiagnostic("canplay");
+    if (blockedPreloadRef.current === audio) {
+      setErrorMessage("语音已就绪，点播放继续朗读");
+      return;
+    }
     if (autoPlayRequestedRef.current && !networkRetryRequired) playAudio(audio, source);
   };
 

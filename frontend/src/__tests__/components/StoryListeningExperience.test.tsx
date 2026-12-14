@@ -928,6 +928,32 @@ describe("StoryListeningExperience", () => {
     expect(play).toHaveBeenCalledTimes(1);
   });
 
+  it("actively restarts a failed preload without waiting for canplay and keeps the requested cue", async () => {
+    jest.useFakeTimers();
+    voiceApi.getProgress.mockResolvedValueOnce({ paragraph_index: 1, position_ms: 500 } as never);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    Object.defineProperty(audio, "error", { configurable: true, value: { code: 2 } });
+    fireEvent.error(audio);
+    // A zero-time reset before metadata must not switch paragraphs or
+    // invalidate the recovery deadline for the saved paragraph.
+    fireEvent.timeUpdate(audio);
+    expect(screen.getByText("第 2 段")).toBeVisible();
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(play).toHaveBeenCalledTimes(2);
+    expect(load.mock.invocationCallOrder[0]).toBeLessThan(play.mock.invocationCallOrder[1]);
+    Object.defineProperty(audio, "error", { configurable: true, value: null });
+    Object.defineProperty(audio, "duration", { configurable: true, value: 9 });
+    fireEvent.loadedMetadata(audio);
+    fireEvent.canPlay(audio);
+    expect(audio.currentTime).toBe(4.5);
+    expect(play).toHaveBeenCalledTimes(2);
+    fireEvent.playing(audio);
+    expect(screen.getByRole("button", { name: "暂停朗读" })).toBeEnabled();
+  });
+
   it("recovers a play request that never starts or emits a media event", async () => {
     jest.useFakeTimers();
     play.mockImplementationOnce(() => new Promise(() => {}));
@@ -1453,6 +1479,35 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
 
     await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
+  });
+
+  it.each([true, false])("recovers only the preload when autoplay is blocked (error first: %s)", async errorFirst => {
+    jest.useFakeTimers();
+    const attempt = deferred<void>();
+    play.mockImplementationOnce(() => attempt.promise);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    const fail = () => {
+      Object.defineProperty(audio, "error", { configurable: true, value: { code: 4 } });
+      fireEvent.error(audio);
+    };
+    if (errorFirst) fail();
+    await act(async () => { attempt.reject(new DOMException("Tap required", "NotAllowedError")); });
+    if (!errorFirst) fail();
+    expect(screen.getByText("语音加载失败，点播放重试")).toBeVisible();
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    Object.defineProperty(audio, "error", { configurable: true, value: null });
+    fireEvent.canPlay(audio);
+    await act(async () => { jest.advanceTimersByTime(16000); });
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
+    expect(play).toHaveBeenCalledTimes(2);
+    Object.defineProperty(audio, "duration", { configurable: true, value: 9 });
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(4);
   });
 
   it("persists voice and speed changes before rebuilding the chapter audio", async () => {
