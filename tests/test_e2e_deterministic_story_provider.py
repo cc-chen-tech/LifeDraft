@@ -150,6 +150,38 @@ def test_strict_daily_fixture_passes_real_generation_pipeline_offline(monkeypatc
         ("谨慎回应并保留查证余地", False),
     ]
 
+    # The browser reopens the game after settlement. The status bar only
+    # returns once the next day's story clears production duplicate checks.
+    next_state = state.to_dict()
+    next_state["timeline"] = build_daily_timeline(
+        start_date=state.timeline["start_date"], day_index=1
+    )
+    next_state["day_history"] = [
+        {
+            "day_index": 0,
+            "event_description": event.event_description,
+            "choice": event.options[0].text,
+            "choice_option_index": 0,
+            "effects_applied": {"energy": -3, "knowledge": 2},
+        }
+    ]
+    following = ai.generate_round_event(
+        player_state=next_state,
+        character_settings=settings,
+        language="zh",
+        round_number=1,
+        round_context="",
+        last_round_full_story=event.event_description,
+    )
+    assert following.delivery_notice is None
+    assert len(following.event_description) >= 800
+    assert following.event_description != event.event_description
+    assert len(following.options) == 3
+    assert sum(bool(option.likely_choice) for option in following.options) == 1
+    assert not {item.text for item in event.options}.intersection(
+        item.text for item in following.options
+    )
+
 
 def test_e2e_judge_fixture_does_not_accept_unrelated_prose_or_enable_in_production(
     monkeypatch,

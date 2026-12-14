@@ -104,11 +104,30 @@ _DAILY_PARAGRAPHS_ZH = (
 _DAILY_END_ZH = "主角需要在继续核对线索、先问清关键疑点和谨慎作出回应之间选择，下一步仍由这次决定展开。"
 
 
-def _daily_story_zh(budget: NarrativeBudget) -> str:
+# The choice-and-reload scenario needs a distinct second chapter. Returning
+# the opening again correctly trips the production duplicate-story guard.
+_FOLLOWUP_PARAGRAPHS_ZH = (
+    "天刚亮，主角循着昨日记下的线索，走到巷口那棵老树下。夜里落过一场雨，树根旁积着一小洼水，几片湿叶紧贴着石面。原先以为能一眼认出的刻痕，已经让泥水遮去了大半。主角蹲下来，用一截细枝挑开叶片，才发觉那道浅痕从石头的一边绕到了另一边，末端还压着一根褪色的细线。",
+    "细线湿透了，轻轻一碰便要断开。主角收回手，先沿着石头四围看了一遍。靠墙的一面也有同样的痕迹，只是深浅不一，像是有人曾经把什么东西捆在这里，又匆忙解了下来。若只照昨日听来的说法推想，这处地方原该空无一物。多出来的这根线，让先前笃定的顺序有了松动。",
+    "风从巷子尽头吹来，树上攒着的水珠接连落下，石面很快又湿了一层。主角折了片宽叶遮在刻痕上方，把眼前的情形同记忆里的细节挨个对照。两道痕迹之间隔了约莫一掌，宽窄正好相同。看起来像是同一次留下的，可一边已经生了薄苔，另一边却还露着新鲜的石色。",
+    "主角起身退了两步，从来时的方向重新望过去。站在巷口只能看见较旧的一道，走到树后才能看清另外一道。昨日听到的两种说法，或许各自只说出了从一侧能见到的情形。想到这里，主角先把原本要问的话咽了回去，免得一开口就把自己的推测也带了进去。",
+    "墙脚有一小片干燥的地方，散着几粒粗砂。主角捡起其中一粒，在掌心里轻轻捻开。砂粒的颜色与石面相近，里头却混着一点细碎的草屑。昨夜的雨水从墙上淌下来，在这片干地外绕出一道浅沟。那里先前大概有东西挡过雨，只是如今已经看不出完整的轮廓。",
+    "巷子里渐渐有了脚步声。主角往旁边让开，给经过的人留出一条路。一双沾泥的鞋从水洼边踏过，溅起的泥点差一点落到细线上。方才还能从容察看的痕迹，随着来往的人越来越多，恐怕很快就会变样。主角得趁它们还在，先想好要留下哪一部分，才不至于顾此失彼。",
+    "仔细回忆来路，主角想起转角处也有一块相似的石头。当时只顾着找树，没留神那块石头背后是什么样子。若两处都有相同的刻痕，就能知道这种痕迹在附近是否寻常。只是从这里走到转角再回来，总要耽搁些工夫，期间谁也说不准会有多少人从树下经过。",
+    "主角又看了看盖住刻痕的叶片。细线的一端正从叶下露出来，另一端陷在石缝里，靠近缝口的地方绕着一个很小的结。只要稍微拨开浮泥，或许就能看出结是怎样打的。不过泥一旦挪动，细线原来埋得有多深，朝着哪个方向，便很难再让旁人看个明白。",
+    "日光慢慢爬过墙顶，照亮了巷子里的一小段路。水洼里的倒影随着风动，主角终于看清树根和墙脚之间还有一条窄窄的空隙。站到另一头往回看，先前连在一起的两道印子分开了，中间隔着一道被草叶掩住的缺口。若想把事情说清，连观察时站在什么地方也得一并记住。",
+    "远处传来开门的响动，主角将细枝搁回树根旁，默默把刚才看过的地方按顺序又过了一遍。真正能确定的只有石上的刻痕、新旧不同的颜色和那根打结的细线。至于是谁留下的，是否同昨日的事有关，都还没有足够的根据。主角不愿把旁人的一句猜测轻易当作答案。",
+)
+_FOLLOWUP_END_ZH = "主角得在离开前作出取舍，先记下刻痕的位置，去转角查看另一块石头，或留在树下等人来印证。"
+
+
+def _daily_story_zh(budget: NarrativeBudget, *, followup: bool = False) -> str:
+    source = _FOLLOWUP_PARAGRAPHS_ZH if followup else _DAILY_PARAGRAPHS_ZH
+    ending = _FOLLOWUP_END_ZH if followup else _DAILY_END_ZH
     paragraphs: list[str] = []
-    for paragraph in _DAILY_PARAGRAPHS_ZH:
+    for paragraph in source:
         paragraphs.append(paragraph)
-        story = "\n\n".join([*paragraphs, _DAILY_END_ZH])
+        story = "\n\n".join([*paragraphs, ending])
         if (
             budget.length.target_min
             <= measure_narrative_length(story, "zh")
@@ -152,14 +171,21 @@ def deterministic_e2e_response(
         # Fixture for the optional model judge only, never a validator bypass.
         # Unknown/modified prose must not receive a blanket successful verdict;
         # the actual quick validator, continuity ledger and Harness still run.
-        fixture = _daily_story_zh(narrative_budget)
         _, story_separator, story_and_constraints = user_prompt.partition(
             "【待检查的故事】\n"
         )
         candidate, constraints_separator, _ = story_and_constraints.partition(
             "\n\n【世界模型约束】"
         )
-        if story_separator and constraints_separator and candidate.strip() == fixture:
+        if (
+            story_separator
+            and constraints_separator
+            and any(
+                candidate.strip()
+                == _daily_story_zh(narrative_budget, followup=followup)
+                for followup in (False, True)
+            )
+        ):
             return json.dumps({"issues": [], "should_retry": False})
         return None
     if system_prompt.startswith(STORY_NOVELIST_ZH):
@@ -167,30 +193,41 @@ def deterministic_e2e_response(
             narrative_budget is not None
             and narrative_budget.length.unit == "characters"
         ):
-            return _daily_story_zh(narrative_budget)
+            return _daily_story_zh(
+                narrative_budget,
+                followup=f"昨日完整故事：{_DAILY_PARAGRAPHS_ZH[0]}" in user_prompt,
+            )
         return _E2E_STORY_ZH
     if system_prompt.startswith(STORY_NOVELIST_EN):
         return _E2E_STORY_EN
     if system_prompt.startswith(OPTION_GENERATOR_ZH):
-        if _DAILY_PARAGRAPHS_ZH[0] in user_prompt:
-            return json.dumps(
-                {
-                    "options": [
-                        {
-                            "text": text,
-                            "likely_choice": recommended,
-                            "effects": {"energy": -3, "knowledge": 2},
-                        }
-                        for text, recommended in (
-                            ("继续核对尚未确认的线索", True),
-                            ("先问清事情中的关键疑点", False),
-                            ("谨慎回应并保留查证余地", False),
-                        )
-                    ]
-                },
-                ensure_ascii=False,
+        if _FOLLOWUP_END_ZH in user_prompt:
+            choices = (
+                "先记下两处刻痕的位置",
+                "到转角查看另一块石头",
+                "留在树下等人印证",
             )
-        return json.dumps(_E2E_OPTIONS_ZH, ensure_ascii=False)
+        elif _DAILY_END_ZH in user_prompt:
+            choices = (
+                "继续核对尚未确认的线索",
+                "先问清事情中的关键疑点",
+                "谨慎回应并保留查证余地",
+            )
+        else:
+            return json.dumps(_E2E_OPTIONS_ZH, ensure_ascii=False)
+        return json.dumps(
+            {
+                "options": [
+                    {
+                        "text": text,
+                        "likely_choice": index == 0,
+                        "effects": {"energy": -3, "knowledge": 2},
+                    }
+                    for index, text in enumerate(choices)
+                ]
+            },
+            ensure_ascii=False,
+        )
     if system_prompt.startswith(OPTION_GENERATOR_EN):
         return json.dumps(_E2E_OPTIONS_EN)
     if system_prompt.startswith(STORY_CONTINUATION_ZH):
