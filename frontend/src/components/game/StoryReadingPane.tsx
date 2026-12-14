@@ -15,9 +15,7 @@ interface Props {
 export function StoryReadingPane({ id, paragraphs, active, open, onListen, onReadingEnd }: Props) {
   const pane = useRef<HTMLElement>(null);
   const playing = useRef<HTMLButtonElement>(null);
-  const selection = useRef<HTMLButtonElement>(null);
   const [browsing, setBrowsing] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
   const [atEnd, setAtEnd] = useState(false);
   const touchStartY = useRef(0);
 
@@ -46,7 +44,6 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen, onRea
 
   function follow(target: HTMLButtonElement | null) {
     target?.focus({ preventScroll: true });
-    setSelected(null);
     setBrowsing(false);
     setAtEnd(false);
   }
@@ -72,18 +69,14 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen, onRea
       }}>
       {paragraphs.map((paragraph, index) => (
         <button type="button" key={index} ref={index === active ? playing : undefined}
-          aria-current={index === active ? "true" : undefined} aria-pressed={selected === index}
+          aria-current={index === active ? "true" : undefined} title={`从第 ${index + 1} 段开始朗读`}
           onClick={event => {
-            selection.current = event.currentTarget;
-            setSelected(index);
-            setBrowsing(true);
+            onListen(index);
+            follow(event.currentTarget);
           }}>{paragraph}</button>
       ))}
     </section>
     {open && browsing && <div className="flex items-center justify-end gap-3">
-      {selected !== null && <Button type="button" variant="quiet" size="touch" className="mr-auto"
-        aria-label={`从第 ${selected + 1} 段开始朗读`}
-        onClick={() => { onListen(selected); follow(selection.current); }}>从这段听</Button>}
       <Button type="button" variant="quiet" size="touch" onClick={() => follow(playing.current)}>回到正在朗读</Button>
     </div>}
   </>;

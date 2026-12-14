@@ -34,7 +34,6 @@
 .reader-passages button[aria-current="true"]::before {
   content: ""; position: absolute; top: 1.15em; left: 0; height: .8em; width: 3px; border-radius: 2px; background: var(--success-foreground);
 }
-.reader-passages button[aria-pressed="true"] { text-decoration: underline; text-underline-offset: .3em; }
 .reader-passages :focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .reader-transport {
   container: transport / inline-size;
