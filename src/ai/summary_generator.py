@@ -33,6 +33,7 @@ def normalize_narrative_memory(
     raw: Any, source: str, pending_causes: Optional[list[Any]] = None,
 ) -> Dict[str, Any]:
     """Keep optional, bounded story cues separate from authoritative world facts."""
+    from config.prompts.summary_prompts import numbered_causes
     from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
 
     if not isinstance(raw, dict):
@@ -72,6 +73,7 @@ def normalize_narrative_memory(
         row["consequence_id"]: row for row in (pending_causes or [])[:6]
         if isinstance(row, dict) and isinstance(row.get("consequence_id"), str)
     }
+    references = numbered_causes(pending_causes)
     updated: set[str] = set()
     consequences: list[Dict[str, Any]] = []
     for item in entries("consequences"):
@@ -81,11 +83,19 @@ def normalize_narrative_memory(
         cause = clean(item.get("cause"))
         effect = clean(item.get("possible_effect"))
         cid = item.get("consequence_id")
+        ref = item.get("cause_id")
+        if ref is not None and ref != "":
+            if status != "resolved" or cid or not isinstance(ref, str) or ref not in references:
+                continue
+            if cause in references.values() and cause != references[ref]:
+                continue
+            cause = references[ref]
         if status in ("resolved", "continues") and (cid or offered or status == "continues"):
             evidence = clean(item.get("evidence"))
             if (
                 not isinstance(cid, str) or cid not in offered or cid in updated
                 or not evidence or evidence not in source
+                or (cause != offered[cid]["cause"] and any(cause == r["cause"] for r in offered.values()))
             ):
                 continue
             updated.add(cid)
@@ -98,7 +108,7 @@ def normalize_narrative_memory(
             continue
         if status == "pending" and not effect:
             continue
-        if status == "resolved" and pending_causes is not None and cause not in pending_causes:
+        if status == "resolved" and pending_causes is not None and cause not in references.values():
             continue
         names = item.get("involved")
         involved = [

@@ -772,6 +772,11 @@ Identify actions or decisions that may cause chain reactions, and resolution of 
 7. Return ONLY JSON, no other text"""
 
 
+def numbered_causes(causes: Optional[list[Any]]) -> dict[str, str]:
+    """References are valid only for legacy text lists in this request."""
+    return {f"C{i}": cause for i, cause in enumerate((causes or [])[:6], 1) if isinstance(cause, str)}
+
+
 def get_narrative_compression_prompt(
     story: str,
     choice: str,
@@ -807,14 +812,15 @@ def get_narrative_compression_prompt(
     if pending_causes:
         label = (
             "待核对的假设，仅供比对。明确兑现或排除才标 resolved，仅有新进展标 continues。"
-            "逐项复制对应 consequence_id，evidence 必须摘录今日原文或已选行动。无编号的旧记录原样复制 cause。省略无变化项。"
+            "逐项复制对应 consequence_id，evidence 必须摘录今日原文或已选行动。旧格式用 cause_id。省略无变化项。"
             if language == "zh"
             else "Prior hypotheses only. Use resolved only if realized or ruled out, continues for actual progress. "
             "Copy the exact consequence_id and quote today's prose or selected action in evidence. "
-            "For legacy entries without IDs copy the exact cause. Omit unchanged items."
+            "For legacy entries copy cause_id. Omit unchanged items."
         )
         pending_context += "\n" + label + "\n" + "\n".join(
-            "- " + json.dumps(row, ensure_ascii=False) for row in pending_causes[:6]
+            [f"- [cause_id={key}] {cause}" for key, cause in numbered_causes(pending_causes).items()]
+            + ["- " + json.dumps(row, ensure_ascii=False) for row in pending_causes[:6] if isinstance(row, dict)]
         )
 
     if language == "zh":

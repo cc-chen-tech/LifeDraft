@@ -135,11 +135,11 @@ def _open_consequences(days: list[Record], allowed: Optional[set[str]]) -> list[
                 "cause": cause,
                 "possible_effect": effect,
                 "involved": [_text(n, 50) for n in names[:4]] if isinstance(names, list) else [],
-                "day": _day_number(day, i),
+                "source_day": _day_number(day, i),
             }
     return [
         item
-        for item in reversed(active.values())
+        for item in sorted(active.values(), key=lambda row: row["source_day"], reverse=True)
         if allowed is None or all(name in allowed for name in item["involved"])
     ]
 
@@ -187,21 +187,28 @@ def _relevance(item: Record, text: str) -> int:
 def _risks(pending: list[Record], count: int, context: str = "") -> list[Record]:
     if len(pending) < 2:
         return pending
-    # A recent cause plus a low-discrepancy walk from the oldest end. Appending
-    # one new entry per day must not strand the cursor halfway down the list.
-    older = [item for item in pending[1:] if count - item.get("last_seen", -10) >= 3]
-    if not older:
-        return pending[:1]
-    phase = (count * 0.618033988749895) % 1
-    pick = older[-1 - int(phase * len(older))]
-    # Reserve at least half the turns for exploration, even with a recurring cast.
-    if context and count % 2 == 0:
-        scores = [_relevance(item, context) for item in older]
-        top = max(scores)
-        if top > 0:
-            matches = [item for item, score in zip(older, scores) if score == top]
-            pick = matches[-1 - int(phase * len(matches))]
-    return [pending[0], pick]
+    # Keep the oldest visible every week and sweep other older entries in
+    # doubling passes. Daily arrivals cannot push an early choice out of reach.
+    if len(pending) == 2 or count % 7 == 0:
+        pick = pending[-1]
+    else:
+        turn = count - count // 7
+        pass_start = 1 << (turn.bit_length() - 1)
+        offset = (turn - pass_start) % (len(pending) - 2)
+        pick = pending[-2 - offset]
+
+    # Keep the rotation independent of scene matches. If no new risk arrived,
+    # the other slot can follow a person or phrase from yesterday's scene.
+    primary = pending[0]
+    if context and primary.get("source_day", count) < count:
+        eligible = [
+            item for item in pending if item is not pick and count - item.get("last_seen", -10) >= 3
+        ]
+        if eligible:
+            primary = max(eligible, key=lambda item: _relevance(item, context))
+    if count - pick.get("last_seen", -10) < 3:
+        return [primary]
+    return [primary, pick]
 
 
 def _context(days: list[Record]) -> str:
@@ -247,7 +254,7 @@ _CHOICE_CUE = re.compile(
 
 
 def _landmarks(days: list[Record], focus: Optional[list[Record]] = None) -> list[Record]:
-    relevant = {item["day"] for item in focus or []}
+    relevant = {item["source_day"] for item in focus or []}
 
     def importance(index: int) -> tuple[int, int, int]:
         day = days[index]
@@ -468,7 +475,8 @@ def scene_direction(
         }
     if risks:
         data["open_risks"] = [
-            {key: item[key] for key in ("cause", "possible_effect", "involved")} for item in risks
+            {key: item[key] for key in ("cause", "possible_effect", "involved", "source_day")}
+            for item in risks
         ]
     zh = language == "zh"
     pressure = _dramatic_progress(state, days, protagonist, data, zh)

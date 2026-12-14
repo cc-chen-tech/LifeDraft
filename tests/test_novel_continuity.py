@@ -111,7 +111,7 @@ def test_referenced_effect_cools_down_and_resolution_list_contains_current_scene
     assert "决定7" in {r["cause"] for r in plan(days)["open_risks"]}
 
 
-@pytest.mark.parametrize("step,minimum", [(1, 80), (3, 50), (7, 25)])
+@pytest.mark.parametrize("step,minimum", [(1, 174), (3, 58), (7, 25)])
 def test_672_days_keep_early_risks_in_rotation_with_two_slots(step, minimum):
     pending = []
     returned = set()
