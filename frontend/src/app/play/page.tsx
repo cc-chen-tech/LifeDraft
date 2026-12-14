@@ -965,7 +965,7 @@ export default function PlayPage() {
             context={{
               source_type: "current_story",
               game_id: Number(gameId),
-              week: progress?.week ?? null,
+              week: progress?.week ?? playerState?.timeline?.week_number ?? null,
               round_number: currentRound ?? null,
               stage: "event",
               attempt_id: `${playerState?.timeline?.current_date}-${playerState?.timeline?.day_index}`,

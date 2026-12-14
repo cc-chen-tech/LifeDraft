@@ -8,6 +8,7 @@ import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from 
 import { cn } from "@/lib/utils";
 
 interface VoicePickerProps {
+  narrator?: boolean;
   voices: MiniMaxVoiceOption[];
   selectedVoiceId: string;
   previewingVoice: string | null;
@@ -30,6 +31,7 @@ const FALLBACK_VOICES: MiniMaxVoiceOption[] = [
 ];
 
 export function VoicePicker({
+  narrator,
   voices,
   selectedVoiceId,
   previewingVoice,
@@ -70,7 +72,7 @@ export function VoicePicker({
 
   return (
     <div>
-      <h3 className="text-sm font-medium text-[var(--text-supporting)]">朗读音色</h3>
+      <h3 className="text-sm font-medium text-[var(--text-supporting)]">{narrator ? "旁白音色" : "朗读音色"}</h3>
       <div className="flex min-h-16 items-center justify-between gap-4">
         <div>
           <p className="text-lg">{selectedVoice.label}</p>

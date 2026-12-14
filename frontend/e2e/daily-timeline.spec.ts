@@ -22,6 +22,9 @@ function createPlayableWav(): Buffer {
 }
 
 async function stubHighQualityNarration(page: Page): Promise<void> {
+  await page.route('**/api/voice-reading/cast/*', route => route.fulfill({
+    json: { enabled: false, revision: 0, actors: [] },
+  }));
   await page.route('**/api/voice-reading/settings', (route) =>
     route.fulfill({
       status: 200,
@@ -196,6 +199,9 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await page.route(`**/api/images/scene/${gameId}/**`, (route) =>
     route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ detail: 'fixture' }) }),
   );
+  await page.route('**/api/voice-reading/cast/*', route => route.fulfill({
+    json: { enabled: false, revision: 0, actors: [] },
+  }));
   await page.route('**/api/voice-reading/settings', (route) =>
     route.fulfill({
       status: 200,

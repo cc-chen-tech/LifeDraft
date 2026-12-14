@@ -22,7 +22,7 @@ AI 叙事人生模拟游戏：通过多轮事件生成、选择推进、关系�
 - 叙事质量档位（`fast / expert / master`）
 - 叙事风格系统（古风/现代/科幻等风格自动匹配）
 - 场景插画与角色/物品/地标收集系统（批量生成、时代一致性约束、人物面部一致性）
-- MiniMax 分段 TTS、段落起读与按日续播进度
+- MiniMax 分段 TTS、[多人配音与角色试听](docs/story-cast.md)、段落起读与按日续播进度
 - 好友系统、角色预设与开场生成功能
 - 成就系统（AchievementEngine）与人生回顾（LifeReview）
 - 4D 资源状态（energy / mood / knowledge / wealth）

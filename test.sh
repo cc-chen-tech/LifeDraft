@@ -435,6 +435,9 @@ run_mypy() {
         src/game/assistant_grounding.py
         src/services/story_tts_provider.py
         src/services/story_voice_reading.py
+        src/services/story_cast.py
+        src/services/story_cast_render.py
+        src/services/story_dialogue.py
         src/services/story_voice_repository.py
         src/services/entity_recognition_service.py
         src/ai/narrative/style_matcher.py
@@ -551,6 +554,7 @@ run_contract() {
         tests/test_character_settings_api_contract.py \
         tests/test_shift_left_e2e_contract_no_mock.py \
         tests/test_preset_cast_authority_contract.py \
+        tests/test_story_cast.py \
         tests/test_story_voice_reading_contract.py \
         tests/test_story_voice_chapter_contract.py \
         tests/test_story_voice_routes_v2.py \

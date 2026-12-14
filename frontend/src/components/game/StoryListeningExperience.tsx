@@ -44,6 +44,7 @@ import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { StoryReadingPane } from "./StoryReadingPane";
+import { StoryCastSettings, type Cast, type CastChange } from "./StoryCastSettings";
 import { VoicePicker } from "./VoicePicker";
 
 type ListeningStatus =
@@ -207,6 +208,16 @@ export function StoryListeningExperience({
   const [activeParagraph, setActiveParagraph] = useState(0);
   const [positionMs, setPositionMs] = useState(0);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
+  const [cast, setCast] = useState<Cast | null>(null);
+  const [castGame, setCastGame] = useState<number | null>(null);
+  const settingsGeneration = useRef(0);
+  const [settingsRetry, setSettingsRetry] = useState(0);
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const [savingCast, setSavingCast] = useState(false);
+  const [castError, setCastError] = useState("");
+  const castRevision = cast?.enabled ? cast.revision : undefined;
+  const progressHash = castRevision == null ? textHash : textHash + "-cast-" + castRevision;
+  const previewGeneration = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [choiceSheet, setChoiceSheet] = useState<"waiting" | "open" | "dismissed">("waiting");
   const hasChoices = !historyNavigation && options.length > 0;
@@ -224,16 +235,31 @@ export function StoryListeningExperience({
   const currentSegment = segments.find(
     (segment) => segment.paragraph_index === activeParagraph,
   );
-  const previewVoice = async (voiceId: string) => {
+  const stopPreview = useCallback(() => {
+    previewGeneration.current++;
     previewAudioRef.current?.pause();
-    setPreviewingVoice(voiceId);
+    setPreviewingVoice(null);
+  }, []);
+  const previewVoice = async (voiceId: string, actorId?: string) => {
+    if (status === "playing") handlePrimaryAction();
+    else {
+      autoPlayRequestedRef.current = false;
+      cancelActivePlayback();
+    }
+    const token = ++previewGeneration.current;
+    previewAudioRef.current?.pause();
+    setPreviewingVoice(actorId ? actorId + "/" + voiceId : voiceId);
     try {
-      const preview = await api.voice_reading.preview(voiceId);
+      const preview = actorId
+        ? await api.voice_reading.preview(voiceId, { game_id: context.game_id, actor_id: actorId })
+        : await api.voice_reading.preview(voiceId);
+      if (token !== previewGeneration.current) return;
       const audio = new Audio(preview.audio_url);
       previewAudioRef.current = audio;
-      audio.onended = () => setPreviewingVoice(null);
+      audio.onended = () => { if (token === previewGeneration.current) setPreviewingVoice(null); };
       await audio.play();
     } catch (error) {
+      if (token !== previewGeneration.current) return;
       setPreviewingVoice(null);
       setErrorMessage(error instanceof Error ? error.message : "音色试听失败");
     }
@@ -341,9 +367,17 @@ export function StoryListeningExperience({
     let active = true;
     chapterCompletionNotifiedRef.current = false;
     setChoiceSheet("waiting");
+    setSettingsLoaded(false);
+    setReloadRequired(false);
+    setSavingCast(false);
+    setCast(null);
+    setCastGame(null);
     const audio = audioRef.current;
-    void Promise.all([api.voice_reading.getSettings(), storyVoiceTextToHash(storyText)])
-      .then(([settings, hash]) => {
+    void Promise.all([
+      api.voice_reading.getSettings(), storyVoiceTextToHash(storyText),
+      api.voice_reading.getCast(context.game_id),
+    ])
+      .then(([settings, hash, savedCast]) => {
         if (!active) return;
         const catalog = (settings.voice_catalog || []).filter((voice) =>
           voice.language === "普通话" || voice.language === "粤语",
@@ -360,6 +394,9 @@ export function StoryListeningExperience({
         setAutoRead(settings.auto_read_enabled);
         autoReadRef.current = settings.auto_read_enabled;
         autoPlayRequestedRef.current = settings.auto_read_enabled;
+        setCast(savedCast);
+        setCastGame(context.game_id);
+        setCastError("");
         setTextHash(hash);
         setHashedStory(storyText);
         setSettingsLoaded(true);
@@ -367,20 +404,32 @@ export function StoryListeningExperience({
       .catch((error) => {
         if (!active) return;
         setStatus("failed");
+        setReloadRequired(true);
         setErrorMessage(error instanceof Error ? error.message : "无法读取朗读设置");
       });
     return () => {
       active = false;
+      settingsGeneration.current += 1;
       generationRef.current += 1;
       clearRecoveryWatchdog();
       playbackGenerationRef.current += 1;
       playRequestRef.current = null;
       playingAudioRef.current = null;
+      stopPreview();
       if (audio) audio.pause();
       if (browserSpeechAvailable()) window.speechSynthesis.cancel();
       browserUtteranceRef.current = null;
     };
-  }, [storyText]);
+  }, [context.game_id, storyText, stopPreview, settingsRetry]);
+
+  useEffect(() => {
+    if (!settingsOpen || !cast?.enabled || !jobId) return;
+    let active = true;
+    void api.voice_reading.getCast(context.game_id).then(data => {
+      if (active && data.revision === castRevision) setCast(data);
+    }).catch(() => { if (active) setCastError("人物列表暂时无法更新"); });
+    return () => { active = false; };
+  }, [settingsOpen, cast?.enabled, castRevision, context.game_id, jobId, providerReady]);
 
   const revealChoices = () => {
     if (hasChoices && choiceSheet === "waiting") setChoiceSheet("open");
@@ -474,7 +523,7 @@ export function StoryListeningExperience({
   useEffect(() => {
     const narratableSource =
       context.source_type === "current_story" || context.source_type === "history_round";
-    if (!settingsLoaded || !textHash || hashedStory !== storyText || !narratableSource) return;
+    if (castGame !== context.game_id || !settingsLoaded || !textHash || hashedStory !== storyText || !narratableSource) return;
     const generation = ++generationRef.current;
     let active = true;
     const controller = new AbortController();
@@ -482,7 +531,7 @@ export function StoryListeningExperience({
     const identity = {
       game_id: context.game_id,
       day_index: context.day_index ?? 0,
-      text_hash: textHash,
+      text_hash: progressHash,
       voice_id: selectedVoice,
       speed,
     };
@@ -557,6 +606,7 @@ export function StoryListeningExperience({
             text: storyText,
             text_hash: textHash,
           },
+          ...(castRevision == null ? {} : { cast_revision: castRevision }),
           voice_id: selectedVoice,
           speed,
           auto_play: autoReadRef.current,
@@ -574,6 +624,12 @@ export function StoryListeningExperience({
       } catch (error) {
         if (!active || generation !== generationRef.current) return;
         reportDiagnostic("voice_request_failed", { phase: "request", gameId: context.game_id });
+        if ((error as { status?: number })?.status === 409 && castRevision != null) {
+          setReloadRequired(true);
+          setStatus("failed");
+          setErrorMessage("人物配音已更新，请重新读取朗读设置。");
+          return;
+        }
         setProviderFailed(true);
         setStatus((current) => providerSegmentsRef.current.some((segment) => segment.audio_url) ? current : "failed");
         setErrorMessage(error instanceof Error ? error.message : "高质量语音生成失败");
@@ -586,6 +642,9 @@ export function StoryListeningExperience({
     };
   }, [
     applyJob,
+    castGame,
+    castRevision,
+    progressHash,
     context.attempt_id,
     context.day_index,
     context.game_id,
@@ -611,7 +670,7 @@ export function StoryListeningExperience({
       session.release();
       progressSessionRef.current = null;
     };
-  }, [context.attempt_id, context.day_index, context.game_id, context.round_number, context.source_type, context.stage, context.story_date, context.week, selectedVoice, speed, storyText, textHash]);
+  }, [context.attempt_id, context.day_index, context.game_id, context.round_number, context.source_type, context.stage, context.story_date, context.week, selectedVoice, speed, storyText, textHash, progressHash]);
 
   const persistProgress = useCallback(
     (paragraphIndex: number, milliseconds: number, completed = false, retainAfterRelease = false) => {
@@ -620,7 +679,7 @@ export function StoryListeningExperience({
         game_id: context.game_id,
         day_index: context.day_index ?? 0,
         story_date: context.story_date,
-        text_hash: textHash,
+        text_hash: progressHash,
         voice_id: selectedVoice,
         speed,
         paragraph_index: paragraphIndex,
@@ -629,7 +688,7 @@ export function StoryListeningExperience({
       };
       progressSessionRef.current?.write(progress, retainAfterRelease);
     },
-    [context.day_index, context.game_id, context.story_date, hashedStory, selectedVoice, speed, storyText, textHash],
+    [context.day_index, context.game_id, context.story_date, hashedStory, selectedVoice, speed, storyText, textHash, progressHash],
   );
 
   const restoreProvider = (paragraphIndex: number) => {
@@ -1133,6 +1192,36 @@ export function StoryListeningExperience({
     }
   };
 
+  const reloadSettings = () => {
+    cancelActivePlayback();
+    previousIdentityRef.current = "";
+    setErrorMessage("");
+    setStatus("preparing");
+    setSettingsRetry(value => value + 1);
+  };
+
+  const changeCast = async (change: CastChange) => {
+    if (!cast || savingCast || castGame !== context.game_id) return;
+    const generation = settingsGeneration.current;
+    setSavingCast(true);
+    setCastError("");
+    stopPreview();
+    try {
+      const updated = await api.voice_reading.updateCast(context.game_id, { ...change, revision: cast.revision });
+      if (generation !== settingsGeneration.current) return;
+      cancelActivePlayback();
+      setCast(updated);
+    } catch (error) {
+      if (generation !== settingsGeneration.current) return;
+      if ((error as { status?: number })?.status === 409) {
+        setCastError("人物配音已在别处更新。请重新读取设置后再选择。");
+        setReloadRequired(true);
+      } else setCastError("未能保存配音，请稍后重试。");
+    } finally {
+      if (generation === settingsGeneration.current) setSavingCast(false);
+    }
+  };
+
   const handleVoiceSelect = (value: string) => {
     cancelActivePlayback();
     setSelectedVoice(value);
@@ -1365,7 +1454,7 @@ export function StoryListeningExperience({
                 onClick={handleRestart} aria-label="从头朗读" title="从头朗读">
                 <RotateCcw /><span>从头朗读</span>
               </Button>
-              <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
+              <Sheet open={settingsOpen} onOpenChange={open => { setSettingsOpen(open); if (!open) stopPreview(); }}>
                 <SheetTrigger asChild>
                   <Button type="button" variant="quiet" size="touch" className="px-1 text-xs"
                     aria-label="朗读设置" title="朗读设置">
@@ -1381,7 +1470,13 @@ export function StoryListeningExperience({
                     </SheetClose>
                   </div>
                   <SheetDescription className="sr-only">调整本故事的旁白、语速和自动播放。</SheetDescription>
-                  <VoicePicker voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
+                  {castError && <p role="alert" className="mb-2 text-sm">{castError}</p>}
+                  {reloadRequired && <Button type="button" variant="quiet" onClick={reloadSettings}>重新读取朗读设置</Button>}
+                  {cast && castGame === context.game_id && (
+                    <StoryCastSettings key={cast.revision} cast={cast} voices={voiceCatalog} saving={savingCast}
+                      previewing={previewingVoice} onChange={changeCast} onPreview={previewVoice} />
+                  )}
+                  <VoicePicker narrator={cast?.enabled} voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
                     onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
                   <label className="mt-3 flex min-h-12 items-center justify-between text-sm">
                     语速
@@ -1410,7 +1505,11 @@ export function StoryListeningExperience({
               } else restoreProvider(activeParagraphRef.current);
             }}>恢复原音色</Button>
           ) : null}
-          {networkRetryVisible ? (
+          {reloadRequired ? (
+            <Button type="button" variant="narrative" size="touch" className="mx-auto mt-4 flex" onClick={reloadSettings}>
+              重新读取朗读设置
+            </Button>
+          ) : networkRetryVisible ? (
             <Button
               type="button"
               variant="narrative"

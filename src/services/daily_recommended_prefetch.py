@@ -1023,8 +1023,11 @@ def _prefetch_story_voice(
     tts_started = time.monotonic()
     try:
         service = StoryVoiceReadingService(StoryVoiceReadingRepository(db))
+        from src.database.models import StoryCast
+        cast = db.get(StoryCast, game_id)
         timeline = projected_state.timeline or {}
         request = StoryVoiceReadingRequest(
+            cast_revision=cast.revision if cast and cast.enabled else None,
             context=ReadingContext(
                 source_type="recommended_prefetch",
                 game_id=game_id,
@@ -1041,7 +1044,9 @@ def _prefetch_story_voice(
             speed=speed,
             auto_play=False,
         )
-        response: Any = service.request_recommended_prefetch(user_id, request)
+        response: Any = service.request_recommended_prefetch(
+            user_id, request, projected=projected_state.to_dict() if request.cast_revision is not None else None
+        )
         db.commit()
         DailyRecommendedPrefetchRepository(db).attach_tts(
             task_id,

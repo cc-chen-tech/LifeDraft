@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime
+from uuid import uuid4
 from typing import Any, Callable, Generator, TypeVar, cast
 
 from sqlalchemy import (
@@ -19,7 +20,7 @@ from sqlalchemy import (
     inspect,
     text,
 )
-from sqlalchemy.orm import DeclarativeBase, Session, relationship, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session, relationship, sessionmaker
 
 from config.settings import settings
 
@@ -145,6 +146,7 @@ class Game(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
+    story_cast = relationship("StoryCast", uselist=False, cascade="all, delete-orphan")
     story_publication = relationship(
         "StoryPublication", back_populates="game", uselist=False, cascade="all, delete-orphan"
     )
@@ -491,6 +493,20 @@ class GamePlaylist(Base):
 
     # Relationships
     game = relationship("Game", back_populates="playlist")
+
+
+class StoryCast(Base):
+    """Optimistic version protects assignments against concurrent chapter requests."""
+
+    __tablename__ = "story_casts"
+    game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.game_id", ondelete="CASCADE"), primary_key=True)
+    scope: Mapped[str] = mapped_column(String(32), nullable=False, default=lambda: uuid4().hex)
+    dialogue: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    actors: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    __mapper_args__ = {"version_id_col": version}
 
 
 class VoiceReadingSetting(Base):
