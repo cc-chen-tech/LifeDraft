@@ -6,6 +6,8 @@ Only the fictional fixture and its generated prose are used. No application data
 
 import argparse
 import json
+import logging
+from contextlib import contextmanager
 import os
 import secrets
 from pathlib import Path
@@ -18,6 +20,46 @@ from src.game.game_loop import GameLoop
 from src.game.round.daily_choice_processor import project_daily_choice
 
 METRICS = ("causality", "character", "pacing", "continuation")
+
+
+class ExtractionCheck(logging.Handler):
+    """Observe both checked-out versions, including the unmodified baseline.
+
+    Both extraction methods return valid-looking dictionaries on failure.
+    Require their positive structured-parse markers, even for zero world facts.
+    Missing or changed instrumentation fails closed. Do not keep model payloads.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.success = set()
+        self.failed = False
+
+    def emit(self, record):
+        if record.funcName not in ("compress_narrative", "extract_world_updates"):
+            return
+        if record.levelno >= logging.ERROR:
+            self.failed = True
+        if record.getMessage().startswith(
+            ("[Narrative] Compressed to ", "[WorldExtract] Extracted ")
+        ):
+            self.success.add(record.funcName)
+
+
+@contextmanager
+def require_extraction(day):
+    logger = logging.getLogger("src.ai.summary_generator")
+    previous = logger.level
+    check = ExtractionCheck()
+    logger.addHandler(check)
+    logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        logger.removeHandler(check)
+        logger.setLevel(previous)
+    if check.failed or check.success != {"compress_narrative", "extract_world_updates"}:
+        raise RuntimeError(f"Unverified or degraded extraction on day {day}")
 
 
 def generate(target: Path) -> None:
@@ -46,7 +88,8 @@ def generate(target: Path) -> None:
                 loop.player_state, event, option_index=option
             ).state
             loop.current_event = None
-            loop._process_daily_record(event.event_id)
+            with require_extraction(i + 1):
+                loop._process_daily_record(event.event_id)
             record = loop.player_state.day_history[-1]
             if record["postprocessing_status"] != "complete":
                 raise RuntimeError(f"Extraction failed on day {i + 1}")
