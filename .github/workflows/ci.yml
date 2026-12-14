@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 32
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -90,17 +90,15 @@ jobs:
           set -euo pipefail
           python -m pip install -r requirements.txt
           mkdir "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/reading"
-          # A harness-only follow-up compares against the parent of the planner
-          # change. Reject accidental comparisons between identical versions.
-          base=HEAD^1
-          if git diff --quiet "$base" HEAD -- src config; then
-            base=HEAD~2
-          fi
-          if git diff --quiet "$base" HEAD -- src config; then
-            echo "::error::No application change found in the last two commits"
+          # Harness-only and unrelated frontend merges must not shift the comparison.
+          change="$(git log -1 --format=%H -- src/ai/daily_scene.py)"
+          test -n "$change"
+          base="$(git rev-parse --verify "$change^1")"
+          if git diff --quiet "$base" HEAD -- src/ai/daily_scene.py; then
+            echo "::error::The planner is identical on both sides of the comparison"
             exit 1
           fi
-          git rev-parse "$base"
+          echo "Comparing $base with $GITHUB_SHA"
           git archive "$base" config data src scripts | tar -x -C "$RUNNER_TEMP/baseline"
       - name: Compare two fictional timelines in both reading orders
         env:
