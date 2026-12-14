@@ -531,10 +531,28 @@ test.describe('StoryListeningExperience audio transport', () => {
     const errorDiagnostic = await expectErrorWatchdogArmed(fixture, 0, FIXTURE_AUDIO_PATH);
     await page.waitForTimeout(STALL_WATCHDOG_MS - 500);
     expect(routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH)).toHaveLength(1);
-    await expect.poll(
-      () => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length,
-      { timeout: 5_000 },
-    ).toBeGreaterThanOrEqual(2);
+    try {
+      await expect.poll(
+        () => routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH).length,
+        { timeout: 5_000 },
+      ).toBeGreaterThanOrEqual(2);
+    } catch (error) {
+      const state = await page.evaluate(() => {
+        const audio = document.querySelector<HTMLAudioElement>('audio[data-active]');
+        return {
+          path: location.pathname,
+          hidden: document.hidden,
+          player: document.querySelector('.reader-transport')?.textContent,
+          mediaError: audio?.error?.code,
+          network: audio?.networkState,
+          ready: audio?.readyState,
+          paused: audio?.paused,
+          position: audio?.currentTime,
+        };
+      });
+      console.error('Missing audio retry', JSON.stringify({ state, events: fixture.diagnostics }));
+      throw error;
+    }
     const secondSourceRequest = routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH)[1];
     if (!secondSourceRequest) throw new Error('Missing second chapter audio request');
     expect(secondSourceRequest.observedAtMs - errorDiagnostic.observedAtMs).toBeGreaterThanOrEqual(7_950);
