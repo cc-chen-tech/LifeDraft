@@ -176,11 +176,15 @@ def deterministic_e2e_response(
             return json.dumps(
                 {
                     "options": [
-                        {"text": text, "effects": {"energy": -3, "knowledge": 2}}
-                        for text in (
-                            "继续核对尚未确认的线索",
-                            "先问清事情中的关键疑点",
-                            "谨慎回应并保留查证余地",
+                        {
+                            "text": text,
+                            "likely_choice": recommended,
+                            "effects": {"energy": -3, "knowledge": 2},
+                        }
+                        for text, recommended in (
+                            ("继续核对尚未确认的线索", True),
+                            ("先问清事情中的关键疑点", False),
+                            ("谨慎回应并保留查证余地", False),
                         )
                     ]
                 },

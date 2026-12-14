@@ -142,8 +142,13 @@ def test_strict_daily_fixture_passes_real_generation_pipeline_offline(monkeypatc
     )
     assert event.delivery_notice is None
     assert len(event.event_description) >= 800
-    assert len(event.options) == 3
-    assert all("会议" not in option.text for option in event.options)
+    # A contextual fallback also has three choices. Check the actual fixture
+    # so a rejected recommendation cannot silently exercise the fallback.
+    assert [(option.text, option.likely_choice) for option in event.options] == [
+        ("继续核对尚未确认的线索", True),
+        ("先问清事情中的关键疑点", False),
+        ("谨慎回应并保留查证余地", False),
+    ]
 
 
 def test_e2e_judge_fixture_does_not_accept_unrelated_prose_or_enable_in_production(
