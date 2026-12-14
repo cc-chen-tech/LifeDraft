@@ -873,6 +873,12 @@ export function StoryListeningExperience({
         pendingResumePositionRef.current = null;
       }
     }
+    // A cached failure can arrive between mounting the element and this
+    // effect. Source activation clears the earlier timer, so recheck it.
+    if (audio.error && autoPlayRequestedRef.current && !networkRetryRequired) {
+      scheduleRecoveryWatchdog(audio, source, "error");
+      return;
+    }
     // Some browsers defer buffering until play() is requested. Metadata still restores the saved position.
     if (autoPlayRequestedRef.current && !networkRetryRequired) {
       playAudio(audio, source);
@@ -1045,6 +1051,9 @@ export function StoryListeningExperience({
 
   const handleTimeUpdate = (audio: HTMLAudioElement, source: string) => {
     if (!isCurrentAudio(audio, source)) return;
+    // load() emits a zero-time update before metadata restores the old cue.
+    // Never persist this transient rewind or move the active paragraph.
+    if (audio.currentTime === 0 && (pendingResumePositionRef.current ?? 0) > 0) return;
     const chapterMilliseconds = audio.currentTime * 1000;
     const firstSegment = segments.at(0);
     const timedSegment = segments.find((segment, index) => {
@@ -1071,16 +1080,9 @@ export function StoryListeningExperience({
       recoveryStartPositionMsRef.current !== null &&
       chapterMilliseconds > recoveryStartPositionMsRef.current;
     if (playbackAdvanced) {
-      const playingAudio = playingAudioRef.current;
-      if (
-        playingAudio?.audio === audio &&
-        playingAudio.source === source &&
-        playingAudio.generation === playbackGenerationRef.current
-      ) {
-        armRecoveryWatchdog(audio, source, true);
-      } else {
-        clearRecoveryWatchdog();
-      }
+      // Seeking to saved progress can fire timeupdate before playing.
+      // Keep the deadline alive even if the play promise is still pending.
+      armRecoveryWatchdog(audio, source, true);
     }
     const now = Date.now();
     if (now - lastProgressWriteRef.current >= 5_000) {
@@ -1289,8 +1291,8 @@ export function StoryListeningExperience({
       audio.pause();
       return;
     }
-    if (!autoPlayRequestedRef.current) return;
     recordAudioDiagnostic(mediaState);
+    if (!autoPlayRequestedRef.current) return;
     armRecoveryWatchdog(audio, source);
   };
 
