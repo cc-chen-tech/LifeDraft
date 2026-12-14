@@ -1046,7 +1046,7 @@ export function StoryListeningExperience({
       latestPlayRequestIdRef.current += 1;
       // load() clears MediaError. Remember it first: a failed preload may
       // never fetch again until there is an explicit playback request.
-      const failedSource = audio.error !== null;
+      const failedSource = Boolean(audio.error);
       audio.load();
       if (failedSource) playAudio(audio, source, true);
       else armRecoveryWatchdog(audio, source);
