@@ -556,15 +556,14 @@ test.describe('StoryListeningExperience audio transport', () => {
     const secondSourceRequest = routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH)[1];
     if (!secondSourceRequest) throw new Error('Missing second chapter audio request');
     expect(secondSourceRequest.observedAtMs - errorDiagnostic.observedAtMs).toBeGreaterThanOrEqual(7_950);
-    // A delayed retry may lose the browser's autoplay gesture. The transport
-    // recovery is complete once the real source has reloaded; a user click is
-    // then the portable way to resume on both configured browser projects.
-    // Query and click in one browser task. Recovery can start playback between
-    // an isVisible() check and click(), which would turn the same control into
-    // "暂停朗读" and make the test pause healthy playback by mistake.
-    await page.evaluate(() => {
-      document.querySelector<HTMLButtonElement>('button[aria-label="播放朗读"]')?.click();
-    });
+    // Policy denial requires a trusted tap. Wait for an actual playback
+    // outcome so the click cannot inadvertently pause an automatic restart.
+    const blocked = page.getByText('语音已就绪，点播放继续朗读', { exact: true });
+    const playing = page.getByRole('button', { name: '暂停朗读', exact: true });
+    await expect(blocked.or(playing).first()).toBeVisible();
+    if (await blocked.isVisible()) {
+      await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+    }
     await expectRealPlayback(page);
   });
 
