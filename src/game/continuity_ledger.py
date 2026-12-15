@@ -732,7 +732,9 @@ class ContinuityLedger:
                         and story_text.startswith(canonical_name, match.start("name"))
                     ):
                         continue
-                    if not _is_role_name_claim(match, self.immutable_identities):
+                    if not _is_role_name_claim(
+                        match, canonical_name, self.immutable_identities
+                    ):
                         continue
                     issues.append(
                         ContinuityIssue(
@@ -1005,7 +1007,9 @@ _ROLE_NAME = re.compile(
 )
 
 
-def _is_role_name_claim(match: re.Match[str], identities: Mapping[str, Any]) -> bool:
+def _is_role_name_claim(
+    match: re.Match[str], owner: str, identities: Mapping[str, Any]
+) -> bool:
     candidate = match.group("name")
     label = match.group("label")
     if label == "名叫":
@@ -1020,7 +1024,9 @@ def _is_role_name_claim(match: re.Match[str], identities: Mapping[str, Any]) -> 
         return True
     compound = candidate.startswith(_COMPOUND_SURNAMES)
     surname_length = 2 if compound else 1
-    if candidate[surname_length:] in ("先生", "女士", "师傅", "老师"):
+    if owner.startswith(candidate[:surname_length]) and candidate[surname_length:] in (
+        "先生", "女士", "师傅", "老师"
+    ):
         return False
     if compound:
         return len(candidate) >= 3
