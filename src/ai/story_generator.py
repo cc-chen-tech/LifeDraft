@@ -25,6 +25,7 @@ from config.prompts._helpers import (
 )
 from config.prompts.story_prompts import (
     build_daily_story_mode_constraint,
+    build_scene_cast_reminder,
     resolve_protagonist_name,
 )
 from src.ai.budgets import (
@@ -927,6 +928,10 @@ class StoryGenerator:
             if required_name and required_name not in required_people_names:
                 required_people_names.append(required_name)
 
+        cast_reminder = build_scene_cast_reminder(
+            available_people_names, required_people_names, language
+        )
+
         def _quick_validate_round_story_impl(candidate: str) -> QuickValidationResult:
             result = quick_validate_story(
                 story_text=candidate,
@@ -1007,6 +1012,10 @@ class StoryGenerator:
                         "quality_level": self.quality_level.value,
                     }
                 )
+            # Keep the same hard cast constraints after the previous draft on
+            # every repair path, without duplicating them in the history prefix.
+            if cast_reminder:
+                kwargs["user_prompt"] += cast_reminder
             # Candidate prose stays private until every hard gate and option
             # construction has succeeded. Suppress provider streaming so a
             # rejected draft can never flash in the reader.

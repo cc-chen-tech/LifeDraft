@@ -268,6 +268,17 @@ class TestCollectExistingPeople:
         ]
         result = svc._collect_existing_people(settings, pending)
         assert len(result) == 3
+        assert settings["relationships"]["key_people"] == [{"name": "Alice", "role": "同事"}]
+        assert svc._collect_existing_people(settings, pending) == result
+
+    def test_collects_legacy_relationships_without_mutating_cast(self):
+        svc = _make_service(_make_state())
+        settings = {"relationships": [{"name": "王明"}]}
+        pending = [{"character_data": {"name": "顾长明"}}]
+        assert svc._collect_existing_people(settings, pending) == [
+            {"name": "王明"}, {"name": "顾长明"}
+        ]
+        assert settings["relationships"] == [{"name": "王明"}]
 
     def test_pending_without_name_is_skipped(self):
         """Pending entries without a name should not be added."""

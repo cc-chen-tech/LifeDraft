@@ -173,6 +173,9 @@ _CHINESE_DIGITS = {
     "八": 8,
     "九": 9,
 }
+# Also used by the story entity recognizer. The first character of a
+# compound surname need not be a single-character surname (e.g. 上官).
+_COMPOUND_SURNAMES = ("欧阳", "司马", "上官", "诸葛")
 _COMMON_SURNAMES = set(
     "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜戚谢邹喻柏水窦章云苏潘葛奚范彭郎鲁韦昌马苗凤花方俞任袁柳唐罗薛雷贺倪汤滕殷毕郝邬安常乐于傅皮卞齐康伍余元顾孟平黄和穆萧尹姚邵汪祁毛禹狄米贝明臧计伏成戴宋茅庞熊纪舒屈项祝董梁杜阮蓝闵席季麻强贾路娄江童颜郭梅盛林钟徐邱骆高夏蔡田樊胡凌霍虞万支柯管卢莫房裘缪干解应宗丁宣邓郁单杭洪包左石崔吉龚程嵇邢裴陆荣翁荀羊甄曲封芮储靳汲邴糜松井段富巫乌焦巴弓牧隗山谷车侯宓蓬全郗班仰秋仲伊宫宁仇栾暴甘厉戎祖武符刘景詹束龙叶幸司韶黎乔苍双闻莘党翟谭贡劳逄姬申扶堵冉宰郦雍桑桂濮牛寿通边扈燕冀郏浦尚农温别庄晏柴瞿阎连茹习艾鱼容向古易慎戈廖庾终暨居衡步都耿满弘匡国文寇广禄阙东欧殳沃利蔚越夔隆师巩厍聂晁勾敖融冷訾辛阚那简饶空曾毋沙乜养鞠须丰巢关蒯相查后荆红游竺权盖益桓公"
 )
@@ -713,22 +716,24 @@ class ContinuityLedger:
     ) -> List[ContinuityIssue]:
         """Reject transferring a canonical person's role to a replacement name."""
         issues: List[ContinuityIssue] = []
-        action_boundary = r"(?=说道|说|走|拿|递|和|与|确认|负责|，|。|、|；|\s|$)"
         for canonical_name, identity in self.immutable_identities.items():
             for role in _unique_text(identity.get("roles") or []):
                 if len(role) < 2 or role not in story_text:
                     continue
-                pattern = (
-                    re.escape(role)
-                    + r"[：:，,\s]*(?:名叫|叫)?"
-                    + r"([\u4e00-\u9fff]{2,4}?)"
-                    + action_boundary
-                )
-                for match in re.finditer(pattern, story_text):
-                    observed_name = match.group(1)
-                    if (
-                        observed_name == canonical_name
-                        or observed_name[0] not in _COMMON_SURNAMES
+                # Search each role independently. An ambiguous mention must
+                # not consume a later, explicit reassignment.
+                for mention in re.finditer(re.escape(role), story_text):
+                    match = _ROLE_NAME.match(story_text, mention.end())
+                    if not match:
+                        continue
+                    observed_name = match.group("name")
+                    if observed_name == canonical_name or (
+                        len(observed_name) < len(canonical_name)
+                        and story_text.startswith(canonical_name, match.start("name"))
+                    ):
+                        continue
+                    if not _is_role_name_claim(
+                        match, canonical_name, self.immutable_identities
                     ):
                         continue
                     issues.append(
@@ -995,15 +1000,63 @@ def _context_window(text: str, needle: str, radius: int) -> str:
     return text[max(0, index - radius) : min(len(text), index + len(needle) + radius)]
 
 
+# Don't cross a vocative comma unless the next phrase explicitly names someone.
+_ROLE_NAME = re.compile(
+    r"[ \t]*(?:(?:[，,：:][ \t]*)?(?P<label>名叫|叫)[ \t]*|[：:][ \t]*)?"
+    r"(?P<name>[\u4e00-\u9fff]{2,4}?)(?=(?P<action>说|走|拿|递|确认|负责)|和|与|[，。、；,.;\s]|$)"
+)
+
+
+def _is_role_name_claim(
+    match: re.Match[str], owner: str, identities: Mapping[str, Any]
+) -> bool:
+    candidate = match.group("name")
+    label = match.group("label")
+    if label == "名叫":
+        return True
+    # 叫 can introduce a command (师傅叫陈澄拿表). It does not by itself
+    # turn the following phrase into a name.
+    if label == "叫" and (
+        match.group("action") or (candidate[:-1] in identities and candidate[-1] in "来去")
+    ):
+        return False
+    if candidate in identities:
+        return True
+    compound = candidate.startswith(_COMPOUND_SURNAMES)
+    surname_length = 2 if compound else 1
+    if owner.startswith(candidate[:surname_length]) and candidate[surname_length:] in (
+        "先生", "女士", "师傅", "老师"
+    ):
+        return False
+    if compound:
+        return len(candidate) >= 3
+    if candidate[0] not in _COMMON_SURNAMES or len(candidate) > 3:
+        return False
+    # 那 is a surname and a demonstrative. Punctuation or a conjunction
+    # after 师傅那… is insufficient evidence for a new person.
+    if candidate.startswith("那") and not label:
+        return match.group("action") in ("说", "负责")
+    return True
+
+
 def _extract_role_claims(segment: str, name: str) -> List[str]:
     """Return role titles grammatically asserted about ``name`` in a short segment."""
     claims: List[str] = []
     escaped_name = re.escape(name)
     for title in _ROLE_TITLES:
         escaped_title = re.escape(title)
+        # Require a local assertion or a delimited apposition. In
+        # “说到顾长明，父亲放下钥匙” the father starts a new clause.
+        modifier = (
+            r"(?:(?:(?!是)[\u4e00-\u9fff]){1,10}的)?"
+            if title in ("父亲", "母亲")
+            else r"[\u4e00-\u9fff]{0,12}"
+        )
         patterns = (
-            rf"{escaped_name}.{{0,2}}(?:是|作为|担任|出任|成了|成为|转任|身份是).{{0,14}}{escaped_title}",
-            rf"{escaped_name}[，,:：].{{0,12}}{escaped_title}",
+            rf"{escaped_name}(?:[，,:：]\s*|[\u4e00-\u9fff]{{0,2}}(?<!不))"
+            rf"(?:是|作为|担任|出任|成了|成为|转任|身份是)(?!不是)[\u4e00-\u9fff]{{0,14}}"
+            rf"{escaped_title}(?!的|[\u4e00-\u9fff]{{1,3}}来的)",
+            rf"{escaped_name}[，,:：]\s*{modifier}{escaped_title}(?=[，,:：。；！？\s]|$)",
             rf"{escaped_title}{escaped_name}",
         )
         if any(re.search(pattern, segment) for pattern in patterns):
