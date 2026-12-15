@@ -1260,6 +1260,16 @@ class StoryGenerator:
             issues: list[str],
         ) -> str:
             issue_lines = "\n".join(f"- {issue}" for issue in issues[:8])
+            if "第一人称" in issue_lines:
+                issue_lines += (
+                    "\n- 旁白用人物姓名或他、她。对白、书信原文和内心独白中的“我”"
+                    "须放在成对引号内，交代说话人。"
+                )
+            elif "first-person" in issue_lines.lower():
+                issue_lines += (
+                    "\n- Use third person for narration. Attribute direct speech, letters "
+                    "and first-person thoughts and enclose them in paired double quotes."
+                )
             if language == "zh":
                 return (
                     base_prompt

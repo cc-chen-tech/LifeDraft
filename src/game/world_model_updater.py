@@ -20,6 +20,13 @@ from src.utils.financial_narrative import (
 
 logger = logging.getLogger(__name__)
 
+_TRANSIT_MODES = ("traveling", "travel")
+_LOCATION_MODES = ("resident", "visiting", *_TRANSIT_MODES)
+
+
+def _location_text(value: object) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
 
 class WorldModelUpdater:
     """Manages incremental updates to the world model."""
@@ -42,45 +49,54 @@ class WorldModelUpdater:
         locations = wm_data.get("character_locations", {})
 
         for update in location_updates:
-            action = update.get("action", "")
-            character = update.get("character", "")
-            if not action or not character:
+            if not isinstance(update, dict):
+                continue
+            action = _location_text(update.get("action"))
+            character = _location_text(update.get("character"))
+            if action not in ("move", "confirm") or not character:
+                continue
+            previous = locations.get(character) or {}
+            mode = _location_text(update.get("mode"))
+            if update.get("mode") is not None and mode not in _LOCATION_MODES:
+                # Do not promote malformed model output into location facts.
+                continue
+            current = _location_text(update.get("location"))
+            target = _location_text(update.get("to"))
+
+            # Older prompts used "to" for both actions. While travelling, an
+            # explicit current position takes precedence over the destination.
+            if action == "confirm" or mode in _TRANSIT_MODES:
+                place = current or target
+            else:
+                place = target or current
+            if not place:
                 continue
 
-            if action == "move":
-                to_loc = update.get("to", "")
-                if not to_loc:
-                    continue
-                region = to_loc[:2] if len(to_loc) > 2 else to_loc
-                locations[character] = {
-                    "location": to_loc,
-                    "region": region,
-                    "since_week": current_week,
-                    "travel_mode": update.get("mode", "resident"),
-                    "from": update.get("from", ""),
-                    "reason": update.get("reason", ""),
-                }
-                logger.info(
-                    f"📍 位置更新: {character} -> {to_loc} ({update.get('mode', 'resident')})"
-                )
+            old_mode = previous.get("travel_mode")
+            if action == "confirm" and not mode and not current and old_mode in _TRANSIT_MODES:
+                # A destination alone cannot end a trip or erase its route.
+                continue
+            same_place = previous.get("location") == place
+            if not mode:
+                # Keep the legacy default for first observations. A later
+                # change of place alone does not establish a new residence.
+                mode = "visiting" if previous else "resident"
+                if same_place and old_mode in _LOCATION_MODES:
+                    mode = old_mode
+            if action == "confirm" and same_place and old_mode == mode:
+                continue
 
-            elif action == "confirm":
-                loc = update.get("location", "")
-                if not loc:
-                    continue
-                if character not in locations:
-                    region = loc[:2] if len(loc) > 2 else loc
-                    locations[character] = {
-                        "location": loc,
-                        "region": region,
-                        "since_week": current_week,
-                        "travel_mode": "resident",
-                        "reason": update.get("reason", ""),
-                    }
-                    logger.info(f"📍 位置确认(新): {character} @ {loc}")
-                else:
-                    locations[character]["location"] = loc
-                    logger.info(f"📍 位置确认: {character} @ {loc}")
+            record = {
+                "location": place,
+                "region": place[:2],
+                "since_week": current_week,
+                "travel_mode": mode,
+                "reason": _location_text(update.get("reason")),
+            }
+            if action == "move":
+                record["from"] = _location_text(update.get("from"))
+            locations[character] = record
+            logger.info("📍 位置更新: %s -> %s (%s)", character, place, mode)
 
         wm_data["character_locations"] = locations
 

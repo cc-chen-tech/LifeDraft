@@ -44,6 +44,16 @@ class LocationInfo:
     since_week: int = 0  # When they arrived / were established here
     travel_mode: str = "resident"  # "resident" / "visiting" / "traveling"
 
+    def story_position(self, zh: bool) -> str:
+        """Preserve a known route without claiming the traveler has arrived."""
+        place = str(self.location or "").strip()
+        if self.travel_mode not in ("traveling", "travel"):
+            return place
+        status = "旅途中" if zh else "traveling"
+        if not place or place.lower() in {"旅途中", "在途", "traveling", "travelling"}:
+            return status
+        return f"{status}（{place}）" if zh else f"{status} ({place})"
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "location": self.location,
@@ -683,6 +693,27 @@ class WorldModel:
             language,
         )
 
+    def build_location_reminder(self, protagonist: str, language: str) -> str:
+        """Summarize resolved locations only, never raw saves or stale projections."""
+        zh = language == "zh"
+        names = [protagonist, *(person.get("name", "") for person in self.required_cast)]
+        items = []
+        for name in dict.fromkeys(names):
+            loc = self.character_locations.get(name)
+            if not name or not loc:
+                continue
+            position = loc.story_position(zh)
+            if position:
+                short = position if len(position) <= 36 else position[:35] + "…"
+                items.append(f"{name} — {short}")
+            if len(items) == 3:
+                break
+        if not items:
+            return ""
+        if zh:
+            return "、".join(items) + "。会面前逐人交代异地或在途者如何抵达。"
+        return ", ".join(items) + ". Show how each traveler arrives before meeting."
+
     def _build_location_constraints(self, zh: bool) -> str:
         if not self.character_locations:
             return ""
@@ -696,14 +727,14 @@ class WorldModel:
         vague_chars = []  # (name, loc, status) 位置模糊的角色
 
         for name, loc in self.character_locations.items():
-            loc_lower = loc.location.lower()
+            loc_lower = (loc.location or "").lower()
             is_vague = False
             vague_status = ""
 
             # 检测是否为模糊位置
             if zh:
                 for kw in vague_keywords_zh:
-                    if kw in loc.location:
+                    if kw in loc_lower:
                         is_vague = True
                         vague_status = loc.location
                         break
@@ -715,9 +746,9 @@ class WorldModel:
                         break
 
             # 旅途中模式也算模糊位置
-            if loc.travel_mode == "traveling":
+            if loc.travel_mode in ("traveling", "travel"):
                 is_vague = True
-                vague_status = vague_status or ("旅途中" if zh else "traveling")
+                vague_status = loc.story_position(zh)
 
             if is_vague:
                 vague_chars.append((name, loc, vague_status))
@@ -766,8 +797,8 @@ class WorldModel:
             lines.append("  3. 角色出现在与其当前位置矛盾的地点")
             lines.append("")
             lines.append("  ✅ 【正确的处理方式】：")
-            lines.append("  - 人物A在地点X，人物B在地点Y：他们只能通过通讯方式互动")
-            lines.append("  - 如需面对面互动：必须先写人物A从X移动到Y的过程")
+            lines.append("  - 分处两地时，采用符合时代的远程联络。出发、购票或计划都不等于已到达。")
+            lines.append("  - 面对面互动前，逐人交代异地或在途者如何抵达同一地点。双方都在路上时要写清两条动线。")
             lines.append("=" * 60)
         else:
             lines.append("=" * 60)
@@ -828,10 +859,10 @@ class WorldModel:
             lines.append("")
             lines.append("  ✅ [CORRECT approach]:")
             lines.append(
-                "  - Character A at Location X, Character B at Location Y: they can only interact via communication"
+                "  - While apart, use era-appropriate remote contact. A plan, ticket or departure is not an arrival."
             )
             lines.append(
-                "  - For face-to-face interaction: MUST first narrate Character A traveling from X to Y"
+                "  - Show how each traveler reaches the shared scene before any in-person interaction, including both arrivals if both are in transit."
             )
             lines.append("=" * 60)
         return "\n".join(lines)

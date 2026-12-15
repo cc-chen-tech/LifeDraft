@@ -1288,6 +1288,7 @@ def build_daily_story_mode_constraint(
 【每日故事模式 v2】
 今天是 {timeline.get('current_date')}（第{timeline.get('day_number')}天）。日期由界面统一展示，正文不得添加日期、周数、轮次或章节标题。
 {prior_context}
+用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。对白、书信和内心独白原文用成对引号。
 生成今天的完整故事，必须承接昨日选择和实际结算；故事结尾只形成今天唯一的决策点，选项用于决定明天的承接。{first_day}"""
 
     first_day_en = ""
@@ -1306,6 +1307,7 @@ def build_daily_story_mode_constraint(
 [Daily Story Mode v2]
 Today is {timeline.get('current_date')} (day {timeline.get('day_number')}). The interface displays the date; do not add date, week, round, or chapter headings to the prose.
 {prior_context}
+Narrate the chosen action in third person. Put direct speech, letters and first-person thoughts in paired quotation marks.
 Write today's complete story, carrying forward the previous choice and applied effects. End at one decision point whose options determine tomorrow's continuation.{first_day_en}"""
 
 
@@ -1756,6 +1758,7 @@ def get_story_only_prompt(
 
     # ★ 构建红线约束摘要（开头+结尾强化）
     critical_summary = _build_critical_summary(
+        protagonist_name=protagonist_name,
         pending_storylines=pending_storylines,
         established_facts=established_facts,
         world_model=world_model,
@@ -2253,6 +2256,7 @@ def get_round_event_prompt(
 
         # ★ 构建红线约束摘要
         critical_summary_zh = _build_critical_summary(
+            protagonist_name=protagonist_name,
             pending_storylines=pending_storylines,
             established_facts=established_facts,
             world_model=world_model,
@@ -2410,6 +2414,7 @@ Usage tip: Use as character memories, dialogue references, or background context
 
         # ★ 构建红线约束摘要
         critical_summary_en = _build_critical_summary(
+            protagonist_name=protagonist_name,
             pending_storylines=pending_storylines,
             established_facts=established_facts,
             world_model=world_model,

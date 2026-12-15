@@ -308,7 +308,7 @@ class ConsistencyValidator:
                                 fix_parts.append(f"  → 原文证据：{issue.evidence}")
                             fix_parts.append(f"  → 修正方案：{issue.fix_suggestion}")
                         fix_parts.append(
-                            "  提示：人物必须在其当前位置出现，如需移动必须先交代。可使用通讯方式（电话/信件/法术通讯）代替面对面交流。"
+                            "  在首次同场动作之前逐人交代从各自位置出发、抵达的过程。无法及时抵达时，改为符合时代的远程联络，并删除依赖同场的动作。"
                         )
                     else:
                         fix_parts.append("\n⛔[GEOGRAPHIC ERRORS - MOST CRITICAL]")
@@ -316,7 +316,7 @@ class ConsistencyValidator:
                             fix_parts.append(f"  ❗ {issue.description}")
                             fix_parts.append(f"  → Fix: {issue.fix_suggestion}")
                         fix_parts.append(
-                            "  Note: Characters MUST appear at their current location. For travel, narrate it first. Use communication (phone/letters/magic) instead of face-to-face."
+                            "  Show how each traveler leaves their own location and arrives before the first shared action. If travel is infeasible, use era-appropriate remote contact and remove all physical interaction."
                         )
 
                 # ★ 其他 CRITICAL 问题

@@ -1943,6 +1943,7 @@ def _build_critical_summary(
     established_facts: Optional[list] = None,
     world_model: Optional[Any] = None,
     language: str = "zh",
+    protagonist_name: Optional[str] = None,
 ) -> str:
     """
     构建红线约束摘要（约50-100 tokens），用于在 prompt 开头和结尾强化关键约束。
@@ -1988,17 +1989,13 @@ def _build_critical_summary(
             else:
                 parts.append(f"• Key commitments: {joined}")
 
-    # 3. 从 world_model 中提取 CRITICAL 位置约束
-    if world_model is not None:
-        try:
-            loc_text = world_model.get_protagonist_location(language) if hasattr(world_model, "get_protagonist_location") else None
-            if loc_text:
-                if language == "zh":
-                    parts.append(f"• 位置约束: {loc_text}")
-                else:
-                    parts.append(f"• Location: {loc_text}")
-        except Exception:
-            pass
+    # Use the same resolved view as the full constraints, including stale-data filtering.
+    reminder = getattr(world_model, "build_location_reminder", None)
+    if callable(reminder):
+        loc_text = reminder(protagonist_name or "", language)
+        if loc_text:
+            label = "位置约束" if language == "zh" else "Location"
+            parts.append(f"• {label}: {loc_text}")
 
     if not parts:
         return ""
