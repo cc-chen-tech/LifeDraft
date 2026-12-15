@@ -12,7 +12,7 @@ _ATTRIBUTED_SPEECH = re.compile(
     r"(?<![\u3400-\u9fff])(?:"
     r"(?:信|纸条|便条|短信|日记)(?:上|中|里)写(?:着|道)"
     r"|(?P<speaker>[\u3400-\u9fff]{1,8}?)"
-    r"(?:在[\u3400-\u9fff]{0,10}(?:[里中上旁下边前后间内]|门口|车站|街角|站台))?"
+    r"(?:在(?P<setting>[\u3400-\u9fff]{1,12}?))?"
     r"(?:对自己)?(?:轻声|低声|小声)?"
     r"(?:说道|答道|心想|暗想|告诉自己|写道|说|问|想))"
     r"[，,:：][ \t\u3000]*我[^。！？；….!?;\n]*"
@@ -43,6 +43,13 @@ def without_attributed_speech(
 
     def mask_speech(match: re.Match[str]) -> str:
         speaker = match.group("speaker")
-        return "。" if speaker is None or speaker in speakers else match.group()
+        if speaker is not None and speaker not in speakers:
+            return match.group()
+        # Accept bounded settings like 在电话那头 without a place-name list.
+        # Negation or a change of speaker makes attribution uncertain.
+        setting = match.group("setting") or ""
+        if re.search(r"[不没未听让叫被我你他她说问]|拒绝|否认|有人", setting):
+            return match.group()
+        return "。"
 
     return _ATTRIBUTED_SPEECH.sub(mask_speech, narrative)
