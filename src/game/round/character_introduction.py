@@ -140,7 +140,13 @@ class CharacterIntroductionService:
         existing_people = []
 
         if "relationships" in character_settings:
-            existing_people = character_settings["relationships"].get("key_people", [])
+            # The deduplication pool includes people who are not yet in the story.
+            # Never append them to the authoritative cast through a list alias.
+            relationships = character_settings["relationships"]
+            if isinstance(relationships, list):
+                existing_people = list(relationships)
+            elif isinstance(relationships, dict):
+                existing_people = list(relationships.get("key_people") or [])
 
         if "family" in character_settings:
             family_members = character_settings["family"].get("family_members", [])

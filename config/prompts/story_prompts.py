@@ -1907,6 +1907,33 @@ Now begin writing the story:"""
     return prompt
 
 
+def build_scene_cast_reminder(
+    available: list[str], required: list[str], language: str
+) -> str:
+    """Use the exact names checked on every draft, including revised drafts."""
+    if not available and not required:
+        return ""
+    zh = language == "zh"
+    lines = []
+    if required:
+        names = ("、" if zh else ", ").join(required)
+        lines.append(
+            f"[MUST] 正文中必须逐个登场的人物为{names}。每人至少一次用原名写出具体行动或对话。"
+            "可用符合时代的通话或书信，不能只在选项里出现。"
+            if zh
+            else f"[MUST] Each of these people must appear by exact name in the prose: {names}. "
+            "Give each an action or dialogue, including an era-appropriate call or letter if apart."
+        )
+    if zh:
+        lines.append(
+            "检查全文和对白。只用名单原名，勿用姓氏拼接师傅、叔、哥等称呼。"
+            "原名出现后可单用代词或不带姓的称谓。不得把不同人物合并。"
+        )
+    if not lines:
+        return ""
+    return "\n\n" + "\n".join(lines) + ("\n只输出完整故事。" if zh else "\nReturn only the full story.")
+
+
 def get_relationship_event_context(events: list, era: str, language: str) -> str:
     """
     生成关系事件上下文供AI使用
