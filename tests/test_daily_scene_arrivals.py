@@ -80,3 +80,63 @@ def test_daily_choice_is_an_action_not_first_person_prose():
     text = build_daily_story_mode_constraint(ctx, {}, "zh")
     assert "瞒着母亲我买票的事" in text
     assert "第三人称" in text and "成对引号" in text
+
+
+@pytest.mark.parametrize("selected", [0, 1])
+def test_reloaded_projection_only_grounds_the_chosen_arrival(selected):
+    from config.feature_flags import reset_features, set_feature
+    from scripts.evaluate_daily_novel import fixture
+    from src.game.round.daily_choice_processor import project_daily_choice
+    from src.game.state import PlayerState
+    from src.game.world_projection_resolver import resolve_world_context
+    from src.game.world_projection_state import apply_world_projection_patch
+
+    event = fixture()[0]
+    event.event_description = "陈澄坐在回镇的班车上。周芸走在镇街上，正往家赶。"
+    event.options[0].text = "继续坐车"
+    event.options[1].text = "陈澄下车走进周家院子，周芸从镇街拐进院门。"
+    routes = {"陈澄": "回镇的班车上", "周芸": "镇街上（返回住处）"}
+    patch = {
+        "event_id": event.event_id,
+        "revision": 1,
+        "day_index": 0,
+        "status": "ready",
+        "source_hash": "test-arrivals",
+        "story_patch_json": {
+            "location_updates": [
+                {"character": name, "action": "move", "mode": "traveling", "to": place}
+                for name, place in routes.items()
+            ]
+        },
+        "option_patches_json": {
+            "0": {},
+            "1": {
+                "location_updates": [
+                    {"character": name, "action": "confirm", "mode": mode, "location": "周家院子"}
+                    for name, mode in (("陈澄", "visiting"), ("周芸", "resident"))
+                ]
+            },
+        },
+    }
+    set_feature("daily_world_projection_v1", True)
+    try:
+        state = project_daily_choice(initial_state(), event, option_index=selected).state
+        assert apply_world_projection_patch(state, patch, option_index=selected)
+        restored = PlayerState.model_validate_json(state.model_dump_json())
+        resolved = resolve_world_context(restored)
+        world = resolved.hard_world_model
+        reminder = world.build_location_reminder("陈澄", "zh")
+        assert reminder.count("周家院子") == 2 * selected
+        for place in routes.values():
+            assert (place in reminder) == (selected == 0)
+        prompt = get_round_event_prompt(
+            restored.to_prompt_context(),
+            "zh",
+            0,
+            "",
+            restored.character_settings,
+            world_model=world,
+        )
+        assert reminder and reminder in prompt
+    finally:
+        reset_features()
