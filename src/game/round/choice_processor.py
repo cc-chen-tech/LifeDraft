@@ -343,7 +343,7 @@ class RoundChoiceProcessor:
         NarrativeManager.process_habit_updates(
             player_state, compression_result.get("habit_updates", [])
         )
-        WorldModelUpdater.process_location_updates(
+        accepted_locations = WorldModelUpdater.process_location_updates(
             player_state, compression_result.get("location_updates", [])
         )
         WorldModelUpdater.process_career_updates(
@@ -434,18 +434,16 @@ class RoundChoiceProcessor:
                         "fact": f"{role}{f'（{employer}）' if employer else ''}",
                     }
                 )
-        for update in compression_result.get("location_updates", []):
-            subject = str(update.get("character") or "").strip()
-            location = str(update.get("to") or update.get("location") or "").strip()
-            if subject and location:
-                ledger_fact_updates.append(
-                    {
-                        "action": "update",
-                        "subject": subject,
-                        "category": "location",
-                        "fact": location,
-                    }
-                )
+        # The raw destination can differ from the accepted in-transit position.
+        for subject, position in accepted_locations.items():
+            ledger_fact_updates.append(
+                {
+                    "action": "update",
+                    "subject": subject,
+                    "category": "location",
+                    "fact": position.story_position(self.language == "zh"),
+                }
+            )
         for update in compression_result.get("commitment_updates", []):
             description = str(update.get("description") or "").strip()
             action = str(update.get("action") or "").strip()

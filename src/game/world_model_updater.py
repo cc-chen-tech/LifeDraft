@@ -13,6 +13,7 @@ from typing import Dict, List, Optional
 from src.game.constants import (DEFAULT_CAREER_LEVEL, GENERIC_CHARACTER_NAMES,
                                 IMPORTANCE_ORDER, ROLE_KEYWORDS,
                                 VALID_CAREER_LEVELS)
+from src.game.world_model import LocationInfo
 from src.utils.financial_narrative import (
     is_authoritative_financial_record,
     sanitize_world_model_financial_authority,
@@ -36,13 +37,16 @@ class WorldModelUpdater:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def process_location_updates(player_state, location_updates: list) -> None:
+    def process_location_updates(
+        player_state, location_updates: list
+    ) -> Dict[str, LocationInfo]:
         """处理从故事压缩中提取的位置变动更新。
 
-        更新 world_model_data.character_locations。
+        更新 world_model_data.character_locations，返回本轮确认的位置供账本使用。
         """
+        accepted: Dict[str, LocationInfo] = {}
         if not player_state or not location_updates:
-            return
+            return accepted
 
         current_week = player_state.week
         wm_data = player_state.world_model_data
@@ -84,6 +88,7 @@ class WorldModelUpdater:
                 if same_place and old_mode in _LOCATION_MODES:
                     mode = old_mode
             if action == "confirm" and same_place and old_mode == mode:
+                accepted[character] = LocationInfo.from_dict(previous)
                 continue
 
             record = {
@@ -96,9 +101,11 @@ class WorldModelUpdater:
             if action == "move":
                 record["from"] = _location_text(update.get("from"))
             locations[character] = record
+            accepted[character] = LocationInfo.from_dict(record)
             logger.info("📍 位置更新: %s -> %s (%s)", character, place, mode)
 
         wm_data["character_locations"] = locations
+        return accepted
 
     # ------------------------------------------------------------------
     # Career updates

@@ -2,6 +2,10 @@
 
 import pytest
 
+from config.prompts.summary_prompts import (
+    get_combined_choice_postprocess_prompt,
+    get_story_compression_prompt,
+)
 from config.prompts.world_prompts import (
     get_daily_world_projection_prompt,
     get_world_extraction_prompt,
@@ -120,6 +124,8 @@ def test_daily_and_legacy_prompts_agree_on_current_place_and_transit(language):
     for prompt in (
         get_daily_world_projection_prompt("旅途中", [], language),
         get_world_extraction_prompt("旅途中", "继续前行", language),
+        get_combined_choice_postprocess_prompt("旅途中", "继续前行", language),
+        get_story_compression_prompt("旅途中", "继续前行", language),
     ):
         assert "location_updates" in prompt
         assert "resident/visiting/traveling" not in prompt

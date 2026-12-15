@@ -41,6 +41,7 @@ class FakeStoryService:
     def __init__(self, language: str = "zh"):
         self.language = language
         self.fact_updates = []
+        self.location_updates = []
 
     # -- methods called by _generate_story_continuation --
     def generate_story_continuation(
@@ -73,7 +74,7 @@ class FakeStoryService:
             "fact_updates": self.fact_updates,
             "foreshadowing_seeds": [],
             "habit_updates": [],
-            "location_updates": [],
+            "location_updates": self.location_updates,
             "career_updates": [],
             "commitment_updates": [],
             "causal_updates": [],
@@ -815,3 +816,22 @@ class TestRoundChoiceProcessorLanguage:
     def test_language_property_zh(self):
         proc = _make_processor(language="zh")
         assert proc.language == "zh"
+
+def test_weekly_ledger_uses_the_accepted_route_not_the_destination():
+    from src.game.world_model import WorldModel
+
+    state = _make_state(player_name="陈澄")
+    service = FakeStoryService()
+    service.location_updates = [
+        {"character": "周芸", "action": "move", "location": "镇街上", "to": "家里", "mode": "traveling"},
+        {"character": "周芸", "action": "confirm", "to": "未到的院子"},
+        {"character": "陈澄", "action": "move", "to": "远方", "mode": "invalid"},
+    ]
+    _make_processor(state, story_service=service)._post_choice_pipeline(
+        _make_event(), "继续等车", "", {}, "周芸正走在镇街上。"
+    )
+    ledger = state.continuity_ledger["mutable_states"]["facts"]
+    assert ledger["location:周芸"]["fact"] == "旅途中（镇街上）"
+    assert "location:陈澄" not in ledger
+    constraints = WorldModel.from_player_state(state).build_constraints_text("zh")
+    assert "家里" not in constraints and "未到的院子" not in constraints
