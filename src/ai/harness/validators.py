@@ -50,20 +50,16 @@ def validate_third_person(story_text: str, context: dict) -> Tuple[bool, str, di
     from src.ai.narrative_perspective import without_attributed_speech
 
     first_person_count = 0
-    sentences = re.split(r"[。！？\n]", without_attributed_speech(story_text))
+    narrative = without_attributed_speech(story_text, context.get("available_people"))
+    sentences = re.split(r"[。！？\r\n]", narrative)
     total_sentences = len([s for s in sentences if s.strip()])
 
     for sentence in sentences:
         sentence = sentence.strip()
         if not sentence:
             continue
-        # 排除在引号内的句子（对话中的"我"是合理的）
-        if re.match(r'^[""「『]', sentence):
-            continue
-        # 检查以第一人称动词开头的非对话句
-        if re.match(
-            r"^[^"
-            "「『]*我(?:想|觉得|认为|决定|走|看|说|听|感到|发现|知道|明白|记得|需要|必须|应该|可以|能|会|要|把|被|在|从|向|对|给|跟|和)",
+        if re.search(
+            r"我(?:想|觉得|认为|决定|走|看|说|听|感到|发现|知道|明白|记得|需要|必须|应该|可以|能|会|要|把|被|在|从|向|对|给|跟|和)",
             sentence,
         ):
             first_person_count += 1

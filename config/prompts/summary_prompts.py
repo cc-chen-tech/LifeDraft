@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from config.prompts._helpers import _build_time_context, _format_people_names
+from config.prompts.world_prompts import _LOCATION_RULES_EN, _LOCATION_RULES_ZH
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
 
 
@@ -334,7 +335,7 @@ def get_story_compression_prompt(
       "from": "原位置（城市或区域）",
       "to": "新位置（城市或区域）",
       "reason": "移动原因（出差/搬家/旅行/回老家等）",
-      "mode": "resident/visiting/traveling"
+      "mode": "visiting"
     }},
     {{
       "character": "人物名",
@@ -457,11 +458,11 @@ def get_story_compression_prompt(
 1. action 类型：
    - move：人物从一个地点移动到另一个地点（出差、搬家、旅行、回老家等）
    - confirm：故事中明确提到某人在某个地点（无移动，但确认了位置信息）
-2. mode 类型（仅 move 时填写）：
+2. mode 类型（按实际情况填写）：
    - resident：长期居住（搬家、定居）
    - visiting：短期拜访或出差
    - traveling：旅行途中
-3. 只记录明确提到的位置变化，不要推测
+3. {_LOCATION_RULES_ZH}
 4. 如果没有位置变动，location_updates 为空数组
 
 【职业变动提取规则 - career_updates】
@@ -604,7 +605,7 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
       "from": "previous location (city or region)",
       "to": "new location (city or region)",
       "reason": "reason for move (business trip/relocation/travel/visiting hometown etc.)",
-      "mode": "resident/visiting/traveling"
+      "mode": "visiting"
     }},
     {{
       "character": "character name",
@@ -727,11 +728,11 @@ Identify geographic location changes or confirmations of characters in the story
 1. action types:
    - move: Character moved from one place to another (business trip, relocation, travel, visiting hometown etc.)
    - confirm: Story explicitly mentions someone being at a specific location (no movement, but position confirmed)
-2. mode types (only for move):
+2. mode types (when known):
    - resident: Long-term residence (relocation, settling down)
    - visiting: Short-term visit or business trip
    - traveling: In transit/traveling
-3. Only record explicitly mentioned location changes, do not speculate
+3. {_LOCATION_RULES_EN}
 4. If no location changes, location_updates should be an empty array
 
 [Career Update Extraction Rules - career_updates]
@@ -1192,7 +1193,8 @@ def get_combined_choice_postprocess_prompt(
     {{"action": "new|strengthen|weaken|remove|change", "character": "角色名", "habit": "习惯描述", "category": "behavioral|speech|emotional|social|lifestyle", "strength": "strong|moderate|emerging", "origin": "习惯来源简述"}}
   ],
   "location_updates": [
-    {{"character": "人物名", "action": "move|confirm", "from": "原位置", "to": "新位置", "reason": "移动原因", "mode": "resident|visiting|traveling"}}
+    {{"character": "人物名", "action": "move", "from": "原位置", "to": "实际所在路段", "reason": "移动原因", "mode": "traveling"}},
+    {{"character": "另一人物", "action": "confirm", "location": "确认所在处", "mode": "visiting"}}
   ],
   "career_updates": [
     {{"character": "人物名", "action": "new|promote|transfer|quit|fired", "new_role": "新职位", "employer": "雇主", "level": "intern|junior|mid|senior|lead|executive"}}
@@ -1216,6 +1218,7 @@ def get_combined_choice_postprocess_prompt(
 - 伏笔种子：每次最多1-2个，只提取有回响潜力的元素，普通日常可为空
 - 人物习惯：只记录有叙事价值的习惯，主角和NPC均可
 - 位置/职业/承诺/因果：只记录明确提到的变化，不要推测
+- {_LOCATION_RULES_ZH}
 - 各字段无变化时返回空数组"""
     else:
         return f"""Complete both tasks in a single JSON object (return JSON only, no other text):
@@ -1245,7 +1248,8 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
     {{"action": "new|strengthen|weaken|remove|change", "character": "name", "habit": "habit description", "category": "behavioral|speech|emotional|social|lifestyle", "strength": "strong|moderate|emerging", "origin": "origin context"}}
   ],
   "location_updates": [
-    {{"character": "name", "action": "move|confirm", "from": "previous location", "to": "new location", "reason": "reason", "mode": "resident|visiting|traveling"}}
+    {{"character": "name", "action": "move", "from": "previous location", "to": "actual route", "reason": "reason", "mode": "traveling"}},
+    {{"character": "another name", "action": "confirm", "location": "confirmed location", "mode": "visiting"}}
   ],
   "career_updates": [
     {{"character": "name", "action": "new|promote|transfer|quit|fired", "new_role": "new position", "employer": "employer", "level": "intern|junior|mid|senior|lead|executive"}}
@@ -1269,4 +1273,5 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
 - Foreshadowing: at most 1-2 per round, only elements with echo potential
 - Habits: only narratively valuable habits, protagonist and NPCs alike
 - Location/career/commitment/causal: only explicitly stated changes, no speculation
+- {_LOCATION_RULES_EN}
 - Empty arrays when nothing changed"""

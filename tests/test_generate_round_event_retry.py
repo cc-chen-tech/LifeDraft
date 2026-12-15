@@ -518,3 +518,26 @@ def test_round_event_fails_closed_after_cast_and_world_validation_failures():
 
     assert mock_client.call.call_count == 2
     mock_option_gen.generate_options_only.assert_not_called()
+
+
+def test_unquoted_first_person_repair_preserves_direct_speech_and_rechecks():
+    generator, client = _make_generator(QualityLevel.EXPERT)
+    narrative = client.call.return_value
+    bad = "我走进屋。" + narrative
+    repaired = "林岚说：“我走错了。”" + narrative
+    client.call.side_effect = [bad, repaired]
+    options = MagicMock()
+    options.generate_options_only.return_value = MagicMock(
+        options=[MagicMock(text="继续核对")]
+    )
+    generator.generate_round_event(
+        player_state={"game_id": 17, "week": 2, "player_name": "林岚"},
+        language="zh",
+        round_number=0,
+        round_context="",
+        option_generator=options,
+    )
+    assert client.call.call_count == 2
+    retry = client.call.call_args_list[1].kwargs["user_prompt"]
+    assert "第一人称" in retry and "成对引号" in retry and bad in retry
+    assert options.generate_options_only.call_args.kwargs["story_description"] == repaired

@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.ai.harness.era_validator import validate_era_consistency
+from src.ai.narrative_perspective import without_attributed_speech
 from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_validation import (
     FindingSeverity,
@@ -339,7 +340,9 @@ class QuickValidator:
             warnings.extend(cast_drift_warnings)
 
         # 3. 检查人称一致性
-        perspective_issues = self._check_perspective_consistency(story_text, language)
+        perspective_issues = self._check_perspective_consistency(
+            story_text, language, available_people
+        )
         issues.extend(perspective_issues)
 
         # 4. 检查时代一致性，包括现代设定被漂移成古代叙事的反向错误。
@@ -1244,52 +1247,21 @@ class QuickValidator:
             return candidate[:-1]
         return candidate
 
-    def _check_perspective_consistency(self, text: str, language: str) -> List[str]:
-        """Check that narrative does not use first-person perspective.
-
-        The game uses second-person perspective ("你" / "you") for immersion,
-        so only first-person ("我" / "I") is prohibited in narrative text.
-        Dialogue inside quotes may use any perspective.
-        """
+    def _check_perspective_consistency(
+        self,
+        text: str,
+        language: str,
+        available_people: Optional[List[str]] = None,
+    ) -> List[str]:
+        """Reject first-person narration outside attributed character speech."""
         issues = []
 
         if language == "zh":
-            # 检查是否混用了第一人称
-            # 方法：在文本前后添加空格，然后匹配被空格/标点包围的"我"或"你"
-            # 这样可以避免字符串开头/结尾的特殊边界问题
-
-            # 先移除所有引号内的内容（对话允许使用任何人称）
-            text_without_quotes = text
-            text_without_quotes = re.sub(r'"[^"]*"', " ", text_without_quotes)
-            text_without_quotes = re.sub(r"'[^']*'", " ", text_without_quotes)
-            text_without_quotes = re.sub(r"「[^」]*」", " ", text_without_quotes)
-            text_without_quotes = re.sub(r"『[^』]*』", " ", text_without_quotes)
-            # 处理中文弯引号 \u201c \u201d 和 \u2018 \u2019
-            text_without_quotes = re.sub(r"\u201c[^\u201d]*\u201d", " ", text_without_quotes)
-            text_without_quotes = re.sub(r"\u2018[^\u2019]*\u2019", " ", text_without_quotes)
-
-            from src.ai.narrative_perspective import without_attributed_speech
-
-            text_without_quotes = without_attributed_speech(text_without_quotes)
-            # 在文本前后添加空格，简化边界检测
-            padded_text = " " + text_without_quotes + " "
-
-            # 匹配被空白或标点包围的"我"
-            # 使用简单的方法：找到所有"我"或"你"的位置，检查前后字符
-            # 边界字符：空白、标点、字符串开头/结尾
-            boundary_chars = set(" \t\n\r。，！？；：,;:!?\"'\"'()（）【】[]《》<>{}")
-
-            has_first_person = False
-
-            for i, char in enumerate(padded_text):
-                if char == "我":
-                    # 检查前一个字符是否是边界字符
-                    # "我"后面可以是任何字符（中文或标点），只要前面是边界即可
-                    prev_char = padded_text[i - 1] if i > 0 else " "
-                    if prev_char in boundary_chars:
-                        has_first_person = True
-
-            if has_first_person:
+            narrative = without_attributed_speech(text, available_people)
+            if re.search(
+                r"""(?:^|[\s。，！？；：…,.;:!?“”‘’「」『』"'()（）【】\[\]《》<>{}])我""",
+                narrative,
+            ):
                 issues.append("故事中使用了第一人称「我」，应使用第三人称")
         else:
             # 英文检查
