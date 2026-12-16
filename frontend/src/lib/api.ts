@@ -169,6 +169,9 @@ async function fetchWithRetry(
 ): Promise<{ response: Response; cleanup: () => void }> {
   const { timeout, ...fetchOptions } = options;
   const externalSignal = fetchOptions.signal;
+  // A lost response can follow a committed save. Replaying these POSTs
+  // would create another game or preset, whereas their list GETs are safe.
+  const creatingSave = fetchOptions.method === 'POST' && (url === '/games' || url === '/presets');
   let lastError: Error | null = null;
   
   for (let i = 0; i < retries; i++) {
@@ -198,7 +201,7 @@ async function fetchWithRetry(
         credentials: 'include',
       });
       
-      if (response.ok || !shouldRetryApiResponse(response.status, url, i)) {
+      if (response.ok || creatingSave || !shouldRetryApiResponse(response.status, url, i)) {
         // Keep the timeout and caller signal linked until fetchJson finishes
         // consuming the body. Aborting only the header fetch is insufficient.
         return { response, cleanup };
@@ -220,7 +223,7 @@ async function fetchWithRetry(
       console.warn(`[API] Request failed, attempt ${i + 1}/${retries}:`, error);
       
       // On last retry, or for endpoints that need immediate fallback, throw immediately.
-      if (!shouldRetryApiError(url, i, retries)) {
+      if (creatingSave || !shouldRetryApiError(url, i, retries)) {
         throw lastError;
       }
     }

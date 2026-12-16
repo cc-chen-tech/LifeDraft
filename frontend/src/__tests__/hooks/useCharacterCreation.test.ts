@@ -122,6 +122,11 @@ describe('useCharacterCreation', () => {
   });
 
   it('does not enqueue portraits when opening an old one-image game', async () => {
+    (global.fetch as jest.Mock).mockImplementation((url: string) => {
+      if (url.startsWith('/api/images/game/')) return Promise.resolve(jsonResponse({ images: [{ image_id: 11, image_url: 'old', entity_key: 'player_main' }] }));
+      if (url === '/api/character/setting') return Promise.resolve(errorResponse(422, 'missing background'));
+      return Promise.resolve(jsonResponse(null));
+    });
     useGameStore.setState({ gameId: 7, creationStep: 3, playerName: 'Test', characterSettings: { family: {}, relationships: {}, traits: {} } } as never);
     useImageStore.setState({ playerImages: [{ image_id: 11, image_url: 'old', game_id: 7 }] } as never);
     renderHook(() => useCharacterCreation());
@@ -1051,6 +1056,41 @@ describe('useCharacterCreation', () => {
       );
     });
 
+    it.each(['unmount', 'back', 'different game'])(
+      'cancels a delayed background retry after %s',
+      async (exit) => {
+        jest.useFakeTimers();
+        try {
+          useGameStore.setState({
+            creationStep: 2, playerName: '阿衡',
+            characterSettings: { story_origin: testOrigin, world: { world_description: '旧州城' } },
+          } as never);
+          (global.fetch as jest.Mock).mockResolvedValue(errorResponse(503, 'provider busy'));
+          const settingsRequests = () => (global.fetch as jest.Mock).mock.calls.filter(
+            ([url]) => url === '/api/character/setting',
+          );
+          const { result, unmount } = renderHook(() => useCharacterCreation());
+          let generation!: Promise<void>;
+          await act(async () => {
+            generation = result.current.runAutoGeneration(false);
+            await jest.advanceTimersByTimeAsync(250);
+          });
+          expect(settingsRequests()).toHaveLength(1);
+          if (exit === 'unmount') unmount();
+          else if (exit === 'back') act(() => result.current.prevCreationStep());
+          else act(() => useGameStore.setState({ gameId: 88 }));
+          await act(async () => {
+            await jest.advanceTimersByTimeAsync(500);
+            await generation;
+          });
+          expect(settingsRequests()).toHaveLength(1);
+          expect(gameSpy.spies.updateCharacterSetting).not.toHaveBeenCalled();
+        } finally {
+          jest.useRealTimers();
+        }
+      },
+    );
+
     it('retries one transient background failure before leaving a step incomplete', async () => {
       jest.useFakeTimers();
       try {
@@ -1662,6 +1702,46 @@ describe('useCharacterCreation', () => {
       });
 
       expect(gameSpy.spies.updateCharacterSetting).toHaveBeenCalledWith('era', newContent);
+    });
+
+    it('keeps edits to different settings independent and waits for both before allowing play', async () => {
+      useGameStore.setState({ gameId: 10, playerName: '林见微', characterSettings: { story_origin: testOrigin } } as never);
+      let finishFamily!: (response: Response) => void;
+      const family = { family_background: '旧家庭' };
+      const traits = { traits: ['谨慎'] };
+      (global.fetch as jest.Mock)
+        .mockImplementationOnce(() => new Promise<Response>(resolve => { finishFamily = resolve; }))
+        .mockResolvedValueOnce(jsonResponse(traits));
+      const { result } = renderHook(() => useCharacterCreation());
+      let edit!: Promise<void>;
+      act(() => { edit = result.current.regenerateSetting('family', '家庭'); });
+      await act(async () => { await result.current.regenerateSetting('traits', '性格'); });
+      expect(gameSpy.spies.updateCharacterSetting).toHaveBeenCalledWith('traits', traits);
+      expect(result.current.isGenerating).toBe(true);
+      await act(async () => {
+        finishFamily(jsonResponse(family));
+        await edit;
+      });
+      expect(gameSpy.spies.updateCharacterSetting).toHaveBeenCalledWith('family', family);
+      expect(result.current.isGenerating).toBe(false);
+    });
+
+    it.each(['relationships', 'family'])('ignores a late %s edit after switching games', async (field) => {
+      useGameStore.setState({ gameId: 10, playerName: '林见微', characterSettings: { story_origin: testOrigin } } as never);
+      let release!: (response: Response) => void;
+      (global.fetch as jest.Mock)
+        .mockImplementationOnce(() => new Promise<Response>(resolve => { release = resolve; }))
+        .mockResolvedValue(jsonResponse({}));
+      const { result } = renderHook(() => useCharacterCreation());
+      let edit!: Promise<void>;
+      act(() => { edit = result.current.regenerateSetting(field, '修订'); });
+      act(() => useGameStore.setState({ gameId: 11 }));
+      await act(async () => {
+        release(jsonResponse({ name: '周丽', relationship: '旧友', family_background: '旧家庭' }));
+        await edit;
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(gameSpy.spies.updateCharacterSetting).not.toHaveBeenCalled();
     });
 
     it('builds and persists a complete relationship candidate before one store update', async () => {

@@ -92,15 +92,19 @@ function validateRelationshipCandidate(
   };
 }
 
-async function retryBackgroundGeneration<T>(request: () => Promise<T>): Promise<T> {
+async function retryBackgroundGeneration<T>(
+  stillCurrent: () => boolean,
+  request: () => Promise<T>,
+): Promise<T> {
   try {
     return await request();
   } catch (error) {
     const status = (error as { status?: number } | null)?.status;
-    if ((error as Error | null)?.name === "AbortError" || status === 422 || (status != null && status < 500)) {
+    if (!stillCurrent() || (error as Error | null)?.name === "AbortError" || (status != null && status < 500)) {
       throw error;
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
+    if (!stillCurrent()) throw error;
     return request();
   }
 }
@@ -279,6 +283,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
   const activeGenerationRef = useRef<AbortController | null>(null);
   const activeGenerationPromiseRef = useRef<Promise<Record<string, unknown>> | null>(null);
   const generationRunIdRef = useRef(0);
+  const settingEditsRef = useRef(new Map<string, symbol>());
   const isMountedRef = useRef(true);
   const backgroundRunRef = useRef(0);
   const [isSavingStep, setIsSavingStep] = useState(false);
@@ -317,8 +322,10 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
 
   useEffect(() => {
     isMountedRef.current = true;
+    const settingEdits = settingEditsRef.current;
     return () => {
       isMountedRef.current = false;
+      settingEdits.clear();
       generationRunIdRef.current += 1;
       backgroundRunRef.current += 1;
       activeGenerationRef.current?.abort();
@@ -501,6 +508,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
 
   const cancelStepGeneration = useCallback(() => {
     generationRunIdRef.current += 1;
+    settingEditsRef.current.clear();
     activeGenerationRef.current?.abort();
     activeGenerationRef.current = null;
     activeGenerationPromiseRef.current = null;
@@ -636,18 +644,18 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
           const people: RelationshipPerson[] = [];
           setAutoGenLabel("生成关键人物");
           for (let pi = 0; pi < 3; pi++) {
-            const person = await retryBackgroundGeneration(() => api.character.generateRelationship({
+            const person = await retryBackgroundGeneration(stillCurrent, () => api.character.generateRelationship({
               ...input, existing_people: people, person_index: pi, total_needed: 3,
             }));
             if (!stillCurrent()) return;
             people.push(validateRelationshipPerson(person));
           }
           setAutoGenLabel("整理人际关系");
-          const summary = await retryBackgroundGeneration(() =>
+          const summary = await retryBackgroundGeneration(stillCurrent, () =>
             api.character.generateRelationshipsSummary({ ...input, key_people: people }));
           result = validateRelationshipCandidate(people, summary.relationships_description, 3);
         } else {
-          result = await retryBackgroundGeneration(() =>
+          result = await retryBackgroundGeneration(stillCurrent, () =>
             api.character.generateSetting({ ...input, setting_type: step }));
           if (!hasContent(result)) throw new Error("生成结果为空");
         }
@@ -799,6 +807,18 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       throw new Error("输入内容超过允许长度，请缩短后重试");
     }
 
+    // Each feedback card can be submitted independently. Only a newer
+    // edit of the same setting supersedes an in-flight edit.
+    const edits = settingEditsRef.current;
+    const edit = Symbol(stepKey);
+    edits.set(stepKey, edit);
+    const stillCurrent = () => {
+      const current = useGameStore.getState();
+      return isMountedRef.current && edits.get(stepKey) === edit &&
+        current.gameId === gameId && current.playerName === playerName &&
+        current.lifeVision === lifeVision &&
+        current.characterSettings.story_origin?.revision === characterSettings.story_origin?.revision;
+    };
     setIsGenerating(true);
     try {
       console.log(`[regenerateSetting] Regenerating ${stepKey}`);
@@ -828,6 +848,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
             feedback: feedback || null,
             language,
           });
+          if (!stillCurrent()) return;
           candidatePeople.push(validateRelationshipPerson(generatedPerson));
         }
 
@@ -838,6 +859,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
           key_people: candidatePeople,
           language,
         });
+        if (!stillCurrent()) return;
         const candidate = validateRelationshipCandidate(
           candidatePeople,
           summaryResult.relationships_description,
@@ -847,6 +869,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
         await api.games.patchCharacterSettings(gameId, {
           relationships: candidate,
         });
+        if (!stillCurrent()) return;
         updateCharacterSetting(stepKey, candidate);
         console.log("[regenerateSetting] relationships committed successfully");
         return;
@@ -861,10 +884,11 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
         feedback: feedback || null,
       });
 
-      // Update characterSettings with the regenerated content
+      if (!stillCurrent()) return;
       updateCharacterSetting(stepKey, result);
       console.log(`[regenerateSetting] ${stepKey} regenerated successfully`);
     } catch (err) {
+      if (!stillCurrent()) return;
       console.error(`[regenerateSetting] Failed to regenerate ${stepKey}:`, err);
       if (
         stepKey === "relationships" &&
@@ -874,7 +898,10 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       }
       throw err;
     } finally {
-      setIsGenerating(false);
+      if (edits.get(stepKey) === edit) {
+        edits.delete(stepKey);
+        if (isMountedRef.current && edits.size === 0) setIsGenerating(false);
+      }
     }
   }, [gameId, playerName, lifeVision, characterSettings, language, updateCharacterSetting, hasBasicInfo]);
 
