@@ -5,13 +5,11 @@ import type {
   PlayerState,
   RoundInfo,
   StoryDeliveryNotice,
+  GameEvent,
 } from "@/lib/types";
 
-export interface PersistedEventSnapshot {
-  story: string;
-  options: EventOption[];
+export interface PersistedEventSnapshot extends GameEvent {
   gameOver: boolean;
-  delivery_notice?: StoryDeliveryNotice;
 }
 
 export interface GameplayStateSnapshot {
@@ -83,6 +81,9 @@ export async function fetchGameplayStateSnapshot(
 
     const state = await response.json() as {
       current_event?: {
+        event_id?: unknown;
+        revision?: unknown;
+        story_date?: unknown;
         event_description?: unknown;
         story_text?: unknown;
         story?: unknown;
@@ -105,12 +106,14 @@ export async function fetchGameplayStateSnapshot(
     const resumePhase = playerState?.resume_view?.phase;
     const progressWeek = state.progress?.week;
     const totalWeeks = state.progress?.total_weeks;
-    const gameOver = resumePhase === "ending" || (
-      typeof progressWeek === "number" &&
-      typeof totalWeeks === "number" &&
-      totalWeeks > 0 &&
-      progressWeek >= totalWeeks
-    );
+    const gameOver = playerState?.timeline?.version === 2
+      ? playerState.timeline.game_over === true
+      : resumePhase === "ending" || (
+          typeof progressWeek === "number" &&
+          typeof totalWeeks === "number" &&
+          totalWeeks > 0 &&
+          progressWeek >= totalWeeks
+        );
     const event = state.current_event;
     if (!event) {
       return { event: null, playerState, progress, roundInfo, gameOver };
@@ -129,6 +132,9 @@ export async function fetchGameplayStateSnapshot(
         story,
         options,
         gameOver,
+        ...(typeof event.event_id === "string" ? { event_id: event.event_id } : {}),
+        ...(typeof event.revision === "number" ? { revision: event.revision } : {}),
+        ...(typeof event.story_date === "string" ? { story_date: event.story_date } : {}),
         ...(deliveryNotice ? { delivery_notice: deliveryNotice } : {}),
       },
       playerState,

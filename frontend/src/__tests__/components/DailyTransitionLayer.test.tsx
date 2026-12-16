@@ -18,6 +18,7 @@ describe("DailyTransitionLayer", () => {
   it("renders narrative copy, exact next date, and reduced-motion-safe styling", () => {
     const { container } = render(
       <DailyTransitionLayer
+        choiceText="先去修表铺问租金"
         transitionText="这一念被妥善收下，明日的门扉正缓缓开启。"
         nextDate="2026-08-14"
         generation={running}
@@ -28,6 +29,8 @@ describe("DailyTransitionLayer", () => {
     expect(screen.getByRole("status")).toHaveTextContent(
       "这一念被妥善收下，明日的门扉正缓缓开启。",
     );
+    expect(screen.getByText("选择已保存")).toBeVisible();
+    expect(screen.getByText("先去修表铺问租金")).toBeVisible();
     expect(screen.getByText("公元 2026 年 8 月 14 日")).toBeInTheDocument();
     expect(container.firstChild).toHaveClass("motion-reduce:transition-none");
     expect(screen.getByRole("button", { name: "正在生成" })).toBeDisabled();

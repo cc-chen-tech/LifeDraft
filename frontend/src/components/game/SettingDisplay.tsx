@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 interface SettingDisplayProps {
   stepKey: string;
   data: Record<string, unknown>;
+  embedded?: boolean;
   isNew?: boolean; // Highlight as newly generated
   className?: string;
 }
@@ -18,6 +19,7 @@ export const SettingDisplay = memo(function SettingDisplay({
   stepKey,
   data,
   isNew = false,
+  embedded = false,
   className,
 }: SettingDisplayProps) {
   if (stepKey === "wealth") return null;
@@ -37,7 +39,7 @@ export const SettingDisplay = memo(function SettingDisplay({
           刚刚生成
         </p>
       )}
-      {renderContent(stepKey, data)}
+      {renderContent(stepKey, data, embedded)}
     </section>
   );
 });
@@ -47,6 +49,7 @@ SettingDisplay.displayName = 'SettingDisplay';
 function renderContent(
   stepKey: string,
   data: Record<string, unknown>,
+  embedded: boolean,
 ) {
   switch (stepKey) {
     case "story_origin":
@@ -60,11 +63,11 @@ function renderContent(
     case "world":
       return <WorldDisplay data={data} />;
     case "family":
-      return <FamilyDisplay data={data} />;
+      return <FamilyDisplay data={data} embedded={embedded} />;
     case "relationships":
-      return <RelationshipsDisplay data={data} />;
+      return <RelationshipsDisplay data={data} embedded={embedded} />;
     case "traits":
-      return <TraitsDisplay data={data} />;
+      return <TraitsDisplay data={data} embedded={embedded} />;
     default:
       // Fallback: formatted JSON
       return (
@@ -172,10 +175,28 @@ function GenderDisplay({ data }: { data: Record<string, unknown> }) {
 }
 
 // ===== World =====
-function WorldDisplay({ data }: { data: Record<string, unknown> }) {
+// The API qualifies fields individually for standalone use. In the grouped
+// reader, keep each warning visible once without changing the saved fields.
+function WorldDisplay({ data: source }: { data: Record<string, unknown> }) {
+  const data = { ...source };
+  const warnings = new Set<string>();
+  for (const field of ["world_description", "technology_level", "social_system", "economy"]) {
+    data[field] = str(source[field]).replace(
+      /^(故事设定假设，不代表现实法规或统计|Fictional story assumption, not real legal or statistical guidance)[:：]\s*/u,
+      (_, warning: string) => {
+        warnings.add(warning);
+        return "";
+      },
+    );
+  }
   return (
     <div className="space-y-3">
       <h3 className="font-sans text-sm font-medium text-[var(--text-primary)]">世界与社会</h3>
+      {Array.from(warnings).map((warning) => (
+        <p key={warning} className="border-l-2 border-[var(--border-default)] pl-3 font-sans text-sm text-[var(--text-secondary)]">
+          {warning}
+        </p>
+      ))}
       {has(data, "world_description") && (
         <p className="break-words text-sm leading-relaxed text-[var(--text-primary)]">
           {str(data.world_description)}
@@ -206,7 +227,7 @@ function WorldDisplay({ data }: { data: Record<string, unknown> }) {
 }
 
 // ===== Family =====
-function FamilyDisplay({ data }: { data: Record<string, unknown> }) {
+function FamilyDisplay({ data, embedded }: { data: Record<string, unknown>; embedded: boolean }) {
   const members = (data.family_members || []) as (
     | string
     | { name?: string; role?: string; personality?: string }
@@ -214,7 +235,7 @@ function FamilyDisplay({ data }: { data: Record<string, unknown> }) {
 
   return (
     <div className="space-y-3">
-      <h3 className="font-sans text-sm font-medium text-[var(--text-primary)]">家庭背景</h3>
+      {!embedded && <h3 className="font-sans text-sm font-medium text-[var(--text-primary)]">家庭背景</h3>}
       {has(data, "family_description") && (
         <p className="break-words text-sm leading-relaxed text-[var(--text-primary)]">
           {str(data.family_description)}
@@ -264,7 +285,7 @@ function FamilyDisplay({ data }: { data: Record<string, unknown> }) {
 }
 
 // ===== Relationships =====
-function RelationshipsDisplay({ data }: { data: Record<string, unknown> }) {
+function RelationshipsDisplay({ data, embedded }: { data: Record<string, unknown>; embedded: boolean }) {
   const people = (data.key_people || []) as {
     name?: string;
     role?: string;
@@ -297,7 +318,7 @@ function RelationshipsDisplay({ data }: { data: Record<string, unknown> }) {
 
   return (
     <div className="space-y-3">
-      <h3 className="font-sans text-sm font-medium text-[var(--text-primary)]">社会关系</h3>
+      {!embedded && <h3 className="font-sans text-sm font-medium text-[var(--text-primary)]">社会关系</h3>}
       {has(data, "relationships_description") && (
         <p className="break-words text-sm leading-relaxed text-[var(--text-primary)]">
           {str(data.relationships_description)}
@@ -331,7 +352,7 @@ function RelationshipsDisplay({ data }: { data: Record<string, unknown> }) {
 }
 
 // ===== Traits =====
-function TraitsDisplay({ data }: { data: Record<string, unknown> }) {
+function TraitsDisplay({ data, embedded }: { data: Record<string, unknown>; embedded: boolean }) {
   const traits = [
     { key: "personality", label: "性格" },
     { key: "abilities", label: "能力" },
@@ -342,7 +363,7 @@ function TraitsDisplay({ data }: { data: Record<string, unknown> }) {
 
   return (
     <div className="space-y-3">
-      <h3 className="font-sans text-sm font-medium text-[var(--text-primary)]">个人特点</h3>
+      {!embedded && <h3 className="font-sans text-sm font-medium text-[var(--text-primary)]">个人特点</h3>}
       {has(data, "traits_description") && (
         <p className="break-words text-sm leading-relaxed text-[var(--text-primary)]">
           {str(data.traits_description)}

@@ -5,6 +5,7 @@
 import type {
   PlayerState,
   GameProgress,
+  GameListItem,
   RoundInfo,
   CurrentEventData,
   CharacterSettings,
@@ -405,7 +406,7 @@ export const api = {
   // Games
   games: {
     list: () =>
-      fetchJson<Array<{ game_id: number; player_name: string; age: number; week: number; updated_at: string }>>('/games'),
+      fetchJson<GameListItem[]>('/games'),
     create: (data: { player_name: string; life_vision?: string; character_settings?: CharacterSettings; language?: string; constraint_level?: string }) =>
       fetchJson<GameStateResponse>('/games', {
         method: 'POST',

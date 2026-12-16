@@ -20,8 +20,9 @@ from src.ai.budgets import (GenerationCallTracker, GenerationOperation,
 from src.ai.generator import EventGenerator
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
+from src.game.opening_profile import opening_person, opening_profile_text
 from src.game.story_origin import validate_story_origin
-from src.game.world_fact_safety import qualify_generated_world_facts
+from src.game.world_fact_safety import concise_generated_world
 
 logger = logging.getLogger(__name__)
 _STORY_ORIGIN_DEADLINE_SECONDS = 45.0
@@ -542,7 +543,7 @@ class CharacterCreator:
                     )
 
                 if setting_type == "world":
-                    result = qualify_generated_world_facts(result, language=self.language)
+                    result = concise_generated_world(result, language=self.language)
 
                 # Validate and calculate birth_year for age setting
                 if setting_type == "age":
@@ -567,6 +568,16 @@ class CharacterCreator:
                 if setting_type == "family":
                     result = _strip_placeholder_surname_from_family_members(result, player_name)
                     result = _preserve_explicit_family_member_names(result, life_vision)
+
+                if setting_type in ("family", "traits"):
+                    for key, value in result.items():
+                        if isinstance(value, str):
+                            result[key] = opening_profile_text(value)
+                    if isinstance(result.get("family_members"), list):
+                        result["family_members"] = [
+                            opening_person(member) if isinstance(member, dict) else member
+                            for member in result["family_members"]
+                        ]
 
                 return result
 
@@ -694,7 +705,7 @@ class CharacterCreator:
                 elif "relationship" in result and "relationship_desc" not in result:
                     result["relationship_desc"] = result["relationship"]
 
-                result = _preserve_title_only_relationship_names(result, life_vision)
+                result = opening_person(_preserve_title_only_relationship_names(result, life_vision))
 
                 # Set defaults for missing optional fields
                 result.setdefault("age", 25)
@@ -878,8 +889,16 @@ class CharacterCreator:
             )
 
             if result:
-                return result.get("relationships_description", "")  # type: ignore[no-any-return]
-            raise ValueError("AI returned no valid JSON for relationships summary")
+                summary = str(result.get("relationships_description") or "")
+                profile = opening_profile_text(summary)
+                if profile and (
+                    profile == summary
+                    or all(person.get("name", "") in profile for person in key_people)
+                ):
+                    return profile
+                # Fall back to the cast without narrating unplayed scenes.
+            else:
+                raise ValueError("AI returned no valid JSON for relationships summary")
         except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
             logger.warning(f"Failed to generate relationships summary: {e}")
             # Fall through to generate fallback summary
@@ -889,16 +908,20 @@ class CharacterCreator:
         # Generate fallback summary from key_people
         if self.language == "zh":
             if key_people:
-                names = [p.get("name", "") for p in key_people if p.get("name")]
-                roles = [p.get("role", "") for p in key_people if p.get("role")]
-                return f"玩家与{len(key_people)}位关键人物建立了密切关系：{', '.join([f'{name}({role})' for name, role in zip(names[:3], roles[:3])])}等。这些关系对玩家的人生发展有重要影响。"
+                cast = "、".join(
+                    f"{p['name']}（{p.get('role') or '关键人物'}）"
+                    for p in key_people if p.get("name")
+                )
+                return f"{len(key_people)}位关键人物：{cast}。"
             else:
                 return "玩家在社会中建立了多种关系，这些关系对玩家的发展有重要影响。"
         else:
             if key_people:
-                names = [p.get("name", "") for p in key_people if p.get("name")]
-                roles = [p.get("role", "") for p in key_people if p.get("role")]
-                return f"The player has established close relationships with {len(key_people)} key people: {', '.join([f'{name}({role})' for name, role in zip(names[:3], roles[:3])])}, etc. These relationships have important impacts on the player's life development."
+                cast = ", ".join(
+                    f"{p['name']} ({p.get('role') or 'key person'})"
+                    for p in key_people if p.get("name")
+                )
+                return f"{len(key_people)} key people: {cast}."
             else:
                 return "The player has established various relationships in society, which have important impacts on development."
 

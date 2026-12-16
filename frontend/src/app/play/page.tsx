@@ -189,6 +189,7 @@ export default function PlayPage() {
   const roundSceneError = reviewFailure?.message || sceneError;
   const dailyTransition = useDailyTransition({
     isDailyTimeline,
+    hasCurrentOptions: Boolean(currentEvent?.options?.length),
     phase,
     storyText,
     playerState,
@@ -911,6 +912,7 @@ export default function PlayPage() {
         )}
         {dailyTransition.active && !isViewingHistory ? (
           <DailyTransitionLayer
+            choiceText={dailyTransition.active.choiceText}
             transitionText={dailyTransition.active.transitionText}
             nextDate={dailyTransition.active.nextDate}
             generation={

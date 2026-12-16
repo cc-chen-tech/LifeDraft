@@ -1250,13 +1250,17 @@ def build_daily_story_mode_constraint(
             prior_context = (
                 f"昨日完整故事：{prior[0].get('event_description', '')}\n"
                 f"昨日选择：{prior[0].get('choice', '')}\n"
-                f"昨日实际结算：{prior[0].get('effects_applied', {})}"
+                f"昨日实际结算：{prior[0].get('effects_applied', {})}\n"
+                "昨日对话、见面和承诺只能引用昨日正文已发生的事。昨日选择是今天要写出的行动，"
+                "不要假设已经执行或已经得到答复。昨日若只写到一方提问，就从今天的回应写起。"
             )
         else:
             prior_context = (
                 f"Previous full story: {prior[0].get('event_description', '')}\n"
                 f"Previous choice: {prior[0].get('choice', '')}\n"
-                f"Applied effects: {prior[0].get('effects_applied', {})}"
+                f"Applied effects: {prior[0].get('effects_applied', {})}\n"
+                "Ground yesterday's conversations, meetings and promises in the previous story. "
+                "Show the chosen action today. If the scene ended with a question, show today's response."
             )
 
     day_index = int(timeline.get("day_index") or 0)
@@ -1288,6 +1292,7 @@ def build_daily_story_mode_constraint(
 【每日故事模式 v2】
 今天是 {timeline.get('current_date')}（第{timeline.get('day_number')}天）。日期由界面统一展示，正文不得添加日期、周数、轮次或章节标题。
 {prior_context}
+人物档案只提供开局背景，计划、伏笔和可能的后果不能作为已发生的往事。亲属称呼以说话人的辈分和父系、母系为准。
 用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。对白、书信和内心独白原文用成对引号。
 生成今天的完整故事，必须承接昨日选择和实际结算；故事结尾只形成今天唯一的决策点，选项用于决定明天的承接。{first_day}"""
 
@@ -1307,6 +1312,7 @@ def build_daily_story_mode_constraint(
 [Daily Story Mode v2]
 Today is {timeline.get('current_date')} (day {timeline.get('day_number')}). The interface displays the date; do not add date, week, round, or chapter headings to the prose.
 {prior_context}
+Profiles describe the starting situation. Plans, foreshadowing and possible consequences are not past events. Use kinship terms from the speaker's perspective.
 Narrate the chosen action in third person. Put direct speech, letters and first-person thoughts in paired quotation marks.
 Write today's complete story, carrying forward the previous choice and applied effects. End at one decision point whose options determine tomorrow's continuation.{first_day_en}"""
 

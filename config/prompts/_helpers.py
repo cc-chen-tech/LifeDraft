@@ -1,6 +1,7 @@
 """AI prompt helper functions for context building."""
 
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
@@ -1055,6 +1056,23 @@ def _flatten_setting_text(value: object) -> str:
     return str(value) if value is not None else ""
 
 
+def scene_era_label(settings: Dict[str, Any]) -> str:
+    """Keep the story year when reducing the era to a short visual cue."""
+    origin = settings.get("story_origin")
+    if isinstance(origin, dict) and origin.get("start_date"):
+        name = str(origin.get("era_description") or "")
+        year = str(origin["start_date"]).split("-", 1)[0]
+    else:
+        era = settings.get("era") or {}
+        if not isinstance(era, dict):
+            return str(era)
+        name = str(era.get("era_name") or era.get("era_description") or "")
+        year = str(era.get("year") or "")
+    if year.isdigit() and not name.startswith((year, f"公元{year}")):
+        name = f"{year}年 {name}".strip()
+    return name
+
+
 def _build_image_era_constraints(
     character_settings: Optional[Dict[str, Any]], language: str
 ) -> str:
@@ -1065,22 +1083,36 @@ def _build_image_era_constraints(
     if not character_settings:
         return ""
 
-    era = character_settings.get("era", {})
-    era_desc = (era.get("era_description", "") + " " + era.get("world_context", "")).lower()
-    world = character_settings.get("world", {})
-    tech_level = (world.get("technology_level", "") + " " + world.get("world_description", "")).lower()
+    era = character_settings.get("era") or {}
+    if not isinstance(era, dict):
+        era = {"era_description": str(era)}
+    label = scene_era_label(character_settings).lower()
+    context = " ".join(
+        [
+            str(era.get("era_description") or ""),
+            str(era.get("world_context") or ""),
+            _flatten_setting_text(character_settings.get("world")),
+        ]
+    ).lower()
 
-    # 判断是否为古代/前现代背景
-    is_historical = any(
-        word in era_desc or word in tech_level
-        for word in ["古代", "ancient", "medieval", "中世纪", "宋朝", "唐朝", "明朝", "清朝", "southern song", "tang", "ming", "qing", "dynasty", "pre-modern"]
+    # A contemporary town can contain a Ming bridge. Prefer the story date and
+    # era over incidental references in the world description.
+    year_match = re.search(r"(?<!\d)(?:\d{4}(?!\d)|\d{3}(?=年)|^\d{1,2}(?=年))", label)
+    year = int(year_match.group()) if year_match else None
+    historical = (
+        r"古代|中世纪|北宋|南宋|[宋唐元明清秦汉][朝代]|"
+        r"\b(ancient|medieval|southern song|tang|ming|qing|dynasty|pre-modern)\b"
     )
-
-    # 判断是否为现代/当代背景
-    is_modern = any(
-        word in era_desc or word in tech_level
-        for word in ["现代", "当代", "modern", "contemporary", "future", "科幻", "sci-fi", "赛博"]
-    )
+    modern = r"现代|当代|未来|科幻|赛博|\b(modern|contemporary|future|sci-fi)\b"
+    if re.search(r"穿越|时空旅行|time travel", label):
+        # The current scene, not the traveller's origin, determines dress.
+        is_historical = is_modern = False
+    elif year is not None and year >= 1950:
+        is_historical, is_modern = False, True
+    else:
+        cues = label if re.search(f"{historical}|{modern}", label) else context
+        is_historical = bool(re.search(historical, cues)) or (year is not None and year < 1800)
+        is_modern = bool(re.search(modern, cues))
 
     if not is_historical and not is_modern:
         if language == "zh":
@@ -1119,7 +1151,8 @@ Character is set in a historical/pre-modern era. The image MUST NOT contain thes
     # Modern era — anti-sci-fi/fantasy + anti-brand constraints (QA found cyberpunk and brand logos invading realistic modern stories)
     if language == "zh":
         return """\n【★ 画面写实主义红线（违反即失败）★】
-角色设定为现代/当代背景，画面必须严格遵守写实主义原则，绝对禁止科幻、奇幻、超现实元素入侵：
+角色设定为现代/当代背景，画面必须严格遵守写实主义原则。
+【画面时代一致性】服饰、交通和器具以故事发生的具体年份为准。历史遗迹保留原貌，参观者仍按当年生活着装。
 
 【绝对禁止的科幻/未来/奇幻元素】
 - 禁止赛博朋克风格：金属质感夹克、电路纹理服装、发光线条装饰、机械义肢、电子眼
@@ -1153,7 +1186,8 @@ Character is set in a historical/pre-modern era. The image MUST NOT contain thes
 - 人物比例必须符合真实人类，禁止九头身、过大眼睛等非自然比例"""
     else:
         return """\n[★ VISUAL REALISM RED LINE (violation = failure) ★]
-Character is set in a modern/contemporary era. The image MUST strictly follow realism principles and ABSOLUTELY FORBID sci-fi, fantasy, or surreal elements from invading:
+Character is set in a modern/contemporary era. Keep the scene realistic.
+[Visual Era Consistency] Match clothing, transport and props to the specified year. Visitors at historic sites still wear clothes of their own time.
 
 [ABSOLUTELY FORBIDDEN sci-fi/future/fantasy elements]
 - NO cyberpunk style: metallic jackets, circuit-textured clothing, glowing line decorations, mechanical prosthetics, electronic eyes

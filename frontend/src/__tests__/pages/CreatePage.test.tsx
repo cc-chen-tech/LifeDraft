@@ -947,7 +947,9 @@ describe('CreatePage', () => {
 
     it('returns from completion to portrait choices without enqueueing a new batch', async () => {
       useGameStore.setState({ creationStep: 3, gameId: 1, playerName: 'TestPlayer', characterSettings: {
-        story_origin: testOrigin, world: {}, family: {}, relationships: {}, traits: {},
+        story_origin: testOrigin, gender: 'male', world: { world_description: '老街' },
+        family: { family_description: '家庭' }, relationships: { relationships_description: '旧友' },
+        traits: { personality: '谨慎' },
       } });
       await act(async () => { render(<CreatePage />); });
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '选择人物形象' })); });

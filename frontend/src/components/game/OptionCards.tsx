@@ -94,7 +94,7 @@ export function OptionCards({
           data-slot="choice-branch-row"
           aria-label={
             option.likely_choice
-              ? `推荐，更贴近愿景，选择 ${i + 1}：${option.text}`
+              ? `推荐，选择 ${i + 1}：${option.text}`
               : `选择 ${i + 1}：${option.text}`
           }
           title={option.text}
@@ -135,7 +135,7 @@ export function OptionCards({
                 aria-hidden="true"
                 className="mb-1 block text-xs font-semibold tracking-[0.08em] text-[var(--success-foreground)]"
               >
-                推荐 · 更贴近愿景
+                推荐
               </span>
             )}
             <span

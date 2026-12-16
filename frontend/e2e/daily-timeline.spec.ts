@@ -488,7 +488,7 @@ test('refresh after a saved choice safely retries generation on the advanced day
   expect(generationCalls).toBe(1);
 });
 
-test('a failed first-day save can retry into a playable story', async ({ page }) => {
+test('continue from home, retry the opening and settle once into the next day', async ({ page }) => {
   const gameId = 880004;
   const timeline = {
     version: 2,
@@ -530,38 +530,66 @@ test('a failed first-day save can retry into a playable story', async ({ page })
   const story = '林岚想开一间社区书店，却还凑不齐租金。她决定先把账目理清。\n\n清晨她来到旧街店面，房东催她答复。';
   let generationCalls = 0;
 
-  await page.route(`**/api/games/${gameId}`, (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(state) }),
-  );
-  await page.route('**/api/games/active', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(state) }),
-  );
-  await page.route(`**/api/games/${gameId}/event`, async (route) => {
-    generationCalls += 1;
-    await route.fulfill({
-      status: 200,
-      headers: { 'Content-Type': 'text/event-stream' },
-      body: `event: complete\ndata: ${JSON.stringify({
-        event_id: 'daily-0-retried',
-        revision: 1,
-        story_date: '2026-08-13',
-        event_description: story,
-        options: [
-          { text: '签下租约', effects: {} },
-          { text: '争取宽限', effects: {} },
-        ],
-      })}\n\ndata: [DONE]\n\n`,
+  let choiceCalls = 0;
+  const tomorrow = {
+    ...timeline, day_index: 1, completed_days: 1, day_number: 2, weekday: 5, current_date: '2026-08-14',
+  };
+  await page.route('**/api/games', route => route.fulfill({ json: [
+    { game_id: gameId + 1, player_name: '草稿', has_progress: false, week: 0 },
+    { game_id: gameId, player_name: '林岚', has_progress: true, week: 0 },
+  ] }));
+  await page.route('**/api/presets', route => route.fulfill({ json: [] }));
+  await page.route(`**/api/games/${gameId}`, route => route.fulfill({
+    json: choiceCalls === 0 ? state : {
+      ...state,
+      player_state: { ...state.player_state, timeline: tomorrow, resume_view: null, day_history: [
+        { day_index: 0, story_date: timeline.current_date, choice: '争取宽限', event_description: story },
+      ] },
+      progress: { timeline: tomorrow },
+      round_info: { ...state.round_info, timeline: tomorrow, current_round: 1 },
+    },
+  }));
+  await page.route(`**/api/games/${gameId}/choice`, route => {
+    choiceCalls++;
+    expect(route.request().postDataJSON()).toEqual({
+      event_id: 'daily-0-retried', revision: 1, option_index: 1,
+    });
+    return route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: complete\ndata: ${JSON.stringify({ next_timeline: tomorrow, game_over: false })}\n\ndata: [DONE]\n\n`,
     });
   });
-  await page.route('**/api/auth/me', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }),
+  await page.route(`**/api/games/${gameId}/event`, async (route) => {
+    generationCalls += 1;
+    const event = choiceCalls === 0 ? {
+      event_id: 'daily-0-retried',
+      revision: 1,
+      story_date: timeline.current_date,
+      event_description: story,
+      options: [{ text: '签下租约', effects: {} }, { text: '争取宽限', effects: {} }],
+    } : {
+      event_id: 'daily-1',
+      revision: 1,
+      story_date: tomorrow.current_date,
+      event_description: '房东答应再等两天，林岚把合同收进了包里。',
+      options: [{ text: '找合伙人', effects: {} }, { text: '再看看其他铺面', effects: {} }],
+    };
+    const retry = choiceCalls === 0 ? 'event: status\ndata: {"phase":"retry","attempt":2,"max_attempts":2}\n\n' : '';
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `${retry}event: complete\ndata: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`,
+    });
+  });
+  await page.route('**/api/auth/me', route =>
+    route.fulfill({ json: { user_id: 1, display_name: '体验用户', public_id: 'daily-qa' } }),
   );
   await stubHighQualityNarration(page);
   await page.route(`**/api/images/**/${gameId}**`, (route) =>
     route.fulfill({ status: 404, contentType: 'application/json', body: '{}' }),
   );
 
-  await page.goto(`/play?gameId=${gameId}`);
+  await page.goto('/');
+  await page.getByRole('button', { name: /继续游戏.*林岚/ }).click();
   const failure = page.getByRole('alert').filter({ hasText: '故事生成未能完成' });
   await expect(failure).toBeVisible();
   await failure.getByRole('button', { name: '再次生成' }).click();
@@ -573,4 +601,10 @@ test('a failed first-day save can retry into a playable story', async ({ page })
   await expect(page.getByRole('button', { name: '签下租约' })).toBeVisible();
   await expect(failure).not.toBeVisible();
   expect(generationCalls).toBe(1);
+  await page.getByRole('button', { name: /争取宽限/ }).click();
+  await expect(page.getByTestId('daily-transition-layer')).toContainText('争取宽限');
+  await expect(storyRegion.getByText('房东答应再等两天，林岚把合同收进了包里。')).toBeVisible();
+  await expect(page.getByRole('button', { name: /找合伙人/ })).toBeVisible();
+  expect(choiceCalls).toBe(1);
+  expect(generationCalls).toBe(2);
 });

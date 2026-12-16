@@ -6,6 +6,7 @@ import re
 from typing import Any, Dict, List, Optional
 
 from config.prompts.story_prompts import resolve_protagonist_name
+from src.ai.models import EventOption
 
 
 _ZH_CLICHES = ("命运的齿轮", "人生十字路口", "全新旅程")
@@ -145,40 +146,174 @@ def _life_vision(state: Dict[str, Any], settings: Optional[Dict[str, Any]]) -> s
     )
 
 
+def _opening_goal(vision: str, language: str) -> str:
+    """Keep a short wish intact. For a biography, use the goal, not the résumé."""
+    if language == "zh":
+        if (
+            len(vision) <= 32
+            and vision.startswith(("我想", "我希望"))
+            and not re.search(r"[,，;；]|瞒着", vision)
+        ):
+            return vision
+        parts = re.split(r"[。！？；，,;!?]", vision)
+        intent = r"(?:想要|想|希望|打算|目标是|计划|决定|立志)(.{2,32})$"
+    else:
+        if (
+            len(vision) <= 110
+            and len(vision.split()) <= 18
+            and vision.lower().startswith("i want")
+            and "," not in vision
+        ):
+            return vision
+        parts = re.split(r"[.,;!?]", vision)
+        intent = r"\b(?:wants? to|hopes? to|plans? to|aims? to|goal is to) (.{2,110})$"
+    clauses = [part.strip() for part in parts if part.strip()]
+    for clause in clauses:
+        match = re.search(intent, clause, re.I)
+        if match and not clause[: match.start()].endswith(("不", "不再", "没", "没有", "放弃", "取消")):
+            return match[1]
+    # A bare goal can follow a date or a brief introduction. A writing
+    # direction at the end of the brief is not part of the character's wish.
+    for clause in reversed(clauses):
+        if len(clause) <= 64 and not re.search(
+            r"^(?:瞒着|请用|使用|要求)|[一二三]人称|叙事风格|写作风格|person narrative",
+            clause,
+            re.I,
+        ):
+            return clause
+    return ""
+
+
+def _private_matter(vision: str, settings: Dict[str, Any]) -> tuple[str, str]:
+    """Only name somebody the player explicitly says is being kept in the dark."""
+    hidden = re.search(
+        r"(?:^|[，。！？；,;!?])(?:但|却|还|仍|一直|要|得|想)*瞒着"
+        r"(母亲|父亲|父母|家人|姐姐|哥哥|妹妹|弟弟|丈夫|妻子|朋友)"
+        r"([\u4e00-\u9fff]{0,4}?)(?:自己|我|他|她)(?:已经|已)?"
+        r"([\u4e00-\u9fff]{2,12}?)(?:这件事|的事|的消息)?(?=[，。！？；,;!?]|$)",
+        vision,
+    )
+    if not hidden:
+        return "", ""
+    role, name, matter = hidden.groups()
+    family = settings.get("family")
+    members = family.get("family_members") if isinstance(family, dict) else None
+    if (
+        name
+        and isinstance(members, list)
+        and any(
+            isinstance(member, dict)
+            and member.get("name") == name
+            and role in (member.get("relationship"), member.get("role"))
+            for member in members
+        )
+    ):
+        role += name
+    return role, matter
+
+
+def build_first_day_fallback(
+    player_state: Dict[str, Any],
+    character_settings: Optional[Dict[str, Any]],
+    language: str,
+) -> tuple[str, list[EventOption]]:
+    """Build one small scene and its choices together, without a rejected draft."""
+    protagonist = resolve_protagonist_name(player_state, character_settings, None)
+    if not protagonist:
+        return "", []
+    vision = " ".join(_life_vision(player_state, character_settings).split()).strip("。！？.!? ")
+    vision = vision.replace('"', "'").replace("“", "‘").replace("”", "’")
+    goal = _opening_goal(vision, language)
+    if language == "zh":
+        contact, secret = _private_matter(vision, character_settings or {})
+        # A store mentioned in the backstory need not be a new storefront.
+        # Require an explicit opening action and physical premises, or use
+        # the neutral scene below. Check the brief too, before goal extraction
+        # can lose qualifiers such as "online" or "no longer".
+        shop = re.fullmatch(
+            r"(?:我想要?|我希望)?(?:在?[一二三四五六七八九十百两半\d]+个?(?:天|日|月|年)之?内)?"
+            r"开(?:办|设)?一?[家间个座](?:独立的|自己的|属于自己的)?"
+            r"([\u4e00-\u9fff]{0,8}?(?:店铺|店|铺|馆|工作室|工坊|作坊|书局|酒楼|民宿))",
+            goal,
+        )
+        disclosure = f"先向{contact}坦白{secret}的事" if contact else ""
+        note = f"“{goal}”" if goal else "心里的打算"
+        if shop and not re.search(
+            r"网|线上|在线|虚拟|电商|淘宝|抖音|京东|拼多多|微店|云端|小程序|直播|平台|数字商店|"
+            r"不再|不想|不打算|没有|放弃|取消|关闭|关掉|关停|倒闭|拒绝|无需|不用|不租|已有|自家|家里",
+            vision,
+        ):
+            opening = f"{protagonist}在纸上写下{note}，却没想到这么快就有人问起定金。"
+            if contact:
+                opening = f"{protagonist}想{goal}，但{secret}的事还瞒着{contact}。"
+            scene = (
+                f"清晨，街角的空铺刚开门，{protagonist}就进去看了看。"
+                "窗边那块地方比想象中还宽，阳光一直铺到脚边。"
+                "门外又有人探头进来，房东把招租的纸条揭下一半，停住了手。"
+                "“今天能交定金吗？能的话，我这就把纸撕了。”"
+            )
+            actions = (
+                f"为{shop[1]}留住铺面，试着少交一半定金",
+                f"请房东稍等，{disclosure}" if disclosure else "请房东宽限半天，回去重算开销",
+                "让下一位先看，去别处比比租金",
+            )
+        elif re.match(r"^(?:我想|我希望)?(?:查明|追查|寻找|调查|找回|揭露).+", goal):
+            opening = f"{protagonist}为{note}这件事走到街口，却被一句低语绊住了脚。"
+            scene = (
+                "清晨，路上还没几个人。那声音就在门边，说的恰是要打听的事。"
+                f"{protagonist}才靠近半步，说话的人就住了口。“你也在打听？谁让你来的？”"
+            )
+            actions = (
+                "报上姓名，直说此行的目的",
+                "避开姓名，反问消息的来处",
+                "先离开街口，换个地方打听",
+            )
+        else:
+            opening = f"{protagonist}在纸上写下{note}，笔尖却迟迟没有落在署名处。"
+            scene = (
+                "清晨，门外响起两声轻叩。“方便进来吗？”纸上的墨迹还没干。"
+                "要是把纸摊开，也许能多一双帮忙的手，可这件事就再也藏不住了。"
+            )
+            if contact:
+                scene += f"{secret}的事还瞒着{contact}。"
+            actions = (
+                (
+                    f"请来人帮忙，谈谈{note}"
+                    if goal and len(goal) <= 18 and "。" not in goal
+                    else "摊开纸，请来人帮忙挑出难处"
+                ),
+                disclosure or "翻过纸，先隔着门问清来意",
+                "请来人晚些再来，独自写完计划",
+            )
+    else:
+        note = f'"{goal}"' if goal else "a plan"
+        opening = f"{protagonist} wrote down {note} but stopped short of signing the page."
+        scene = (
+            'A knock broke the morning quiet. "May I come in?" The ink was still wet. '
+            "Showing the page might win a helping hand, but the plan would no longer be private."
+        )
+        actions = (
+            (
+                f"Ask for help with {note}"
+                if goal and len(goal.split()) <= 6 and len(goal) <= 60
+                else "Show the note and ask for help"
+            ),
+            "Turn the page over and ask who is there",
+            "Ask for more time and finish the plan alone",
+        )
+    return f"{opening}\n\n{scene}", [
+        EventOption(text=actions[0], effects={"energy": -5, "knowledge": 5}, likely_choice=True),
+        EventOption(text=actions[1], effects={"energy": -3, "mood": 3}),
+        EventOption(text=actions[2], effects={"mood": -2, "knowledge": 4}),
+    ]
+
+
 def build_first_day_fallback_candidate(
     player_state: Dict[str, Any],
     character_settings: Optional[Dict[str, Any]],
     language: str,
 ) -> str:
-    """Construct a minimal opening without reusing a rejected model draft."""
-    protagonist = resolve_protagonist_name(player_state, character_settings, None)
-    if not protagonist:
-        return ""
-    # A textarea may contain a complete first-person sentence or several
-    # paragraphs. Keep its meaning, but make it one quoted thought rather than
-    # assuming it is a bare verb phrase suitable after "wants to".
-    vision = " ".join(_life_vision(player_state, character_settings).split()).strip("。！？.!? ")
-    # Keep quoted names inside the thought from closing its outer quotation.
-    vision = vision.replace('"', "'").replace("“", "‘").replace("”", "’")
-    if language == "zh":
-        opening = (
-            f"{protagonist}始终记着自己的心愿——“{vision}”，但眼前的局势仍有许多未知。"
-            if vision else f"{protagonist}希望走出眼前的困局，却明白局势仍有许多未知。"
-        )
-        return (
-            f"{opening}\n\n"
-            f"清晨，{protagonist}停下脚步，把已经知道的事实重新理清。"
-            "下一步必须由自己决定：先查明情况，找人核实，还是暂缓行动。"
-        )
-    opening = (
-        f'{protagonist} keeps this hope in mind: "{vision}"; yet the situation is still uncertain.'
-        if vision else f"{protagonist} hopes to find a way forward, but the situation is still uncertain."
-    )
-    return (
-        f"{opening}\n\n"
-        f"In the morning, {protagonist} pauses to review what is already known. "
-        "The next step is a choice: investigate, seek advice, or wait for more evidence."
-    )
+    return build_first_day_fallback(player_state, character_settings, language)[0]
 
 
 def _has_vision_anchor(first: str, vision: str, language: str) -> bool:
@@ -271,6 +406,14 @@ def validate_daily_first_opening(
         issues.append("daily_story_heading_forbidden")
 
     if int(timeline.get("day_index") or 0) != 0:
+        from src.ai.daily_recollection import unsupported_yesterday_dialogue
+
+        if unsupported_yesterday_dialogue(story_text, player_state):
+            issues.append(
+                "请将没有正文依据的昨日对话改成今天的交谈，只回忆昨日已说出口的话。"
+                if language == "zh"
+                else "Show unsupported exchanges today. Recall only what was said in yesterday's scene."
+            )
         return issues
 
     protagonist = resolve_protagonist_name(player_state, character_settings, None)

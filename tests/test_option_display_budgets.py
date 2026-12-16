@@ -22,7 +22,6 @@ from src.game.round.event_generator import RoundEventGenerator
 pytestmark = [pytest.mark.unit]
 
 
-
 class SequenceClient:
     model = "test-model"
 
@@ -395,3 +394,87 @@ def test_scheduled_event_preserves_story_when_one_option_sibling_is_malformed() 
     assert event is not None
     assert event.event_description == story
     assert len(event.options) == 3
+
+
+@pytest.mark.parametrize("extra_flag", [True, False])
+def test_daily_repair_keeps_recommendation_and_valid_siblings(extra_flag):
+    client = SequenceClient(
+        [
+            _payload(
+                [
+                    {"text": "接起母亲的电话", "effects": {"mood": 3}, "likely_choice": True},
+                    {"text": "收起报告，改发短信", "effects": {"energy": -2}},
+                    {"text": "接起母亲的电话", "effects": {}},
+                ]
+            ),
+            _payload([{"text": "让铃声响完再回电", "effects": {}, "likely_choice": extra_flag}]),
+        ]
+    )
+    event = OptionGenerator(client).generate_options_only(
+        "桌上的体检报告还没收好，母亲的电话又响起了。",
+        {"timeline": {"version": 2, "day_index": 0}},
+    )
+    assert [opt.text for opt in event.options] == [
+        "接起母亲的电话",
+        "收起报告，改发短信",
+        "让铃声响完再回电",
+    ]
+    assert [opt.likely_choice for opt in event.options] == [True, False, False]
+    assert event.options[1].effects == {"energy": -2}
+    assert len(client.calls) == 2
+
+
+def test_fallback_preserves_real_choices_on_missing_flags_and_noncommercial_report():
+    client = SequenceClient(
+        [
+            _payload(
+                [
+                    {"text": "接起母亲的电话", "effects": {"mood": 3}},
+                    {"text": "收起报告，改发短信", "effects": {"energy": -2}},
+                ]
+            ),
+            "invalid",
+        ]
+    )
+    event = OptionGenerator(client).generate_options_only(
+        "桌上的体检报告还没收好，母亲的电话又响起了。",
+        {"timeline": {"version": 2, "day_index": 0}},
+    )
+    assert [opt.text for opt in event.options[:2]] == ["接起母亲的电话", "收起报告，改发短信"]
+    assert "回电" in event.options[-1].text
+    assert sum(opt.likely_choice for opt in event.options) == 1
+
+
+def test_daily_flag_retry_only_transfers_the_flag_from_a_matching_item():
+    valid = [
+        {"text": "接起母亲的电话", "effects": {"mood": 3}},
+        {"text": "收起报告，改发短信", "effects": {"energy": -2}},
+        {"text": "让铃声响完再回电", "effects": {"knowledge": 4}},
+    ]
+    client = SequenceClient(
+        [
+            _payload(valid),
+            _payload(
+                [
+                    {"text": "收起报告，改发短信", "effects": {"mood": 9}, "likely_choice": True},
+                    {"text": "全新的行动", "effects": {}},
+                ]
+            ),
+        ]
+    )
+    event = OptionGenerator(client).generate_options_only(
+        "桌上的体检报告还没收好，母亲的电话又响起了。",
+        {"timeline": {"version": 2, "day_index": 0}},
+    )
+    assert [opt.text for opt in event.options] == [entry["text"] for entry in valid]
+    assert [opt.effects for opt in event.options] == [entry["effects"] for entry in valid]
+    assert [opt.likely_choice for opt in event.options] == [False, True, False]
+
+
+def test_lease_context_does_not_turn_into_a_generic_partnership_on_timeout():
+    options = OptionGenerator.build_contextual_fallback_options(
+        "上午有来电显示。后来通话结束，走到街角的小店，房东把租约和合同放到桌上。"
+    )
+    assert "房东" in options[0].text
+    assert "退租" in options[1].text
+    assert all("合作" not in option.text for option in options)

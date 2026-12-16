@@ -320,22 +320,22 @@ def get_character_setting_prompt(
 }}
 """,
             "world": f"""{base_context}
-请生成社会和世界情况的详细设定。包括科技水平、社会制度、经济状况等。
+用日常细节简短写出开局时的世界。四个字段各写不同信息，总共不超过200字。优先写人物看得见的变化，避免堆砌数字和规则。
 
 事实边界（硬性规则）：
 - 不得虚构或臆造现实中存在的法规、认证名称、官方备案/审批流程、统计数据或固定办理周期，并把它们写成已核实事实。
 - 如果为了故事需要加入示例性的合规规则、认证、百分比或周期，必须在对应字段开头明确写“故事设定假设，不代表现实法规或统计：”。
-- 不得把生成内容描述成现实法律、合规或经济建议；生成内容不构成现实法律、合规或经济建议。
+- 生成内容不构成现实法律、合规或经济建议。不要复制这句说明或在字段末尾附加免责声明。
 返回JSON格式：
 {{
-    "world_description": "社会和世界情况的详细描述（100-150字）",
-    "technology_level": "科技水平描述",
-    "social_system": "社会制度描述",
-    "economy": "经济状况描述"
+    "world_description": "身处什么地方，有什么眼前压力（50-80字）",
+    "technology_level": "主角能用的工具或交通（一句，40字内）",
+    "social_system": "影响日常生活的一条惯例（一句，40字内）",
+    "economy": "谋生或开销的现实压力（一句，40字内）"
 }}
 """,
             "family": f"""{base_context}
-请生成家庭情况设定。包括家庭成员、家庭经济状况、家庭关系等。
+请生成家庭情况设定。只写开局之前的家庭成员、经济状况和家庭关系，不提前编排开局后的事件。
 
 **重要**：家庭成员必须包含具体姓名，不要用"父母"、"爸爸"这样的模糊称呼。
 **姓名规则**：如果玩家姓名以"测试"、"示例"、"玩家"、"主角"、"用户"等占位词开头，不要把这些词当作姓氏生成父母姓名；例如"测试小可"的父母绝不能叫"测试卫国"或"测试秀兰"。
@@ -356,7 +356,7 @@ def get_character_setting_prompt(
 请使用 generate_single_relationship_person() 方法逐个生成人物。
 """,
             "traits": f"""{base_context}
-请生成个人特点设定。包括性格、能力、兴趣、优缺点等。
+请生成开局时的个人特点，不编排未来剧情。包括性格、能力、兴趣、优缺点等。
 返回JSON格式：
 {{
     "traits_description": "个人特点的详细描述（100-150字）",
@@ -409,7 +409,7 @@ Return JSON format:
 }}
 """,
             "world": f"""{base_context}
-Generate detailed world and society setting. Include technology level, social system, economy, etc.
+Describe the world at the start. Use concrete everyday details. Keep the four fields distinct and under 120 words in total. Do not copy these instructions into the fields.
 
 Factual boundary (mandatory):
 - Do not invent real-world laws, certification names, official filing or approval procedures, statistics, or fixed processing times and present them as verified facts.
@@ -417,7 +417,7 @@ Factual boundary (mandatory):
 - The generated setting is not real legal, compliance, or economic advice.
 Return JSON format:
 {{
-    "world_description": "Detailed description of world and society (100-150 words)",
+    "world_description": "Setting and an immediate pressure (35-50 words)",
     "technology_level": "Technology level description",
     "social_system": "Social system description",
     "economy": "Economy description"
@@ -501,7 +501,8 @@ def get_relationship_person_prompt(
 1. **绝对禁止**使用"有一些朋友"、"几个朋友"、"一些朋友"等泛泛描述
 2. 必须根据玩家的性格特点、家庭背景、时代背景和人生愿景来生成
 3. 必须与已生成的人物不同（避免重复角色和姓名）
-4. 必须具体、生动、有故事性
+4. 只写开局前已成立的身份、过往和当前态度。未相识的人只写身份与处境。不得安排开局后第几天相遇、约定、对话或结果，不替玩家做决定。
+5. 按说话人的亲缘核对称呼。母亲的姐妹是姨妈，父亲的姐妹是姑妈。母亲姐妹的孩子称主角母亲为姨妈。
 
 **⚠️ 人物命名规则 - 必须严格匹配时代背景：**
 - 古代中国：使用古风名字，如"李青云"、"王婉儿"、"赵明轩"、"沈若兰"
@@ -520,7 +521,7 @@ def get_relationship_person_prompt(
 {{
     "name": "具体姓名（必须严格匹配时代和地域文化，不能与已生成人物重复）",
     "role": "具体角色定位（如：大学室友、创业伙伴、青梅竹马、同事、邻居等）",
-    "relationship_desc": "详细的关系描述（50-100字）：如何认识、关系特点、对玩家的影响、互动方式等",
+    "relationship_desc": "开局时的关系（40-70字）：已有联系、立场或分歧，保留尚未确定的可能性",
     "age": <具体年龄数字>,
     "gender": "<男/女>",
     "occupation": "<职业>",
@@ -554,7 +555,7 @@ Generate the {person_index + 1}th relationship person (need {total_needed} total
 1. **ABSOLUTELY FORBIDDEN** to use vague descriptions like "some friends", "a few friends"
 2. Must be based on player's personality, family background, era, and life vision
 3. Must be different from already generated people (avoid duplicate roles and names)
-4. Must be specific, vivid, and story-like
+4. Describe only pre-existing ties and attitudes at the start. Verify kinship from the speaker’s perspective. Do not schedule future meetings, choices, conversations or outcomes.
 
 **⚠️ NAMING RULES - Names MUST match the era and cultural background:**
 - Ancient China: Use classical Chinese names, e.g., "李青云", "王婉儿", "赵明轩"
@@ -639,9 +640,9 @@ def get_relationships_summary_prompt(
 请根据以上所有关系人物，生成一段详细的社会关系总结描述（100-150字）。
 
 要求：
-1. 必须具体描述这些关系的建立过程、特点、对玩家的意义
+1. 写开局时的关系特点与分歧。不得预告第几天会发生什么，不能把尚未发生的相遇、帮忙或承诺写成既成事实。
 2. 必须提到每个人物的姓名和角色
-3. 必须生动、有故事性，绝对不能泛泛而谈
+3. 称呼以说话人为准，核对父系与母系，不混用姑妈和姨妈
 4. 绝对禁止使用"有一些朋友"、"几个朋友"等泛泛描述
 
 返回JSON格式：
@@ -654,7 +655,7 @@ def get_relationships_summary_prompt(
 Based on all the relationship people above, generate a detailed social relationships summary (100-150 words).
 
 Requirements:
-1. Must specifically describe how these relationships were established, their characteristics, and significance to the player
+1. Describe only ties and tensions that already exist at the start. Do not schedule scenes or treat possible meetings, help and promises as past events.
 2. Must mention each person's name and role
 3. Must be vivid and story-like, absolutely cannot be vague
 4. Absolutely forbidden to use vague descriptions like "some friends", "a few friends"

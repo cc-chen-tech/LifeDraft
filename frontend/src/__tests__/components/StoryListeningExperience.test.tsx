@@ -452,6 +452,110 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByRole("button", { name: "重试高质量语音" })).toBeInTheDocument();
   });
 
+  it.each(["failed job", "rejected request"])("shows a local retry action for a %s and clears it before autoplay", async (reason) => {
+    const message = "High-quality narration could not be generated";
+    if (reason === "failed job") {
+      voiceApi.requestReading.mockResolvedValueOnce({
+        job_id: 19, status: "failed", message,
+        segments: segments.map(segment => ({ ...segment, status: "failed", audio_url: null })),
+      } as never);
+    } else {
+      voiceApi.requestReading.mockRejectedValueOnce(new Error(message));
+    }
+    const retry = deferred<Awaited<ReturnType<typeof api.voice_reading.requestReading>>>();
+    voiceApi.requestReading.mockReturnValueOnce(retry.promise);
+    renderExperience();
+    const button = await screen.findByRole("button", { name: "重试高质量语音" });
+    expect(screen.getByText("这一章暂时无法朗读")).toBeVisible();
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "播放朗读" })).toBeDisabled();
+    fireEvent.click(button);
+    expect(screen.getByText("准备中")).toBeVisible();
+    expect(screen.queryByText("这一章暂时无法朗读")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).toBeNull();
+    await act(async () => retry.resolve({ job_id: 19, status: "ready", segments } as never));
+    expect(screen.getByText("已就绪")).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重试高质量语音" })).toBeNull();
+    expect(screen.getByRole("button", { name: "播放朗读" })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("语速"), { target: { value: "1.25" } });
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenLastCalledWith(
+      expect.objectContaining({ speed: 1.25, force_retry: false }), expect.any(AbortSignal)));
+  });
+
+  it.each(["tap", "end"])("resumes the missing paragraph on retry after %s, without stale warnings or replay", async (intent) => {
+    const retry = deferred<Awaited<ReturnType<typeof api.voice_reading.requestReading>>>();
+    voiceApi.requestReading.mockResolvedValueOnce({
+      job_id: 19, status: "failed", message: "High-quality narration could not be generated",
+      segments: [{ ...segments[0], audio_url: "/first.mp3" }, { ...segments[1], status: "failed", audio_url: null }],
+    } as never).mockReturnValueOnce(retry.promise);
+    renderExperience();
+    const button = await screen.findByRole("button", { name: "重试高质量语音" });
+    expect(screen.getByText("部分可听")).toBeVisible();
+    expect(screen.queryByText("已就绪")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("部分段落暂时无法朗读");
+    const first = document.querySelector("audio")!;
+    fireEvent.playing(first);
+    expect(screen.getByText("朗读中")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("部分段落暂时无法朗读");
+    if (intent === "tap") fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
+    else fireEvent.ended(first);
+    expect(screen.getByText(intent === "tap" ? "本段暂无语音" : "下一段暂无语音")).toBeVisible();
+    expect(screen.getByRole("button", { name: "播放朗读" })).toBeDisabled();
+    expect(screen.queryByText("准备中")).toBeNull();
+    fireEvent.click(button);
+    expect(screen.getByText("准备中")).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    play.mockClear();
+    await act(async () => retry.resolve({ job_id: 19, status: "ready", segments } as never));
+    const chapter = document.querySelector("audio")!;
+    Object.defineProperty(chapter, "duration", { configurable: true, value: 9 });
+    fireEvent.loadedMetadata(chapter);
+    expect(chapter.currentTime).toBe(4);
+    expect(screen.getByText("第 2 段")).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps every scene playable when only the chapter assembly failed", async () => {
+    voiceApi.requestReading.mockResolvedValueOnce({
+      job_id: 19, status: "failed", message: "High-quality narration could not be generated",
+      segments: [{ ...segments[0], audio_url: "/first.mp3" }, { ...segments[1], audio_url: "/second.mp3" }],
+    } as never);
+    renderExperience();
+    expect(await screen.findByText("分段可听")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("可分段播放");
+    expect(screen.getByRole("button", { name: "播放朗读" })).toBeEnabled();
+    fireEvent.ended(document.querySelector("audio")!);
+    expect(document.querySelector("audio")).toHaveAttribute("src", "/second.mp3");
+  });
+
+  it("does not replay a regenerated first segment while still waiting for the second", async () => {
+    const completion = deferred<Awaited<ReturnType<typeof api.voice_reading.getJob>>>();
+    const unavailable = { ...segments[1], status: "failed", audio_url: null };
+    voiceApi.requestReading.mockResolvedValueOnce({
+      job_id: 19, status: "failed", segments: [{ ...segments[0], audio_url: "/first.mp3" }, unavailable],
+    } as never).mockResolvedValueOnce({
+      job_id: 19, status: "processing",
+      segments: [{ ...segments[0], audio_url: "/replaced.mp3" }, { ...unavailable, status: "queued" }],
+    } as never);
+    voiceApi.getJob.mockReturnValueOnce(completion.promise);
+    renderExperience();
+    const retry = await screen.findByRole("button", { name: "重试高质量语音" });
+    fireEvent.ended(document.querySelector("audio")!);
+    play.mockClear();
+    fireEvent.click(retry);
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    expect(play).not.toHaveBeenCalled();
+    expect(screen.getByText("准备中")).toBeVisible();
+    await act(async () => completion.resolve({ job_id: 19, status: "ready", segments } as never));
+    const chapter = document.querySelector("audio")!;
+    Object.defineProperty(chapter, "duration", { configurable: true, value: 9 });
+    fireEvent.loadedMetadata(chapter);
+    expect(chapter.currentTime).toBe(4);
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the current segment source when the assembled chapter becomes ready", async () => {
     const completion = deferred<Awaited<ReturnType<typeof api.voice_reading.getJob>>>();
     voiceApi.requestReading.mockResolvedValue({ job_id: 19, status: "processing", segments: [{ ...segments[0], audio_url: "/first.mp3" }, { ...segments[1], audio_url: null, status: "queued" }] } as never);

@@ -2219,10 +2219,10 @@ class StoryGenerator:
             return event
 
         if _can_use_safe_first_day_opening():
-            from src.ai.daily_opening import build_first_day_fallback_candidate
+            from src.ai.daily_opening import build_first_day_fallback
             from src.game.daily_transition import prepare_daily_option_transitions
 
-            safe_opening = build_first_day_fallback_candidate(
+            safe_opening, opening_choices = build_first_day_fallback(
                 player_state, character_settings, language
             )
             if safe_opening:
@@ -2230,7 +2230,7 @@ class StoryGenerator:
                 safe_result = _quick_validate_round_story(safe_opening)
                 if safe_result.passed and not _hard_shape_issues(safe_opening):
                     fallback_options = OptionGenerator.complete_new_event_options(
-                        [],
+                        opening_choices,
                         story_description=safe_opening,
                         language=language,
                         decision_history=player_state.get("decision_history", []),

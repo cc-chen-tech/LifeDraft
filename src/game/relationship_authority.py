@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping
 
+from src.game.opening_profile import opening_profile_text
+
 
 def normalize_relationships_settings(relationships: Any) -> Dict[str, Any]:
     """Keep the full person records and metadata without sharing the roster list."""
@@ -96,6 +98,9 @@ def _person_facts(person: Mapping[str, str]) -> str:
         person.get("relationship_desc", ""),
         person.get("description", ""),
     ]:
+        # Older saves can contain a timeline inside an otherwise valid bio.
+        # Filter only the prompt view, never the user's stored profile.
+        fact = opening_profile_text(fact)
         if fact and fact not in facts:
             facts.append(fact)
     return "；".join(fact for fact in facts if fact) or "关键人物"

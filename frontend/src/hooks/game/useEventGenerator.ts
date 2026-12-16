@@ -77,6 +77,9 @@ function isRecoverableEventStreamError(errorMessage: string): boolean {
     errorMessage === "undefined" ||
     normalized.includes("timeout waiting for event generation") ||
     normalized.includes("network error") ||
+    normalized.includes("networkerror") ||
+    normalized.includes("load failed") ||
+    normalized.includes("no response body") ||
     normalized.includes("failed to fetch") ||
     normalized.includes("empty_response") ||
     normalized.includes("incomplete_chunked_encoding") ||
@@ -258,13 +261,8 @@ export function useEventGenerator({
       clearWatchdog();
       if (story.trim()) setStoryText(story);
       setOptions(snapshot.options);
-      setCurrentEvent({
-        story,
-        options: snapshot.options,
-        ...(snapshot.delivery_notice
-          ? { delivery_notice: snapshot.delivery_notice }
-          : {}),
-      });
+      const { event_id, revision, story_date, delivery_notice } = snapshot;
+      setCurrentEvent({ story, options: snapshot.options, event_id, revision, story_date, delivery_notice });
       setProcessing(false);
       setConnectionStatus(null);
       setReconnectAttempt(null);
@@ -425,6 +423,7 @@ export function useEventGenerator({
         }
         setProcessing(false);
         generatingRef.current = false;
+        isRetryingRef.current = false;
         phaseRef.current = "loading";
         setPhase("loading");
         await abortableSleep(100, controller.signal);
@@ -558,7 +557,11 @@ export function useEventGenerator({
             terminal = true;
             clearWatchdog();
             const valid = handleEventComplete(data, eventHandlers);
-            if (valid && isCurrent()) {
+            if (!valid) {
+              finishAsFailed();
+              return;
+            }
+            if (isCurrent()) {
               clearDurableResume();
               setDailyGenerationCommand?.((current) => ({
                 ...current,

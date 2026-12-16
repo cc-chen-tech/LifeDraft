@@ -3,12 +3,11 @@
 from types import SimpleNamespace
 
 import openai
-
-from src.ai.image_prompt_builder import DeepSeekPromptEnhancer
 import pytest
 
-pytestmark = [pytest.mark.unit]
+from src.ai.image_prompt_builder import DeepSeekPromptEnhancer
 
+pytestmark = [pytest.mark.unit]
 
 
 class _FakeChatCompletions:
@@ -20,7 +19,9 @@ class _FakeChatCompletions:
         self._captured["messages"] = kwargs["messages"]
         return SimpleNamespace(
             choices=[
-                SimpleNamespace(message=SimpleNamespace(content=self._content)),
+                SimpleNamespace(
+                    message=SimpleNamespace(content=self._content), finish_reason="stop"
+                ),
             ]
         )
 
@@ -32,6 +33,8 @@ class _FakeOpenAI:
 
 def _patch_scene_analyzer(monkeypatch, content: str):
     captured = {}
+    # Each scenario needs its own fake response even when credentials match.
+    monkeypatch.setattr(DeepSeekPromptEnhancer, "_clients", {})
 
     monkeypatch.setattr(
         "src.ai.image_prompt_builder.get_scene_analyzer_config",
@@ -83,3 +86,107 @@ def test_ancient_scene_analyzer_rejects_modern_visual_output(monkeypatch) -> Non
     assert "电暖器" not in combined
     assert "公路" not in combined
     assert "小餐馆" not in combined
+
+
+@pytest.mark.parametrize("era", ["2026年，江南小镇", "现代", "2026"])
+@pytest.mark.parametrize(
+    "wrong_scene",
+    [
+        "清晨古驿站院落，年轻旅人整理书箱，准备踏上官道。",
+        "清晨陈澄乘高铁去上海，打开电脑准备汇报。",
+    ],
+)
+def test_scene_must_come_from_current_story(monkeypatch, era, wrong_scene):
+    captured = _patch_scene_analyzer(
+        monkeypatch,
+        f"【场景描述】{wrong_scene}\n【画面构图】马匹在院落中\n【氛围】诗意",
+    )
+    story = "清晨，陈澄在桥头的修表摊前停下。顾长庚把镊子搁下，递过一张旧纸。"
+    scene, prompt = DeepSeekPromptEnhancer().analyze_story_for_illustration(
+        story,
+        {"name": "陈澄", "era": era},
+    )
+
+    assert scene == story and story in prompt
+    assert wrong_scene not in prompt and "马匹" not in prompt
+    system = captured["messages"][0]["content"]
+    assert "现代/当代背景" in system
+    assert "官道" not in system and "驿站" not in system
+
+
+@pytest.mark.parametrize(
+    ("era", "excerpt"),
+    [
+        ("古代北宋", "林见微在汴京茶楼里摊开旧案卷宗"),
+        ("2026年洛阳", "江华在古驿站遗址用手机拍下说明牌"),
+        ("现代人穿越到唐朝", "叶秋站在官道边，扶正了肩头的书箱"),
+        ("2026", "Chen lifted the watch from the counter"),
+    ],
+)
+def test_only_the_selected_excerpt_and_visual_styles_reach_prompt(monkeypatch, era, excerpt):
+    _patch_scene_analyzer(
+        monkeypatch,
+        f"【场景描述】{excerpt}\n【画面构图】平视、侧光、另添金殿皇帝\n【氛围】宁静、车站人潮",
+    )
+    story = f"雨慢慢停了。{excerpt}。天边挂着一弯月亮。"
+    scene, prompt = DeepSeekPromptEnhancer().analyze_story_for_illustration(
+        story,
+        {"name": "主角", "era": era},
+    )
+    assert scene == excerpt and excerpt in prompt
+    assert "侧光" in prompt and "宁静" in prompt
+    assert "金殿皇帝" not in prompt and "车站人潮" not in prompt
+
+
+@pytest.mark.parametrize("grounded", [False, True])
+def test_prefetched_scene_and_foreground_share_the_same_grounding(monkeypatch, grounded):
+    from unittest.mock import Mock
+
+    from src.services.image.scene_service import SceneImageService
+    from src.services.image.style_manager import style_manager
+
+    monkeypatch.setattr(style_manager, "_game_palettes", {})
+    selection = "陈澄在桥头修表，沈知夏递上钥匙。"
+    story = selection + "下午陈澄回家去找周芸。"
+    proposed = selection if grounded else "清晨古驿站院落，年轻旅人整理书箱，准备踏上官道。"
+    _patch_scene_analyzer(monkeypatch, f"【场景描述】{proposed}")
+    client = Mock()
+    client.analyze_story_for_illustration = DeepSeekPromptEnhancer().analyze_story_for_illustration
+    client.generate_image.side_effect = lambda **kwargs: (b"png", kwargs["prompt"])
+    service = SceneImageService(Mock(), image_client=client, storage_service=Mock())
+    for speculative in (True, False):
+        rendered = service.render_round_scene(
+            game_id=585,
+            story_text=story,
+            player_name="陈澄",
+            player_image_id=None,
+            week=None,
+            character_settings={
+                "era": {"year": 2026, "era_description": "江南小镇"},
+                "world": {"world_description": "老街有一座明朝石桥。"},
+                "family": {"family_members": [{"name": "周芸"}]},
+            },
+            get_player_image_func=None,
+            speculative=speculative,
+        )
+        assert rendered.description == (selection if grounded else story)
+        if grounded:
+            assert "周芸" not in rendered.prompt
+        assert "现代/当代背景" in rendered.prompt
+        assert "驿站" not in rendered.prompt and "官道" not in rendered.prompt
+
+
+def test_scene_and_round_use_canonical_origin_over_an_old_era():
+    from config.prompts._helpers import _build_image_era_constraints
+    from src.game.round.illustration_service import RoundIllustrationService
+    from src.services.image.scene_service import SceneImageService
+
+    settings = {
+        "story_origin": {"start_date": "2026-08-13", "era_description": "江南小镇"},
+        "era": {"year": 960, "era_name": "北宋"},
+    }
+    assert "现代/当代背景" in _build_image_era_constraints(settings, "zh")
+    scene = object.__new__(SceneImageService)
+    illustration = object.__new__(RoundIllustrationService)
+    assert scene._build_char_info(settings, "林岚")["era"] == "2026年 江南小镇"
+    assert illustration._extract_era_from_settings(settings) == "2026年 江南小镇"
