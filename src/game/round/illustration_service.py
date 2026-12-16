@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config.prompts._helpers import scene_era_label
+from config.prompts._helpers import scene_era_label, scene_wardrobe_guidance
 from config.settings import settings
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import (ContentInspectionError,
@@ -272,7 +272,7 @@ class RoundIllustrationService:
             # Step 3: 生成场景插画
             image_data, final_prompt = self._generate_scene_image(
                 scene_desc=scene_desc,
-                illustration_prompt=illustration_prompt,
+                illustration_prompt=f"{illustration_prompt}\n{scene_wardrobe_guidance(story_date)}",
                 reference_urls=reference_urls,
                 era=char_info["era"],
             )
@@ -398,7 +398,7 @@ class RoundIllustrationService:
             edit_prompt = f"""基于参考图片，重新绘制以下场景：
 {scene_desc}
 {illustration_prompt}
-保持人物的外貌特征和服装不变，融入新的场景环境中。"""
+保持人物面部特征一致，服装与当前场景相符。"""
 
             try:
                 results = self.image_client.edit_image(

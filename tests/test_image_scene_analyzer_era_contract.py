@@ -157,10 +157,11 @@ def test_prefetched_scene_and_foreground_share_the_same_grounding(monkeypatch, g
     for speculative in (True, False):
         rendered = service.render_round_scene(
             game_id=585,
+            story_date="2026-08-14",
             story_text=story,
             player_name="陈澄",
             player_image_id=None,
-            week=None,
+            week=40,
             character_settings={
                 "era": {"year": 2026, "era_description": "江南小镇"},
                 "world": {"world_description": "老街有一座明朝石桥。"},
@@ -173,7 +174,53 @@ def test_prefetched_scene_and_foreground_share_the_same_grounding(monkeypatch, g
         if grounded:
             assert "周芸" not in rendered.prompt
         assert "现代/当代背景" in rendered.prompt
+        assert "2026-08-14" in rendered.prompt
+        assert "当地季节" in rendered.prompt
+        assert "初冬" not in rendered.prompt
         assert "驿站" not in rendered.prompt and "官道" not in rendered.prompt
+
+
+def test_scene_preserves_faces_without_locking_the_portrait_outfit(monkeypatch):
+    from unittest.mock import Mock
+
+    from src.services.image.appearance_anchor import CharacterAppearanceAnchor
+    from src.services.image.scene_service import SceneImageService
+    from src.services.image.style_manager import style_manager
+
+    monkeypatch.setattr(style_manager, "_game_palettes", {})
+    text = "江蓝站在面馆门口，手里提着保温袋。"
+    client = Mock()
+    client.analyze_story_for_illustration.return_value = (text, text)
+    client.edit_image.return_value = [(b"png", "prompt")]
+    service = SceneImageService(Mock(), image_client=client, storage_service=Mock())
+    anchor = CharacterAppearanceAnchor(
+        name="江蓝", face_shape="鹅蛋脸", typical_outfit="冬季厚呢大衣",
+    )
+    monkeypatch.setattr(service, "_get_appearance_anchor", lambda _: anchor)
+    rendered = service.render_round_scene(
+        game_id=587, story_text=text, player_name="江蓝", player_image_id=9, week=0,
+        character_settings={"story_origin": {"start_date": "2026-01-01", "era_description": "江南小镇"}},
+        get_player_image_func=lambda *_: ("portrait", 9),
+        story_date="2026-08-14",
+    )
+    assert "2026-08-14" in rendered.prompt and "2026-01-01" not in rendered.prompt
+    assert "鹅蛋脸" in rendered.prompt and "厚呢大衣" not in rendered.prompt
+    assert "早春" not in rendered.prompt
+    assert "厚呢大衣" in anchor.build_prompt_segment()
+    # The image provider truncates prompts. Keep the scene, date and location first.
+    prefix = client.edit_image.call_args.kwargs["prompt"][:300]
+    assert text in prefix and "江南小镇" in prefix
+    assert "2026-08-14" in prefix and "炎热" in prefix
+
+
+@pytest.mark.parametrize("value", [None, "2026-02-30", "2026-08-14 换成冬天", "20260814"])
+def test_wardrobe_never_invents_dates_or_seasons(value):
+    from config.prompts._helpers import scene_wardrobe_guidance
+
+    hint = scene_wardrobe_guidance(value)
+    assert "2026" not in hint and "换成冬天" not in hint
+    assert "故事日期" not in hint
+    assert "正文" in hint
 
 
 def test_scene_and_round_use_canonical_origin_over_an_old_era():

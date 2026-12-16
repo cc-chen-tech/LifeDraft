@@ -2,6 +2,7 @@
 
 import logging
 import re
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
@@ -1054,6 +1055,21 @@ def _flatten_setting_text(value: object) -> str:
     if isinstance(value, list):
         return " ".join(_flatten_setting_text(item) for item in value)
     return str(value) if value is not None else ""
+
+
+def scene_wardrobe_guidance(story_date: Optional[str]) -> str:
+    """Only the actual scene date can inform clothing. Never infer a hemisphere."""
+    prefix = ""
+    if isinstance(story_date, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", story_date):
+        try:
+            prefix = f"故事日期为{date.fromisoformat(story_date).isoformat()}。"
+        except ValueError:
+            pass
+    return (
+        prefix + "保持人物面部特征一致。服装以正文和明确的修改要求为准，"
+        "其余结合当地季节、天气、时代与活动选择，避免照搬参考图的穿着。"
+        "炎热时穿轻薄衣物，严寒时注意保暖。"
+    )
 
 
 def scene_era_label(settings: Dict[str, Any]) -> str:

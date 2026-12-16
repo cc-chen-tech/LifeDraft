@@ -22,7 +22,7 @@ interface RoundSceneImageProps {
   label?: string;  // ★ 可选标签：事件场景 | 结果场景
   onRefresh: () => void;
   onRetryGeneration?: () => void;
-  onRegenerate?: (roundNumber: number, userPrompt: string) => Promise<void>;
+  onRegenerate?: (roundNumber: number, userPrompt: string, sceneId: number) => Promise<void>;
 }
 
 export function RoundSceneImageDisplay({
@@ -48,6 +48,7 @@ export function RoundSceneImageDisplay({
   // ★ 从 store 获取设置和方法
   const enableSceneImage = useGameStore((s) => s.enableSceneImage);
   const clearImageCache = useGameStore((s) => s.clearImageCache);
+  const regenerateError = useSceneImageStore((s) => s.roundSceneRegenerateError);
   const invalidateSceneImage = useSceneImageStore((s) => s.invalidateSceneImage);
 
   // 当场景变化时重置加载状态（包括重新生成）
@@ -55,6 +56,8 @@ export function RoundSceneImageDisplay({
     setImageLoaded(false);
     setImageError(false);
     setRetryCount(0);
+    setShowRegenerateInput(false);
+    setRegeneratePrompt("");
   }, [sceneImage?.scene_id, sceneImage?.created_at]);  // ★ 也监听 created_at 变化
 
   // ★ 图片加载失败时的处理
@@ -170,9 +173,8 @@ export function RoundSceneImageDisplay({
   // 处理重新生成
   const handleRegenerate = async () => {
     if (!onRegenerate || !regeneratePrompt.trim()) return;
-    await onRegenerate(currentRound, regeneratePrompt.trim());
-    setShowRegenerateInput(false);
-    setRegeneratePrompt("");
+    // Only a replacement image (or leaving this scene) clears the draft.
+    await onRegenerate(sceneImage.round_number, regeneratePrompt.trim(), sceneImage.scene_id);
   };
 
   const Caption = compact ? "details" : "div";
@@ -287,6 +289,7 @@ export function RoundSceneImageDisplay({
                 />
               )}
             </FormField>
+            {regenerateError && <p role="alert" className="text-sm text-destructive">{regenerateError}</p>}
             <div className="flex gap-2">
               <Button
                 variant="narrative"

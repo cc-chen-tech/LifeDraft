@@ -40,7 +40,7 @@ from src.services.minimax_voice_catalog import (
     voice_options,
 )
 from src.services import story_cast
-from src.services.story_cast_render import render_plan, render_scene
+from src.services.story_cast_render import render_plan, render_scene, supports_cast
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_tts_provider import (
     DeterministicTTSProvider,
@@ -485,14 +485,14 @@ class StoryVoiceReadingService:
             chapter_context["narration_plan_metrics"] = metrics
             self._log_narration_plan_decision(job_id, metrics)
             cast_scenes = None
+            cast_provider = None
             if chapter_context.get("cast_plan"):
                 self.repository.db.rollback()
                 cast_scenes, text_hash = render_plan(chapter_context, voice_id, speed)
                 story_cast.publish_samples(self.repository.db, chapter_context)
-                if not callable(getattr(self.provider, "assemble_scenes", None)) or not callable(
-                    getattr(self.provider, "synthesize_scene", None)
-                ):
+                if not supports_cast(self.provider):
                     raise RuntimeError("Provider does not support multiple speakers")
+                cast_provider = self.provider
             # JSON and heartbeat update share the exact lease comparison. Never
             # flush a job mutation that changes updated_at before this check.
             commit(context_json=chapter_context)
@@ -573,9 +573,9 @@ class StoryVoiceReadingService:
                     # load or open transaction is needed while MiniMax responds.
                     with diagnostic_context(segment_index=index):
                         emit_diagnostic("voice_stage", phase="synthesis", outcome="started")
-                        if cast_scenes:
+                        if cast_scenes and cast_provider is not None:
                             speech = render_scene(
-                                self.provider, scene_context, cast_scenes[index], voice_id, speed, commit
+                                cast_provider, scene_context, cast_scenes[index], voice_id, speed, commit
                             )
                         else:
                             speech = synthesize_scene(

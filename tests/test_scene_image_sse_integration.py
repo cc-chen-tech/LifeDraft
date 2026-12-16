@@ -171,6 +171,31 @@ class TestSceneImageSSEIntegration:
             _scene_image_latest.pop(key, None)
             _delete_game(game_id)
 
+    def test_only_current_daily_slot_can_use_current_story_to_fill_a_missing_image(self, monkeypatch):
+        from src.api.routers import images
+
+        game_id = 999963
+        starts = []
+        monkeypatch.setattr(
+            images, "_trigger_scene_generation_in_background", lambda **kw: starts.append(kw)
+        )
+        _create_game(game_id, initial_state={
+            "current_event_data": {"story_text": "江蓝推开书店的门。"},
+            "timeline": {"version": 2, "day_index": 9, "current_date": "2026-08-22"},
+        })
+        try:
+            with TestClient(app, headers=_auth_headers()) as client:
+                for week, index in ((0, 0), (1, 8), (0, 9)):
+                    path = f"/api/images/scene/{game_id}/{index}?week={week}&stage=event"
+                    assert client.get(path).status_code == 404
+                response = client.get(f"/api/images/scene/{game_id}/9?week=1&stage=event")
+                assert response.status_code == 202
+            assert len(starts) == 1
+            assert starts[0]["story_date"] == "2026-08-22"
+            assert starts[0]["day_index"] == starts[0]["round_number"] == 9
+        finally:
+            _delete_game(game_id)
+
     def test_history_lookup_never_generates_from_the_latest_story(self, monkeypatch):
         from src.api.routers import images
 

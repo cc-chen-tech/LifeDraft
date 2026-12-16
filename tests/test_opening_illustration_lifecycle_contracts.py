@@ -131,7 +131,7 @@ def test_regenerate_opening_illustration_prioritizes_current_image_data_url(
     ).regenerate_opening_illustration(
         game_id=game.game_id,
         story_text="林岚在车站寻找旧友。",
-        character_settings={"gender": {"gender": "女"}},
+        character_settings={"gender": {"gender": "女"}, "story_origin": {"start_date": "2026-08-13"}},
         player_name="林岚",
         player_image_id=23,
         user_prompt="把雨夜改成清晨",
@@ -150,6 +150,7 @@ def test_regenerate_opening_illustration_prioritizes_current_image_data_url(
         "negative_prompt": SceneImageService.SCENE_EDIT_NEGATIVE_PROMPT
     }
     assert "把雨夜改成清晨" in str(client.edit_calls[0]["prompt"])
+    assert "2026-08-13" in str(client.edit_calls[0]["prompt"])
     assert result.metadata_json["regenerated_from"] == current.image_id
     assert result.metadata_json["user_prompt"] == "把雨夜改成清晨"
     assert result.metadata_json["reference_image_id"] == 23

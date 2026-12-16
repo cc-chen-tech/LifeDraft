@@ -1,6 +1,7 @@
 """Real DB and storage contracts for session restoration image checks."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from src.api.services.session_service import SessionService
 from src.database.models import Game, SceneImage
@@ -18,6 +19,23 @@ class RecordingSessionService(SessionService):
 
     def _trigger_illustration_generation(self, **kwargs: object) -> None:
         self.requests.append(kwargs)
+
+
+@pytest.mark.parametrize("daily", [False, True])
+def test_restore_uses_legacy_event_job_only_for_round_based_games(db_session, monkeypatch, daily):
+    game = Game(language="zh")
+    db_session.add(game)
+    db_session.flush()
+    state = PlayerState(week=0, current_round=0)
+    if daily:
+        state.timeline = {"version": 2, "day_index": 9, "current_date": "2026-08-22"}
+    loop = SimpleNamespace(
+        player_state=state, current_event=SimpleNamespace(event_description="江蓝推开书店的门。"),
+    )
+    monkeypatch.setattr("src.api.services.session_service.SessionLocal", lambda: db_session)
+    service = RecordingSessionService()
+    service._check_and_generate_missing_illustrations(int(game.game_id), loop, {})
+    assert len(service.requests) == (0 if daily else 1)
 
 
 def _scene(game_id: int, storage_path: str) -> SceneImage:
