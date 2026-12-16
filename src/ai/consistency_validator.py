@@ -107,15 +107,25 @@ class ConsistencyValidator:
                     round_number=state.current_round,
                 )
                 if not authoritative.passed:
-                    ledger.record_validation_conflicts(
+                    # The validation view can intentionally omit mutable facts
+                    # and old jobs. Only append diagnostics to the full save.
+                    from src.game.continuity_ledger import ContinuityLedger
+
+                    source_state = getattr(world_model, "continuity_source_state", None)
+                    durable = (
+                        ContinuityLedger.from_player_state(source_state)
+                        if source_state is not None
+                        else ledger
+                    )
+                    durable.record_validation_conflicts(
                         authoritative.issues,
                         week=state.week,
                         round_number=state.current_round,
                         story_text=story_text,
                     )
-                    source_state = getattr(world_model, "continuity_source_state", None)
                     if source_state is not None:
-                        ledger.persist(source_state)
+                        durable.persist(source_state)
+                        ledger.conflicts = list(durable.conflicts)
                     logger.warning(
                         "Authoritative continuity ledger rejected candidate: codes=%s week=%s round=%s",
                         [issue.code for issue in authoritative.issues],

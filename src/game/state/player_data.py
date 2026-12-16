@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 from pydantic import Field, field_validator
 
 from config.settings import settings
+from src.game.relationship_authority import normalize_relationships_settings
 
 # 在 TYPE_CHECKING 中声明 BaseModel 的方法
 if TYPE_CHECKING:
@@ -355,6 +356,20 @@ class PlayerDataMixin:
     # 世界呼吸事件：独立于主角的世界背景事件
     # Structure: [{"event": "描述", "week": 0, "visibility": "background", "affected_npcs": [...]}]
     world_breathing_events: list = Field(default_factory=list)
+
+    @field_validator("character_settings")
+    @classmethod
+    def normalize_legacy_cast(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        """Old saves predate the nested key_people list used by story services."""
+        if "relationships" in value:
+            relationships = value["relationships"]
+            if (
+                relationships is None
+                or isinstance(relationships, list)
+                or (isinstance(relationships, dict) and relationships.get("key_people") is None)
+            ):
+                value["relationships"] = normalize_relationships_settings(relationships)
+        return value
 
     @field_validator("relationships")
     @classmethod

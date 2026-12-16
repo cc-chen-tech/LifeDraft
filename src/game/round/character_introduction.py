@@ -9,7 +9,29 @@ import random
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Optional
 
+from src.game.relationship_authority import normalize_relationships_settings
+
 logger = logging.getLogger(__name__)
+
+
+def _person_name(person: Any) -> str:
+    name = person.get("name") if isinstance(person, dict) else None
+    return name.strip() if isinstance(name, str) else ""
+
+
+def _pending_name(entry: Any) -> str:
+    return _person_name(entry.get("character_data")) if isinstance(entry, dict) else ""
+
+
+def _normalized_person(person: Dict[str, Any], name: str) -> Dict[str, Any]:
+    """Model and legacy queue values must satisfy the saved affinity contract."""
+    result = {**person, "name": name}
+    if "affinity" in result:
+        try:
+            result["affinity"] = max(0, min(100, int(result["affinity"])))
+        except (TypeError, ValueError, OverflowError):
+            result["affinity"] = 50
+    return result
 
 
 class CharacterIntroductionService:
@@ -101,11 +123,16 @@ class CharacterIntroductionService:
                 total_needed=len(existing_people) + 1,
             )
 
-            if not new_person or not new_person.get("name"):
+            new_name = _person_name(new_person)
+            if not new_name:
                 logger.warning("新人物生成失败：缺少名字")
                 return None
 
-            new_name = new_person["name"]
+            if self._name_taken(new_name, existing_people):
+                logger.info("跳过与现有或待引入人物重名的新人物：%s", new_name)
+                return None
+
+            new_person = _normalized_person(new_person, new_name)
             logger.info(f"成功生成新人物：{new_name} ({new_person.get('role', '未知')})")
 
             # 根据人物角色和当前状态，决定引入场景
@@ -129,35 +156,39 @@ class CharacterIntroductionService:
                 f"新人物 {new_name} 已加入待引入队列（场景：{intro_context}，优先级：{pending_entry['priority']}）"
             )
 
-            return new_person  # type: ignore[no-any-return]
+            return new_person
 
         except Exception as e:
             logger.error(f"生成新人物失败：{e}")
             return None
 
+    def _name_taken(self, name: str, people: list) -> bool:
+        """A name also identifies its persisted NPC and affinity records."""
+        state = self.player_state
+        return (
+            name == (state.player_name or "").strip()
+            or name in state.relationships
+            or name in state.characters
+            or any(_person_name(person) == name for person in people)
+        )
+
     def _collect_existing_people(self, character_settings: Dict, pending: list) -> list:
         """收集所有已存在的人物，包括家庭成员、关系人物和待引入人物。"""
-        existing_people = []
+        # The normalizer copies key_people so this deduplication pool never leaks
+        # family or pending characters into the authoritative cast.
+        relationships = normalize_relationships_settings(character_settings.get("relationships"))
+        existing_people: list = relationships["key_people"]
 
-        if "relationships" in character_settings:
-            # The deduplication pool includes people who are not yet in the story.
-            # Never append them to the authoritative cast through a list alias.
-            relationships = character_settings["relationships"]
-            if isinstance(relationships, list):
-                existing_people = list(relationships)
-            elif isinstance(relationships, dict):
-                existing_people = list(relationships.get("key_people") or [])
-
-        if "family" in character_settings:
-            family_members = character_settings["family"].get("family_members", [])
-            for member in family_members:
+        family = character_settings.get("family")
+        if isinstance(family, dict):
+            for member in family.get("family_members") or []:
                 if isinstance(member, dict):
                     existing_people.append(member)
 
         # 还要包含待引入人物，避免名字重复
         for pending_char in pending:
-            if pending_char.get("character_data", {}).get("name"):
-                existing_people.append({"name": pending_char["character_data"]["name"]})
+            if name := _pending_name(pending_char):
+                existing_people.append({"name": name})
 
         return existing_people
 
@@ -266,7 +297,8 @@ class CharacterIntroductionService:
 
         # 按优先级排序，并考虑等待时间
         sorted_pending = sorted(
-            pending, key=lambda x: (-x.get("priority", 0), x.get("created_week", 0))
+            (entry for entry in pending if _pending_name(entry)),
+            key=lambda x: (-x.get("priority", 0), x.get("created_week", 0)),
         )
 
         for entry in sorted_pending:
@@ -397,36 +429,40 @@ class CharacterIntroductionService:
             引入的人物数据
         """
         player_state = self.player_state
-        new_person = pending_entry.get("character_data")
-        if not new_person or not new_person.get("name"):
+        new_name = _pending_name(pending_entry)
+        if not new_name:
             return None
 
-        new_name = new_person["name"]
-
         try:
-            # 添加到 character_settings 的 key_people
             character_settings = player_state.character_settings or {}
-            if "relationships" not in character_settings:
-                character_settings["relationships"] = {"key_people": []}
-            if "key_people" not in character_settings["relationships"]:
-                character_settings["relationships"]["key_people"] = []
+            raw = character_settings.get("relationships")
+            people = raw.get("key_people") if isinstance(raw, dict) else raw
+            if people is not None and not isinstance(people, list):
+                logger.warning("无法识别旧存档的关系人物格式，保留原始数据")
+                return None
 
-            character_settings["relationships"]["key_people"].append(new_person)
-            player_state.character_settings = character_settings
+            remaining = [
+                entry
+                for entry in player_state.pending_character_introductions
+                if _pending_name(entry) != new_name
+            ]
+            # A queued name may already have appeared in the intervening days.
+            if self._name_taken(new_name, self._collect_existing_people(character_settings, [])):
+                player_state.pending_character_introductions = remaining
+                logger.info("跳过已存在的待引入人物：%s", new_name)
+                return None
 
-            # 添加到 relationships
+            new_person = _normalized_person(pending_entry["character_data"], new_name)
+            relationships = normalize_relationships_settings(raw)
+            relationships["key_people"].append(new_person)
+            player_state.character_settings = {**character_settings, "relationships": relationships}
             initial_affinity = new_person.get("affinity", 50)
             player_state.relationships[new_name] = initial_affinity
-
-            # 从待引入队列中移除
-            pending = player_state.pending_character_introductions
-            player_state.pending_character_introductions = [
-                e for e in pending if e.get("character_data", {}).get("name") != new_name
-            ]
+            player_state.pending_character_introductions = remaining
 
             logger.info(f"新人物 {new_name} 已正式引入（初始亲密度：{initial_affinity}）")
 
-            return new_person  # type: ignore[no-any-return]
+            return new_person
 
         except Exception as e:
             logger.error(f"引入人物失败：{e}")

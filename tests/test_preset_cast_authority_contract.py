@@ -1824,3 +1824,31 @@ def test_world_model_constraints_include_required_cast_from_character_settings()
     assert "不得替换" in text
     assert "至少使用1位预设关键人物" in text
     assert "陆昊然、陈晓雨、林一凡至少一位" in text
+
+
+@pytest.mark.parametrize(
+    ("name", "phrase"),
+    [("老李", "老李师傅"), ("陈平", "陈平医生"), ("李叔叔", "李叔叔"), ("小陈姐", "小陈姐")],
+)
+def test_title_alias_check_recognizes_exact_cast_name_at_this_occurrence(name, phrase):
+    from src.ai.quick_validator import quick_validate_story
+
+    result = quick_validate_story(f"{phrase}走进店门。", available_people=[name])
+    assert result.passed, result.issues
+
+
+@pytest.mark.parametrize(
+    ("name", "phrase", "alias"),
+    [
+        ("老李", "老李师傅打了个招呼，李师傅随后接过钥匙。", "李师傅"),
+        ("陈平", "陈平把排班表递给平医生。", "平医生"),
+        ("李叔叔", "李叔取来了清单。", "李叔"),
+        ("老李", "陈师傅把旧钟交给老李。", "陈师傅"),
+    ],
+)
+def test_full_name_elsewhere_cannot_authorize_a_new_title_alias(name, phrase, alias):
+    from src.ai.quick_validator import quick_validate_story
+
+    result = quick_validate_story(phrase, available_people=[name])
+    assert not result.passed
+    assert any(alias in issue and "名单外命名角色" in issue for issue in result.issues)

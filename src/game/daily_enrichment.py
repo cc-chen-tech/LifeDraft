@@ -1,0 +1,121 @@
+"""Apply a single day's derived story data without rewinding later days."""
+
+from copy import deepcopy
+from typing import Any
+
+from src.ai.daily_scene import assign_consequence_ids
+from src.game.narrative_manager import NarrativeManager
+from src.game.state import PlayerState
+from src.game.world_model_updater import WorldModelUpdater
+from src.services.entity_recognition_materializer import materialize_recognized_entities
+
+
+# The aggregate state has no per-entry event IDs. Use recorded patches to
+# protect changes made after a delayed day, including removals and resolutions.
+def _supersedes(category: str, old: dict[str, Any], newer: dict[str, Any]) -> bool:
+    def matches(field: str, *, partial: bool = False) -> bool:
+        left = str(old.get(field) or "").strip().casefold()
+        right = str(newer.get(field) or "").strip().casefold()
+        if not left or not right:
+            return False
+        return (left in right or right in left) if partial else left == right
+
+    if category == "fact_updates":
+        # A new fact replaces only the same category. A removal or an
+        # update may act on the whole subject in NarrativeManager.
+        return matches("subject") and (
+            old.get("action") != "new"
+            or newer.get("action") != "new"
+            or old.get("category", "situation") == newer.get("category", "situation")
+        )
+    if category == "habit_updates":
+        return matches("character") and matches("habit", partial=True)
+    if category == "commitment_updates":
+        return matches(
+            "description", partial=newer.get("action") in ("fulfilled", "broken", "expired")
+        )
+    if category == "causal_updates":
+        return matches("cause", partial=newer.get("action") == "resolved")
+    if category == "foreshadowing_seeds":
+        return matches("description")
+    return matches("character")
+
+
+def _current_updates(state: PlayerState, day_index: int, world: dict[str, Any]) -> dict[str, Any]:
+    later = []
+    for day in state.day_history:
+        if not isinstance(day, dict) or not isinstance(day.get("day_index"), int):
+            continue
+        if day["day_index"] <= day_index:
+            continue
+        result = day.get("postprocessing")
+        if isinstance(result, dict) and isinstance(result.get("world"), dict):
+            later.append(result["world"])
+    if not later:
+        return world
+
+    current = dict(world)
+    for category, updates in world.items():
+        if not updates:
+            continue
+        subsequent = [
+            item
+            for patch in later
+            if isinstance(patch.get(category), list)
+            for item in patch[category]
+            if isinstance(item, dict)
+        ]
+        current[category] = [
+            update
+            for update in updates
+            if not any(_supersedes(category, update, item) for item in subsequent)
+        ]
+    return current
+
+
+def apply_daily_enrichment(
+    state: PlayerState,
+    record: dict[str, Any],
+    narrative: dict[str, Any],
+    world: dict[str, Any],
+    entities: dict[str, Any],
+) -> None:
+    """Stage only the affected fields while the daily mutation lock is held."""
+    fields = (
+        "pending_storylines",
+        "established_facts",
+        "foreshadowing_seeds",
+        "foreshadowing_metrics",
+        "character_habits",
+        "world_model_data",
+        "items",
+        "landmarks",
+        "characters",
+        "relationships",
+    )
+    staged = state.model_copy(update={key: deepcopy(getattr(state, key)) for key in fields})
+    day = record.get("day_index", 0)
+    patch = _current_updates(state, day, world)
+    NarrativeManager.process_storyline_updates(
+        staged, narrative.get("storyline_updates", []), day_index=day
+    )
+    NarrativeManager.process_fact_updates(staged, patch.get("fact_updates", []))
+    NarrativeManager.process_foreshadowing_seeds(
+        staged, patch.get("foreshadowing_seeds", []), day_index=day
+    )
+    NarrativeManager.process_habit_updates(staged, patch.get("habit_updates", []))
+    WorldModelUpdater.process_location_updates(staged, patch.get("location_updates", []))
+    WorldModelUpdater.process_career_updates(staged, patch.get("career_updates", []))
+    WorldModelUpdater.process_commitment_updates(staged, patch.get("commitment_updates", []))
+    WorldModelUpdater.process_causal_updates(staged, patch.get("causal_updates", []))
+    added = materialize_recognized_entities(staged, entities, source_event_id=record["event_id"])
+    assign_consequence_ids(record, narrative)
+    for key in fields:
+        setattr(state, key, getattr(staged, key))
+    record["summary"] = narrative.get("summary", "")
+    record["postprocessing"] = {
+        "narrative": narrative,
+        "world": world,
+        "entities": entities,
+        "entities_materialized": added,
+    }
