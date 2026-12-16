@@ -50,6 +50,17 @@ afterEach(() => {
 });
 
 describe('API Error Handling', () => {
+  it.each(['game', 'preset'])('does not replay %s creation after a lost response or a gateway error', async kind => {
+    const create = () => kind === 'game'
+      ? api.games.create({ player_name: '林岚' })
+      : api.presets.create({ player_name: '林岚', preset_name: '草稿' });
+    for (const fail of [() => Promise.reject(new TypeError('network')), () => mockFetchResponse({}, 502)]) {
+      global.fetch = jest.fn().mockImplementationOnce(fail).mockImplementation(() => mockFetchResponse({}));
+      await expect(create()).rejects.toThrow();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('retains structured image failure metadata', async () => {
     global.fetch = jest.fn(() =>
       mockFetchResponse(
