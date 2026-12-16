@@ -116,6 +116,30 @@ class TestTemporalConsistencyValidatorContract:
         assert ok is False
         assert "季节" in evidence or "时间" in evidence
 
+    def test_daily_season_uses_calendar_date_for_checks_and_corrections(self):
+        from src.game.daily_timeline import build_daily_timeline
+        from src.game.state import PlayerState
+
+        state = PlayerState(timeline=build_daily_timeline(start_date="2026-08-13", day_index=2))
+        context = {"daily_mode": True, "game_date_info": state.get_game_date_info()}
+        ok, _, details = validate_temporal_consistency("酷暑难耐，江蓝按约去谈房租。", context)
+        assert ok
+        assert details["season_check"]["current_season"] == "夏"
+        ok, evidence, details = validate_temporal_consistency("书店门外桃花盛开。", context)
+        assert not ok
+        assert "夏季(第1周)" in evidence
+        assert "季节为夏" in details["correction_hint"]
+
+    def test_legacy_season_still_uses_week(self):
+        context = {
+            "daily_mode": False,
+            "game_date_info": {"season": "冬", "total_week": 1},
+            "player_state": {"week": 0},
+        }
+        ok, _, details = validate_temporal_consistency("书店门外大雪纷飞。", context)
+        assert not ok
+        assert details["season_check"]["current_season"] == "春"
+
     def test_validate_fails_age(self):
         validator = TemporalConsistencyValidator()
         ok, evidence, details = validator.validate(

@@ -8,6 +8,7 @@ import {
   SheetContent,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { GenerationFailureDetails, generationFailureSummary } from "@/components/game/GenerationFailureDetails";
 import { PlayPhaseContent } from "@/components/game/PlayPhaseContent";
 import { PlayReadingFrame } from "@/components/game/PlayReadingFrame";
 import { NarrativeLoadingState, getNarrativeLoadingDelay } from "@/components/narrative-loading/NarrativeLoadingState";
@@ -873,28 +874,14 @@ export default function PlayPage() {
               <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <div className="min-w-0 flex-1">
                 <p className="font-medium">
-                  {regenerationFailure.summary || regenerationFailure.message}
+                  {generationFailureSummary(regenerationFailure)}
                 </p>
                 <p className="mt-1 text-xs opacity-80">
                   失败稿没有保存，也没有改动人物关系；你仍可阅读旧故事。
                 </p>
-                <details className="mt-3">
-                  <summary className="cursor-pointer select-none text-xs font-medium">
-                    查看失败详情
-                  </summary>
-                  <div className="mt-2 space-y-1 text-xs opacity-85">
-                    {regenerationFailure.detail && <p>{regenerationFailure.detail}</p>}
-                    <p>
-                      {regenerationFailure.code || "RETRY_EXHAUSTED"}
-                      {typeof regenerationFailure.attempts_used === "number"
-                        ? ` · 已尝试 ${regenerationFailure.attempts_used} 次`
-                        : ""}
-                      {regenerationFailure.quality_level
-                        ? ` · ${regenerationFailure.quality_level}`
-                        : ""}
-                    </p>
-                  </div>
-                </details>
+                <div className="mt-3">
+                  <GenerationFailureDetails failure={regenerationFailure} />
+                </div>
                 {regenerationFailure.retryable !== false && (
                   <Button
                     type="button"

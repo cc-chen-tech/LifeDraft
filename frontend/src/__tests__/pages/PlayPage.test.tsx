@@ -210,6 +210,37 @@ describe('PlayPage', () => {
       expect(screen.queryByText(/第1周|周一|第1轮\/3|共 365 天/)).not.toBeInTheDocument();
     });
 
+    it('restores a single failure and retry action for the next day after a saved choice', async () => {
+      const retry = jest.fn();
+      const failure = {
+        code: 'RETRY_EXHAUSTED', summary: '故事生成未能完成', detail: '本次故事未能通过完整检查。',
+        attempts_used: 2, retryable: true,
+      };
+      jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => ({
+        ...mockUsePlayGame,
+        phase: 'error', transport: 'failed', storyText: '', displayText: '', options: [],
+        playerState: {
+          ...mockUsePlayGame.playerState,
+          timeline: { version: 2, day_index: 2, current_date: '2026-08-15' },
+          day_history: [{ day_index: 1, choice: '去店铺' }],
+          resume_view: { phase: 'failed', failure },
+        },
+        regenerationFailure: failure,
+        dailyGenerationCommand: { status: 'failed', mode: 'generate_missing', failure },
+        handleDailyStoryAction: retry,
+      });
+
+      render(<PlayPage />);
+      expect(await screen.findByTestId('daily-transition-layer')).toHaveTextContent('去店铺');
+      expect(screen.getByText('选择已保存')).toBeVisible();
+      expect(screen.getByText('故事生成未能完成')).toBeVisible();
+      fireEvent.click(screen.getByText('查看失败详情'));
+      expect(screen.getByText(failure.detail)).toBeVisible();
+      expect(screen.getByText(/RETRY_EXHAUSTED/)).toHaveTextContent('已尝试 2 次');
+      fireEvent.click(screen.getByRole('button', { name: '再次生成' }));
+      expect(retry).toHaveBeenCalledTimes(1);
+    });
+
     it('hides the advanced daily progress while the next-day transition is active', async () => {
       const originalHook = jest.requireMock('@/hooks/usePlayGame');
       const timeline = {

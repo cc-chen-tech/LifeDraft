@@ -366,8 +366,12 @@ def validate_daily_first_opening(
 
     issues: List[str] = []
     first = paragraphs[0]
+    # Require the unit immediately after the ordinal. In ordinary prose
+    # like “第二天一早，江蓝去找周志强”, 周 belongs to a name.
     numbered_or_markdown_heading = re.match(
-        r"^(?:#{1,6}\s+|第[^\n]{0,12}(?:周|轮|回)|第[^\n]{0,12}(?:章|节|天|日|幕|篇)(?:[:：·\s])|公元\s*\d{1,4}\s*年)",
+        r"^(?:#{1,6}\s+|公元\s*\d{1,4}\s*年|"
+        r"第[ \t　]*[\d零〇一二两三四五六七八九十百千万廿卅壹贰叁肆伍陆柒捌玖拾佰仟]+[ \t　]*"
+        r"(?:周|轮|回|[章节天日幕篇](?=[:：·\s]|$)))",
         first,
     )
     short_unpunctuated_heading = len(first) <= 24 and not re.search(
