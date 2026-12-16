@@ -6,7 +6,7 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
-from src.game.story_origin import canonical_story_settings
+from src.game.story_origin import canonical_story_settings, dated_story_era
 
 logger = logging.getLogger(__name__)
 
@@ -931,6 +931,11 @@ def _build_era_anachronism_constraints(
         for word in ["现代", "当代", "modern", "contemporary", "future", "科幻", "sci-fi", "赛博"]
     )
 
+    dated_era = dated_story_era(character_settings)
+    if dated_era:
+        is_historical = dated_era == "ancient"
+        is_modern = dated_era == "modern"
+
     if not is_historical and not is_modern:
         # 无法判断时代，返回通用约束
         if language == "zh":
@@ -971,7 +976,7 @@ The character is set in a historical/pre-modern era. The following modern concep
     # Modern era — explicitly prevent reverse drift into historical/classical settings.
     if language == "zh":
         return """\n【★ 反向时代漂移红线（违反即失败）★】
-角色设定为现代/当代现实主义背景，故事必须保留现代城市、现代职业、现代货币和2020年代生活方式。
+角色设定为现代/当代现实主义背景，故事必须保留现代城市、现代职业、现代货币和符合设定年份的生活方式。
 - 禁止古风漂移：不得把现代角色改写到唐朝、宋朝、明朝、清朝、长安、洛阳、汴京、临安、西市、东市等朝代/古城语境。
 - 禁止古代称谓和社会制度：郎君、娘子、将作监、科举、客栈、茶楼、木坊、胡商等只能在玩家明确要求历史背景时出现。
 - 禁止古代货币和器物替代现代设定：铜钱、三百文、贯钱、银两、绢帛等不得替代元、工资、投资款、合同、账户、工作室预算。
@@ -979,7 +984,7 @@ The character is set in a historical/pre-modern era. The following modern concep
 - 可以出现现代科技、交通工具和生活方式，但应符合具体时代（如2020年代不应出现过于超前的科技）。"""
     else:
         return """\n[★ REVERSE ERA DRIFT RED LINE (violation = failure) ★]
-The character is set in a modern/contemporary realistic era. Preserve modern cities, jobs, currency, and 2020s lifestyle.
+The character is set in a modern/contemporary realistic era. Preserve modern cities, jobs, currency, and a lifestyle appropriate for the story year.
 - Do not drift into dynasties, medieval cities, historical markets, inns, guild workshops, imperial exams, or archaic titles unless the player explicitly requested a historical setting.
 - Do not replace modern money, salary, investment, contracts, accounts, or studio budgets with coins, taels, silver, tribute, or scrolls.
 - If the character is a contemporary founder, indie game developer, product manager, worker, or student, scenes must stay grounded in modern offices, studios, schools, homes, or city life.

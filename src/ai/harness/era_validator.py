@@ -5,6 +5,7 @@
 """
 
 import logging
+import re
 from typing import List, Tuple
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,16 @@ _ANCIENT_FORBIDDEN_MODERN = [
     "卫星",
 ]
 
+_HISTORICAL_ERA = re.compile(
+    r"^[唐宋元明清汉秦周晋隋]$|[唐宋元明清汉秦周晋隋](?:朝|代|王朝|时期|年间|中叶|初期|晚期)"
+    r"|[唐宋元明清汉秦晋隋][初末]|大[唐宋元明清汉秦周晋隋]|[东西][周汉晋]|两[汉晋]|两周时期|[南北两]宋"
+    r"|先秦|秦汉|汉魏|魏晋|隋唐|唐宋|宋元|元明|明清|盛唐|晚唐|晚清"
+    r"|[唐宋元明清汉秦周晋隋][\u4e00-\u9fff]{2}(?:年间|年号|[元一二三四五六七八九十百0-9]+年)"
+    r"|春秋|战国|三国|五代|十国|南北朝|上古|远古|古代|中世纪"
+    r"|\b(?:medieval|ancient|historic(?:al)?|dynasty)\b",
+    re.IGNORECASE,
+)
+
 # 现代背景中完全允许的关键词（用于避免误报）
 _MODERN_ALLOWED = [
     "现代",
@@ -269,7 +280,9 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
         return True, "", {"era": era, "era_type": "cyberpunk", "checked_keywords": len(_EXTERNAL_CYBERPUNK_IP_TERMS)}
 
     # 现代/当代背景也需要反向校验，防止故事漂移成古代朝代、古风称谓或前现代货币。
-    if era_type == "modern" or "现代" in era or "当代" in era or "未来" in era:
+    if era_type == "modern" or (
+        era_type != "ancient" and any(word in era for word in ("现代", "当代", "未来"))
+    ):
         found_historical: List[str] = []
         for keyword in _MODERN_FORBIDDEN_HISTORICAL:
             if keyword in story_text:
@@ -303,32 +316,9 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
 
         return True, "", {"era": era, "era_type": "modern", "checked_keywords": len(_MODERN_FORBIDDEN_HISTORICAL) + len(_MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK)}
 
-    # 如果时代未明确指定为古代，检查 era 字符串是否包含古代关键词
-    ancient_keywords = [
-        "唐",
-        "宋",
-        "元",
-        "明",
-        "清",
-        "汉",
-        "秦",
-        "周",
-        "春秋",
-        "战国",
-        "三国",
-        "晋",
-        "隋",
-        "五代",
-        "十国",
-        "南北朝",
-        "上古",
-        "远古",
-        "古代",
-        "medieval",
-        "ancient",
-        "historic",
-    ]
-    is_ancient = era_type == "ancient" or any(kw in era for kw in ancient_keywords)
+    # Bare dynasty characters also occur in names, prices and ordinary prose.
+    # Keep standalone labels, dynasty terms and regnal dates such as 明永乐十九年.
+    is_ancient = era_type == "ancient" or bool(_HISTORICAL_ERA.search(era.strip()))
 
     if not is_ancient:
         return (

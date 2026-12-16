@@ -31,6 +31,7 @@ from src.ai.budgets import (
 )
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice
 from src.game.relationship_authority import build_required_cast_constraints
+from src.game.story_origin import dated_story_era
 
 _LEGACY_EVENT_PARAGRAPH_ZH = (
     "适时换段，每段控制在200-400字，禁止出现超过600字无换行的超长段落"  # LEGACY_COMPAT
@@ -218,6 +219,9 @@ def _settings_text(character_settings: Optional[Dict[str, Any]]) -> str:
 
 
 def _is_modern_story_setting(character_settings: Optional[Dict[str, Any]]) -> bool:
+    dated_era = dated_story_era(character_settings or {})
+    if dated_era:
+        return dated_era == "modern"
     text = _settings_text(character_settings)
     if not text:
         return True
