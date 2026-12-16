@@ -326,13 +326,7 @@ class RoundEventGenerator:
     @staticmethod
     def _relationship_people_names(player_state: Any) -> set[str]:
         settings = getattr(player_state, "character_settings", {}) or {}
-        relationships = settings.get("relationships") or {}
-        people = relationships.get("key_people") or []
-        return {
-            str(person.get("name") or "").strip()
-            for person in people
-            if isinstance(person, dict) and str(person.get("name") or "").strip()
-        }
+        return {person["name"] for person in extract_required_key_people(settings)}
 
     def _generate_round_event_impl(
         self,

@@ -76,6 +76,24 @@ def get_four_week_summary_prompt(
     Returns:
         Formatted prompt string
     """
+    if game_date_info and game_date_info.get("timeline_version") == 2:
+        end_date = game_date_info.get("current_date", "")
+        label = "玩家选择" if language == "zh" else "Player choice"
+        days = []
+        for i, story in enumerate(stories):
+            decision = decisions[i] if i < len(decisions) else {}
+            days.append(
+                f"[{decision.get('story_date') or ''}] {story}\n"
+                f"{label}: {decision.get('choice', '')}"
+            )
+        request = (
+            f"请用100–150字总结截至{end_date}的28天，交代时间、主要经历、关键选择和影响。仅返回总结。"
+            if language == "zh"
+            else f"Summarize the 28 days ending {end_date} in 100–150 words. "
+            "Include dates, key events, decisions and their effects. Return only the summary."
+        )
+        return request + "\n\n" + "\n\n".join(days)
+
     stories_text = "\n\n".join([f"第{i+1}周：{s}" for i, s in enumerate(stories)])
     decisions_text = "\n".join(
         [f"- {d.get('choice', '')}（{d.get('event', '')[:30]}...）" for d in decisions]
@@ -127,6 +145,21 @@ def get_yearly_summary_prompt(
     Returns:
         Formatted prompt string
     """
+    if game_date_info and game_date_info.get("timeline_version") == 2:
+        end_date = game_date_info.get("current_date", "")
+        request = (
+            f"请用200–300字回顾截至{end_date}的365天，交代时间范围、关键转折、成就和成长。仅返回年度回顾。"
+            if language == "zh"
+            else f"Review the 365 days ending {end_date} in 200–300 words. "
+            "Include the time span, turning points, achievements and growth. Return only the review."
+        )
+        label = "天数" if language == "zh" else "Days"
+        periods = [
+            f"[{label} {item['start_day'] + 1}–{item['end_day'] + 1}] {item['summary']}"
+            for item in four_week_summaries
+        ]
+        return request + "\n\n" + "\n\n".join(periods)
+
     summaries_text = "\n\n".join(
         [
             f"第{i+1}个月：{s.get('summary', s) if isinstance(s, dict) else s}"

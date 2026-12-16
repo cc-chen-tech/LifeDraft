@@ -629,7 +629,20 @@ class QuickValidator:
         aliases = []
         for match in re.finditer(rf"([{surname_class}](?:{role_pattern}))", text):
             alias = match.group(1)
-            if alias not in available_people and alias not in aliases:
+            # The surname-like character may end an approved name (陈平医生)
+            # or the whole match may be inside it (李叔叔、小陈姐). Only
+            # exempt this occurrence, never a separate 平医生 or 陈姐.
+            if any(
+                (len(name) > 1 and text.endswith(name, 0, match.start() + 1))
+                or (
+                    (offset := name.find(alias)) >= 0
+                    and match.start() >= offset
+                    and text.startswith(name, match.start() - offset)
+                )
+                for name in available_people
+            ):
+                continue
+            if alias not in aliases:
                 aliases.append(alias)
 
         if not aliases:

@@ -5,17 +5,19 @@ from __future__ import annotations
 from typing import Any, Dict, List, Mapping
 
 
+def normalize_relationships_settings(relationships: Any) -> Dict[str, Any]:
+    """Keep the full person records and metadata without sharing the roster list."""
+    if isinstance(relationships, list):
+        return {"key_people": list(relationships)}
+    normalized = dict(relationships) if isinstance(relationships, Mapping) else {}
+    people = normalized.get("key_people")
+    normalized["key_people"] = list(people) if isinstance(people, list) else []
+    return normalized
+
+
 def extract_required_key_people(character_settings: Mapping[str, Any]) -> List[Dict[str, str]]:
     """Return canonical preset key people from character settings."""
-    relationships = character_settings.get("relationships")
-    if isinstance(relationships, list):
-        key_people: object = relationships
-    elif isinstance(relationships, Mapping):
-        key_people = relationships.get("key_people")
-    else:
-        key_people = []
-    if not isinstance(key_people, list):
-        return []
+    key_people = normalize_relationships_settings(character_settings.get("relationships"))["key_people"]
 
     people: List[Dict[str, str]] = []
     seen: set[str] = set()

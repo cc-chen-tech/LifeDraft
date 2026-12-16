@@ -127,7 +127,12 @@ def materialize_recognized_entities(
             name=character_name,
             role=character_data.get("role", "故事人物"),
             relationship_desc=character_data.get("description", ""),
-            affinity=_safe_int(character_data.get("affinity", 50), 50, 0, 100),
+            # Choices can change affinity before recognition creates the NPC.
+            # add_character also writes to relationships, including a valid zero.
+            affinity=_safe_int(
+                player_state.relationships.get(character_name, character_data.get("affinity")),
+                50, 0, 100,
+            ),
         )
         player_state.add_character(character)
         character_names.add(character_name)

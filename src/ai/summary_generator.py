@@ -423,12 +423,18 @@ class SummaryGenerator:
                 )
 
                 data = extract_json(content)
-                if data and "summary" in data:
+                if isinstance(data, dict) and isinstance(data.get("summary"), str):
                     summary = self._clean_summary_text(data["summary"])
+                    if not summary.strip():
+                        raise ValueError("empty narrative summary")
                     summary = compact_display_summary(
                         summary, resolve_information_budget("week", language)
                     )
                     storyline_updates = data.get("storyline_updates", [])
+                    if not isinstance(storyline_updates, list) or not all(
+                        isinstance(item, dict) for item in storyline_updates
+                    ):
+                        raise ValueError("invalid storyline updates")
                     event_concluded = data.get("event_concluded", True)
                     logger.info(
                         f"[Narrative] Compressed to {len(summary)} chars, "
@@ -457,6 +463,7 @@ class SummaryGenerator:
                         summary_text, resolve_information_budget("week", language)
                     )
                     return {
+                        "extraction_failed": True,
                         "summary": summary_text,
                         "event_concluded": True,
                         "storyline_updates": [],
@@ -473,6 +480,7 @@ class SummaryGenerator:
             story, resolve_information_budget("week", language)
         )
         return {
+            "extraction_failed": True,
             "summary": fallback,
             "event_concluded": True,
             "storyline_updates": [],
@@ -538,13 +546,14 @@ class SummaryGenerator:
                 )
 
                 data = extract_json(content)
-                if data and isinstance(data, dict):
-                    result = {}
-                    for key in _empty_result:
-                        result[key] = data.get(key, [])
-                    total_items = sum(
-                        len(v) for v in result.values() if isinstance(v, list)
-                    )
+                if isinstance(data, dict) and _empty_result.keys() & data.keys():
+                    result = {key: data.get(key, []) for key in _empty_result}
+                    for key, updates in result.items():
+                        if not isinstance(updates, list) or not all(
+                            isinstance(item, dict) for item in updates
+                        ):
+                            raise ValueError(f"invalid world update list: {key}")
+                    total_items = sum(len(v) for v in result.values())
                     logger.info(
                         f"[WorldExtract] Extracted {total_items} total items across {len(result)} categories"
                     )
@@ -560,7 +569,7 @@ class SummaryGenerator:
         logger.error(
             "[WorldExtract] extract_world_updates failed after 2 attempts, returning empty"
         )
-        return dict(_empty_result)
+        return {**_empty_result, "extraction_failed": True}
 
     def extract_daily_world_projection(
         self,

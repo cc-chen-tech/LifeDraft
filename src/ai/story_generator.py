@@ -64,6 +64,7 @@ from src.ai.text_quality import normalize_generated_story, validate_narrative_qu
 
 if TYPE_CHECKING:
     from src.ai.cache import EventCache
+    from src.ai.consistency_validator import ValidationResult as ConsistencyResult
     from src.ai.quick_validator import QuickValidationResult
     from src.game.world_model import WorldModel
 
@@ -121,6 +122,29 @@ def _localized_story_shape_issues(
     if measured_length > target_max:
         issues.append("story_too_long")
     return issues
+
+
+def _judge_budget_spent(tracker: Optional[GenerationCallTracker]) -> bool:
+    """With a mandatory AI judge, an unreviewable draft cannot be delivered."""
+    return (
+        tracker is not None
+        and 0 < tracker.budget.validation_call_limit <= tracker.validation_calls
+    )
+
+
+def _consistency_findings(result: ConsistencyResult) -> list[ValidationFinding]:
+    return [
+        ValidationFinding(
+            code="VALIDATION_FAILED",
+            severity=FindingSeverity.HARD,
+            confidence=0.9,
+            source="consistency_validator",
+            message=issue.description,
+            evidence=issue.evidence or issue.description,
+            repair_instruction=issue.fix_suggestion,
+        )
+        for issue in result.critical_issues
+    ]
 
 
 class _EmptyStoryProviderOutput(ValueError):
@@ -989,6 +1013,8 @@ class StoryGenerator:
         last_generation_error: Optional[Exception] = None
         last_findings: list[ValidationFinding] = []
         last_hard_rejection: list[ValidationFinding] = []
+        story_text: Optional[str] = None
+        final_shape_issues: list[str] = []
         provider_requests_used = 0
         generation_operation_id = operation_id or uuid.uuid4().hex
 
@@ -1181,6 +1207,65 @@ class StoryGenerator:
                 and issue not in soft_length_issues
             ]
 
+        def _check_consistency_repair(candidate: str) -> None:
+            """Only spend a second judgment on a locally deliverable revision."""
+            nonlocal story_text, last_findings, final_shape_issues
+            if candidate == story_text:
+                return
+            # Keep rejection diagnostics attached to the actual revised text.
+            story_text = candidate
+            quick = _quick_validate_round_story(candidate)
+            last_findings = list(quick.findings)
+            if not quick.passed:
+                raise StoryGenerationFailure(
+                    "Story consistency retry failed quick validation: "
+                    + "; ".join(quick.issues),
+                    findings=last_findings,
+                    attempts_used=provider_requests_used,
+                )
+            final_shape_issues = _hard_shape_issues(candidate)
+            if final_shape_issues:
+                message = "Story consistency retry failed shape validation: " + "; ".join(
+                    final_shape_issues
+                )
+                raise StoryGenerationFailure(
+                    message,
+                    findings=[
+                        ValidationFinding(
+                            code="INVALID_STORY_STRUCTURE",
+                            severity=FindingSeverity.HARD,
+                            confidence=1.0,
+                            source="shape",
+                            message=(
+                                "一致性修订稿未通过篇幅或段落检查。"
+                                if language == "zh"
+                                else "The revision failed length or paragraph checks."
+                            ),
+                            repair_instruction=_build_shape_retry_instruction(final_shape_issues),
+                        )
+                    ],
+                    attempts_used=provider_requests_used,
+                )
+            if self._repeats_committed_story(candidate, committed_stories):
+                message = (
+                    "一致性修订稿与已经保存的正文重复，请围绕当前日期推进新事件。"
+                    if language == "zh"
+                    else "The revision duplicates a committed story. Advance today's events."
+                )
+                raise StoryGenerationFailure(
+                    message,
+                    findings=findings_from_legacy(
+                        issues=[message], warnings=[], source="repetition"
+                    ),
+                    attempts_used=provider_requests_used,
+                )
+            _log_findings(last_findings, "accepted")
+
+        def _call_consistency_repair(**kwargs: Any) -> str:
+            candidate = _call_candidate_story(**kwargs)
+            _check_consistency_repair(candidate)
+            return candidate
+
         def _build_shape_retry_instruction(hard_shape_issues: list[str]) -> str:
             if language == "zh":
                 issue_text = "；".join(
@@ -1315,12 +1400,15 @@ class StoryGenerator:
         previous_hard_fingerprints: set[str] = set()
 
         for attempt in range(max_attempts):
+            if world_model and allow_ai_consistency and _judge_budget_spent(generation_tracker):
+                logger.info("No consistency judgments remain for a new candidate")
+                break
             best_story_before_attempt = best_valid_story_text
             story_text = None
             candidate_validation_score = 100.0
             harness_soft_warning_count = 0
             soft_length_warning_count = 0
-            final_shape_issues: list[str] = []
+            final_shape_issues = []
             try:
                 attempt_prompt = prompt
                 if retry_hint:
@@ -1602,8 +1690,7 @@ class StoryGenerator:
                                         "Story shape validation failed: "
                                         + "; ".join(retry_shape_issues)
                                     )
-                            if self._soft_narrative_lengths:
-                                last_findings = list(retry_quick_result.findings)
+                            last_findings = list(retry_quick_result.findings)
                 elif hard_shape_issues:
                     logger.warning(
                         "Story shape issues recorded without another provider retry: %s",
@@ -1650,6 +1737,7 @@ class StoryGenerator:
                         ),
                     )
                     repeat_retry_validation = _quick_validate_round_story(story_text)
+                    last_findings = list(repeat_retry_validation.findings)
                     repeat_retry_shape_issues = _hard_shape_issues(story_text)
                     final_shape_issues = repeat_retry_shape_issues
                     if not repeat_retry_validation.passed:
@@ -1675,9 +1763,13 @@ class StoryGenerator:
                             "Round story repeats committed story after retry"
                         )
 
-                # Step 1.5: AI-based consistency validation (if world_model is provided)
-                if world_model and story_text and allow_ai_consistency:
-                    story_text = self._validate_and_retry_story(
+                # The local continuity ledger is authoritative even in fast
+                # mode, where the optional AI judge has no call allowance.
+                if world_model and story_text and (
+                    allow_ai_consistency
+                    or getattr(world_model, "continuity_ledger", None) is not None
+                ):
+                    validated_story = self._validate_and_retry_story(
                         story_text=story_text,
                         world_model=world_model,
                         player_state=player_state,
@@ -1689,35 +1781,12 @@ class StoryGenerator:
                         status_callback=status_callback,
                         narrative_budget=narrative_budget,
                         generation_tracker=generation_tracker,
-                        story_call=_call_candidate_story,
+                        story_call=_call_consistency_repair,
                         validation_observer=_record_consistency_check,
                     )
-                    post_validation_quick_result = _quick_validate_round_story(
-                        story_text
-                    )
-                    last_findings = list(post_validation_quick_result.findings)
-                    _log_findings(
-                        last_findings,
-                        ("retry" if _hard_findings(last_findings) else "accepted"),
-                    )
-                    if not post_validation_quick_result.passed:
-                        raise ValueError(
-                            "Story consistency retry failed quick validation: "
-                            + "; ".join(post_validation_quick_result.issues)
-                        )
-                    post_validation_shape_issues = _hard_shape_issues(story_text)
-                    final_shape_issues = post_validation_shape_issues
-                    if post_validation_shape_issues:
-                        logger.warning(
-                            "Story consistency retry shape diagnostics: %s",
-                            post_validation_shape_issues,
-                        )
-                        if not self._soft_narrative_lengths:
-                            best_valid_story_text = ""
-                            raise ValueError(
-                                "Story consistency retry failed shape validation: "
-                                + "; ".join(post_validation_shape_issues)
-                            )
+                    # Also guard an alternate validator returning different
+                    # text. Normal paths have already checked this exact draft.
+                    _check_consistency_repair(validated_story)
 
                 structural_shape_issues = [
                     issue
@@ -2477,6 +2546,13 @@ class StoryGenerator:
                 )
                 return story_text
 
+            if _judge_budget_spent(generation_tracker):
+                raise StoryGenerationFailure(
+                    "No consistency judgment remains to verify a repair",
+                    findings=_consistency_findings(validation),
+                    attempts_used=generation_tracker.prose_calls if generation_tracker else 1,
+                )
+
             # CRITICAL issues found - retry once
             logger.warning(
                 f"一致性校验不通过，{len(validation.critical_issues)} 个CRITICAL问题，触发重试"
@@ -2609,25 +2685,13 @@ class StoryGenerator:
                 original_fingerprints = _fingerprints(validation)
                 repaired_fingerprints = _fingerprints(repaired_validation)
                 repeated = bool(original_fingerprints & repaired_fingerprints)
-                findings = [
-                    ValidationFinding(
-                        code="VALIDATION_FAILED",
-                        severity=FindingSeverity.HARD,
-                        confidence=0.9,
-                        source="consistency_validator",
-                        message=issue.description,
-                        evidence=issue.evidence or issue.description,
-                        repair_instruction=issue.fix_suggestion,
-                    )
-                    for issue in repaired_validation.critical_issues
-                ]
                 raise StoryGenerationFailure(
                     (
                         "repeated consistency hard fingerprint after targeted repair"
                         if repeated
                         else "consistency repair still contains hard findings"
                     ),
-                    findings=findings,
+                    findings=_consistency_findings(repaired_validation),
                     attempts_used=(
                         generation_tracker.prose_calls
                         if generation_tracker is not None
