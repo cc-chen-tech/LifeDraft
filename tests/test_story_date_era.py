@@ -92,7 +92,7 @@ def test_contemporary_year_beats_incidental_dynasty(era):
     assert validate_era_consistency(PHONE, context)[0]
 
 
-@pytest.mark.parametrize("label", ["周志强的家乡", "明早去江南", "清晨的老街", "每月三千元", "架空琉璃纪元"])
+@pytest.mark.parametrize("label", ["周志强的家乡", "明早去江南", "清晨的老街", "每月三千元", "架空琉璃纪元", "周末赶集"])
 def test_isolated_characters_in_undated_prose_are_not_dynasties(label):
     assert validate_era_consistency(PHONE, {"era": label})[0]
 

@@ -18,6 +18,7 @@ from src.ai.story_validation import (
     findings_from_legacy,
 )
 from src.game.relationship_authority import extract_required_key_people
+from src.game.story_origin import dated_story_era
 
 logger = logging.getLogger(__name__)
 
@@ -392,7 +393,8 @@ class QuickValidator:
         if not isinstance(character_settings, dict):
             return {"era": "", "era_type": ""}
 
-        era_value = character_settings.get("era")
+        origin = character_settings.get("story_origin")
+        era_value = origin if isinstance(origin, dict) else character_settings.get("era")
         era_text = cls._first_text(
             era_value,
             [
@@ -417,7 +419,16 @@ class QuickValidator:
             ]
             if part
         )
-        era_type = cls._infer_era_type(combined)
+        # An old bridge or a person's hometown is not the date of the story.
+        # Preserve explicitly requested cyberpunk settings, including future dates.
+        era_type = cls._infer_era_type(f"{era_context_text} {world_context_text}")
+        if era_type != "cyberpunk":
+            era_type = (
+                dated_story_era(character_settings)
+                or cls._infer_era_type(era_text)
+                or era_type
+                or cls._infer_era_type(combined)
+            )
         # Generic relationship/occupation sections imply a modern default only
         # when no era was supplied. Regnal dates such as 明永乐十九年 may not
         # match our short keyword list; preserve them for the era validator

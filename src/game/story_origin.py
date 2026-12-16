@@ -232,6 +232,40 @@ def normalize_preset_story_origin(settings: Mapping[str, Any]) -> Dict[str, Any]
     return normalized
 
 
+def dated_story_era(settings: Mapping[str, Any]) -> str:
+    """Classify an explicit story date, never dates in biographies or prices."""
+    origin = settings.get("story_origin")
+    era = settings.get("era")
+    source = origin if isinstance(origin, Mapping) else era
+    if isinstance(source, Mapping):
+        label = str(source.get("era_description") or source.get("era_name") or "")
+    else:
+        label = str(source or "")
+    if re.search(r"穿越|时空旅行|time travel", label, re.IGNORECASE):
+        return ""
+
+    start = origin.get("start_date") if isinstance(origin, Mapping) else settings.get("start_date")
+    try:
+        year = _parse_gregorian_date(start).year
+    except ValueError:
+        raw = str(era.get("year") or "").strip() if isinstance(era, Mapping) else ""
+        if re.fullmatch(r"[0-9]{1,4}", raw):
+            year = int(raw)
+        else:
+            match = re.match(r"\s*(?:公元\s*)?([0-9]{3,4})\s*(?:年|$)", label)
+            if not match:
+                return ""
+            year = int(match.group(1))
+
+    # Match the historical and contemporary cutoffs used by scene generation.
+    # The transitional period still needs the explicit world description.
+    if year >= 1950:
+        return "modern"
+    if 0 < year < 1800:
+        return "ancient"
+    return ""
+
+
 def canonical_story_settings(settings: Mapping[str, Any]) -> Dict[str, Any]:
     """Use story_origin as the sole chronology source when it is present."""
     current = settings.get("story_origin")
