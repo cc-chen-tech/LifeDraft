@@ -92,7 +92,7 @@ def test_contemporary_year_beats_incidental_dynasty(era):
     assert validate_era_consistency(PHONE, context)[0]
 
 
-@pytest.mark.parametrize("label", ["周志强的家乡", "明早去江南", "清晨的老街", "每月三千元", "架空琉璃纪元", "周末赶集"])
+@pytest.mark.parametrize("label", ["周志强的家乡", "明早去江南", "清晨的老街", "每月三千元", "架空琉璃纪元", "周末赶集", "开店前两周"])
 def test_isolated_characters_in_undated_prose_are_not_dynasties(label):
     assert validate_era_consistency(PHONE, {"era": label})[0]
 
@@ -129,3 +129,13 @@ def test_time_travel_uses_the_scene_not_the_departure(label, year, expected):
     assert validate_era_consistency(PHONE, context)[0] == (expected == "modern")
     prompt = _build_era_anachronism_constraints(settings, "zh")
     assert ("手机" in prompt) == (expected == "ancient")
+
+
+@pytest.mark.parametrize("label", [
+    "明清时期", "秦汉时期", "两晋时期", "隋唐", "两宋之交", "唐宋", "清中叶",
+])
+def test_undated_compound_era_labels_still_reject_devices(label):
+    settings = {"era": {"era_description": label}, "relationships": {"key_people": []}}
+    result = quick_validate_story(PHONE, character_settings=settings)
+    assert not result.passed
+    assert "检测到现代元素: 手机" in result.issues
