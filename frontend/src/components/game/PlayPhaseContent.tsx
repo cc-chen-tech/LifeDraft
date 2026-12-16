@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, type ReactNode } from "react";
+import Link from "next/link";
 import { ArrowRight, CheckCircle2, Loader2 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -89,7 +90,17 @@ function GameplayLoading({
       {...sharedProps}
       transport={loading.transport}
       onAction={loading.onAction}
-    />
+    >
+      {loading.operation === "choice" && loading.transport === "failed" && (
+        <Link
+          href="/saves"
+          prefetch={false}
+          className="inline-flex min-h-11 items-center px-4 text-sm underline underline-offset-4"
+        >
+          查看存档
+        </Link>
+      )}
+    </NarrativeLoadingState>
   );
 }
 

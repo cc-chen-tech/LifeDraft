@@ -872,6 +872,10 @@ describe('PlayPage', () => {
 
       expect(screen.getByTestId('narrative-loading-inline')).toBeInTheDocument();
       expect(screen.queryByTestId('chat-bar-launcher')).not.toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent('暂时无法确认这次选择');
+      expect(screen.getByRole('status')).toHaveTextContent('重试只会核对存档，不会重复提交');
+      expect(screen.queryByText('下一页，正在展开')).not.toBeInTheDocument();
+      expect(screen.getByRole('link', { name: '查看存档' })).toHaveAttribute('href', '/saves');
       fireEvent.click(screen.getByRole('button', { name: '重试' }));
       expect(mockRecoverChoiceGeneration).toHaveBeenCalledTimes(1);
       expect(mockGenerateEvent).not.toHaveBeenCalled();
