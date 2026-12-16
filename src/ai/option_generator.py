@@ -120,11 +120,17 @@ class OptionGenerator:
 
                 user_prompt = prompt
                 if retained_options:
-                    retained_text = "\n".join(
-                        f"- {option.text}" for option in retained_options
-                    )
+                    retained_text = "\n".join(f"- {option.text}" for option in retained_options)
                     missing_count = display_budget.option_count - len(retained_options)
-                    if language == "zh":
+                    if not missing_count:
+                        # Text and effects are valid. A retry can only supply
+                        # the missing recommendation, never rewrite the choices.
+                        user_prompt += (
+                            f"\n请原样返回以下选项，只标记其中一个 likely_choice 为 true。\n{retained_text}"
+                            if language == "zh"
+                            else f"\nRepeat these options unchanged with exactly one likely_choice set to true.\n{retained_text}"
+                        )
+                    elif language == "zh":
                         user_prompt += (
                             "\n\n【只补充缺失选项】\n"
                             f"以下 {len(retained_options)} 个选项已经合格，必须原样保留且不得重复：\n"
@@ -135,6 +141,16 @@ class OptionGenerator:
                             "\n\n[Fill only the missing option slots]\n"
                             f"Keep these {len(retained_options)} valid options unchanged and do not repeat them:\n"
                             f"{retained_text}\nReturn only {missing_count} new replacement options."
+                        )
+                    if (
+                        daily_mode
+                        and missing_count
+                        and any(o.likely_choice for o in retained_options)
+                    ):
+                        user_prompt += (
+                            "\n已有推荐项，新增选项的 likely_choice 全部填 false。"
+                            if language == "zh"
+                            else "\nA recommendation is already retained. Set likely_choice to false on every new option."
                         )
                 elif attempt > 0 and last_error:
                     if language == "zh":
@@ -156,9 +172,7 @@ class OptionGenerator:
                     temperature=0.7,  # 从 0.8 降至 0.7，减少选项幻觉
                     max_tokens=2000,  # 从 1000 增至 2000，防止截断
                     request_timeout=(
-                        generation_tracker.cap_timeout(
-                            OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS
-                        )
+                        generation_tracker.cap_timeout(OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS)
                         if generation_tracker is not None
                         else OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS
                     ),
@@ -172,25 +186,18 @@ class OptionGenerator:
                 # Extract JSON from response
                 data = extract_json(content)
                 if data:
-                    parsed_options = self._parse_candidate_options(
-                        data.get("options", [])
-                    )
-                    if daily_mode and parsed_options:
-                        recommended_count = sum(
-                            bool(option.likely_choice) for option in parsed_options
-                        )
-                        if recommended_count != 1:
-                            last_error = (
-                                "每日模式必须恰好一个推荐选项"
-                                if language == "zh"
-                                else "daily mode requires exactly one recommended option"
-                            )
-                            retained_options = []
-                            logger.warning(
-                                "Attempt %d violated daily recommendation contract; retrying",
-                                attempt + 1,
-                            )
-                            continue
+                    parsed_options = self._parse_candidate_options(data.get("options", []))
+                    if daily_mode and len(retained_options) == display_budget.option_count:
+                        flags = [
+                            _normalize_option_text(opt.text)
+                            for opt in parsed_options
+                            if opt.likely_choice
+                        ]
+                        if len(flags) == 1 and any(
+                            _normalize_option_text(opt.text) == flags[0] for opt in retained_options
+                        ):
+                            for opt in retained_options:
+                                opt.likely_choice = _normalize_option_text(opt.text) == flags[0]
                     retained_options = self._merge_usable_options(
                         retained_options,
                         parsed_options,
@@ -204,6 +211,14 @@ class OptionGenerator:
                         logger.info(f"    Effects: {opt.effects}")
 
                     if len(retained_options) == display_budget.option_count:
+                        # The contract applies to the merged set. A supplement
+                        # to an already recommended pair should carry no flag.
+                        if (
+                            daily_mode
+                            and attempt + 1 < retry_count
+                            and sum(o.likely_choice for o in retained_options) != 1
+                        ):
+                            continue
                         logger.info("Options generated successfully!")
                         return GameEvent(
                             event_description=story_description,
@@ -430,6 +445,30 @@ class OptionGenerator:
         text = story_description or ""
 
         if language == "zh":
+            # Prefer the live decision at the end over unrelated keywords
+            # in the backstory (e.g. a medical report is not customer data).
+            ending = text[-120:]
+            if re.search(r"接听键|来电显示|电话(?:又)?响|手机(?:又)?响", ending) and not re.search(
+                r"接通|挂断|接了电话|通话结束", ending
+            ):
+                return [
+                    EventOption(
+                        text="等铃声停下，想好措辞再回电", effects={"energy": 2, "mood": -2}
+                    ),
+                    EventOption(
+                        text="接起电话，先听对方怎么说", effects={"mood": -2, "knowledge": 4}
+                    ),
+                    EventOption(
+                        text="挂断后发消息，约个时间面谈", effects={"energy": -3, "mood": 2}
+                    ),
+                ]
+            if "房东" in ending and any(word in ending for word in ("定金", "租金", "租约")):
+                return [
+                    EventOption(text="和房东谈分期付款", effects={"energy": -3, "mood": 2}),
+                    EventOption(text="先问清提前退租的代价", effects={"mood": -2, "knowledge": 5}),
+                    EventOption(text="推迟答复，去附近比价", effects={"energy": -5, "knowledge": 4}),
+                ]
+
             if any(token in text for token in ("协议", "签约", "合作", "合同")):
                 return [
                     EventOption(
@@ -446,7 +485,10 @@ class OptionGenerator:
                     ),
                 ]
 
-            if any(token in text for token in ("报告", "数据", "调研", "用户", "反馈")):
+            if any(
+                token in text
+                for token in ("用户数据", "用户调研", "用户反馈", "市场调研", "数据分析")
+            ):
                 return [
                     EventOption(
                         text="整理用户数据",

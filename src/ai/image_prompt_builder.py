@@ -4,11 +4,11 @@
 """
 
 import logging
+import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from config.prompts._helpers import _build_image_era_constraints
-from src.ai.harness.era_validator import validate_era_consistency
 from src.ai.image_config import SENSITIVE_WORDS, get_scene_analyzer_config
 
 logger = logging.getLogger(__name__)
@@ -77,8 +77,6 @@ class ImagePromptBuilder:
             era_clean = era_clean.replace(old, new)
 
         # 清理多余的标点、空格和空片段
-        import re
-
         era_clean = re.sub(r"[，,、]\s*[，,、]", "，", era_clean)
         era_clean = re.sub(r"[。.]\s*[。.]", "。", era_clean)
         era_clean = era_clean.strip("，,。.")
@@ -341,6 +339,22 @@ class ImagePromptBuilder:
         return simplified_scene, simplified_prompt
 
 
+# Only camera and mood choices may be added to the quoted scene. Free-form
+# composition text can change the setting even if the caption itself is correct.
+_SCENE_COMPOSITION = (
+    "全景", "中景", "平视", "俯视", "仰视", "侧面", "背影", "三分构图", "对称构图",
+    "框架构图", "浅景深", "深景深", "逆光", "侧光", "柔光", "自然光",
+)
+_SCENE_MOOD = (
+    "宁静", "温暖", "轻快", "明朗", "热烈", "紧张", "压抑", "孤独", "悲伤", "悬疑", "庄重", "惆怅",
+)
+
+
+def _scene_tags(value: str, allowed: Tuple[str, ...]) -> str:
+    tags = (tag.strip() for tag in re.split(r"[、，,。]", value))
+    return "、".join(dict.fromkeys(tag for tag in tags if tag in allowed))
+
+
 class DeepSeekPromptEnhancer:
     """使用 DeepSeek 增强 Prompt 的工具类"""
 
@@ -364,17 +378,7 @@ class DeepSeekPromptEnhancer:
     @staticmethod
     def _build_scene_visual_era_constraints(era: str) -> str:
         """Build visual era constraints from the compact era string used by scene analysis."""
-        character_settings = {
-            "era": {
-                "era_description": era,
-                "world_context": era,
-            },
-            "world": {
-                "world_description": era,
-                "technology_level": era,
-            },
-        }
-        return _build_image_era_constraints(character_settings, "zh")
+        return _build_image_era_constraints({"era": {"era_description": era}}, "zh")
 
     def generate_image_prompt_with_deepseek(
         self,
@@ -486,18 +490,18 @@ class DeepSeekPromptEnhancer:
 - 禁止全息投影、悬浮信息面板、发光特效等科幻视觉元素
 - 禁止赛博朋克风格：金属质感服装、电路纹理、发光线条
 - 禁止品牌Logo：不得出现星巴克、苹果等真实商业品牌
-- 人物服装必须严格符合时代背景；古代故事只能使用长袍、襦裙、汉服、布衣、盔甲等传统服饰
-- 背景必须严格符合时代背景；古代故事只能使用茶馆、集市、驿站、书院、衙门、寺院、官道、木船等历史场景
-- 不得把古代茶馆、官道、寺院、客栈改写成现代公路、小餐馆、咖啡厅、办公室或商场
+- 只取当天正文中主角亲历的一个画面，优先选择含人物、地点、动作或道具的完整句子。
+- 服饰和环境遵循所选片段，不得把回忆、假设、计划或他人转述当作正在发生的事。
+- 场景必须直接引用原文，保留原语言，不改写、不拼接、不添加细节。
 
 输出格式（严格遵守）：
-【场景描述】简短描述你选择的场景（50字以内）
-【画面构图】详细描述画面构图、人物姿态、环境细节、光影效果（100-200字）
-【氛围】描述画面应传达的情感氛围
+【场景描述】逐字摘录一段连续原文（8至120个字符，单行）
+【画面构图】仅从以下词语中选取合适的镜头与光线，用顿号分隔：{"、".join(_SCENE_COMPOSITION)}
+【氛围】仅从以下词语中选择：{"、".join(_SCENE_MOOD)}
 
 请只输出上述格式内容，不要添加其他解释。"""
 
-        user_prompt = f"""请分析以下开场故事，选择最适合绘制插画的场景：
+        user_prompt = f"""请从当天故事中选出适合绘制插画的原文片段：
 
 故事文本：
 {story_text}
@@ -508,7 +512,7 @@ class DeepSeekPromptEnhancer:
 - 年龄：{age}
 - 时代：{era}
 
-请选择一个最能展现故事氛围和主角特点的场景，并生成插画指导。"""
+直接摘录所选片段，并给出画面构图和氛围关键词。"""
 
         try:
             client = self._get_client(api_key, base_url, model)
@@ -520,54 +524,28 @@ class DeepSeekPromptEnhancer:
                 model=model,
             )
 
-            logger.info(f"DeepSeek scene analysis: {result[:200]}...")
+            fields = {}
+            for line in result.splitlines():
+                label, delimiter, value = line.strip().partition("】")
+                if delimiter:
+                    fields[label + delimiter] = value.strip()
 
-            # 解析结果
-            scene_desc = ""
-            composition = ""
-            atmosphere = ""
-
-            for line in result.split("\n"):
-                line = line.strip()
-                if line.startswith("【场景描述】"):
-                    scene_desc = line.replace("【场景描述】", "").strip()
-                elif line.startswith("【画面构图】"):
-                    composition = line.replace("【画面构图】", "").strip()
-                elif line.startswith("【氛围】"):
-                    atmosphere = line.replace("【氛围】", "").strip()
-
-            # 构建插画提示词
-            prompt_parts = []
-            if era:
-                prompt_parts.append(f"时代背景：{era}。")
-            if scene_desc:
-                prompt_parts.append(f"场景：{scene_desc}。")
-            if composition:
-                prompt_parts.append(f"画面描述：{composition}。")
-            if atmosphere:
-                prompt_parts.append(f"氛围：{atmosphere}。")
-
-            # 添加风格指导
-            prompt_parts.append("风格：电影感，写实风格，光影自然，故事感强。")
-
-            illustration_prompt = "".join(prompt_parts)
-
-            if not scene_desc:
-                scene_desc = story_text[:100] + "..."
-
-            is_era_valid, era_evidence, _ = validate_era_consistency(
-                "\n".join([scene_desc, composition, atmosphere, illustration_prompt]),
-                {"era": era, "era_type": ""},
-            )
-            if not is_era_valid:
-                logger.warning(
-                    "DeepSeek scene analysis violated visual era constraints; "
-                    "falling back to story-based scene selection: %s",
-                    era_evidence,
-                )
+            # A year, protagonist or keyword match alone cannot distinguish
+            # two different places or days in the same story.
+            scene_desc = fields.get("【场景描述】", "")
+            if not 8 <= len(scene_desc) <= 120 or scene_desc not in story_text:
+                logger.warning("Scene selection lacks a verbatim story excerpt, using story opening")
                 return self._fallback_scene_selection(story_text, character_info)
 
-            return scene_desc, illustration_prompt
+            composition = _scene_tags(fields.get("【画面构图】", ""), _SCENE_COMPOSITION)
+            atmosphere = _scene_tags(fields.get("【氛围】", ""), _SCENE_MOOD)
+            prompt_parts = [f"时代背景：{era}。", f"场景原文：{scene_desc}"]
+            if composition:
+                prompt_parts.append(f"画面构图：{composition}。")
+            if atmosphere:
+                prompt_parts.append(f"氛围：{atmosphere}。")
+            prompt_parts.append("仅呈现上述片段中的人物、动作和环境。电影感，写实风格，光影自然。")
+            return scene_desc, "\n".join(prompt_parts)
 
         except Exception as e:
             logger.error(f"DeepSeek scene analysis failed: {e}")

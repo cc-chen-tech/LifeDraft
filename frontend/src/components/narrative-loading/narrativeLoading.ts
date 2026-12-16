@@ -98,6 +98,13 @@ export function resolveNarrativeLoadingCopy({
   const normalizedPhase = phase?.trim().toLowerCase();
   const retryProgress = normalizedPhase?.match(/^retry:(\d+)\/(\d+)$/);
   const resolvedTransport = transport ?? "active";
+  if (context === "gameplay" && operation === "choice" && resolvedTransport === "failed") {
+    return {
+      title: "暂时无法确认这次选择",
+      status: "重试只会核对存档，不会重复提交。若在其他页面做过选择，请查看最新存档。",
+      actionLabel: getActionLabel(resolvedTransport),
+    };
+  }
   const label = getAllowedLabel(stepLabel) ?? getAllowedLabel(contextLabel);
   const status =
     context === "hydrate" || normalizedPhase === "completed"

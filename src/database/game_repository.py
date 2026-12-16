@@ -151,6 +151,21 @@ class GameRepository:
                 initial_legacy_week,
             )
 
+            # Changing a draft's origin also writes a GameState. Only advertise
+            # a daily save as playable after a first event, a recoverable
+            # generation, or a committed choice. Legacy rounds keep their rule.
+            has_progress = case(
+                (
+                    func.json_extract(latest_state_json, "$.timeline.version") == 2,
+                    (func.json_extract(latest_state_json, "$.timeline.day_index") > 0)
+                    | func.json_extract(latest_state_json, "$.current_event_data.event_id").isnot(None)
+                    | func.json_extract(latest_state_json, "$.resume_view.phase").in_(
+                        ("generating", "failed", "options", "result", "summary", "ending")
+                    ),
+                ),
+                else_=GameState.state_id.isnot(None),
+            )
+
             results = (
                 db.query(
                     Game.game_id,
@@ -173,7 +188,7 @@ class GameRepository:
                         func.json_extract(initial_state_json, "$.age"),
                         22,
                     ).label("age"),
-                    (GameState.state_id.isnot(None)).label("has_progress"),
+                    has_progress.label("has_progress"),
                 )
                 .outerjoin(
                     latest_state_subquery,
@@ -185,7 +200,7 @@ class GameRepository:
                 )
                 .filter(Game.user_id == user_id)
                 .filter(Game.ending_type.is_(None))
-                .order_by(Game.updated_at.desc())
+                .order_by(Game.updated_at.desc(), Game.game_id.desc())
                 .limit(limit)
                 .all()
             )

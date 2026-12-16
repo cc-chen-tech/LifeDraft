@@ -2,7 +2,7 @@
 
 import { useGameStore } from "@/stores/useGameStore";
 import { gameplay } from "@/lib/api";
-import type { EventOption } from "@/lib/types";
+import type { DailyTimeline, EventOption } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import type { NarrativeTransportState } from "@/components/narrative-loading/NarrativeLoadingState";
 import {
@@ -40,6 +40,8 @@ export interface ChoiceHandlers {
   isCurrentRun?: () => boolean;
   setTransport?: (transport: NarrativeTransportState) => void;
   gameId?: number;
+  choiceText?: string;
+  syncDailyProgress?: (nextTimeline: DailyTimeline) => Promise<void>;
   signal?: AbortSignal;
 }
 
@@ -76,6 +78,9 @@ export function isRecoverableChoiceStreamError(errorMsg: string): boolean {
     (Number.isFinite(httpStatus) && httpStatus >= 500) ||
     errorMsg === "Unknown error" ||
     normalized.includes("network error") ||
+    normalized.includes("networkerror") ||
+    normalized.includes("load failed") ||
+    normalized.includes("no response body") ||
     normalized.includes("failed to fetch") ||
     normalized.includes("timeout processing choice") ||
     normalized.includes("empty_response") ||
@@ -118,6 +123,20 @@ function formatResourceWarnings(result: Record<string, unknown>): string {
 }
 
 // ==================== Choice Completion ====================
+
+export function announceDailySettlement(
+  nextTimeline: unknown,
+  transitionText: unknown,
+  choiceText?: string,
+): void {
+  window.dispatchEvent(new CustomEvent("story2:daily-settlement", {
+    detail: {
+      nextTimeline,
+      transitionText: typeof transitionText === "string" ? transitionText : "",
+      ...(choiceText ? { choiceText } : {}),
+    },
+  }));
+}
 
 /**
  * 处理选择完成后的状态更新
@@ -170,15 +189,7 @@ export function handleChoiceComplete(
   const resourceWarningText = formatResourceWarnings(result);
   const isDaily = Boolean(result.next_timeline);
   if (isDaily && !result.game_over) {
-    window.dispatchEvent(
-      new CustomEvent("story2:daily-settlement", {
-        detail: {
-          transitionText:
-            typeof result.transition_text === "string" ? result.transition_text : "",
-          nextTimeline: result.next_timeline,
-        },
-      })
-    );
+    announceDailySettlement(result.next_timeline, result.transition_text, handlers.choiceText);
   }
   if (result.summary && typeof result.summary === "string") {
     setRoundSummary(`${result.summary}${resourceWarningText}`);
@@ -204,7 +215,10 @@ export function handleChoiceComplete(
 
   // ★ 同步 player_state 以获取最新的 week/round 等状态
   // 这确保前端显示的周数与后端一致
-  const syncPromise = useGameStore.getState().syncPlayerState().catch(err => {
+  const syncPromise = (isDaily && handlers.syncDailyProgress
+    ? handlers.syncDailyProgress(result.next_timeline as DailyTimeline)
+    : useGameStore.getState().syncPlayerState()
+  ).catch(err => {
     console.warn('[handleChoiceComplete] Failed to sync player state:', err);
   });
 
@@ -213,6 +227,7 @@ export function handleChoiceComplete(
     setStoryText("");
     setPhase("loading");
     void syncPromise.then(() => {
+      if (!isCurrentChoiceRun(handlers) || handlers.signal?.aborted) return;
       window.dispatchEvent(new CustomEvent("story2:generate-next-day"));
     });
     return true;

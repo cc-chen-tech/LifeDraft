@@ -175,6 +175,8 @@ export function handleEventComplete(
   setProcessing(false);
   setConnectionStatus(null);
   generatingRef.current = false;
+  // A retry belongs to the completed stream, never to the following day.
+  if (handlers.isRetryingRef) handlers.isRetryingRef.current = false;
 
   const eventData = data as EventData;
   console.log("[onComplete] Options:", eventData.options?.length ?? "undefined");
@@ -228,11 +230,13 @@ export function handleEventComplete(
   }
 
   const result = selectFinalStory(backendStory, frontendStory);
-  if (result.useBackend) {
-    console.log(`[onComplete] Replacing streamed story with backend complete story (${result.finalStory.length} chars)`);
-    setStoryText(result.finalStory);
+  // Daily transitions cover the story until options are ready. Replaying the
+  // remaining characters under the overlay can stall a background tab.
+  if (result.useBackend || eventData.story_date) {
+    const finalStory = result.remainingText ? backendStory : result.finalStory;
+    setStoryText(finalStory);
     setOptions(receivedOptions);
-    setCurrentEvent(buildCurrentEvent(eventData, result.finalStory, receivedOptions));
+    setCurrentEvent(buildCurrentEvent(eventData, finalStory, receivedOptions));
     setPhase("options");
     setRoundSummary(null);
     return true;

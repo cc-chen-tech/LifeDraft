@@ -1,8 +1,8 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { useGameStore, CREATION_STEPS, MANUAL_STEPS, AUTO_ADVANCE_STEPS } from "@/stores/useGameStore";
+import { useGameStore, useSessionStore, CREATION_STEPS, MANUAL_STEPS, AUTO_ADVANCE_STEPS } from "@/stores/useGameStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { useImageStore } from "@/stores/useImageStore";
 import type { CharacterSettings, StoryOrigin } from "@/lib/types";
@@ -105,6 +105,22 @@ async function retryBackgroundGeneration<T>(request: () => Promise<T>): Promise<
   }
 }
 
+function hasContent(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value).some(([key, field]) =>
+    !key.startsWith("_") && (Array.isArray(field) ? field.length > 0 : Boolean(nonEmptyText(field)))
+  );
+}
+
+function withoutDependents(settings: CharacterSettings): CharacterSettings {
+  const next = { ...settings };
+  for (const key of [
+    "world", ...AUTO_ADVANCE_STEPS, "appearance", "character_image", "character_images",
+    "personality", "personality_traits", "narrative_style_id", "story_origin_needs_review",
+  ]) delete next[key];
+  return next;
+}
+
 export type ToastType = { type: "success" | "error"; message: string } | null;
 export type PresetSaveStatus = "idle" | "saving" | "error";
 
@@ -173,6 +189,10 @@ export interface UseCharacterCreationReturn {
   presetSaveStatus: PresetSaveStatus;
   presetSaveMessage: string;
   generatedContent: Record<string, unknown> | null;
+  currentSetting: Record<string, unknown> | null;
+  selectGender: (value: string) => void;
+  isSavingStep: boolean;
+  autoGenError: string | null;
   toast: ToastType;
   showToast: (type: "success" | "error", message: string) => void;
   
@@ -180,6 +200,7 @@ export interface UseCharacterCreationReturn {
   autoGenPhase: "idle" | "generating" | "done";
   setAutoGenPhase: (phase: "idle" | "generating" | "done") => void;
   autoGenLabel: string;
+  completedBackgroundSteps: number;
   showDetails: boolean;
   setShowDetails: (show: boolean) => void;
   isBackgroundGenerating: boolean;
@@ -209,15 +230,6 @@ export interface UseCharacterCreationReturn {
 }
 
 export function useCharacterCreation(): UseCharacterCreationReturn {
-  // P-修复：登记轮询/超时定时器，组件卸载时统一清理（此前 60s 超时前卸载会泄漏）。
-  const pollTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
-  useEffect(() => {
-    return () => {
-      pollTimersRef.current.forEach((timer) => clearTimeout(timer));
-      pollTimersRef.current = [];
-    };
-  }, []);
-
   const router = useRouter();
   
   const {
@@ -268,18 +280,18 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
   const activeGenerationPromiseRef = useRef<Promise<Record<string, unknown>> | null>(null);
   const generationRunIdRef = useRef(0);
   const isMountedRef = useRef(true);
-  useEffect(() => () => {
-    isMountedRef.current = false;
-    generationRunIdRef.current += 1;
-    activeGenerationRef.current?.abort();
-  }, []);
+  const backgroundRunRef = useRef(0);
+  const [isSavingStep, setIsSavingStep] = useState(false);
+  const [autoGenError, setAutoGenError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState("");
   const [showPresetSheet, setShowPresetSheet] = useState(false);
   const [presetName, setPresetName] = useState("");
   const [isSavingPreset, setIsSavingPreset] = useState(false);
   const [presetSaveStatus, setPresetSaveStatus] = useState<PresetSaveStatus>("idle");
   const [presetSaveMessage, setPresetSaveMessage] = useState("");
-  const [generatedContent, setGeneratedContent] = useState<Record<string, unknown> | null>(null);
+  // Only the step that generated a draft can display or accept it.
+  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
+  const [originNeedsRefresh, setOriginNeedsRefresh] = useState(false);
   const [toast, setToast] = useState<ToastType>(null);
 
   const showToast = useCallback((type: "success" | "error", message: string) => {
@@ -288,21 +300,46 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
   }, []);
 
   // Auto-generation batch state
-  const allAutoSettingsPresent = AUTO_ADVANCE_STEPS.every(
-    (step) => characterSettings[step] != null
-  );
+  const completedBackgroundSteps = AUTO_ADVANCE_STEPS.filter(
+    (step) => hasContent(characterSettings[step])
+  ).length;
+  const allAutoSettingsPresent = completedBackgroundSteps === AUTO_ADVANCE_STEPS.length;
   const [autoGenPhase, setAutoGenPhase] = useState<"idle" | "generating" | "done">(
-    allAutoSettingsPresent ? "done" : "idle"
+    allAutoSettingsPresent && !characterSettings.story_origin_needs_review ? "done" : "idle"
   );
   const [autoGenLabel, setAutoGenLabel] = useState("");
   const [showDetails, setShowDetails] = useState(false);
 
   const autoGenTriggeredRef = useRef<Record<string, boolean>>({});
   const basicInfoVersionRef = useRef(0);
-  const backgroundGenStartedRef = useRef(false);
+
   const [isBackgroundGenerating, setIsBackgroundGenerating] = useState(false);
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      generationRunIdRef.current += 1;
+      backgroundRunRef.current += 1;
+      activeGenerationRef.current?.abort();
+      activeGenerationRef.current = null;
+      activeGenerationPromiseRef.current = null;
+      autoGenTriggeredRef.current = {};
+    };
+  }, []);
+
   const currentStepKey = CREATION_STEPS[creationStep];
+  const generatedContent = drafts[currentStepKey] ?? null;
+  const accepted = characterSettings[currentStepKey];
+  const currentSetting = useMemo(() => {
+    if (generatedContent) return generatedContent;
+    if (currentStepKey === "story_origin" && originNeedsRefresh) return null;
+    if (currentStepKey === "gender" && typeof accepted === "string") return { gender: accepted };
+    if (!hasContent(accepted)) return null;
+    const value = accepted as Record<string, unknown>;
+    if (currentStepKey === "gender" && !nonEmptyText(value.gender)) return null;
+    return value;
+  }, [accepted, currentStepKey, generatedContent, originNeedsRefresh]);
   const isManualStep = MANUAL_STEPS.includes(currentStepKey);
   const isFirstStep = creationStep === 0;
   const isLastStep = creationStep === CREATION_STEPS.length - 1;
@@ -312,16 +349,28 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     isWithinInputLimit(playerName, INPUT_LIMITS.name) &&
     isWithinInputLimit(lifeVision, INPUT_LIMITS.lifeVision);
 
+  // Only a restored, editable draft owns the persisted session. Typing into
+  // a fresh form wins over an in-flight lookup and never edits the old save.
+  const detachPreviousSession = useCallback(() => {
+    const current = useGameStore.getState();
+    if (!gameId || current.gameId !== gameId || current.characterSettings.story_origin) return;
+    useSessionStore.getState().resetSession();
+    current.clearCurrentEvent();
+    clearImageCache();
+  }, [gameId, clearImageCache]);
+
   const invalidateOriginGeneration = useCallback(() => {
     basicInfoVersionRef.current += 1;
     if (currentStepKey !== "story_origin") return;
+    detachPreviousSession();
     // The server keeps working after a browser abort. Wait for that request to
     // settle before starting another one for the edited input.
     setIsGenerating(false);
     autoGenTriggeredRef.current[currentStepKey] = false;
-    setGeneratedContent(null);
+    setDrafts({});
+    setOriginNeedsRefresh(true);
     setGenerationError(null);
-  }, [currentStepKey]);
+  }, [currentStepKey, detachPreviousSession]);
 
   const setPlayerName = useCallback(
     (name: string) => {
@@ -366,7 +415,6 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       const runId = ++generationRunIdRef.current;
       autoGenTriggeredRef.current[currentStepKey] = true;
       setIsGenerating(true);
-      setGeneratedContent(null);
       setGenerationError(null);
 
       const previousRequest = activeGenerationPromiseRef.current;
@@ -423,7 +471,13 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
         ) {
           return;
         }
-        setGeneratedContent(result);
+        if (currentStepKey === "gender" && !nonEmptyText(result.gender)) {
+          throw new Error("未生成有效性别，请直接选择");
+        }
+        if (currentStepKey === "world" && !hasContent(result)) {
+          throw new Error("世界观内容为空");
+        }
+        setDrafts((previous) => ({ ...previous, [currentStepKey]: result }));
       } catch (err) {
         if (
           !isMountedRef.current ||
@@ -445,22 +499,36 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     [currentStepKey, playerName, lifeVision, characterSettings, language, hasBasicInfo, showToast]
   );
 
-  // Reset autoGenTriggeredRef when navigating back to allow re-generation
-  useEffect(() => {
-    // When user navigates to a different step, reset the trigger for subsequent steps
-    // This allows re-generation when user goes back, modifies, and then forward again
-    CREATION_STEPS.forEach((step, index) => {
-      if (index > creationStep) {
-        autoGenTriggeredRef.current[step] = false;
-      }
-    });
-  }, [creationStep]);
-
-  useEffect(() => {
-    if (currentStepKey !== "story_origin") return;
+  const cancelStepGeneration = useCallback(() => {
+    generationRunIdRef.current += 1;
+    activeGenerationRef.current?.abort();
+    activeGenerationRef.current = null;
+    activeGenerationPromiseRef.current = null;
     autoGenTriggeredRef.current[currentStepKey] = false;
-    setGeneratedContent(null);
-  }, [currentStepKey, playerName, lifeVision]);
+    setIsGenerating(false);
+    setGenerationError(null);
+    setFeedback("");
+  }, [currentStepKey]);
+
+  const navigateBack = useCallback((step?: number) => {
+    if (isSavingStep) return;
+    cancelStepGeneration();
+    backgroundRunRef.current += 1;
+    setIsBackgroundGenerating(false);
+    setAutoGenError(null);
+    setAutoGenPhase("idle");
+    if (step == null) prevCreationStep();
+    else setCreationStep(step);
+  }, [cancelStepGeneration, isSavingStep, prevCreationStep, setCreationStep]);
+
+  const selectGender = useCallback((gender: string) => {
+    if (currentStepKey !== "gender") return;
+    cancelStepGeneration();
+    setDrafts((previous) => ({
+      ...previous,
+      gender: { gender, gender_description: "" },
+    }));
+  }, [currentStepKey, cancelStepGeneration]);
 
   // Auto-generate on step enter
   useEffect(() => {
@@ -468,8 +536,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       !isPortraitStep &&
       hasBasicInfo && 
       !isGenerating && 
-      !generatedContent && 
-      characterSettings[currentStepKey] == null &&
+      !currentSetting &&
       !autoGenTriggeredRef.current[currentStepKey];
     
     if (shouldAutoGenerate) {
@@ -483,32 +550,41 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       }
       void handleGenerate();
     }
-  }, [currentStepKey, hasBasicInfo, isGenerating, generatedContent, characterSettings, isPortraitStep, handleGenerate]);
+  }, [currentStepKey, hasBasicInfo, isGenerating, currentSetting, isPortraitStep, handleGenerate]);
 
   // A reload retains only the game ID locally. Recover an accepted portrait batch
   // and its character facts from the server without creating another generation.
   useEffect(() => {
-    if (!gameId || playerName || Object.keys(characterSettings).length) return;
+    if (!gameId || playerName || lifeVision || Object.keys(characterSettings).length) return;
     let cancelled = false;
     const restore = async () => {
       const batch = await api.images.getPortraitCandidates(gameId);
-      if (!batch || cancelled) return;
+      if (cancelled) return;
+      if (!batch || batch.game_id !== gameId) return detachPreviousSession();
       const saved = await api.games.load(gameId);
       const current = useGameStore.getState();
-      if (cancelled || current.gameId !== gameId || current.playerName ||
+      if (cancelled || current.gameId !== gameId || current.playerName || current.lifeVision ||
           Object.keys(current.characterSettings).length) return;
-      const settings = saved.player_state.character_settings;
-      if (!settings?.story_origin || !settings.world) return;
+      const state = saved.player_state;
+      const settings = state.character_settings;
+      if (saved.game_id !== gameId || !settings?.story_origin || !settings.world ||
+          (batch.origin_revision != null && batch.origin_revision !== settings.story_origin.revision) ||
+          saved.current_event || state.current_event_data || state.resume_view ||
+          (state.timeline?.day_index ?? 0) > 0 || state.day_history?.length ||
+          state.story_history?.length || state.round_history?.length || state.decision_history?.length) {
+        return detachPreviousSession();
+      }
       current.replaceCharacterSettings(settings);
-      current.setPlayerName(saved.player_state.player_name || "");
-      current.setLifeVision(saved.player_state.life_vision || "");
+      current.setPlayerName(state.player_name || "");
+      current.setLifeVision(state.life_vision || "");
       current.setCreationStep(CREATION_STEPS.indexOf("portrait"));
     };
     void restore().catch(() => {
-      // Leave local creation inputs untouched when recovery is unavailable.
+      // A temporary lookup failure should still allow a reload to recover
+      // the draft. The first local edit detaches from that session instead.
     });
     return () => { cancelled = true; };
-  }, [gameId, playerName, characterSettings]);
+  }, [gameId, playerName, lifeVision, characterSettings, detachPreviousSession]);
 
   const portraitOriginNeedsEnqueue = useRef(false);
 
@@ -522,302 +598,187 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     return () => { cancelled = true; };
   }, [isPortraitStep, gameId]);
 
-  // Background generation for auto-advance steps
+  // The portrait and character details can be generated concurrently. The
+  // completion screen waits on the requests themselves, never on a timer.
   const runAutoGeneration = useCallback(async (completePhase = true) => {
     if (!hasBasicInfo) {
       showToast("error", "角色姓名或人生愿景超过允许长度，请修改后重试");
       return;
     }
-    console.log("[runAutoGeneration] Starting background generation...");
-    
+    if (completePhase) setAutoGenPhase("generating");
+    if (isBackgroundGenerating) return;
+    const runId = ++backgroundRunRef.current;
     const settings = { ...useGameStore.getState().characterSettings };
-    const sourceOriginRevision = (settings.story_origin as StoryOrigin | undefined)?.revision;
-    const stepsToGenerate = AUTO_ADVANCE_STEPS.filter((step) => settings[step] == null);
+    const revision = (settings.story_origin as StoryOrigin | undefined)?.revision;
+    const stillCurrent = () => {
+      const current = useGameStore.getState();
+      return isMountedRef.current && runId === backgroundRunRef.current &&
+        current.gameId === gameId && current.playerName === playerName &&
+        current.lifeVision === lifeVision &&
+        (current.characterSettings.story_origin as StoryOrigin | undefined)?.revision === revision;
+    };
 
-    if (stepsToGenerate.length === 0) {
-      console.log("[runAutoGeneration] All steps already done");
-      if (completePhase) setAutoGenPhase("done");
-      return;
-    }
-
-    const failedSteps: string[] = [];
-
-    for (let i = 0; i < stepsToGenerate.length; i++) {
-      const liveOriginRevision = (
-        useGameStore.getState().characterSettings.story_origin as StoryOrigin | undefined
-      )?.revision;
-      if (liveOriginRevision !== sourceOriginRevision) return;
-      const step = stepsToGenerate[i];
-      console.log(`[runAutoGeneration] Generating ${step} (${i + 1}/${stepsToGenerate.length})...`);
-      setAutoGenLabel(STEP_LABELS[step] ?? "剩余角色背景");
-
+    setAutoGenError(null);
+    setIsBackgroundGenerating(true);
+    for (const step of AUTO_ADVANCE_STEPS) {
+      if (hasContent(settings[step])) continue;
+      if (!stillCurrent()) return;
+      setAutoGenLabel(STEP_LABELS[step]);
+      const input = {
+        player_name: playerName,
+        life_vision: lifeVision,
+        previous_settings: settings,
+        language,
+      };
       try {
         let result: Record<string, unknown>;
-
         if (step === "relationships") {
-          const people: Record<string, unknown>[] = [];
+          const people: RelationshipPerson[] = [];
+          setAutoGenLabel("生成关键人物");
           for (let pi = 0; pi < 3; pi++) {
-            console.log(`[runAutoGeneration] Generating relationship person ${pi + 1}/3...`);
-            setAutoGenLabel("生成关键人物");
             const person = await retryBackgroundGeneration(() => api.character.generateRelationship({
-                player_name: playerName,
-                life_vision: lifeVision,
-                previous_settings: settings,
-                existing_people: people,
-                person_index: pi,
-                total_needed: 3,
-                language,
-              }));
-            people.push(person);
+              ...input, existing_people: people, person_index: pi, total_needed: 3,
+            }));
+            if (!stillCurrent()) return;
+            people.push(validateRelationshipPerson(person));
           }
-          console.log(`[runAutoGeneration] Generating relationships summary...`);
           setAutoGenLabel("整理人际关系");
-          const summaryResult = await retryBackgroundGeneration(() => api.character.generateRelationshipsSummary({
-              player_name: playerName,
-              life_vision: lifeVision,
-              previous_settings: settings,
-              key_people: people,
-              language,
-            }));
-          result = {
-            relationships_description: (summaryResult as Record<string, unknown>).relationships_description || "",
-            key_people: people,
-          };
+          const summary = await retryBackgroundGeneration(() =>
+            api.character.generateRelationshipsSummary({ ...input, key_people: people }));
+          result = validateRelationshipCandidate(people, summary.relationships_description, 3);
         } else {
-          result = await retryBackgroundGeneration(() => api.character.generateSetting({
-              setting_type: step,
-              player_name: playerName,
-              life_vision: lifeVision,
-              previous_settings: settings,
-              language,
-            }));
+          result = await retryBackgroundGeneration(() =>
+            api.character.generateSetting({ ...input, setting_type: step }));
+          if (!hasContent(result)) throw new Error("生成结果为空");
         }
-
-        const commitOriginRevision = (
-          useGameStore.getState().characterSettings.story_origin as StoryOrigin | undefined
-        )?.revision;
-        if (commitOriginRevision !== sourceOriginRevision) return;
+        if (!stillCurrent()) return;
         settings[step] = result;
         updateCharacterSetting(step, result);
       } catch (err) {
-        console.error(`Auto-generate ${step} failed:`, err);
-        failedSteps.push(step);
+        if (!stillCurrent()) return;
+        console.error("Character background generation failed", step, err);
+        setAutoGenError(STEP_LABELS[step] + "生成失败，已保留完成的设定。");
+        setIsBackgroundGenerating(false);
+        setAutoGenPhase("idle");
+        return;
       }
     }
+    if (!stillCurrent()) return;
+    setIsBackgroundGenerating(false);
+    setAutoGenPhase((phase) => phase === "generating" ? "done" : phase);
+  }, [playerName, lifeVision, language, updateCharacterSetting, showToast, hasBasicInfo,
+    gameId, isBackgroundGenerating]);
 
-    if (failedSteps.length > 0) {
-      showToast("error", `部分设定生成失败(${failedSteps.map(s => STEP_LABELS[s]).join("、")})，请点击"返回修改"重试`);
-    }
-
-    if (completePhase) setAutoGenPhase("done");
-  }, [playerName, lifeVision, language, updateCharacterSetting, showToast, hasBasicInfo]);
-
-  // Start background generation on portrait step
   useEffect(() => {
-    if (isPortraitStep && gameId) {
-      const allDone = AUTO_ADVANCE_STEPS.every((step) => characterSettings[step] != null);
-
-      if (allDone) {
-        console.log("[portrait] All auto steps already done");
-        backgroundGenStartedRef.current = true;
-        return;
-      }
-
-      // ★ 如果后台已提前从 world 步骤启动，不自动切换 UI，保持 portrait 页面显示
-      // 让用户在 portrait 步骤查看图片，点击"下一步"时再处理状态切换
-      if (backgroundGenStartedRef.current) {
-        console.log("[portrait] Background generation already started from world step");
-        return;
-      }
-
-      // 后台未开始，启动它（例如从 preset 加载时）
-      if (!allDone) {
-        console.log("[portrait] Starting background generation...");
-        backgroundGenStartedRef.current = true;
-        setIsBackgroundGenerating(true);
-        runAutoGeneration(false).then(() => {
-          console.log("[portrait] Background generation completed");
-          setIsBackgroundGenerating(false);
-        }).catch((err) => {
-          console.error("[portrait] Background generation failed:", err);
-          setIsBackgroundGenerating(false);
-        });
-      }
+    if (isPortraitStep && (gameId || isPresetLoaded) && hasBasicInfo && !isBackgroundGenerating &&
+        !autoGenError && !allAutoSettingsPresent) {
+      void runAutoGeneration(false);
     }
-  }, [isPortraitStep, gameId, characterSettings, isBackgroundGenerating, runAutoGeneration]);
+  }, [isPortraitStep, gameId, isPresetLoaded, hasBasicInfo, isBackgroundGenerating,
+    autoGenError, allAutoSettingsPresent, runAutoGeneration]);
 
   const handleAcceptAndNext = useCallback(async () => {
     if (!hasBasicInfo) {
       showToast("error", "角色姓名或人生愿景超过允许长度，请修改后重试");
       return;
     }
-    let acceptedCharacterSettings = characterSettings;
-    if (!isPortraitStep && generatedContent) {
-      if (currentStepKey === "story_origin") {
-        const origin = generatedContent as unknown as StoryOrigin;
-        const startYear = Number(origin.start_date.slice(0, 4));
-        acceptedCharacterSettings = {
-          ...characterSettings,
-          story_origin: origin,
-          start_date: origin.start_date,
-          era: {
-            year: startYear,
-            era_description: origin.era_description,
-            world_context: origin.world_context,
-          },
-          age: {
-            age: origin.starting_age,
-            birth_year: startYear - origin.starting_age,
-            age_description: origin.life_stage_description,
-          },
-        };
-      } else {
-        acceptedCharacterSettings = {
-          ...characterSettings,
-          [currentStepKey]: generatedContent,
-        };
-      }
+    if (isGenerating || isSavingStep || useGameStore.getState().creationStep !== creationStep) return;
+    if (isPortraitStep) {
+      if (allAutoSettingsPresent) setAutoGenPhase("done");
+      else await runAutoGeneration();
+      return;
     }
-    setGeneratedContent(null);
-    setFeedback("");
-    
-    if (currentStepKey === "story_origin" && gameId && generatedContent) {
-      try {
-        setIsGenerating(true);
-        const currentOrigin = characterSettings.story_origin as StoryOrigin | undefined;
-        if (!currentOrigin) throw new Error("缺少当前故事起点版本");
+    if (!currentSetting) return;
+    if (currentStepKey === "story_origin" && characterSettings.story_origin_needs_review && !generatedContent) {
+      showToast("error", "旧设定里的年代有冲突，请先重新生成故事起点");
+      return;
+    }
+    let settings: CharacterSettings = { ...characterSettings };
+    const origin = settings.story_origin;
+    const changed = Boolean(generatedContent);
+    const replacingOrigin = currentStepKey === "story_origin" && changed;
+    // A changed world or gender also invalidates portraits and background
+    // requests on an already saved draft. Reuse the server's revision guard.
+    const resetSavedDraft = gameId && changed && (replacingOrigin ||
+      (settings.world != null && !portraitOriginNeedsEnqueue.current));
+    setIsSavingStep(true);
+    try {
+      if (resetSavedDraft && gameId) {
+        if (!origin) throw new Error("缺少当前故事起点版本");
         const replacement = await api.games.replaceStoryOrigin(gameId, {
-          expected_revision: currentOrigin.revision,
-          story_origin: generatedContent as unknown as StoryOrigin,
+          expected_revision: origin.revision,
+          story_origin: replacingOrigin ? currentSetting as unknown as StoryOrigin : origin,
         });
-        replaceCharacterSettings(replacement.character_settings);
+        if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
+        settings = replacement.character_settings;
+        replaceCharacterSettings(settings);
         clearImageCache();
         portraitOriginNeedsEnqueue.current = true;
-        backgroundGenStartedRef.current = false;
-        setIsBackgroundGenerating(false);
-        setAutoGenPhase("idle");
-        setCreationStep(CREATION_STEPS.indexOf("world"));
-      } catch (err) {
-        console.error("[origin] Failed to replace story origin:", err);
-        showToast("error", "故事起点更新失败，旧设定已保留");
-      } finally {
-        setIsGenerating(false);
       }
-      return;
-    }
 
-    if (!isPortraitStep && generatedContent) {
-      replaceCharacterSettings(acceptedCharacterSettings);
-    }
-
-    if (currentStepKey === "world" && gameId && portraitOriginNeedsEnqueue.current) {
-      try {
-        await api.games.patchCharacterSettings(gameId, acceptedCharacterSettings);
-      } catch (error) {
-        showToast("error", "世界观保存失败，请重试");
-        return;
+      if (replacingOrigin && !gameId) {
+        const candidate = currentSetting as unknown as StoryOrigin;
+        const year = Number(candidate.start_date.slice(0, 4));
+        settings = {
+          ...withoutDependents(settings),
+          story_origin: candidate, start_date: candidate.start_date,
+          era: { year, era_description: candidate.era_description, world_context: candidate.world_context },
+          age: {
+            age: candidate.starting_age, birth_year: year - candidate.starting_age,
+            age_description: candidate.life_stage_description,
+          },
+        };
+      } else if (changed && !replacingOrigin) {
+        settings = { ...withoutDependents(settings), [currentStepKey]: currentSetting };
       }
-      portraitOriginNeedsEnqueue.current = false;
-      void enqueuePortraitCandidates(gameId, 'initial').catch((error) => {
-        console.error("[portrait] Failed to enqueue replacement-origin candidates", error);
-      });
-    }
-
-    if (currentStepKey === "world" && !gameId) {
-      try {
-        setIsGenerating(true);
-        const result = await api.games.create({
-          character_settings: acceptedCharacterSettings,
-          player_name: playerName,
-          life_vision: lifeVision,
-          language,
-        });
-        console.log("[create] Game created for portrait step:", result.game_id);
-        setGameSession(result.game_id, result.game_id.toString());
-        void enqueuePortraitCandidates(result.game_id, 'initial').catch((error) => {
-          console.error("[portrait] Failed to enqueue candidates", error);
-        });
-
-        // ★ 提前启动后台生成，与图片生成并行
-        const allDone = AUTO_ADVANCE_STEPS.every((step) => acceptedCharacterSettings[step] != null);
-        if (!allDone && !backgroundGenStartedRef.current) {
-          console.log("[world] Starting background generation early...");
-          backgroundGenStartedRef.current = true;
-          setIsBackgroundGenerating(true);
-          runAutoGeneration(false).then(() => {
-            console.log("[world] Background generation completed");
-            setIsBackgroundGenerating(false);
-          }).catch((err) => {
-            console.error("[world] Background generation failed:", err);
-            setIsBackgroundGenerating(false);
+      if (currentStepKey === "world") {
+        let portraitGameId: number | null = null;
+        if (!gameId) {
+          const result = await api.games.create({
+            character_settings: settings, player_name: playerName, life_vision: lifeVision, language,
+          });
+          if (!isMountedRef.current) return;
+          portraitGameId = result.game_id;
+          setGameSession(result.game_id, result.game_id.toString());
+        } else if (portraitOriginNeedsEnqueue.current) {
+          const saved = await api.games.patchCharacterSettings(gameId, settings, {
+            player_name: playerName.trim(), life_vision: lifeVision,
+          });
+          if (saved.success === false) throw new Error("世界观保存失败");
+          if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
+          portraitOriginNeedsEnqueue.current = false;
+          portraitGameId = gameId;
+        }
+        if (portraitGameId) {
+          void enqueuePortraitCandidates(portraitGameId, "initial").catch((error) => {
+            console.error("[portrait] Failed to enqueue candidates", error);
           });
         }
-
-        nextCreationStep();
-      } catch (err) {
-        console.error("[create] Failed to create game for portrait:", err);
-        showToast("error", "创建游戏失败，请重试");
-      } finally {
-        setIsGenerating(false);
       }
-      return;
-    }
-    
-    if (isPortraitStep) {
-      const currentSettings = useGameStore.getState().characterSettings;
-      const allDone = AUTO_ADVANCE_STEPS.every((step) => currentSettings[step] != null);
-      
-      if (allDone) {
-        console.log("[portrait] All background generation done, proceeding to done phase");
-        setAutoGenPhase("done");
-      } else if (isBackgroundGenerating) {
-        console.log("[portrait] Background generation still in progress, showing loading...");
-        setAutoGenPhase("generating");
-        setAutoGenLabel((currentLabel) => currentLabel || "剩余角色背景");
-        
-        const checkInterval = setInterval(() => {
-          pollTimersRef.current.push(checkInterval as ReturnType<typeof setTimeout>);
-          const settings = useGameStore.getState().characterSettings;
-          const done = AUTO_ADVANCE_STEPS.every((step) => settings[step] != null);
-          if (done) {
-            console.log("[portrait] Background generation completed during wait");
-            clearInterval(checkInterval);
-            setAutoGenPhase("done");
-          }
-        }, 500);
-        
-        const pollTimeout = setTimeout(() => {
-          pollTimersRef.current = pollTimersRef.current.filter((t) => t !== pollTimeout);
-          clearInterval(checkInterval);
-          const settings = useGameStore.getState().characterSettings;
-          const stillNotDone = AUTO_ADVANCE_STEPS.filter((step) => settings[step] == null);
-          if (stillNotDone.length > 0) {
-            console.error("[portrait] Background generation timeout, missing:", stillNotDone);
-            setAutoGenPhase("done");
-          }
-        }, 60000);
-        pollTimersRef.current.push(pollTimeout as unknown as ReturnType<typeof setTimeout>);
-      } else {
-        console.warn("[portrait] Background generation not started, starting now...");
-        runAutoGeneration();
+      if (changed) {
+        replaceCharacterSettings(settings);
+        setDrafts({});
       }
-    } else if (isLastStep) {
-      const currentSettings = useGameStore.getState().characterSettings;
-      const allDone = AUTO_ADVANCE_STEPS.every((step) => currentSettings[step] != null);
-      if (allDone) {
-        setAutoGenPhase("done");
-      } else {
-        runAutoGeneration();
-      }
-    } else {
-      nextCreationStep();
+      setOriginNeedsRefresh(false);
+      setFeedback("");
+      setGenerationError(null);
+      autoGenTriggeredRef.current = {};
+      if (replacingOrigin && gameId) setCreationStep(CREATION_STEPS.indexOf("world"));
+      else nextCreationStep();
+    } catch (error) {
+      console.error("[create] Failed to save creation step", error);
+      showToast("error", replacingOrigin
+        ? "故事起点更新失败，旧设定已保留"
+        : gameId ? "角色设定保存失败，请重试" : "创建游戏失败，请重试");
+    } finally {
+      setIsSavingStep(false);
     }
   }, [
-    isPortraitStep, generatedContent, currentStepKey, gameId, characterSettings,
-    playerName, lifeVision, language, isLastStep, isBackgroundGenerating,
-    replaceCharacterSettings, clearImageCache, setCreationStep,
-    setGameSession, nextCreationStep, showToast, runAutoGeneration, enqueuePortraitCandidates,
-    hasBasicInfo
+    hasBasicInfo, showToast, isGenerating, isSavingStep, creationStep, isPortraitStep,
+    allAutoSettingsPresent, runAutoGeneration, currentSetting, characterSettings,
+    generatedContent, currentStepKey, gameId, replaceCharacterSettings, clearImageCache,
+    playerName, lifeVision, language, setGameSession, enqueuePortraitCandidates,
+    setCreationStep, nextCreationStep,
   ]);
 
   const handleRegenerate = useCallback(() => {
@@ -825,22 +786,6 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     handleGenerate(feedback || undefined);
     setFeedback("");
   }, [handleGenerate, feedback]);
-
-  // Wrapper for prevCreationStep that clears subsequent settings
-  const handlePrevStep = useCallback(() => {
-    // Clear settings for steps AFTER the current one (not including current).
-    // When user goes back from step N to step N-1, only steps N+1, N+2... are cleared.
-    // The current step N is preserved so returning forward does not force re-generation.
-    CREATION_STEPS.forEach((step, index) => {
-      if (index > creationStep && characterSettings[step] != null) {
-        updateCharacterSetting(step, null);
-      }
-    });
-    // Clear generatedContent to prevent displaying stale content with wrong stepKey
-    setGeneratedContent(null);
-    setFeedback("");
-    prevCreationStep();
-  }, [creationStep, characterSettings, updateCharacterSetting, prevCreationStep]);
 
   const regenerateSetting = useCallback(async (stepKey: string, feedback: string) => {
     if (!gameId) {
@@ -989,11 +934,32 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       return;
     }
     
+    if (!allAutoSettingsPresent || isBackgroundGenerating || originNeedsRefresh ||
+        !characterSettings.gender || !hasContent(characterSettings.world)) {
+      showToast("error", "请先补全角色设定");
+      setAutoGenPhase("idle");
+      const missingStep = originNeedsRefresh ? "story_origin" : !characterSettings.gender
+        ? "gender" : !hasContent(characterSettings.world) ? "world" : "portrait";
+      setCreationStep(CREATION_STEPS.indexOf(missingStep));
+      return;
+    }
+
     setIsGenerating(true);
-    
     try {
-      console.log("[create] Starting game creation...");
+      if (gameId) {
+        try {
+          const saved = await api.games.patchCharacterSettings(gameId, characterSettings, {
+            player_name: playerName.trim(), life_vision: lifeVision,
+          });
+          if (saved.success === false) throw new Error("保存失败");
+        } catch (error) {
+          console.error("[create] Failed to save character settings", error);
+          showToast("error", "角色设定保存失败，已保留当前内容，请重试");
+          return;
+        }
+      }
       
+      if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
       const presetSuffix = `_${new Date().toLocaleDateString("zh-CN").replace(/\//g, "-")}`;
       const autoPresetName =
         unicodeCharacterLength(playerName) + unicodeCharacterLength(presetSuffix) <= INPUT_LIMITS.name
@@ -1011,19 +977,10 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
         console.warn("Auto-save preset failed (non-blocking):", saveErr);
       }
 
+      if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
       if (gameId) {
-        console.log("[create] Game already exists:", gameId);
-        // Persist auto-generated character settings back to the server
-        try {
-          await api.games.patchCharacterSettings(gameId, characterSettings, {
-            player_name: playerName.trim(),
-            life_vision: lifeVision,
-          });
-          console.log("[create] Character settings patched successfully");
-        } catch (patchErr) {
-          console.warn("[create] Failed to patch character settings (non-blocking):", patchErr);
-        }
         await api.games.load(gameId);
+        if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
         console.log("[create] Navigating to first story day...");
         router.push("/play");
         return;
@@ -1036,10 +993,9 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
         language,
       });
       
+      if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
       console.log("[create] Game created:", result.game_id);
       useGameStore.getState().setGameSession(result.game_id, result.game_id.toString());
-      
-      await new Promise(resolve => setTimeout(resolve, 100));
       
       console.log("[create] Navigating to first story day...");
       router.push("/play");
@@ -1049,7 +1005,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     } finally {
       setIsGenerating(false);
     }
-  }, [isGenerating, playerName, lifeVision, characterSettings, gameId, language, router, showToast, hasBasicInfo, setCreationStep]);
+  }, [isGenerating, playerName, lifeVision, characterSettings, gameId, language, router, showToast, hasBasicInfo, setCreationStep, allAutoSettingsPresent, isBackgroundGenerating, originNeedsRefresh]);
 
   return {
     // Router
@@ -1064,9 +1020,9 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     gameId,
     
     // Game store actions
-    setCreationStep,
+    setCreationStep: navigateBack,
     nextCreationStep,
-    prevCreationStep: handlePrevStep,
+    prevCreationStep: navigateBack,
     updateCharacterSetting,
     replaceCharacterSettings,
     setPlayerName,
@@ -1111,6 +1067,10 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     presetSaveStatus,
     presetSaveMessage,
     generatedContent,
+    currentSetting,
+    selectGender,
+    isSavingStep,
+    autoGenError,
     toast,
     showToast,
     
@@ -1118,6 +1078,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     autoGenPhase,
     setAutoGenPhase,
     autoGenLabel,
+    completedBackgroundSteps,
     showDetails,
     setShowDetails,
     isBackgroundGenerating,

@@ -109,7 +109,7 @@ interface GameState {
   clearSummary: () => void;
 
   // Actions — Lists
-  fetchSavedGames: () => Promise<void>;
+  fetchSavedGames: () => Promise<GameListItem[]>;
   fetchPresets: () => Promise<void>;
   deleteGame: (gameId: number) => Promise<void>;
   deletePreset: (presetId: number) => Promise<void>;
@@ -427,8 +427,9 @@ export const useGameStore = create<GameState>()(
 
     // ==================== List Actions ====================
     fetchSavedGames: async () => {
-      await useGameListStore.getState().fetchSavedGames();
-      set({ savedGames: useGameListStore.getState().savedGames });
+      const savedGames = await useGameListStore.getState().fetchSavedGames();
+      set({ savedGames });
+      return savedGames;
     },
 
     fetchPresets: async () => {

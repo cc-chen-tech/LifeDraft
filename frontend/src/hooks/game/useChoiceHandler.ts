@@ -4,13 +4,14 @@ import { useEffect, useRef } from "react";
 import { useGameStore, useSessionStore } from "@/stores/useGameStore";
 import { streamChoice, streamCustomChoice } from "@/lib/sse";
 import type { StreamActivityKind } from "@/lib/sse";
-import type { EventOption } from "@/lib/types";
+import type { EventOption, GameEvent, DailyTimeline } from "@/lib/types";
 import type { Phase, ConnectionStatus } from "./usePhaseManager";
 import type {
   NarrativeLoadingOperation,
   NarrativeTransportState,
 } from "@/components/narrative-loading/NarrativeLoadingState";
 import {
+  announceDailySettlement,
   handleChoiceComplete,
   handleChoiceError,
   isRecoverableChoiceStreamError,
@@ -18,6 +19,7 @@ import {
   type ChoiceHandlers,
 } from "./choiceUtils";
 import { fetchGameplayStateSnapshot } from "./eventRecovery";
+import { isCompleteClientEvent } from "./dailyGenerationCommand";
 import {
   abortableSleep,
   beginGameplayRun,
@@ -28,6 +30,9 @@ import {
 export const CHOICE_INACTIVITY_TIMEOUT_MS = 45_000;
 export const CHOICE_RECOVERY_POLL_INTERVAL_MS = 5_000;
 export const CHOICE_RECOVERY_TIMEOUT_MS = 180_000;
+// A daily save is atomic and does not wait for a generated continuation.
+const DAILY_CHOICE_RECOVERY_TIMEOUT_MS = 15_000;
+const COMPLETED_SESSION_TIMEOUT_MS = 10_000;
 
 interface UseChoiceHandlerParams {
   gameId: number | null;
@@ -42,7 +47,7 @@ interface UseChoiceHandlerParams {
   setLoadingIdentity: React.Dispatch<React.SetStateAction<number>>;
   setProcessing: (processing: boolean, message?: string) => void;
   appendStoryText: (text: string) => void;
-  setCurrentEvent: (event: { story: string; options: EventOption[]; event_id?: string; revision?: number; story_date?: string } | null) => void;
+  setCurrentEvent: (event: GameEvent | null) => void;
   setGameOver: (gameOver: boolean) => void;
   setSummaryText: (text: string) => void;
   setRoundSummary: (summary: string | null) => void;
@@ -63,6 +68,10 @@ interface ChoiceRecoveryTarget {
   operation: ChoiceOperation;
   baseStory: string;
   choiceText: string;
+  eventId?: string;
+  revision?: number;
+  storyDate?: string;
+  dayIndex?: number;
 }
 
 /**
@@ -130,7 +139,8 @@ export function useChoiceHandler({
   ): Promise<void> => {
     if (!gameId || !run.isLive()) return;
     const { controller, isLive } = run;
-    const deadline = Date.now() + CHOICE_RECOVERY_TIMEOUT_MS;
+    const isDaily = target.dayIndex != null || Boolean(target.storyDate);
+    const deadline = Date.now() + (isDaily ? DAILY_CHOICE_RECOVERY_TIMEOUT_MS : CHOICE_RECOVERY_TIMEOUT_MS);
 
     const finishFailed = () => {
       if (!isLive()) return;
@@ -153,6 +163,59 @@ export function useChoiceHandler({
         : null;
       const resumePhase = typeof resume?.phase === "string" ? resume.phase : "";
       if (resumePhase === "failed") return "failed";
+
+      // A daily settlement has no round continuation or resume_view. Only
+      // advance on the exact committed event/version and option. Another tab
+      // may have submitted a different choice or replaced the same day.
+      const timeline = snapshot.playerState?.timeline;
+      if (timeline?.version === 2 || isDaily) {
+        if (timeline?.version !== 2) return "pending";
+        if (target.operation.kind !== "normal" || !target.eventId || !target.revision) return "failed";
+        const day = snapshot.playerState?.day_history?.at(-1);
+        if (target.dayIndex != null && timeline.day_index <= target.dayIndex) return "pending";
+        if (!day || day.day_index + 1 !== timeline.day_index) return "pending";
+        if (
+          day.event_id !== target.eventId || day.revision !== target.revision ||
+          day.choice_option_index !== target.operation.optionIndex ||
+          (target.dayIndex != null && day.day_index !== target.dayIndex) ||
+          (target.storyDate && day.story_date !== target.storyDate) ||
+          !target.choiceText || day.choice !== target.choiceText
+        ) return "failed";
+
+        commitSessionFields(snapshot, isLive);
+        if (!isLive()) return "pending";
+        recoveryTargetRef.current = null;
+        setProcessing(false);
+        setConnectionStatus(null);
+        setReconnectAttempt(null);
+        setRoundSummary(null);
+        setTransport("active");
+        generatingRef.current = false;
+        const event = snapshot.event;
+        if (snapshot.gameOver) {
+          setOptions([]);
+          setCurrentEvent(null);
+          setGameOver(true);
+          setPhase("ending");
+        } else if (
+          event && isCompleteClientEvent(event) && event.story_date === timeline.current_date &&
+          event.event_id !== target.eventId
+        ) {
+          setStoryText(event.story);
+          setOptions(event.options);
+          const { story, options, event_id, revision, story_date, delivery_notice } = event;
+          setCurrentEvent({ story, options, event_id, revision, story_date, delivery_notice });
+          setPhase("options");
+        } else {
+          announceDailySettlement(timeline, day.transition_text, day.choice);
+          setCurrentEvent(null);
+          setOptions([]);
+          setStoryText("");
+          setPhase("loading");
+          window.dispatchEvent(new CustomEvent("story2:generate-next-day"));
+        }
+        return "complete";
+      }
 
       const history = Array.isArray(playerState?.round_history)
         ? playerState.round_history.filter(
@@ -270,11 +333,18 @@ export function useChoiceHandler({
     watchdogCleanupRef.current?.();
     const run = beginGameplayRun(runTokenRef, abortRef);
     const { controller, isCurrent, isLive } = run;
-    const baseStory = startOptions.baseStory ?? useGameStore.getState().storyText ?? "";
+    const { currentEvent, playerState, storyText } = useGameStore.getState();
+    const baseStory = startOptions.baseStory ?? storyText ?? "";
     const choiceText = operation.kind === "custom"
       ? operation.customText
-      : useGameStore.getState().currentEvent?.options?.[operation.optionIndex]?.text ?? "";
-    const recoveryTarget = { operation, baseStory, choiceText };
+      : currentEvent?.options?.[operation.optionIndex]?.text ?? "";
+    const recoveryTarget: ChoiceRecoveryTarget = {
+      operation, baseStory, choiceText,
+      eventId: currentEvent?.event_id,
+      revision: currentEvent?.revision,
+      storyDate: currentEvent?.story_date,
+      dayIndex: playerState?.timeline?.day_index,
+    };
     if (!startOptions.sessionRetry) recoveryTargetRef.current = recoveryTarget;
     const logPrefix = operation.kind === "normal" ? "handleChoice" : "handleCustomChoice";
 
@@ -329,6 +399,8 @@ export function useChoiceHandler({
       isCurrentRun: isCurrent,
       setTransport: guard(setTransport),
       gameId,
+      choiceText,
+      syncDailyProgress: (nextTimeline) => refreshCompletedSession(nextTimeline),
       signal: controller.signal,
     };
 
@@ -339,8 +411,10 @@ export function useChoiceHandler({
       const errorMessage = parseSSEError(error);
       const isSessionExpired = errorMessage.includes("404") ||
         errorMessage.includes("No active game session");
-      const shouldReconcileReadOnly = !isSessionExpired && (
+      const isDaily = recoveryTarget.dayIndex != null || Boolean(recoveryTarget.storyDate);
+      const shouldReconcileReadOnly = isSessionExpired ? isDaily : (
         errorMessage.includes("choice_already_processed") ||
+        errorMessage.includes("event_already_settled") ||
         errorMessage.includes("No current event") ||
         isRecoverableChoiceStreamError(errorMessage)
       );
@@ -410,10 +484,18 @@ export function useChoiceHandler({
       setStoryText(trimmedBaseStory ? `${trimmedBaseStory}\n\n${completeStory}` : completeStory);
     };
 
-    const refreshCompletedSession = async () => {
+    const refreshCompletedSession = async (nextTimeline?: DailyTimeline) => {
+      // The SSE acknowledgement already committed this date. A slow or
+      // stale follow-up GET must not put the next story on the previous day.
+      if (nextTimeline?.version === 2 && playerState && isLive()) {
+        const advanced = { ...playerState, timeline: nextTimeline, current_event_data: null, resume_view: null };
+        useSessionStore.setState({ playerState: advanced });
+        useGameStore.setState({ playerState: advanced });
+      }
       try {
-        const snapshot = await fetchGameplayStateSnapshot(gameId, controller.signal);
+        const snapshot = await fetchGameplayStateSnapshot(gameId, controller.signal, COMPLETED_SESSION_TIMEOUT_MS);
         if (!isLive()) return;
+        if (nextTimeline && snapshot.playerState?.timeline?.day_index !== nextTimeline.day_index) return;
         commitSessionFields(snapshot, isLive);
       } catch (error) {
         if (!isLive() || isAbortError(error)) return;
@@ -471,7 +553,8 @@ export function useChoiceHandler({
         clearWatchdog();
         if (!storyChunkReceived) applyCompleteOnlyStoryFallback(data);
         if (handleChoiceComplete(data, handlers)) {
-          void refreshCompletedSession();
+          recoveryTargetRef.current = null;
+          if (!data.next_timeline) void refreshCompletedSession();
         }
       },
       onError: (error: unknown) => {
@@ -484,7 +567,6 @@ export function useChoiceHandler({
     armWatchdog();
     try {
       if (operation.kind === "normal") {
-        const currentEvent = useGameStore.getState().currentEvent;
         await streamChoice(gameId, operation.optionIndex, callbacks, {
           signal: controller.signal,
           eventId: currentEvent?.event_id,

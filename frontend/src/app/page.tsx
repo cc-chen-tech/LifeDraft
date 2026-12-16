@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ import {
 } from "@/components/story101";
 import { useUserStore } from "@/stores/useUserStore";
 import { useGameStore } from "@/stores/useGameStore";
+import type { GameListItem } from "@/lib/types";
 import { useHydration } from "@/hooks/useHydration";
 import {
   isWithinInputLimit,
@@ -46,7 +47,10 @@ type AuthMode = "login" | "register" | null;
 export default function WelcomePage() {
   const router = useRouter();
   const { isAuthenticated, user, register, login, logout, fetchMe } = useUserStore();
-  const { gameId, fetchSavedGames, fetchPresets, resetCreation } = useGameStore();
+  const {
+    gameId, sessionId, playerState, fetchSavedGames, fetchPresets,
+    resetCreation, loadGameState, setGameSession,
+  } = useGameStore();
   const hydrated = useHydration();
   const [authChecked, setAuthChecked] = useState(false);
 
@@ -57,8 +61,12 @@ export default function WelcomePage() {
     Promise.resolve(fetchMe?.()).catch(() => {}).finally(() => setAuthChecked(true));
   }, [hydrated, fetchMe]);
 
-  // Whether there's an active game to continue
-  const hasActiveGame = hydrated && !!gameId;
+  const userId = isAuthenticated ? user?.user_id : undefined;
+  const [recent, setRecent] = useState<{ owner: number; save: GameListItem } | null>(null);
+  const [resuming, setResuming] = useState(false);
+  const [resumeFailed, setResumeFailed] = useState(false);
+  const resumeRequest = useRef(0);
+  const save = recent && recent.owner === userId ? recent.save : null;
 
   const [authMode, setAuthMode] = useState<AuthMode>(null);
   const [displayName, setDisplayName] = useState("");
@@ -70,13 +78,44 @@ export default function WelcomePage() {
   const displayNameWithinLimit = isWithinInputLimit(displayName, INPUT_LIMITS.name);
   const displayNameRemaining = INPUT_LIMITS.name - unicodeCharacterLength(displayName);
 
-  // Prefetch data if authenticated (only after auth check completes)
+  // The server lists unfinished saves newest first. A persisted device ID alone
+  // may belong to an earlier login or an unfinished character draft.
   useEffect(() => {
-    if (authChecked && isAuthenticated) {
-      fetchSavedGames().catch(() => {});
-      fetchPresets().catch(() => {});
+    if (!authChecked || userId == null) return;
+    let cancelled = false;
+    setRecent(null);
+    setResumeFailed(false);
+    setResuming(false);
+    fetchSavedGames().then((games) => {
+      if (cancelled) return;
+      const latest = games.find((item) => item.has_progress ?? ((item.week ?? 0) > 0));
+      if (latest) setRecent({ owner: userId, save: latest });
+    }).catch(() => {});
+    fetchPresets().catch(() => {});
+    return () => {
+      cancelled = true;
+      resumeRequest.current += 1;
+    };
+  }, [authChecked, userId, fetchSavedGames, fetchPresets]);
+
+  const handleContinue = async () => {
+    if (!save || resuming) return;
+    const request = ++resumeRequest.current;
+    setResuming(true);
+    setResumeFailed(false);
+    try {
+      if (gameId !== save.game_id || !sessionId || !playerState) {
+        await loadGameState(save.game_id);
+        if (request !== resumeRequest.current) return;
+        setGameSession(save.game_id, `session_${save.game_id}`);
+      }
+      router.push("/play");
+    } catch {
+      if (request === resumeRequest.current) setResumeFailed(true);
+    } finally {
+      if (request === resumeRequest.current) setResuming(false);
     }
-  }, [authChecked, isAuthenticated, fetchSavedGames, fetchPresets]);
+  };
 
   const handleRegister = async () => {
     if (!displayName.trim() || !displayNameWithinLimit) return;
@@ -142,19 +181,25 @@ export default function WelcomePage() {
 
       <Surface variant="reading" className="w-full border-0 p-4 sm:p-6">
         <div className="grid gap-3">
-          {hasActiveGame && (
+          {save && (
             <Button
               size="touch"
               className="w-full text-base"
-              onClick={() => router.push("/play")}
+              disabled={resuming}
+              onClick={handleContinue}
             >
-              <Play className="size-5" />
-              继续游戏
+              {resuming ? <Loader2 className="size-5 animate-spin" /> : <Play className="size-5" />}
+              {resuming ? "正在打开" : "继续游戏"}
+              <span className="min-w-0 max-w-[50%] truncate text-sm">{save.player_name}</span>
             </Button>
           )}
 
+          {save && resumeFailed && (
+            <FeedbackNotice tone="danger">未能打开这个故事，请重试，或从“加载存档”选择其他故事。</FeedbackNotice>
+          )}
+
           <Button
-            variant={hasActiveGame ? "narrative" : "default"}
+            variant={save ? "narrative" : "default"}
             size="touch"
             className="w-full text-base"
             asChild={isAuthenticated}

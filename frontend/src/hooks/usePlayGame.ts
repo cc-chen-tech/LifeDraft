@@ -216,13 +216,23 @@ export function usePlayGame() {
   }, [generateEvent]);
 
   useEffect(() => {
+    // Drop the previous day's success while the settled save is being read.
+    const startTransition = () => setDailyGenerationCommand({
+      ...INITIAL_DAILY_GENERATION_COMMAND,
+      mode: "generate_missing",
+      status: "starting",
+    });
     const generateNextDay = () => {
       generatingRef.current = false;
       phaseRef.current = "loading";
       void generateEvent();
     };
+    window.addEventListener("story2:daily-settlement", startTransition);
     window.addEventListener("story2:generate-next-day", generateNextDay);
-    return () => window.removeEventListener("story2:generate-next-day", generateNextDay);
+    return () => {
+      window.removeEventListener("story2:daily-settlement", startTransition);
+      window.removeEventListener("story2:generate-next-day", generateNextDay);
+    };
   }, [generateEvent, phaseRef]);
 
   // ===== Choice Handler =====

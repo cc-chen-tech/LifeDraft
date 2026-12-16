@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config.prompts._helpers import _build_image_era_constraints
+from config.prompts._helpers import _build_image_era_constraints, scene_era_label
 from src.ai.image_client import ImageClient
 from src.ai.image_config import DEFAULT_EDIT_NEGATIVE_PROMPT
 from src.ai.image_exceptions import (ContentInspectionError,
@@ -80,7 +80,7 @@ class SceneImageService:
 - 禁止奇幻元素：精灵耳朵、魔法光环、异色瞳（非自然色）、翅膀、角、鳞片
 - 禁止超现实：多重曝光、surrealist变形、非自然比例、抽象几何入侵
 - 禁止品牌Logo：不得出现星巴克（绿色美人鱼）、麦当劳（金色M）、苹果（被咬苹果）、耐克（对勾）、阿迪达斯（三道杠）、可口可乐（红色波浪）、肯德基（KFC）、华为、小米等任何真实商业品牌标识或标志性配色
-- 人物服装：日常便装（衬衫、T恤、外套、牛仔裤/休闲裤、运动鞋/皮鞋），符合角色设定的时代背景
+- 人物服装：服装、鞋履与配饰符合所选场景的时代、职业和活动
 - 背景环境：真实城市/街道/室内/自然场景，自然光线，禁止科幻城市天际线、禁止全息投影叠加、禁止悬浮建筑
 - 人物比例：必须符合真实人类比例，禁止九头身、过大眼睛等非自然比例
 
@@ -195,9 +195,9 @@ class SceneImageService:
             # ★ 构建时代约束
             era_constraints = _build_image_era_constraints(character_settings, "zh")
 
-            # ★ 提取故事中的角色并构建人物清单
+            # 只要求当前片段里的人物入镜，不把全天各处见过的人拼在一起。
             story_characters = self._extract_story_characters(
-                story_text, character_settings, player_name
+                scene_desc, character_settings, player_name
             )
             character_manifest = self._build_character_manifest(
                 story_characters,
@@ -951,18 +951,7 @@ class SceneImageService:
         self, character_settings: Dict[str, Any], player_name: str
     ) -> Dict[str, Any]:
         """构建角色信息字典"""
-        char_info = {"name": player_name, "era": "现代"}
-
-        # 提取时代
-        era = character_settings.get("era")
-        if era:
-            if isinstance(era, dict):
-                era_name = era.get("era_name") or era.get("era_description", "现代")
-                if isinstance(era_name, str) and len(era_name) > 30:
-                    era_name = era_name[:30]
-                char_info["era"] = era_name or "现代"
-            elif isinstance(era, str):
-                char_info["era"] = era[:30] if len(era) > 30 else era
+        char_info = {"name": player_name, "era": scene_era_label(character_settings)[:30] or "现代"}
 
         # 提取性别
         gender = character_settings.get("gender")

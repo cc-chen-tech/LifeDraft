@@ -105,7 +105,7 @@ describe('useCharacterCreation', () => {
     useCharacterStore.setState({ playerName: 'Test', creationStep: 0, characterSettings: { story_origin: testOrigin } });
     useGameStore.setState({ gameId: 7, creationStep: 0, playerName: 'Test', characterSettings: { story_origin: testOrigin } } as never);
     (global.fetch as jest.Mock).mockImplementation((url: string) => Promise.resolve(jsonResponse(
-      url.includes('/story-origin') && url.includes('/games/') ? { character_settings: { story_origin: { ...testOrigin, revision: 2 }, world: {} } } :
+      url.includes('/story-origin') && url.includes('/games/') ? { character_settings: { story_origin: { ...testOrigin, revision: 2 }, world: { world_description: "老街" } } } :
       url.includes('/story-origin') ? { ...testOrigin, revision: 2 } : {})));
     const { result } = renderHook(() => useCharacterCreation());
     await act(async () => { await result.current.handleGenerate('new origin'); });
@@ -117,7 +117,7 @@ describe('useCharacterCreation', () => {
     await act(async () => { await result.current.handleAcceptAndNext(); });
     expect(imageSpy.spies.enqueuePortraitCandidates).toHaveBeenCalledTimes(1);
     expect(imageSpy.spies.enqueuePortraitCandidates).toHaveBeenCalledWith(7, 'initial');
-    expect(fetchBody('/api/games/7/character-settings')).toMatchObject({ character_settings: { world: {} } });
+    expect(fetchBody('/api/games/7/character-settings')).toMatchObject({ character_settings: { world: { world_description: "老街" } } });
     useSessionStore.setState({ gameId: null });
   });
 
@@ -1221,6 +1221,27 @@ describe('useCharacterCreation', () => {
   // ===================== handleStartGame =====================
 
   describe('handleStartGame', () => {
+    const completeSettings = {
+      story_origin: testOrigin,
+      gender: { gender: '男' },
+      world: { world_description: '小镇' },
+      family: { family_description: '父亲开过修表铺' },
+      relationships: { relationships_description: '老朋友' },
+      traits: { personality: '谨慎' },
+    };
+
+    it('never starts the game with missing character details', async () => {
+      useGameStore.setState({
+        playerName: '陈澄', gameId: 42,
+        characterSettings: { ...completeSettings, traits: null },
+      } as never);
+      const { result } = renderHook(() => useCharacterCreation());
+      await act(async () => result.current.handleStartGame());
+      expect(mockPush).not.toHaveBeenCalled();
+      expect(fetchCalled('/api/games/42/character-settings')).toBe(false);
+      expect(result.current.toast?.message).toContain('补全角色设定');
+    });
+
     it('shows error toast when playerName is empty', async () => {
       const { result } = renderHook(() => useCharacterCreation());
       jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -1290,7 +1311,7 @@ describe('useCharacterCreation', () => {
       useGameStore.setState({
         playerName: 'TestPlayer',
         gameId: 42,
-        characterSettings: { story_origin: testOrigin, era: { era_name: '古代' } },
+        characterSettings: { ...completeSettings, era: { era_name: '古代' } },
       } as never);
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ preset_id: 1 }));
 
@@ -1308,7 +1329,7 @@ describe('useCharacterCreation', () => {
         playerName: '沈若澜',
         lifeVision: '2026年的深圳，女性AI教育产品创始人',
         gameId: 109,
-        characterSettings: { story_origin: testOrigin, era: { era_description: '2026年的深圳' } },
+        characterSettings: { ...completeSettings, era: { era_description: '2026年的深圳' } },
       } as never);
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ success: true }));
 
@@ -1329,7 +1350,7 @@ describe('useCharacterCreation', () => {
     it('creates a new game and navigates when no gameId', async () => {
       useGameStore.setState({
         playerName: 'TestPlayer',
-        characterSettings: { story_origin: testOrigin, era: { era_name: '古代' } },
+        characterSettings: { ...completeSettings, era: { era_name: '古代' } },
       } as never);
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ preset_id: 1 }));
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ game_id: 99 }));
@@ -1358,7 +1379,7 @@ describe('useCharacterCreation', () => {
     it('saves auto-preset before creating game', async () => {
       useGameStore.setState({
         playerName: 'TestPlayer',
-        characterSettings: { story_origin: testOrigin, era: { era_name: '古代' } },
+        characterSettings: { ...completeSettings, era: { era_name: '古代' } },
       } as never);
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ preset_id: 1 }));
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ game_id: 100 }));
@@ -1378,7 +1399,7 @@ describe('useCharacterCreation', () => {
     it('handles preset save failure gracefully (non-blocking)', async () => {
       useGameStore.setState({
         playerName: 'TestPlayer',
-        characterSettings: { story_origin: testOrigin, era: { era_name: '古代' } },
+        characterSettings: { ...completeSettings, era: { era_name: '古代' } },
       } as never);
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
         if (url === '/api/presets') return Promise.resolve(errorResponse(400, 'Preset save error'));
@@ -1403,7 +1424,7 @@ describe('useCharacterCreation', () => {
     it('shows error toast when game creation fails', async () => {
       useGameStore.setState({
         playerName: 'TestPlayer',
-        characterSettings: { story_origin: testOrigin, era: { era_name: '古代' } },
+        characterSettings: { ...completeSettings, era: { era_name: '古代' } },
       } as never);
       (global.fetch as jest.Mock).mockImplementation((url: string) => {
         if (url === '/api/presets') return Promise.resolve(errorResponse(400, 'Preset save error'));
@@ -1481,6 +1502,7 @@ describe('useCharacterCreation', () => {
           era: { era_name: '古代' },
           age: { age: 25 },
           gender: { gender: '男' },
+          world: { world_description: '小镇' },
         },
       } as never);
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ game_id: 50 }));
@@ -1496,6 +1518,7 @@ describe('useCharacterCreation', () => {
           era: { era_name: '古代' },
           age: { age: 25 },
           gender: { gender: '男' },
+          world: { world_description: '小镇' },
         },
         player_name: 'TestPlayer',
         life_vision: '',
@@ -1580,6 +1603,7 @@ describe('useCharacterCreation', () => {
       useGameStore.setState({
         playerName: 'TestPlayer',
         creationStep: 2,
+        characterSettings: { world: { world_description: '小镇' } },
       } as never);
       (global.fetch as jest.Mock).mockResolvedValue(errorResponse(400, 'Creation failed'));
 
@@ -1894,7 +1918,7 @@ describe('useCharacterCreation', () => {
       expect(result.current.hasBasicInfo).toBe(false);
     });
 
-    it('handleAcceptAndNext without generatedContent skips update', async () => {
+    it('does not advance without a generated or previously accepted setting', async () => {
       useGameStore.setState({
         playerName: 'TestPlayer',
         gameId: 10,
@@ -1907,7 +1931,7 @@ describe('useCharacterCreation', () => {
         await result.current.handleAcceptAndNext();
       });
 
-      expect(gameSpy.spies.nextCreationStep).toHaveBeenCalled();
+      expect(gameSpy.spies.nextCreationStep).not.toHaveBeenCalled();
     });
 
     it('handles rapid successive handleGenerate calls', async () => {

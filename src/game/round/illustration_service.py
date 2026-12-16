@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from config.prompts._helpers import scene_era_label
 from config.settings import settings
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import (ContentInspectionError,
@@ -874,13 +875,7 @@ class RoundIllustrationService:
 
     def _extract_era_from_settings(self, character_settings: Dict[str, Any]) -> str:
         """从角色设定中提取时代信息"""
-        era = character_settings.get("era")
-        if era:
-            if isinstance(era, dict):
-                return era.get("era_name") or era.get("era_description") or "现代"
-            elif isinstance(era, str):
-                return era
-        return "现代"
+        return scene_era_label(character_settings) or "现代"
 
     def _get_current_week_from_db(self, game_id: int) -> int:
         """

@@ -8,11 +8,13 @@ import { formatDailyDate } from "@/lib/dailyTransition";
 
 
 export function DailyTransitionLayer({
+  choiceText,
   transitionText,
   nextDate,
   generation,
   onRetry,
 }: {
+  choiceText?: string;
   transitionText: string;
   nextDate: string;
   generation: DailyGenerationCommandState;
@@ -38,9 +40,19 @@ export function DailyTransitionLayer({
         <span className="h-px flex-1 bg-gradient-to-l from-transparent to-[var(--border-default)]" />
       </div>
 
-      <p className="max-w-2xl font-serif text-[clamp(1.5rem,4vw,2.35rem)] font-medium leading-[1.65] tracking-[0.06em] text-[var(--text-primary)]">
-        {transitionText}
+      {choiceText && (
+        <p className="mb-3 text-xs tracking-[0.16em] text-[var(--text-secondary)]">
+          选择已保存
+        </p>
+      )}
+      <p className="max-w-2xl break-words font-serif text-[clamp(1.5rem,4vw,2.35rem)] font-medium leading-[1.65] tracking-[0.06em] text-[var(--text-primary)]">
+        {choiceText || transitionText}
       </p>
+      {choiceText && (
+        <p className="mt-4 font-serif text-sm leading-relaxed text-[var(--text-secondary)]">
+          {transitionText}
+        </p>
+      )}
 
       <div className="mt-10 flex flex-col items-center gap-3">
         <p className="text-[0.68rem] font-medium uppercase tracking-[0.28em] text-[var(--text-secondary)]">
