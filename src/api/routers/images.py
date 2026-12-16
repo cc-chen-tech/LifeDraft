@@ -1321,6 +1321,12 @@ async def get_round_scene_image(
     is_daily = isinstance(timeline, dict) and timeline.get("version") == 2
     story_date = timeline.get("current_date") if is_daily else None
     day_index = timeline.get("day_index") if is_daily else None
+    # A delayed request can arrive after a choice advances the day. Only the
+    # current slot may be filled with the current event's text.
+    if is_daily and (
+        not isinstance(day_index, int) or round_number != day_index or week != day_index // 7
+    ):
+        raise HTTPException(status_code=404, detail="该日期暂无场景插画")
     character_settings = game_state.get("character_settings") or {}
     if not isinstance(character_settings, dict):
         character_settings = {}
@@ -1569,6 +1575,8 @@ async def regenerate_round_scene_image(
             game_id=int(scene_model.game_id),  # type: ignore[arg-type]
             week=scene_model.week,
             round_number=scene_model.round_number,
+            story_date=getattr(scene_model, "story_date", None),
+            day_index=getattr(scene_model, "day_index", None),
             stage=scene_model.stage,
             image_url=image_url,
             scene_description=scene_model.scene_description or "",

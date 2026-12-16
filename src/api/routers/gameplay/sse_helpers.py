@@ -25,6 +25,7 @@ from src.api.services.event_generation_operation import (
     EventGenerationConflict,
     EventGenerationKey,
 )
+from src.game.daily_timeline import is_daily_timeline
 from src.observability.request_context import bind_current_context
 
 logger = logging.getLogger(__name__)
@@ -224,6 +225,11 @@ def build_round_illustration_job(
         logger.warning(
             "[RoundIllustration] Missing player state or story for game %s", game_id
         )
+        return None
+
+    # Daily scenes use prefetch or the scene endpoint. The legacy counters
+    # can still point at day zero long after the story has advanced.
+    if is_daily_timeline(player_state):
         return None
 
     return RoundIllustrationJob(

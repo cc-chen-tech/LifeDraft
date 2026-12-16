@@ -4,7 +4,7 @@ import { useState, useCallback, useMemo } from "react";
 import type { EventOption } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import type { SceneImageInfo } from "@/components/game/RoundHistoryDrawer";
-import type { RoundSceneImage } from "@/stores/useGameStore";
+import type { GenerateHistorySceneImage, RoundSceneImage } from "@/stores/useGameStore";
 
 interface RoundHistoryItem {
   week: number;
@@ -32,7 +32,7 @@ interface UseHistoryViewerParams {
   generatingRef: React.MutableRefObject<boolean>;
   gameId: number | null;
   fetchHistorySceneImage?: (week: number, round: number) => Promise<void>;
-  generateHistorySceneImage?: (week: number, round: number, storyText: string) => Promise<void>;
+  generateHistorySceneImage?: GenerateHistorySceneImage;
   regenerateHistorySceneImage?: (week: number, round: number, storyText: string, userPrompt: string, sceneId: number) => Promise<void>;
   setHistorySceneImage?: (image: RoundSceneImage | null) => void;
 }
@@ -180,7 +180,19 @@ export function useHistoryViewer({
     
     setIsGeneratingHistoryImage(true);
     try {
-      await generateHistorySceneImage(week, round, text);
+      // Migrated entries retain their original scene coordinates. Only the
+      // selected day itself can supply the historical date and day index.
+      const selected = historyRoundIndex === null ? null : roundHistory[historyRoundIndex];
+      const days = playerState?.day_history;
+      const day = historyRoundIndex !== null && Array.isArray(days) ? days[historyRoundIndex] : null;
+      if (selected?.week === week && selected.round === round && day?.story_date &&
+          Number.isSafeInteger(day.day_index) && day.day_index >= 0) {
+        await generateHistorySceneImage(week, round, text, undefined, {
+          story_date: day.story_date, day_index: day.day_index,
+        });
+      } else {
+        await generateHistorySceneImage(week, round, text);
+      }
       // 生成成功后重新获取图片
       if (fetchHistorySceneImage) {
         await fetchHistorySceneImage(week, round);
@@ -190,7 +202,7 @@ export function useHistoryViewer({
     } finally {
       setIsGeneratingHistoryImage(false);
     }
-  }, [generateHistorySceneImage, fetchHistorySceneImage]);
+  }, [generateHistorySceneImage, fetchHistorySceneImage, historyRoundIndex, roundHistory, playerState]);
 
   // ★ 重新生成历史轮次场景图片
   const handleRegenerateHistoryImage = useCallback(async (

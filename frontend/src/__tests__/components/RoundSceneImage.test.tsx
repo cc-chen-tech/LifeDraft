@@ -255,10 +255,11 @@ describe('RoundSceneImageDisplay', () => {
       expect(screen.getByRole('button', { name: '取消' })).not.toHaveClass('text-xs');
     });
 
-    it('calls onRegenerate with prompt', async () => {
+    it('submits the visible scene rather than the live round and preserves the prompt until the image changes', async () => {
       mockOnRegenerate.mockResolvedValue(undefined);
-      render(
-        <RoundSceneImageDisplay {...defaultProps} sceneImage={mockSceneImage as any} />
+      const scene = { ...mockSceneImage, week: 1, round_number: 7, scene_id: 82 };
+      const { rerender } = render(
+        <RoundSceneImageDisplay {...defaultProps} sceneImage={scene} />
       );
 
       // Open regenerate input
@@ -272,8 +273,11 @@ describe('RoundSceneImageDisplay', () => {
       fireEvent.click(screen.getByText('确认生成'));
 
       await waitFor(() => {
-        expect(mockOnRegenerate).toHaveBeenCalledWith(1, 'Make it brighter');
+        expect(mockOnRegenerate).toHaveBeenCalledWith(7, 'Make it brighter', 82);
       });
+      expect(input).toHaveValue('Make it brighter');
+      rerender(<RoundSceneImageDisplay {...defaultProps} sceneImage={{ ...scene, created_at: '2024-01-02' }} />);
+      expect(screen.queryByRole('textbox', { name: '插画修改要求' })).not.toBeInTheDocument();
     });
 
     it('shows custom label', () => {

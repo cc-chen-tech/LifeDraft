@@ -4,6 +4,8 @@
  */
 
 import { renderHook, act } from '@testing-library/react';
+import { jsonResponse } from '@/__tests__/helpers/fetch';
+import { useGameStore } from '@/stores/useGameStore';
 import { useHistoryViewer } from '@/hooks/game/useHistoryViewer';
 
 describe('useHistoryViewer', () => {
@@ -92,6 +94,36 @@ describe('useHistoryViewer', () => {
         legacy_round: 1,
       });
     });
+  });
+
+  it.each([
+    { entry: { day_index: 0, story_date: '0960-01-01' }, week: 0, round: 0 },
+    { entry: { day_index: 9, story_date: '2026-01-14', legacy_week: 1, legacy_round: 1 }, week: 1, round: 1 },
+    { entry: null, week: 2, round: 1 },
+  ])('keeps the selected history date and original scene coordinates for $entry', async ({ entry, week, round }) => {
+    const playerState = entry
+      ? { day_history: [entry], timeline: { day_index: 21, current_date: '2026-01-26' } }
+      : { round_history: [{ week, round }] };
+    const store = useGameStore.getState();
+    store.setGameSession(1, 'history');
+    const originalFetch = global.fetch;
+    const request = jest.fn().mockResolvedValue(jsonResponse({ scene_id: 42, week, round_number: round }));
+    global.fetch = request;
+    try {
+      const { result } = renderHook(() => useHistoryViewer({
+        ...defaultParams, playerState, generateHistorySceneImage: store.generateHistorySceneImage,
+      }));
+      await act(async () => { await result.current.handleSelectHistoryRound(0); });
+      await act(async () => { await result.current.handleGenerateHistoryImage(week, round, '往事'); });
+      expect(request).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(request.mock.calls[0][1].body);
+      expect(payload).toMatchObject({ week, round_number: round, stage: 'result' });
+      expect(payload.story_date).toBe(entry?.story_date);
+      expect(payload.day_index).toBe(entry?.day_index);
+    } finally {
+      global.fetch = originalFetch;
+      store.resetGame();
+    }
   });
 
   describe('handleOpenHistory', () => {

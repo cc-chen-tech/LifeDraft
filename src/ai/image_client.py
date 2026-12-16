@@ -483,7 +483,7 @@ class ImageClient:  # noqa: E303
         if reference_image_url:
             # 使用 image-edit 模型，将人物融入场景
             edit_prompt = f"""将人物融入以下场景：{scene_desc}。
-保持人物的外貌特征和服装不变。
+保持人物面部特征一致，服装与当前场景相符。
 {illustration_prompt}"""
 
             results = self.edit_image(

@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config.prompts._helpers import _build_image_era_constraints, scene_era_label
+from config.prompts._helpers import _build_image_era_constraints, scene_era_label, scene_wardrobe_guidance
 from src.ai.image_client import ImageClient
 from src.ai.image_config import DEFAULT_EDIT_NEGATIVE_PROMPT
 from src.ai.image_exceptions import (ContentInspectionError,
@@ -29,6 +29,12 @@ from src.services.portrait_selection import selected_portrait
 logger = logging.getLogger(__name__)
 
 
+def _opening_constraints(settings: Dict[str, Any]) -> str:
+    origin = settings.get("story_origin")
+    start = (origin.get("start_date") if isinstance(origin, dict) else None) or settings.get("start_date")
+    return scene_wardrobe_guidance(start) + "\n" + _build_image_era_constraints(settings, "zh")
+
+
 class SceneImageService:
     """场景插画生成服务"""
 
@@ -42,12 +48,12 @@ class SceneImageService:
     # 场景插画提示词模板 - 优化版本（更细致的描述）
     SCENE_PROMPT_TEMPLATE = """电影感故事场景插画，高质量，细节丰富。
 
+【场景描述】
+{scene_desc}
+
 【时代背景】
 {era}
 {era_constraints}
-
-【场景描述】
-{scene_desc}
 
 【人物清单 - 以下所有人物必须在场景中同时出现】
 {character_manifest}
@@ -97,7 +103,7 @@ class SceneImageService:
 - 光影自然，过渡柔和，避免过度后期感，禁止彩色霓虹光效
 - 色彩饱和度适中，整体色调统一协调
 - 电影质感，故事感强，氛围渲染到位
-- 人物面部特征必须与参考形象绝对保持一致：相同脸型、相同五官比例、相同发型、相同肤色，仅姿势和环境可变
+- 人物面部特征必须与参考形象绝对保持一致：相同脸型、相同五官比例、相同发型、相同肤色，服装、姿势和环境可随剧情变化
 - 同一人物在多张图片中必须是同一个人，禁止换脸或改变面部特征
 - 多人物场景：确保所有人物都完整出现在画面中，不得遗漏或部分裁剪任何人物"""
 
@@ -116,6 +122,7 @@ class SceneImageService:
         player_name: str, player_image_id: Optional[int], week: Optional[int],
         get_player_image_func: Optional[Callable[[int, Optional[int]], tuple[Optional[str], Optional[int]]]],
         speculative: bool = False,
+        story_date: Optional[str] = None,
     ) -> RenderedScene:
         """Render without writing a file or making the branch visible."""
         char_info = self._build_char_info(character_settings, player_name)
@@ -136,8 +143,8 @@ class SceneImageService:
 
         # ★ 应用时序色彩变化（如果有周数信息）
         temporal_hint = ""
-        if week is not None:
-            # 假设总共52周（一年）
+        if week is not None and not story_date:
+            # 旧版按周推演。日历故事可以在任意季节开局。
             total_weeks = 52
             temporal_palette = style_manager.apply_temporal_progression(game_id, week, total_weeks)
             temporal_hint = temporal_palette.atmosphere
@@ -173,7 +180,7 @@ class SceneImageService:
             # ★ 使用锚点构建更详细的角色描述
             if appearance_anchor:
                 # 使用锚点数据构建详细的角色外貌描述
-                anchor_desc = appearance_anchor.build_prompt_segment()
+                anchor_desc = appearance_anchor.build_prompt_segment(include_outfit=False)
                 logger.info(f"Using appearance anchor for scene generation: {anchor_desc[:100]}...")
 
                 # 将锚点描述融入场景提示词 - 使用强一致性语言
@@ -193,7 +200,8 @@ class SceneImageService:
                 logger.warning("No appearance anchor found, using basic character info")
 
             # ★ 构建时代约束
-            era_constraints = _build_image_era_constraints(character_settings, "zh")
+            wardrobe = scene_wardrobe_guidance(story_date)
+            era_constraints = wardrobe + "\n" + _build_image_era_constraints(character_settings, "zh")
 
             # 只要求当前片段里的人物入镜，不把全天各处见过的人拼在一起。
             story_characters = self._extract_story_characters(
@@ -224,10 +232,10 @@ class SceneImageService:
                 if reference_url:
                     # ★ 使用锚点构建更精确的编辑提示词
                     if appearance_anchor:
-                        anchor_desc = appearance_anchor.build_prompt_segment()
                         facial_sig = appearance_anchor.facial_signature or ""
                         return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
+时代背景：{char_info["era"]}
 {era_constraints}
 
 【人物清单 - 以下所有人物必须在场景中同时出现】
@@ -256,6 +264,7 @@ class SceneImageService:
 - 色调要与场景整体调性协调"""
                     return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
+时代背景：{char_info["era"]}
 {era_constraints}
 
 【人物清单 - 以下所有人物必须在场景中同时出现】
@@ -319,6 +328,8 @@ class SceneImageService:
                 )
                 if not revised_prompt.strip() or revised_prompt.strip() == prompt.strip():
                     raise
+                if story_date and wardrobe not in revised_prompt:
+                    revised_prompt = f"{wardrobe}\n{revised_prompt}"
                 image_data, used_prompt = generate_image(revised_prompt, use_reference)
 
             return RenderedScene(image_data, scene_desc, used_prompt, referenced_image_ids)
@@ -418,6 +429,7 @@ class SceneImageService:
                     game_id=game_id, story_text=story_text, character_settings=character_settings,
                     player_name=player_name, player_image_id=player_image_id, week=week,
                     get_player_image_func=get_player_image_func,
+                    story_date=story_date,
                 )
             image_data, scene_desc, used_prompt, referenced_image_ids = rendered
 
@@ -544,7 +556,7 @@ class SceneImageService:
         char_info = self._build_char_info(character_settings, player_name)
 
         # ★ 构建时代约束（防止画面出现时代错位元素）
-        era_constraints = _build_image_era_constraints(character_settings, "zh")
+        era_constraints = _opening_constraints(character_settings)
 
         # 获取参考图片URL
         reference_url = None
@@ -676,7 +688,7 @@ class SceneImageService:
         char_info = self._build_char_info(character_settings, player_name)
 
         # ★ 构建时代约束（防止画面出现时代错位元素）
-        era_constraints = _build_image_era_constraints(character_settings, "zh")
+        era_constraints = _opening_constraints(character_settings)
 
         # 获取当前插画作为参考
         current_illustration = (
@@ -908,7 +920,7 @@ class SceneImageService:
 
             # 如果是玩家角色且有外貌锚点，使用锚点描述
             if name == player_name and appearance_anchor:
-                anchor_desc = appearance_anchor.build_prompt_segment()
+                anchor_desc = appearance_anchor.build_prompt_segment(include_outfit=False)
                 lines.append(
                     f"- {name}（{position}）：{desc}。" f"【外貌锚点 - 绝对不可改变】{anchor_desc}"
                 )

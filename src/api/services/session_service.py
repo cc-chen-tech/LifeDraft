@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import SessionLocal  # ★ 添加 SessionLocal 导入
 from src.database.singletons import get_game_db
+from src.game.daily_timeline import is_daily_timeline
 from src.game.game_loop import GameLoop
 from src.observability.request_context import bind_current_context
 from src.utils.language import detect_language_from_state
@@ -210,7 +211,8 @@ class SessionService:
                 # 如果有 current_event，说明正在显示事件，需要 event 阶段的插画
                 # 如果没有 current_event 但有上一轮记录，需要 result 阶段的插画
 
-                if game_loop.current_event:
+                # 日历存档由按日期查询的场景接口补图，旧轮次字段不会随日期推进。
+                if game_loop.current_event and not is_daily_timeline(player_state):
                     # 正在显示事件选项，检查 event 阶段插画
                     self._check_and_generate_illustration(
                         db=db,

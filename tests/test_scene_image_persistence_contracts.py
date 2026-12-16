@@ -110,3 +110,73 @@ def test_persisted_appearance_anchor_is_recovered_for_player_manifest() -> None:
         assert "黑色短发" in manifest
     finally:
         session.close()
+
+
+def test_redraw_requires_matching_scene_and_preserves_its_date(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from src.services.image_service import ImageService
+
+    with _session() as session:
+        game = _game(session)
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
+        target = storage.get_full_path("story/previous.png")
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b"previous")
+        scene = SceneImage(
+            game_id=game.game_id, week=1, round_number=9, stage="event",
+            story_date="2026-08-22", day_index=9, scene_description="书店门口",
+            final_prompt="old", storage_path="story/previous.png", storage_type="local",
+        )
+        session.add(scene)
+        session.commit()
+        client = Mock()
+        client.analyze_story_for_illustration.return_value = ("江蓝在书店门口。", "自然光")
+        client.edit_image.return_value = [(b"updated", "updated")]
+        service = ImageService(session, image_client=client, storage_service=storage)
+
+        def redraw(game_id, index):
+            return service.regenerate_round_scene_image(
+                game_id=game_id, round_number=index, current_scene_id=scene.scene_id,
+                story_text="江蓝在书店门口。", character_settings={}, player_name="江蓝",
+                user_prompt="改成清晨",
+            )
+
+        for game_id, index in ((game.game_id, 8), (_game(session).game_id, 9)):
+            with pytest.raises(ValueError, match="场景插画"):
+                redraw(game_id, index)
+        client.analyze_story_for_illustration.assert_not_called()
+        assert target.read_bytes() == b"previous"
+
+        updated = redraw(game.game_id, 9)
+        assert updated.scene_id == scene.scene_id
+        assert (updated.week, updated.day_index, updated.stage) == (1, 9, "event")
+        assert "2026-08-22" in client.edit_image.call_args.kwargs["prompt"]
+        assert "改成清晨" in updated.final_prompt
+        assert storage.get_image_data(updated.storage_path, "local") == b"updated"
+        assert session.query(SceneImage).count() == 1
+
+
+def test_undated_scene_uses_only_matching_migrated_or_current_day() -> None:
+    from src.services.image_service import ImageService
+
+    with _session() as session:
+        game = _game(session)
+        game.initial_state = {
+            "timeline": {"version": 2, "day_index": 11, "current_date": "2026-08-24"},
+            "day_history": [
+                {"day_index": 9, "legacy_week": 1, "legacy_round": 1, "story_date": "2026-08-22"},
+                {"day_index": 10, "story_date": "2026-08-23"},
+            ],
+        }
+        session.commit()
+        service = ImageService(session)
+
+        def date_for(week, number):
+            return service._scene_date(SceneImage(game_id=game.game_id, week=week, round_number=number))
+
+        assert date_for(1, 1) == "2026-08-22"
+        assert date_for(1, 10) == "2026-08-23"
+        assert date_for(1, 11) == "2026-08-24"
+        assert date_for(1, 9) is None
+        assert date_for(0, 1) is None

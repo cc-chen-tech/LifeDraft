@@ -17,6 +17,7 @@
  */
 import { create } from "zustand";
 import type {
+  DayHistoryEntry,
   GameEvent,
   GameListItem,
   PresetInfo,
@@ -43,6 +44,11 @@ export { useGameListStore } from "./useGameListStore";
 export { useSceneImageStore } from "./useSceneImageStore";
 
 // ==================== Backward Compatible Combined Store ====================
+
+export type GenerateHistorySceneImage = (
+  week: number, round: number, storyText: string, stage?: string,
+  day?: Pick<DayHistoryEntry, "story_date" | "day_index">,
+) => Promise<void>;
 
 interface GameState {
   // Game session
@@ -142,12 +148,12 @@ interface GameState {
   setEventSceneImage: (image: RoundSceneImage | null) => void;
   setResultSceneImage: (image: RoundSceneImage | null) => void;
   addRoundSceneImage: (image: RoundSceneImage) => void;
-  regenerateRoundSceneImage: (roundNumber: number, userPrompt: string) => Promise<void>;
+  regenerateRoundSceneImage: (roundNumber: number, userPrompt: string, sceneId?: number) => Promise<void>;
   clearImageCache: () => void;
 
   // Actions — History Scene Images
   fetchHistorySceneImage: (week: number, round: number, stage?: string) => Promise<void>;
-  generateHistorySceneImage: (week: number, round: number, storyText: string, stage?: string) => Promise<void>;
+  generateHistorySceneImage: GenerateHistorySceneImage;
   regenerateHistorySceneImage: (week: number, round: number, storyText: string, userPrompt: string, sceneId: number) => Promise<void>;
   setHistorySceneImage: (image: RoundSceneImage | null) => void;
 
@@ -583,7 +589,7 @@ export const useGameStore = create<GameState>()(
       get()._syncFromSubStores();
     },
 
-    regenerateRoundSceneImage: async (roundNumber, userPrompt) => {
+    regenerateRoundSceneImage: async (roundNumber, userPrompt, sceneId) => {
       const { gameId } = useSessionStore.getState();
       const { characterSettings, playerName } = useCharacterStore.getState();
       const storyText = useEventStore.getState().storyText;
@@ -592,6 +598,7 @@ export const useGameStore = create<GameState>()(
       await useSceneImageStore.getState().regenerateRoundSceneImage({
         gameId,
         roundNumber,
+        sceneId,
         storyText,
         characterSettings,
         playerName,
@@ -613,7 +620,7 @@ export const useGameStore = create<GameState>()(
       get()._syncFromSubStores();
     },
 
-    generateHistorySceneImage: async (week, round, storyText, stage = 'result') => {
+    generateHistorySceneImage: async (week, round, storyText, stage = 'result', day) => {
       const { gameId, enableSceneImage } = useSessionStore.getState();
       const { characterSettings, playerName } = useCharacterStore.getState();
 
@@ -627,6 +634,8 @@ export const useGameStore = create<GameState>()(
         playerName,
         enableSceneImage,
         stage,
+        storyDate: day?.story_date,
+        dayIndex: day?.day_index,
       });
       get()._syncFromSubStores();
     },

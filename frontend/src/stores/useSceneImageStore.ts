@@ -95,6 +95,7 @@ interface SceneImageState {
   fetchAllRoundSceneImages: (gameId: number, currentRound: number, currentWeek: number) => Promise<void>;
   regenerateRoundSceneImage: (params: {
     gameId: number;
+    sceneId?: number;
     roundNumber: number;
     storyText: string;
     characterSettings: CharacterSettings;
@@ -113,6 +114,8 @@ interface SceneImageState {
     playerName: string;
     enableSceneImage: boolean;
     stage?: string;
+    storyDate?: string;
+    dayIndex?: number;
   }) => Promise<void>;
   regenerateHistorySceneImage: (params: {
     gameId: number;
@@ -144,6 +147,13 @@ export const useSceneImageStore = create<SceneImageState>()(
     let activeRead: SceneRead | undefined;
     let galleryVersion = 0;
     let sceneReadVersion = 0;
+    let redrawVersion = 0;
+    function cancelRedraw() {
+      redrawVersion++;
+      if (get().isRegeneratingRoundScene || get().roundSceneRegenerateError) {
+        set({ isRegeneratingRoundScene: false, roundSceneRegenerateError: null });
+      }
+    }
     const failedSceneRequests = new Set<string>();
     let latestHistoryImageRequestId = 0;
 
@@ -305,6 +315,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     },
 
     cancelSceneRead: () => {
+      cancelRedraw();
       galleryVersion++;
       if (!activeRead && !get().isLoadingRoundSceneImage) return;
       activeRead?.cancel();
@@ -319,6 +330,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       const key = makeRequestKey(gameId, roundNumber, week, referenceId, stage, options?.retry);
       const failureKey = sceneKey(gameId, roundNumber, week, stage);
       if (activeRead?.key === key) return activeRead.done;
+      cancelRedraw();
       activeRead?.cancel();
       activeRead = undefined;
       if (options?.retry) {
@@ -555,62 +567,56 @@ export const useSceneImageStore = create<SceneImageState>()(
       }
     },
 
-    regenerateRoundSceneImage: async ({ gameId, roundNumber, storyText, characterSettings, playerName, userPrompt }) => {
-      const { currentRoundSceneImage } = get();
+    regenerateRoundSceneImage: async ({ gameId, roundNumber, sceneId, storyText, characterSettings, playerName, userPrompt }) => {
+      const { currentRoundSceneImage, eventSceneImage, resultSceneImage, isRegeneratingRoundScene } = get();
+      // A stage-specific read does not populate the gallery's current image.
+      // The server resolves the week and stage from the displayed scene ID.
+      const scene = [currentRoundSceneImage, eventSceneImage, resultSceneImage].find(
+        image => image?.round_number === roundNumber && (sceneId == null || image.scene_id === sceneId)
+      );
+      if (!gameId || !scene || isRegeneratingRoundScene) return;
+
+      const version = ++redrawVersion;
       const { playerImages, selectedImageIndex } = useImageStore.getState();
-
-      if (!gameId || !currentRoundSceneImage) {
-        console.error("[regenerateRoundSceneImage] Missing required data");
-        return;
-      }
-
       set({ isRegeneratingRoundScene: true, roundSceneRegenerateError: null });
 
       try {
-        const selectedImage = playerImages[selectedImageIndex] || playerImages[0];
-        const playerImageId = selectedImage?.image_id;
-
         const result = await api.images.regenerateRoundSceneImage({
           game_id: gameId,
-          round_number: roundNumber,
+          round_number: scene.round_number,
           story_text: storyText,
           character_settings: characterSettings,
           player_name: playerName,
           user_prompt: userPrompt,
-          current_scene_id: currentRoundSceneImage.scene_id,
-          player_image_id: playerImageId,
+          current_scene_id: scene.scene_id,
+          player_image_id: (playerImages[selectedImageIndex] || playerImages[0])?.image_id,
         });
+        if (version !== redrawVersion) return;
+        if (result.round_number !== scene.round_number || (result.stage && result.stage !== scene.stage) ||
+            (result.week != null && result.week !== scene.week)) {
+          throw new Error("插画与当前场景不符，请刷新后重试");
+        }
 
-        const timestamp = Date.now();
         const updatedScene: RoundSceneImage = {
+          ...scene,
           scene_id: result.scene_id,
-          week: result.week ?? currentRoundSceneImage.week ?? 0,
-          round_number: result.round_number,
-          stage: result.stage ?? currentRoundSceneImage.stage ?? 'result',
           image_url: result.image_url,
           scene_description: result.scene_description,
           referenced_images: [],
-          created_at: result.created_at || new Date(timestamp).toISOString(),
+          created_at: result.created_at || new Date().toISOString(),
         };
-
-        console.log("[regenerateRoundSceneImage] Success:", {
-          new_url: result.image_url,
-          old_url: currentRoundSceneImage.image_url,
-          created_at: updatedScene.created_at,
-        });
-
+        sceneReadVersion++;
         set((state) => ({
-          currentRoundSceneImage: updatedScene,
-          roundSceneImages: state.roundSceneImages.map(s =>
-            s.scene_id === currentRoundSceneImage.scene_id ? updatedScene : s
-          ),
-          eventSceneImage: updatedScene.stage === 'event' ? updatedScene : state.eventSceneImage,
-          resultSceneImage: updatedScene.stage === 'result' ? updatedScene : state.resultSceneImage,
+          currentRoundSceneImage: state.currentRoundSceneImage?.scene_id === scene.scene_id
+            ? updatedScene : state.currentRoundSceneImage,
+          roundSceneImages: state.roundSceneImages.map(s => s.scene_id === scene.scene_id ? updatedScene : s),
+          eventSceneImage: state.eventSceneImage?.scene_id === scene.scene_id ? updatedScene : state.eventSceneImage,
+          resultSceneImage: state.resultSceneImage?.scene_id === scene.scene_id ? updatedScene : state.resultSceneImage,
           isRegeneratingRoundScene: false,
         }));
       } catch (err) {
+        if (version !== redrawVersion) return;
         const errorMsg = err instanceof Error ? err.message : "场景插画重新生成失败";
-        console.error("[regenerateRoundSceneImage] Error:", errorMsg);
         set({ isRegeneratingRoundScene: false, roundSceneRegenerateError: errorMsg });
       }
     },
@@ -671,7 +677,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       }
     },
 
-    generateHistorySceneImage: async ({ gameId, week, round, storyText, characterSettings, playerName, enableSceneImage, stage = 'result' }) => {
+    generateHistorySceneImage: async ({ gameId, week, round, storyText, characterSettings, playerName, enableSceneImage, stage = 'result', storyDate, dayIndex }) => {
       const { playerImages, selectedImageIndex } = useImageStore.getState();
 
       if (!gameId || !storyText) {
@@ -697,6 +703,8 @@ export const useSceneImageStore = create<SceneImageState>()(
           player_image_id: playerImageId,
           stage,
           week,
+          story_date: storyDate,
+          day_index: dayIndex,
         });
 
         const newScene: RoundSceneImage = {
