@@ -13,14 +13,25 @@ class CastProvider(Protocol):
     """The optional scene methods required for multi-speaker narration."""
 
     def synthesize_scene(
-        self, context: Record, voice_id: str, speed: float, /,
+        self,
+        context: Record,
+        voice_id: str,
+        speed: float,
+        /,
         on_progress: Optional[ProgressCallback] = None,
-    ) -> GeneratedSpeech: ...
+    ) -> GeneratedSpeech:
+        """Synthesize a single speaker’s clip."""
 
     def assemble_scenes(
-        self, paths: list[str], context: Record, voice_id: str, speed: float, /,
+        self,
+        paths: list[str],
+        context: Record,
+        voice_id: str,
+        speed: float,
+        /,
         on_progress: Optional[ProgressCallback] = None,
-    ) -> GeneratedSpeech: ...
+    ) -> GeneratedSpeech:
+        """Join the clips of a paragraph in dialogue order."""
 
 
 def supports_cast(provider: object) -> TypeGuard[CastProvider]:
