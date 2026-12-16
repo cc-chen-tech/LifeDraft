@@ -3,6 +3,7 @@
 import { RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { GenerationFailureDetails, generationFailureSummary } from "./GenerationFailureDetails";
 import type { DailyGenerationCommandState } from "@/hooks/game/dailyGenerationCommand";
 import { formatDailyDate } from "@/lib/dailyTransition";
 
@@ -40,7 +41,7 @@ export function DailyTransitionLayer({
         <span className="h-px flex-1 bg-gradient-to-l from-transparent to-[var(--border-default)]" />
       </div>
 
-      {choiceText && (
+      {(choiceText || isFailed) && (
         <p className="mb-3 text-xs tracking-[0.16em] text-[var(--text-secondary)]">
           选择已保存
         </p>
@@ -67,14 +68,13 @@ export function DailyTransitionLayer({
         <div className="mt-9 flex flex-col items-center gap-4">
           <div role="alert" className="space-y-2">
             <p className="text-sm font-medium text-[var(--text-primary)]">
-              {generation.failure?.summary
-                || generation.failure?.message
-                || "故事生成未能完成"}
+              {generationFailureSummary(generation.failure)}
             </p>
             <p className="text-xs text-[var(--text-secondary)]">
-              下一日故事暂未生成，可以再次尝试。
+              重试只会生成下一日的故事，无需重新选择。
             </p>
           </div>
+          <GenerationFailureDetails failure={generation.failure} attempt={generation.attempt} />
           <Button variant="outline" size="sm" onClick={onRetry}>
             <RefreshCw className="mr-2 h-3.5 w-3.5" />
             再次生成

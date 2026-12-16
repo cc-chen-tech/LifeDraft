@@ -494,6 +494,17 @@ export function usePlayGame() {
           if (!isCurrentInitialization()) return;
           await generateEvent({ resume: true });
         } else if (recoveredView.phase === "failed") {
+          if (state.playerState?.timeline?.version === 2) {
+            const failure = resolveRecoveredGenerationFailure(state.playerState);
+            setDailyGenerationCommand({
+              ...INITIAL_DAILY_GENERATION_COMMAND,
+              status: "failed",
+              mode: "generate_missing",
+              operationId: failure?.operation_id ?? null,
+              attempt: failure?.attempts_used ?? null,
+              failure,
+            });
+          }
           if (recoveredView.story) {
             setStoryText(recoveredView.story);
           }

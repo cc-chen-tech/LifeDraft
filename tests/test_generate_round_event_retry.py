@@ -574,3 +574,42 @@ def test_required_cast_survives_a_rewrite_for_unlisted_titles():
         assert "必须逐个登场" in prompt and "老李、沈明堂" in prompt
         assert "姓氏" in prompt and "通话" in prompt
     assert options.generate_options_only.call_args.kwargs["story_description"] == repaired
+
+
+@pytest.mark.parametrize(
+    "issue, expected",
+    [
+        ("故事中使用了第一人称「我」，应使用第三人称", "改用间接引语"),
+        ("daily_story_heading_forbidden", "直接从人物动作开篇"),
+        ("时间一致性违规: 当前为春季(第0周)", "依据当天日期"),
+        ("故事生成未能完成", "从今天的第一个动作写起"),
+    ],
+)
+def test_daily_manual_retry_turns_saved_failures_into_bounded_guidance(issue, expected):
+    client = MagicMock()
+    client.call.return_value = "江蓝把租约铺开，周志强指着其中一行，等她看清才接着讲。" * 38
+    generator = StoryGenerator(client, quality_level=QualityLevel.EXPERT)
+    options = MagicMock()
+    options.generate_options_only.return_value = MagicMock(options=[MagicMock(text="核对条款")])
+    state = {
+        "player_name": "江蓝", "week": 0, "current_round": 0,
+        "timeline": {"version": 2, "day_index": 2, "day_number": 3, "current_date": "2026-08-15"},
+        "day_history": [{
+            "day_index": 1, "choice": "明早先找周志强当面谈条件，再应付姐姐",
+            "event_description": "姐姐约江蓝第二天去她家。", "effects_applied": {},
+        }],
+        "resume_view": {"phase": "generating", "previous_failure": {
+            "code": "RETRY_EXHAUSTED", "summary": "故事生成未能完成",
+            "detail": f"上次未保存。详情：{issue}。额外的未采纳草稿内容",
+        }},
+    }
+    generator.generate_round_event(
+        player_state=state, language="zh", round_number=0, round_context="",
+        character_settings={"name": "江蓝", "relationships": {"key_people": [{"name": "周志强"}]}},
+        option_generator=options,
+    )
+    prompt = client.call.call_args_list[0].kwargs["user_prompt"]
+    assert expected in prompt and "明早先找周志强当面谈条件" in prompt
+    assert "额外的未采纳草稿内容" not in prompt
+    assert "当前为春季(第0周)" not in prompt
+    assert client.call.call_count == 1

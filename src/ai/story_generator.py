@@ -147,6 +147,32 @@ def _consistency_findings(result: ConsistencyResult) -> list[ValidationFinding]:
     ]
 
 
+def _daily_retry_guidance(failure: Dict[str, Any], language: str) -> str:
+    """Select fixed instructions without copying rejected prose into the next request."""
+    detail = str(failure.get("detail") or "")[:600].lower()
+    zh = language == "zh"
+    hints = [
+        "紧接昨日已选行动，从今天的第一个动作写起。昨日选项的“明早”是今天早晨，"
+        "按原顺序写出行动及其结果。聚焦具体场景，交代地点转换，使用已有角色，保留必须出场的人物。"
+        "不复述旧场景，不把提议、计划或未选分支写成事实。"
+        if zh else
+        "Open on today's first action implementing the saved choice. Tomorrow morning in that "
+        "choice means this morning. Preserve the order of actions, show any change of location, "
+        "and use the established cast including required participants. Do not retell yesterday "
+        "or treat plans or unchosen alternatives as facts."
+    ]
+    if "第一人称" in detail or "first-person" in detail:
+        hints.append("对白可改用间接引语，旁白始终用第三人称。" if zh else
+                     "Use indirect speech and third-person narration.")
+    if "daily_story_heading_forbidden" in detail:
+        hints.append("直接从人物动作开篇，删除标题和日期行。" if zh else
+                     "Begin with an action, without a title or date heading.")
+    if any(word in detail for word in ("时间一致性", "季节", "日期", "season", "date_mismatch")):
+        hints.append("依据当天日期安排时间和天气，不根据游戏周数推断季节。" if zh else
+                     "Base the weather on the story date, never the elapsed game week.")
+    return "\n" + "\n".join(hints)
+
+
 class _EmptyStoryProviderOutput(ValueError):
     """A round-prose provider call returned no normalized text."""
 
@@ -898,6 +924,9 @@ class StoryGenerator:
                     f"Reason: {failure_summary}\n"
                     "Avoid the same issue without inventing replacement relationship characters."
                 )
+
+            if daily_mode and player_state.get("day_history"):
+                prompt += _daily_retry_guidance(previous_failure, language)
 
         # Step 1: Generate story text (with optional streaming)
         sys_prompt = get_system_prompt("story_novelist", language)
@@ -1707,12 +1736,39 @@ class StoryGenerator:
                         best_valid_story_text
                     ) == self._canonical_story_for_repeat_check(story_text):
                         best_valid_story_text = ""
+                    repeat_finding = ValidationFinding(
+                        code=GenerationFailureCode.REPEATED_CONTENT.value,
+                        severity=FindingSeverity.HARD,
+                        confidence=1.0,
+                        source="repetition",
+                        message=(
+                            "正文与已保存的故事重复，请从当前日期推进新事件。"
+                            if language == "zh"
+                            else "The story duplicates a saved scene. Advance today's events."
+                        ),
+                    )
+
+                    def _repeat_retry_available() -> bool:
+                        # A model fallback can spend more than one prose call
+                        # per candidate. Check both counters before announcing a retry.
+                        return provider_requests_used < max_story_requests and (
+                            generation_tracker is None
+                            or generation_tracker.prose_calls
+                            < generation_tracker.budget.prose_call_limit
+                        )
+
+                    if not _repeat_retry_available():
+                        last_findings = [repeat_finding]
+                        _log_findings(last_findings, "rejected")
+                        last_generation_error = ValueError("Round story repeats committed story")
+                        break
+                    _log_findings([repeat_finding], "retry")
                     logger.warning(
                         "Round story repeats committed story; requesting one rewrite"
                     )
                     if status_callback:
                         status_callback("retry")
-                    repeat_retry_prompt = attempt_prompt + (
+                    repeat_instruction = (
                         "\n\n【重复正文修正 - 必须重写】\n"
                         "上一版与已提交轮次重复。请围绕当前日期、未解决事项和玩家状态写出一个"
                         "不同的具体事件；不得复用先前场景、句式或选项。"
@@ -1722,6 +1778,10 @@ class StoryGenerator:
                         "grounded in the current date, unresolved threads, and player state; do not reuse "
                         "the earlier scene, phrasing, or options."
                     )
+                    repeat_retry_prompt = attempt_prompt
+                    if repeat_instruction not in (retry_hint or ""):
+                        retry_hint = (retry_hint or "") + repeat_instruction
+                        repeat_retry_prompt += repeat_instruction
                     story_text = _call_candidate_story(
                         language=language,
                         generation_tracker=generation_tracker,
@@ -1745,7 +1805,7 @@ class StoryGenerator:
                             repeat_retry_validation.issues + repeat_retry_shape_issues
                         )
                         raise ValueError(
-                            "Repeated-story retry failed validation: "
+                            "Story rewrite failed quick validation: "
                             + "; ".join(issues)
                         )
                     if repeat_retry_shape_issues:
@@ -1755,13 +1815,19 @@ class StoryGenerator:
                         )
                         if not self._soft_narrative_lengths:
                             raise ValueError(
-                                "Repeated-story retry failed validation: "
+                                "Story rewrite failed shape validation: "
                                 + "; ".join(repeat_retry_shape_issues)
                             )
                     if self._repeats_committed_story(story_text, committed_stories):
-                        raise ValueError(
+                        last_findings = [repeat_finding]
+                        may_retry = _repeat_retry_available()
+                        _log_findings(last_findings, "retry" if may_retry else "rejected")
+                        last_generation_error = ValueError(
                             "Round story repeats committed story after retry"
                         )
+                        if not may_retry:
+                            break
+                        raise last_generation_error
 
                 # The local continuity ledger is authoritative even in fast
                 # mode, where the optional AI judge has no call allowance.
@@ -1815,6 +1881,7 @@ class StoryGenerator:
                 if self._harness_enabled and self._validation_pipeline:
                     diagnostic_context = {
                         "diagnostic_attempt": provider_requests_used,
+                        "daily_mode": daily_mode,
                         "character_settings": character_settings,
                         "available_people": available_people_names,
                         "relationship_events": relationship_events,
@@ -2228,7 +2295,11 @@ class StoryGenerator:
             if safe_opening:
                 safe_opening = normalize_generated_story(safe_opening, language=language)
                 safe_result = _quick_validate_round_story(safe_opening)
-                if safe_result.passed and not _hard_shape_issues(safe_opening):
+                if (
+                    safe_result.passed
+                    and not _hard_shape_issues(safe_opening)
+                    and not self._repeats_committed_story(safe_opening, committed_stories)
+                ):
                     fallback_options = OptionGenerator.complete_new_event_options(
                         opening_choices,
                         story_description=safe_opening,

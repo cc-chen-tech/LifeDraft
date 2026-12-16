@@ -51,6 +51,14 @@ describe("sessionRecovery", () => {
     });
   });
 
+  it("does not turn raw saved transport errors into player-facing summaries", () => {
+    const failure = resolveRecoveredGenerationFailure({
+      ...basePlayerState,
+      resume_view: { phase: "failed", error: "provider secret", failure: { code: "PROVIDER_TIMEOUT" } },
+    });
+    expect(failure?.summary).toBe("故事生成未能完成");
+  });
+
   it("restores a saved result view without treating the advanced round as a new event", () => {
     const playerState: PlayerState = {
       ...basePlayerState,
