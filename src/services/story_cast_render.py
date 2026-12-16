@@ -2,11 +2,31 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Optional, Protocol, TypeGuard
 
 from src.services.story_cast import Record, fingerprint
 from src.services.story_dialogue import clips, resolve_unknown
 from src.services.story_tts_provider import GeneratedSpeech, ProgressCallback
+
+
+class CastProvider(Protocol):
+    """The optional scene methods required for multi-speaker narration."""
+
+    def synthesize_scene(
+        self, context: Record, voice_id: str, speed: float, /,
+        on_progress: Optional[ProgressCallback] = None,
+    ) -> GeneratedSpeech: ...
+
+    def assemble_scenes(
+        self, paths: list[str], context: Record, voice_id: str, speed: float, /,
+        on_progress: Optional[ProgressCallback] = None,
+    ) -> GeneratedSpeech: ...
+
+
+def supports_cast(provider: object) -> TypeGuard[CastProvider]:
+    return callable(getattr(provider, "assemble_scenes", None)) and callable(
+        getattr(provider, "synthesize_scene", None)
+    )
 
 
 def render_plan(context: Record, narrator: str, speed: float) -> tuple[list[list[Record]], str]:
@@ -27,7 +47,7 @@ def render_plan(context: Record, narrator: str, speed: float) -> tuple[list[list
 
 
 def render_scene(
-    provider: Any,
+    provider: CastProvider,
     context: Record,
     parts: list[Record],
     narrator: str,
@@ -37,7 +57,6 @@ def render_scene(
     if "".join(part["text"] for part in parts) != context["text"]:
         raise ValueError("Cast plan does not match the original paragraph")
     paths = []
-    audio: GeneratedSpeech
     for part in parts:
         if not part["text"].strip():
             continue
@@ -50,7 +69,6 @@ def render_scene(
         if not audio.storage_path or audio.playback_mode != "audio":
             raise RuntimeError("Missing dialogue audio")
         paths.append(audio.storage_path)
-    audio = provider.assemble_scenes(
+    return provider.assemble_scenes(
         paths, {**context, "cast_join": True}, narrator, speed, on_progress=commit
     )
-    return audio
