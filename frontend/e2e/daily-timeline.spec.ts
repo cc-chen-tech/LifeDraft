@@ -584,8 +584,21 @@ test('continue from home, retry the opening and settle once into the next day', 
     route.fulfill({ json: { user_id: 1, display_name: '体验用户', public_id: 'daily-qa' } }),
   );
   await stubHighQualityNarration(page);
-  await page.route(`**/api/images/**/${gameId}**`, (route) =>
+  // Home also restores the saved portrait. The query-based endpoints must
+  // belong to the same fixture user as the game and the auth check.
+  await page.route(`**/api/images/game/${gameId}*`, route =>
+    route.fulfill({ json: { images: [], total: 0 } }),
+  );
+  for (const path of ['jobs/latest', 'candidates', 'selection']) {
+    await page.route(`**/api/images/character/${path}?game_id=${gameId}`, route =>
+      route.fulfill({ json: null }),
+    );
+  }
+  await page.route(`**/api/images/scene*/${gameId}**`, (route) =>
     route.fulfill({ status: 404, contentType: 'application/json', body: '{}' }),
+  );
+  await page.route(`**/api/story-video/${gameId}`, route =>
+    route.fulfill({ json: { member: false, enabled: false } }),
   );
 
   await page.goto('/');
