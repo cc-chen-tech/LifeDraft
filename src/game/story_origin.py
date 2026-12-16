@@ -241,8 +241,17 @@ def dated_story_era(settings: Mapping[str, Any]) -> str:
         label = str(source.get("era_description") or source.get("era_name") or "")
     else:
         label = str(source or "")
-    if re.search(r"穿越|时空旅行|time travel", label, re.IGNORECASE):
-        return ""
+    # A time traveller's origin can appear before the destination. Only
+    # infer a year from the label when the label describes one time period.
+    travel = re.search(r"穿越|时空旅行|time travel", label, re.IGNORECASE)
+    if travel:
+        target = re.sub(
+            r"^(?:回到|来到|回|到|至|to\s+)", "", label[travel.end():].lstrip(), flags=re.I
+        ).lstrip()
+        if re.match(r"(?:现代|当代|modern|present day)", target, re.I):
+            return "modern"
+        if re.match(r"(?:古代|[唐宋元明清汉秦周晋隋][代朝]|ancient|medieval)", target, re.I):
+            return "ancient"
 
     start = origin.get("start_date") if isinstance(origin, Mapping) else settings.get("start_date")
     try:
@@ -252,6 +261,8 @@ def dated_story_era(settings: Mapping[str, Any]) -> str:
         if re.fullmatch(r"[0-9]{1,4}", raw):
             year = int(raw)
         else:
+            if travel:
+                return ""
             match = re.match(r"\s*(?:公元\s*)?([0-9]{3,4})\s*(?:年|$)", label)
             if not match:
                 return ""

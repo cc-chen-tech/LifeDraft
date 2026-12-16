@@ -114,3 +114,18 @@ def test_explicit_cyberpunk_remains_distinct():
     assert context["era_type"] == "cyberpunk"
     assert validate_era_consistency("她调试神经接口。", context)[0]
     assert not validate_era_consistency("她走进夜之城。", context)[0]
+
+
+@pytest.mark.parametrize("label, year, expected", [
+    ("唐朝书生穿越到现代", 2026, "modern"),
+    ("现代学生穿越回唐朝", 742, "ancient"),
+    ("唐朝书生穿越到现代", None, "modern"),
+    ("从现代穿越回到唐代", None, "ancient"),
+])
+def test_time_travel_uses_the_scene_not_the_departure(label, year, expected):
+    settings = {"era": {"era_description": label, "year": year}}
+    context = QuickValidator.extract_era_context(settings)
+    assert context["era_type"] == expected
+    assert validate_era_consistency(PHONE, context)[0] == (expected == "modern")
+    prompt = _build_era_anachronism_constraints(settings, "zh")
+    assert ("手机" in prompt) == (expected == "ancient")
