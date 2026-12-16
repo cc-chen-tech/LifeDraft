@@ -1704,6 +1704,28 @@ describe('useCharacterCreation', () => {
       expect(gameSpy.spies.updateCharacterSetting).toHaveBeenCalledWith('era', newContent);
     });
 
+    it('keeps edits to different settings independent and waits for both before allowing play', async () => {
+      useGameStore.setState({ gameId: 10, playerName: '林见微', characterSettings: { story_origin: testOrigin } } as never);
+      let finishFamily!: (response: Response) => void;
+      const family = { family_background: '旧家庭' };
+      const traits = { traits: ['谨慎'] };
+      (global.fetch as jest.Mock)
+        .mockImplementationOnce(() => new Promise<Response>(resolve => { finishFamily = resolve; }))
+        .mockResolvedValueOnce(jsonResponse(traits));
+      const { result } = renderHook(() => useCharacterCreation());
+      let edit!: Promise<void>;
+      act(() => { edit = result.current.regenerateSetting('family', '家庭'); });
+      await act(async () => { await result.current.regenerateSetting('traits', '性格'); });
+      expect(gameSpy.spies.updateCharacterSetting).toHaveBeenCalledWith('traits', traits);
+      expect(result.current.isGenerating).toBe(true);
+      await act(async () => {
+        finishFamily(jsonResponse(family));
+        await edit;
+      });
+      expect(gameSpy.spies.updateCharacterSetting).toHaveBeenCalledWith('family', family);
+      expect(result.current.isGenerating).toBe(false);
+    });
+
     it.each(['relationships', 'family'])('ignores a late %s edit after switching games', async (field) => {
       useGameStore.setState({ gameId: 10, playerName: '林见微', characterSettings: { story_origin: testOrigin } } as never);
       let release!: (response: Response) => void;

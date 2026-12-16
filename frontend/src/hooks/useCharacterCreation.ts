@@ -283,6 +283,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
   const activeGenerationRef = useRef<AbortController | null>(null);
   const activeGenerationPromiseRef = useRef<Promise<Record<string, unknown>> | null>(null);
   const generationRunIdRef = useRef(0);
+  const settingEditsRef = useRef(new Map<string, symbol>());
   const isMountedRef = useRef(true);
   const backgroundRunRef = useRef(0);
   const [isSavingStep, setIsSavingStep] = useState(false);
@@ -321,8 +322,10 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
 
   useEffect(() => {
     isMountedRef.current = true;
+    const settingEdits = settingEditsRef.current;
     return () => {
       isMountedRef.current = false;
+      settingEdits.clear();
       generationRunIdRef.current += 1;
       backgroundRunRef.current += 1;
       activeGenerationRef.current?.abort();
@@ -505,6 +508,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
 
   const cancelStepGeneration = useCallback(() => {
     generationRunIdRef.current += 1;
+    settingEditsRef.current.clear();
     activeGenerationRef.current?.abort();
     activeGenerationRef.current = null;
     activeGenerationPromiseRef.current = null;
@@ -803,10 +807,14 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       throw new Error("输入内容超过允许长度，请缩短后重试");
     }
 
-    const runId = ++generationRunIdRef.current;
+    // Each feedback card can be submitted independently. Only a newer
+    // edit of the same setting supersedes an in-flight edit.
+    const edits = settingEditsRef.current;
+    const edit = Symbol(stepKey);
+    edits.set(stepKey, edit);
     const stillCurrent = () => {
       const current = useGameStore.getState();
-      return isMountedRef.current && runId === generationRunIdRef.current &&
+      return isMountedRef.current && edits.get(stepKey) === edit &&
         current.gameId === gameId && current.playerName === playerName &&
         current.lifeVision === lifeVision &&
         current.characterSettings.story_origin?.revision === characterSettings.story_origin?.revision;
@@ -890,7 +898,10 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       }
       throw err;
     } finally {
-      if (isMountedRef.current && runId === generationRunIdRef.current) setIsGenerating(false);
+      if (edits.get(stepKey) === edit) {
+        edits.delete(stepKey);
+        if (isMountedRef.current && edits.size === 0) setIsGenerating(false);
+      }
     }
   }, [gameId, playerName, lifeVision, characterSettings, language, updateCharacterSetting, hasBasicInfo]);
 
