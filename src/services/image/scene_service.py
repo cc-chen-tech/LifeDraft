@@ -761,10 +761,21 @@ class SceneImageService:
 
             old_file = None
             if current_illustration is not None:
-                old_file = (str(current_illustration.storage_path), str(current_illustration.storage_type or "local"))
-                if selected.update({"is_active": False}) != 1:
-                    raise ValueError("开场插画已变更，请刷新后重试")
-            elif active.first() is not None:
+                old_file = (
+                    str(current_illustration.storage_path),
+                    str(current_illustration.storage_type or "local"),
+                )
+                superseded = selected.update({"is_active": False}) != 1
+            else:
+                superseded = active.first() is not None
+            if superseded:
+                # A concurrent replacement won while the provider was rendering.
+                # Only remove this attempt's unpublished, uniquely named file.
+                if old_file != (storage_path, storage_type):
+                    try:
+                        self.storage_service.delete_image(storage_path, storage_type)
+                    except Exception:
+                        logger.warning("Could not clean up superseded opening image", exc_info=True)
                 raise ValueError("开场插画已变更，请刷新后重试")
             self.db.add(image_model)
             self.db.commit()

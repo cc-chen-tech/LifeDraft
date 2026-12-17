@@ -250,3 +250,36 @@ def test_stale_opening_redraw_does_not_read_or_replace_another_image(db_session)
     read.assert_not_called()
     assert client.edit_calls == [] and storage.saved == [] and storage.deleted == []
     assert current.is_active and unrelated.is_active
+
+
+def test_superseded_opening_redraw_discards_only_its_unpublished_file(db_session, monkeypatch):
+    from src.services.image import ImageServiceError
+
+    game = _game(db_session)
+    current = _old_opening(game.game_id)
+    db_session.add(current)
+    db_session.commit()
+    client = _RecordingImageClient()
+    storage = _RecordingStorage()
+    save = storage.save_image
+
+    def supersede(**kwargs):
+        current.is_active = False
+        winner = _old_opening(game.game_id)
+        winner.storage_path = "winner.png"
+        db_session.add(winner)
+        db_session.commit()
+        return save(**kwargs)
+
+    monkeypatch.setattr(storage, "save_image", supersede)
+    service = SceneImageService(db_session, image_client=client, storage_service=storage)
+    with pytest.raises(ImageServiceError, match="已变更"):
+        service.regenerate_opening_illustration(
+            game_id=game.game_id, story_text="清晨。", character_settings={},
+            player_name="林岚", player_image_id=None, user_prompt="调亮",
+            current_illustration_id=current.image_id, get_image_data_func=lambda _: b"old",
+        )
+
+    assert storage.deleted == [f"generated/{game.game_id}/opening.png"]
+    active = db_session.query(Image).filter_by(game_id=game.game_id, is_active=True).one()
+    assert active.storage_path == "winner.png"

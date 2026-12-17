@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from config.prompts._helpers import scene_redraw_prompt
+from config.prompts._helpers import scene_era_label, scene_redraw_prompt
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError,
@@ -328,6 +328,10 @@ class ImageService:
             combined_prompt = scene_redraw_prompt(
                 scene_desc, user_prompt, story_date, has_scene_reference=bool(reference_url)
             )
+            if not reference_url and not story_date:
+                era = scene_era_label(db_character_settings or character_settings)
+                if era:
+                    combined_prompt += f"\n时代背景：{era[:80]}"
             if not reference_url and player_image_id:
                 reference_url, img_id = self._get_player_image_base64(game_id, player_image_id)
                 if reference_url and img_id:
