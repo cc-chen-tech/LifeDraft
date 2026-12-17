@@ -102,6 +102,15 @@ def validate_no_meta_narration(story_text: str, context: dict) -> Tuple[bool, st
     for pattern in meta_patterns:
         matches = re.finditer(pattern, story_text)
         for match in matches:
+            # A character can offer to write a letter. Exempt only that verb
+            # at the start of a closed line of dialogue, never the whole quote.
+            if (
+                match.group().endswith("写")
+                and re.search(r"[\u3400-\u9fff](?:说|道)[：:]“$", story_text[max(0, match.start() - 4):match.start()])
+                and re.match(r"(?:一?封)?(?:信|家书|荐书|推荐信)(?=[，。！？、])[^“”\n]*”",
+                             story_text[match.end():match.end() + 256])
+            ):
+                continue
             start = max(0, match.start() - 20)
             end = min(len(story_text), match.end() + 20)
             violations.append(story_text[start:end])

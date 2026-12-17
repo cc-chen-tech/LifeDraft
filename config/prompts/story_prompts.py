@@ -1247,7 +1247,8 @@ def build_daily_story_mode_constraint(
     if not isinstance(timeline, dict) or timeline.get("version") != 2:
         return ""
 
-    prior = (player_state.get("day_history") or [])[-1:]
+    day_index = int(timeline.get("day_index") or 0)
+    prior = (player_state.get("day_history") or [])[-1:] if day_index > 0 else []
     prior_context = ""
     if prior and isinstance(prior[0], dict):
         if language == "zh":
@@ -1267,7 +1268,6 @@ def build_daily_story_mode_constraint(
                 "Show the chosen action today. If the scene ended with a question, show today's response."
             )
 
-    day_index = int(timeline.get("day_index") or 0)
     protagonist = resolve_protagonist_name(player_state, character_settings, None)
     life_vision = str(
         player_state.get("life_vision")
@@ -1281,7 +1281,14 @@ def build_daily_story_mode_constraint(
 
     if language == "zh":
         first_day = ""
+        narration = "用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。"
+        continuity = "，必须承接昨日选择和实际结算"
         if day_index == 0:
+            narration = (
+                "旁白用第三人称，从主角今天的处境写起，呈现眼前的行动和对话。"
+                "始终留在场景中，不向读者介绍故事或解释写作过程。"
+            )
+            continuity = ""
             first_day = f"""
 
 【首日人物开场】
@@ -1297,11 +1304,18 @@ def build_daily_story_mode_constraint(
 今天是 {timeline.get('current_date')}（第{timeline.get('day_number')}天）。日期由界面统一展示，正文不得添加日期、周数、轮次或章节标题。
 {prior_context}
 人物档案只提供开局背景，计划、伏笔和可能的后果不能作为已发生的往事。亲属称呼以说话人的辈分和父系、母系为准。
-用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。对白、书信和内心独白原文用成对引号。
-生成今天的完整故事，必须承接昨日选择和实际结算；故事结尾只形成今天唯一的决策点，选项用于决定明天的承接。{first_day}"""
+{narration}对白、书信和内心独白原文用成对引号。
+生成今天的完整故事{continuity}。故事结尾只形成今天唯一的决策点，选项用于决定明天的承接。{first_day}"""
 
     first_day_en = ""
+    narration = "Narrate the chosen action in third person."
+    continuity = ", carrying forward the previous choice and applied effects"
     if day_index == 0:
+        narration = (
+            "Use third-person narration. Open with the protagonist's actions and dialogue in today's scene. "
+            "Stay in the scene. Do not address the reader or explain how the story is being written."
+        )
+        continuity = ""
         first_day_en = f"""
 
 [First-Day Character Opening]
@@ -1317,8 +1331,8 @@ def build_daily_story_mode_constraint(
 Today is {timeline.get('current_date')} (day {timeline.get('day_number')}). The interface displays the date; do not add date, week, round, or chapter headings to the prose.
 {prior_context}
 Profiles describe the starting situation. Plans, foreshadowing and possible consequences are not past events. Use kinship terms from the speaker's perspective.
-Narrate the chosen action in third person. Put direct speech, letters and first-person thoughts in paired quotation marks.
-Write today's complete story, carrying forward the previous choice and applied effects. End at one decision point whose options determine tomorrow's continuation.{first_day_en}"""
+{narration} Put direct speech, letters and first-person thoughts in paired quotation marks.
+Write today's complete story{continuity}. End at one decision point whose options determine tomorrow's continuation.{first_day_en}"""
 
 
 def get_options_only_prompt(

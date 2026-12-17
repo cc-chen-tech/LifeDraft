@@ -551,3 +551,81 @@ def test_scheduled_story_uses_same_acceptance_on_first_and_later_days(day, story
     assert event.event_description == story
     assert client.call.call_count == 1
     assert len(event.options) == 3
+
+
+@pytest.mark.parametrize(
+    ("bad_line", "code"),
+    [
+        ("这个故事才刚刚开始。", "no_meta_narration"),
+        ("我站在书店门前。", "FIRST_PERSON_NARRATION"),
+        ("# 序章\n\n", "daily_story_heading_forbidden"),
+    ],
+)
+@pytest.mark.parametrize("recovers", [True, False])
+def test_first_day_restarts_once_after_failed_local_repair(
+    monkeypatch, caplog, bad_line, code, recovers
+):
+    """Don't spend a judge on locally invalid prose or send it to the player."""
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    caplog.set_level("INFO", logger="diagnostic")
+    prompts = []
+    judgments = []
+    streamed = []
+
+    def provider(**kwargs):
+        if kwargs["system_prompt"].startswith(STORY_NOVELIST_ZH):
+            prompts.append(kwargs["user_prompt"])
+            if len(prompts) == 3 and recovers:
+                return STYLE_VARIANT_STORY
+            return bad_line + "丢弃稿的独有标记。" + STYLE_VARIANT_STORY
+        judgments.append(kwargs["user_prompt"])
+        return '{"issues": [], "should_retry": false}'
+
+    client = MagicMock()
+    client.call.side_effect = provider
+    options = MagicMock()
+    options.generate_options_only.return_value = GameEvent(
+        event_description=STYLE_VARIANT_STORY,
+        options=[EventOption(text="继续", effects={}) for _ in range(3)],
+    )
+    options.validate_options_consistency.return_value = []
+    event = StoryGenerator(client, quality_level=QualityLevel.MASTER).generate_round_event(
+        player_state=_first_day_state(), character_settings={"name": "林岚"},
+        language="zh", round_number=0, round_context="", option_generator=options,
+        world_model=MagicMock(continuity_ledger=None), stream_callback=streamed.append,
+    )
+    assert len(prompts) == 3
+    assert "丢弃稿的独有标记" in prompts[1]
+    assert "丢弃稿的独有标记" not in prompts[2]
+    assert "重新开场" in prompts[2]
+    if code == "no_meta_narration":
+        assert "跳脱叙事" in prompts[1]
+    assert len(judgments) == int(recovers)
+    assert options.generate_options_only.call_count == int(recovers)
+    assert streamed == [event.event_description]
+    assert "丢弃稿的独有标记" not in event.event_description
+    if recovers:
+        assert event.event_description == STYLE_VARIANT_STORY
+        assert event.delivery_notice is None
+    else:
+        assert event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
+    diagnostics = [r.event_data for r in caplog.records if hasattr(r, "event_data")]
+    assert any(
+        d.get("phase") == "quick" and d.get("outcome") == "rejected"
+        and code in d.get("finding_codes", []) for d in diagnostics
+    )
+    assert "丢弃稿的独有标记" not in str(diagnostics)
+
+
+def test_first_day_fast_never_exceeds_two_prose_calls_on_meta(monkeypatch):
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    client = MagicMock()
+    client.call.return_value = "这个故事才刚刚开始。" + STYLE_VARIANT_STORY
+    event = StoryGenerator(client, quality_level=QualityLevel.FAST).generate_round_event(
+        player_state=_first_day_state(), character_settings={"name": "林岚"},
+        language="zh", round_number=0, round_context="", option_generator=MagicMock(),
+    )
+    assert client.call.call_count == 2
+    assert event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
