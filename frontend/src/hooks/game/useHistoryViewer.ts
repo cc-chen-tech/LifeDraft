@@ -59,14 +59,10 @@ export function useHistoryViewer({
 }: UseHistoryViewerParams) {
   // History state
   const [showHistory, setShowHistory] = useState(false);
-  const [historyRoundIndex, setHistoryRoundIndex] = useState<number | null>(null);
-  // ★ 独立的历史显示文本，不受 SSE 回调影响
-  const [historyDisplayText, setHistoryDisplayText] = useState<string | null>(null);
-  // ★ 历史场景图片状态
-  const [historySceneImage, setHistorySceneImage] = useState<SceneImageInfo | null>(null);
-  const [isLoadingHistoryImage, setIsLoadingHistoryImage] = useState(false);
-  const [isGeneratingHistoryImage, setIsGeneratingHistoryImage] = useState(false);
-  const [isRegeneratingHistoryImage, setIsRegeneratingHistoryImage] = useState(false);
+  const [selection, setSelection] = useState<{ gameId: number | null; index: number; text: string } | null>(null);
+  if (selection && selection.gameId !== gameId) setSelection(null);
+  const historyRoundIndex = selection?.index ?? null;
+  const historyDisplayText = selection?.text ?? null;
 
   // Get round history from player state
   const roundHistory = useMemo(
@@ -116,14 +112,11 @@ export function useHistoryViewer({
     const continuation = round.story_continuation || '';
     const fullStory = eventDesc + (continuation ? '\n\n--- 选择后的故事发展 ---\n\n' + continuation : '');
 
-    setHistoryRoundIndex(index);
-    setHistoryDisplayText(fullStory || '(此轮次暂无故事内容)');
+    setSelection({ gameId, index, text: fullStory || '(此轮次暂无故事内容)' });
     setOptions([]);  // No options in history mode
     // ★ 不再改变 phase，让 SSE 继续正常工作
 
     // ★ 加载历史场景图片
-    setIsLoadingHistoryImage(true);
-    setHistorySceneImage(null);
     setStoreHistorySceneImage?.(null);
     
     try {
@@ -133,13 +126,14 @@ export function useHistoryViewer({
           scene_id: round.scene_image.scene_id,
           week: round.week,
           round_number: round.round,
+          day_index: round.day_index,
+          story_date: round.story_date,
           stage: round.scene_image.stage || "result",
           image_url: round.scene_image.image_url,
           scene_description: round.scene_image.scene_description,
           referenced_images: [],
           created_at: round.scene_image.created_at || "",
         };
-        setHistorySceneImage(round.scene_image);
         setStoreHistorySceneImage?.(sceneImage);
       } else if (fetchHistorySceneImage && gameId) {
         // 从 API 获取
@@ -147,8 +141,6 @@ export function useHistoryViewer({
       }
     } catch (err) {
       console.error('[history] Failed to load scene image:', err);
-    } finally {
-      setIsLoadingHistoryImage(false);
     }
 
     console.log(`[history] Viewing round ${index}: week=${round.week}, round=${round.round}`);
@@ -157,14 +149,9 @@ export function useHistoryViewer({
   // Return to current round
   const handleBackToCurrent = useCallback(() => {
     // Clear history state
-    setHistoryRoundIndex(null);
-    setHistoryDisplayText(null);
+    setSelection(null);
     // ★ 清除历史图片状态
-    setHistorySceneImage(null);
     setStoreHistorySceneImage?.(null);
-    setIsLoadingHistoryImage(false);
-    setIsGeneratingHistoryImage(false);
-    setIsRegeneratingHistoryImage(false);
 
     // ★ 恢复当前事件的选项（如果已完成生成）
     if (currentEvent?.options?.length) {
@@ -178,7 +165,6 @@ export function useHistoryViewer({
   const handleGenerateHistoryImage = useCallback(async (week: number, round: number, text: string) => {
     if (!generateHistorySceneImage) return;
     
-    setIsGeneratingHistoryImage(true);
     try {
       // Migrated entries retain their original scene coordinates. Only the
       // selected day itself can supply the historical date and day index.
@@ -193,16 +179,10 @@ export function useHistoryViewer({
       } else {
         await generateHistorySceneImage(week, round, text);
       }
-      // 生成成功后重新获取图片
-      if (fetchHistorySceneImage) {
-        await fetchHistorySceneImage(week, round);
-      }
     } catch (err) {
       console.error('[history] Failed to generate scene image:', err);
-    } finally {
-      setIsGeneratingHistoryImage(false);
     }
-  }, [generateHistorySceneImage, fetchHistorySceneImage, historyRoundIndex, roundHistory, playerState]);
+  }, [generateHistorySceneImage, historyRoundIndex, roundHistory, playerState]);
 
   // ★ 重新生成历史轮次场景图片
   const handleRegenerateHistoryImage = useCallback(async (
@@ -214,19 +194,12 @@ export function useHistoryViewer({
   ) => {
     if (!regenerateHistorySceneImage) return;
     
-    setIsRegeneratingHistoryImage(true);
     try {
       await regenerateHistorySceneImage(week, round, text, userPrompt, sceneId);
-      // 重新生成成功后重新获取图片
-      if (fetchHistorySceneImage) {
-        await fetchHistorySceneImage(week, round);
-      }
     } catch (err) {
       console.error('[history] Failed to regenerate scene image:', err);
-    } finally {
-      setIsRegeneratingHistoryImage(false);
     }
-  }, [regenerateHistorySceneImage, fetchHistorySceneImage]);
+  }, [regenerateHistorySceneImage]);
 
   // 获取当前历史轮次的信息
   const currentHistoryRound = historyRoundIndex !== null ? roundHistory[historyRoundIndex] : null;
@@ -255,11 +228,6 @@ export function useHistoryViewer({
     isViewingHistory,
     historyDisplayText,  // ★ 暴露给外部使用
     displayText,  // ★ 实际显示的文本
-    // ★ 历史场景图片状态
-    historySceneImage,
-    isLoadingHistoryImage,
-    isGeneratingHistoryImage,
-    isRegeneratingHistoryImage,
     currentHistoryRound,
     historyChapterNumber,
     historyChapterCount,

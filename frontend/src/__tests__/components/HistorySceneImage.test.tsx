@@ -33,6 +33,7 @@ describe("HistorySceneImage", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    useSceneImageStore.setState({ historySceneError: null });
     useGameStore.setState({ enableSceneImage: true });
   });
 
@@ -228,28 +229,60 @@ describe("HistorySceneImage", () => {
       scene_id: 2,
     };
 
-    it("shows error UI when image fails to load", () => {
-      render(<HistorySceneImage {...baseProps} sceneImage={sceneImage} />);
-
-      const img = document.querySelector("img");
-      fireEvent.error(img!);
-
-      expect(screen.getByText("图片加载失败")).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: '重新加载' })).toHaveAttribute(
-        'data-size',
-        'touch',
-      );
+    it("retries only the failed image once, then accepts an explicit reload without clearing other scenes", () => {
+      const clear = jest.spyOn(useGameStore.getState(), 'clearImageCache');
+      try {
+        render(<HistorySceneImage {...baseProps} sceneImage={sceneImage} />);
+        const first = screen.getByRole("img");
+        fireEvent.error(first);
+        const automatic = screen.getByRole("img");
+        expect(automatic).not.toBe(first);
+        expect(screen.queryByText("图片加载失败")).not.toBeInTheDocument();
+        fireEvent.error(automatic);
+        expect(screen.getByRole("img")).toBe(automatic);
+        const reload = screen.getByRole("button", { name: "重新加载" });
+        expect(reload).toHaveAttribute("data-size", "touch");
+        fireEvent.click(reload);
+        const retried = screen.getByRole("img");
+        expect(retried).not.toBe(automatic);
+        fireEvent.load(retried);
+        expect(screen.queryByText("图片加载失败")).not.toBeInTheDocument();
+        expect(retried.parentElement).toHaveAttribute("data-reader-image", "ready");
+        expect(clear).not.toHaveBeenCalled();
+        expect(baseProps.onGenerate).not.toHaveBeenCalled();
+      } finally {
+        clear.mockRestore();
+      }
     });
 
-    it("clears image cache on first error", () => {
-      const spy = jest.spyOn(useGameStore.getState(), 'clearImageCache');
-      render(<HistorySceneImage {...baseProps} sceneImage={sceneImage} />);
+    it("retries a failed history lookup without proposing another generation until a real 404", async () => {
+      const originalFetch = global.fetch;
+      const store = useSceneImageStore.getState();
+      global.fetch = jest.fn()
+        .mockResolvedValueOnce(jsonResponse({ detail: "服务忙" }, 503))
+        .mockResolvedValueOnce(jsonResponse({ detail: "Not found" }, 404));
+      try {
+        await store.fetchHistorySceneImage(9, 0, 0);
+        render(<HistorySceneImage {...baseProps} gameId={9} />);
+        expect(screen.queryByText("生成场景插画")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "重新获取插画" }));
+        expect(await screen.findByText("生成场景插画")).toBeVisible();
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+        expect(baseProps.onGenerate).not.toHaveBeenCalled();
+      } finally {
+        global.fetch = originalFetch;
+      }
+    });
 
-      const img = document.querySelector("img");
-      fireEvent.error(img!);
-
-      expect(spy).toHaveBeenCalled();
-      spy.mockRestore();
+    it("shows a failed generation only on its own chapter and lets the user try again", () => {
+      useSceneImageStore.setState({ historySceneError: {
+        gameId: 8, week: 0, round: 0, kind: "generate", message: "生成超时，请重试",
+      } });
+      const view = render(<HistorySceneImage {...baseProps} gameId={8} />);
+      expect(screen.getByRole("status")).toHaveTextContent("生成超时，请重试");
+      expect(screen.getByRole("button", { name: "生成场景插画" })).toBeEnabled();
+      view.rerender(<HistorySceneImage {...baseProps} gameId={9} />);
+      expect(screen.queryByText("生成超时，请重试")).toBeNull();
     });
   });
 
@@ -259,6 +292,36 @@ describe("HistorySceneImage", () => {
       scene_description: "Scene for regenerate",
       scene_id: 3,
     };
+
+    it("keeps the draft and image after failed redraw until a replacement arrives", async () => {
+      const props = { ...baseProps, gameId: 8, sceneImage, dayIndex: 8, week: 3 };
+      const view = render(<HistorySceneImage {...props} />);
+      expect(screen.getByText("第 9 天")).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: "修改图片" }));
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "只调整光线" } });
+      await act(async () => { fireEvent.click(screen.getByText("确认生成")); });
+      view.rerender(<HistorySceneImage {...props} isRegenerating />);
+      expect(screen.getByRole("button", { name: "正在重绘" })).toBeDisabled();
+      act(() => useSceneImageStore.setState({ historySceneError: {
+        gameId: 8, week: 3, round: 0, message: "重绘失败，请稍后重试", kind: "regenerate",
+      } }));
+      view.rerender(<HistorySceneImage {...props} />);
+      expect(screen.getByRole("alert")).toHaveTextContent("重绘失败");
+      expect(screen.getByRole("textbox")).toHaveValue("只调整光线");
+      expect(screen.getByRole("img")).toHaveAttribute("src", sceneImage.image_url);
+      view.rerender(<HistorySceneImage {...props} sceneImage={{...sceneImage, image_url: "/new.jpg"}} />);
+      expect(screen.queryByRole("textbox")).toBeNull();
+      expect(screen.getByRole("img")).toHaveAttribute("src", "/new.jpg");
+    });
+
+    it("does not carry an edit draft into a different chapter", () => {
+      const view = render(<HistorySceneImage {...baseProps} sceneImage={sceneImage} />);
+      fireEvent.click(screen.getByText("修改图片"));
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "换衣服" } });
+      view.rerender(<HistorySceneImage {...baseProps} sceneImage={sceneImage} round={1} />);
+      expect(screen.queryByRole("textbox")).toBeNull();
+    });
 
     it("shows modify button when onRegenerate is provided", () => {
       render(

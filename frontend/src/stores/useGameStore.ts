@@ -659,8 +659,8 @@ export const useGameStore = create<GameState>()(
     },
 
     setHistorySceneImage: (image) => {
+      // The scene store may prefer a newer redraw over the embedded file.
       useSceneImageStore.getState().setHistorySceneImage(image);
-      set({ historySceneImage: image });
     },
   })
 );

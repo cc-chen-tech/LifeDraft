@@ -41,7 +41,7 @@ from src.database.models import Image as ImageModel
 from src.database.models import PortraitImageGenerationJob, User
 from src.services.image_service import (ImageContentError,
                                         ImageProviderServiceError, ImageService,
-                                        ImageServiceError)
+                                        ImageServiceError, SceneRedrawConflict)
 from src.services.image_storage import ImageStorageError, ImageStorageService
 from src.services.portrait_image_jobs import (PortraitImageJobService,
                                               schedule_portrait_image_job)
@@ -1594,6 +1594,8 @@ async def regenerate_round_scene_image(
     except ImageContentError as e:
         logger.warning(f"Content inspection failed: {e}")
         raise HTTPException(status_code=400, detail=f"内容审核未通过: {e}")
+    except SceneRedrawConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Image service error: {e}")
         raise HTTPException(status_code=500, detail=str(e))

@@ -233,3 +233,69 @@ def test_repeated_redraw_does_not_reselect_a_scene_from_the_story_prefix(tmp_pat
         client.analyze_story_for_illustration.assert_not_called()
         assert client.generate_image.call_count == int(not with_file)
         assert client.edit_image.call_count == 1 + int(with_file)
+
+
+@pytest.mark.parametrize("outcome", ["superseded", "commit_failed", "commit_ack_lost"])
+def test_redraw_removes_only_unpublished_files(tmp_path: Path, monkeypatch, outcome):
+    from unittest.mock import Mock
+
+    from src.services.image_service import ImageService, ImageServiceError, SceneRedrawConflict
+
+    with _session() as session:
+        game = _game(session)
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
+        original = storage.get_full_path("original.png")
+        original.write_bytes(b"original")
+        scene = SceneImage(
+            game_id=game.game_id, week=0, round_number=2, stage="event",
+            story_date="2026-08-15", day_index=2, scene_description="江蓝在老街。",
+            final_prompt="旧要求", storage_path="original.png", storage_type="local",
+        )
+        session.add(scene)
+        session.commit()
+        request = dict(
+            game_id=game.game_id, round_number=2, current_scene_id=scene.scene_id,
+            story_text=scene.scene_description, character_settings={}, player_name="江蓝",
+        )
+        client = Mock()
+        client.edit_image.return_value = [(b"late", "url")]
+        if outcome == "superseded":
+            def finish_competing_redraw(**kwargs):
+                # Complete a second request while the first is still rendering.
+                with Session(session.get_bind()) as other:
+                    winner = Mock()
+                    winner.edit_image.return_value = [(b"winner", "url")]
+                    competing = ImageService(other, image_client=winner, storage_service=storage)
+                    competing.regenerate_round_scene_image(**request, user_prompt="换成红色")
+                return [(b"late", "url")]
+
+            client.edit_image.side_effect = finish_competing_redraw
+            expected_error = "已变更"
+        else:
+            commit = session.commit
+
+            def fail_commit():
+                if outcome == "commit_ack_lost":
+                    commit()
+                raise RuntimeError("commit failed")
+
+            monkeypatch.setattr(session, "commit", fail_commit)
+            expected_error = "commit failed"
+
+        service = ImageService(session, image_client=client, storage_service=storage)
+        failure = SceneRedrawConflict if outcome == "superseded" else ImageServiceError
+        with pytest.raises(failure, match=expected_error):
+            service.regenerate_round_scene_image(**request, user_prompt="换成蓝色")
+
+        session.expire_all()
+        saved = session.query(SceneImage).one()
+        expected_data, expected_prompt = {
+            "superseded": (b"winner", "换成红色"),
+            "commit_failed": (b"original", "旧要求"),
+            "commit_ack_lost": (b"late", "换成蓝色"),
+        }[outcome]
+        assert expected_prompt in saved.final_prompt
+        assert storage.get_image_data(saved.storage_path, "local") == expected_data
+        if outcome != "commit_ack_lost":
+            remaining = [p for p in tmp_path.rglob("*") if p.is_file()]
+            assert remaining == [storage.get_full_path(saved.storage_path)]

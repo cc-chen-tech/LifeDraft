@@ -53,6 +53,10 @@ def shutdown_image_thread_pool(wait: bool = True) -> None:
         _image_thread_pool = None
 
 
+class SceneRedrawConflict(ImageServiceError):
+    """Another redraw already replaced the image that this request edited."""
+
+
 class ImageService:
     """图像生成调度服务
 
@@ -277,13 +281,17 @@ class ImageService:
         logger.debug(f"User prompt: {user_prompt[:100]}...")
 
         # A stale redraw must not create an unrelated scene in the current week.
-        current_scene = self.db.query(SceneImage).filter(
+        selected = self.db.query(SceneImage).filter(
             SceneImage.scene_id == current_scene_id,
             SceneImage.game_id == game_id,
             SceneImage.round_number == round_number,
-        ).first()
+        )
+        current_scene = selected.first()
         if current_scene is None:
             raise ValueError("场景插画已变更，请刷新后重试")
+        # Each render gets a unique path. Capture the version before the provider call.
+        old_storage_path = current_scene.storage_path
+        old_storage_type = current_scene.storage_type
         story_date = self._scene_date(current_scene)
 
         db_character_settings, db_player_name = self._get_character_settings_from_db(game_id)
@@ -367,17 +375,37 @@ class ImageService:
                 stage=str(current_scene.stage) if current_scene.stage else None,
             )
 
-            old_storage_path = current_scene.storage_path
-            old_storage_type = current_scene.storage_type
-            if not str(current_scene.scene_description or "").strip():
-                current_scene.scene_description = scene_desc  # type: ignore[assignment]
-            current_scene.final_prompt = combined_prompt  # type: ignore[assignment]
-            current_scene.storage_path = storage_path  # type: ignore[assignment]
-            current_scene.storage_type = storage_type  # type: ignore[assignment]
-            current_scene.referenced_images = referenced_image_ids  # type: ignore[assignment]
-            current_scene.importance_score = "high"  # type: ignore[assignment]
-            current_scene.created_at = datetime.utcnow()  # type: ignore[assignment]  # ★ 更新时间戳，用于缓存破坏
-            self.db.commit()
+            try:
+                replaced = selected.filter(
+                    SceneImage.storage_path == old_storage_path,
+                    SceneImage.storage_type == old_storage_type,
+                ).update(
+                    {
+                        "scene_description": scene_desc,
+                        "final_prompt": combined_prompt,
+                        "storage_path": storage_path,
+                        "storage_type": storage_type,
+                        "referenced_images": referenced_image_ids,
+                        "importance_score": "high",
+                        "created_at": datetime.utcnow(),
+                    },
+                    synchronize_session=False,
+                )
+                if replaced != 1:
+                    raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                if (old_storage_path, old_storage_type) != (storage_path, storage_type):
+                    # A lost commit acknowledgement can leave the new file live.
+                    # If the DB is unavailable, keep the file rather than risk deleting it.
+                    try:
+                        published = selected.filter(SceneImage.storage_path == storage_path).first()
+                        if published is None:
+                            self.storage_service.delete_image(storage_path, storage_type)
+                    except Exception:
+                        logger.warning("Could not clean up unpublished scene file", exc_info=True)
+                raise
             self.db.refresh(current_scene)
 
             # Keep the original file until the new reference is committed.
@@ -390,6 +418,8 @@ class ImageService:
                     logger.warning("Could not remove the previous scene file", exc_info=True)
             return current_scene
 
+        except SceneRedrawConflict:
+            raise
         except ContentInspectionError as e:
             logger.warning(f"Content inspection failed for round scene: {e}")
             raise ImageContentError(str(e), e.original_prompt)
