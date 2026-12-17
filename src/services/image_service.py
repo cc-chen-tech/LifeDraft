@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from config.prompts._helpers import scene_wardrobe_guidance
+from config.prompts._helpers import scene_era_label, scene_redraw_prompt
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError,
@@ -286,29 +286,23 @@ class ImageService:
             raise ValueError("场景插画已变更，请刷新后重试")
         story_date = self._scene_date(current_scene)
 
-        # 从数据库获取 character_settings
         db_character_settings, db_player_name = self._get_character_settings_from_db(game_id)
-        effective_character_settings = db_character_settings or character_settings
         effective_player_name = db_player_name or player_name
 
-        char_info = self._build_char_info(effective_character_settings, effective_player_name)
-
         try:
-            # 分析故事选择场景
-            scene_desc, illustration_prompt = self.image_client.analyze_story_for_illustration(
-                story_text=story_text[:2000],
-                character_info=char_info,
-            )
+            # The displayed quote is authoritative even beyond the analyzer's input window.
+            scene_desc = str(current_scene.scene_description or "")
+            if not scene_desc.strip():
+                # Legacy images may have no saved quote at all.
+                scene_desc, _ = self.image_client.analyze_story_for_illustration(
+                    story_text=story_text[:2000],
+                    character_info=self._build_char_info(
+                        db_character_settings or character_settings, effective_player_name
+                    ),
+                )
 
-            # 获取参考图片
-            reference_urls = []
+            reference_url = None
             referenced_image_ids = []
-
-            combined_prompt = f"""{user_prompt}
-
-场景：{scene_desc}
-{illustration_prompt}
-{scene_wardrobe_guidance(story_date)}"""
 
             try:
                 image_data = self.storage_service.get_image_data(
@@ -321,7 +315,7 @@ class ImageService:
                     ext = current_scene.storage_path.rsplit(".", 1)[-1].lower()
                     mime_type = "image/png" if ext == "png" else "image/jpeg"
                     base64_data = base64.b64encode(image_data).decode("utf-8")
-                    reference_urls.append(f"data:{mime_type};base64,{base64_data}")
+                    reference_url = f"data:{mime_type};base64,{base64_data}"
                     referenced_image_ids.append(current_scene_id)
                     logger.info(
                         f"Using current scene as reference (base64, {len(image_data)} bytes)"
@@ -331,25 +325,25 @@ class ImageService:
             except Exception as e:
                 logger.exception(f"Unexpected error getting current scene: {e}")
 
-            # 获取玩家形象图片
-            if player_image_id:
-                ref_url, img_id = self._get_player_image_base64(game_id, player_image_id)
-                if ref_url:
-                    reference_urls.append(ref_url)
-                    if img_id:
-                        referenced_image_ids.append(img_id)
+            combined_prompt = scene_redraw_prompt(
+                scene_desc, user_prompt, story_date, has_scene_reference=bool(reference_url)
+            )
+            if not reference_url and not story_date:
+                era = scene_era_label(db_character_settings or character_settings)
+                if era:
+                    combined_prompt += f"\n时代背景：{era[:80]}"
+            if not reference_url and player_image_id:
+                reference_url, img_id = self._get_player_image_base64(game_id, player_image_id)
+                if reference_url and img_id:
+                    referenced_image_ids.append(img_id)
 
-            # 生成场景插画
-            if reference_urls:
-                edit_prompt = f"""基于参考图片，重新绘制以下场景：
-{scene_desc}
-{combined_prompt}"""
-
+            if reference_url:
                 results = self.image_client.edit_image(
-                    reference_image=reference_urls[0],
-                    prompt=edit_prompt,
+                    reference_image=reference_url,
+                    prompt=combined_prompt,
                     size="1664*928",
                     num_images=1,
+                    extra_params={"prompt_optimizer": False},
                 )
 
                 if results:
@@ -360,7 +354,7 @@ class ImageService:
                 image_data, _ = self.image_client.generate_image(
                     prompt=combined_prompt,
                     size="1664*928",
-                    extra_params={"prompt_extend": True},
+                    extra_params={"prompt_optimizer": False},
                 )
 
             storage_path, storage_type = self.storage_service.save_image(
@@ -375,7 +369,8 @@ class ImageService:
 
             old_storage_path = current_scene.storage_path
             old_storage_type = current_scene.storage_type
-            current_scene.scene_description = scene_desc  # type: ignore[assignment]
+            if not str(current_scene.scene_description or "").strip():
+                current_scene.scene_description = scene_desc  # type: ignore[assignment]
             current_scene.final_prompt = combined_prompt  # type: ignore[assignment]
             current_scene.storage_path = storage_path  # type: ignore[assignment]
             current_scene.storage_type = storage_type  # type: ignore[assignment]

@@ -232,7 +232,11 @@ export function RoundSceneImageDisplay({
           {compact && <summary className="reader-image-details">{error ? "插画错误与操作" : "插画详情"}</summary>}
         <div className="mb-2 flex items-center justify-between gap-4 text-xs text-[var(--text-secondary)]">
           <span>{label || "场景插画"}</span>
-          <span>第 {sceneImage.round_number + 1} 轮</span>
+          <span>
+            {sceneImage.day_index != null
+              ? `第 ${sceneImage.day_index + 1} 天`
+              : `第 ${sceneImage.round_number + 1} 轮`}
+          </span>
         </div>
         <p className="whitespace-normal break-words text-sm text-muted-foreground">
           {sceneImage.scene_description}
@@ -298,7 +302,7 @@ export function RoundSceneImageDisplay({
                 disabled={isRegenerating || !regeneratePrompt.trim()}
               >
                 {isRegenerating && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
-                确认生成
+                {isRegenerating ? "正在重绘" : "确认生成"}
               </Button>
               <Button
                 variant="quiet"

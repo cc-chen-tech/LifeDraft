@@ -34,6 +34,10 @@ class _RecordingImageClient:
 class _RecordingStorage:
     def __init__(self) -> None:
         self.saved: list[dict[str, object]] = []
+        self.deleted: list[str] = []
+
+    def delete_image(self, path: str, storage_type: str) -> None:
+        self.deleted.append(path)
 
     def save_image(self, **kwargs: object) -> tuple[str, str]:
         self.saved.append(kwargs)
@@ -144,10 +148,15 @@ def test_regenerate_opening_illustration_prioritizes_current_image_data_url(
     )
 
     assert player_image_calls == []
+    assert client.analysis_calls == []
+    assert "old scene" in str(client.edit_calls[0]["prompt"])
+    assert result.metadata_json["scene_description"] == "old scene"
+    assert storage.deleted == ["old/current.png"]
     assert client.edit_calls[0]["reference_image"] == "data:image/png;base64,Y3VycmVudC1pbWFnZS1ieXRlcw=="
     assert client.edit_calls[0]["size"] == "1664*928"
     assert client.edit_calls[0]["extra_params"] == {
-        "negative_prompt": SceneImageService.SCENE_EDIT_NEGATIVE_PROMPT
+        "negative_prompt": SceneImageService.SCENE_EDIT_NEGATIVE_PROMPT,
+        "prompt_optimizer": False,
     }
     assert "把雨夜改成清晨" in str(client.edit_calls[0]["prompt"])
     assert "2026-08-13" in str(client.edit_calls[0]["prompt"])
@@ -184,3 +193,93 @@ def test_regenerate_opening_illustration_uses_player_image_when_current_record_i
     assert client.edit_calls[0]["reference_image"] == "https://img/player-fallback.png"
     assert result.metadata_json["regenerated_from"] == 999
     assert result.metadata_json["reference_image_id"] == 31
+
+
+@pytest.mark.parametrize("failure", ["provider", "storage"])
+def test_failed_opening_redraw_keeps_the_active_image_and_its_file(db_session, monkeypatch, failure):
+    from src.ai.image_exceptions import ImageGenerationError
+    from src.services.image import ImageServiceError
+
+    game = _game(db_session)
+    current = _old_opening(game.game_id)
+    db_session.add(current)
+    db_session.commit()
+    client = _RecordingImageClient()
+    storage = _RecordingStorage()
+
+    def fail(**kwargs):
+        raise ImageGenerationError("unavailable")
+
+    if failure == "provider":
+        monkeypatch.setattr(client, "edit_image", fail)
+    else:
+        monkeypatch.setattr(storage, "save_image", fail)
+
+    service = SceneImageService(db_session, image_client=client, storage_service=storage)
+    with pytest.raises(ImageServiceError, match="unavailable"):
+        service.regenerate_opening_illustration(
+            game_id=game.game_id, story_text="清晨。", character_settings={},
+            player_name="林岚", player_image_id=None, user_prompt="调亮",
+            current_illustration_id=current.image_id, get_image_data_func=lambda _: b"old",
+        )
+    db_session.refresh(current)
+    assert current.is_active is True
+    assert storage.deleted == []
+
+
+def test_stale_opening_redraw_does_not_read_or_replace_another_image(db_session):
+    from unittest.mock import Mock
+
+    game = _game(db_session)
+    current = _old_opening(game.game_id)
+    unrelated = _old_opening(_game(db_session).game_id)
+    db_session.add_all([current, unrelated])
+    db_session.commit()
+    storage = _RecordingStorage()
+    read = Mock(return_value=b"wrong")
+    client = _RecordingImageClient()
+    service = SceneImageService(db_session, image_client=client, storage_service=storage)
+
+    with pytest.raises(ValueError, match="已变更"):
+        service.regenerate_opening_illustration(
+            game_id=game.game_id, story_text="清晨。", character_settings={},
+            player_name="林岚", player_image_id=None, user_prompt="调亮",
+            current_illustration_id=unrelated.image_id, get_image_data_func=read,
+        )
+
+    read.assert_not_called()
+    assert client.edit_calls == [] and storage.saved == [] and storage.deleted == []
+    assert current.is_active and unrelated.is_active
+
+
+def test_superseded_opening_redraw_discards_only_its_unpublished_file(db_session, monkeypatch):
+    from src.services.image import ImageServiceError
+
+    game = _game(db_session)
+    current = _old_opening(game.game_id)
+    db_session.add(current)
+    db_session.commit()
+    client = _RecordingImageClient()
+    storage = _RecordingStorage()
+    save = storage.save_image
+
+    def supersede(**kwargs):
+        current.is_active = False
+        winner = _old_opening(game.game_id)
+        winner.storage_path = "winner.png"
+        db_session.add(winner)
+        db_session.commit()
+        return save(**kwargs)
+
+    monkeypatch.setattr(storage, "save_image", supersede)
+    service = SceneImageService(db_session, image_client=client, storage_service=storage)
+    with pytest.raises(ImageServiceError, match="已变更"):
+        service.regenerate_opening_illustration(
+            game_id=game.game_id, story_text="清晨。", character_settings={},
+            player_name="林岚", player_image_id=None, user_prompt="调亮",
+            current_illustration_id=current.image_id, get_image_data_func=lambda _: b"old",
+        )
+
+    assert storage.deleted == [f"generated/{game.game_id}/opening.png"]
+    active = db_session.query(Image).filter_by(game_id=game.game_id, is_active=True).one()
+    assert active.storage_path == "winner.png"

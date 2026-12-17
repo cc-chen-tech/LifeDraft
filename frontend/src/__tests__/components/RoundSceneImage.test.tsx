@@ -183,6 +183,15 @@ describe('RoundSceneImageDisplay', () => {
       );
     });
 
+    it('uses the story day even when the legacy round differs, and labels the pending edit', () => {
+      const image = { ...mockSceneImage, week: 0, day_index: 2 };
+      const { rerender } = render(<RoundSceneImageDisplay {...defaultProps} sceneImage={image} />);
+      expect(screen.getByText('第 3 天')).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '重新生成插画' }));
+      rerender(<RoundSceneImageDisplay {...defaultProps} sceneImage={image} isRegenerating />);
+      expect(screen.getByRole('button', { name: '正在重绘' })).toBeDisabled();
+    });
+
     it('displays scene image', () => {
       render(
         <RoundSceneImageDisplay {...defaultProps} sceneImage={mockSceneImage as any} />

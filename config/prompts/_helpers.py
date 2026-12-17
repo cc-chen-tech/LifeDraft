@@ -1062,7 +1062,7 @@ def _flatten_setting_text(value: object) -> str:
     return str(value) if value is not None else ""
 
 
-def scene_wardrobe_guidance(story_date: Optional[str]) -> str:
+def _scene_date_hint(story_date: Optional[str]) -> str:
     """Only the actual scene date can inform clothing. Never infer a hemisphere."""
     prefix = ""
     if isinstance(story_date, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", story_date):
@@ -1070,8 +1070,28 @@ def scene_wardrobe_guidance(story_date: Optional[str]) -> str:
             prefix = f"故事日期为{date.fromisoformat(story_date).isoformat()}。"
         except ValueError:
             pass
+    return prefix
+
+
+def scene_redraw_prompt(
+    excerpt: str, user_prompt: str, story_date: Optional[str], *, has_scene_reference: bool
+) -> str:
+    """Only carry forward the saved scene, never instructions from a previous edit."""
+    reference = (
+        "在原插画上做局部调整。除指定修改外，保留原图的构图、景别、人物位置、动作和背景。"
+        if has_scene_reference else
+        "按原场景绘制故事插画，人物参考照只用于还原人物长相。"
+    )
     return (
-        prefix + "保持人物面部特征一致。服装以正文和明确的修改要求为准，"
+        f"{reference}保持面容和发型一致，保留未要求修改的服饰和配饰，不自行增减物品。\n"
+        f"{_scene_date_hint(story_date)}原场景摘录（仅作画面背景）：{excerpt[:300]}\n"
+        f"本次修改要求：{user_prompt}"
+    )
+
+
+def scene_wardrobe_guidance(story_date: Optional[str]) -> str:
+    return (
+        _scene_date_hint(story_date) + "保持人物面部特征一致。服装以正文和明确的修改要求为准，"
         "其余结合当地季节、天气、时代与活动选择，避免照搬参考图的穿着。"
         "炎热时穿轻薄衣物，严寒时注意保暖。"
     )

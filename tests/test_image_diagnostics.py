@@ -234,6 +234,13 @@ def test_other_image_paths_report_persistence_failure(db_session, tmp_path, monk
     from src.database.models import PortraitCandidateBatch
     caplog.set_level(logging.INFO)
     _, game_id, user_id = _job(db_session, 7)
+    if kind == "opening":
+        previous = Image(game_id=game_id, image_type="opening_illustration",
+                         entity_name="person", prompt_text=PRIVATE,
+                         storage_path="previous.png", is_active=True)
+        db_session.add(previous)
+        db_session.commit()
+
     class Provider:
         def analyze_story_for_illustration(self, **kwargs): return "scene", "scene"
         def generate_image(self, **kwargs): return b"fake-image", "scene"
@@ -249,7 +256,9 @@ def test_other_image_paths_report_persistence_failure(db_session, tmp_path, monk
     def fail():
         nonlocal commit_count
         commit_count += 1
-        if kind in ("opening", "character") and commit_count == 1:
+        # Opening replacement now retires the old row and writes the new one
+        # in the same commit. Only character generation still commits twice.
+        if kind == "character" and commit_count == 1:
             return commit()
         raise OSError(PRIVATE)
     monkeypatch.setattr(db_session, "commit", fail)
@@ -267,6 +276,10 @@ def test_other_image_paths_report_persistence_failure(db_session, tmp_path, monk
         else:
             RoundIllustrationService(Provider(), storage, db_session)._generate_round_illustration_sync(
                 game_id, 1, "scene", {}, "person", [], week=0)
+    if kind == "opening":
+        db_session.refresh(previous)
+        assert previous.is_active is True
+        assert db_session.query(Image).filter_by(game_id=game_id, image_type="opening_illustration").count() == 1
     events = _records(caplog, "image_delivery_finished")
     assert len(events) == 1
     assert events[0]["phase"] == "persistence"
