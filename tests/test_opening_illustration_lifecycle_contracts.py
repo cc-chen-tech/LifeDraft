@@ -225,3 +225,28 @@ def test_failed_opening_redraw_keeps_the_active_image_and_its_file(db_session, m
     db_session.refresh(current)
     assert current.is_active is True
     assert storage.deleted == []
+
+
+def test_stale_opening_redraw_does_not_read_or_replace_another_image(db_session):
+    from unittest.mock import Mock
+
+    game = _game(db_session)
+    current = _old_opening(game.game_id)
+    unrelated = _old_opening(_game(db_session).game_id)
+    db_session.add_all([current, unrelated])
+    db_session.commit()
+    storage = _RecordingStorage()
+    read = Mock(return_value=b"wrong")
+    client = _RecordingImageClient()
+    service = SceneImageService(db_session, image_client=client, storage_service=storage)
+
+    with pytest.raises(ValueError, match="已变更"):
+        service.regenerate_opening_illustration(
+            game_id=game.game_id, story_text="清晨。", character_settings={},
+            player_name="林岚", player_image_id=None, user_prompt="调亮",
+            current_illustration_id=unrelated.image_id, get_image_data_func=read,
+        )
+
+    read.assert_not_called()
+    assert client.edit_calls == [] and storage.saved == [] and storage.deleted == []
+    assert current.is_active and unrelated.is_active

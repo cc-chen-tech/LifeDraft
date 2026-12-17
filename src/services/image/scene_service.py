@@ -7,7 +7,12 @@ from typing import Any, Callable, Dict, List, Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config.prompts._helpers import _build_image_era_constraints, scene_era_label, scene_wardrobe_guidance
+from config.prompts._helpers import (
+    _build_image_era_constraints,
+    scene_era_label,
+    scene_redraw_prompt,
+    scene_wardrobe_guidance,
+)
 from src.ai.image_client import ImageClient
 from src.ai.image_config import DEFAULT_EDIT_NEGATIVE_PROMPT
 from src.ai.image_exceptions import (ContentInspectionError,
@@ -29,10 +34,14 @@ from src.services.portrait_selection import selected_portrait
 logger = logging.getLogger(__name__)
 
 
-def _opening_constraints(settings: Dict[str, Any]) -> str:
+def _opening_date(settings: Dict[str, Any]) -> Optional[str]:
     origin = settings.get("story_origin")
     start = (origin.get("start_date") if isinstance(origin, dict) else None) or settings.get("start_date")
-    return scene_wardrobe_guidance(start) + "\n" + _build_image_era_constraints(settings, "zh")
+    return start if isinstance(start, str) else None
+
+
+def _opening_constraints(settings: Dict[str, Any]) -> str:
+    return scene_wardrobe_guidance(_opening_date(settings)) + "\n" + _build_image_era_constraints(settings, "zh")
 
 
 class SceneImageService:
@@ -546,13 +555,6 @@ class SceneImageService:
         """
         logger.info(f"Generating opening illustration for game {game_id}")
 
-        # 停用该游戏的旧开场插画
-        self.db.query(ImageModel).filter(
-            ImageModel.game_id == game_id,
-            ImageModel.image_type == "opening_illustration",
-        ).update({"is_active": False})
-        self.db.commit()
-
         char_info = self._build_char_info(character_settings, player_name)
 
         # ★ 构建时代约束（防止画面出现时代错位元素）
@@ -601,6 +603,12 @@ class SceneImageService:
             )
 
             diagnostic_phase = "persistence"
+            # A failed replacement must leave the previous cover active.
+            self.db.query(ImageModel).filter(
+                ImageModel.game_id == game_id,
+                ImageModel.image_type == "opening_illustration",
+                ImageModel.is_active.is_(True),
+            ).update({"is_active": False})
             self.db.add(image_model)
             self.db.commit()
             self.db.refresh(image_model)
@@ -657,44 +665,19 @@ class SceneImageService:
         """
         logger.info(f"Regenerating opening illustration for game {game_id}")
 
-        # 停用旧开场插画（先取出旧行，提交后再删除文件）
-        old_illustrations = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                ImageModel.image_type == "opening_illustration",
-            )
-            .all()
-        )
-        self.db.query(ImageModel).filter(
+        active = self.db.query(ImageModel).filter(
             ImageModel.game_id == game_id,
             ImageModel.image_type == "opening_illustration",
-        ).update({"is_active": False})
-        self.db.commit()
-
-        # P3-存储修复：停用的旧插画不再被引用，删除其磁盘/OSS 文件。
-        for img in old_illustrations:
-            try:
-                self.storage_service.delete_image(
-                    str(img.storage_path),
-                    str(img.storage_type or "local"),
-                )
-                logger.info(f"Deleted deactivated opening illustration: {img.storage_path}")
-            except Exception as exc:
-                logger.warning(
-                    f"Failed to delete deactivated opening illustration {img.storage_path}: {exc}"
-                )
-
-        char_info = self._build_char_info(character_settings, player_name)
-
-        # ★ 构建时代约束（防止画面出现时代错位元素）
-        era_constraints = _opening_constraints(character_settings)
-
-        # 获取当前插画作为参考
-        current_illustration = (
-            self.db.query(ImageModel).filter(ImageModel.image_id == current_illustration_id).first()
+            ImageModel.is_active.is_(True),
         )
+        selected = active.filter(ImageModel.image_id == current_illustration_id)
+        current_illustration = selected.first()
+        if current_illustration is None and active.first() is not None:
+            raise ValueError("开场插画已变更，请刷新后重试")
 
+        # Read the displayed image before replacing its row or removing its file.
+        metadata = (current_illustration.metadata_json or {}) if current_illustration else {}
+        scene_desc = str(metadata.get("scene_description") or "") if isinstance(metadata, dict) else ""
         reference_url = None
         if current_illustration and get_image_data_func:
             try:
@@ -709,24 +692,20 @@ class SceneImageService:
             except Exception as e:
                 logger.warning(f"Failed to get current illustration: {e}")
 
-        # 如果当前插画不可用，尝试使用玩家形象图片
+        has_scene_reference = bool(reference_url)
         if not reference_url and player_image_id and get_player_image_func:
             reference_url, _ = get_player_image_func(game_id, player_image_id)
 
         try:
-            scene_desc, illustration_prompt = self.image_client.analyze_story_for_illustration(
-                story_text,
-                char_info,
-            )
+            if not scene_desc.strip():
+                scene_desc, _ = self.image_client.analyze_story_for_illustration(
+                    story_text, self._build_char_info(character_settings, player_name)
+                )
 
-            combined_prompt = f"""{user_prompt}
-
-场景：{scene_desc}
-{illustration_prompt}
-
-{era_constraints}"""
-
-            logger.debug(f"Combined prompt: {combined_prompt[:100]}...")
+            combined_prompt = scene_redraw_prompt(
+                scene_desc, user_prompt, _opening_date(character_settings),
+                has_scene_reference=has_scene_reference,
+            ) + "\n" + _build_image_era_constraints(character_settings, "zh")
 
             if reference_url:
                 results = self.image_client.edit_image(
@@ -734,7 +713,10 @@ class SceneImageService:
                     prompt=combined_prompt,
                     size="1664*928",
                     num_images=1,
-                    extra_params={"negative_prompt": self.SCENE_EDIT_NEGATIVE_PROMPT},
+                    extra_params={
+                        "negative_prompt": self.SCENE_EDIT_NEGATIVE_PROMPT,
+                        "prompt_optimizer": False,
+                    },
                 )
 
                 if results:
@@ -746,7 +728,7 @@ class SceneImageService:
                 image_data, prompt_used = self.image_client.generate_image(
                     prompt=combined_prompt,
                     size="1664*928",
-                    extra_params={"prompt_extend": True},
+                    extra_params={"prompt_optimizer": False},
                 )
 
             storage_path, storage_type = self.storage_service.save_image(
@@ -777,10 +759,22 @@ class SceneImageService:
                 is_primary=True,
             )
 
+            old_file = None
+            if current_illustration is not None:
+                old_file = (str(current_illustration.storage_path), str(current_illustration.storage_type or "local"))
+                if selected.update({"is_active": False}) != 1:
+                    raise ValueError("开场插画已变更，请刷新后重试")
+            elif active.first() is not None:
+                raise ValueError("开场插画已变更，请刷新后重试")
             self.db.add(image_model)
             self.db.commit()
             self.db.refresh(image_model)
 
+            if old_file and old_file != (storage_path, storage_type):
+                try:
+                    self.storage_service.delete_image(*old_file)
+                except Exception:
+                    logger.warning("Could not remove the previous opening image", exc_info=True)
             logger.info(f"Opening illustration regenerated: image_id={image_model.image_id}")
             return image_model
 
