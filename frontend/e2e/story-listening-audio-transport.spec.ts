@@ -276,11 +276,23 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
 
 async function expectRealPlayback(page: Page): Promise<void> {
   await expect.poll(
-    () => page.locator('audio[data-active="true"]').evaluate((element) => {
+    () => page.locator('audio[data-active="true"]').evaluate(async (element) => {
       const audio = element as HTMLAudioElement;
-      return !audio.paused && audio.currentTime > 0.05;
+      if (!audio.currentSrc || audio.paused || audio.seeking || audio.ended) return false;
+      // A restored position can be nonzero even while play() is stalled.
+      // Sample the same player across a short window, excluding seek jumps.
+      const { currentSrc, currentTime } = audio;
+      let sought = false;
+      const onSeek = () => { sought = true; };
+      audio.addEventListener('seeking', onSeek);
+      await new Promise(resolve => setTimeout(resolve, 120));
+      audio.removeEventListener('seeking', onSeek);
+      if (sought || audio.seeking || audio.currentSrc !== currentSrc
+        || !audio.isConnected || audio.dataset.active !== 'true') return false;
+      const advance = audio.currentTime - currentTime;
+      return audio.ended ? advance > 0 : !audio.paused && advance > 0.05;
     }),
-    { timeout: 15_000 },
+    { timeout: 15_000, message: 'Expected the active audio clock to advance without seeking' },
   ).toBe(true);
 }
 
@@ -614,6 +626,7 @@ test.describe('StoryListeningExperience audio transport', () => {
         const player = element as HTMLAudioElement;
         return !player.paused && player.currentTime > start + 0.1 && player.currentTime < start + 4;
       }, index * 4)).toBe(true);
+      await expectRealPlayback(page);
     }
   });
 
@@ -623,13 +636,15 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expectRealPlayback(page);
     await page.reload();
 
-    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
-    const audio = page.locator('audio[data-active="true"]');
-    await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
+    // Check the first moving clock before waiting for the label. A restart
+    // at zero can reach paragraph two within the label's five-second timeout.
     await expectRealPlayback(page);
-    await expect.poll(
-      () => audio.evaluate((element) => (element as HTMLAudioElement).currentTime),
-    ).toBeGreaterThanOrEqual(4);
+    const audio = page.locator('audio[data-active="true"]');
+    const position = await audio.evaluate(element => (element as HTMLAudioElement).currentTime);
+    expect(position).toBeGreaterThanOrEqual(4);
+    expect(position).toBeLessThan(8);
+    await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     expect(fixture.audioRequests[0]).toBe(FIXTURE_AUDIO_PATH);
   });
 

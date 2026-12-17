@@ -40,6 +40,7 @@ from src.ai.budgets import (
 from src.ai.client import AIClient
 from src.ai.harness.diagnostics import ConstraintViolationDiagnostic
 from src.ai.harness.validation_pipeline import ValidationPipeline
+from src.ai.harness.validators import validate_no_meta_narration
 from src.ai.harness.retry_controller import RetryController
 from src.ai.harness.quality_level import PROFILES, QualityLevel
 from src.ai.long_story_context import (
@@ -71,6 +72,28 @@ if TYPE_CHECKING:
 from src.observability.diagnostics import diagnostic_context as story_diagnostic_context, emit_diagnostic
 
 logger = logging.getLogger(__name__)
+
+
+_RECOVERABLE_OPENING_CODES = frozenset({
+    "FIRST_PERSON_NARRATION",
+    "no_meta_narration",
+    "daily_story_heading_forbidden",
+    "FORBIDDEN_META_WORD",
+    "ERA_MISMATCH",
+})
+
+
+def _fresh_opening_hint(language: str) -> str:
+    if language == "zh":
+        return (
+            "【重新开场】从主角今天的一个具体动作写起，严格遵守时代与人物设定。"
+            "直接写正文，不加标题或日期，不评论创作过程。全篇用第三人称，"
+            "把对白和心理活动改为间接引语，用具体称谓代替第一人称。"
+        )
+    return (
+        "Start a fresh scene with the protagonist acting today. Respect the era and cast. "
+        "Omit headings, dates and author commentary. Use third person and indirect speech."
+    )
 
 
 _TERMINAL_CONTINUITY_CONSTRAINTS = frozenset(
@@ -764,6 +787,19 @@ class StoryGenerator:
         """
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
+        # Preserve a standalone opening action in the daily instructions only.
+        daily_constraint = build_daily_story_mode_constraint(
+            player_state, character_settings, language
+        ) if daily_mode else ""
+        if (
+            isinstance(timeline, dict)
+            and daily_mode
+            and int(timeline.get("day_index") or 0) == 0
+            and player_state.get("day_history")
+        ):
+            # A restarted timeline has no yesterday. Isolate every prompt builder
+            # (including long context and options) without changing the save.
+            player_state = {**player_state, "day_history": []}
         if (
             daily_mode
             or self._unified_narrative_budgets
@@ -895,11 +931,7 @@ class StoryGenerator:
             else generation_budget.allow_ai_consistency
         )
         if daily_mode:
-            prompt += build_daily_story_mode_constraint(
-                player_state,
-                character_settings,
-                language,
-            )
+            prompt += daily_constraint
 
         resume_view = player_state.get("resume_view")
         previous_failure = None
@@ -985,7 +1017,7 @@ class StoryGenerator:
             available_people_names, required_people_names, language
         )
 
-        def _quick_validate_round_story_impl(candidate: str) -> QuickValidationResult:
+        def _quick_validate_round_story_impl(candidate: str, *, model_draft: bool) -> QuickValidationResult:
             result = quick_validate_story(
                 story_text=candidate,
                 character_settings=character_settings,
@@ -1000,6 +1032,13 @@ class StoryGenerator:
                 language,
             )
             opening_hard, opening_warnings = split_daily_opening_issues(opening_issues)
+            # Reject meta narration before spending a scarce consistency judgment.
+            # Keep excerpts out of quick issues (they are logged) and retain the
+            # final Harness gate for the exact prose returned after any repairs.
+            if model_draft and daily_mode and self._harness_enabled:
+                meta_ok, _, _ = validate_no_meta_narration(candidate, {})
+                if not meta_ok:
+                    opening_hard.append("no_meta_narration")
             result.issues.extend(opening_hard)
             result.warnings.extend(opening_warnings)
             if opening_hard:
@@ -1014,10 +1053,10 @@ class StoryGenerator:
                             attempt=provider_requests_used, finding_codes=[f.code for f in result.findings])
             return result
 
-        def _quick_validate_round_story(candidate: str) -> QuickValidationResult:
+        def _quick_validate_round_story(candidate: str, *, model_draft: bool = True) -> QuickValidationResult:
             try:
                 with story_diagnostic_context(attempt_id=f"{generation_operation_id}:{provider_requests_used}"):
-                    return _quick_validate_round_story_impl(candidate)
+                    return _quick_validate_round_story_impl(candidate, model_draft=model_draft)
             except StoryGenerationFailure:
                 raise
             except Exception as error:
@@ -1383,6 +1422,20 @@ class StoryGenerator:
             issues: list[str],
         ) -> str:
             issue_lines = "\n".join(f"- {issue}" for issue in issues[:8])
+            if "no_meta_narration" in issues:
+                # Only the private repair prompt needs the offending excerpt.
+                _, evidence, _ = validate_no_meta_narration(rejected_story, {})
+                issue_lines += (
+                    f"\n- {evidence}。删除跳脱叙事的措辞，改写为人物当下的动作或间接引语。"
+                    if language == "zh" else
+                    f"\n- {evidence}. Replace author commentary with action or indirect speech."
+                )
+            if "daily_story_heading_forbidden" in issues:
+                issue_lines += (
+                    "\n- 删除标题和日期行，直接从人物的动作写起。"
+                    if language == "zh" else
+                    "\n- Remove the title and date line. Start directly with an action."
+                )
             if "第一人称" in issue_lines:
                 issue_lines += (
                     "\n- 旁白用人物姓名或他、她。对白、书信原文和内心独白中的“我”"
@@ -1427,6 +1480,7 @@ class StoryGenerator:
 
         retry_hint = None
         previous_hard_fingerprints: set[str] = set()
+        fresh_opening = False
 
         for attempt in range(max_attempts):
             if world_model and allow_ai_consistency and _judge_budget_spent(generation_tracker):
@@ -1485,7 +1539,11 @@ class StoryGenerator:
                 repeated_from_previous_candidate = first_hard_fingerprints.intersection(
                     previous_hard_fingerprints
                 )
-                quick_circuit_broken = False
+                if fresh_opening and not quick_result.passed:
+                    # The fresh scene is the last local attempt, even if the
+                    # model introduced a different issue. Never repair in a loop.
+                    break
+                fresh_opening = False
                 if repeated_from_previous_candidate:
                     emit_diagnostic("story_circuit", phase="quick", outcome="stopped",
                                     game_id=player_state.get("game_id"), operation_id=generation_operation_id,
@@ -1512,11 +1570,7 @@ class StoryGenerator:
                 else:
                     previous_hard_fingerprints = set()
 
-                if (
-                    not quick_circuit_broken
-                    and not quick_result.passed
-                    and allow_quick_regeneration
-                ):
+                if not quick_result.passed and allow_quick_regeneration:
                     logger.warning(f"Quick validation failed: {quick_result.issues}")
                     retry_prompt = _build_targeted_repair_prompt(
                         attempt_prompt,
@@ -1584,6 +1638,27 @@ class StoryGenerator:
                                     "trying a fresh candidate because a soft fallback is retained"
                                 )
                                 continue
+                            # One fresh scene can recover a first-day writing error
+                            # that the model copied verbatim during targeted repair.
+                            # Never reopen a consistency, safety or cast rejection.
+                            if (
+                                _can_use_safe_first_day_opening()
+                                and provider_requests_used == 2
+                                and provider_requests_used < max_story_requests
+                                and generation_tracker is not None
+                                and generation_tracker.prose_calls < generation_tracker.budget.prose_call_limit
+                                and all(
+                                    f.code in _RECOVERABLE_OPENING_CODES
+                                    for f in _hard_findings(last_findings)
+                                )
+                            ):
+                                fresh_opening = True
+                                previous_hard_fingerprints = set()
+                                retry_hint = _fresh_opening_hint(language)
+                                emit_diagnostic("story_retry", phase="quick", outcome="retrying",
+                                                game_id=player_state.get("game_id"), operation_id=generation_operation_id,
+                                                attempt=provider_requests_used, reason="fresh_opening")
+                                continue
                             break
                         elif provider_requests_used < max_story_requests:
                             previous_hard_fingerprints = {
@@ -1606,7 +1681,7 @@ class StoryGenerator:
                             retry_result.warnings,
                         )
 
-                elif not quick_circuit_broken and not quick_result.passed:
+                elif not quick_result.passed:
                     locally_usable_story = False
                     logger.warning(
                         "Fast generation rejected deterministic hard validation issues without a second provider call: %s",
@@ -2181,6 +2256,10 @@ class StoryGenerator:
                 )
                 last_generation_error = e
 
+            # A provider error during the extra opening must not start a new chain.
+            if fresh_opening:
+                break
+
             # Internal repair calls share the same provider budget as outer
             # attempts. Keep trying fresh candidates until that total budget
             # is actually spent.
@@ -2294,7 +2373,9 @@ class StoryGenerator:
             )
             if safe_opening:
                 safe_opening = normalize_generated_story(safe_opening, language=language)
-                safe_result = _quick_validate_round_story(safe_opening)
+                # The local template may quote a writing goal like “这个故事”.
+                # Keep its original cast, era, safety and structure checks.
+                safe_result = _quick_validate_round_story(safe_opening, model_draft=False)
                 if (
                     safe_result.passed
                     and not _hard_shape_issues(safe_opening)

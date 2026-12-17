@@ -49,6 +49,15 @@ def _legacy_code(message: str, severity: FindingSeverity) -> tuple[str, float]:
     if message in FIRST_DAY_ADVISORY_CODES:
         # Preserve bounded advisory codes without logging raw story text.
         return message, 0.35
+    if message in {"no_meta_narration", "daily_story_heading_forbidden", "unsafe_professional_guarantee"}:
+        return message, 1.0
+    if message.startswith(("故事中使用了第一人称", "Story uses first-person")):
+        return "FIRST_PERSON_NARRATION", 1.0
+    if message.startswith(("检测到违禁词", "Forbidden word '")):
+        return "FORBIDDEN_META_WORD", 1.0
+    if message.startswith(("检测到现代元素:", "现代背景检测到古代/前现代漂移:",
+                           "现代现实主义背景检测到未请求的赛博朋克/外部IP漂移:", "检测到外部赛博朋克IP漂移:")):
+        return "ERA_MISMATCH", 1.0
     lowered = message.lower()
     if "empty_story_output" in lowered:
         return "EMPTY_OUTPUT", 1.0
