@@ -787,7 +787,16 @@ class StoryGenerator:
         """
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
-        if daily_mode and isinstance(timeline, dict) and timeline.get("day_index") == 0 and player_state.get("day_history"):
+        # Preserve a standalone opening action in the daily instructions only.
+        daily_constraint = build_daily_story_mode_constraint(
+            player_state, character_settings, language
+        ) if daily_mode else ""
+        if (
+            isinstance(timeline, dict)
+            and daily_mode
+            and int(timeline.get("day_index") or 0) == 0
+            and player_state.get("day_history")
+        ):
             # A restarted timeline has no yesterday. Isolate every prompt builder
             # (including long context and options) without changing the save.
             player_state = {**player_state, "day_history": []}
@@ -922,11 +931,7 @@ class StoryGenerator:
             else generation_budget.allow_ai_consistency
         )
         if daily_mode:
-            prompt += build_daily_story_mode_constraint(
-                player_state,
-                character_settings,
-                language,
-            )
+            prompt += daily_constraint
 
         resume_view = player_state.get("resume_view")
         previous_failure = None

@@ -648,8 +648,10 @@ def test_safe_opening_can_quote_a_players_writing_goal(monkeypatch):
     assert len(event.options) == 3
 
 
-def test_first_day_stale_history_never_reaches_provider_or_changes_original_state():
-    previous = [{"event_description": "旧稿里的房租要到期了。", "choice": "旧稿里谈判延租"}]
+@pytest.mark.parametrize("action_only", [True, False])
+def test_first_day_separates_opening_action_from_stale_history(action_only):
+    previous = ([{"choice": "瞒着母亲我买票的事"}] if action_only else
+                [{"event_description": "旧稿里的房租要到期了。", "choice": "旧稿里谈判延租"}])
     state = {**_first_day_state(), "day_history": previous}
     client = MagicMock(model="deepseek-v4-flash")
     client.call.return_value = STYLE_VARIANT_STORY
@@ -665,6 +667,9 @@ def test_first_day_stale_history_never_reaches_provider_or_changes_original_stat
         player_state=state, character_settings={"name": "林岚"}, language="zh",
         round_number=0, round_context="", option_generator=options,
     )
-    assert "旧稿里" not in client.call.call_args.kwargs["user_prompt"]
+    prompt = client.call.call_args.kwargs["user_prompt"]
+    assert "旧稿里" not in prompt
+    assert "昨日选择：" not in prompt
+    assert prompt.count("瞒着母亲我买票的事") == int(action_only)
     assert options.generate_options_only.call_args.kwargs["player_state"]["day_history"] == []
     assert state["day_history"] == previous

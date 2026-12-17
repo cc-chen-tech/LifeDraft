@@ -1248,9 +1248,23 @@ def build_daily_story_mode_constraint(
         return ""
 
     day_index = int(timeline.get("day_index") or 0)
-    prior = (player_state.get("day_history") or [])[-1:] if day_index > 0 else []
+    history = player_state.get("day_history") or []
+    prior = history[-1:]
     prior_context = ""
-    if prior and isinstance(prior[0], dict):
+    if day_index == 0:
+        # A choice-only input can seed an action without a completed day.
+        # Never carry a saved event, its choice or its effects into day zero.
+        if len(history) == 1 and isinstance(history[0], dict) and set(history[0]) == {"choice"}:
+            from src.ai.prompt_sanitizer import sanitize_user_choice
+
+            action = sanitize_user_choice(str(history[0]["choice"] or ""))
+            if action:
+                prior_context = (
+                    f"今天要写出的行动：{action}。用第三人称写出过程，结果尚未确定。"
+                    if language == "zh" else
+                    f"Action to show today: {action}. Use third person and leave the outcome open."
+                )
+    elif prior and isinstance(prior[0], dict):
         if language == "zh":
             prior_context = (
                 f"昨日完整故事：{prior[0].get('event_description', '')}\n"
