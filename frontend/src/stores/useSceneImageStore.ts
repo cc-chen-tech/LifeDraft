@@ -9,6 +9,7 @@
  */
 import { create } from "zustand";
 import api from "@/lib/api";
+import { useSessionStore } from "./useSessionStore";
 import { useImageStore, type RoundSceneImage } from "./useImageStore";
 import type { CharacterSettings } from "@/lib/types";
 
@@ -47,6 +48,21 @@ interface SceneReviewFailure {
   referenceId: number | null;
 }
 
+interface HistorySceneError {
+  kind: 'lookup' | 'generate' | 'regenerate';
+  gameId: number;
+  week: number;
+  round: number;
+  message: string;
+}
+
+const idleHistory = {
+  historySceneError: null,
+  isLoadingHistoryImage: false,
+  isGeneratingHistoryImage: false,
+  isRegeneratingHistoryImage: false,
+};
+
 interface SceneImageState {
   // ★ 当前轮次场景插画
   roundSceneImages: RoundSceneImage[];
@@ -61,6 +77,7 @@ interface SceneImageState {
 
   // ★ 历史场景插画状态
   historySceneImage: RoundSceneImage | null;
+  historySceneError: HistorySceneError | null;
   isLoadingHistoryImage: boolean;
   isGeneratingHistoryImage: boolean;
   isRegeneratingHistoryImage: boolean;
@@ -155,7 +172,10 @@ export const useSceneImageStore = create<SceneImageState>()(
       }
     }
     const failedSceneRequests = new Set<string>();
+    // Reads, new illustrations and redraws share one history selection. A new
+    // selection invalidates even a pending write to the same chapter.
     let latestHistoryImageRequestId = 0;
+    let cacheVersion = 0;
 
     const makeRequestKey = (
       gameId: number,
@@ -207,6 +227,69 @@ export const useSceneImageStore = create<SceneImageState>()(
       (!stage || image.stage === stage)
     );
 
+    function historyImage(
+      result: Omit<RoundSceneImage, 'referenced_images'> & { game_id?: number; referenced_images?: number[] },
+      gameId: number, week: number, round: number, stage?: string, previous?: RoundSceneImage,
+    ): RoundSceneImage {
+      if ((result.game_id != null && result.game_id !== gameId) ||
+          (result.week != null && result.week !== week) || result.round_number !== round ||
+          (stage && result.stage && result.stage !== stage) ||
+          (previous && result.scene_id !== previous.scene_id)) {
+        throw new Error("插画与当前章节不符，请重新打开章节");
+      }
+      return {
+        scene_id: result.scene_id, week, round_number: round, stage: result.stage || stage || 'result',
+        story_date: result.story_date ?? previous?.story_date,
+        day_index: result.day_index ?? previous?.day_index,
+        image_url: result.image_url,
+        scene_description: result.scene_description,
+        referenced_images: result.referenced_images || [],
+        created_at: result.created_at,
+      };
+    }
+
+    // An embedded history entry or a GET started before a redraw can still
+    // reference the deleted file. Always prefer the latest known revision.
+    function latestRevision(image: RoundSceneImage) {
+      const cached = get().roundSceneImages.find(item => item.scene_id === image.scene_id &&
+        matchesSceneKey(item, image.round_number, image.week, image.stage));
+      return cached?.created_at && (!image.created_at ||
+        Date.parse(cached.created_at) >= Date.parse(image.created_at)) ? cached : image;
+    }
+
+    // The server committed this edit even if the reader has since navigated.
+    // Only patch copies still pointing at its input file. Keep the active
+    // chapter's loading state, errors and any more recent edit untouched.
+    function replaceOldCopies(previous: RoundSceneImage, saved: RoundSceneImage) {
+      sceneReadVersion++;
+      const replace = <T extends RoundSceneImage | null>(item: T) =>
+        item?.scene_id === previous.scene_id && item.image_url === previous.image_url ? saved : item;
+      set(state => ({
+        historySceneImage: replace(state.historySceneImage),
+        currentRoundSceneImage: replace(state.currentRoundSceneImage),
+        eventSceneImage: replace(state.eventSceneImage),
+        resultSceneImage: replace(state.resultSceneImage),
+        roundSceneImages: state.roundSceneImages.map(replace),
+      }));
+    }
+
+    function publishHistoryImage(image: RoundSceneImage, mutated = false) {
+      if (mutated) sceneReadVersion++; // A pending gallery snapshot predates this write.
+      const matches = (item: RoundSceneImage) => matchesSceneKey(item, image.round_number, image.week, image.stage);
+      const replace = (item: RoundSceneImage | null) =>
+        mutated && item?.scene_id === image.scene_id ? image : item;
+      set(state => ({
+        ...idleHistory,
+        historySceneImage: image,
+        currentRoundSceneImage: replace(state.currentRoundSceneImage),
+        eventSceneImage: replace(state.eventSceneImage),
+        resultSceneImage: replace(state.resultSceneImage),
+        roundSceneImages: state.roundSceneImages.some(matches)
+          ? state.roundSceneImages.map(item => matches(item) ? image : item)
+          : [...state.roundSceneImages, image],
+      }));
+    }
+
     return {
     // Initial State
     roundSceneImages: [],
@@ -221,9 +304,7 @@ export const useSceneImageStore = create<SceneImageState>()(
 
     // History
     historySceneImage: null,
-    isLoadingHistoryImage: false,
-    isGeneratingHistoryImage: false,
-    isRegeneratingHistoryImage: false,
+    ...idleHistory,
 
     // SSE
     sseConnection: null,
@@ -379,7 +460,7 @@ export const useSceneImageStore = create<SceneImageState>()(
             return;
           }
 
-          const sceneWithStage: RoundSceneImage = {
+          const sceneWithStage = latestRevision({
             scene_id: scene.scene_id,
             week: sceneWeek,
             round_number: sceneRound,
@@ -390,7 +471,7 @@ export const useSceneImageStore = create<SceneImageState>()(
             scene_description: scene.scene_description,
             referenced_images: scene.referenced_images || [],
             created_at: scene.created_at,
-          };
+          });
 
           set((state) => ({
             // ★ 只更新对应 stage 的图片，不更新 currentRoundSceneImage
@@ -577,6 +658,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       if (!gameId || !scene || isRegeneratingRoundScene) return;
 
       const version = ++redrawVersion;
+      const cache = cacheVersion;
       const { playerImages, selectedImageIndex } = useImageStore.getState();
       set({ isRegeneratingRoundScene: true, roundSceneRegenerateError: null });
 
@@ -591,8 +673,9 @@ export const useSceneImageStore = create<SceneImageState>()(
           current_scene_id: scene.scene_id,
           player_image_id: (playerImages[selectedImageIndex] || playerImages[0])?.image_id,
         });
-        if (version !== redrawVersion) return;
-        if (result.round_number !== scene.round_number || (result.stage && result.stage !== scene.stage) ||
+        if (cache !== cacheVersion) return;
+        if (result.scene_id !== scene.scene_id || result.round_number !== scene.round_number ||
+            (result.stage && result.stage !== scene.stage) ||
             (result.week != null && result.week !== scene.week)) {
           throw new Error("插画与当前场景不符，请刷新后重试");
         }
@@ -605,15 +688,8 @@ export const useSceneImageStore = create<SceneImageState>()(
           referenced_images: [],
           created_at: result.created_at || new Date().toISOString(),
         };
-        sceneReadVersion++;
-        set((state) => ({
-          currentRoundSceneImage: state.currentRoundSceneImage?.scene_id === scene.scene_id
-            ? updatedScene : state.currentRoundSceneImage,
-          roundSceneImages: state.roundSceneImages.map(s => s.scene_id === scene.scene_id ? updatedScene : s),
-          eventSceneImage: state.eventSceneImage?.scene_id === scene.scene_id ? updatedScene : state.eventSceneImage,
-          resultSceneImage: state.resultSceneImage?.scene_id === scene.scene_id ? updatedScene : state.resultSceneImage,
-          isRegeneratingRoundScene: false,
-        }));
+        replaceOldCopies(scene, updatedScene);
+        if (version === redrawVersion) set({ isRegeneratingRoundScene: false });
       } catch (err) {
         if (version !== redrawVersion) return;
         const errorMsg = err instanceof Error ? err.message : "场景插画重新生成失败";
@@ -626,7 +702,7 @@ export const useSceneImageStore = create<SceneImageState>()(
       if (!gameId) return;
 
       const requestId = ++latestHistoryImageRequestId;
-      set({ isLoadingHistoryImage: true });
+      set({ ...idleHistory, isLoadingHistoryImage: true, historySceneImage: null });
 
       try {
         const scene = stage
@@ -636,33 +712,9 @@ export const useSceneImageStore = create<SceneImageState>()(
         if (requestId !== latestHistoryImageRequestId) return;
 
         if (scene && scene.scene_id) {
+          const image = historyImage(scene, gameId, week, round, stage);
           clearReviewFailure(historySceneKey(gameId, round, week, stage));
-          const sceneWithStage: RoundSceneImage = {
-            scene_id: scene.scene_id,
-            week: scene.week ?? week,
-            round_number: scene.round_number,
-            story_date: scene.story_date,
-            day_index: scene.day_index,
-            stage: scene.stage || stage || 'result',
-            image_url: scene.image_url,
-            scene_description: scene.scene_description,
-            referenced_images: (scene as { referenced_images?: number[] }).referenced_images || [],
-            created_at: scene.created_at,
-          };
-
-          set((state) => ({
-            historySceneImage: sceneWithStage,
-            roundSceneImages: state.roundSceneImages.some(
-              s => s.week === sceneWithStage.week && s.round_number === sceneWithStage.round_number && s.stage === sceneWithStage.stage
-            )
-              ? state.roundSceneImages.map(
-                  s => s.week === sceneWithStage.week && s.round_number === sceneWithStage.round_number && s.stage === sceneWithStage.stage
-                    ? sceneWithStage
-                    : s
-                )
-              : [...state.roundSceneImages, sceneWithStage],
-            isLoadingHistoryImage: false,
-          }));
+          publishHistoryImage(latestRevision(image));
         } else {
           set({ historySceneImage: null, isLoadingHistoryImage: false });
         }
@@ -670,10 +722,13 @@ export const useSceneImageStore = create<SceneImageState>()(
         if (requestId !== latestHistoryImageRequestId) return;
 
         const error = err as { status?: number };
-        if (error.status !== 404) {
-          console.error(`[fetchHistorySceneImage] Failed:`, err);
-        }
-        set({ historySceneImage: null, isLoadingHistoryImage: false });
+        set({
+          ...idleHistory,
+          historySceneImage: null,
+          historySceneError: error.status === 404 ? null : {
+            kind: 'lookup', gameId, week, round, message: "暂时无法获取历史插画，请重试",
+          },
+        });
       }
     },
 
@@ -690,7 +745,9 @@ export const useSceneImageStore = create<SceneImageState>()(
         return;
       }
 
-      set({ isGeneratingHistoryImage: true });
+      if (get().isGeneratingHistoryImage || get().isRegeneratingHistoryImage) return;
+      const requestId = ++latestHistoryImageRequestId;
+      set({ ...idleHistory, isGeneratingHistoryImage: true });
 
       const playerImageId = (playerImages[selectedImageIndex] || playerImages[0])?.image_id;
       try {
@@ -707,45 +764,32 @@ export const useSceneImageStore = create<SceneImageState>()(
           day_index: dayIndex,
         });
 
-        const newScene: RoundSceneImage = {
-          scene_id: result.scene_id,
-          week: result.week ?? week,
-          round_number: result.round_number,
-          story_date: result.story_date,
-          day_index: result.day_index,
-          stage: result.stage ?? stage,
-          image_url: result.image_url,
-          scene_description: result.scene_description,
-          referenced_images: [],
-          created_at: result.created_at,
-        };
-
-        set((state) => ({
-          historySceneImage: newScene,
-          roundSceneImages: state.roundSceneImages.some(s => s.week === newScene.week && s.round_number === newScene.round_number && s.stage === newScene.stage)
-            ? state.roundSceneImages.map(s => s.week === newScene.week && s.round_number === newScene.round_number && s.stage === newScene.stage ? newScene : s)
-            : [...state.roundSceneImages, newScene],
-          isGeneratingHistoryImage: false,
-        }));
+        if (requestId !== latestHistoryImageRequestId) return;
+        const image = historyImage(result, gameId, week, round, stage);
+        publishHistoryImage(image, true);
         clearReviewFailure(historySceneKey(gameId, round, week, stage));
-        console.log(`[generateHistorySceneImage] Scene generated: scene_id=${result.scene_id}`);
       } catch (err) {
-        console.error(`[generateHistorySceneImage] Failed:`, err);
-        set({ isGeneratingHistoryImage: false });
+        if (requestId !== latestHistoryImageRequestId) return;
         const key = historySceneKey(gameId, round, week, stage);
-        if (recordReviewFailure(key, playerImageId ?? null, err as Error, storyText)) throw err;
+        if (recordReviewFailure(key, playerImageId ?? null, err as Error, storyText)) {
+          set({ isGeneratingHistoryImage: false });
+          throw err;
+        }
+        const message = err instanceof Error ? err.message : "历史场景插画生成失败";
+        set({ ...idleHistory, historySceneError: { kind: 'generate', gameId, week, round, message } });
       }
     },
 
     regenerateHistorySceneImage: async ({ gameId, week, round, storyText, characterSettings, playerName, userPrompt, sceneId }) => {
       const { playerImages, selectedImageIndex } = useImageStore.getState();
 
-      if (!gameId) {
-        console.error("[regenerateHistorySceneImage] Missing gameId");
-        return;
-      }
+      const { historySceneImage: scene, isRegeneratingHistoryImage, isGeneratingHistoryImage } = get();
+      if (!gameId || isRegeneratingHistoryImage || isGeneratingHistoryImage ||
+          !scene || scene.scene_id !== sceneId || !matchesSceneKey(scene, round, week)) return;
 
-      set({ isRegeneratingHistoryImage: true });
+      const requestId = ++latestHistoryImageRequestId;
+      const cache = cacheVersion;
+      set({ ...idleHistory, isRegeneratingHistoryImage: true });
 
       try {
         const selectedImage = playerImages[selectedImageIndex] || playerImages[0];
@@ -762,47 +806,34 @@ export const useSceneImageStore = create<SceneImageState>()(
           player_image_id: playerImageId,
         });
 
-        const updatedScene: RoundSceneImage = {
-          scene_id: result.scene_id,
-          week: result.week ?? week,
-          round_number: result.round_number,
-          stage: result.stage ?? 'result',
-          image_url: result.image_url,
-          scene_description: result.scene_description,
-          referenced_images: [],
-          created_at: result.created_at,
-        };
-
-        set((state) => ({
-          historySceneImage: updatedScene,
-          roundSceneImages: state.roundSceneImages.some(s => s.week === updatedScene.week && s.round_number === updatedScene.round_number && s.stage === updatedScene.stage)
-            ? state.roundSceneImages.map(s => s.week === updatedScene.week && s.round_number === updatedScene.round_number && s.stage === updatedScene.stage ? updatedScene : s)
-            : [...state.roundSceneImages, updatedScene],
-          isRegeneratingHistoryImage: false,
-        }));
-        console.log(`[regenerateHistorySceneImage] Scene regenerated: scene_id=${result.scene_id}`);
+        if (cache !== cacheVersion) return;
+        const saved = historyImage(result, gameId, week, round, scene.stage, scene);
+        if (requestId !== latestHistoryImageRequestId) {
+          replaceOldCopies(scene, saved);
+          return;
+        }
+        publishHistoryImage(saved, true);
       } catch (err) {
-        console.error(`[regenerateHistorySceneImage] Failed:`, err);
-        set({ isRegeneratingHistoryImage: false });
+        if (requestId !== latestHistoryImageRequestId) return;
+        const message = err instanceof Error ? err.message : "历史场景插画重新生成失败";
+        set({ ...idleHistory, historySceneError: { kind: 'regenerate', gameId, week, round, message } });
       }
     },
 
     setHistorySceneImage: (image) => {
-      latestHistoryImageRequestId += 1;
-      set((state) => ({
-        historySceneImage: image,
-        roundSceneImages: image
-          ? state.roundSceneImages.some(s => s.week === image.week && s.round_number === image.round_number && s.stage === image.stage)
-            ? state.roundSceneImages.map(s => s.week === image.week && s.round_number === image.round_number && s.stage === image.stage ? image : s)
-            : [...state.roundSceneImages, image]
-          : state.roundSceneImages,
-        isLoadingHistoryImage: false,
-      }));
+      latestHistoryImageRequestId++;
+      if (image) {
+        publishHistoryImage(latestRevision(image));
+      } else {
+        set({ ...idleHistory, historySceneImage: null });
+      }
     },
 
     // ==================== Cache Actions ====================
     clearImageCache: () => {
+      cacheVersion++;
       get().cancelSceneRead();
+      latestHistoryImageRequestId++;
       console.log("[clearImageCache] Clearing image cache...");
       failedSceneRequests.clear();
       set({
@@ -816,9 +847,7 @@ export const useSceneImageStore = create<SceneImageState>()(
         isRegeneratingRoundScene: false,
         roundSceneRegenerateError: null,
         historySceneImage: null,
-        isLoadingHistoryImage: false,
-        isGeneratingHistoryImage: false,
-        isRegeneratingHistoryImage: false,
+        ...idleHistory,
       });
       useImageStore.getState().clearCache?.();
       console.log("[clearImageCache] Image cache cleared");
@@ -842,6 +871,7 @@ export const useSceneImageStore = create<SceneImageState>()(
     },
 
     clearCurrentRoundImages: () => {
+      cacheVersion++;
       get().cancelSceneRead();
       set({
         roundSceneImages: [],
@@ -972,3 +1002,13 @@ export const useSceneImageStore = create<SceneImageState>()(
     },
   }})
 ;
+
+// Scene coordinates can repeat across saves. Invalidate pending requests even
+// when the reader switches away and back before a response arrives.
+useSessionStore.subscribe((state, previous) => {
+  if (state.gameId !== previous.gameId) {
+    const scenes = useSceneImageStore.getState();
+    scenes.setHistorySceneImage(null);
+    scenes.clearCurrentRoundImages();
+  }
+});

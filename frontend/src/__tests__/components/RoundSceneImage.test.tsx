@@ -6,6 +6,7 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { RoundSceneImageDisplay } from '@/components/game/RoundSceneImage';
+import { useSceneImageStore } from '@/stores/useSceneImageStore';
 import { useGameStore } from '@/stores/useGameStore';
 
 describe('RoundSceneImageDisplay', () => {
@@ -101,6 +102,29 @@ describe('RoundSceneImageDisplay', () => {
       referenced_images: [],
       created_at: '2024-01-01',
     };
+
+    it('stops after one failed image retry without invalidating the chapter or triggering generation', () => {
+      const scene = { ...mockSceneImage, week: 0 };
+      const store = useSceneImageStore;
+      store.setState({ eventSceneImage: scene });
+      const view = render(<RoundSceneImageDisplay {...defaultProps} sceneImage={scene} />);
+      fireEvent.click(screen.getByText('重新生成插画'));
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: '改成夜景' } });
+      fireEvent.error(screen.getByRole('img'));
+      expect(store.getState().eventSceneImage).toBe(scene);
+      const retry = screen.getByRole('img');
+      fireEvent.error(retry);
+      expect(screen.getByRole('img')).toBe(retry);
+      fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+      expect(screen.getByRole('img')).not.toBe(retry);
+      expect(screen.getByRole('textbox')).toHaveValue('改成夜景');
+      expect(mockOnRefresh).not.toHaveBeenCalled();
+      expect(store.getState().eventSceneImage).toBe(scene);
+      view.rerender(<RoundSceneImageDisplay {...defaultProps} sceneImage={{ ...scene, image_url: '/replacement' }} />);
+      expect(screen.queryByRole('textbox')).toBeNull();
+      expect(screen.queryByText('图片加载失败')).toBeNull();
+      store.setState({ eventSceneImage: null });
+    });
 
     it('keeps refresh and editing available inside the compact cover', () => {
       render(<RoundSceneImageDisplay {...defaultProps} compact sceneImage={mockSceneImage} />);

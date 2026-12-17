@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Loader2, ImageIcon, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { SceneImageMedia } from "./SceneImageMedia";
 import { FormField } from "@/components/story101";
 import type { RoundSceneImage } from "@/stores/useGameStore";
 import { useGameStore } from "@/stores/useGameStore";
@@ -33,63 +34,20 @@ export function RoundSceneImageDisplay({
   announceError = true,
   retryable = true,
   compact = false,
-  currentRound,
   label,
   onRefresh,
   onRetryGeneration,
   onRegenerate,
 }: RoundSceneImageProps) {
-  const [imageLoaded, setImageLoaded] = useState(false);
   const [showRegenerateInput, setShowRegenerateInput] = useState(false);
   const [regeneratePrompt, setRegeneratePrompt] = useState("");
-  const [retryCount, setRetryCount] = useState(0);  // ★ 重试计数器
-  const [imageError, setImageError] = useState(false);  // ★ 图片加载错误
-  
-  // ★ 从 store 获取设置和方法
   const enableSceneImage = useGameStore((s) => s.enableSceneImage);
-  const clearImageCache = useGameStore((s) => s.clearImageCache);
   const regenerateError = useSceneImageStore((s) => s.roundSceneRegenerateError);
-  const invalidateSceneImage = useSceneImageStore((s) => s.invalidateSceneImage);
 
-  // 当场景变化时重置加载状态（包括重新生成）
   useEffect(() => {
-    setImageLoaded(false);
-    setImageError(false);
-    setRetryCount(0);
     setShowRegenerateInput(false);
     setRegeneratePrompt("");
-  }, [sceneImage?.scene_id, sceneImage?.created_at]);  // ★ 也监听 created_at 变化
-
-  // ★ 图片加载失败时的处理
-  const handleImageError = useCallback(() => {
-    console.warn("[RoundSceneImage] Image load failed:", sceneImage?.image_url);
-    setImageError(true);
-    setImageLoaded(true);  // 停止加载动画
-    
-    // ★ 如果是第一次失败，尝试清理该场景缓存并重试（不清空全局图片缓存）
-    if (retryCount === 0) {
-      console.log("[RoundSceneImage] Invalidating scene cache and retrying...");
-      invalidateSceneImage(
-        sceneImage?.week ?? 0,
-        sceneImage?.round_number ?? currentRound,
-        sceneImage?.stage ?? "event",
-      );
-      setRetryCount(1);
-      // 强制刷新图片
-      setTimeout(() => {
-        onRefresh();
-      }, 500);
-    }
-  }, [
-    currentRound,
-    invalidateSceneImage,
-    onRefresh,
-    retryCount,
-    sceneImage?.image_url,
-    sceneImage?.round_number,
-    sceneImage?.stage,
-    sceneImage?.week,
-  ]);
+  }, [sceneImage?.scene_id, sceneImage?.created_at, sceneImage?.image_url]);
 
   // 如果禁用自动生成，不显示组件
   if (!enableSceneImage) {
@@ -183,48 +141,7 @@ export function RoundSceneImageDisplay({
       data-slot="round-scene-figure"
       className="mb-6 overflow-hidden rounded-none border-y border-[var(--border-default)] bg-transparent shadow-none"
     >
-      {/* 图片区域 */}
-      <div data-reader-image={imageLoaded && !imageError ? "ready" : undefined} className="relative aspect-video bg-[var(--surface-subtle)]">
-        {!imageLoaded && (
-          <div className="absolute inset-0 flex items-center justify-center">
-            <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
-          </div>
-        )}
-        <img
-          key={`${sceneImage.image_url}-${sceneImage.created_at}-${retryCount}`}
-          src={sceneImage.created_at ? `${sceneImage.image_url}${sceneImage.image_url.includes('?') ? '&' : '?'}t=${new Date(sceneImage.created_at).getTime()}` : sceneImage.image_url}
-          alt={sceneImage.scene_description}
-          className={cn(
-            "w-full h-full object-cover transition-opacity duration-300",
-            imageLoaded ? "opacity-100" : "opacity-0"
-          )}
-          onLoad={() => {
-            setImageLoaded(true);
-            setImageError(false);
-          }}
-          onError={handleImageError}
-        />
-
-        {/* ★ 图片加载错误提示 */}
-        {imageError && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-[var(--surface-reading)] gap-2">
-            <ImageIcon className="w-8 h-8 text-muted-foreground opacity-50" />
-            <span className="text-xs text-muted-foreground">图片加载失败</span>
-            <Button
-              variant="narrative"
-              size="touch"
-              onClick={() => {
-                clearImageCache();
-                onRefresh();
-              }}
-              disabled={isLoading}
-            >
-              <RefreshCw className="w-3 h-3 mr-1" />
-              重新加载
-            </Button>
-          </div>
-        )}
-      </div>
+      <SceneImageMedia scene={sceneImage} busy={isLoading || isRegenerating} />
 
       {/* 描述区域 */}
       <figcaption className="border-t border-[var(--border-default)] py-3">
@@ -299,7 +216,7 @@ export function RoundSceneImageDisplay({
                 variant="narrative"
                 size="touch"
                 onClick={handleRegenerate}
-                disabled={isRegenerating || !regeneratePrompt.trim()}
+                disabled={isLoading || isRegenerating || !regeneratePrompt.trim()}
               >
                 {isRegenerating && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
                 {isRegenerating ? "正在重绘" : "确认生成"}

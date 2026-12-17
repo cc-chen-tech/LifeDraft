@@ -698,6 +698,7 @@ export default function PlayPage() {
         isGenerating={isGeneratingHistoryImage}
         isRegenerating={isRegeneratingHistoryImage}
         gameId={Number(gameId)}
+        dayIndex={currentHistoryRound.day_index}
         week={currentHistoryRound.week}
         round={currentHistoryRound.round}
         storyText={historyDisplayText || ""}

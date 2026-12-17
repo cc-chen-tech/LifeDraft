@@ -1300,14 +1300,51 @@ describe("StoryListeningExperience", () => {
     }
   });
 
-  it("restores the original voice only at a browser paragraph boundary after explicit recovery", async () => {
-    const response = deferred<Awaited<ReturnType<typeof api.voice_reading.getJob>>>();
-    voiceApi.getJob.mockReturnValue(response.promise);
+  function captureBrowserNarration() {
     const spoken: SpeechSynthesisUtterance[] = [];
     const oldSpeech = window.speechSynthesis;
     const oldUtterance = window.SpeechSynthesisUtterance;
     Object.defineProperty(window, "speechSynthesis", { configurable: true, value: { cancel: jest.fn(), getVoices: () => [], speak: (value: SpeechSynthesisUtterance) => spoken.push(value) } });
     Object.defineProperty(window, "SpeechSynthesisUtterance", { configurable: true, value: class { constructor(public text: string) {} } });
+    return {
+      spoken,
+      restore() {
+        Object.defineProperty(window, "speechSynthesis", { configurable: true, value: oldSpeech });
+        Object.defineProperty(window, "SpeechSynthesisUtterance", { configurable: true, value: oldUtterance });
+      },
+    };
+  }
+
+  it.each(["pause", "seek after completion"])("keeps the selected system narration paragraph on %s", async action => {
+    const { spoken, restore } = captureBrowserNarration();
+    voiceApi.requestReading.mockRejectedValueOnce(new Error("unavailable"));
+    try {
+      renderExperience();
+      fireEvent.click(await screen.findByRole("button", { name: "使用系统朗读" }));
+      fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
+      act(() => spoken[0].onstart?.(new Event("start") as SpeechSynthesisEvent));
+      if (action === "pause") {
+        fireEvent.click(screen.getByRole("button", { name: "暂停朗读" }));
+        await waitFor(() => expect(voiceApi.updateProgress).toHaveBeenCalledTimes(2));
+        expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(
+          expect.objectContaining({ paragraph_index: 1, position_ms: 0, completed: false }),
+        );
+      } else {
+        act(() => spoken[0].onend?.(new Event("end") as SpeechSynthesisEvent));
+        fireEvent.click(screen.getByRole("button", { name: "关闭选项" }));
+        fireEvent.change(screen.getByLabelText("朗读进度"), { target: { value: "1500" } });
+      }
+      fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+      expect(spoken[1].text).toBe("第二段故事。");
+    } finally {
+      restore();
+    }
+  });
+
+  it("restores the original voice only at a browser paragraph boundary after explicit recovery", async () => {
+    const response = deferred<Awaited<ReturnType<typeof api.voice_reading.getJob>>>();
+    voiceApi.getJob.mockReturnValue(response.promise);
+    const { spoken, restore } = captureBrowserNarration();
     try {
       renderExperience();
       fireEvent.click(await screen.findByRole("button", { name: "使用系统朗读" }));
@@ -1327,8 +1364,7 @@ describe("StoryListeningExperience", () => {
       expect(voiceApi.updateSettings).not.toHaveBeenCalled();
       expect(voiceApi.requestReading).toHaveBeenCalledTimes(1);
     } finally {
-      Object.defineProperty(window, "speechSynthesis", { configurable: true, value: oldSpeech });
-      Object.defineProperty(window, "SpeechSynthesisUtterance", { configurable: true, value: oldUtterance });
+      restore();
     }
   });
 
@@ -1612,6 +1648,35 @@ describe("StoryListeningExperience", () => {
     Object.defineProperty(audio, "duration", { configurable: true, value: 9 });
     fireEvent.loadedMetadata(audio);
     expect(audio.currentTime).toBe(4);
+  });
+
+  it.each(["manual", "automatic"])("preserves restored progress during %s reload of a blocked preload", async mode => {
+    jest.useFakeTimers();
+    voiceApi.getProgress.mockResolvedValueOnce({ paragraph_index: 1, position_ms: 500 } as never);
+    play.mockRejectedValueOnce(new DOMException("Tap required", "NotAllowedError"));
+    renderExperience();
+    await screen.findByText("语音已就绪，点播放继续朗读");
+    const audio = document.querySelector("audio")!;
+    Object.defineProperty(audio, "duration", { configurable: true, value: 9 });
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(4.5);
+    Object.defineProperty(audio, "error", { configurable: true, value: { code: 2 } });
+    fireEvent.error(audio);
+    if (mode === "manual") {
+      fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+      expect(play).toHaveBeenCalledTimes(2);
+    } else {
+      await act(async () => { jest.advanceTimersByTime(8000); });
+      expect(play).toHaveBeenCalledTimes(1);
+    }
+    expect(load).toHaveBeenCalledTimes(1);
+    Object.defineProperty(audio, "error", { configurable: true, value: null });
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(4.5);
+    expect(screen.getByText("第 2 段")).toBeVisible();
+    expect(voiceApi.updateProgress).not.toHaveBeenCalled();
   });
 
   it("persists voice and speed changes before rebuilding the chapter audio", async () => {

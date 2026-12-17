@@ -1022,6 +1022,15 @@ export function StoryListeningExperience({
     notifyChapterComplete();
   };
 
+  const reloadPreservingPosition = (audio: HTMLAudioElement) => {
+    // load() resets the clock even if metadata already restored our cue.
+    // A seek requested before metadata still takes precedence.
+    if (!pendingSavedProgressRef.current) {
+      pendingResumePositionRef.current ??= Math.max(0, audio.currentTime * 1000);
+    }
+    audio.load();
+  };
+
   const armRecoveryWatchdog = (
     audio: HTMLAudioElement,
     source: string,
@@ -1052,7 +1061,7 @@ export function StoryListeningExperience({
         if (!audio.error || recoveredParagraphsRef.current.has(paragraphIndex)) return;
         recoveredParagraphsRef.current.add(paragraphIndex);
         recordAudioDiagnostic("automatic_recovery");
-        audio.load();
+        reloadPreservingPosition(audio);
         return;
       }
       setNetworkRetryVisible(true);
@@ -1134,8 +1143,8 @@ export function StoryListeningExperience({
         cancelActivePlayback();
         autoPlayRequestedRef.current = false;
         setStatus("paused");
-        const duration = currentSegment?.duration_ms ?? 0;
-        persistProgress(activeParagraph, duration);
+        // Speech synthesis resumes at the paragraph start, not its estimated end.
+        persistProgress(activeParagraph, 0);
         return;
       }
       autoPlayRequestedRef.current = true;
@@ -1177,7 +1186,7 @@ export function StoryListeningExperience({
     if (activeAudioSource) {
       if (audio.error) {
         clearRecoveryWatchdog();
-        audio.load();
+        reloadPreservingPosition(audio);
       }
       playAudio(audio, activeAudioSource, true);
     }
@@ -1214,6 +1223,7 @@ export function StoryListeningExperience({
         .reduce((total, value) => total + segmentDuration(value), 0);
     const paragraphPositionMs = Math.max(0, target - startMs);
     setEndedSceneSource(null);
+    finalSegmentEndedRef.current = false;
     const wasPlaying = status === "playing";
     if (browserFallback) {
       cancelActivePlayback();
@@ -1240,7 +1250,6 @@ export function StoryListeningExperience({
     const targetIsChapter = !sceneQueueMode || segment.audio_url === providerChapterSource;
     pendingResumePositionRef.current = !segment.audio_url ? null : targetIsChapter ? target : paragraphPositionMs;
     autoPlayRequestedRef.current = wasPlaying;
-    finalSegmentEndedRef.current = false;
     setNetworkRetryRequired(false);
     setNetworkRetryVisible(false);
     persistProgress(segment.paragraph_index, paragraphPositionMs);

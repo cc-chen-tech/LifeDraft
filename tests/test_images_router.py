@@ -907,3 +907,27 @@ class TestRoundSceneImage:
             "Week parameter should be required to prevent returning wrong week images. "
             "This prevents the bug where images from different weeks but same round were returned."
         )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_redraw_returns_a_conflict_instead_of_a_server_error(monkeypatch):
+    from fastapi import HTTPException
+    from src.api.routers import images
+    from src.api.schemas import RegenerateRoundSceneRequest
+    from src.services.image_service import SceneRedrawConflict
+
+    service = MagicMock()
+    service.regenerate_round_scene_image.side_effect = SceneRedrawConflict("场景插画已变更，请刷新后重试")
+    monkeypatch.setattr(images, "ImageService", lambda _db: service)
+    ownership = MagicMock()
+    monkeypatch.setattr(images, "verify_game_ownership", ownership)
+    db = MagicMock()
+    request = RegenerateRoundSceneRequest(
+        game_id=1, round_number=1, story_text="清晨", player_name="江蓝",
+        user_prompt="调亮", current_scene_id=2,
+    )
+    with pytest.raises(HTTPException) as error:
+        await images.regenerate_round_scene_image(request, db=db, user=1)
+    ownership.assert_called_once_with(db, 1, 1)
+    assert error.value.status_code == 409
+    assert error.value.detail == "场景插画已变更，请刷新后重试"
