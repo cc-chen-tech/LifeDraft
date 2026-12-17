@@ -629,3 +629,42 @@ def test_first_day_fast_never_exceeds_two_prose_calls_on_meta(monkeypatch):
     )
     assert client.call.call_count == 2
     assert event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
+
+
+def test_safe_opening_can_quote_a_players_writing_goal(monkeypatch):
+    """A literal player goal in the local template isn't a model's author aside."""
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    state = {**_first_day_state(), "life_vision": "我想把这个故事写成一本书"}
+    client = MagicMock()
+    client.call.return_value = "这个故事才刚刚开始。" + STYLE_VARIANT_STORY
+    event = StoryGenerator(client, quality_level=QualityLevel.EXPERT).generate_round_event(
+        player_state=state, character_settings={"name": "林岚"}, language="zh",
+        round_number=0, round_context="", option_generator=MagicMock(),
+    )
+    assert event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
+    assert "我想把这个故事写成一本书" in event.event_description
+    assert "才刚刚开始" not in event.event_description
+    assert len(event.options) == 3
+
+
+def test_first_day_stale_history_never_reaches_provider_or_changes_original_state():
+    previous = [{"event_description": "旧稿里的房租要到期了。", "choice": "旧稿里谈判延租"}]
+    state = {**_first_day_state(), "day_history": previous}
+    client = MagicMock(model="deepseek-v4-flash")
+    client.call.return_value = STYLE_VARIANT_STORY
+    options = MagicMock()
+    options.generate_options_only.return_value = GameEvent(
+        event_description=STYLE_VARIANT_STORY,
+        options=[EventOption(text="继续", effects={}) for _ in range(3)],
+    )
+    options.validate_options_consistency.return_value = []
+    generator = StoryGenerator(client, quality_level=QualityLevel.FAST)
+    generator._soft_narrative_lengths = True
+    generator.generate_round_event(
+        player_state=state, character_settings={"name": "林岚"}, language="zh",
+        round_number=0, round_context="", option_generator=options,
+    )
+    assert "旧稿里" not in client.call.call_args.kwargs["user_prompt"]
+    assert options.generate_options_only.call_args.kwargs["player_state"]["day_history"] == []
+    assert state["day_history"] == previous

@@ -787,6 +787,10 @@ class StoryGenerator:
         """
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
+        if daily_mode and isinstance(timeline, dict) and timeline.get("day_index") == 0 and player_state.get("day_history"):
+            # A restarted timeline has no yesterday. Isolate every prompt builder
+            # (including long context and options) without changing the save.
+            player_state = {**player_state, "day_history": []}
         if (
             daily_mode
             or self._unified_narrative_budgets
@@ -1008,7 +1012,7 @@ class StoryGenerator:
             available_people_names, required_people_names, language
         )
 
-        def _quick_validate_round_story_impl(candidate: str) -> QuickValidationResult:
+        def _quick_validate_round_story_impl(candidate: str, *, model_draft: bool) -> QuickValidationResult:
             result = quick_validate_story(
                 story_text=candidate,
                 character_settings=character_settings,
@@ -1026,7 +1030,7 @@ class StoryGenerator:
             # Reject meta narration before spending a scarce consistency judgment.
             # Keep excerpts out of quick issues (they are logged) and retain the
             # final Harness gate for the exact prose returned after any repairs.
-            if daily_mode and self._harness_enabled:
+            if model_draft and daily_mode and self._harness_enabled:
                 meta_ok, _, _ = validate_no_meta_narration(candidate, {})
                 if not meta_ok:
                     opening_hard.append("no_meta_narration")
@@ -1044,10 +1048,10 @@ class StoryGenerator:
                             attempt=provider_requests_used, finding_codes=[f.code for f in result.findings])
             return result
 
-        def _quick_validate_round_story(candidate: str) -> QuickValidationResult:
+        def _quick_validate_round_story(candidate: str, *, model_draft: bool = True) -> QuickValidationResult:
             try:
                 with story_diagnostic_context(attempt_id=f"{generation_operation_id}:{provider_requests_used}"):
-                    return _quick_validate_round_story_impl(candidate)
+                    return _quick_validate_round_story_impl(candidate, model_draft=model_draft)
             except StoryGenerationFailure:
                 raise
             except Exception as error:
@@ -2364,7 +2368,9 @@ class StoryGenerator:
             )
             if safe_opening:
                 safe_opening = normalize_generated_story(safe_opening, language=language)
-                safe_result = _quick_validate_round_story(safe_opening)
+                # The local template may quote a writing goal like “这个故事”.
+                # Keep its original cast, era, safety and structure checks.
+                safe_result = _quick_validate_round_story(safe_opening, model_draft=False)
                 if (
                     safe_result.passed
                     and not _hard_shape_issues(safe_opening)

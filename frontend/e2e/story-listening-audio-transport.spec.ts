@@ -636,12 +636,15 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expectRealPlayback(page);
     await page.reload();
 
-    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
-    const audio = page.locator('audio[data-active="true"]');
-    await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
+    // Check the first moving clock before waiting for the label. A restart
+    // at zero can reach paragraph two within the label's five-second timeout.
     await expectRealPlayback(page);
-    // Do not wait for an incorrect restart at zero to reach paragraph two.
-    expect(await audio.evaluate(element => (element as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4);
+    const audio = page.locator('audio[data-active="true"]');
+    const position = await audio.evaluate(element => (element as HTMLAudioElement).currentTime);
+    expect(position).toBeGreaterThanOrEqual(4);
+    expect(position).toBeLessThan(8);
+    await expect(audio).toHaveAttribute('src', FIXTURE_AUDIO_PATH);
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     expect(fixture.audioRequests[0]).toBe(FIXTURE_AUDIO_PATH);
   });
 
