@@ -468,6 +468,11 @@ class GenerationCallTracker:
         return self.prose_calls + self.validation_calls + self.option_calls
 
     @property
+    def last_category(self) -> Optional[CallCategory]:
+        """The next recovery request inherits this category and its allowance."""
+        return self._last_category
+
+    @property
     def elapsed_seconds(self) -> float:
         return self._clock() - self._started_at
 

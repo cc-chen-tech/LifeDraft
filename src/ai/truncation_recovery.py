@@ -149,9 +149,13 @@ def _story_anchor(text: str, language: str) -> str:
     return prefixes[0] + separator if prefixes else ""
 
 
-def _opening_anchor(text: str, budget: Optional[NarrativeBudget]) -> str:
-    if budget and budget.kind == NarrativeKind.OPENING and budget.language == "zh":
-        if re.fullmatch(r"[\u4e00-\u9fff]{6}", text[-6:]):
+def _chinese_prose_anchor(text: str, budget: Optional[NarrativeBudget]) -> str:
+    if (
+        budget
+        and budget.kind in {NarrativeKind.OPENING, NarrativeKind.CONTINUATION}
+        and budget.language == "zh"
+    ):
+        if re.fullmatch(r"\S{5}[\u4e00-\u9fff]", text[-6:]):
             return text[-6:]
     return ""
 
@@ -173,14 +177,16 @@ def _recovery_suffix(
             return part[len(anchor) :]
         if part.lstrip().startswith(("{", "[", "```")):
             return None
-    opening_anchor = _opening_anchor(previous, budget)
-    if opening_anchor:
+    prose_anchor = _chinese_prose_anchor(previous, budget)
+    if prose_anchor:
         label = re.match(r"^\s*(?:（接上文）|\(接上文\))\s*", part)
         rest = part[label.end() :] if label else part
-        for size in range(min(500, len(rest), len(previous)), len(opening_anchor) - 1, -1):
+        for size in range(min(500, len(rest), len(previous)), len(prose_anchor) - 1, -1):
             if previous.endswith(rest[:size]):
                 return rest[size:]
-        if label:
+        # A partial echo such as "像是" could also be intentional repetition.
+        # Ask again within the same budget instead of guessing at a deletion.
+        if label or any(previous.endswith(rest[:n]) for n in range(2, len(prose_anchor))):
             return None
     return _confirmed_suffix(part, _english_prefixes(previous, language))
 
@@ -208,12 +214,26 @@ def _invalid_json_join(text: str) -> bool:
     return duplicate
 
 
-def _opening_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
-    """Count the whole opening before shortening the excerpt for the prompt."""
-    if budget is None or budget.kind != NarrativeKind.OPENING:
+def _prose_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
+    """Count all saved prose before shortening the excerpt for the prompt."""
+    if budget is None or budget.kind not in {NarrativeKind.OPENING, NarrativeKind.CONTINUATION}:
         return ""
     used = measure_narrative_length(text, budget.language)
     remaining = budget.length.target_max - used
+    if budget.kind == NarrativeKind.CONTINUATION:
+        if budget.language == "zh":
+            if used >= budget.length.target_min:
+                return " 选择结果的篇幅已达标。只收完当前句就停，不增加新场景或对话。"
+            return (
+                f" 篇幅和对话轮次要求针对整个选择结果，已写{used}字。"
+                f"只补完当前场景，最多再写{remaining}字就结束。不要另起一轮对话。"
+            )
+        if used >= budget.length.target_min:
+            return " The choice scene is long enough. Finish the current sentence and stop."
+        return (
+            f" The length and dialogue goals cover the entire choice scene. You have already written {used} words."
+            f" End this scene in at most {remaining} more words. Do not start another exchange."
+        )
     if budget.language == "zh":
         if used >= budget.length.target_min:
             return " 开场篇幅已达标，只收完当前句就结束，不再展开新情节。"
@@ -302,7 +322,7 @@ class TruncationRecovery:
                 f"{original_prompt}\n\n{label}\n{excerpt}\n\n{instruction}\n"
                 '{"story_continuation":"' + anchor
             )
-        instruction += _opening_progress(partial_response, budget)
+        instruction += _prose_progress(partial_response, budget)
         prefixes = _english_prefixes(partial_response, language)
         # A JSON string can also break on whitespace or in Chinese, where
         # there is no English word overlap. Its closing quote is mandatory.
@@ -320,12 +340,12 @@ class TruncationRecovery:
                 " End the string with a double quote, then a comma before any remaining fields."
                 " Close the original JSON. Do not start a separate object."
             )
-        opening_anchor = _opening_anchor(partial_response, budget)
-        if opening_anchor:
-            partial_response = partial_response[: -len(opening_anchor)]
+        prose_anchor = _chinese_prose_anchor(partial_response, budget)
+        if prose_anchor:
+            partial_response = partial_response[: -len(prose_anchor)]
             instruction += (
-                " 从最后一行的原文开始，只抄这六个字一次，再接着写，不加任何标签。\n"
-                + opening_anchor
+                " 从最后一行的原文开始，原样抄这六个字符一次，再接着写，不加任何标签。\n"
+                + prose_anchor
             )
         elif prefixes:
             overlap = prefixes[0]
@@ -374,7 +394,15 @@ class TruncationRecovery:
         continuations, and every one is charged to the original operation.
         """
         full_text = partial_response
-        budget = generation_tracker.budget if generation_tracker else None
+        # The same tracker can also be used for validation or custom-choice
+        # JSON. Neither is a scene, even when charged to the prose allowance.
+        budget = (
+            generation_tracker.budget
+            if generation_tracker
+            and generation_tracker.last_category == "prose"
+            and not full_text.lstrip().startswith(("{", "[", "```", "<"))
+            else None
+        )
         limit = self._compute_continuation_max_tokens(call_kwargs.pop("max_tokens", None))
         call_kwargs.pop("stream_callback", None)
         recovery_scope = (
@@ -391,7 +419,7 @@ class TruncationRecovery:
                     limit,
                 )
                 part = client_call(
-                    system_prompt=system_prompt + _opening_progress(full_text, budget),
+                    system_prompt=system_prompt + _prose_progress(full_text, budget),
                     user_prompt=self.build_continuation_prompt(
                         original_prompt,
                         full_text,

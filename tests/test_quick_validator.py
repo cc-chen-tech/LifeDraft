@@ -8,6 +8,55 @@ from src.ai.quick_validator import (QuickValidationResult, QuickValidator,
 pytestmark = [pytest.mark.unit]
 
 
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "The signal meant 'turn to port.'",
+        "They heard the order to turn starboard.",
+        "She made a note to check the emergency lamp's fuel level tomorrow.",
+        "The lighthouse stood above sea level.",
+        "That signal could save lives.",
+        "She turned off the lamp to save the remaining fuel.",
+        "He used a smaller boat to save fuel.",
+        "The night was quiet again, save for the lapping water.",
+        "She swept the beam twice with a pause at the turn.",
+        "He filed a maintenance request for the emergency system.",
+        "The boat made a sharp turn.",
+    ],
+)
+def test_narrative_word_sense_is_not_a_meta_reference(sentence):
+    assert quick_validate_story(sentence, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "sentence,word",
+    [
+        ("Turn port. Wait for your next turn.", "turn"),
+        ("Her fuel level fell. She reached level 12.", "level"),
+        ("Save lives. Open the save slot.", "save"),
+        ("Save for the lamp, everything was dark. Press SAVE.", "SAVE"),
+        ("The player can turn to port.", "player"),
+        ("A wave rose to eye level. The NPC appeared.", "NPC"),
+        ("The emergency system failed. The system granted a bonus.", "system"),
+        ("Press Save for a new checkpoint.", "Save"),
+        ("Tap “Save for later” to pause.", "Save"),
+        ("At the turn, she saw a turn counter.", "turn"),
+    ],
+)
+def test_narrative_word_sense_never_exempts_a_second_meta_reference(sentence, word):
+    result = quick_validate_story(sentence, language="en")
+    assert not result.passed
+    assert [issue.split("'")[1] for issue in result.issues if "Forbidden word" in issue] == [word]
+
+
+def test_ordinary_usage_cannot_hide_adjacent_meta_references():
+    result = quick_validate_story("Save lives. Open the save game menu.", language="en")
+    assert [issue.split("'")[1] for issue in result.issues if "Forbidden word" in issue] == [
+        "save",
+        "game",
+    ]
+
+
 def _seven_person_character_settings():
     return {
         "relationships": {
