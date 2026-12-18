@@ -1193,6 +1193,7 @@ class RoundEventGenerator:
                 if generation_tracker is not None:
                     generation_tracker.consume("prose")
                 response = self.ai_generator.ai_client.call(
+                    language=self.language,
                     system_prompt=sys_prompt,
                     user_prompt=prompt_for_attempt,
                     temperature=0.85 if attempt == 0 else 0.65,

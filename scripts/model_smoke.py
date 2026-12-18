@@ -176,22 +176,24 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
     )
     with request_context(context):
         story = generator.generate_completion(
-            "Write a short fictional opening about a traveler finding a sealed observatory."
-            " Return only the story text.",
+            "Write a fictional opening in 60-90 words about a traveler finding a sealed observatory."
+            " End on a complete sentence. Return only the story text.",
             system_prompt="You are a production story writer. Do not mention this test.",
             language="en",
             retry_count=1,
-            max_tokens=240,
+            max_tokens=512,
             thinking=False,
         )
         if not story or not story.strip():
             raise ValueError("empty story output")
         continuation = generator.generate_completion(
-            "Continue the fictional story in two concise sentences, preserving the observatory setting.",
+            "Continue this opening in two complete sentences, using at most 40 words in total."
+            " Keep the observatory setting. Return only the continuation.\n\n"
+            f"{story}",
             system_prompt="You are continuing a production story.",
             language="en",
             retry_count=1,
-            max_tokens=180,
+            max_tokens=256,
             thinking=False,
         )
         if not continuation or not continuation.strip():
@@ -216,7 +218,14 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
         )
         if not isinstance(parsed, dict) or parsed.get("ok") is not True:
             raise ValueError("invalid JSON output")
-    return {"story_nonempty": True, "continuation_nonempty": True, "options": len(options.options), "json_ok": True}
+    return {
+        "story_nonempty": True,
+        "opening_words": len(story.split()),
+        "continuation_nonempty": True,
+        "continuation_words": len(continuation.split()),
+        "options": len(options.options),
+        "json_ok": True,
+    }
 
 
 def _run_story_origin_check(generator: Any, collector: ModelEventCollector) -> Dict[str, Any]:

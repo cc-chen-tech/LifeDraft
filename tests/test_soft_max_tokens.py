@@ -28,6 +28,7 @@ import pytest
 from config import feature_flags
 from src.ai.generation_budget import get_daily_generation_budget
 from src.ai.truncation_recovery import (
+    CompletionPart,
     TruncationRecovery,
     TruncationRecoveryConfig,
 )
@@ -187,8 +188,7 @@ def test_recover_passes_upgraded_max_tokens_to_continuation() -> None:
 
     def fake_client_call(*, system_prompt: str, user_prompt: str, **kwargs):
         captured_kwargs.append(dict(kwargs))
-        # First continuation ends in terminal punctuation so the loop stops.
-        return "续写完成。"
+        return CompletionPart("续写完成。", "stop", kwargs["max_tokens"])
 
     recovery.recover(
         client_call=fake_client_call,
@@ -200,8 +200,7 @@ def test_recover_passes_upgraded_max_tokens_to_continuation() -> None:
     assert len(captured_kwargs) == 1
     # The continuation call must use an upgraded budget, not 2048.
     assert captured_kwargs[0]["max_tokens"] > 2048
-    # Recovery re-entry guard: nested recovery must be disabled.
-    assert captured_kwargs[0]["_allow_truncation_recovery"] is False
+    assert captured_kwargs[0]["continuation_index"] == 1
 
 
 # ── 5. feature flag 默认值 ───────────────────────────────────────────────

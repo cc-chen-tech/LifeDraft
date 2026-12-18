@@ -7,17 +7,21 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from src.ai.budgets import GenerationBudgetError, GenerationCallTracker
+from src.ai.budgets import GenerationCallTracker
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONTINUATION_PROMPT_ZH = (
-    "请从中断处继续输出，不要重新开头，不要道歉，不要总结。直接续写内容。"
+    "请从中断处继续输出，遵守原有格式和篇幅，尽快完成任务。只返回缺失部分，不要重复或解释。"
 )
-DEFAULT_CONTINUATION_PROMPT_EN = "Continue output from where it was cut off. Do not restart, apologize, or summarize. Continue writing directly."
+DEFAULT_CONTINUATION_PROMPT_EN = (
+    "Continue output from where it was cut off. Finish the original task concisely "
+    "in the same format and within its length limit. Return only the missing suffix, "
+    "without repeating or explaining. Preserve any space needed between words."
+)
 
 # ★ 软限制 cap：续写时 max_tokens 升级的上限。
 # 比 max_tokens 默认值大，避免续写也立即被截断（陷入死循环）。
@@ -27,6 +31,25 @@ DEFAULT_CONTINUATION_MAX_TOKENS_CAP = 8000
 # ★ 续写时 max_tokens 的放大倍数。
 # 第一次续写用 1.5x（避免续写也被同样截断），后续轮次用同一值（保持稳定）。
 DEFAULT_CONTINUATION_GROWTH_FACTOR = 1.5
+
+
+class AIResponseTruncatedError(RuntimeError):
+    """The provider stopped at the output-token limit without complete output."""
+
+    category = "truncated"
+
+    def __init__(self, max_tokens: int):
+        self.max_tokens = max_tokens
+        super().__init__(f"AI response truncated at max_tokens={max_tokens}")
+
+
+@dataclass(frozen=True)
+class CompletionPart:
+    """One provider response before trimming, parsing or recovery."""
+
+    text: str = field(repr=False)
+    finish_reason: Optional[str]
+    max_tokens: int
 
 
 @dataclass
@@ -76,19 +99,19 @@ class TruncationRecovery:
         self, original_prompt: str, partial_response: str, language: str = "zh"
     ) -> str:
         """Build a prompt to continue from truncation point."""
-        tail = partial_response[-500:] if len(partial_response) > 500 else partial_response
-        continuation_instruction = (
-            self._config.continuation_prompt_zh
-            if language == "zh"
-            else self._config.continuation_prompt_en
+        if not partial_response:
+            return original_prompt
+        zh = language == "zh"
+        label = "上次输出末尾" if zh else "End of previous output"
+        instruction = (
+            self._config.continuation_prompt_zh if zh else self._config.continuation_prompt_en
         )
-        prompt = f"以下是之前的输出（已被截断）:\n\n...{tail}\n\n{continuation_instruction}"
-        return prompt
+        return f"{original_prompt}\n\n{label}\n{partial_response[-500:]}\n\n{instruction}"
 
     def _compute_continuation_max_tokens(
         self,
         original_max_tokens: Optional[int],
-    ) -> Optional[int]:
+    ) -> int:
         """Compute the max_tokens to use for a continuation call.
 
         升级原值的 growth_factor 倍，封顶到 cap。如果原值未知或已经超过 cap，
@@ -103,7 +126,7 @@ class TruncationRecovery:
 
     def recover(
         self,
-        client_call: Callable[..., str],
+        client_call: Callable[..., CompletionPart],
         system_prompt: str,
         original_prompt: str,
         partial_response: str,
@@ -111,61 +134,40 @@ class TruncationRecovery:
         generation_tracker: Optional[GenerationCallTracker] = None,
         **call_kwargs: Any,
     ) -> str:
-        """Attempt to recover from truncation by issuing continuation calls.
+        """Append raw fragments until the provider confirms a normal stop.
 
-        Returns:
-            Complete text (original partial + all continuations joined)
+        The callback issues a single provider request. Only this loop may start
+        continuations, and every one is charged to the original operation.
         """
         full_text = partial_response
-        terminal_puncts = set("。！？.!?")
-        # ★ 软限制：续写时升级 max_tokens，避免反复被同样的限制截断
-        continuation_max_tokens = self._compute_continuation_max_tokens(
-            call_kwargs.get("max_tokens")
-        )
-
+        limit = self._compute_continuation_max_tokens(call_kwargs.pop("max_tokens", None))
+        call_kwargs.pop("stream_callback", None)
         recovery_scope = (
             generation_tracker.recovery_scope() if generation_tracker is not None else nullcontext()
         )
         with recovery_scope:
-            for i in range(self._config.max_continuations):
+            for index in range(1, self._config.max_continuations + 1):
+                if generation_tracker is not None:
+                    generation_tracker.consume_retry()
                 logger.info(
                     "Truncation recovery: continuation attempt %d/%d (max_tokens=%s)",
-                    i + 1,
+                    index,
                     self._config.max_continuations,
-                    continuation_max_tokens,
+                    limit,
                 )
-                try:
-                    if generation_tracker is not None:
-                        generation_tracker.consume("prose")
-                except GenerationBudgetError as exc:
-                    logger.warning(
-                        "Truncation recovery stopped by original request budget: %s",
-                        exc,
-                    )
-                    break
-                continuation_prompt = self.build_continuation_prompt(
-                    original_prompt, full_text, language
-                )
-                # Remove stream_callback for continuation calls and prohibit re-entry.
-                kwargs = {k: v for k, v in call_kwargs.items() if k != "stream_callback"}
-                kwargs["_allow_truncation_recovery"] = False
-                # ★ 软限制：续写用升级后的 max_tokens
-                if continuation_max_tokens is not None:
-                    kwargs["max_tokens"] = continuation_max_tokens
-                if generation_tracker is not None:
-                    kwargs["request_timeout"] = generation_tracker.cap_timeout(
-                        kwargs.get("request_timeout")
-                    )
-                continuation_text: str = client_call(
+                part = client_call(
                     system_prompt=system_prompt,
-                    user_prompt=continuation_prompt,
-                    **kwargs,
+                    user_prompt=self.build_continuation_prompt(
+                        original_prompt, full_text, language
+                    ),
+                    max_tokens=limit,
+                    continuation_index=index,
+                    **call_kwargs,
                 )
-                full_text += continuation_text
-                # Check if continuation ends with a complete sentence
-                stripped = continuation_text.rstrip()
-                if stripped and stripped[-1] in terminal_puncts:
-                    logger.info("Truncation recovery: complete sentence detected, stopping.")
-                    break
+                if not part.text.strip() or part.finish_reason not in {"length", "stop"}:
+                    raise AIResponseTruncatedError(part.max_tokens)
+                full_text += part.text
+                if part.finish_reason == "stop":
+                    return full_text
 
-        return full_text
+        raise AIResponseTruncatedError(limit)

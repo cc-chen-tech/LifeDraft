@@ -67,6 +67,8 @@ class ModelCallEvent:
     output_size: Optional[int]
     error_message: Optional[str]
 
+    max_tokens: Optional[int] = None
+    continuation_index: Optional[int] = None
     user_id: Optional[int] = None
     game_id: Optional[int] = None
     job_id: Optional[int] = None
@@ -122,6 +124,8 @@ def _classify_single_model_error(error: BaseException) -> str:
         return "invalid_output"
 
     category = str(getattr(error, "category", "")).lower()
+    if category == "truncated":
+        return "truncated"
     if category == "timeout":
         return "timeout"
     if category == "rate_limit":
@@ -241,6 +245,8 @@ def emit_model_call(
     streamed: bool = False,
     finish_reason: Optional[str] = None,
     output_size: Optional[int] = None,
+    max_tokens: Optional[int] = None,
+    continuation_index: Optional[int] = None,
     logger: Optional[logging.Logger] = None,
 ) -> Dict[str, Any]:
     """Emit and return one terminal event for a provider attempt."""
@@ -273,6 +279,8 @@ def emit_model_call(
         token_usage=_token_usage(usage),
         finish_reason=finish_reason,
         output_size=output_size,
+        max_tokens=max_tokens,
+        continuation_index=continuation_index,
         error_message=sanitize_error_message(error) if error is not None else None,
     )
     payload = _json_safe_event(event)

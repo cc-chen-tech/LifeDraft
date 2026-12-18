@@ -324,6 +324,7 @@ class StoryGenerator:
         if generation_tracker is not None:
             generation_tracker.consume("prose")
         provider_story = self.client.call(
+            language=language,
             thinking=False,
             generation_tracker=generation_tracker,
             **call_kwargs,
@@ -635,6 +636,7 @@ class StoryGenerator:
                 if generation_tracker is not None:
                     generation_tracker.consume("prose")
                 story_text = self.client.call(
+                    language=language,
                     system_prompt=sys_prompt,
                     user_prompt=prompt,
                     temperature=current_temp,  # ★ 动态调整温度
