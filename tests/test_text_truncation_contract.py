@@ -51,7 +51,10 @@ def provider(*parts):
         body = json.loads(request.content)
         requests.append((body, request.extensions["timeout"]["read"]))
         assert len(requests) <= len(parts), "unexpected extra provider call"
-        text, reason = parts[len(requests) - 1]
+        part = parts[len(requests) - 1]
+        if isinstance(part, httpx.Response):
+            return part
+        text, reason = part
         chunk = {"id": "test", "model": body["model"], "created": 1}
         chunk["usage"] = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
         choice = {"index": 0, "finish_reason": reason}
@@ -535,3 +538,189 @@ def test_an_ambiguous_continuation_is_not_sent_to_the_stream_before_confirmation
         )
     assert story == "".join(chunks) == "We stood by the bridge."
     assert len(requests) == len(events) == 3
+
+
+@pytest.fixture
+def opening_sse(monkeypatch):
+    from functools import partial
+
+    from src.api.routers import character
+    from src.api.schemas import OpeningStoryRequest
+    from src.game.character_creation import CharacterCreator
+
+    set_feature("unified_narrative_budgets", True)
+    monkeypatch.setattr(character, "_opening_story_cache", {})
+
+    async def load(generator, language):
+        # Replace only the client transport. Exercise the actual creator, worker,
+        # SSE event stream, and the five-minute completion cache on both calls.
+        monkeypatch.setattr(
+            character, "CharacterCreator", partial(CharacterCreator, ai_generator=generator)
+        )
+        req = OpeningStoryRequest(
+            character_settings={"era": {"year": 2026}},
+            player_name="Mara",
+            life_vision="Keep the lighthouse lit.",
+            language=language,
+        )
+        response = await character.generate_opening_story(req)
+        result = []
+        async for frame in response.body_iterator:
+            event, data = frame.strip().splitlines()
+            if event in ("event: complete", "event: error"):
+                assert not character._cache_lock.locked()
+                assert not character._opening_story_cache[
+                    character._build_opening_story_cache_key(req)
+                ]["generating"]
+            result.append((event.removeprefix("event: "), json.loads(data.removeprefix("data: "))))
+        return result
+
+    return load
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language,reason", [("en", None), ("en", "content_filter"), ("zh", None)])
+async def test_opening_sse_does_not_cache_a_missing_or_abnormal_finish(
+    opening_sse, language, reason
+):
+    fragment = "She opened the" if language == "en" else "她推开了"
+    complete = "She opened the door." if language == "en" else "她推开了门。"
+    with provider((fragment, reason), (complete, "stop")) as (gen, requests, events):
+        interrupted = await opening_sse(gen, language)
+        second = await opening_sse(gen, language)
+    assert interrupted[-1][0] == "error"
+    assert all(kind != "complete" for kind, _ in interrupted)
+    assert second[-1] == ("complete", {"full_story": complete})
+    assert len(requests) == len(events) == 2
+    assert [e["outcome"] for e in events] == ["failure", "success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "language,parts,expected",
+    [
+        (
+            "en",
+            ("I lit the", "I lit the lantern inside the observ", "lantern inside the observatory."),
+            "I lit the lantern inside the observatory.",
+        ),
+        (
+            "zh",
+            ("我在灯塔", "里点亮了灯。", "轮船鸣笛回应。"),
+            "我在灯塔里点亮了灯。轮船鸣笛回应。",
+        ),
+    ],
+)
+async def test_opening_sse_recovers_twice_and_replays_only_the_completed_story(
+    opening_sse, language, parts, expected
+):
+    with provider((parts[0], "length"), (parts[1], "length"), (parts[2], "stop")) as (
+        gen,
+        requests,
+        events,
+    ):
+        result = await opening_sse(gen, language)
+        replay = await opening_sse(gen, language)
+    assert result[-1] == replay[-1] == ("complete", {"full_story": expected})
+    assert "".join(s for k, s in result if k == "story") == expected
+    assert replay[0] == ("status", {"phase": "cached"})
+    assert [body.get("stream", False) for body, _ in requests] == [True, False, False]
+    assert [body["max_tokens"] for body, _ in requests] == [1024, 1536, 1536]
+    assert all(body["thinking"] == {"type": "disabled"} for body, _ in requests)
+    assert [e["continuation_index"] for e in events] == [0, 1, 2]
+    assert [e["finish_reason"] for e in events] == ["length", "length", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_opening_sse_exhaustion_does_not_cache_or_complete_a_fragment(opening_sse):
+    with provider(*[("Not finished. ", "length")] * 4, ("All done.", "stop")) as (
+        gen,
+        requests,
+        events,
+    ):
+        first = await opening_sse(gen, "en")
+        assert len(requests) == 4
+        second = await opening_sse(gen, "en")
+    assert first[-1][0] == "error" and all(kind != "complete" for kind, _ in first)
+    assert [text for kind, text in first if kind == "story"] == ["Not finished. "]
+    assert second[-1] == ("complete", {"full_story": "All done."})
+    assert len(requests) == len(events) == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", [None, "content_filter"])
+async def test_opening_cache_rejects_an_unfinished_raw_stream_from_a_legacy_creator(
+    monkeypatch, opening_sse, reason
+):
+    from types import SimpleNamespace
+
+    from src.game.character_creation import CharacterCreator
+
+    delta = SimpleNamespace(content="The lamp went")
+    choice = SimpleNamespace(delta=delta, finish_reason=reason)
+    monkeypatch.setattr(
+        CharacterCreator,
+        "generate_opening_story",
+        lambda *args, **kwargs: iter([SimpleNamespace(choices=[choice])]),
+    )
+    with provider() as (gen, requests, _):
+        interrupted = await opening_sse(gen, "en")
+        assert interrupted[-1][0] == "error"
+        assert all(kind != "complete" for kind, _ in interrupted)
+        assert (await opening_sse(gen, "en"))[0] == ("status", {"phase": "preparing"})
+        assert not requests
+
+
+@pytest.mark.asyncio
+async def test_opening_sse_keeps_the_local_fallback_on_initial_provider_outage(opening_sse):
+    set_feature("model_fallback", False)
+    unavailable = httpx.Response(503, json={"error": {"message": "private provider data"}})
+    with provider(unavailable) as (gen, requests, events):
+        result = await opening_sse(gen, "en")
+    assert result[-1][0] == "complete"
+    assert "Mara stands at a crossroads" in result[-1][1]["full_story"]
+    assert "private provider data" not in str(result)
+    assert len(requests) == len(events) == 1
+    assert events[0]["outcome"] == "failure"
+
+
+@pytest.mark.asyncio
+async def test_opening_sse_never_appends_fallback_or_exposes_errors_after_partial_output(
+    opening_sse,
+):
+    set_feature("model_fallback", False)
+    unavailable = httpx.Response(503, json={"error": {"message": "private provider data"}})
+    with provider(("The door ", "length"), unavailable, ("A complete opening.", "stop")) as (
+        gen,
+        requests,
+        _,
+    ):
+        result = await opening_sse(gen, "en")
+        replay = await opening_sse(gen, "en")
+    assert result[-1][0] == "error"
+    assert [text for kind, text in result if kind == "story"] == ["The door "]
+    assert "private provider data" not in str(result)
+    assert replay[-1] == ("complete", {"full_story": "A complete opening."})
+    assert len(requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_opening_sse_tracks_the_fast_prose_budget_across_continuations(opening_sse):
+    with provider(("A draft ", "length"), ("keeps going ", "length")) as (gen, requests, events):
+        gen.quality_level = "fast"
+        response = await opening_sse(gen, "en")
+    assert response[-1][0] == "error"
+    assert all(kind != "complete" for kind, _ in response)
+    assert [e["continuation_index"] for e in events] == [0, 1]
+    assert len(requests) == 2
+    assert all(timeout <= 60 for _, timeout in requests)
+
+
+@pytest.mark.asyncio
+async def test_opening_sse_recovers_with_unified_budgets_disabled(opening_sse):
+    set_feature("unified_narrative_budgets", False)
+    with provider(("Turn the", "length"), ("Turn the key.", "stop")) as (gen, requests, events):
+        response = await opening_sse(gen, "en")
+    assert response[-1] == ("complete", {"full_story": "Turn the key."})
+    assert [body["max_tokens"] for body, _ in requests] == [4096, 6144]
+    assert [e["finish_reason"] for e in events] == ["length", "stop"]

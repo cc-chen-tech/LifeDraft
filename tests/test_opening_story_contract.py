@@ -43,8 +43,12 @@ class TestOpeningStoryAPIContract:
         with patch("src.api.routers.character.CharacterCreator") as mock_creator_cls:
             # Mock CharacterCreator.generate_opening_story 返回生成器
             def mock_stream():
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="从前有"))])
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="一座山"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="从前有"), finish_reason=None)]
+                )
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="一座山"), finish_reason="stop")]
+                )
 
             mock_creator = MagicMock()
             mock_creator.generate_opening_story.return_value = mock_stream()
@@ -143,7 +147,9 @@ class TestOpeningStoryAPIContract:
         with patch("src.api.routers.character.CharacterCreator") as mock_creator_cls:
 
             def mock_stream():
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="超时后"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="超时后"), finish_reason="stop")]
+                )
 
             mock_creator = MagicMock()
             mock_creator.generate_opening_story.return_value = mock_stream()
@@ -175,7 +181,9 @@ class TestOpeningStoryAPIContract:
             # 用事件模拟仍在运行的后台生成器，不让测试真的等待心跳周期。
             def slow_stream():
                 release_generation.wait()
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="慢速故事"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="慢速故事"), finish_reason="stop")]
+                )
                 finish_generation.wait()
 
             wait_for_calls = {"count": 0}
@@ -380,7 +388,9 @@ class TestOpeningStoryAPIContract:
 
             def slow_first_chunk_stream():
                 release_first_chunk.wait()
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="最终故事"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="最终故事"), finish_reason="stop")]
+                )
                 finish_after_heartbeat.wait()
 
             async def first_wait_times_out(awaitable, *args, **kwargs):
