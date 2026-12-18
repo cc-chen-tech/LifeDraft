@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
 
 from src.ai.budgets import (
     GenerationCallTracker,
+    GenerationOperation,
     NarrativeBudget,
     NarrativeKind,
     measure_narrative_length,
@@ -37,6 +38,10 @@ DEFAULT_CONTINUATION_MAX_TOKENS_CAP = 8000
 # ★ 续写时 max_tokens 的放大倍数。
 # 第一次续写用 1.5x（避免续写也被同样截断），后续轮次用同一值（保持稳定）。
 DEFAULT_CONTINUATION_GROWTH_FACTOR = 1.5
+
+# A round can span many exchanges. Include the earlier ones so the model
+# can see which story and dialogue requirements it has already satisfied.
+ROUND_EXCERPT_CHARS = 8_000
 
 
 class AIResponseTruncatedError(RuntimeError):
@@ -149,15 +154,29 @@ def _story_anchor(text: str, language: str) -> str:
     return prefixes[0] + separator if prefixes else ""
 
 
+def _tracks_story_length(budget: NarrativeBudget) -> bool:
+    if budget.kind == NarrativeKind.ROUND:
+        return budget.operation in {GenerationOperation.GENERATE, GenerationOperation.REGENERATE}
+    return budget.kind in {NarrativeKind.OPENING, NarrativeKind.CONTINUATION}
+
+
 def _chinese_prose_anchor(text: str, budget: Optional[NarrativeBudget]) -> str:
-    if (
-        budget
-        and budget.kind in {NarrativeKind.OPENING, NarrativeKind.CONTINUATION}
-        and budget.language == "zh"
-    ):
+    if budget and budget.language == "zh" and _tracks_story_length(budget):
         if re.fullmatch(r"\S{5}[\u4e00-\u9fff]", text[-6:]):
             return text[-6:]
     return ""
+
+
+def _replayed_prose_suffix(
+    previous: str, part: str, anchor: str, *, whole_words: bool = False
+) -> Optional[str]:
+    """Accept a replay from an earlier sentence only if it matches through the cut."""
+    for size in range(min(500, len(part), len(previous)), len(anchor) - 1, -1):
+        if whole_words and size < len(previous) and not previous[-size - 1].isspace():
+            continue
+        if previous.endswith(part[:size]):
+            return part[size:]
+    return None
 
 
 def _recovery_suffix(
@@ -181,14 +200,24 @@ def _recovery_suffix(
     if prose_anchor:
         label = re.match(r"^\s*(?:（接上文）|\(接上文\))\s*", part)
         rest = part[label.end() :] if label else part
-        for size in range(min(500, len(rest), len(previous)), len(prose_anchor) - 1, -1):
-            if previous.endswith(rest[:size]):
-                return rest[size:]
+        suffix = _replayed_prose_suffix(previous, rest, prose_anchor)
+        if suffix is not None:
+            return suffix
         # A partial echo such as "像是" could also be intentional repetition.
         # Ask again within the same budget instead of guessing at a deletion.
         if label or any(previous.endswith(rest[:n]) for n in range(2, len(prose_anchor))):
             return None
-    return _confirmed_suffix(part, _english_prefixes(previous, language))
+    prefixes = _english_prefixes(previous, language)
+    if (
+        budget
+        and budget.kind == NarrativeKind.ROUND
+        and _tracks_story_length(budget)
+        and len(prefixes) == 1
+    ):
+        suffix = _replayed_prose_suffix(previous, part.lstrip(), prefixes[0], whole_words=True)
+        if suffix is not None:
+            return suffix
+    return _confirmed_suffix(part, prefixes)
 
 
 def _invalid_json_join(text: str) -> bool:
@@ -216,10 +245,34 @@ def _invalid_json_join(text: str) -> bool:
 
 def _prose_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
     """Count all saved prose before shortening the excerpt for the prompt."""
-    if budget is None or budget.kind not in {NarrativeKind.OPENING, NarrativeKind.CONTINUATION}:
+    if budget is None or not _tracks_story_length(budget):
         return ""
     used = measure_narrative_length(text, budget.language)
     remaining = budget.length.target_max - used
+    if budget.kind == NarrativeKind.ROUND:
+        needed = budget.length.target_min - used
+        if budget.language == "zh":
+            if needed <= 0:
+                return (
+                    f"\n[MUST] 全文已写{used}字，本篇故事的篇幅已达标。"
+                    "只补完原定结尾，最多两句，收好引号就停。不要另起场景或对话。"
+                )
+            return (
+                f"\n[MUST] 篇幅和对话要求针对整篇故事，已写{used}字。"
+                f"接着当前场景再写{needed}至{remaining}字，尽量靠近下限，收好引号并完成原定结尾。"
+                "不要重写已有情节或引入名单外人物。"
+            )
+        if needed <= 0:
+            return (
+                f"\n[MUST] With {used} words already saved, the minimum story length is met."
+                " Preserve required sections and the specified ending. Close the current scene"
+                " in at most two sentences and stop. Do not begin another scene or exchange."
+            )
+        return (
+            f"\n[MUST] The length and dialogue goals cover the whole story. You have written {used} words."
+            f" Write {needed} to {remaining} more words, aiming near the lower bound."
+            " Finish the required ending, close any open quotation and stop. Stay within the original cast."
+        )
     if budget.kind == NarrativeKind.CONTINUATION:
         if budget.language == "zh":
             if used >= budget.length.target_min:
@@ -322,7 +375,12 @@ class TruncationRecovery:
                 f"{original_prompt}\n\n{label}\n{excerpt}\n\n{instruction}\n"
                 '{"story_continuation":"' + anchor
             )
-        instruction += _prose_progress(partial_response, budget)
+        progress = _prose_progress(partial_response, budget)
+        instruction += progress
+        excerpt_chars = 500
+        if progress and budget and budget.kind == NarrativeKind.ROUND:
+            excerpt_chars = ROUND_EXCERPT_CHARS
+            label = "已完成的正文（已计入篇幅）" if zh else "Story already saved (counts toward length)"
         prefixes = _english_prefixes(partial_response, language)
         # A JSON string can also break on whitespace or in Chinese, where
         # there is no English word overlap. Its closing quote is mandatory.
@@ -360,7 +418,7 @@ class TruncationRecovery:
             )
         elif not zh:
             instruction += " Return only the missing suffix."
-        return f"{original_prompt}\n\n{label}\n{partial_response[-500:]}\n\n{instruction}"
+        return f"{original_prompt}\n\n{label}\n{partial_response[-excerpt_chars:]}\n\n{instruction}"
 
     def _compute_continuation_max_tokens(
         self,
@@ -437,6 +495,10 @@ class TruncationRecovery:
                     logger.warning("Ambiguous continuation without requested overlap")
                     continue
                 if not suffix.strip():
+                    # A cut inside the requested echo left no new text. Keep
+                    # the same draft, charging the next attempt as usual.
+                    if part.finish_reason == "length":
+                        continue
                     raise AIResponseTruncatedError(part.max_tokens)
                 if part.finish_reason == "stop" and _invalid_json_join(full_text + suffix):
                     logger.warning("Discarding invalid JSON continuation")

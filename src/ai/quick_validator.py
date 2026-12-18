@@ -102,14 +102,25 @@ class QuickValidator:
     _NARRATIVE_USES_EN = re.compile(
         r"\b(?:"
         r"(turn)\s+(?:(?:hard\s+)?(?:to\s+(?:the\s+)?)?"
-        r"(?:port|starboard|left|right|north|south|east|west)|back|around)"
-        r"|(?:at\s+the|sharp|wide|gentle)\s+(turn)(?!\s+(?:counter|limit|number)\b)"
+        r"(?:port|starboard|left|right|north|south|east|west)|back|around|(?:it|them)\s+over)"
+        r"|(?:at\s+the|sharp|wide|gentle)\s+(turn)"
+        r"|(?:by|on|at)\s+the\s+(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
+        r"\s+(?P<bend>turn)"
         r"|(save)\s+(?:for|lives|(?:a|his|her|their)\s+life|(?:their|our)\s+lives"
         r"|(?:the\s+)?(?:remaining\s+)?(?:fuel|water|oil|time|money))"
         r"|(?:sea|eye|water|fuel|oil|ground|noise)\s+(level)"
         r"|(?:emergency|backup|alarm|warning|electrical|navigation)\s+(system)"
         r")\b",
         re.IGNORECASE,
+    )
+    _ROUTE_EN = re.compile(r"\b(?:stairs?|staircase|stairwell|treads?|steps?|road|path|trail)\b", re.I)
+    _BEFORE_TURN_VERB_EN = re.compile(
+        r"\b(?:I|we|you|they|can|could|will|would|must|might|should|[a-z]+n['’]t"
+        r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her))\s+$",
+        re.I,
+    )
+    _TURN_LABEL_EN = re.compile(
+        r"(?:-based\b|\s+(?:#?\d|(?:counter|limit|number|order|timer)\b))", re.I
     )
     _UI_COMMAND_EN = re.compile(r"""\b(?:press|tap|click|select|choose)\s+["'“‘]?$""", re.I)
 
@@ -580,16 +591,26 @@ class QuickValidator:
         ordinary_positions: set[int] = set()
         if language == "en":
             for phrase in self._NARRATIVE_USES_EN.finditer(text):
+                # "On the third turn" also describes a game. Require a nearby
+                # physical route before allowing that particular occurrence.
+                if phrase.lastgroup == "bend" and not self._ROUTE_EN.search(
+                    text, max(0, phrase.start() - 80), phrase.end() + 80
+                ):
+                    continue
                 if phrase.lastindex is not None:
                     ordinary_positions.add(phrase.start(phrase.lastindex))
 
         for occurrence in pattern.finditer(text):
             start = occurrence.start(1)
-            if start in ordinary_positions and not self._UI_COMMAND_EN.search(
-                text, max(0, start - 32), start
-            ):
-                continue
             match = occurrence.group(1)
+            ordinary = start in ordinary_positions
+            if language == "en" and match.lower() == "turn":
+                verb = self._BEFORE_TURN_VERB_EN.search(text, max(0, start - 32), start)
+                ordinary = bool(ordinary or verb) and not self._TURN_LABEL_EN.match(
+                    text, occurrence.end(1)
+                )
+            if ordinary and not self._UI_COMMAND_EN.search(text, max(0, start - 32), start):
+                continue
 
             # 检查是否在允许的上下文中
             is_allowed = False
@@ -1315,8 +1336,9 @@ class QuickValidator:
             ):
                 issues.append("故事中使用了第一人称「我」，应使用第三人称")
         else:
-            # 英文检查
-            text_without_quotes = re.sub(r'"[^"]*"', "", text)
+            # Match only paired dialogue on a single line. Apostrophes in
+            # contractions must not hide first-person narration.
+            text_without_quotes = re.sub(r'"[^"\n]*"|“[^“”\n]*”', " ", text)
 
             first_person_pattern = re.compile(r"\bI\b")
 

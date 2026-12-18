@@ -12,6 +12,18 @@ pytestmark = [pytest.mark.unit]
     "sentence",
     [
         "The signal meant 'turn to port.'",
+        'The archivist asked her to turn it over. "Then we turn it over immediately."',
+        "Turn them over carefully to dry the pages.",
+        "The motor still worked. She let it turn twice more and stopped it.",
+        '"Lift the whole hasp before you turn it," the keeper said.',
+        "Without it the lens won't turn, and a light that doesn’t turn is useless.",
+        "They could turn the brass key once the lock was dry.",
+        "“Careful on the sixth turn,” he said. “The stairwell is dark.”",
+        "They watched it turn in the breeze.",
+        "She climbed the staircase, and by the second turn her breath came shorter.",
+        '“Careful on the third turn,” he said. “The step is loose.”',
+        "She tested each tread. On the third turn the iron plate shifted under her heel.",
+        "“I’ll return tomorrow,” she said. “I promise.”",
         "They heard the order to turn starboard.",
         "She made a note to check the emergency lamp's fuel level tomorrow.",
         "The lighthouse stood above sea level.",
@@ -32,6 +44,21 @@ def test_narrative_word_sense_is_not_a_meta_reference(sentence):
     "sentence,word",
     [
         ("Turn port. Wait for your next turn.", "turn"),
+        ("Turn it over. Wait for your next turn.", "turn"),
+        ("By the second turn counter, she was winning.", "turn"),
+        ("On the third turn she had two moves left.", "turn"),
+        ("By the second turn she had won.", "turn"),
+        ("She climbed the steps. On the third turn counter, a light flashed.", "turn"),
+        ("The steps creaked. Wait for your next turn.", "turn"),
+        ("She watched it turn. It was her turn next.", "turn"),
+        ("She saw it turn. The turn limit was over.", "turn"),
+        ("They could turn the brass key. Go to turn 5.", "turn"),
+        ("You turn it slowly. Your turn is over.", "turn"),
+        ("We must follow the turn order.", "turn"),
+        ("Click Turn it to continue.", "Turn"),
+        ("Will turn-based combat work here?", "turn"),
+        ("On the sixth turn, spend the bonus.", "turn"),
+        ("Tap “Turn it over” to continue.", "Turn"),
         ("Her fuel level fell. She reached level 12.", "level"),
         ("Save lives. Open the save slot.", "save"),
         ("Save for the lamp, everything was dark. Press SAVE.", "SAVE"),
@@ -47,6 +74,20 @@ def test_narrative_word_sense_never_exempts_a_second_meta_reference(sentence, wo
     result = quick_validate_story(sentence, language="en")
     assert not result.passed
     assert [issue.split("'")[1] for issue in result.issues if "Forbidden word" in issue] == [word]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "“I will wait,” she said. I left.",
+        "She whispered, “I will wait.",
+        "“Hello.\nI walked home.\n”",
+        "The keeper’s book was missing. I didn’t see it.",
+    ],
+)
+def test_english_dialogue_cannot_hide_first_person_narration(text):
+    issues = quick_validate_story(text, language="en").issues
+    assert any("first-person" in issue for issue in issues)
 
 
 def test_ordinary_usage_cannot_hide_adjacent_meta_references():
