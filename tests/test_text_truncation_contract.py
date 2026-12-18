@@ -489,88 +489,49 @@ def test_english_join_moves_neither_whitespace_nor_punctuation():
 
 
 @pytest.mark.parametrize(
-    "prefix,suffix,expected",
+    "prompt,prefix,bare,separator",
     [
-        ("I lit the", "lantern and ran.", "I lit the lantern and ran."),
-        (
-            "On the fourth morning I left",
-            "the observatory.",
-            "On the fourth morning I left the observatory.",
-        ),
-        (
-            "The slat swung wide,",
-            "and cold air poured out.",
-            "The slat swung wide, and cold air poured out.",
-        ),
-        (
-            "The first log ended.",
-            "She turned the page.",
-            "The first log ended. She turned the page.",
-        ),
-        ("We reached the observ", "atory.", "We reached the observatory."),
-        ("Then a travele", "r arrived.", "Then a traveler arrived."),
+        ("Tell a story.", "She opened example.", "com in her browser.", ""),
+        ("Tell a story.", "She visited the U.", "S. last summer.", ""),
+        ("Tell a story.", "The first log ended.", "She turned the page.", " "),
+        ("Tell a story.", "The slat swung wide,", "and cold air poured out.", " "),
+        ("Tell a story.", "She glanced at 12:", "30 on the clock.", ""),
+        ("A traveler at the observatory.", "We reached the observ", "atory.", ""),
+        ("Describe a traveler.", "Then a travele", "r arrived.", ""),
+        ("She is nowhere to be found.", "They are now", "here.", " "),
+        ("She was nowhere. He is now here.", "They are now", "here.", " "),
+        ("Write about the observatory.", "On the fourth morning I left", "the observatory.", " "),
+        ("Write about the observatory.", "I lit the", "lantern and ran.", " "),
+        ("Write a story set in a castle.", "The light was dim. I went in", "side.", ""),
+        ("Show her in the mirror.", "She saw her", "self.", ""),
+        ("Write about the side of a hill.", "The visitors went in", "side.", ""),
     ],
 )
-def test_english_suffix_without_overlap_uses_existing_word_boundaries(prefix, suffix, expected):
-    with provider((prefix, "length"), (suffix, "stop")) as (gen, requests, events):
-        story = gen.generate_completion(
-            "Write about a traveler who left the lantern at the observatory.", language="en"
-        )
-    assert story == expected
-    assert len(requests) == len(events) == 2
-
-
-@pytest.mark.parametrize(
-    "prompt,prefix,bare,confirmed,expected",
-    [
-        (
-            "Write about a traveler at the observatory.",
-            "On the fourth morning I left",
-            "the observatory.",
-            "fourth morning I left the observatory.",
-            "On the fourth morning I left the observatory.",
-        ),
-        (
-            "Write about a traveler at the observatory.",
-            "I lit the",
-            "lantern and ran.",
-            "I lit the lantern and ran.",
-            "I lit the lantern and ran.",
-        ),
-        (
-            "She was nowhere. He is now here.",
-            "They are now",
-            "here.",
-            "They are now here.",
-            "They are now here.",
-        ),
-        (
-            "Write a story set in a castle.",
-            "The light was dim. I went in",
-            "side.",
-            "dim. I went inside.",
-            "The light was dim. I went inside.",
-        ),
-        (
-            "Show her in the mirror.",
-            "She saw her",
-            "self.",
-            "She saw herself.",
-            "She saw herself.",
-        ),
-        (
-            "Write about the side of a hill.",
-            "The visitors went in",
-            "side.",
-            "The visitors went inside.",
-            "The visitors went inside.",
-        ),
-    ],
-)
-def test_ambiguous_spelling_requires_evidence_for_the_whole_join(
-    prompt, prefix, bare, confirmed, expected
+def test_unmarked_joins_require_confirmation_even_for_familiar_words_and_punctuation(
+    prompt, prefix, bare, separator
 ):
-    with provider((prefix, "length"), (bare, "stop"), (confirmed, "stop")) as (gen, requests, _):
+    overlap = " ".join(prefix.split()[-4:])
+    confirmed = overlap + separator + bare
+    with provider((prefix, "length"), (bare, "stop"), (confirmed, "stop")) as (
+        gen,
+        requests,
+        events,
+    ):
         story = gen.generate_completion(prompt, language="en")
-    assert story == expected
-    assert len(requests) == 3
+    assert story == prefix + separator + bare
+    assert len(requests) == len(events) == 3
+    assert all(body["messages"][-1]["content"].endswith(overlap) for body, _ in requests[1:])
+
+
+def test_an_ambiguous_continuation_is_not_sent_to_the_stream_before_confirmation():
+    chunks = []
+    with provider(
+        ("We stood by the", "length"),
+        ("gate in silence.", "stop"),
+        ("We stood by the bridge.", "stop"),
+    ) as (gen, requests, events):
+        story = gen.generate_completion(
+            "Describe the gate.", language="en", stream_callback=chunks.append
+        )
+    assert story == "".join(chunks) == "We stood by the bridge."
+    assert len(requests) == len(events) == 3

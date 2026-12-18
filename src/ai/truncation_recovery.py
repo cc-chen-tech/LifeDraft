@@ -63,34 +63,6 @@ def _english_overlap(text: str, language: str) -> str:
     return match.group(1) if match else ""
 
 
-def _english_suffix(text: str, suffix: str, overlap: str, prompt: str) -> Optional[str]:
-    """Remove a verbatim overlap or infer an omitted space from prior prose."""
-    unpadded = suffix.lstrip()
-    if unpadded.startswith(overlap):
-        return unpadded[len(overlap) :]
-    if suffix[0].isspace() or not suffix[0].isalpha():
-        return suffix
-    if text[-1] in ",.;:!?":
-        return " " + suffix
-    if not text[-1].isalpha():
-        return suffix
-
-    # A fragment can be a word on its own ("in" + "side"). Only use an
-    # unambiguous previous spelling of the *whole* join, never either half.
-    left = re.search(r"[A-Za-z]+$", text[-100:])
-    right = re.match(r"[A-Za-z]+", suffix[:100])
-    if not left or not right:
-        return None
-    before, after = left.group(), right.group()
-    context = prompt[-8192:] + "\n" + text[-8192 : -len(before)]
-    spellings = set(re.findall(rf"\b{before}( ?){after}\b", context, re.IGNORECASE))
-    if spellings == {" "}:
-        return " " + suffix
-    if spellings == {""}:
-        return suffix
-    return None
-
-
 @dataclass
 class TruncationRecoveryConfig:
     """Configuration for truncation recovery."""
@@ -220,14 +192,15 @@ class TruncationRecovery:
                     raise AIResponseTruncatedError(part.max_tokens)
                 suffix = part.text
                 overlap = _english_overlap(full_text, language)
-                if overlap:
-                    joined = _english_suffix(full_text, suffix, overlap, original_prompt)
-                    if joined is None:
-                        logger.warning("Ambiguous English continuation without requested overlap")
-                        continue
-                    if not joined.strip():
+                if overlap and suffix.lstrip().startswith(overlap):
+                    suffix = suffix.lstrip()[len(overlap) :]
+                    if not suffix.strip():
                         raise AIResponseTruncatedError(part.max_tokens)
-                    suffix = joined
+                elif overlap and not suffix[0].isspace():
+                    # Neither punctuation ("U.S.") nor familiar words ("in" +
+                    # "side") establish a space. Retry against the same prefix.
+                    logger.warning("Ambiguous English continuation without requested overlap")
+                    continue
                 full_text += suffix
                 if part.finish_reason == "stop":
                     return full_text
