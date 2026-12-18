@@ -612,6 +612,40 @@ test.describe('StoryListeningExperience audio transport', () => {
     expect(await page.locator('audio[data-active]').evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
   });
 
+  test('recovers a saved seek that settles at zero when autoplay is blocked', async ({ page }) => {
+    const fixture = await installFixture(page, { progress: { paragraphIndex: 1, positionMs: 500 } });
+    await page.addInitScript(() => {
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (!this.matches('audio[data-active]')) return play.call(this);
+        HTMLMediaElement.prototype.play = play;
+        return Promise.reject(new DOMException('Tap to play', 'NotAllowedError'));
+      };
+      // Recreate one dropped first seek on a real audio element. Leave every
+      // later attempt to the browser so a corrective seek must actually work.
+      document.addEventListener('seeking', (event) => {
+        const audio = event.target;
+        if (!(audio instanceof HTMLAudioElement) || !audio.matches('audio[data-active]')) return;
+        if (audio.dataset.dropped || audio.currentTime < 4) return;
+        audio.dataset.dropped = 'true';
+        audio.currentTime = 0;
+      }, true);
+    });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeVisible();
+    const audio = page.locator('audio[data-active="true"]');
+    await expect(audio).toHaveAttribute('data-dropped', 'true');
+    await expect.poll(() => audio.evaluate(element => {
+      const player = element as HTMLAudioElement;
+      return player.paused && !player.seeking ? player.currentTime : -1;
+    })).toBeCloseTo(4.5, 2);
+    await expect(page.getByRole('slider', { name: '朗读进度' })).toHaveValue('4500');
+    await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+    await expectRealPlayback(page);
+    expect(await audio.evaluate(element => (element as HTMLAudioElement).currentTime)).toBeGreaterThan(4.5);
+    expect(fixture.choiceRequests).toBe(0);
+  });
+
   test('one tap seeks forward and back and resumes real playback from pause', async ({ page }) => {
     await installFixture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);

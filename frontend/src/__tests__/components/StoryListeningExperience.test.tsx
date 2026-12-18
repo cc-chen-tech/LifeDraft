@@ -1534,6 +1534,90 @@ describe("StoryListeningExperience", () => {
     expect(first.currentTime).toBe(1);
   });
 
+  async function restoreWhileAutoplayIsBlocked() {
+    voiceApi.getProgress.mockResolvedValueOnce({ paragraph_index: 1, position_ms: 500 } as never);
+    play.mockRejectedValueOnce(new DOMException("Tap required", "NotAllowedError"));
+    renderExperience();
+    await screen.findByText("语音已就绪，点播放继续朗读");
+    const audio = document.querySelector("audio")!;
+    Object.defineProperties(audio, {
+      duration: { configurable: true, value: 9 },
+      readyState: { configurable: true, value: HTMLMediaElement.HAVE_METADATA },
+      seeking: { configurable: true, value: true },
+    });
+    fireEvent.loadedMetadata(audio);
+    expect(audio.currentTime).toBe(4.5);
+    // WebKit can report the requested time while seeking, then settle at zero.
+    fireEvent.timeUpdate(audio);
+    Object.defineProperties(audio, {
+      readyState: { configurable: true, value: HTMLMediaElement.HAVE_ENOUGH_DATA },
+      seeking: { configurable: true, value: false },
+    });
+    return audio;
+  }
+
+  it.each(["seeked", "canplay"])("recovers a dropped metadata seek on %s without starting playback", async event => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("4500");
+    fireEvent(audio, new Event(event));
+    expect(audio.currentTime).toBe(4.5);
+    fireEvent.seeked(audio);
+    fireEvent.canPlay(audio);
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(voiceApi.updateProgress).not.toHaveBeenCalledWith(expect.objectContaining({ paragraph_index: 0 }));
+    fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+    expect(play).toHaveBeenCalledTimes(2);
+    expect(audio.currentTime).toBe(4.5);
+  });
+
+  it("does not loop or replace saved progress if the second metadata seek also fails", async () => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    audio.currentTime = 0;
+    fireEvent.seeked(audio);
+    expect(audio.currentTime).toBe(4.5);
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    fireEvent.seeked(audio);
+    fireEvent.canPlay(audio);
+    expect(audio.currentTime).toBe(0);
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("4500");
+    expect(voiceApi.updateProgress).not.toHaveBeenCalledWith(expect.objectContaining({ paragraph_index: 0 }));
+    fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+    expect(audio.currentTime).toBe(4.5);
+    expect(play).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["slider", "paragraph"])("gives an explicit return to the start via %s precedence over a metadata seek", async action => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    if (action === "slider") {
+      fireEvent.change(screen.getByLabelText("朗读进度"), { target: { value: "0" } });
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "第一段故事。" }));
+    }
+    fireEvent.timeUpdate(audio);
+    fireEvent.seeked(audio);
+    fireEvent.canPlay(audio);
+    expect(audio.currentTime).toBe(0);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("0");
+    await waitFor(() => expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(
+      expect.objectContaining({ paragraph_index: 0, position_ms: 0 }),
+    ));
+  });
+
+  it("lets the media clock move after a confirmed seek", async () => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    fireEvent.seeked(audio);
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    fireEvent.seeked(audio);
+    fireEvent.canPlay(audio);
+    expect(audio.currentTime).toBe(0);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("0");
+  });
+
   it("restores the saved paragraph and in-paragraph position", async () => {
     voiceApi.getProgress.mockResolvedValue({
       game_id: context.game_id,
