@@ -358,9 +358,9 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
 
   // Only a restored, editable draft owns the persisted session. Typing into
   // a fresh form wins over an in-flight lookup and never edits the old save.
-  const detachPreviousSession = useCallback(() => {
+  const detachPreviousSession = useCallback((expectedId = gameId) => {
     const current = useGameStore.getState();
-    if (!gameId || current.gameId !== gameId || current.characterSettings.story_origin) return;
+    if (!expectedId || current.gameId !== expectedId || current.characterSettings.story_origin) return;
     useSessionStore.getState().resetSession();
     current.clearCurrentEvent();
     clearImageCache();
@@ -369,7 +369,9 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
   const invalidateOriginGeneration = useCallback(() => {
     basicInfoVersionRef.current += 1;
     if (currentStepKey !== "story_origin") return;
-    detachPreviousSession();
+    // The server snapshot can still have a null ID when we adopt an early edit.
+    // Pending lookups keep their original session ID.
+    detachPreviousSession(gameId ?? useGameStore.getState().gameId);
     // The server keeps working after a browser abort. Wait for that request to
     // settle before starting another one for the edited input.
     setIsGenerating(false);
@@ -377,7 +379,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
     setDrafts({});
     setOriginNeedsRefresh(true);
     setGenerationError(null);
-  }, [currentStepKey, detachPreviousSession]);
+  }, [currentStepKey, detachPreviousSession, gameId]);
 
   const setPlayerName = useCallback(
     (name: string) => {
