@@ -6,6 +6,7 @@ Inspired by Claude Code's max_output_tokens escalation and multi-turn recovery.
 from __future__ import annotations
 
 import logging
+import re
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -19,8 +20,7 @@ DEFAULT_CONTINUATION_PROMPT_ZH = (
 )
 DEFAULT_CONTINUATION_PROMPT_EN = (
     "Continue output from where it was cut off. Finish the original task concisely "
-    "in the same format and within its length limit. Return only the missing suffix, "
-    "without repeating or explaining. Preserve any space needed between words."
+    "in the same format and within its length limit. Do not restart or explain."
 )
 
 # ★ 软限制 cap：续写时 max_tokens 升级的上限。
@@ -50,6 +50,17 @@ class CompletionPart:
     text: str = field(repr=False)
     finish_reason: Optional[str]
     max_tokens: int
+
+
+def _english_overlap(text: str, language: str) -> str:
+    """Keep a word boundary inside the model's response, away from leading trim."""
+    if language != "en" or not text or text[-1].isspace():
+        return ""
+    if text.lstrip().startswith(("{", "[", "```", "<")):
+        return ""
+    # Copy up to four words verbatim. The final one may be a partial word.
+    match = re.search(r"(?:^|\s)(\S+(?:[ \t]+\S+){0,3})\Z", text[-100:])
+    return match.group(1) if match else ""
 
 
 @dataclass
@@ -106,6 +117,15 @@ class TruncationRecovery:
         instruction = (
             self._config.continuation_prompt_zh if zh else self._config.continuation_prompt_en
         )
+        overlap = _english_overlap(partial_response, language)
+        if overlap:
+            instruction += (
+                " Begin by copying the exact excerpt below, then continue it directly. "
+                "Keep normal word spacing. If the final word was cut off, complete it "
+                "without inserting a space. Do not quote or label the excerpt.\n" + overlap
+            )
+        elif not zh:
+            instruction += " Return only the missing suffix."
         return f"{original_prompt}\n\n{label}\n{partial_response[-500:]}\n\n{instruction}"
 
     def _compute_continuation_max_tokens(
@@ -166,7 +186,18 @@ class TruncationRecovery:
                 )
                 if not part.text.strip() or part.finish_reason not in {"length", "stop"}:
                     raise AIResponseTruncatedError(part.max_tokens)
-                full_text += part.text
+                suffix = part.text
+                overlap = _english_overlap(full_text, language)
+                if overlap and suffix.lstrip().startswith(overlap):
+                    suffix = suffix.lstrip()[len(overlap) :]
+                    if not suffix.strip():
+                        raise AIResponseTruncatedError(part.max_tokens)
+                elif overlap and full_text[-1].isalpha() and suffix[0].isalpha():
+                    # A bare suffix cannot tell "the lantern" from "observatory".
+                    # Discard it rather than inventing a space or joining two words.
+                    logger.warning("Ambiguous English continuation without requested overlap")
+                    continue
+                full_text += suffix
                 if part.finish_reason == "stop":
                     return full_text
 

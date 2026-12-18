@@ -230,7 +230,9 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
         }
     )
     opening_parts = (
-        [(opening[:40], "length"), (opening[40:118], "length"), (opening[118:], "stop")]
+        # The first cut is inside "traveler". The second includes the requested
+        # four-word overlap and ends at a space, so the third needs no overlap.
+        [(opening[:40], "length"), (opening[20:118], "length"), (opening[118:], "stop")]
         if double_cut
         else [(opening, "stop")]
     )
@@ -244,6 +246,8 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
     assert len(requests) == len(events) == len(opening_parts) + 3
     first = requests[0][0]["messages"][-1]["content"]
     second = requests[-3][0]["messages"][-1]["content"]
+    if double_cut:
+        assert requests[1][0]["messages"][-1]["content"].endswith("of winter, a travele")
     assert "60-90 words" in first and "40 words" in second
     assert opening in second
     assert [req["max_tokens"] for req, _ in requests[:-2]] == (
@@ -415,3 +419,69 @@ def test_appearance_json_only_constrains_the_first_response(monkeypatch):
     assert requests[0][0]["response_format"] == {"type": "json_object"}
     assert all("response_format" not in body for body, _ in requests[1:])
     assert (anchor["facial_features"], anchor["hair_style"]) == ("圆脸", "长发")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_english_joins_use_a_verbatim_overlap_at_each_cut(stream):
+    chunks = []
+    with provider(
+        ("Log 03 of 12\nI lit the", "length"),
+        ("I lit the lantern and saw the observ", "length"),
+        ("and saw the observatory.", "stop"),
+    ) as (gen, requests, events):
+        story = gen.generate_completion(
+            "Describe the expedition.",
+            language="en",
+            stream_callback=chunks.append if stream else None,
+        )
+    assert story == "Log 03 of 12\nI lit the lantern and saw the observatory."
+    assert len(requests) == len(events) == 3
+    assert requests[1][0]["messages"][-1]["content"].endswith("I lit the")
+    assert requests[2][0]["messages"][-1]["content"].endswith("and saw the observ")
+    if stream:
+        assert "".join(chunks) == story
+
+
+def test_an_ambiguous_unmarked_word_join_is_retried_within_the_same_budget():
+    with provider(
+        ("I lit the", "length"),
+        ("lantern and looked up.", "stop"),
+        ("I lit the lantern and looked up.", "stop"),
+    ) as (gen, requests, _):
+        story = gen.generate_completion("Write a diary.", language="en")
+    assert story == "I lit the lantern and looked up."
+    assert len(requests) == 3
+    assert "thelantern" not in requests[-1][0]["messages"][-1]["content"]
+
+
+def test_an_echo_without_any_new_words_cannot_complete_the_draft():
+    with provider(("I lit the", "length"), ("I lit the", "stop")) as (gen, requests, _):
+        with pytest.raises(AIResponseTruncatedError):
+            gen.generate_completion("Write a diary.", language="en")
+    assert len(requests) == 2
+
+
+def test_english_json_string_is_never_rewritten_as_a_prose_boundary():
+    with provider(('{"id":"observ', "length"), ('atory"}', "stop")) as (gen, requests, _):
+        text = gen.ai_client.call(
+            "JSON only",
+            "Return the id.",
+            language="en",
+            response_format={"type": "json_object"},
+        )
+    assert json.loads(text) == {"id": "observatory"}
+    assert len(requests) == 2
+    assert "response_format" not in requests[1][0]
+    assert "copy" not in requests[1][0]["messages"][-1]["content"].lower()
+
+
+def test_missing_english_overlap_cannot_start_an_unbounded_retry_chain():
+    with provider(("I lit the", "length"), *[("lamp.", "stop")] * 3) as (gen, requests, events):
+        with pytest.raises(AIResponseTruncatedError):
+            gen.generate_completion("Complete the story.", language="en")
+    assert len(requests) == len(events) == 4
+
+
+def test_english_join_moves_neither_whitespace_nor_punctuation():
+    with provider(("She said", "length"), ('She said, "Go."', "stop")) as (gen, _, _):
+        assert gen.generate_completion("Tell a story.", language="en") == 'She said, "Go."'
