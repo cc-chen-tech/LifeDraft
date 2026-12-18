@@ -63,6 +63,35 @@ def _english_overlap(text: str, language: str) -> str:
     return match.group(1) if match else ""
 
 
+def _english_suffix(text: str, suffix: str, overlap: str, prompt: str) -> Optional[str]:
+    """Remove a verbatim overlap or infer an omitted space from prior prose."""
+    unpadded = suffix.lstrip()
+    if unpadded.startswith(overlap):
+        return unpadded[len(overlap) :]
+    if suffix[0].isspace() or not suffix[0].isalpha():
+        return suffix
+    if text[-1] in ",.;:!?":
+        return " " + suffix
+    if not text[-1].isalpha():
+        return suffix
+
+    left = re.search(r"[A-Za-z]+$", text[-100:])
+    right = re.match(r"[A-Za-z]+", suffix[:100])
+    if not left or not right:
+        return None
+
+    # Exclude the cut itself. A previously seen complete word such as
+    # "observatory" takes precedence over evidence for either of its pieces.
+    before, after = left.group().lower(), right.group().lower()
+    context = prompt[-8192:] + " " + text[-8192 : -len(before)]
+    words = set(re.findall(r"[a-z]+", context.lower()))
+    if before + after in words:
+        return suffix
+    if before in words or after in words:
+        return " " + suffix
+    return None
+
+
 @dataclass
 class TruncationRecoveryConfig:
     """Configuration for truncation recovery."""
@@ -188,15 +217,14 @@ class TruncationRecovery:
                     raise AIResponseTruncatedError(part.max_tokens)
                 suffix = part.text
                 overlap = _english_overlap(full_text, language)
-                if overlap and suffix.lstrip().startswith(overlap):
-                    suffix = suffix.lstrip()[len(overlap) :]
-                    if not suffix.strip():
+                if overlap:
+                    joined = _english_suffix(full_text, suffix, overlap, original_prompt)
+                    if joined is None:
+                        logger.warning("Ambiguous English continuation without requested overlap")
+                        continue
+                    if not joined.strip():
                         raise AIResponseTruncatedError(part.max_tokens)
-                elif overlap and full_text[-1].isalpha() and suffix[0].isalpha():
-                    # A bare suffix cannot tell "the lantern" from "observatory".
-                    # Discard it rather than inventing a space or joining two words.
-                    logger.warning("Ambiguous English continuation without requested overlap")
-                    continue
+                    suffix = joined
                 full_text += suffix
                 if part.finish_reason == "stop":
                     return full_text

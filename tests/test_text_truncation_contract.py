@@ -476,7 +476,7 @@ def test_english_json_string_is_never_rewritten_as_a_prose_boundary():
 
 
 def test_missing_english_overlap_cannot_start_an_unbounded_retry_chain():
-    with provider(("I lit the", "length"), *[("lamp.", "stop")] * 3) as (gen, requests, events):
+    with provider(("I wrote zarl", "length"), *[("mek.", "stop")] * 3) as (gen, requests, events):
         with pytest.raises(AIResponseTruncatedError):
             gen.generate_completion("Complete the story.", language="en")
     assert len(requests) == len(events) == 4
@@ -485,3 +485,33 @@ def test_missing_english_overlap_cannot_start_an_unbounded_retry_chain():
 def test_english_join_moves_neither_whitespace_nor_punctuation():
     with provider(("She said", "length"), ('She said, "Go."', "stop")) as (gen, _, _):
         assert gen.generate_completion("Tell a story.", language="en") == 'She said, "Go."'
+
+
+@pytest.mark.parametrize(
+    "prefix,suffix,expected",
+    [
+        ("I lit the", "lantern and ran.", "I lit the lantern and ran."),
+        (
+            "On the fourth morning I left",
+            "the observatory.",
+            "On the fourth morning I left the observatory.",
+        ),
+        (
+            "The slat swung wide,",
+            "and cold air poured out.",
+            "The slat swung wide, and cold air poured out.",
+        ),
+        (
+            "The first log ended.",
+            "She turned the page.",
+            "The first log ended. She turned the page.",
+        ),
+        ("We reached the observ", "atory.", "We reached the observatory."),
+        ("Then a travele", "r arrived.", "Then a traveler arrived."),
+    ],
+)
+def test_english_suffix_without_overlap_uses_existing_word_boundaries(prefix, suffix, expected):
+    with provider((prefix, "length"), (suffix, "stop")) as (gen, requests, events):
+        story = gen.generate_completion("Write about a traveler at the observatory.", language="en")
+    assert story == expected
+    assert len(requests) == len(events) == 2
