@@ -697,6 +697,7 @@ class AIClient:
         allow_truncation_recovery: bool = True,
         request_timeout: Optional[float] = None,
         request_deadline: Optional[float] = None,
+        language: str = "zh",
     ) -> Optional[Dict[str, Any]]:
         """
         Call AI and parse response as JSON.
@@ -709,6 +710,7 @@ class AIClient:
             model: Optional model override
             thinking: Disable thinking for DeepSeek V4 when False
             allow_truncation_recovery: Whether to recover length-truncated output
+            language: Language for continuations inside JSON text values
 
         Returns:
             Parsed JSON dict, or None if extraction fails
@@ -723,6 +725,7 @@ class AIClient:
             thinking=thinking,
             generation_tracker=generation_tracker,
             _allow_truncation_recovery=allow_truncation_recovery,
+            language=language,
             request_timeout=request_timeout,
             request_deadline=request_deadline,
         )

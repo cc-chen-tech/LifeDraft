@@ -52,15 +52,75 @@ class CompletionPart:
     max_tokens: int
 
 
-def _english_overlap(text: str, language: str) -> str:
-    """Keep a word boundary inside the model's response, away from leading trim."""
+def _json_value_tail(text: str) -> str:
+    """Return raw text inside a cut string value, never a key or JSON syntax."""
+    containers: list[str] = []
+    # Skip complete quoted tokens (including escaped quotes) in one pass.
+    # Only an unmatched quote can start the value that needs continuation.
+    for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[{}\[\]"]', text):
+        symbol = match[0]
+        if symbol in ("{", "["):
+            containers.append(symbol)
+        elif symbol in ("}", "]"):
+            if not containers:
+                return ""
+            containers.pop()
+        elif symbol == '"':
+            before = text[: match.start()].rstrip()
+            if not containers or (containers[-1] == "{" and not before.endswith(":")):
+                return ""
+            if re.search(r'"(?:\w+_)?id"\s*:$', before, re.IGNORECASE):
+                return ""
+            value = text[match.end() :]
+            # Keep a split escape sequence byte-for-byte, including Unicode.
+            if re.search(r'\\(?:u[0-9a-fA-F]{0,3})?\Z', value):
+                return ""
+            return value
+    return ""
+
+
+def _english_prefixes(text: str, language: str) -> tuple[str, ...]:
+    """Return the requested overlap first, then exact JSON replays we can verify."""
     if language != "en" or not text or text[-1].isspace():
-        return ""
-    if text.lstrip().startswith(("{", "[", "```", "<")):
-        return ""
+        return ()
+    stripped = text.lstrip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, count=1, flags=re.I)
+        if not stripped.startswith(("{", "[")):
+            return ()
+    structured = stripped.startswith(("{", "["))
+    if structured:
+        text = _json_value_tail(stripped)
+    elif stripped.startswith("<"):
+        return ()
     # Copy up to four words verbatim. The final one may be a partial word.
     match = re.search(r"(?:^|\s)(\S+(?:[ \t]+\S+){0,3})\Z", text[-100:])
-    return match.group(1) if match else ""
+    if not match:
+        return ()
+    overlap = match.group(1)
+    if not structured:
+        return (overlap,)
+    # JSON-oriented models sometimes return the whole document prefix or wrap
+    # the requested words in exactly the same fields up to the open quote.
+    return overlap, stripped, stripped[: -len(text)] + overlap
+
+
+def _confirmed_suffix(text: str, prefixes: tuple[str, ...]) -> Optional[str]:
+    """Remove only a verified echo. An ambiguous join needs another attempt."""
+    if not prefixes:
+        return text
+    trimmed = text.lstrip()
+    for prefix in prefixes:
+        if trimmed.startswith(prefix):
+            return trimmed[len(prefix) :]
+    if len(prefixes) > 1:  # Inside a JSON value.
+        if trimmed.startswith(("{", "[", "```")):
+            return None  # The model restarted and changed the existing fields.
+        if re.match(r'^"\s*(?:[,}\]]|$)', trimmed):
+            return text  # A closing quote needs no word boundary.
+    # Neither punctuation ("U.S.") nor familiar words ("in" + "side")
+    # establish a space. Require explicit whitespace or an exact echo.
+    return text if text[0].isspace() else None
 
 
 @dataclass
@@ -117,8 +177,14 @@ class TruncationRecovery:
         instruction = (
             self._config.continuation_prompt_zh if zh else self._config.continuation_prompt_en
         )
-        overlap = _english_overlap(partial_response, language)
-        if overlap:
+        prefixes = _english_prefixes(partial_response, language)
+        if prefixes:
+            overlap = prefixes[0]
+            if len(prefixes) > 1:
+                instruction += (
+                    " You are continuing inside an open JSON string. Your answer is "
+                    "appended there. Finish the string and the remaining JSON fields."
+                )
             # Show the required beginning once. Repeating it in the preceding
             # context encourages a model to skip it and trim the leading space.
             partial_response = partial_response[: -len(overlap)]
@@ -190,17 +256,12 @@ class TruncationRecovery:
                 )
                 if not part.text.strip() or part.finish_reason not in {"length", "stop"}:
                     raise AIResponseTruncatedError(part.max_tokens)
-                suffix = part.text
-                overlap = _english_overlap(full_text, language)
-                if overlap and suffix.lstrip().startswith(overlap):
-                    suffix = suffix.lstrip()[len(overlap) :]
-                    if not suffix.strip():
-                        raise AIResponseTruncatedError(part.max_tokens)
-                elif overlap and not suffix[0].isspace():
-                    # Neither punctuation ("U.S.") nor familiar words ("in" +
-                    # "side") establish a space. Retry against the same prefix.
+                suffix = _confirmed_suffix(part.text, _english_prefixes(full_text, language))
+                if suffix is None:
                     logger.warning("Ambiguous English continuation without requested overlap")
                     continue
+                if not suffix.strip():
+                    raise AIResponseTruncatedError(part.max_tokens)
                 full_text += suffix
                 if part.finish_reason == "stop":
                     return full_text
