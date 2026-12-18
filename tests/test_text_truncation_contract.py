@@ -340,7 +340,135 @@ def test_daily_round_never_publishes_an_exhausted_partial_candidate():
     assert [event["finish_reason"] for event in events] == ["length"] * len(requests)
     assert all(event["operation"] == "round_generation" for event in events)
     assert all(not req.get("stream") for req, _ in requests)
+    # The actual daily path resolves a budget even when the global unified
+    # budget switch is off. All three words already count towards the minimum.
+    assert "497 to 897 more words" in requests[1][0]["messages"][-1]["content"]
     assert "Private unfinished" not in str(failure.value)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_daily_recovery_counts_the_entire_draft_across_two_cuts(language):
+    budget = resolve_narrative_budget(
+        NarrativeKind.ROUND, GenerationOperation.GENERATE, "expert", language
+    )
+    tracker = GenerationCallTracker(budget)
+    if language == "zh":
+        first = "她把日志移到窗台"
+        middle = "。她逐页查阅日志" * 100 + "，最后翻开泛黄的纸页"
+        end = "，看到了日期。"
+        echo, last_echo = first[-6:], middle[-6:]
+        remaining, finish = "再写792至1392字", "本篇故事的篇幅已达标"
+    else:
+        first = "She moved the ledger"
+        middle = " by the window." * 168 + " She found the"
+        end = " date."
+        echo, last_echo = first, "window. She found the"
+        remaining, finish = "496 to 896 more words", "minimum story length is met"
+    with provider((first, "length"), (echo + middle, "length"), (last_echo + end, "stop")) as (
+        gen,
+        requests,
+        events,
+    ):
+        story = gen.story_gen._call_required_round_story(
+            language=language,
+            system_prompt="Writer",
+            user_prompt="Daily scene",
+            generation_tracker=tracker,
+            max_tokens=240,
+        )
+    assert story == first + middle + end
+    assert tracker.prose_calls == len(requests) == 3
+    assert [body["max_tokens"] for body, _ in requests] == [240, 496, 496]
+    assert [e["finish_reason"] for e in events] == ["length", "length", "stop"]
+    assert requests[0][0]["messages"][0]["content"] == "Writer"
+    for (body, _), hint in zip(requests[1:], (remaining, finish)):
+        for message in body["messages"]:
+            assert hint in message["content"]
+            assert "[MUST]" in message["content"]
+    closing = requests[-1][0]["messages"][-1]["content"]
+    assert closing.endswith(last_echo)
+    assert ("最多两句" if language == "zh" else "at most two sentences") in closing
+    # A fragment from the final 500 characters alone looks like a new scene.
+    assert first in closing
+
+
+def test_round_recovery_caps_repeated_context_but_counts_all_saved_words():
+    tracker = GenerationCallTracker(
+        resolve_narrative_budget(
+            NarrativeKind.ROUND, GenerationOperation.REGENERATE, "expert", "en"
+        )
+    )
+    first = "Earlier. " + "Lighthouse. " * 1000
+    with provider((first, "length"), ("The lamp went out.", "stop")) as (gen, requests, _):
+        story = gen.story_gen._call_required_round_story(
+            language="en", system_prompt="Writer", user_prompt="Finish", generation_tracker=tracker
+        )
+    prompt = requests[1][0]["messages"][-1]["content"]
+    assert "Earlier." not in prompt and len(prompt) < 9000
+    assert "1001 words already saved" in prompt
+    assert story == first + "The lamp went out."
+
+
+@pytest.mark.parametrize("restart", ["Log 10 of 12\n", "", "Log 9 of 12\n"])
+def test_english_round_accepts_only_verifiable_longer_replays(restart):
+    tracker = GenerationCallTracker(
+        resolve_narrative_budget(
+            NarrativeKind.ROUND, GenerationOperation.GENERATE, "expert", "en"
+        )
+    )
+    sentence = "What came after was this: a traveler walking down the road at noon,"
+    saved = "The sky had cleared.\n\nLog 10 of 12\n" + sentence
+    end = " carrying her old map."
+    bad = restart.startswith("Log 9")
+    parts = [(saved, "length"), (restart + sentence + end, "stop")]
+    if bad:
+        parts.append(("the road at noon," + end, "stop"))
+    with provider(*parts) as (gen, requests, _):
+        text = gen.story_gen._call_required_round_story(
+            language="en", system_prompt="Writer", user_prompt="Diary", generation_tracker=tracker
+        )
+    assert text == saved + end
+    assert tracker.prose_calls == len(requests) == (3 if bad else 2)
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_echo_cut_spends_a_slot_without_repeating_or_losing_the_draft(language):
+    tracker = GenerationCallTracker(
+        resolve_narrative_budget(
+            NarrativeKind.ROUND, GenerationOperation.GENERATE, "expert", language
+        )
+    )
+    first = "She turned the key" if language == "en" else "她转动了钥匙"
+    end = " slowly." if language == "en" else "，门开了。"
+    with provider((first, "length"), (first, "length"), (first + end, "stop")) as (
+        gen,
+        requests,
+        events,
+    ):
+        text = gen.story_gen._call_required_round_story(
+            language=language,
+            generation_tracker=tracker,
+            system_prompt="System",
+            user_prompt="Story",
+            max_tokens=32,
+        )
+    assert text == first + end
+    assert tracker.prose_calls == len(requests) == len(events) == 3
+    assert requests[1][0]["messages"] == requests[2][0]["messages"]
+
+
+@pytest.mark.parametrize("operation", [GenerationOperation.REWRITE, GenerationOperation.COMPRESS])
+def test_daily_generation_guidance_does_not_change_editor_tasks(operation):
+    budget = resolve_narrative_budget(
+        NarrativeKind.ROUND, operation, "expert", "zh", original_length=900
+    )
+    tracker = GenerationCallTracker(budget)
+    tracker.consume("prose")
+    with provider(("她把日志移到窗台", "length"), ("上。", "stop")) as (gen, requests, _):
+        text = gen.ai_client.call("Edit", "Text", generation_tracker=tracker, language="zh")
+    assert text == "她把日志移到窗台上。"
+    assert requests[1][0]["messages"][0]["content"] == "Edit"
+    assert "原样抄" not in requests[1][0]["messages"][-1]["content"]
 
 
 @pytest.mark.parametrize("reason", [None, "content_filter"])
@@ -947,11 +1075,10 @@ def test_choice_recovery_only_finishes_the_remaining_scene(language):
     assert requests[-1][0]["messages"][-1]["content"].endswith(last_echo)
 
 
+@pytest.mark.parametrize("kind", [NarrativeKind.CONTINUATION, NarrativeKind.ROUND])
 @pytest.mark.parametrize("category", ["prose", "validation", "option"])
-def test_choice_prose_guidance_does_not_apply_to_structured_or_nonprose_calls(category):
-    budget = resolve_narrative_budget(
-        NarrativeKind.CONTINUATION, GenerationOperation.GENERATE, "expert", "zh"
-    )
+def test_prose_guidance_does_not_apply_to_structured_or_nonprose_calls(category, kind):
+    budget = resolve_narrative_budget(kind, GenerationOperation.GENERATE, "expert", "zh")
     tracker = GenerationCallTracker(replace(budget, validation_call_limit=2, option_call_limit=2))
     tracker.consume(category)
     head = '{"summary":"这是一行测试文字' if category == "prose" else "这是一行测试文字"
