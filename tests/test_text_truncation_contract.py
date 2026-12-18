@@ -629,6 +629,31 @@ async def test_opening_sse_recovers_twice_and_replays_only_the_completed_story(
     assert all(body["thinking"] == {"type": "disabled"} for body, _ in requests)
     assert [e["continuation_index"] for e in events] == [0, 1, 2]
     assert [e["finish_reason"] for e in events] == ["length", "length", "stop"]
+    prompts = [body["messages"][-1]["content"] for body, _ in requests]
+    if language == "en":
+        assert "347 more words" in prompts[1] and "343 more words" in prompts[2]
+        assert prompts[2].endswith("lantern inside the observ")
+    else:
+        assert "最多再写496字" in prompts[1] and "最多再写490字" in prompts[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "language,part,end,hint",
+    [
+        ("en", "Light " * 355, "fades.", "Finish the current sentence"),
+        ("zh", "灯" * 505, "熄灭了。", "只收完当前句"),
+    ],
+    ids=["en", "zh"],
+)
+async def test_opening_recovery_counts_the_whole_draft_beyond_the_excerpt(
+    opening_sse, language, part, end, hint
+):
+    with provider((part, "length"), (end, "stop")) as (gen, requests, events):
+        response = await opening_sse(gen, language)
+    assert response[-1] == ("complete", {"full_story": part + end})
+    assert hint in requests[1][0]["messages"][-1]["content"]
+    assert len(requests) == len(events) == 2
 
 
 @pytest.mark.asyncio
@@ -770,8 +795,173 @@ def test_english_json_story_survives_two_cuts_through_custom_choice_service():
     }
     assert len(requests) == len(events) == 3
     assert all("Continue" in body["messages"][-1]["content"] for body, _ in requests[1:])
+    assert all(body["thinking"] == {"type": "disabled"} for body, _ in requests)
     assert requests[1][0]["messages"][-1]["content"].endswith("The")
     assert requests[2][0]["messages"][-1]["content"].endswith("lantern at the observ")
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_custom_choice_closes_the_same_json_object_including_escaped_dialogue(language):
+    from src.game.story_service import StoryService
+
+    start, end = ("She called ", '"Safe!"') if language == "en" else ("她喊", '"安全了！"')
+    prefix = '{"story_continuation":"' + start
+    effects = {"energy": -3, "mood": 5, "knowledge": 2}
+    suffix = json.dumps(end, ensure_ascii=False)[1:] + ',"effects":' + json.dumps(effects) + "}"
+    with provider((prefix, "length"), (suffix, "stop")) as (gen, requests, events):
+        result = StoryService(gen, language=language).generate_custom_choice_result(
+            "A light.", "Signal."
+        )
+    assert result == {"story_continuation": start + end, "effects": effects}
+    assert len(requests) == len(events) == 2
+    instruction = requests[1][0]["messages"][-1]["content"]
+    assert "JSON" in instruction and r"\"" in instruction and r"\n" in instruction
+    assert all(body["thinking"] == {"type": "disabled"} for body, _ in requests)
+
+
+@pytest.mark.parametrize("path", ["prose", "effects", "decision", "consistency"])
+def test_post_choice_providers_reserve_the_output_for_content(path, monkeypatch):
+    from src.ai.consistency_validator import (
+        ConsistencyIssue,
+        ConsistencyValidator,
+        ValidationResult,
+    )
+    from src.game.decisions import process_decision
+    from src.game.state import PlayerState
+    from src.game.story_service import StoryService
+
+    draft = ("She lit the", "length")
+    final = ("She lit the lamp.", "stop")
+    parts = [draft, final]
+    if path == "effects":
+        parts = [('{"energy":-3,', "length"), ('"mood":5,"knowledge":2}', "stop")]
+    if path == "consistency":
+        parts.insert(0, ("The lamp stayed dark.", "stop"))
+        monkeypatch.setattr(
+            ConsistencyValidator,
+            "validate_story",
+            lambda *_a, **_kw: ValidationResult(
+                passed=False,
+                issues=[ConsistencyIssue("causal", "CRITICAL", "Unlit lamp", "Light it")],
+                fix_instructions="Light the lamp.",
+            ),
+        )
+    with provider(*parts) as (gen, requests, events):
+        service = StoryService(gen, language="en")
+        if path == "effects":
+            assert service.generate_custom_choice_effects("Dark.", "Light it.") == {
+                "energy": -3,
+                "mood": 5,
+                "knowledge": 2,
+            }
+        elif path == "decision":
+            result = process_decision(
+                PlayerState(week=3), "Dark.", 0, [{"text": "Light it."}], ai_generator=gen
+            )
+            assert result["result_text"] == "She lit the lamp."
+        else:
+            chunks = []
+            story = service.generate_story_continuation(
+                "Dark.",
+                "Light it.",
+                {},
+                stream_callback=chunks.append,
+                player_state={"week": 3} if path == "consistency" else None,
+            )
+            assert story == "She lit the lamp."
+            assert "".join(chunks).endswith(story)
+    assert len(requests) == len(events) == len(parts)
+    assert all(body["thinking"] == {"type": "disabled"} for body, _ in requests)
+
+
+def test_choice_does_not_send_deepseek_options_to_other_providers():
+    from src.game.story_service import StoryService
+
+    with provider(("A light.", "stop")) as (gen, requests, _):
+        gen.ai_client.model = "other-provider"
+        assert (
+            StoryService(gen, language="en").generate_story_continuation("Dark.", "Light it.", {})
+            == "A light."
+        )
+    assert requests[0][0]["model"] == "other-provider"
+    assert "thinking" not in requests[0][0]
+
+
+@pytest.mark.parametrize(
+    "language,previous,anchor,ending",
+    [
+        ("en", r"Beyond the rocks.\n\n", "She grabs the", " lamp."),
+        ("en", "By the pier ", "she grabs the l", "amp."),
+        ("zh", r"天黑了。\n\n", "她点亮", "了灯。"),
+    ],
+)
+def test_story_continuation_recovers_a_json_object_at_a_verified_paragraph_boundary(
+    language, previous, anchor, ending
+):
+    prefix = '{\n  "story_continuation": "' + previous + anchor
+    response = json.dumps(
+        {"story_continuation": anchor + ending, "effects": {"energy": -3}},
+        ensure_ascii=False,
+    )
+    with provider((prefix, "length"), (response, "stop")) as (gen, requests, _):
+        result = gen.generate_completion_json("The harbor.", language=language)
+    assert result == {
+        "story_continuation": previous.replace(r"\n", "\n") + anchor + ending,
+        "effects": {"energy": -3},
+    }
+    instruction = requests[1][0]["messages"][-1]["content"]
+    assert instruction.endswith('{"story_continuation":"' + anchor)
+    assert instruction.count(anchor) == 1
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("fence", ["", "```json\n"])
+def test_recovery_rejects_duplicate_json_fields_instead_of_overwriting_effects(fence):
+    close = "\n" + "```" if fence else ""
+    with provider(
+        (fence + '{"effects":{"energy":-1},"story_continuation":"She saw the', "length"),
+        ('She saw the reef.","effects":{"energy":12}}' + close, "stop"),
+        ('She saw the light."}' + close, "stop"),
+    ) as (gen, requests, events):
+        result = gen.generate_completion_json("The harbor.", language="en")
+    assert result == {"effects": {"energy": -1}, "story_continuation": "She saw the light."}
+    assert len(requests) == len(events) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat", ["（接上文） 墙角斜靠着一块褪色的", "着一块褪色的"])
+async def test_chinese_opening_removes_only_a_verified_replay(opening_sse, repeat):
+    with provider(
+        ("她走进值班室。墙角斜靠着一块褪色的", "length"),
+        (repeat + "木牌。", "stop"),
+    ) as (gen, requests, _):
+        result = await opening_sse(gen, "zh")
+    expected = "她走进值班室。墙角斜靠着一块褪色的木牌。"
+    assert result[-1] == ("complete", {"full_story": expected})
+    assert "".join(s for k, s in result if k == "story") == expected
+    assert len(requests) == 2
+    assert requests[1][0]["messages"][-1]["content"].endswith("着一块褪色的")
+
+
+def test_invalid_json_at_stop_retries_from_last_good_fragment_without_streaming_bad_text():
+    prefix = r'{"story_continuation":"She entered the tower.\n'
+    replay = r'{"story_continuation":"She entered the tower.\n'
+    chunks = []
+    with provider(
+        (prefix, "length"),
+        (replay + 'Raw\nline break."}', "stop"),
+        (replay + 'The lamp was lit.","effects":{"energy":-1}}', "stop"),
+    ) as (gen, requests, events):
+        result = gen.ai_client.call(
+            "JSON only", "The harbor", language="en", stream_callback=chunks.append
+        )
+    assert result == "".join(chunks)
+    assert json.loads(result) == {
+        "story_continuation": "She entered the tower.\nThe lamp was lit.",
+        "effects": {"energy": -1},
+    }
+    assert len(requests) == len(events) == 3
+    assert all(body["messages"][-1]["content"].endswith(replay) for body, _ in requests[1:])
 
 
 @pytest.mark.parametrize(

@@ -5,13 +5,19 @@ Inspired by Claude Code's max_output_tokens escalation and multi-turn recovery.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from src.ai.budgets import GenerationCallTracker
+from src.ai.budgets import (
+    GenerationCallTracker,
+    NarrativeBudget,
+    NarrativeKind,
+    measure_narrative_length,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +129,103 @@ def _confirmed_suffix(text: str, prefixes: tuple[str, ...]) -> Optional[str]:
     return text if text[0].isspace() else None
 
 
+_STORY_FIELD = re.compile(r'^\s*\{\s*"story_continuation"\s*:\s*"')
+
+
+def _story_anchor(text: str, language: str) -> str:
+    """Replay a JSON envelope only when there are no preceding fields to rewrite."""
+    field = _STORY_FIELD.match(text)
+    if not field or _json_value_tail(text) != text[field.end() :]:
+        return ""
+    # Never ask the model to repeat a preceding paragraph or half an escape.
+    value = text[field.end() :]
+    # At a paragraph break the separator itself belongs to the saved prefix.
+    body = re.sub(r"(?:\\n|\\r|\s)+\Z", "", value)
+    separator = value[len(body) :]
+    line = body.rsplit(r"\n", 1)[-1]
+    if language == "zh":
+        return line[-12:] + separator if line and "\\" not in line[-12:] else ""
+    prefixes = _english_prefixes(line, language)
+    return prefixes[0] + separator if prefixes else ""
+
+
+def _opening_anchor(text: str, budget: Optional[NarrativeBudget]) -> str:
+    if budget and budget.kind == NarrativeKind.OPENING and budget.language == "zh":
+        if re.fullmatch(r"[\u4e00-\u9fff]{6}", text[-6:]):
+            return text[-6:]
+    return ""
+
+
+def _recovery_suffix(
+    previous: str, part: str, language: str, budget: Optional[NarrativeBudget]
+) -> Optional[str]:
+    anchor = _story_anchor(previous, language)
+    if anchor:
+        field = _STORY_FIELD.match(part)
+        if field:
+            # Whitespace around the first key may change, never the saved text.
+            value = part[field.end() :]
+            for echo in (_STORY_FIELD.sub("", previous, count=1), anchor):
+                if value.startswith(echo):
+                    return value[len(echo) :]
+            return None
+        if part.startswith(anchor):
+            return part[len(anchor) :]
+        if part.lstrip().startswith(("{", "[", "```")):
+            return None
+    opening_anchor = _opening_anchor(previous, budget)
+    if opening_anchor:
+        label = re.match(r"^\s*(?:（接上文）|\(接上文\))\s*", part)
+        rest = part[label.end() :] if label else part
+        for size in range(min(500, len(rest), len(previous)), len(opening_anchor) - 1, -1):
+            if previous.endswith(rest[:size]):
+                return rest[size:]
+        if label:
+            return None
+    return _confirmed_suffix(part, _english_prefixes(previous, language))
+
+
+def _invalid_json_join(text: str) -> bool:
+    """A normal JSON parser silently uses the last copy of a repeated key."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, count=1, flags=re.I).removesuffix("```")
+    if not text.startswith(("{", "[")):
+        return False
+    duplicate = False
+
+    def check(pairs: list[tuple[str, Any]]) -> None:
+        nonlocal duplicate
+        if len(dict(pairs)) != len(pairs):
+            duplicate = True
+
+    try:
+        json.loads(text, object_pairs_hook=check)
+    except json.JSONDecodeError:
+        # The first-field replay promises a complete object. Other formats
+        # (including bracketed prose) keep their caller's parsing policy.
+        return _STORY_FIELD.match(text) is not None
+    return duplicate
+
+
+def _opening_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
+    """Count the whole opening before shortening the excerpt for the prompt."""
+    if budget is None or budget.kind != NarrativeKind.OPENING:
+        return ""
+    used = measure_narrative_length(text, budget.language)
+    remaining = budget.length.target_max - used
+    if budget.language == "zh":
+        if used >= budget.length.target_min:
+            return " 开场篇幅已达标，只收完当前句就结束，不再展开新情节。"
+        return f" 篇幅要求针对整个开场。已写{used}字，最多再写{remaining}字就结束。"
+    if used >= budget.length.target_min:
+        return " The opening is long enough. Finish the current sentence and stop."
+    return (
+        f" The length target covers the whole opening. You have written {used} words."
+        f" Finish the opening in at most {remaining} more words."
+    )
+
+
 @dataclass
 class TruncationRecoveryConfig:
     """Configuration for truncation recovery."""
@@ -167,7 +270,12 @@ class TruncationRecovery:
         return False
 
     def build_continuation_prompt(
-        self, original_prompt: str, partial_response: str, language: str = "zh"
+        self,
+        original_prompt: str,
+        partial_response: str,
+        language: str = "zh",
+        *,
+        budget: Optional[NarrativeBudget] = None,
     ) -> str:
         """Build a prompt to continue from truncation point."""
         if not partial_response:
@@ -177,14 +285,50 @@ class TruncationRecovery:
         instruction = (
             self._config.continuation_prompt_zh if zh else self._config.continuation_prompt_en
         )
+        anchor = _story_anchor(partial_response, language)
+        if anchor:
+            # A bare prose fragment often leaves the quote open or starts a
+            # second object for effects. Ask for one complete JSON response.
+            excerpt = partial_response[: -len(anchor)][-500:]
+            instruction = (
+                r"正文前段已经保存。只用最后一段收尾并补全剩余字段。返回符合原格式的完整 JSON，"
+                r"引号和换行写成 \" 和 \n。严格以下一行开头，接着写到对象闭合。"
+                if zh
+                else r"Continue the saved story in one short final paragraph, then include the remaining fields. "
+                r"Return one valid JSON object in the original schema. Escape quotes as \" and newlines as \n. "
+                r"Start with the exact line below, complete any partial word and finish the JSON."
+            )
+            return (
+                f"{original_prompt}\n\n{label}\n{excerpt}\n\n{instruction}\n"
+                '{"story_continuation":"' + anchor
+            )
+        instruction += _opening_progress(partial_response, budget)
         prefixes = _english_prefixes(partial_response, language)
-        if prefixes:
+        # A JSON string can also break on whitespace or in Chinese, where
+        # there is no English word overlap. Its closing quote is mandatory.
+        inside_value = len(prefixes) > 1 or (
+            not prefixes
+            and partial_response.lstrip().startswith(("{", "[", "```"))
+            and bool(_json_value_tail(partial_response))
+        )
+        if inside_value:
+            instruction += (
+                r" 当前位于 JSON 字符串中，正文中的引号和换行必须写成 \" 和 \n。"
+                "写完正文后用双引号闭合字符串，后续字段用逗号连接，补全同一份 JSON。不要另起对象。"
+                if zh
+                else r" Continue inside the open JSON string. Escape quotes as \" and newlines as \n."
+                " End the string with a double quote, then a comma before any remaining fields."
+                " Close the original JSON. Do not start a separate object."
+            )
+        opening_anchor = _opening_anchor(partial_response, budget)
+        if opening_anchor:
+            partial_response = partial_response[: -len(opening_anchor)]
+            instruction += (
+                " 从最后一行的原文开始，只抄这六个字一次，再接着写，不加任何标签。\n"
+                + opening_anchor
+            )
+        elif prefixes:
             overlap = prefixes[0]
-            if len(prefixes) > 1:
-                instruction += (
-                    " You are continuing inside an open JSON string. Your answer is "
-                    "appended there. Finish the string and the remaining JSON fields."
-                )
             # Show the required beginning once. Repeating it in the preceding
             # context encourages a model to skip it and trim the leading space.
             partial_response = partial_response[: -len(overlap)]
@@ -192,7 +336,7 @@ class TruncationRecovery:
                 " The excerpt above stops BEFORE the next line. Start your answer "
                 "with the exact characters on the last line below, once, then keep "
                 "writing. Keep normal word spacing and finish any partial word "
-                "without a space. Do not add quotes or labels.\n" + overlap
+                "without a space. Do not put a label or opening quote before it.\n" + overlap
             )
         elif not zh:
             instruction += " Return only the missing suffix."
@@ -230,6 +374,7 @@ class TruncationRecovery:
         continuations, and every one is charged to the original operation.
         """
         full_text = partial_response
+        budget = generation_tracker.budget if generation_tracker else None
         limit = self._compute_continuation_max_tokens(call_kwargs.pop("max_tokens", None))
         call_kwargs.pop("stream_callback", None)
         recovery_scope = (
@@ -246,9 +391,12 @@ class TruncationRecovery:
                     limit,
                 )
                 part = client_call(
-                    system_prompt=system_prompt,
+                    system_prompt=system_prompt + _opening_progress(full_text, budget),
                     user_prompt=self.build_continuation_prompt(
-                        original_prompt, full_text, language
+                        original_prompt,
+                        full_text,
+                        language,
+                        budget=budget,
                     ),
                     max_tokens=limit,
                     continuation_index=index,
@@ -256,12 +404,15 @@ class TruncationRecovery:
                 )
                 if not part.text.strip() or part.finish_reason not in {"length", "stop"}:
                     raise AIResponseTruncatedError(part.max_tokens)
-                suffix = _confirmed_suffix(part.text, _english_prefixes(full_text, language))
+                suffix = _recovery_suffix(full_text, part.text, language, budget)
                 if suffix is None:
-                    logger.warning("Ambiguous English continuation without requested overlap")
+                    logger.warning("Ambiguous continuation without requested overlap")
                     continue
                 if not suffix.strip():
                     raise AIResponseTruncatedError(part.max_tokens)
+                if part.finish_reason == "stop" and _invalid_json_join(full_text + suffix):
+                    logger.warning("Discarding invalid JSON continuation")
+                    continue
                 full_text += suffix
                 if part.finish_reason == "stop":
                     return full_text
