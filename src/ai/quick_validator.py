@@ -97,6 +97,22 @@ class QuickValidator:
         "storyline",
     ]
 
+    # Mark only the particular word used in its ordinary narrative sense.
+    # A later "next turn" or "save slot" in the same story is still a finding.
+    _NARRATIVE_USES_EN = re.compile(
+        r"\b(?:"
+        r"(turn)\s+(?:(?:hard\s+)?(?:to\s+(?:the\s+)?)?"
+        r"(?:port|starboard|left|right|north|south|east|west)|back|around)"
+        r"|(?:at\s+the|sharp|wide|gentle)\s+(turn)(?!\s+(?:counter|limit|number)\b)"
+        r"|(save)\s+(?:for|lives|(?:a|his|her|their)\s+life|(?:their|our)\s+lives"
+        r"|(?:the\s+)?(?:remaining\s+)?(?:fuel|water|oil|time|money))"
+        r"|(?:sea|eye|water|fuel|oil|ground|noise)\s+(level)"
+        r"|(?:emergency|backup|alarm|warning|electrical|navigation)\s+(system)"
+        r")\b",
+        re.IGNORECASE,
+    )
+    _UI_COMMAND_EN = re.compile(r"""\b(?:press|tap|click|select|choose)\s+["'“‘]?$""", re.I)
+
     # 故事中可能出现的合理词汇（避免误判）
     ALLOWED_CONTEXTS = [
         # "游戏" 在某些上下文中是合理的
@@ -258,15 +274,21 @@ class QuickValidator:
     )
     CHINESE_GOVERNANCE_ACTION_LOOKAHEAD = 32
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._forbidden_pattern_zh = self._build_forbidden_pattern("zh")
         self._forbidden_pattern_en = self._build_forbidden_pattern("en")
 
-    def _build_forbidden_pattern(self, language: str) -> re.Pattern:
+    def _build_forbidden_pattern(self, language: str) -> re.Pattern[str]:
         """Build regex pattern for forbidden words."""
         words = self.FORBIDDEN_WORDS_ZH if language == "zh" else self.FORBIDDEN_WORDS_EN
         # 匹配独立词汇，避免部分匹配
-        pattern = r"(?:^|[^\w])(" + "|".join(re.escape(w) for w in words) + r")(?:[^\w]|$)"
+        terms = "|".join(re.escape(w) for w in words)
+        # English exceptions apply at individual positions. Keep the separator
+        # available for the next match, including adjacent words in "save game".
+        if language == "en":
+            pattern = rf"(?<!\w)({terms})(?!\w)"
+        else:
+            pattern = rf"(?:^|[^\w])({terms})(?:[^\w]|$)"
         return re.compile(pattern, re.IGNORECASE)
 
     def validate(
@@ -555,14 +577,19 @@ class QuickValidator:
         issues = []
         pattern = self._forbidden_pattern_zh if language == "zh" else self._forbidden_pattern_en
 
-        matches = pattern.findall(text)
+        ordinary_positions: set[int] = set()
+        if language == "en":
+            for phrase in self._NARRATIVE_USES_EN.finditer(text):
+                if phrase.lastindex is not None:
+                    ordinary_positions.add(phrase.start(phrase.lastindex))
 
-        # 过滤掉合理的上下文
-        for match in matches:
-            if isinstance(match, tuple):
-                match = match[0] if match[0] else match[1] if len(match) > 1 else ""
-
-            match.lower()
+        for occurrence in pattern.finditer(text):
+            start = occurrence.start(1)
+            if start in ordinary_positions and not self._UI_COMMAND_EN.search(
+                text, max(0, start - 32), start
+            ):
+                continue
+            match = occurrence.group(1)
 
             # 检查是否在允许的上下文中
             is_allowed = False

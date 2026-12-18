@@ -887,6 +887,101 @@ def test_choice_does_not_send_deepseek_options_to_other_providers():
     assert "thinking" not in requests[0][0]
 
 
+def test_recovered_custom_story_keeps_nautical_language_without_regenerating():
+    from src.game.story_service import StoryService
+
+    with provider(
+        ('{"story_continuation":"The signal meant turn to port. She checked the', "length"),
+        (
+            '{"story_continuation":"port. She checked the fuel level. Her signal could save lives. '
+            'All was quiet, save for the waves.","effects":{"energy":-3,"mood":5,"knowledge":2}}',
+            "stop",
+        ),
+    ) as (gen, requests, events):
+        result = StoryService(gen, language="en").generate_custom_choice_result(
+            "A boat approaches the reef.", "Signal with the emergency lamp."
+        )
+    assert result["story_continuation"] == (
+        "The signal meant turn to port. She checked the fuel level. Her signal could save lives. "
+        "All was quiet, save for the waves."
+    )
+    assert result["effects"] == {"energy": -3, "mood": 5, "knowledge": 2}
+    assert len(requests) == len(events) == 2
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_choice_recovery_only_finishes_the_remaining_scene(language):
+    from src.game.story_service import StoryService
+
+    set_feature("unified_narrative_budgets", True)
+    zh = language == "zh"
+    first = "她把日志移到窗台" if zh else "She moved the ledger"
+    echo = "日志移到窗台" if zh else first
+    middle = (
+        "，她逐页检查。" * 83 + "最后翻开泛黄的纸页"
+        if zh
+        else " by the window." * 96 + " She found the"
+    )
+    end = "，发现了日期。" if zh else " date."
+    last_echo = "开泛黄的纸页" if zh else "window. She found the"
+    chunks = []
+    with provider((first, "length"), (echo + middle, "length"), (last_echo + end, "stop")) as (
+        gen,
+        requests,
+        events,
+    ):
+        result = StoryService(gen, language=language).generate_story_continuation(
+            "A wet ledger.", "Dry it.", {}, stream_callback=chunks.append
+        )
+    assert "".join(chunks) == first + middle + end
+    assert result.endswith(end)
+    assert len(requests) == len(events) == 3
+    first_hint, final_hint = (
+        ("最多再写692字", "只收完当前句")
+        if zh
+        else ("446 more words", "Finish the current sentence")
+    )
+    for (body, _), hint in zip(requests[1:], (first_hint, final_hint)):
+        assert hint in body["messages"][0]["content"]
+        assert hint in body["messages"][-1]["content"]
+    assert requests[-1][0]["messages"][-1]["content"].endswith(last_echo)
+
+
+@pytest.mark.parametrize("category", ["prose", "validation", "option"])
+def test_choice_prose_guidance_does_not_apply_to_structured_or_nonprose_calls(category):
+    budget = resolve_narrative_budget(
+        NarrativeKind.CONTINUATION, GenerationOperation.GENERATE, "expert", "zh"
+    )
+    tracker = GenerationCallTracker(replace(budget, validation_call_limit=2, option_call_limit=2))
+    tracker.consume(category)
+    head = '{"summary":"这是一行测试文字' if category == "prose" else "这是一行测试文字"
+    end = '。"}' if category == "prose" else "。"
+    with provider((head, "length"), (end, "stop")) as (gen, requests, _):
+        text = gen.ai_client.call("System", "Check", generation_tracker=tracker, language="zh")
+    assert text == head + end
+    assert requests[1][0]["messages"][0]["content"] == "System"
+    assert "最多再写" not in requests[1][0]["messages"][-1]["content"]
+    assert tracker.total_calls == 2
+
+
+def test_chinese_choice_requires_confirmation_of_a_short_echo_across_punctuation():
+    from src.game.story_service import StoryService
+
+    set_feature("unified_narrative_budgets", True)
+    chunks = []
+    with provider(
+        ("她摸出一小卷防水布，像是", "length"),
+        ("像是包着什么东西。", "stop"),
+        ("防水布，像是包着一把钥匙。", "stop"),
+    ) as (gen, requests, _):
+        result = StoryService(gen, language="zh").generate_story_continuation(
+            "窗台上放着一本日志。", "检查窗台。", {}, stream_callback=chunks.append
+        )
+    assert "".join(chunks) == result == "她摸出一小卷防水布，像是包着一把钥匙。"
+    assert len(requests) == 3
+    assert all(r["messages"][-1]["content"].endswith("防水布，像是") for r, _ in requests[1:])
+
+
 @pytest.mark.parametrize(
     "language,previous,anchor,ending",
     [
