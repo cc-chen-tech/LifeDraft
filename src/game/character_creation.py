@@ -690,6 +690,7 @@ class CharacterCreator:
                 result = self.ai_generator.generate_completion_json(
                     prompt=prompt,
                     system_prompt=get_system_prompt("relationship_designer", "en"),
+                    language=self.language,
                     temperature=0.9,
                     max_tokens=4096,  # Increased for richer attributes
                 )
@@ -886,6 +887,7 @@ class CharacterCreator:
             result = self.ai_generator.generate_completion_json(
                 prompt=prompt,
                 system_prompt=get_system_prompt("narrative_writer", "en"),
+                language=self.language,
                 temperature=0.8,
                 max_tokens=4096,
             )
@@ -949,6 +951,7 @@ class CharacterCreator:
             result = self.ai_generator.generate_completion_json(
                 prompt=prompt,
                 system_prompt=get_system_prompt("attribute_generator", "en"),
+                language=language,
                 temperature=0.7,
                 max_tokens=4096,
             )

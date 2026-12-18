@@ -610,6 +610,7 @@ class StoryService:
                 result = self.ai_generator.generate_completion_json(
                     prompt=prompt,
                     system_prompt=system_prompt,
+                    language=self.language,
                     temperature=0.8,
                     max_tokens=4096,
                 )
@@ -708,6 +709,7 @@ class StoryService:
                 result = self.ai_generator.generate_completion_json(
                     prompt=prompt,
                     system_prompt=system_prompt,
+                    language=self.language,
                     temperature=0.8,
                     max_tokens=(
                         narrative_budget.max_output_tokens

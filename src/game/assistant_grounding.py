@@ -336,6 +336,7 @@ class AssistantGroundingService:
             payload = self.ai_generator.generate_completion_json(
                 prompt=prompt,
                 system_prompt=self._system_prompt(evidence, language),
+                language=language,
                 temperature=0.1,
                 max_tokens=1200,
             )

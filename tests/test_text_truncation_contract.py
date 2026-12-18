@@ -724,3 +724,158 @@ async def test_opening_sse_recovers_with_unified_budgets_disabled(opening_sse):
     assert response[-1] == ("complete", {"full_story": "Turn the key."})
     assert [body["max_tokens"] for body, _ in requests] == [4096, 6144]
     assert [e["finish_reason"] for e in events] == ["length", "stop"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_english_json_requires_a_confirmed_join_in_a_description(stream):
+    # Real response: both naive concatenation and the correct join parse as JSON.
+    chunks = []
+    prefix = '{"name":"Mara","appearance":"A scar across her left'
+    with provider(
+        (prefix, "length"),
+        ('brow, and steady gray eyes."}', "stop"),
+        ('scar across her left brow, and steady gray eyes."}', "stop"),
+    ) as (gen, requests, events):
+        text = gen.ai_client.call(
+            "Return JSON without markdown.",
+            "Describe Mara.",
+            language="en",
+            response_format={"type": "json_object"},
+            stream_callback=chunks.append if stream else None,
+        )
+    assert json.loads(text)["appearance"] == "A scar across her left brow, and steady gray eyes."
+    assert len(requests) == len(events) == 3
+    assert requests[0][0]["response_format"] == {"type": "json_object"}
+    for body, _ in requests[1:]:
+        assert "response_format" not in body
+        assert body["messages"][-1]["content"].endswith("scar across her left")
+    if stream:
+        assert "".join(chunks) == text
+
+
+def test_english_json_story_survives_two_cuts_through_custom_choice_service():
+    from src.game.story_service import StoryService
+
+    with provider(
+        ('{"effects":{"energy":-1},"story_continuation":"The', "length"),
+        ("The traveler lifted the lantern at the observ", "length"),
+        ('lantern at the observatory."}', "stop"),
+    ) as (gen, requests, events):
+        result = StoryService(gen, language="en").generate_custom_choice_result(
+            "The door is dark.", "Raise the lantern."
+        )
+    assert result == {
+        "effects": {"energy": -1},
+        "story_continuation": "The traveler lifted the lantern at the observatory.",
+    }
+    assert len(requests) == len(events) == 3
+    assert all("Continue" in body["messages"][-1]["content"] for body, _ in requests[1:])
+    assert requests[1][0]["messages"][-1]["content"].endswith("The")
+    assert requests[2][0]["messages"][-1]["content"].endswith("lantern at the observ")
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        '{"options":[{"text":"',
+        '{"items":["first","',
+        '["',
+        '{"quoted":"He said \\"turn left\\".","description":"',
+        '[[{"description":"',
+    ],
+)
+def test_json_join_only_repeats_the_active_value(prefix):
+    from src.ai.truncation_recovery import TruncationRecovery
+
+    prompt = TruncationRecovery().build_continuation_prompt(
+        "Return JSON.", prefix + "I lit the", language="en"
+    )
+    assert prompt.endswith("\nI lit the")
+    assert prompt.count("I lit the") == 1
+    assert prefix in prompt
+
+
+@pytest.mark.parametrize(
+    "prefix,suffix,expected",
+    [
+        ('{"new', '_key":"value"}', {"new_key": "value"}),
+        ('{"name":"Mara","other', '_key":0}', {"name": "Mara", "other_key": 0}),
+        ('{"user_id":"tra', 'veler"}', {"user_id": "traveler"}),
+        ('{"text":"Hello ', 'world."}', {"text": "Hello world."}),
+        ('{"points":1', '0}', {"points": 10}),
+        ('{"ok":tr', 'ue}', {"ok": True}),
+        ('{"text":"She said \\', '"Hi!\\""}', {"text": 'She said "Hi!"'}),
+        ('{"text":"The caf\\u00', 'e9."}', {"text": "The café."}),
+        ('{"story":"All done."', '}', {"story": "All done."}),
+    ],
+)
+def test_json_syntax_escapes_and_identifiers_keep_their_raw_suffix(prefix, suffix, expected):
+    with provider((prefix, "length"), (suffix, "stop")) as (gen, requests, events):
+        text = gen.ai_client.call("Return JSON.", "Continue.", language="en")
+    assert text == prefix + suffix and json.loads(text) == expected
+    assert len(requests) == len(events) == 2
+
+
+def test_json_continuation_language_reaches_fenced_options_and_preserves_escapes():
+    fence = "```"
+    with provider(
+        (fence + 'json\n{"text":"She said \\"Turn the', "length"),
+        ('She said \\"Turn the key.\\""}\n' + fence, "stop"),
+    ) as (gen, requests, _):
+        payload = gen.generate_completion_json("Give advice.", language="en")
+    assert payload == {"text": 'She said "Turn the key."'}
+    assert requests[1][0]["messages"][-1]["content"].endswith('She said \\"Turn the')
+
+
+@pytest.mark.parametrize(
+    "echo",
+    [
+        '{"story_continuation":"For forty years he waited until the lamp went out.',
+        '{"story_continuation":"until the lamp went out.',
+        'until the lamp went out.',
+    ],
+)
+def test_json_recovery_accepts_only_matching_replays(echo):
+    prefix = '{"story_continuation":"For forty years he waited until the lamp went'
+    end = '","effects":{"energy":-1}}'
+    with provider((prefix, "length"), (echo + end, "stop")) as (gen, requests, _):
+        result = gen.generate_completion_json("A lighthouse.", language="en")
+    assert result == {
+        "story_continuation": "For forty years he waited until the lamp went out.",
+        "effects": {"energy": -1},
+    }
+    assert len(requests) == 2
+
+
+def test_json_recovery_rejects_rewritten_fields_even_after_whitespace():
+    with provider(
+        ('{"id":1,"text":"She waited at the', "length"),
+        ('\n{"id":2,"text":"She waited at the pier."}', "stop"),
+        ('She waited at the harbor."}', "stop"),
+    ) as (gen, requests, _):
+        result = gen.generate_completion_json("The harbor.", language="en")
+    assert result == {"id": 1, "text": "She waited at the harbor."}
+    assert len(requests) == 3
+
+
+@pytest.mark.parametrize("ending", ['"}', '", "effects": {}}'])
+def test_json_continuation_can_close_a_value_without_another_word(ending):
+    prefix = '{"story_continuation":"The lighthouse was dark.'
+    with provider((prefix, "length"), (ending, "stop")) as (gen, requests, _):
+        result = gen.generate_completion_json("A lighthouse.", language="en")
+    assert result == json.loads(prefix + ending)
+    assert len(requests) == 2
+
+
+def test_relationship_summary_confirms_an_english_word_boundary():
+    from src.game.character_creation import CharacterCreator
+
+    with provider(
+        ('{"relationships_description":"Mara is the lighthouse', "length"),
+        ('Mara is the lighthouse keeper."}', "stop"),
+    ) as (gen, requests, _):
+        summary = CharacterCreator(ai_generator=gen, language="en").generate_relationships_summary(
+            "Ari", "Light the lamps.", {}, [{"name": "Mara", "role": "friend"}]
+        )
+    assert summary == "Mara is the lighthouse keeper."
+    assert requests[1][0]["messages"][-1]["content"].endswith("Mara is the lighthouse")
