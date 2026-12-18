@@ -6,13 +6,13 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, AsyncIterator, Dict, Optional
 
 import openai
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
-from src.ai.truncation_recovery import TruncationRecovery
+from src.ai.truncation_recovery import AIResponseTruncatedError, TruncationRecovery
 from src.api.schemas import (GenerateAttributesRequest,
                              GenerateRelationshipRequest,
                              GenerateSettingRequest,
@@ -184,7 +184,7 @@ async def generate_attributes(req: GenerateAttributesRequest):
 
 
 @router.post("/opening-story")
-async def generate_opening_story(req: OpeningStoryRequest):
+async def generate_opening_story(req: OpeningStoryRequest) -> StreamingResponse:
     """Generate opening story via SSE streaming."""
     cache_key = _build_opening_story_cache_key(req)
 
@@ -214,7 +214,7 @@ async def generate_opening_story(req: OpeningStoryRequest):
                 logger.info(f"[opening-story] Returning cached result for {cache_key}")
                 cached_text = cache_entry["result"]
 
-                async def cached_generator():
+                async def cached_generator() -> AsyncIterator[str]:
                     yield f"event: status\ndata: {json.dumps({'phase': 'cached'}, ensure_ascii=False)}\n\n"
                     yield f"event: story\ndata: {json.dumps(cached_text, ensure_ascii=False)}\n\n"
                     yield f"event: complete\ndata: {json.dumps({'full_story': cached_text}, ensure_ascii=False)}\n\n"
@@ -239,17 +239,17 @@ async def generate_opening_story(req: OpeningStoryRequest):
 
     creator = CharacterCreator(language=req.language)
 
-    async def stream_generator():
+    async def stream_generator() -> AsyncIterator[str]:
         loop = asyncio.get_running_loop()
-        q: asyncio.Queue = asyncio.Queue()
+        q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
 
         full_text_holder = [""]
-        error_holder = [None]
-        timed_out_holder = [False]
+        error_holder: list[Optional[str]] = [None]
+        timed_out = False
         last_activity = [time.time()]
-        finish_reason_holder = [None]
+        finish_reason_holder: list[Optional[str]] = [None]
 
-        def publish(event_type: str, data) -> None:
+        def publish(event_type: str, data: Any) -> None:
             """Publish only while the subscriber event loop is still available."""
             if loop.is_closed():
                 return
@@ -260,32 +260,49 @@ async def generate_opening_story(req: OpeningStoryRequest):
                 # before the background provider thread exits.
                 return
 
-        def run():
+        def publish_story(text: Optional[str]) -> None:
+            if text:
+                full_text_holder[0] += text
+                last_activity[0] = time.time()
+                publish("story", text)
+
+        def run() -> None:
             try:
                 stream_response = creator.generate_opening_story(
                     character_settings=req.character_settings,
                     player_name=req.player_name,
                     life_vision=req.life_vision,
+                    stream_callback=publish_story,
                 )
+                if isinstance(stream_response, str):
+                    # Completion is authoritative. Preview chunks alone must never
+                    # enter the replay cache after a provider error or interruption.
+                    if not full_text_holder[0]:
+                        publish_story(stream_response)
+                    full_text_holder[0] = stream_response
+                    return
 
+                # Compatibility with creators that expose raw provider chunks.
                 for chunk in stream_response:
                     if hasattr(chunk, "choices") and len(chunk.choices) > 0:
                         if getattr(chunk.choices[0], "finish_reason", None):
                             finish_reason_holder[0] = chunk.choices[0].finish_reason
-                        delta = chunk.choices[0].delta
-                        if hasattr(delta, "content") and delta.content:
-                            text = delta.content
-                            full_text_holder[0] += text
-                            last_activity[0] = time.time()
-                            publish("story", text)
+                        publish_story(getattr(chunk.choices[0].delta, "content", None))
                     elif isinstance(chunk, str):
-                        # Fallback story
-                        full_text_holder[0] = chunk
-                        last_activity[0] = time.time()
-                        publish("story", chunk)
-                        break
-            except Exception as e:
-                error_holder[0] = e
+                        # A local fallback is a single complete string, never a
+                        # suffix for an interrupted provider response.
+                        if full_text_holder[0]:
+                            error_holder[0] = "Opening story appears truncated"
+                            return
+                        publish_story(chunk)
+                        return
+                if full_text_holder[0] and finish_reason_holder[0] != "stop":
+                    error_holder[0] = "Opening story appears truncated"
+            except AIResponseTruncatedError:
+                error_holder[0] = "Opening story appears truncated"
+            except Exception as exc:
+                logger.warning("Opening story stream failed (%s)", type(exc).__name__)
+                error_holder[0] = "Opening story generation failed"
             finally:
                 publish("__done__", None)
 
@@ -308,8 +325,7 @@ async def generate_opening_story(req: OpeningStoryRequest):
                     yield f"event: status\ndata: {json.dumps({'phase': 'writing'}, ensure_ascii=False)}\n\n"
                     await asyncio.sleep(0.1)
                     continue
-                timed_out_holder[0] = True
-                yield f"event: error\ndata: {json.dumps({'error': 'Generation timeout'}, ensure_ascii=False)}\n\n"
+                timed_out = True
                 break
 
             if event_type == "__done__":
@@ -320,39 +336,30 @@ async def generate_opening_story(req: OpeningStoryRequest):
         # ★ 线程通常已完成，最多等0.1秒（原为5秒，导致不必要的延迟）
         thread.join(timeout=0.1)
 
-        # ★ 更新缓存
+        # Finalize the cache before yielding. A client can disconnect as soon
+        # as it sees an error, so no event may suspend while holding the lock.
+        story = full_text_holder[0]
+        error = "Generation timeout" if timed_out else error_holder[0]
+        if not error and _opening_story_appears_truncated(
+            story, finish_reason_holder[0], req.language
+        ):
+            error = "Opening story appears truncated"
+        if not error and not story.strip():
+            error = "Opening story stream completed without story text"
         with _cache_lock:
-            appears_truncated = _opening_story_appears_truncated(
-                full_text_holder[0], finish_reason_holder[0], req.language
-            )
-            if (
-                timed_out_holder[0]
-                or error_holder[0] is not None
-                or not full_text_holder[0].strip()
-                or appears_truncated
-            ):
-                _opening_story_cache[cache_key] = {
-                    "generating": False,
-                    "result": None,
-                    "timestamp": time.time(),
-                }
-                if error_holder[0] is not None:
-                    yield f"event: error\ndata: {json.dumps({'error': str(error_holder[0])}, ensure_ascii=False)}\n\n"
-                elif appears_truncated:
-                    yield f"event: error\ndata: {json.dumps({'error': 'Opening story appears truncated'}, ensure_ascii=False)}\n\n"
-                elif not timed_out_holder[0]:
-                    yield f"event: error\ndata: {json.dumps({'error': 'Opening story stream completed without story text'}, ensure_ascii=False)}\n\n"
-                return
-            else:
-                _opening_story_cache[cache_key] = {
-                    "generating": False,
-                    "result": full_text_holder[0],
-                    "timestamp": time.time(),
-                }
+            _opening_story_cache[cache_key] = {
+                "generating": False,
+                "result": None if error else story,
+                "timestamp": time.time(),
+            }
             _prune_opening_story_cache_locked(time.time())
 
+        if error:
+            yield f"event: error\ndata: {json.dumps({'error': error}, ensure_ascii=False)}\n\n"
+            return
+
         # Send complete event with full text
-        yield f"event: complete\ndata: {json.dumps({'full_story': full_text_holder[0]}, ensure_ascii=False)}\n\n"
+        yield f"event: complete\ndata: {json.dumps({'full_story': story}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         stream_generator(),

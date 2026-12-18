@@ -5,7 +5,9 @@ import logging
 import random
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
+
+import openai
 
 from config.feature_flags import get_feature
 from config.prompts import (get_character_setting_prompt,
@@ -1200,8 +1202,13 @@ class CharacterCreator:
         return fallbacks.get(setting_type, {})  # type: ignore[return-value]
 
     def generate_opening_story(
-        self, character_settings: Dict[str, Any], player_name: str, life_vision: str
-    ) -> str:
+        self,
+        character_settings: Dict[str, Any],
+        player_name: str,
+        life_vision: str,
+        *,
+        stream_callback: Optional[Callable[[str], None]] = None,
+    ) -> Union[str, Iterator[Any]]:
         """
         Generate an opening story based on all character settings.
         Uses streaming to return story text progressively.
@@ -1212,7 +1219,8 @@ class CharacterCreator:
             life_vision: Player's life vision
 
         Returns:
-            Opening story text (will be streamed in UI)
+            With a callback, return the complete story after the provider stops.
+            Without a callback, preserve the raw iterator interface.
         """
         era = character_settings.get("era", {})
         age_info = character_settings.get("age", {})
@@ -1245,40 +1253,52 @@ class CharacterCreator:
             length_requirement=length_requirement,
         )
 
-        try:
-            # Use generate_stream for raw streaming (returns stream object to UI)
-            response = self.ai_generator.generate_stream(
-                prompt=prompt,
-                system_prompt="You are a skilled storyteller. Create engaging narrative openings based on character backgrounds.",
-                temperature=0.9,
-                max_tokens=(
-                    narrative_budget.max_output_tokens if narrative_budget is not None else 4096
-                ),
-                thinking=False,
-                generation_tracker=generation_tracker,
-                request_timeout=(
-                    generation_tracker.cap_timeout()
-                    if generation_tracker is not None
-                    else None
-                ),
-            )
+        request: Dict[str, Any] = {
+            "prompt": prompt,
+            "system_prompt": (
+                "You are a skilled storyteller. Create engaging narrative openings "
+                "based on character backgrounds."
+            ),
+            "temperature": 0.9,
+            "max_tokens": narrative_budget.max_output_tokens if narrative_budget is not None else 4096,
+            "thinking": False,
+            "generation_tracker": generation_tracker,
+            "request_timeout": generation_tracker.cap_timeout() if generation_tracker else None,
+        }
+        preview_started = False
 
-            return response  # type: ignore[return-value, no-any-return]  # Return the stream object
-        except (ValueError, TypeError, KeyError) as e:
-            logger.warning(f"Failed to generate opening story: {e}")
-            # Fall through to fallback
-        except Exception as e:
-            logger.exception(f"Unexpected error generating opening story: {e}")
+        def forward(text: str) -> None:
+            nonlocal preview_started
+            if text and stream_callback is not None:
+                preview_started = True
+                stream_callback(text)
+
+        try:
+            if stream_callback is None:
+                return self.ai_generator.generate_stream(**request)  # type: ignore[no-any-return]
+
+            # Preview deltas go to SSE. Only a verified final result can be cached.
+            return self.ai_generator.generate_completion(
+                **request, language=self.language, stream_callback=forward
+            )
+        except Exception as exc:
+            # Preserve the local fallback for an initial provider outage. Never
+            # replace a streamed prefix, filtered text or failed recovery with it.
+            if stream_callback is not None and (
+                preview_started or not isinstance(exc, openai.APIError)
+            ):
+                raise
+            logger.warning("Opening story unavailable (%s), using fallback", type(exc).__name__)
 
         # Return a fallback story
         if self.language == "zh":
-            return iter(  # type: ignore[return-value]
+            return iter(
                 [
                     f"在{era.get('year', '某个')}年的{era.get('era_description', '某个时代')}，{player_name}站在人生的十字路口。{age_info.get('age', '年轻')}岁的{gender.get('gender', 'TA')}，心中怀揣着{life_vision}的梦想，即将开启一段全新的人生旅程..."
                 ]
             )
         else:
-            return iter(  # type: ignore[return-value]
+            return iter(
                 [
                     f"In the year {era.get('year', 'of a certain era')}, {player_name} stands at a crossroads. At {age_info.get('age', 'young')} years old, with a dream of {life_vision}, {gender.get('gender', 'they')} are about to embark on a new life journey..."
                 ]
