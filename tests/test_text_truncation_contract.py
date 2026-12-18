@@ -436,7 +436,8 @@ def test_english_joins_use_a_verbatim_overlap_at_each_cut(stream):
         )
     assert story == "Log 03 of 12\nI lit the lantern and saw the observatory."
     assert len(requests) == len(events) == 3
-    assert requests[1][0]["messages"][-1]["content"].endswith("I lit the")
+    prompt = requests[1][0]["messages"][-1]["content"]
+    assert prompt.endswith("I lit the") and prompt.count("I lit the") == 1
     assert requests[2][0]["messages"][-1]["content"].endswith("and saw the observ")
     if stream:
         assert "".join(chunks) == story
@@ -512,6 +513,64 @@ def test_english_join_moves_neither_whitespace_nor_punctuation():
 )
 def test_english_suffix_without_overlap_uses_existing_word_boundaries(prefix, suffix, expected):
     with provider((prefix, "length"), (suffix, "stop")) as (gen, requests, events):
-        story = gen.generate_completion("Write about a traveler at the observatory.", language="en")
+        story = gen.generate_completion(
+            "Write about a traveler who left the lantern at the observatory.", language="en"
+        )
     assert story == expected
     assert len(requests) == len(events) == 2
+
+
+@pytest.mark.parametrize(
+    "prompt,prefix,bare,confirmed,expected",
+    [
+        (
+            "Write about a traveler at the observatory.",
+            "On the fourth morning I left",
+            "the observatory.",
+            "fourth morning I left the observatory.",
+            "On the fourth morning I left the observatory.",
+        ),
+        (
+            "Write about a traveler at the observatory.",
+            "I lit the",
+            "lantern and ran.",
+            "I lit the lantern and ran.",
+            "I lit the lantern and ran.",
+        ),
+        (
+            "She was nowhere. He is now here.",
+            "They are now",
+            "here.",
+            "They are now here.",
+            "They are now here.",
+        ),
+        (
+            "Write a story set in a castle.",
+            "The light was dim. I went in",
+            "side.",
+            "dim. I went inside.",
+            "The light was dim. I went inside.",
+        ),
+        (
+            "Show her in the mirror.",
+            "She saw her",
+            "self.",
+            "She saw herself.",
+            "She saw herself.",
+        ),
+        (
+            "Write about the side of a hill.",
+            "The visitors went in",
+            "side.",
+            "The visitors went inside.",
+            "The visitors went inside.",
+        ),
+    ],
+)
+def test_ambiguous_spelling_requires_evidence_for_the_whole_join(
+    prompt, prefix, bare, confirmed, expected
+):
+    with provider((prefix, "length"), (bare, "stop"), (confirmed, "stop")) as (gen, requests, _):
+        story = gen.generate_completion(prompt, language="en")
+    assert story == expected
+    assert len(requests) == 3

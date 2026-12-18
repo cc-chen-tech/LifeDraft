@@ -75,20 +75,19 @@ def _english_suffix(text: str, suffix: str, overlap: str, prompt: str) -> Option
     if not text[-1].isalpha():
         return suffix
 
+    # A fragment can be a word on its own ("in" + "side"). Only use an
+    # unambiguous previous spelling of the *whole* join, never either half.
     left = re.search(r"[A-Za-z]+$", text[-100:])
     right = re.match(r"[A-Za-z]+", suffix[:100])
     if not left or not right:
         return None
-
-    # Exclude the cut itself. A previously seen complete word such as
-    # "observatory" takes precedence over evidence for either of its pieces.
-    before, after = left.group().lower(), right.group().lower()
-    context = prompt[-8192:] + " " + text[-8192 : -len(before)]
-    words = set(re.findall(r"[a-z]+", context.lower()))
-    if before + after in words:
-        return suffix
-    if before in words or after in words:
+    before, after = left.group(), right.group()
+    context = prompt[-8192:] + "\n" + text[-8192 : -len(before)]
+    spellings = set(re.findall(rf"\b{before}( ?){after}\b", context, re.IGNORECASE))
+    if spellings == {" "}:
         return " " + suffix
+    if spellings == {""}:
+        return suffix
     return None
 
 
@@ -148,10 +147,14 @@ class TruncationRecovery:
         )
         overlap = _english_overlap(partial_response, language)
         if overlap:
+            # Show the required beginning once. Repeating it in the preceding
+            # context encourages a model to skip it and trim the leading space.
+            partial_response = partial_response[: -len(overlap)]
             instruction += (
-                " Begin by copying the exact excerpt below, then continue it directly. "
-                "Keep normal word spacing. If the final word was cut off, complete it "
-                "without inserting a space. Do not quote or label the excerpt.\n" + overlap
+                " The excerpt above stops BEFORE the next line. Start your answer "
+                "with the exact characters on the last line below, once, then keep "
+                "writing. Keep normal word spacing and finish any partial word "
+                "without a space. Do not add quotes or labels.\n" + overlap
             )
         elif not zh:
             instruction += " Return only the missing suffix."
