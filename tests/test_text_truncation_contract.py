@@ -397,3 +397,21 @@ def test_recovery_keeps_usage_penalties_and_prompt_constraints():
         assert req["frequency_penalty"] == 0.4 and req["presence_penalty"] == 0.3
         assert req["messages"][0]["content"] == "story system"
         assert "Use first person." in req["messages"][1]["content"]
+
+
+def test_appearance_json_only_constrains_the_first_response(monkeypatch):
+    from src.ai.image_prompt_builder import DeepSeekPromptEnhancer
+
+    with provider(
+        ('{"facial_features":"圆', "length"),
+        ('脸","hair_style":"', "length"),
+        ('长发"}', "stop"),
+    ) as (gen, requests, _):
+        config = ("test-only", "https://test.invalid/v1", gen.ai_client.model)
+        monkeypatch.setattr("src.ai.image_prompt_builder.get_scene_analyzer_config", lambda: config)
+        monkeypatch.setitem(DeepSeekPromptEnhancer._clients, config, gen.ai_client)
+        anchor = DeepSeekPromptEnhancer().generate_appearance_anchor("旅人", "背着画夹的旅人")
+    assert len(requests) == 3
+    assert requests[0][0]["response_format"] == {"type": "json_object"}
+    assert all("response_format" not in body for body, _ in requests[1:])
+    assert (anchor["facial_features"], anchor["hair_style"]) == ("圆脸", "长发")

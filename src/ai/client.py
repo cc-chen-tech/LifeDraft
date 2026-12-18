@@ -472,10 +472,12 @@ class AIClient:
         request_part = partial(
             self._request_part,
             generation_tracker=generation_tracker,
-            response_format=response_format,
             **request_kwargs,
         )
+        # Only the first request can produce a standalone JSON object.
+        # A continuation may need to start inside a string or an array.
         first = request_part(
+            response_format=response_format,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             max_tokens=max_tokens,
