@@ -131,7 +131,7 @@ class EventGenerator:
             stream_callback: Optional streaming callback
             model: Optional model override
             retry_count: Number of attempts (1 = no retry, 2+ = retry with error feedback)
-            language: Language for error feedback messages
+            language: Language for error feedback and truncation recovery
             thinking: Disable thinking for DeepSeek V4 when False
         """
         if retry_count > 1:
@@ -151,6 +151,7 @@ class EventGenerator:
         if generation_tracker is not None:
             generation_tracker.consume("prose")
         return self.ai_client.call(
+            language=language,
             system_prompt=system_prompt,
             user_prompt=prompt,
             temperature=temperature,

@@ -28,7 +28,7 @@ from src.ai.generator import EventGenerator
 from src.ai.option_generator import OptionGenerator
 from src.ai.story_generator import StoryGenerator, _localized_story_shape_issues
 from src.ai.story_rewriter import StoryRewriter
-from src.ai.truncation_recovery import TruncationRecovery
+from src.ai.truncation_recovery import AIResponseTruncatedError, CompletionPart, TruncationRecovery
 from src.game.character_creation import CharacterCreator
 from src.game.story_service import StoryService
 
@@ -828,20 +828,19 @@ def test_truncation_recovery_consumes_same_prose_allowance_and_stops_on_exhausti
     tracker.consume("prose")  # originating generation call
     continuation_calls: list[dict[str, Any]] = []
 
-    def continue_call(**kwargs: Any) -> str:
+    def continue_call(**kwargs: Any) -> CompletionPart:
         continuation_calls.append(kwargs)
-        return "继续写出尚未完成的部分"
+        return CompletionPart("继续写出尚未完成的部分", "length", kwargs["max_tokens"])
 
-    recovered = TruncationRecovery().recover(
-        client_call=continue_call,
-        system_prompt="system",
-        original_prompt="story",
-        partial_response="开头被截断",
-        language="zh",
-        generation_tracker=tracker,
-    )
+    with pytest.raises(AIResponseTruncatedError):
+        TruncationRecovery().recover(
+            client_call=continue_call,
+            system_prompt="system",
+            original_prompt="story",
+            partial_response="开头被截断",
+            language="zh",
+            generation_tracker=tracker,
+        )
 
-    assert recovered == "开头被截断继续写出尚未完成的部分继续写出尚未完成的部分继续写出尚未完成的部分"
-    assert len(continuation_calls) == 3
-    assert continuation_calls[0]["_allow_truncation_recovery"] is False
+    assert [call["continuation_index"] for call in continuation_calls] == [1, 2, 3]
     assert tracker.prose_calls == 4

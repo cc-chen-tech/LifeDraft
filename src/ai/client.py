@@ -14,6 +14,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import openai
@@ -22,7 +23,11 @@ from config.feature_flags import get_feature
 from config.settings import settings
 from src.ai.budgets import GenerationBudgetError, GenerationCallTracker
 from src.ai.model_fallback import FallbackChain, ModelFallbackConfig
-from src.ai.truncation_recovery import TruncationRecovery
+from src.ai.truncation_recovery import (
+    AIResponseTruncatedError as AIResponseTruncatedError,
+    CompletionPart,
+    TruncationRecovery,
+)
 from src.ai.utils import extract_json
 from src.observability.model_telemetry import (
     ModelCallContext,
@@ -70,14 +75,6 @@ class AIUsage:
     prompt_cache_hit_tokens: Optional[int]
     prompt_cache_miss_tokens: Optional[int]
     streamed: bool
-
-
-class AIResponseTruncatedError(RuntimeError):
-    """The provider stopped at the output-token limit without text recovery."""
-
-    def __init__(self, max_tokens: int):
-        self.max_tokens = max_tokens
-        super().__init__(f"AI response truncated at max_tokens={max_tokens}")
 
 
 def _usage_value(usage: Any, name: str) -> Optional[int]:
@@ -291,6 +288,7 @@ class AIClient:
         response_format: Optional[Dict[str, Any]] = None,
         _allow_truncation_recovery: bool = True,
         _outer_retry_index: int = 0,
+        language: str = "zh",
     ) -> str:
         """
         Unified AI call method.
@@ -305,6 +303,7 @@ class AIClient:
             frequency_penalty: Penalize repeated tokens by frequency (0.0-2.0)
             presence_penalty: Penalize tokens that already appeared (0.0-2.0)
             thinking: Disable thinking for DeepSeek V4 when False
+            language: Language for truncation recovery prompts
 
         Returns:
             AI generated text
@@ -354,6 +353,7 @@ class AIClient:
                     thinking=thinking,
                     generation_tracker=generation_tracker,
                     response_format=response_format,
+                    language=language,
                     _allow_truncation_recovery=_allow_truncation_recovery,
                     _outer_retry_index=_outer_retry_index,
                 )
@@ -372,6 +372,7 @@ class AIClient:
                 thinking=thinking,
                 generation_tracker=generation_tracker,
                 response_format=response_format,
+                language=language,
                 _allow_truncation_recovery=_allow_truncation_recovery,
                 _outer_retry_index=_outer_retry_index,
             )
@@ -393,6 +394,7 @@ class AIClient:
         response_format: Optional[Dict[str, Any]] = None,
         _allow_truncation_recovery: bool = True,
         _outer_retry_index: int = 0,
+        language: str = "zh",
     ) -> str:
         """Call AI with automatic model fallback using FallbackChain config.
 
@@ -430,6 +432,7 @@ class AIClient:
                     thinking=thinking,
                     generation_tracker=generation_tracker,
                     response_format=response_format,
+                    language=language,
                     _allow_truncation_recovery=_allow_truncation_recovery,
                     _fallback_attempt_index=i,
                     _fallback_from=models[i - 1] if i > 0 else None,
@@ -455,6 +458,61 @@ class AIClient:
         self,
         system_prompt: str,
         user_prompt: str,
+        *,
+        max_tokens: int,
+        stream_callback: Optional[Callable[[str], None]],
+        language: str,
+        generation_tracker: Optional[GenerationCallTracker],
+        response_format: Optional[Dict[str, Any]],
+        _allow_truncation_recovery: bool,
+        **request_kwargs: Any,
+    ) -> str:
+        # Keep the same model, penalties, thinking policy, usage callback and
+        # deadline for all fragments. Continuations never re-enter this method.
+        request_part = partial(
+            self._request_part,
+            generation_tracker=generation_tracker,
+            **request_kwargs,
+        )
+        # Only the first request can produce a standalone JSON object.
+        # A continuation may need to start inside a string or an array.
+        first = request_part(
+            response_format=response_format,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            max_tokens=max_tokens,
+            stream_callback=stream_callback,
+        )
+        if first.finish_reason != "length":
+            return first.text.strip()
+
+        if not _allow_truncation_recovery or not get_feature("truncation_recovery"):
+            # A single-call JSON consumer may already have a complete object.
+            if (
+                not _allow_truncation_recovery
+                and not response_format
+                and isinstance(extract_json(first.text), dict)
+            ):
+                return first.text.strip()
+            raise AIResponseTruncatedError(first.max_tokens)
+
+        text = TruncationRecovery().recover(
+            client_call=request_part,
+            system_prompt=system_prompt,
+            original_prompt=user_prompt,
+            partial_response=first.text,
+            max_tokens=first.max_tokens,
+            language=language,
+            generation_tracker=generation_tracker,
+        )
+        if stream_callback is not None:
+            stream_callback(text[len(first.text):])
+        return text.strip()
+
+    def _request_part(
+        self,
+        system_prompt: str,
+        user_prompt: str,
         temperature: float = 0.8,
         max_tokens: int = 2000,
         stream_callback: Optional[Callable[[str], None]] = None,
@@ -467,12 +525,12 @@ class AIClient:
         thinking: Optional[bool] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
         response_format: Optional[Dict[str, Any]] = None,
-        _allow_truncation_recovery: bool = True,
+        continuation_index: int = 0,
         _fallback_attempt_index: int = 0,
         _fallback_from: Optional[str] = None,
         _outer_retry_index: int = 0,
-    ) -> str:
-        """Internal implementation of AI call."""
+    ) -> CompletionPart:
+        """Request one part, preserving the finish reason and boundary whitespace."""
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -480,14 +538,12 @@ class AIClient:
         use_model = model or self.model
 
         # ★ max_tokens 自动降级重试逻辑
-        current_max_tokens = max_tokens
         fallback_tokens = (
             [t for t in MAX_TOKENS_FALLBACK_LEVELS if t < max_tokens]
             if request_deadline is None else []
         )
         tokens_to_try = [max_tokens] + fallback_tokens
 
-        last_error = None
         for attempt, current_max_tokens in enumerate(tokens_to_try):
             attempt_started_at = time.monotonic()
             telemetry_context = self._telemetry_context(
@@ -495,7 +551,7 @@ class AIClient:
                 attempt=attempt,
                 fallback_attempt_index=_fallback_attempt_index,
                 fallback_from=_fallback_from,
-                outer_retry_index=_outer_retry_index,
+                outer_retry_index=_outer_retry_index + continuation_index,
             )
             try:
                 if attempt > 0 and generation_tracker is not None:
@@ -508,30 +564,24 @@ class AIClient:
                     effective_request_timeout = min(request_timeout or remaining, remaining)
                 if generation_tracker is not None:
                     generation_tracker.assert_before_provider_call()
-                    remaining = generation_tracker.remaining_seconds
-                    if remaining is not None:
-                        effective_request_timeout = (
-                            min(request_timeout, remaining)
-                            if request_timeout is not None
-                            else remaining
-                        )
+                    effective_request_timeout = generation_tracker.cap_timeout(effective_request_timeout)
                 client = self.require_openai_client()
-                if request_deadline is not None:
+                if request_deadline is not None or continuation_index:
                     client = client.with_options(max_retries=0)
-                if stream_callback:
-                    # ★ 构建额外参数（仅在非零时传入，避免不支持的API报错）
-                    extra_params: Dict[str, Any] = {}
-                    if frequency_penalty > 0:
-                        extra_params["frequency_penalty"] = frequency_penalty
-                    if presence_penalty > 0:
-                        extra_params["presence_penalty"] = presence_penalty
-                    if effective_request_timeout is not None:
-                        extra_params["timeout"] = effective_request_timeout
+                extra_params: Dict[str, Any] = _thinking_request_params(use_model, thinking)
+                if frequency_penalty > 0:
+                    extra_params["frequency_penalty"] = frequency_penalty
+                if presence_penalty > 0:
+                    extra_params["presence_penalty"] = presence_penalty
+                if effective_request_timeout is not None:
+                    extra_params["timeout"] = effective_request_timeout
+                if response_format is not None:
+                    extra_params["response_format"] = response_format
+                if generation_tracker is not None:
+                    generation_tracker.assert_before_provider_call()
+                if stream_callback is not None:
                     if _is_deepseek_v4(use_model):
                         extra_params["stream_options"] = {"include_usage": True}
-                    extra_params.update(_thinking_request_params(use_model, thinking))
-                    if generation_tracker is not None:
-                        generation_tracker.assert_before_provider_call()
                     stream = client.chat.completions.create(
                         model=use_model,
                         messages=messages,  # type: ignore[arg-type]
@@ -540,159 +590,77 @@ class AIClient:
                         stream=True,
                         **extra_params,
                     )
-
-                    full_text = ""
+                    content = ""
                     finish_reason = None
-                    chunk_count = 0
-                    terminal_usage = None
+                    usage = None
                     for chunk in stream:
                         choices = getattr(chunk, "choices", None) or []
                         delta = getattr(choices[0], "delta", None) if choices else None
                         chunk_text = getattr(delta, "content", None)
                         if chunk_text is not None:
-                            full_text += chunk_text
-                            chunk_count += 1
+                            content += chunk_text
                             stream_callback(chunk_text)
                         if choices and choices[0].finish_reason:
                             finish_reason = choices[0].finish_reason
-                        if getattr(chunk, "usage", None) is not None:
-                            terminal_usage = chunk.usage
-                    if finish_reason == "length":
-                        # ★ 截断恢复：自动续写被截断的输出
-                        if _allow_truncation_recovery and get_feature("truncation_recovery"):
-                            recovery = TruncationRecovery()
-                            if recovery.detect_truncation(full_text, finish_reason):
-                                full_text = recovery.recover(
-                                    client_call=self._call_impl,
-                                    system_prompt=system_prompt,
-                                    original_prompt=user_prompt,
-                                    partial_response=full_text,
-                                    temperature=temperature,
-                                    max_tokens=current_max_tokens,
-                                    model=use_model,
-                                    thinking=thinking,
-                                    generation_tracker=generation_tracker,
-                                )
-                        elif (
-                            not _allow_truncation_recovery
-                            and isinstance(response_format, dict)
-                            and response_format.get("type") == "json_object"
-                        ):
-                            raise AIResponseTruncatedError(current_max_tokens)
-
-                    self._emit_usage(terminal_usage, use_model, True, usage_callback)
-                    emit_model_call(
-                        telemetry_context,
-                        "success",
-                        attempt_started_at,
-                        usage=terminal_usage,
-                        streamed=True,
-                        finish_reason=finish_reason,
-                        output_size=len(full_text),
-                    )
-                    return full_text.strip()
+                        chunk_usage = getattr(chunk, "usage", None)
+                        if chunk_usage is not None:
+                            usage = chunk_usage
                 else:
-                    # ★ 构建额外参数（仅在非零时传入）
-                    extra_params_sync: Dict[str, Any] = {}
-                    if frequency_penalty > 0:
-                        extra_params_sync["frequency_penalty"] = frequency_penalty
-                    if presence_penalty > 0:
-                        extra_params_sync["presence_penalty"] = presence_penalty
-                    if effective_request_timeout is not None:
-                        extra_params_sync["timeout"] = effective_request_timeout
-                    if response_format is not None:
-                        extra_params_sync["response_format"] = response_format
-                    extra_params_sync.update(_thinking_request_params(use_model, thinking))
-                    if generation_tracker is not None:
-                        generation_tracker.assert_before_provider_call()
                     response = client.chat.completions.create(
                         model=use_model,
                         messages=messages,  # type: ignore[arg-type]
                         temperature=temperature,
                         max_tokens=current_max_tokens,
-                        **extra_params_sync,
+                        **extra_params,
                     )
-
-                    response_usage = getattr(response, "usage", None)
-                    self._emit_usage(response_usage, use_model, False, usage_callback)
-
+                    usage = getattr(response, "usage", None)
                     finish_reason = response.choices[0].finish_reason
                     content = response.choices[0].message.content or ""
-                    if finish_reason == "length":
-                        # ★ 截断恢复：自动续写被截断的输出
-                        if _allow_truncation_recovery and get_feature("truncation_recovery"):
-                            recovery = TruncationRecovery()
-                            if recovery.detect_truncation(content, finish_reason):
-                                content = recovery.recover(
-                                    client_call=self._call_impl,
-                                    system_prompt=system_prompt,
-                                    original_prompt=user_prompt,
-                                    partial_response=content,
-                                    temperature=temperature,
-                                    max_tokens=current_max_tokens,
-                                    model=use_model,
-                                    thinking=thinking,
-                                    generation_tracker=generation_tracker,
-                                )
-                        elif not _allow_truncation_recovery and (
-                            (isinstance(response_format, dict)
-                             and response_format.get("type") == "json_object")
-                            or not isinstance(extract_json(content), dict)
-                        ):
-                            raise AIResponseTruncatedError(current_max_tokens)
 
-                    emit_model_call(
-                        telemetry_context,
-                        "success",
-                        attempt_started_at,
-                        usage=response_usage,
-                        streamed=False,
-                        finish_reason=finish_reason,
-                        output_size=len(content),
-                    )
-                    return content.strip()
-
-            except GenerationBudgetError as e:
+            except Exception as exc:
                 emit_model_call(
                     telemetry_context,
                     "failure",
                     attempt_started_at,
-                    error=e,
+                    error=exc,
                     streamed=stream_callback is not None,
+                    max_tokens=current_max_tokens,
+                    continuation_index=continuation_index,
                 )
-                raise
-            except AIResponseTruncatedError:
-                raise
-            except openai.APIError as e:
-                error_msg = str(e)
-                last_error = e
-                emit_model_call(
-                    telemetry_context,
-                    "failure",
-                    attempt_started_at,
-                    error=e,
-                    streamed=stream_callback is not None,
-                )
-
-                # ★ 检查是否为 max_tokens 错误，如果是则尝试降级
-                if _is_max_tokens_error(error_msg):
-                    if attempt < len(tokens_to_try) - 1:
-                        continue
-                else:
-                    # 非 max_tokens 错误，直接抛出
-                    raise
-            except Exception as e:
-                emit_model_call(
-                    telemetry_context,
-                    "failure",
-                    attempt_started_at,
-                    error=e,
-                    streamed=stream_callback is not None,
-                )
+                if (
+                    isinstance(exc, openai.APIError)
+                    and attempt + 1 < len(tokens_to_try)
+                    and _is_max_tokens_error(str(exc))
+                ):
+                    continue
                 raise
 
-        # 所有尝试都失败，抛出最后一个错误
-        raise last_error  # type: ignore[misc]
+            # Record each physical attempt before recovery or user callbacks.
+            error: Optional[Exception] = None
+            if finish_reason == "length" or (
+                continuation_index and (finish_reason != "stop" or not content.strip())
+            ):
+                error = AIResponseTruncatedError(current_max_tokens)
+            elif finish_reason != "stop":
+                error = ValueError("AI response missing a normal finish reason")
+            emit_model_call(
+                telemetry_context,
+                "failure" if error else "success",
+                attempt_started_at,
+                error=error,
+                usage=usage,
+                streamed=stream_callback is not None,
+                finish_reason=finish_reason,
+                output_size=len(content),
+                max_tokens=current_max_tokens,
+                continuation_index=continuation_index,
+            )
+            self._emit_usage(usage, use_model, stream_callback is not None, usage_callback)
+            if error is not None and finish_reason != "length":
+                raise error
+            return CompletionPart(content, finish_reason, current_max_tokens)
+
+        raise RuntimeError("No token limit configured")
 
     @staticmethod
     def _emit_usage(
@@ -852,6 +820,7 @@ class AIClient:
                     request_timeout=request_timeout,
                     thinking=thinking,
                     generation_tracker=generation_tracker,
+                    language=language,
                     _outer_retry_index=attempt,
                 )
 

@@ -219,6 +219,7 @@ Please rewrite the specified segment according to the user's request:
         try:
             rewritten_story = self._call_prose(
                 generation_tracker,
+                language=language,
                 system_prompt=sys_prompt,
                 user_prompt=prompt,
                 temperature=0.8,
@@ -336,6 +337,7 @@ Please rewrite the specified segment according to the user's request:
         try:
             retry_story = self._call_prose(
                 generation_tracker,
+                language=language,
                 system_prompt=sys_prompt,
                 user_prompt=retry_prompt,
                 temperature=0.65,
@@ -456,6 +458,7 @@ Please generate a brand new story based on the above context, ensuring logical c
         try:
             regenerated_story = self._call_prose(
                 generation_tracker,
+                language=language,
                 system_prompt=sys_prompt,
                 user_prompt=story_prompt,
                 temperature=0.75,  # 从 1.0 降至 0.75，减少幻觉
@@ -509,6 +512,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                 try:
                     regenerated_story = self._call_prose(
                         generation_tracker,
+                        language=language,
                         system_prompt=sys_prompt,
                         user_prompt=retry_prompt,
                         temperature=0.65,

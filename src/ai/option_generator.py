@@ -167,6 +167,7 @@ class OptionGenerator:
                 if generation_tracker is not None:
                     generation_tracker.consume("option")
                 content = self.client.call(
+                    language=language,
                     system_prompt=sys_prompt,
                     user_prompt=user_prompt,
                     temperature=0.7,  # 从 0.8 降至 0.7，减少选项幻觉

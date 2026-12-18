@@ -231,6 +231,7 @@ def process_decision(
                 )
                 result_text = ai_generator.generate_completion(
                     prompt=prompt,
+                    language=language,
                     system_prompt=get_system_prompt("narrative_summary", language),
                     temperature=0.7,
                     max_tokens=4096,

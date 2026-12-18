@@ -3,18 +3,23 @@
 No mocks. Tests truncation detection and recovery with hand-rolled stubs.
 """
 
-from src.ai.truncation_recovery import (TruncationRecovery,
-                                        TruncationRecoveryConfig)
 import pytest
 
-pytestmark = [pytest.mark.unit]
+from src.ai.truncation_recovery import (
+    AIResponseTruncatedError,
+    CompletionPart,
+    TruncationRecovery,
+    TruncationRecoveryConfig,
+)
 
+pytestmark = [pytest.mark.unit]
 
 
 class FakeClient:
     """Stub client for testing recovery loops."""
 
-    def __init__(self, responses=None):
+    def __init__(self, responses=None, reasons=None):
+        self.reasons = reasons or ["stop"]
         self.responses = responses or []
         self.calls = []
         self.index = 0
@@ -27,7 +32,9 @@ class FakeClient:
                 "kwargs": kwargs,
             }
         )
-        response = self.responses[self.index] if self.index < len(self.responses) else ""
+        response = CompletionPart(
+            self.responses[self.index], self.reasons[self.index], kwargs["max_tokens"]
+        )
         self.index += 1
         return response
 
@@ -103,7 +110,7 @@ class TestTruncationRecoveryContract:
         assert len(prompt) < 600  # Tail + instructions should be reasonable
 
     def test_recover_single_continuation_completes(self):
-        """Single continuation that ends with punctuation should stop."""
+        """A single normal stop should finish the original request."""
         tr = TruncationRecovery()
         fake = FakeClient(responses=[" continuation text."])
 
@@ -122,7 +129,9 @@ class TestTruncationRecoveryContract:
         """Multiple continuations should be joined."""
         config = TruncationRecoveryConfig(max_continuations=3)
         tr = TruncationRecovery(config)
-        fake = FakeClient(responses=[" first", " second", " third."])
+        fake = FakeClient(
+            responses=[" first", " second", " third."], reasons=["length", "length", "stop"]
+        )
 
         result = tr.recover(
             client_call=fake,
@@ -136,7 +145,7 @@ class TestTruncationRecoveryContract:
         assert len(fake.calls) == 3
 
     def test_recover_stops_on_complete_sentence(self):
-        """Should stop early when continuation ends with terminal punctuation."""
+        """Should stop early when the provider confirms the output is complete."""
         tr = TruncationRecovery()
         fake = FakeClient(responses=[" complete sentence.", " extra"])
 
@@ -198,15 +207,14 @@ class TestTruncationRecoveryContract:
         """Custom config should respect max_continuations."""
         config = TruncationRecoveryConfig(max_continuations=1)
         tr = TruncationRecovery(config)
-        fake = FakeClient(responses=[" one", " two"])
+        fake = FakeClient(responses=[" one", " two"], reasons=["length", "stop"])
 
-        result = tr.recover(
-            client_call=fake,
-            system_prompt="sys",
-            original_prompt="original",
-            partial_response="partial",
-            language="zh",
-        )
-
+        with pytest.raises(AIResponseTruncatedError):
+            tr.recover(
+                client_call=fake,
+                system_prompt="sys",
+                original_prompt="original",
+                partial_response="partial",
+                language="zh",
+            )
         assert len(fake.calls) == 1
-        assert result == "partial one"

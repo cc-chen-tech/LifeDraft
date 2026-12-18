@@ -20,11 +20,21 @@ Environment Variables 可配置 `OPENAI_BASE_URL`、`OPENAI_MODEL`、`IMAGE_API_
 ## 发布流程
 
 1. main 的 E2E 成功后，发布 workflow 先确认全部普通 CI 通过，再手动触发受保护的 `Model Smoke`。候选版本已被新 main 替代时不再触发；触发期间发生更新会被 SHA 校验拒绝。也可在候选版本上手动运行 smoke，或发布候选 release 触发它。
-2. 检查 workflow 产物 `smoke-summary.json`、`model-events.jsonl`、后端 JSONL 日志、Playwright trace 和 screenshot。
-3. 确认四个检查均通过：文本生成与约束、图片落库与资源访问、TTS 落库与可播放、Daily World Projection 落库与 attempt 终态。
+2. 检查 workflow 产物 `smoke-summary.json`、`model-events.jsonl`、Playwright trace 和截图。
+3. 确认六个检查均通过，包括英文文本与约束、首日正文交付与读回、故事起源、图片落库与资源访问、语音落库与播放、每日世界投影落库与任务终态。首日应为 `delivery_mode=model`。
 4. `Model Smoke` 成功后自动触发生产部署 workflow，重新核验同一 commit 的所有门禁。部署门禁会按 `head_sha` 查找成功的 smoke；即使手动强制部署，也必须通过同 SHA 的 smoke。部署会从 `.env.example` 同步 `MINIMAX_TTS_MODEL=speech-2.8-hd` 到生产环境。
 
 普通 provider 重试会在报告中标记 `provider_retry_observed`。任何 fallback 都会产生 `fallback_requires_manual_confirmation`，即使最终输出成功也不能直接发布。未分类异常、空结果、非法结构、无法读取的资源、不可播放音频、超时或最终失败都会阻止发布。
+
+## 英文短篇与截断排查
+
+英文开篇提示要求 60–90 个词，输出上限为 512 tokens。第二个请求会带上实际开篇，要求用两句、共计不超过 40 个词续写，上限为 256 tokens。报告中的 `opening_words` 和 `continuation_words` 供核对实际篇幅。两次业务请求各自从 `continuation_index=0` 开始。
+
+每当模型返回 `finish_reason=length`，客户端记录该次调用的上限、实际用量和 `error_kind=truncated`。允许恢复时，客户端在原有预算及截止时间内最多续写三次。续写必须以 `stop` 正常结束，预算不足或次数耗尽时不会交付残文。请按请求查看连续事件，区分恢复成功和最终失败。
+
+```bash
+jq 'select(.operation_id == "release-model-smoke:text") | {continuation_index, max_tokens, completion_tokens, finish_reason, error_kind}' model-events.jsonl
+```
 
 ## 本地命令
 
