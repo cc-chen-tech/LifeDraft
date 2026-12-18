@@ -157,6 +157,11 @@ export function StoryListeningExperience({
   const blockedPreloadRef = useRef<HTMLAudioElement | null>(null);
   const autoReadRef = useRef(true);
   const pendingResumePositionRef = useRef<number | null>(0);
+  const metadataSeekRef = useRef<{
+    audio: HTMLAudioElement;
+    positionMs: number;
+    retried: boolean;
+  } | null>(null);
   const pendingSavedProgressRef = useRef<{
     paragraphIndex: number;
     positionMs: number;
@@ -353,6 +358,7 @@ export function StoryListeningExperience({
   };
 
   const cancelActivePlayback = () => {
+    metadataSeekRef.current = null;
     blockedPreloadRef.current = null;
     clearRecoveryWatchdog();
     playbackGenerationRef.current += 1;
@@ -558,6 +564,7 @@ export function StoryListeningExperience({
     setProviderFailed(false);
     setConnectionRetrying(false);
     if (!continuing) {
+      metadataSeekRef.current = null;
       providerSegmentsRef.current = [];
       replacementPendingScenesRef.current.clear();
       setProviderChapterSource(null);
@@ -862,36 +869,54 @@ export function StoryListeningExperience({
     });
   };
 
+  const restoreMetadataPosition = (audio: HTMLAudioElement) => {
+    const durationMs = Math.round(audio.duration * 1000);
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      if (mediaIsChapter) setChapterMediaDurationMs(durationMs);
+    }
+    if (pendingSavedProgressRef.current !== null) {
+      const saved = pendingSavedProgressRef.current;
+      const savedSegment = segments.find(
+        (segment) => segment.paragraph_index === saved.paragraphIndex,
+      );
+      if (savedSegment?.start_ms != null) {
+        pendingResumePositionRef.current = (mediaIsChapter ? savedSegment.start_ms : 0) + saved.positionMs;
+        pendingSavedProgressRef.current = null;
+      }
+    }
+    if (pendingResumePositionRef.current !== null) {
+      const resumeMs = Number.isFinite(durationMs) && durationMs > 0
+        ? Math.min(Math.max(0, pendingResumePositionRef.current), durationMs)
+        : Math.max(0, pendingResumePositionRef.current);
+      const resumePosition = locateChapterPosition(resumeMs);
+      metadataSeekRef.current = resumeMs > 0 ? { audio, positionMs: resumeMs, retried: false } : null;
+      audio.currentTime = resumeMs / 1000;
+      activeParagraphRef.current = resumePosition.paragraphIndex;
+      setActiveParagraph(resumePosition.paragraphIndex);
+      setPositionMs(resumePosition.paragraphPositionMs);
+      pendingResumePositionRef.current = null;
+    }
+  };
+
+  // WebKit can expose the requested time during a seek, then settle at zero
+  // when the first bytes finish loading. Correct that once without calling play().
+  const confirmMetadataSeek = (audio: HTMLAudioElement, source: string, userInitiated = false) => {
+    const seek = metadataSeekRef.current;
+    if (!seek || seek.audio !== audio || !isCurrentAudio(audio, source) || audio.seeking || audio.error) return;
+    if (audio.currentTime > 0) {
+      metadataSeekRef.current = null;
+    } else if ((!seek.retried || userInitiated) && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      seek.retried = true;
+      audio.currentTime = seek.positionMs / 1000;
+    }
+  };
+
   const activateBufferedAudio = useEffectEvent((
     audio: HTMLAudioElement,
     source: string,
   ) => {
     if (audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
-      const durationMs = Math.round(audio.duration * 1000);
-      if (Number.isFinite(durationMs) && durationMs > 0) {
-        if (mediaIsChapter) setChapterMediaDurationMs(durationMs);
-      }
-      if (pendingSavedProgressRef.current !== null) {
-        const saved = pendingSavedProgressRef.current;
-        const savedSegment = segments.find(
-          (segment) => segment.paragraph_index === saved.paragraphIndex,
-        );
-        if (savedSegment?.start_ms != null) {
-          pendingResumePositionRef.current = (mediaIsChapter ? savedSegment.start_ms : 0) + saved.positionMs;
-          pendingSavedProgressRef.current = null;
-        }
-      }
-      if (pendingResumePositionRef.current !== null) {
-        const resumeMs = Number.isFinite(durationMs) && durationMs > 0
-          ? Math.min(Math.max(0, pendingResumePositionRef.current), durationMs)
-          : Math.max(0, pendingResumePositionRef.current);
-        const resumePosition = locateChapterPosition(resumeMs);
-        audio.currentTime = resumeMs / 1000;
-        activeParagraphRef.current = resumePosition.paragraphIndex;
-        setActiveParagraph(resumePosition.paragraphIndex);
-        setPositionMs(resumePosition.paragraphPositionMs);
-        pendingResumePositionRef.current = null;
-      }
+      restoreMetadataPosition(audio);
     }
     // A cached failure can arrive between mounting the element and this
     // effect. Source activation clears the earlier timer, so recheck it.
@@ -919,6 +944,7 @@ export function StoryListeningExperience({
       if (playRequestRef.current?.audio === audio) playRequestRef.current = null;
       if (playingAudioRef.current?.audio === audio) playingAudioRef.current = null;
       if (blockedPreloadRef.current === audio) blockedPreloadRef.current = null;
+      if (metadataSeekRef.current?.audio === audio) metadataSeekRef.current = null;
       audio.pause();
     };
   }, [activeAudioSource]);
@@ -988,6 +1014,7 @@ export function StoryListeningExperience({
       return;
     }
     clearRecoveryWatchdog();
+    metadataSeekRef.current = null;
     recordAudioDiagnostic("ended");
     playRequestRef.current = null;
     playingAudioRef.current = null;
@@ -1026,7 +1053,9 @@ export function StoryListeningExperience({
     // load() resets the clock even if metadata already restored our cue.
     // A seek requested before metadata still takes precedence.
     if (!pendingSavedProgressRef.current) {
-      pendingResumePositionRef.current ??= Math.max(0, audio.currentTime * 1000);
+      const seek = metadataSeekRef.current;
+      pendingResumePositionRef.current ??= seek?.audio === audio && audio.currentTime === 0
+        ? seek.positionMs : Math.max(0, audio.currentTime * 1000);
     }
     audio.load();
   };
@@ -1098,6 +1127,7 @@ export function StoryListeningExperience({
     // load() emits a zero-time update before metadata restores the old cue.
     // Never persist this transient rewind or move the active paragraph.
     if (audio.currentTime === 0 && (
+      metadataSeekRef.current?.audio === audio ||
       pendingSavedProgressRef.current !== null || (pendingResumePositionRef.current ?? 0) > 0
     )) return;
     const chapterMilliseconds = audio.currentTime * 1000;
@@ -1187,6 +1217,8 @@ export function StoryListeningExperience({
       if (audio.error) {
         clearRecoveryWatchdog();
         reloadPreservingPosition(audio);
+      } else {
+        confirmMetadataSeek(audio, activeAudioSource, true);
       }
       playAudio(audio, activeAudioSource, true);
     }
@@ -1359,31 +1391,7 @@ export function StoryListeningExperience({
       audio.pause();
       return;
     }
-    const durationMs = Math.round(audio.duration * 1000);
-    if (Number.isFinite(durationMs) && durationMs > 0) {
-      if (mediaIsChapter) setChapterMediaDurationMs(durationMs);
-    }
-    if (pendingSavedProgressRef.current !== null) {
-      const saved = pendingSavedProgressRef.current;
-      const savedSegment = segments.find(
-        (segment) => segment.paragraph_index === saved.paragraphIndex,
-      );
-      if (savedSegment?.start_ms != null) {
-        pendingResumePositionRef.current = (mediaIsChapter ? savedSegment.start_ms : 0) + saved.positionMs;
-        pendingSavedProgressRef.current = null;
-      }
-    }
-    if (pendingResumePositionRef.current !== null) {
-      const resumeMs = durationMs > 0
-        ? Math.min(Math.max(0, pendingResumePositionRef.current), durationMs)
-        : Math.max(0, pendingResumePositionRef.current);
-      const resumePosition = locateChapterPosition(resumeMs);
-      audio.currentTime = resumeMs / 1000;
-      activeParagraphRef.current = resumePosition.paragraphIndex;
-      setActiveParagraph(resumePosition.paragraphIndex);
-      setPositionMs(resumePosition.paragraphPositionMs);
-      pendingResumePositionRef.current = null;
-    }
+    restoreMetadataPosition(audio);
     recordAudioDiagnostic("loadedmetadata");
   };
 
@@ -1393,6 +1401,7 @@ export function StoryListeningExperience({
       return;
     }
     if (queueAdvancePending) return;
+    confirmMetadataSeek(audio, source);
     recordAudioDiagnostic("canplay");
     if (blockedPreloadRef.current === audio) {
       setErrorMessage("语音已就绪，点播放继续朗读");
@@ -1502,6 +1511,7 @@ export function StoryListeningExperience({
             aria-hidden="true"
             data-active="true"
             onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget, activeAudioSource)}
+            onSeeked={(event) => confirmMetadataSeek(event.currentTarget, activeAudioSource)}
             onCanPlay={(event) => handleCanPlay(event.currentTarget, activeAudioSource)}
             onPlaying={(event) => handlePlaying(event.currentTarget, activeAudioSource)}
             onWaiting={(event) => scheduleRecoveryWatchdog(event.currentTarget, activeAudioSource, "waiting")}
