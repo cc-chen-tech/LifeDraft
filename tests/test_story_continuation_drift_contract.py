@@ -158,6 +158,7 @@ def test_story_continuation_retries_when_choice_result_drifts_from_character_set
     )
 
     assert len(generator.calls) == 2
+    assert all(call["thinking"] is False for call in generator.calls)
     assert "上一版选择后续写" in generator.calls[1]["prompt"]
     assert "陆昊然" in continuation
     assert "陈晓雨" in continuation

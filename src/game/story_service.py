@@ -100,9 +100,11 @@ class StoryService:
             )
 
             sys_prompt = get_system_prompt("story_continuation", self.language)
+            # Keep the output allowance for the visible story on every attempt.
             continuation = self.ai_generator.generate_completion(
                 prompt=prompt,
                 system_prompt=sys_prompt,
+                thinking=False,
                 temperature=0.8,
                 max_tokens=(
                     narrative_budget.max_output_tokens
@@ -226,6 +228,7 @@ class StoryService:
             retry_continuation = self.ai_generator.generate_completion(
                 prompt=retry_prompt,
                 system_prompt=sys_prompt,
+                thinking=False,
                 temperature=0.65,
                 max_tokens=(
                     narrative_budget.max_output_tokens
@@ -434,6 +437,7 @@ class StoryService:
             retry_continuation = self.ai_generator.generate_completion(
                 prompt=retry_prompt,
                 system_prompt=sys_prompt,
+                thinking=False,
                 temperature=0.7,  # 降低温度确保更保守
                 max_tokens=(
                     narrative_budget.max_output_tokens
@@ -611,6 +615,7 @@ class StoryService:
                     prompt=prompt,
                     system_prompt=system_prompt,
                     language=self.language,
+                    thinking=False,
                     temperature=0.8,
                     max_tokens=4096,
                 )
@@ -710,6 +715,7 @@ class StoryService:
                     prompt=prompt,
                     system_prompt=system_prompt,
                     language=self.language,
+                    thinking=False,
                     temperature=0.8,
                     max_tokens=(
                         narrative_budget.max_output_tokens
