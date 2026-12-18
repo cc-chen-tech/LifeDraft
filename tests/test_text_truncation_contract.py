@@ -586,6 +586,72 @@ def test_an_ambiguous_unmarked_word_join_is_retried_within_the_same_budget():
     assert "thelantern" not in requests[-1][0]["messages"][-1]["content"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "anchor,missing,confirmed",
+    [
+        ("warm, and she listened.", "Nothing answered.", " The clock struck twelve."),
+        ("she found the observ", "atory was silent.", "atory was locked."),
+    ],
+)
+def test_retry_clarifies_a_missing_english_prefix_without_accepting_unverified_prose(
+    stream, anchor, missing, confirmed
+):
+    # In the original 240-token opening, the model repeatedly started a new
+    # sentence instead of repeating the four words ending in "listened.".
+    prefix = "She passed the gate. " + anchor
+    chunks = []
+    with provider(
+        (prefix, "length"), (missing, "stop"), (anchor + confirmed, "stop")
+    ) as (gen, requests, events):
+        story = gen.generate_completion(
+            "Write a short opening.",
+            system_prompt="A story writer.",
+            language="en",
+            thinking=False,
+            max_tokens=240,
+            stream_callback=chunks.append if stream else None,
+        )
+    assert story == prefix + confirmed
+    if stream:
+        assert "".join(chunks) == story
+    assert [body["max_tokens"] for body, _ in requests] == [240, 496, 496]
+    assert [e["continuation_index"] for e in events] == [0, 1, 2]
+    systems = [body["messages"][0]["content"] for body, _ in requests]
+    assert systems[:2] == ["A story writer."] * 2
+    assert systems[2].startswith(systems[1])
+    assert "character for character" in systems[2] and "ends a sentence" in systems[2]
+    assert anchor not in systems[2]
+    assert requests[-1][0]["messages"][-1]["content"].endswith(anchor)
+    assert missing not in str(requests[-1][0]["messages"])
+
+
+def test_english_retry_instruction_expires_on_the_next_verified_cut():
+    tracker = GenerationCallTracker(
+        resolve_narrative_budget(
+            NarrativeKind.ROUND, GenerationOperation.GENERATE, "expert", "en"
+        )
+    )
+    with provider(
+        ("She stood and waited.", "length"),
+        ("No one came.", "stop"),
+        ("She stood and waited. A pale light appeared", "length"),
+        ("A pale light appeared overhead.", "stop"),
+    ) as (gen, requests, _):
+        story = gen.story_gen._call_required_round_story(
+            system_prompt="Story",
+            user_prompt="Describe the sky.",
+            language="en",
+            generation_tracker=tracker,
+            max_tokens=240,
+        )
+    assert story == "She stood and waited. A pale light appeared overhead."
+    assert tracker.prose_calls == len(requests) == 4
+    systems = [body["messages"][0]["content"] for body, _ in requests]
+    assert ["character for character" in s for s in systems] == [False, False, True, False]
+    assert "written 4 words" in systems[2] and "written 8 words" in systems[3]
+
+
 def test_an_echo_without_any_new_words_cannot_complete_the_draft():
     with provider(("I lit the", "length"), ("I lit the", "stop")) as (gen, requests, _):
         with pytest.raises(AIResponseTruncatedError):
@@ -901,6 +967,7 @@ def test_english_json_requires_a_confirmed_join_in_a_description(stream):
     assert requests[0][0]["response_format"] == {"type": "json_object"}
     for body, _ in requests[1:]:
         assert "response_format" not in body
+        assert body["messages"][0]["content"] == "Return JSON without markdown."
         assert body["messages"][-1]["content"].endswith("scar across her left")
     if stream:
         assert "".join(chunks) == text

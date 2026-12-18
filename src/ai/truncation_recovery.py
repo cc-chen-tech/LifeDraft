@@ -29,6 +29,11 @@ DEFAULT_CONTINUATION_PROMPT_EN = (
     "Continue output from where it was cut off. Finish the original task concisely "
     "in the same format and within its length limit. Do not restart or explain."
 )
+_ENGLISH_PREFIX_RETRY = (
+    "\n[MUST] Your last reply could not be joined. Begin this reply by copying the final line "
+    "of the user's message character for character, even if it ends a sentence. "
+    "Then write the missing text. Do not add a heading, quote or explanation."
+)
 
 # ★ 软限制 cap：续写时 max_tokens 升级的上限。
 # 比 max_tokens 默认值大，避免续写也立即被截断（陷入死循环）。
@@ -466,6 +471,7 @@ class TruncationRecovery:
         recovery_scope = (
             generation_tracker.recovery_scope() if generation_tracker is not None else nullcontext()
         )
+        retry_hint = ""
         with recovery_scope:
             for index in range(1, self._config.max_continuations + 1):
                 if generation_tracker is not None:
@@ -477,7 +483,7 @@ class TruncationRecovery:
                     limit,
                 )
                 part = client_call(
-                    system_prompt=system_prompt + _prose_progress(full_text, budget),
+                    system_prompt=system_prompt + _prose_progress(full_text, budget) + retry_hint,
                     user_prompt=self.build_continuation_prompt(
                         original_prompt,
                         full_text,
@@ -493,6 +499,10 @@ class TruncationRecovery:
                 suffix = _recovery_suffix(full_text, part.text, language, budget)
                 if suffix is None:
                     logger.warning("Ambiguous continuation without requested overlap")
+                    # After a sentence boundary the model may keep skipping
+                    # the echo. Clarify it without promoting prose to system text.
+                    if len(_english_prefixes(full_text, language)) == 1:
+                        retry_hint = _ENGLISH_PREFIX_RETRY
                     continue
                 if not suffix.strip():
                     # A cut inside the requested echo left no new text. Keep
@@ -504,6 +514,7 @@ class TruncationRecovery:
                     logger.warning("Discarding invalid JSON continuation")
                     continue
                 full_text += suffix
+                retry_hint = ""
                 if part.finish_reason == "stop":
                     return full_text
 

@@ -116,6 +116,7 @@ class QuickValidator:
     _ROUTE_EN = re.compile(r"\b(?:stairs?|staircase|stairwell|treads?|steps?|road|path|trail)\b", re.I)
     _BEFORE_TURN_VERB_EN = re.compile(
         r"\b(?:I|we|you|they|can|could|will|would|must|might|should|[a-z]+n['’]t"
+        r"|(?:have|has|had)\s+to"
         r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her))\s+$",
         re.I,
     )
