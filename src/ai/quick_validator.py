@@ -123,7 +123,18 @@ class QuickValidator:
     _TURN_LABEL_EN = re.compile(
         r"(?:-based\b|\s+(?:#?\d|(?:counter|limit|number|order|timer)\b))", re.I
     )
-    _UI_COMMAND_EN = re.compile(r"""\b(?:press|tap|click|select|choose)\s+["'“‘]?$""", re.I)
+    _TURN_PLAY_EN = re.compile(
+        r"\b(?:moves?\s+(?:left|remaining)|remaining\s+moves?"
+        r"|(?:spends?|spent|uses?|used|claims?|claimed|collects?|collected)\s+"
+        r"(?:(?:the|a|your|her|his|their)\s+)?bonus(?:es)?"
+        r"|(?:rolls?|rolled|throw|threw)\s+(?:(?:the|a)\s+)?(?:die|dice)"
+        r"|(?:action|victory|skill)\s+points?)\b",
+        re.I,
+    )
+    _UI_COMMAND_EN = re.compile(
+        r"""\b(?:press|tap|click|select|choose)\s+(?:on\s+)?(?:(?:the|an?)\s+)?["'“‘]?$""",
+        re.I,
+    )
 
     # 故事中可能出现的合理词汇（避免误判）
     ALLOWED_CONTEXTS = [
@@ -594,10 +605,17 @@ class QuickValidator:
             for phrase in self._NARRATIVE_USES_EN.finditer(text):
                 # "On the third turn" also describes a game. Require a nearby
                 # physical route before allowing that particular occurrence.
-                if phrase.lastgroup == "bend" and not self._ROUTE_EN.search(
-                    text, max(0, phrase.start() - 80), phrase.end() + 80
-                ):
-                    continue
+                if phrase.lastgroup == "bend":
+                    start = max(0, phrase.start() - 80)
+                    end = phrase.end() + 80
+                    if not self._ROUTE_EN.search(text, start, end):
+                        continue
+                    # A road in the preceding sentence does not make
+                    # "on the third turn she had two moves left" a bend.
+                    before = re.split(r"[.!?\n]", text[start:phrase.start()])[-1]
+                    after = re.split(r"[.!?\n]", text[phrase.end():end], maxsplit=1)[0]
+                    if self._TURN_PLAY_EN.search(before) or self._TURN_PLAY_EN.search(after):
+                        continue
                 if phrase.lastindex is not None:
                     ordinary_positions.add(phrase.start(phrase.lastindex))
 
