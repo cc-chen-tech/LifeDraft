@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useCharacterCreation } from "@/hooks/useCharacterCreation";
+import { useHydration } from "@/hooks/useHydration";
 import { api } from "@/lib/api";
 import { useCollectionStore } from "@/stores/useCollectionStore";
 import { useGameStore } from "@/stores/useGameStore";
@@ -39,6 +40,7 @@ const narrativeLoadingFixtureStates = [
 export type NarrativeLoadingFixtureState = (typeof narrativeLoadingFixtureStates)[number];
 
 export function VisualFoundationFixture() {
+  const hydrated = useHydration();
   const [actionResult, setActionResult] = useState("尚未保存；此操作只用于验证本地交互。");
 
   return (
@@ -46,6 +48,7 @@ export function VisualFoundationFixture() {
       aria-label="story101 视觉基础回归夹具"
       className="min-h-dvh overflow-x-hidden bg-[var(--surface-canvas)] px-4 py-8 text-[var(--text-primary)] sm:px-8 sm:py-12"
       data-testid="visual-foundation-fixture"
+      data-hydrated={hydrated}
     >
       <div className="mx-auto grid w-full max-w-4xl gap-8">
         <header className="border-b border-[var(--border-default)] pb-6">
