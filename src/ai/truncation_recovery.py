@@ -58,14 +58,14 @@ def _json_value_tail(text: str) -> str:
     # Skip complete quoted tokens (including escaped quotes) in one pass.
     # Only an unmatched quote can start the value that needs continuation.
     for match in re.finditer(r'"(?:[^"\\]|\\.)*"|[{}\[\]"]', text):
-        token = match[0]
-        if token in ("{", "["):
-            containers.append(token)
-        elif token in ("}", "]"):
+        symbol = match[0]
+        if symbol in ("{", "["):
+            containers.append(symbol)
+        elif symbol in ("}", "]"):
             if not containers:
                 return ""
             containers.pop()
-        elif token == '"':
+        elif symbol == '"':
             before = text[: match.start()].rstrip()
             if not containers or (containers[-1] == "{" and not before.endswith(":")):
                 return ""
