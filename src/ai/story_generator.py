@@ -34,6 +34,7 @@ from src.ai.budgets import (
     GenerationOperation,
     NarrativeBudget,
     NarrativeKind,
+    length_correction,
     measure_narrative_length,
     resolve_narrative_budget,
 )
@@ -510,7 +511,9 @@ class StoryGenerator:
         Raises:
             ValueError: If generation fails after retries
         """
-        if self._unified_narrative_budgets or narrative_budget is not None:
+        timeline = player_state.get("timeline")
+        daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
+        if daily_mode or self._unified_narrative_budgets or narrative_budget is not None:
             narrative_budget = narrative_budget or resolve_narrative_budget(
                 NarrativeKind.ROUND,
                 GenerationOperation.GENERATE,
@@ -631,8 +634,8 @@ class StoryGenerator:
                     f"Story generation attempt {attempt + 1}/{retry_count}, temperature={current_temp}"
                 )
 
-                # Only stream on first attempt
-                cb = stream_callback if attempt == 0 else None
+                # A rejected draft must never be appended to the selected story.
+                cb = stream_callback if attempt == 0 and narrative_budget is None else None
                 if generation_tracker is not None:
                     generation_tracker.consume("prose")
                 story_text = self.client.call(
@@ -655,6 +658,10 @@ class StoryGenerator:
                 )
 
                 story_text = normalize_generated_story(story_text, language=language)
+                if narrative_budget is not None:
+                    correction = length_correction(story_text, narrative_budget)
+                    if correction:
+                        raise ValueError(f"story_too_long. {correction}")
                 logger.info(f"Generated story with {len(story_text)} characters")
                 logger.debug(f"Story preview (first 200 chars): {story_text[:200]}...")
                 logger.debug(f"Story preview (last 200 chars): ...{story_text[-200:]}")
@@ -708,6 +715,8 @@ class StoryGenerator:
                     language=language,
                 )
 
+                if narrative_budget is not None and stream_callback:
+                    stream_callback(story_text)
                 # Cache the event
                 if cache:
                     cache.set(player_state, language, event)
@@ -1261,11 +1270,13 @@ class StoryGenerator:
                 target_max=target_max,
                 use_localized_measurement=narrative_budget is not None,
             )
-            soft_length_issues = (
-                {"story_too_short", "story_too_long"}
-                if self._soft_narrative_lengths
-                else set()
-            )
+            # Short complete scenes may pass under the soft policy. Only
+            # unbudgeted legacy weekly saves also have an advisory maximum.
+            soft_length_issues: set[str] = set()
+            if self._soft_narrative_lengths:
+                soft_length_issues.add("story_too_short")
+                if narrative_budget is None:
+                    soft_length_issues.add("story_too_long")
             emit_diagnostic("story_validation", phase="shape", outcome="rejected" if any(i not in soft_length_issues for i in shape_issues) else "passed",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, finding_codes=shape_issues)
@@ -1311,7 +1322,7 @@ class StoryGenerator:
                                 if language == "zh"
                                 else "The revision failed length or paragraph checks."
                             ),
-                            repair_instruction=_build_shape_retry_instruction(final_shape_issues),
+                            repair_instruction=_build_shape_retry_instruction(final_shape_issues, candidate),
                         )
                     ],
                     attempts_used=provider_requests_used,
@@ -1336,7 +1347,14 @@ class StoryGenerator:
             _check_consistency_repair(candidate)
             return candidate
 
-        def _build_shape_retry_instruction(hard_shape_issues: list[str]) -> str:
+        def _build_shape_retry_instruction(
+            hard_shape_issues: list[str], candidate: str
+        ) -> str:
+            if "story_too_long" in hard_shape_issues and narrative_budget is not None:
+                correction = length_correction(candidate, narrative_budget)
+                if language == "zh":
+                    return "\n\n【篇幅与分段修正】" + correction + "使用2-5个自然段。"
+                return "\n\n[Length and Paragraph Fix] " + correction + " Use 2-5 paragraphs."
             if language == "zh":
                 issue_text = "；".join(
                     {
@@ -1492,7 +1510,6 @@ class StoryGenerator:
             story_text = None
             candidate_validation_score = 100.0
             harness_soft_warning_count = 0
-            soft_length_warning_count = 0
             final_shape_issues = []
             try:
                 attempt_prompt = prompt
@@ -1537,7 +1554,6 @@ class StoryGenerator:
                 }
                 initial_shape_issues = _hard_shape_issues(story_text)
                 quick_retry_used = False
-                locally_usable_story = quick_result.passed
                 repeated_from_previous_candidate = first_hard_fingerprints.intersection(
                     previous_hard_fingerprints
                 )
@@ -1580,7 +1596,7 @@ class StoryGenerator:
                         quick_result.issues,
                     )
                     if initial_shape_issues:
-                        retry_prompt += _build_shape_retry_instruction(initial_shape_issues)
+                        retry_prompt += _build_shape_retry_instruction(initial_shape_issues, story_text)
                     if status_callback:
                         status_callback("retry")
 
@@ -1616,7 +1632,6 @@ class StoryGenerator:
                             "Quick validation retry still failed: %s",
                             retry_result.issues,
                         )
-                        locally_usable_story = False
                         repeated_hard_fingerprints = (
                             first_hard_fingerprints.intersection(
                                 finding.fingerprint
@@ -1675,7 +1690,6 @@ class StoryGenerator:
                         else:
                             break
                     else:
-                        locally_usable_story = True
                         previous_hard_fingerprints = set()
                     if retry_result.warnings:
                         logger.info(
@@ -1684,7 +1698,6 @@ class StoryGenerator:
                         )
 
                 elif not quick_result.passed:
-                    locally_usable_story = False
                     logger.warning(
                         "Fast generation rejected deterministic hard validation issues without a second provider call: %s",
                         quick_result.issues,
@@ -1697,10 +1710,6 @@ class StoryGenerator:
 
                 hard_shape_issues = _hard_shape_issues(story_text)
                 final_shape_issues = hard_shape_issues
-                # 软化路径：length 类问题仍走 best-of-N 3 次采样重试（保留
-                # _soft_narrative_lengths 的语义），但 max_tokens 已经从 2048 提
-                # 到 4096 配合 truncation_recovery 升级，9-5 那类"3 次都截断"
-                # 的概率大幅下降。
                 requires_shape_retry = (
                     not quick_retry_used or "story_too_long" in hard_shape_issues
                 )
@@ -1715,98 +1724,39 @@ class StoryGenerator:
                     )
                     if status_callback:
                         status_callback("retry")
-                    pre_shape_story = story_text
-                    pre_shape_findings = list(last_findings)
-                    can_restore_pre_shape_story = (
-                        self._soft_narrative_lengths
-                        and locally_usable_story
-                        and all(
-                            issue in {"story_too_short", "story_too_long"}
-                            for issue in hard_shape_issues
+                    instruction = _build_shape_retry_instruction(hard_shape_issues, story_text)
+                    repair_prompt = attempt_prompt + instruction
+                    if "story_too_long" in hard_shape_issues and narrative_budget is not None:
+                        repair_prompt = _build_targeted_repair_prompt(
+                            attempt_prompt, story_text, [instruction.strip()]
                         )
+                    story_text = _call_candidate_story(
+                        language=language,
+                        generation_tracker=generation_tracker,
+                        system_prompt=sys_prompt,
+                        user_prompt=repair_prompt,
+                        temperature=0.65,
+                        max_tokens=active_max_tokens,
+                        stream_callback=stream_callback,
+                        frequency_penalty=0.4,
+                        presence_penalty=0.4,
+                        request_timeout=self._story_request_timeout_seconds(
+                            narrative_budget, generation_tracker
+                        ),
                     )
-
-                    try:
-                        repaired_story = _call_candidate_story(
-                            language=language,
-                            generation_tracker=generation_tracker,
-                            system_prompt=sys_prompt,
-                            user_prompt=attempt_prompt
-                            + _build_shape_retry_instruction(hard_shape_issues),
-                            temperature=0.65,
-                            max_tokens=active_max_tokens,
-                            stream_callback=stream_callback,
-                            frequency_penalty=0.4,
-                            presence_penalty=0.4,
-                            request_timeout=self._story_request_timeout_seconds(
-                                narrative_budget, generation_tracker
-                            ),
-                        )
-                    except Exception as repair_error:
-                        if not can_restore_pre_shape_story:
-                            raise
-                        logger.warning(
-                            "Story shape retry failed; retaining the pre-repair "
-                            "length-warning candidate for remaining hard gates: %s",
-                            repair_error,
-                        )
-                        story_text = pre_shape_story
-                        last_findings = pre_shape_findings
-                        final_shape_issues = hard_shape_issues
-                    else:
-                        story_text = repaired_story
-                        logger.info(
-                            "Story shape retry completed with %d characters",
-                            len(story_text),
-                        )
-                        retry_shape_issues = _hard_shape_issues(story_text)
-                        retry_quick_result = _quick_validate_round_story(story_text)
-                        if not retry_quick_result.passed:
-                            if can_restore_pre_shape_story:
-                                logger.warning(
-                                    "Story shape retry introduced hard quick findings; "
-                                    "retaining the pre-repair length-warning candidate "
-                                    "for remaining hard gates: %s",
-                                    retry_quick_result.issues,
-                                )
-                                story_text = pre_shape_story
-                                last_findings = pre_shape_findings
-                                final_shape_issues = hard_shape_issues
-                            else:
-                                logger.warning(
-                                    "Story shape retry still failed: shape=%s quick=%s",
-                                    retry_shape_issues,
-                                    retry_quick_result.issues,
-                                )
-                                raise ValueError(
-                                    "Story shape validation failed: "
-                                    + "; ".join(
-                                        retry_shape_issues + retry_quick_result.issues
-                                    )
-                                )
-                        else:
-                            final_shape_issues = retry_shape_issues
-                            if retry_shape_issues:
-                                logger.warning(
-                                    "Story shape retry completed with diagnostics: %s",
-                                    retry_shape_issues,
-                                )
-                                if not self._soft_narrative_lengths:
-                                    raise ValueError(
-                                        "Story shape validation failed: "
-                                        + "; ".join(retry_shape_issues)
-                                    )
-                            last_findings = list(retry_quick_result.findings)
-                elif hard_shape_issues:
-                    logger.warning(
-                        "Story shape issues recorded without another provider retry: %s",
-                        hard_shape_issues,
-                    )
-                    if not self._soft_narrative_lengths:
+                    final_shape_issues = _hard_shape_issues(story_text)
+                    retry_quick_result = _quick_validate_round_story(story_text)
+                    last_findings = list(retry_quick_result.findings)
+                    if not retry_quick_result.passed:
                         raise ValueError(
                             "Story shape validation failed: "
-                            + "; ".join(hard_shape_issues)
+                            + "; ".join(final_shape_issues + retry_quick_result.issues)
                         )
+                if final_shape_issues:
+                    retry_hint = _build_shape_retry_instruction(final_shape_issues, story_text)
+                    raise ValueError(
+                        "Story shape validation failed: " + "; ".join(final_shape_issues)
+                    )
 
                 if self._repeats_committed_story(story_text, committed_stories):
                     if self._canonical_story_for_repeat_check(
@@ -1886,15 +1836,11 @@ class StoryGenerator:
                             + "; ".join(issues)
                         )
                     if repeat_retry_shape_issues:
-                        logger.warning(
-                            "Repeated-story retry shape diagnostics: %s",
-                            repeat_retry_shape_issues,
+                        retry_hint = _build_shape_retry_instruction(repeat_retry_shape_issues, story_text)
+                        raise ValueError(
+                            "Story rewrite failed shape validation: "
+                            + "; ".join(repeat_retry_shape_issues)
                         )
-                        if not self._soft_narrative_lengths:
-                            raise ValueError(
-                                "Story rewrite failed shape validation: "
-                                + "; ".join(repeat_retry_shape_issues)
-                            )
                     if self._repeats_committed_story(story_text, committed_stories):
                         last_findings = [repeat_finding]
                         may_retry = _repeat_retry_available()
@@ -1930,29 +1876,6 @@ class StoryGenerator:
                     # Also guard an alternate validator returning different
                     # text. Normal paths have already checked this exact draft.
                     _check_consistency_repair(validated_story)
-
-                structural_shape_issues = [
-                    issue
-                    for issue in final_shape_issues
-                    if issue not in {"story_too_short", "story_too_long"}
-                ]
-                if structural_shape_issues:
-                    raise ValueError(
-                        "Story structural validation failed: "
-                        + "; ".join(structural_shape_issues)
-                    )
-                final_length_issues = [
-                    issue
-                    for issue in final_shape_issues
-                    if issue in {"story_too_short", "story_too_long"}
-                ]
-                if final_length_issues:
-                    if not self._soft_narrative_lengths:
-                        raise ValueError(
-                            "Story shape validation failed: "
-                            + "; ".join(final_length_issues)
-                        )
-                    soft_length_warning_count = len(set(final_length_issues))
 
                 # Harness 检查（仅在开启时执行），支持在无效内容上继续 retry
                 if self._harness_enabled and self._validation_pipeline:
@@ -2099,7 +2022,6 @@ class StoryGenerator:
                 _set_best_story(story_text)
                 soft_warning_count = (
                     harness_soft_warning_count
-                    + soft_length_warning_count
                     + sum(
                         1
                         for finding in last_findings

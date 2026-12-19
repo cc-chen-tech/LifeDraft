@@ -322,6 +322,7 @@ def _run_story_origin_check(generator: Any, collector: ModelEventCollector) -> D
 
 def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optional[str]) -> Dict[str, Any]:
     """Exercise the real daily generator and durable save/reload used by play."""
+    from src.ai.budgets import measure_narrative_length, resolve_narrative_budget
     from src.ai.story_generator import StoryGenerator
     from src.ai.harness.quality_level import QualityLevel
     from src.api.deps import create_token
@@ -384,6 +385,10 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
             paragraphs = [p for p in event.event_description.split("\n\n") if p.strip()]
             if not paragraphs:
                 raise ValueError("daily_opening_body_missing")
+            limit = resolve_narrative_budget("round", "generate", "master", "zh").length.target_max
+            units = measure_narrative_length(event.event_description, "zh")
+            if units > limit:
+                raise ValueError("daily_opening_too_long")
             if not database.save_game_progress(game_id, loop.player_state):
                 raise RuntimeError("daily_opening_save_failed")
             reloaded = database.load_saved_game(game_id, user_id)
@@ -407,7 +412,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
             return {"game_id": game_id, "event_id": event.event_id, "persisted": True,
                     "options": len(event.options), "paragraphs": len(paragraphs), "provider_calls": calls,
                     "quality_level": generator.story_gen.quality_level.value, "story_date": event.story_date,
-                    "delivery_mode": delivery_mode}
+                    "story_units": units, "story_limit": limit, "delivery_mode": delivery_mode}
     finally:
         generator.ai_client.call = original_call
         loop.shutdown()

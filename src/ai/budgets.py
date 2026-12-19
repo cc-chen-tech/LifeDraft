@@ -363,6 +363,38 @@ def format_length_requirement(budget: NarrativeBudget) -> str:
     )
 
 
+def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = None) -> str:
+    """Leave space for a natural ending without cutting off the model's output."""
+    band = budget.length
+    aim = band.target_min + (band.target_max - band.target_min) // 3
+    if band.unit == "characters":
+        correction = (
+            f"上一稿实测{measured}字。删去次要细节和重复，保留人物、关键行动和结尾。"
+            if measured is not None else ""
+        )
+        return (
+            f"{correction}正文以约{aim}字为目标，含标点、忽略空白，"
+            f"绝不超过{band.target_max}字。聚焦一个场景，完整收束。"
+        )
+    correction = (
+        f"The draft contains {measured} words. Remove repetition and minor details, "
+        "preserving the cast, key actions and ending. "
+        if measured is not None else ""
+    )
+    return (
+        f"{correction}Aim for {aim} words. Never exceed {band.target_max} words. "
+        "Focus on one scene and finish it naturally."
+    )
+
+
+def length_correction(text: str, budget: NarrativeBudget) -> str:
+    """Return feedback only for drafts above the product ceiling."""
+    measured = measure_narrative_length(text, budget.language)
+    if measured <= budget.length.target_max:
+        return ""
+    return format_length_guard(budget, measured=measured)
+
+
 def resolve_prompt_length_requirement(
     kind: Union[NarrativeKind, str],
     quality_level: str,
@@ -370,22 +402,25 @@ def resolve_prompt_length_requirement(
     *,
     operation: Union[GenerationOperation, str] = GenerationOperation.GENERATE,
     original_length: Optional[int] = None,
+    daily: bool = False,
 ) -> str:
     """Resolve prompt wording without duplicating product ranges in templates."""
     from config.feature_flags import get_feature
 
     resolved_kind = NarrativeKind(kind)
     localized_language = _normalized_language(language)
-    if get_feature("unified_narrative_budgets"):
-        return format_length_requirement(
-            resolve_narrative_budget(
-                resolved_kind,
-                operation,
-                quality_level,
-                localized_language,
-                original_length=original_length,
-            )
+    if daily or get_feature("unified_narrative_budgets"):
+        budget = resolve_narrative_budget(
+            resolved_kind,
+            operation,
+            quality_level,
+            localized_language,
+            original_length=original_length,
         )
+        requirement = format_length_requirement(budget)
+        if daily:
+            return f"{requirement} ({format_length_guard(budget)})"
+        return requirement
 
     if resolved_kind == NarrativeKind.ROUND:
         return get_generation_budget(quality_level).length_requirement(

@@ -35,6 +35,8 @@ from src.ai.budgets import (
     NarrativeKind,
     resolve_narrative_budget,
     resolve_option_length_requirement,
+    length_correction,
+    resolve_prompt_length_requirement,
 )
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
@@ -1178,6 +1180,7 @@ class RoundEventGenerator:
                         prompt_for_attempt += (
                             "\n\n[Quick Consistency Fix - Regenerate Required]\n"
                             f"{last_validation_error}\n"
+                            f"[Previous draft]\n{last_rejected_story}\n[End draft]\n"
                             "Regenerate this scheduled event using the available people, preset cast, and existing setting."
                         )
                     if status_callback:
@@ -1202,7 +1205,7 @@ class RoundEventGenerator:
                         if narrative_budget is not None
                         else get_generation_budget(quality_level).max_tokens
                     ),
-                    stream_callback=stream_callback,
+                    stream_callback=None if narrative_budget else stream_callback,
                     thinking=False,
                     request_timeout=(
                         generation_tracker.cap_timeout()
@@ -1221,6 +1224,14 @@ class RoundEventGenerator:
                         if isinstance(raw_event_desc, str)
                         else ""
                     )
+                    if narrative_budget is not None:
+                        correction = length_correction(event_desc, narrative_budget)
+                        if correction:
+                            last_validation_error = correction
+                            last_rejected_story = event_desc
+                            last_validation_findings = []
+                            continue
+
                     options_data = data.get("options", [])
                     options = OptionGenerator._parse_candidate_options(options_data)
 
@@ -1279,6 +1290,8 @@ class RoundEventGenerator:
                             event_description=event_desc,
                             options=options,
                         )
+                        if narrative_budget is not None and stream_callback:
+                            stream_callback(event_desc)
                         logger.info(f"成功生成预定事件: {event_desc[:60]}...")
                         return event
 
@@ -1433,11 +1446,10 @@ class RoundEventGenerator:
                     resolved_writing_context = (
                         label + "\n" + "\n\n".join(writing_sections)
                     )
-        quality_level = str(
-            getattr(self.ai_generator, "quality_level", None) or "expert"
-        )
-        length_requirement = get_generation_budget(quality_level).length_requirement(
-            language
+        raw_quality = getattr(self.ai_generator, "quality_level", None) or "expert"
+        quality_level = str(getattr(raw_quality, "value", raw_quality))
+        length_requirement = resolve_prompt_length_requirement(
+            NarrativeKind.ROUND, quality_level, language, daily=daily_mode
         )
         option_length_requirement = resolve_option_length_requirement(language)
 
