@@ -334,14 +334,32 @@ _SWITCH = _after(
     rf"(?:off|on)[ \t]+the[ \t]+{_DEVICE}|the[ \t]+{_DEVICE}[ \t]+(?:off|on)"
     rf"|(?:up|down)[ \t]+the[ \t]+{_SETTING}|the[ \t]+{_SETTING}[ \t]+(?:up|down)"
 )
-# "Her" in "he had her turn on the radio" is the operator, unlike
-# "on her turn". Retain the subject for the surrounding command check.
-_SWITCH_OPERATOR = _before(
-    rf"(?:(?:I|you|he|she|it|they|we)[ \t]+)?(?:{_MODAL}[ \t]+)?"
-    r"(?:hear(?:s|ing)?|heard|help(?:s|ed|ing)?|mak(?:es?|ing)|made"
+# The person doing the action can be a pronoun ("heard her turn")
+# or a noun phrase ("watched the two guards turn"). Retain the verb
+# and its subject so a leading command still governs the entire phrase.
+_ACTOR_WORD = rf"(?!{_NOUN_BOUNDARY}\b)[a-z][a-z-]*"
+# "The first guard" can operate a pump. "Her first" and "her only"
+# modify the turn itself, even though "first" and "only" can be adverbs.
+_ACTOR = (
+    rf"(?:me|you|him|her|us|them|(?:{_TURN_DETERMINER}[ \t]+)?"
+    rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}(?!{_TURN_MODIFIER}\b){_ACTOR_WORD})"
+)
+_SUBJECT_MODAL = rf"(?:(?:I|you|he|she|it|they|we)[ \t]+)?(?:{_MODAL}[ \t]+)?"
+_ACTION_ADVERBS = rf"(?:[ \t]+(?!{_TURN_MODIFIER}\b)(?:{_MODIFIER}|carefully|gently)){{0,2}}"
+_ACTION_OPERATOR = _before(
+    rf"{_SUBJECT_MODAL}(?:hear(?:s|ing)?|heard|help(?:s|ed|ing)?|mak(?:es?|ing)|made"
     r"|have|has|had|having|lets?|letting|see(?:s|ing)?|saw|seen"
-    r"|watch(?:es|ed|ing)?|feel(?:s|ing)?|felt)[ \t]+(?:me|you|him|her|us|them)"
-    rf"(?:[ \t]+{_MODIFIER}){{0,2}}"
+    rf"|watch(?:es|ed|ing)?|feel(?:s|ing)?|felt)[ \t]+{_ACTOR}{_ACTION_ADVERBS}"
+)
+_SWITCH_REQUEST = _before(
+    rf"{_SUBJECT_MODAL}(?:(?:ask|remind|instruct|order|help)(?:s|ed|ing)?|tell(?:s|ing)?|told)"
+    rf"[ \t]+{_ACTOR}[ \t]+to{_ACTION_ADVERBS}"
+)
+_PHYSICAL_SUBJECT = _before(
+    rf"(?:we|they|(?:he|she|it|we|they)[ \t]+{_MODAL}"
+    rf"|{_SUBJECT_MODAL}(?:tr(?:y|ied|ies)|had|have|has|reach(?:es|ed)?(?:[ \t]+out)?"
+    r"|lean(?:s|ed)?(?:[ \t]+forward)?"
+    rf"|(?:raise[sd]?|lift(?:s|ed)?)[ \t]+{_TURN_DETERMINER}[ \t]+hand)[ \t]+to){_ACTION_ADVERBS}"
 )
 _TURN_NOUN_END = _before(rf"{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
 _SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
@@ -620,7 +638,7 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     # An explicit label or a direct imperative still controls the verb.
     # "At the hairpin turn" can follow either the command "Click"
     # or the sound described by "she heard a click".
-    if not command["gesture"] or not command["phrase"]:
+    if not command["gesture"]:
         return True
     # "Do we turn ...?" has a subject. "Do turn ..." is an instruction.
     if command["quoted"] or command["step"] or (not command["inverted"] and _IMPERATIVE_DO.match(command["phrase"])):
@@ -630,7 +648,16 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     ):
         return True
     lead = before[:command.start()]
-    if _REPORTED_COMMAND.search(lead) or not (noun := _GESTURE_NOUN.search(lead)):
+    if _REPORTED_COMMAND.search(lead):
+        return True
+    # "She saw him push the heavy load" describes a physical verb. Only
+    # disambiguate the gesture here. The object must still independently
+    # establish an ordinary word sense, and a control can name this action.
+    if allow_modifiers and not command["target"] and command["gesture"].lower() != "click":
+        actor = _ACTION_OPERATOR.search(lead) or _PHYSICAL_SUBJECT.search(lead)
+        if actor:
+            return _is_ui_command(lead, actor.start())
+    if not command["phrase"] or not (noun := _GESTURE_NOUN.search(lead)):
         return True
     return bool(_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
 
@@ -761,7 +788,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "level":
         if _LEVEL_UP_CONTROL.match(after):
             return False
-        if (label := _LEVEL_LABEL.search(before)) and _is_ui_command(before, label.start()):
+        if (label := _LEVEL_LABEL.search(before)) and _is_ui_command(before, label.start(), allow_modifiers=True):
             return False
         tool = (
             _LEVEL_TOOL.search(before) or _HELD_LEVEL.search(before) or _LEVEL_BUBBLE.search(before)
@@ -775,7 +802,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if not tool and _SUPPLIES.match(after):
             tool = _MATERIAL_LEVEL.search(before)
         if tool:
-            return not (_is_ui_command(before, tool.start()) or _LEVEL_PROGRESS.search(before))
+            return not (_is_ui_command(before, tool.start(), allow_modifiers=True) or _LEVEL_PROGRESS.search(before))
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -844,7 +871,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             # In "on your turn the lights on the board flash", the lights
             # start a new clause. A verb cue can independently license
             # "her" as an object ("saw her turn the lights on").
-            verb = _SWITCH_OPERATOR.search(before) or _DIRECTED_VERB.search(before)
+            verb = _ACTION_OPERATOR.search(before) or _SWITCH_REQUEST.search(before) or _DIRECTED_VERB.search(before)
             if not verb and not _INSTRUCTION_START.search(before):
                 noun = _BEND_REFERENCE.search(before)
                 if (
@@ -935,5 +962,5 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             prefix = _ONLY_OPTION.search(before)
         return bool(prefix and not _is_ui_command(before, prefix.start()))
     if word in _LEFT and (phrase := _LEFT[word].search(before)):
-        return not _is_ui_command(before, phrase.start())
+        return not _is_ui_command(before, phrase.start(), allow_modifiers=allow_modifiers)
     return word in _RIGHT and bool(_RIGHT[word].match(after))

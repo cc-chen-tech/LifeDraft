@@ -644,3 +644,132 @@ def test_a_sound_can_mark_a_bend_identified_by_a_nearby_route(scene):
 )
 def test_route_sounds_do_not_exempt_actual_prompts_or_moves(scene):
     assert len(QuickValidator()._check_forbidden_words(scene, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [
+        "She watched him", "He saw her", "They heard them", "She helped us", "He made me",
+        "They let the men", "She saw the young men", "They", "We can", "She could", "He tried to",
+    ],
+)
+@pytest.mark.parametrize(
+    "action",
+    [
+        "push the unusually heavy load across the floor",
+        "touch the old record player",
+        "touch the record player",
+        "push the heavy load",
+        "tap the old heating system",
+        "press the spirit level against the door",
+        "touch the system of pulleys",
+    ],
+)
+def test_a_transitive_gesture_with_a_physical_actor_is_not_an_instruction(actor, action):
+    sentence = f"{actor} {action}."
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(sentence, "en"), sentence
+    assert len(validator._check_forbidden_words(sentence + " Push the heavy load.", "en")) == 1
+    assert len(validator._check_forbidden_words("Click " + sentence, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She watched him push the button marked Heavy Load.",
+        "They saw the children touch the icon named Old Record Player.",
+        "He saw them press the button labeled Spirit Level.",
+        "They touch the option called Old Record Player.",
+        "She watched him push Next Level.",
+        "She watched him touch the level-up button.",
+        "She watched him tap the load menu.",
+        "They pressed the button. Push the unusually heavy load.",
+        "The instructions said Touch the old record player.",
+        "On the panel press the spirit level.",
+        "The prompt told him Push the heavy load.",
+        "Click on the icon labeled Touch the Old Record Player.",
+        "They watched him push “Heavy Load”.",
+    ],
+)
+def test_a_visible_control_or_reported_instruction_still_takes_priority(scene):
+    expected = 2 if "option" in scene else 1
+    assert len(QuickValidator()._check_forbidden_words(scene, "en")) == expected
+
+
+@pytest.mark.parametrize(
+    "verb",
+    ["Make", "Have", "Let", "Watch", "See", "Hear", "Help", "She watched", "He had", "They will let"],
+)
+@pytest.mark.parametrize(
+    "operator",
+    ["the children", "the guards", "the two young mechanics", "her brother", "a stranger", "them", "Mira"],
+)
+def test_a_device_label_can_include_an_operator_noun_phrase(verb, operator):
+    validator = QuickValidator()
+    for action in ("turn on the pump", "turn the radio down", "turn the lights off"):
+        phrase = f"{verb} {operator} {action}."
+        assert not validator._check_forbidden_words(phrase, "en"), phrase
+        for command in ("Click", "Press Next", "Select the button marked", "The sign read Tap"):
+            label = f"{command} {phrase}"
+            assert len(validator._check_forbidden_words(label, "en")) == 1, label
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "He had the first turn on the radio.",
+        "She had her last remaining turn on the pump.",
+        "She watched her last turn on the radio.",
+        "They had another turn on the engine.",
+        "They saw the guards turn on the pump and rolled the dice.",
+        "The guards had one more turn on the pump.",
+        "He heard the children. Click Turn on the radio.",
+    ],
+)
+def test_an_earlier_verb_does_not_override_a_possessive_turn_or_another_command(sentence):
+    assert len(QuickValidator()._check_forbidden_words(sentence, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "operator",
+    ["the first guard", "the new mechanic", "the children", "the tall man", "her brother", "him"],
+)
+def test_the_operator_can_be_the_object_of_a_request(operator):
+    validator = QuickValidator()
+    for verb in ("Ask", "Tell", "She asked", "He told", "They will remind"):
+        action = f"{verb} {operator} to turn on the lights."
+        assert not validator._check_forbidden_words(action, "en"), action
+        assert len(validator._check_forbidden_words("Click " + action, "en")) == 1, action
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He had her first turn on the radio.",
+        "She watched her only turn on the generator.",
+        "She watched her first turn on the lights.",
+        "He had her very first turn on the radio.",
+        "He had one remaining turn on the pump.",
+        "She had the last remaining turn on the engine.",
+        "The prompt told him to touch the old record player.",
+        "The screen instructed them to push the heavy load.",
+    ],
+)
+def test_an_operator_is_not_a_turn_modifier_or_an_instruction(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He saw him lift a hand to touch the old record player.",
+        "He reached out to touch the old record player.",
+        "She leaned forward to press the spirit level against the sill.",
+        "She watched the children gently push the heavy load.",
+        "The workers had to push the unusually heavy load.",
+    ],
+)
+def test_a_motion_can_introduce_a_physical_gesture(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    assert len(validator._check_forbidden_words(text + " Click Move the Heavy Load.", "en")) == 1
