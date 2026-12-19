@@ -119,7 +119,7 @@ _TURN_REFERENCE = (
 # independent meaning such as "waited for the turn of the tide".
 _SPENT_TURN = _before(
     r"(?:spend(?:s|ing)?|spent|(?P<use>use[sd]?|using)|los(?:es?|t|ing)|skip(?:s|ped|ping)?"
-    rf"|wait(?:s|ed|ing)?[ \t]+for|pass(?:(?:ed|es|ing)(?=[ \t]+{_PART_OF_TURN}))?)"
+    r"|wait(?:s|ed|ing)?[ \t]+for|(?P<passing>pass(?:ed|es|ing)?))"
     rf"[ \t]+(?:{_TURN_REFERENCE})"
 )
 # Ownership alone is less specific. Do not read "her mother turn"
@@ -133,6 +133,7 @@ _APPROACH_BEND = _before(
 )
 _ROAD_MANEUVER = _before(r"tak(?:es?|ing|en)|took")
 _BEND_REFERENCE = _before(_TURN_REFERENCE)
+_GAME_TURN_QUALIFIER = re.compile(r"\b(?:bonus|free|unused|remaining|available|extra)\b", re.I)
 # "Use the turn" can refer to the physical shape of the route. Require
 # a spatial role or maneuver, not just "to ..." (e.g. "to cast a spell").
 _BEND_ROLE = (
@@ -266,7 +267,8 @@ _LABEL_AUXILIARY = rf"(?:{_MODAL}|do|does|did|(?:do|does|did)n['’]t)"
 _LABEL_INFINITIVE = r"(?:be[ \t]+able|have|has|had|tr(?:y|ied|ies)|want(?:s|ed)?|need(?:s|ed)?)[ \t]+to"
 _LABEL_TAIL = rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
 _LABEL_CLAUSE = (
-    rf"(?:(?:(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_AUXILIARY}|{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT}"
+    rf"(?:(?:(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_AUXILIARY}"
+    rf"|(?P<inverted>{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT})"
     rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_INFINITIVE})"
 )
 _CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
@@ -354,6 +356,10 @@ _GAME_ACTION = re.compile(
     r"|(?:spends?|spent|uses?|used|claims?|claimed|collects?|collected|earns?|earned)\s+"
     r"(?:(?:the|a|your|her|his|their)\s+)?bonus(?:es)?"
     r"|(?:rolls?|rolled|throw|threw)\s+(?:(?:the|a)\s+)?(?:die|dice)"
+    # "A token of respect" and "a round of deliveries" are independent
+    # phrases. Only use the bare reward or round as a game cue.
+    rf"|(?:gain|claim|earn)(?:s|ed)?\s+(?:a|{_CARDINAL}|\d+)\s+tokens?{_OBJECT_BOUNDARY}"
+    rf"|(?:start(?:s|ed)?|begins?|began|finish(?:es|ed)?)\s+the\s+(?:next\s+)?round{_OBJECT_BOUNDARY}"
     r"|(?:action|victory|skill)\s+points?)\b",
     re.I,
 )
@@ -369,7 +375,8 @@ def _is_ui_command(before: str, end: Optional[int] = None) -> bool:
     # An explicit label or a direct imperative still controls the verb.
     if not command["gesture"] or not (clause := command["clause"]):
         return True
-    if _IMPERATIVE_DO.match(clause) or command["quoted"] or command["step"]:
+    # "Do we turn ...?" has a subject. "Do turn ..." is an instruction.
+    if command["quoted"] or command["step"] or (not command["inverted"] and _IMPERATIVE_DO.match(clause)):
         return True
     if (command["on"] or command["target"]) and not _GESTURE_OBJECT.fullmatch(
         before, command.end("gesture"), command.start("clause")
@@ -436,6 +443,19 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return False
         if turn_quantity and turn_quantity.group("part") and _INSTRUCTION_START.search(before):
             return not _game_action_in_sentence(before, after)
+        # "They pass the next turn in the road" describes the same motion
+        # as "they passed it". Check the whole reference before the shorter
+        # imperative pattern can split off a possessive or a modifier.
+        route = _ROUTE_COMPLEMENT.match(after)
+        cost = _SPENT_TURN.search(before)
+        if cost and cost["passing"] and (
+            route or _NAVIGATION.match(after)
+            or (_ROUTE_POSITION.search(before) and (_ROUTE.search(before) or _ROUTE.search(after)))
+        ):
+            return not (
+                cost["portion"] or _POSSESSIVE_TURN.search(before) or _GAME_TURN_QUALIFIER.search(cost[0])
+                or _is_ui_command(before, cost.start()) or _game_action_in_sentence(before, after)
+            )
         if command := _TURN_COMMAND.search(before):
             # "Finish the turn to starboard" describes a maneuver. A quoted
             # button label or an accompanying game action still takes priority.
@@ -453,8 +473,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not _is_ui_command(before, motion.start()) and not _game_action_in_sentence(before, after)
         if directed := _DIRECTED_OBJECT.match(after):
             return _directed_turn(before, after, directed)
-        route = _ROUTE_COMPLEMENT.match(after)
-        if route and (cost := _SPENT_TURN.search(before)):
+        if route and cost:
             purpose = after[route.end():]
             return bool(
                 cost.group("use")
@@ -482,7 +501,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             # the same sentence wins even if the previous sentence named stairs.
             return bool(
                 (_ROUTE.search(before) or _ROUTE.search(after))
-                and not _SPENT_TURN.search(before)
+                and not cost
                 and not _game_action_in_sentence(before, after)
                 and not _is_ui_command(before, position.start())
                 and not _TURN_COMMAND.search(before[:position.start()])

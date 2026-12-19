@@ -2161,3 +2161,121 @@ def test_an_address_or_description_can_separate_the_reporting_verb_and_instructi
         "With a single button press he could turn the key.",
     ):
         assert not validator._check_forbidden_words(f"{lead} “Ready”. {physical}", "en")
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "Only with a push do we turn the wheel.",
+        "Only after a click do they restart the engine.",
+        "Only after a click do the gears turn.",
+        "Only with one touch do we save the child.",
+        "Not until the second click do they turn the key.",
+        "Only with a push do you turn it left.",
+        "Only with a button press do the operators restart the engine.",
+        "Only with a touch do they really save it from the fire.",
+        "Only after a loud tap do they load the cart.",
+        "Only after a click do they ever turn the key.",
+        "Only after a click does she turn the key.",
+        "Only after a click did the engine restart the pump.",
+        "Only with one firm push can we turn the wheel.",
+    ],
+)
+def test_inverted_subject_after_a_gesture_is_not_an_imperative(clause):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(clause, "en"), clause
+    for label in ("Click Do turn the key.", "Press Don't save it with soap.", "Tap Do not restart the engine."):
+        assert len(validator._check_forbidden_words(f"{clause} {label}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "Click", "Press", "Tap", "Click on", "Select the button labeled",
+        "Press the button marked", "The sign read Click", "The popup displayed Press",
+        "On the screen tap", "In the dialog Click",
+    ],
+)
+def test_explicit_controls_keep_both_do_questions_and_imperatives(head):
+    validator = QuickValidator()
+    for following in ("Do we", "Do the workers", "Do they really", "Don't we", "Do not", "Don't", "Do"):
+        for verb in ("turn the key", "save it with soap", "restart the engine"):
+            text = f"{head} {following} {verb}?"
+            assert len(validator._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "bend",
+    [
+        "the next turn in the road", "the sharp turn in the road", "the turn in the road",
+        "the first turn of the trail", "the fifth turn in the trail", "the last turn of the path",
+        "the second turn of the staircase", "the wide turn in the path",
+        "each turn in the road", "every turn of the path", "another turn in the road",
+        "the first sharp turn in the road", "a gentle turn in the trail", "the final turn in the stairwell",
+    ],
+)
+def test_passing_a_bend_has_the_same_meaning_across_tenses(bend):
+    validator = QuickValidator()
+    for lead in ("They pass", "She passes", "The truck passed", "They are passing", "The driver will pass"):
+        prose = f"{lead} {bend} without stopping."
+        assert not validator._check_forbidden_words(prose, "en"), prose
+        assert len(validator._check_forbidden_words(f"{prose} Pass your turn.", "en")) == 1
+        for game in ("and rolled the dice", "and claimed a bonus", "and won the match"):
+            text = f"{lead} {bend} {game}."
+            assert len(validator._check_forbidden_words(text, "en")) == 1, text
+    for command in ("Click Pass", "Tap Pass", "Press the button labeled Pass", "Select the icon marked “Pass"):
+        end = "”" if "“" in command else ""
+        assert len(validator._check_forbidden_words(f"{command} {bend}{end}.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "the rest of the", "the first part of the", "half of the", "the last half of the",
+        "their", "his next", "your last", "our only", "a bonus", "the free", "the last remaining",
+    ],
+)
+def test_passing_a_game_turn_is_still_rejected_along_a_route(reference):
+    validator = QuickValidator()
+    for verb in ("Pass", "She passes", "They pass", "He passed", "They were passing"):
+        for route in ("road", "path", "stairwell"):
+            text = f"{verb} {reference} turn in the {route}."
+            assert len(validator._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize("place", ["staircase", "stairs", "road", "path", "trail"])
+def test_passing_an_ordinal_turn_on_a_named_route_is_motion(place):
+    validator = QuickValidator()
+    for verb in ("they pass", "she passes", "he passed", "they were passing"):
+        text = f"On the {place} {verb} the first turn."
+        assert not validator._check_forbidden_words(text, "en"), text
+        assert len(validator._check_forbidden_words(f"On the {place} {verb} their first turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "reward",
+    [
+        "gain a token", "gained a token", "earn a token", "earned two tokens",
+        "gain three tokens", "claim a token", "start the next round", "started the next round",
+        "begin the next round", "began the next round", "finish the round", "finished the round",
+    ],
+)
+def test_an_explicit_reward_or_round_still_qualifies_a_passed_turn(reward):
+    validator = QuickValidator()
+    action = reward.split()[0]
+    verb = "passed" if action.endswith("ed") or action == "began" else "pass"
+    sentence = f"They {verb} the next turn in the road and {reward}."
+    assert len(validator._check_forbidden_words(sentence, "en")) == 1, sentence
+
+
+@pytest.mark.parametrize(
+    "ordinary",
+    [
+        "start the next round of deliveries", "begin the next round of inspections",
+        "finish the round of visits", "gain a token of respect", "receive a tram token",
+        "collect a brass token for the ferry", "earn a token of gratitude",
+    ],
+)
+def test_specific_physical_objects_and_activities_remain_ordinary(ordinary):
+    text = f"They pass the next turn in the road and {ordinary}."
+    assert not QuickValidator()._check_forbidden_words(text, "en")
