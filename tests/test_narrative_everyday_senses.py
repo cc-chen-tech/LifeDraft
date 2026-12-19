@@ -593,3 +593,54 @@ def test_the_operator_of_a_device_can_be_an_object_pronoun(governor):
 )
 def test_device_operator_cues_do_not_suppress_independent_game_turns(sentence):
     assert len(QuickValidator()._check_forbidden_words(sentence, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "location", ["at", "near", "by", "before", "after", "past", "on", "in", "above", "below", "around", "beyond"]
+)
+@pytest.mark.parametrize(
+    "bend",
+    ["the first turn of the road", "the second turn of the stairs", "the south turn of the path"],
+)
+def test_a_sound_near_a_named_bend_is_not_a_click_instruction(location, bend):
+    validator = QuickValidator()
+    phrase = f"{location} {bend}."
+    for prefix in ("She heard a click", "She heard a tap", "He felt a firm push", "There was a soft click"):
+        text = f"{prefix} {phrase}"
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(validator._check_forbidden_words(text + " Click " + phrase, "en")) == 1
+    for prompt in ("Click", "Tap", "The sign read Click", "Press the button marked", "On the panel click"):
+        assert len(validator._check_forbidden_words(f"{prompt} {phrase}", "en")) == 1, prompt
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "On the stairs, she heard a click at the first turn.",
+        "On the road he felt a nudge and a push beyond the second turn.",
+        "She took the first turn in the road. She heard a tap near the first turn.",
+        "She went down the stairs. There was a loud click at the second turn.",
+        "She heard a click at the first turn. The narrow road was dark.",
+    ],
+)
+def test_a_sound_can_mark_a_bend_identified_by_a_nearby_route(scene):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(scene, "en")
+    assert len(validator._check_forbidden_words(scene + " She spent the first turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She heard a click on the first turn and rolled the dice.",
+        "He heard a click on the second turn and won the match.",
+        "The prompt said Click On the First Turn of the Road.",
+        "She heard a tap. Click near the second turn of the stairs.",
+        "The road was dark. Press Next At the First Turn.",
+        "Click on First Turn the key.",
+        "Click on the button marked At the First Turn of the Road.",
+        "She heard a tap. The screen displayed Tap at the first turn of the path.",
+    ],
+)
+def test_route_sounds_do_not_exempt_actual_prompts_or_moves(scene):
+    assert len(QuickValidator()._check_forbidden_words(scene, "en")) == 1

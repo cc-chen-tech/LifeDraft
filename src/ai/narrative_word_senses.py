@@ -421,6 +421,7 @@ _LABEL_CLAUSE = (
 # An unquoted label can include an action before the object that
 # establishes its ordinary meaning ("Click Keep the Camera Level").
 # Match a governing verb, not arbitrary words after a physical gesture.
+_POSITION_NAME = rf"the\s+(?P<place>{_ORDINAL_NUMBER}|north|south|east|west)"
 _POSITION_WORD = r"(?:at|by|on|in|around|after|before|past|beyond|above|below|near)"
 _LABEL_VERB = (
     r"(?:use|keep|hold|watch|play|start|find|show|view|open|close|read|check|inspect|examine"
@@ -442,7 +443,9 @@ _LEVEL_UP_CONTROL = re.compile(
 )
 _UI_PREFIX = (
     r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
-    r"(?P<on>on\s+)?(?:(?:the|an?)\s+)?"
+    # Prefer a location ("a click on the first turn") over treating
+    # "on" as part of the command and "first" as an instruction step.
+    r"(?P<on>on\s+)??(?:(?:the|an?)\s+)?"
     # Labels may include a short introduction before the word being checked.
     # A closed quote must not swallow the next sentence's physical action.
     rf"(?P<target>(?:[\w-]+\s+){{0,3}}{_CONTROL_NOUN}\b"
@@ -458,7 +461,7 @@ _UI_PREFIX = (
 # verb can also be a noun ("a gentle push move the heavy load").
 _LABEL_PHRASE = (
     rf"(?:{_LABEL_CLAUSE}[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?"
-    rf"(?:{_POSITION_WORD}[ \t]+(?:(?:the|an?)[ \t]+)?)?"
+    rf"(?:{_POSITION_WORD}[ \t]+(?:(?:{_POSITION_NAME}|the|an?)[ \t]+)?)?"
 )
 # Account for adjectives in labels such as "Click the Old System of Gears".
 # Restrict this extension to nouns. An object before a verb can instead
@@ -544,7 +547,6 @@ _NAVIGATION = _after(
 _TURN_NUMBER = _after(_CARDINAL)
 _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
-_POSITION_NAME = rf"the\s+(?P<place>{_ORDINAL_NUMBER}|north|south|east|west)"
 _ROUTE_POSITION = _before(_POSITION_NAME)
 _NAMED_TURN = re.compile(rf"\b{_POSITION_NAME}[ \t]+turn\b", re.I)
 _TABLETOP_MOVE = (
