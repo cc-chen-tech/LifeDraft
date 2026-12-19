@@ -6,7 +6,7 @@ import re
 
 
 def _before(pattern: str) -> re.Pattern[str]:
-    return re.compile(r"\b(?:" + pattern + r")[ \t]+$", re.I)
+    return re.compile(r"\b(?:" + pattern + r")[ \t]+\Z", re.I)
 
 
 def _after(pattern: str) -> re.Pattern[str]:
@@ -29,10 +29,33 @@ _LOAD_COMPOUND = re.compile(
     re.I,
 )
 
+# Require a verb phrase, not just an adverb next to a possible turn label.
+# Keep it on the same line and retain the start of the phrase for UI checks.
+_MODAL = r"(?:can|could|will|would|shall|should|may|might|must|cannot|(?:ca|could|wo|would|should|must)n['’]t)"
+_MODIFIER = (
+    r"(?:ever|never|not|still|even|again|now|finally|eventually|only|also|first|actually|"
+    r"really|barely|hardly|quite|just|possibly|probably|occasionally|freely|slowly|easily|safely"
+    r"|no[ \t]+longer|once[ \t]+again)"
+)
+_STRUCTURE = (
+    r"(?:the|a|an|this|that|our|their|his|her)[ \t]+"
+    r"(?:(?:old|abandoned|damaged|ruined|wooden|stone|brick)[ \t]+){0,2}"
+    r"(?:building|dome|observatory|lighthouse|house|roof|tower|warehouse|mill|barn|church|library|bridge)"
+)
+_RESCUER = r"(?:I|she|he|we|they|you|anyone|(?:one|a)[ \t]+person(?:[ \t]+with[ \t]+(?:a|an|the)[ \t]+[a-z-]+)?)"
+# In "how much of the dome ... could actually save", the object precedes
+# the verb. Do not extend the exception to "save to slot 1" or "save and quit".
+_FRONTED_STRUCTURE = _before(
+    rf"how[ \t]+much[ \t]+of[ \t]+{_STRUCTURE}[ \t]+"
+    rf"(?:{_RESCUER}[ \t]+{_MODAL}|{_MODAL}[ \t]+{_RESCUER})"
+    rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+be[ \t]+able[ \t]+to)?"
+)
+_OBJECT_BOUNDARY = r"""(?=[ \t]*(?:$|[.,;:!?”’"'])|\n)"""
+
 _LEFT = {
     "turn": _before(
         r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
-        r"|I|we|you|they|can|could|will|would|must|might|should|[a-z]+n['’]t"
+        rf"|I|we|you|they|{_MODAL}(?:[ \t]+{_MODIFIER}){{0,2}}|[a-z]+n['’]t"
         r"|(?:have|has|had|begins?|began|begun|beginning|start(?:s|ed|ing)?|tried|refused|managed)\s+to"
         # "The leaves turn" has a plant as its subject. Bare "leaves" can
         # also be a verb, as in "She leaves turn three with a bonus."
@@ -69,6 +92,7 @@ _RIGHT = {
         rf"{_DIRECTION}"
         r"|back|around|away|to\s+(?:face|look|see|speak|board|answer|drive|read)"
         r"""|it(?=$|[,.:;!?"'”’])|(?:it|them)\s+(?:over|a\s+(?:quarter|half)\s+turn)"""
+        rf"|(?:it|{_STRUCTURE})[ \t]+into[ \t]+[a-z]+"
         r"|over\s+(?:the|a|his|her)\s+(?:note|page|letter|card|key|book|paper)"
         r"|red|brown|yellow|green|pale|cold|dark"
         rf"|(?:(?:it|them)\s+)?{_ROTATION}"
@@ -82,6 +106,7 @@ _RIGHT = {
     "save": _after(
         r"for|lives|(?:a|his|her|their)\s+life|(?:their|our)\s+lives"
         r"|(?:the\s+)?(?:remaining\s+|enough\s+)?(?:fuel|water|oil|time|money)"
+        rf"|{_STRUCTURE}(?:{_OBJECT_BOUNDARY}|(?=[ \t]+(?:from|before)\b))"
         r"|(?:the|a)\s+(?:child|boy|girl|baby|crew|ship|village)"
         r"|(?:his|her|their|our)\s+(?:mother|father|brother|sister|son|daughter|family|friend)"
         r"|(?:him|her|them)(?:\s+from|(?!\s+\w))"
@@ -167,6 +192,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
 
+    if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
+        return not _UI_COMMAND.search(before[:obj.start()])
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":

@@ -992,3 +992,32 @@ def test_maples_turning_in_autumn_do_not_trigger_an_english_rewrite():
         event = _daily(gen, "en", chunks)
     assert len(requests) == 2 and event.delivery_notice is None
     assert chunks == [event.event_description] == [draft]
+
+
+def test_dome_rotation_with_intervening_adverb_keeps_the_first_daily_draft():
+    story = (
+        "She studied the boarded window that would need to come down before "
+        "the dome could ever turn again. "
+        + "Mara checked the brass fittings. " * 123
+        + "The door swung shut."
+    )
+    chunks = []
+    with provider((story, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert len(requests) == 2 and event.delivery_notice is None
+    assert chunks == [event.event_description] == [story]
+
+
+def test_renovating_a_building_does_not_force_another_whole_chapter_generation():
+    story = (
+        "The council would vote on whether to seal the dome and turn the building "
+        "into a storage shed for the harbor authority. "
+        + "Mara inspected the brass fittings. " * 122
+        + "She wondered how much of the dome one person with a brush could actually save."
+    )
+    chunks = []
+    with provider((story, "stop"), ("Mara shut the door.", "stop")) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert len(requests) == 1 and chunks == [result] == [story]
