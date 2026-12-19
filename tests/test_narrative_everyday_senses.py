@@ -1394,3 +1394,132 @@ def test_action_complements_keep_an_explicit_instruction(lead):
 )
 def test_a_caption_is_not_a_physical_result_just_because_an_actor_is_present(text):
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "a link in the chain", "one link of the rusty chain", "a chain link", "the heavy iron chain link",
+        "a broken link in his watch chain", "the control knob", "the control lever", "the control wheel",
+        "a control rod", "the control arm", "the control switch", "the control panel", "the button switch",
+    ],
+)
+def test_a_link_or_control_can_be_part_of_a_physical_object(part):
+    for action in ("turn the key", "turn off the radio", "lift the heavy load", "check the heating system"):
+        story = f"She watched him touch {part} and {action}."
+        assert quick_validate_story(story, language="en").passed, story
+        for prefix in ("Click ", "Tap the icon marked ", "The sign read Press "):
+            assert len(QuickValidator()._check_forbidden_words(prefix + story, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "the link", "a link on the screen", "the chain link icon", "the link marked Check",
+        "the link in the menu", "the control named Start", "the control labeled Use",
+        "the control page", "the control with the label First", "the icon marked Control Knob",
+    ],
+)
+def test_an_interface_link_has_no_physical_chain(part):
+    text = f"She watched him touch {part} and turn the key."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "They each", "We each", "You each", "She saw them each", "Both of us each",
+        "The guards each", "The two workers each", "The children each", "Both men each",
+        "We could each", "They will each", "They first", "They only", "They next", "The men first",
+    ],
+)
+def test_a_distributive_subject_can_operate_a_device(subject):
+    validator = QuickValidator()
+    for action in ("turn off the light", "turn on the radio", "turn the radio down", "turn the lights on"):
+        sentence = f"{subject} {action} before leaving."
+        assert not validator._check_forbidden_words(sentence, "en"), sentence
+        for prompt in ("Click ", "Press the button marked ", "Tap Next "):
+            assert len(validator._check_forbidden_words(prompt + sentence, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "On each turn the lights on the board flash.",
+        "Before each turn the lights on the panel flicker.",
+        "They spent each turn on the radio.", "She spends each turn on the pump.",
+        "During each turn the lights on the console go dark.",
+        "They each turn on the radio and roll the dice.",
+        "They each turn off the light and rolled the dice.",
+        "The guards waited for their next turn on the radio.",
+        "They used their first turn on the radio.",
+        "They each lost a turn on the radio.",
+    ],
+)
+def test_each_modifying_a_move_or_its_cost_keeps_the_noun_reading(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "person",
+    ["Dr. Smith", "Mr. Hall", "Mrs. Wu", "Ms. Day", "Prof. Ray", "Capt. Bell", "Dr. J. Smith", "Dr. J.R. Smith"],
+)
+def test_titles_and_initials_do_not_end_an_unquoted_instruction(person):
+    for label in (
+        f"Make Sure {person} Will Turn 18 Tomorrow",
+        f"Remind {person} to Keep the Camera Level",
+        f"Tell {person} to Use the System of Gears",
+        f"Ask {person} to Save the Child",
+    ):
+        assert quick_validate_story(label + ".", language="en").passed
+        for prefix in ("Click", "Tap", "Choose", "Press the button marked", "The screen said Click"):
+            text = f"{prefix} {label}."
+            assert not quick_validate_story(text, language="en").passed, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "Click Exit. Dr. Smith will turn 18 tomorrow.",
+        "Click A. Turn on the lights.",
+        "Tap Continue. Remind Dr. Smith to keep the camera level.",
+        "Click Tell Dr. Lee. They checked the heating system.",
+        "Click the button marked Ask Dr. Smith. Then turn the key.",
+        "She read “Click Next” and told Prof. Hill to turn on the pump.",
+        "She saw Dr. Smith press the button and turn the key.",
+        "She watched Dr. R. Smith touch the old record player.",
+    ],
+)
+def test_a_complete_sentence_or_closed_label_still_stops_the_command(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "turn the key", "restart the pump", "raise the water level", "check the heating system",
+        "save the child", "lift the heavy load",
+    ],
+)
+def test_a_control_can_govern_an_action_beyond_the_local_noun_phrase(action):
+    story = (
+        "She watched Dr. J. Smith touch a broken link in the old watch chain, "
+        "take a careful look around the room and " + action + "."
+    )
+    assert quick_validate_story(story, language="en").passed
+    for lead in ("Click ", "Tap the icon marked ", "The prompt said Select "):
+        assert len(QuickValidator()._check_forbidden_words(lead + story, "en")) == 1
+        assert quick_validate_story(lead + "Continue. " + story, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She rolled the dice and watched Dr. Smith turn on the radio.",
+        "They each turn off the light and let Mr. Bell roll the dice.",
+        "They both rolled the dice and asked Ms. Brown to turn on the pump.",
+    ],
+)
+def test_a_title_inside_a_sentence_does_not_hide_an_explicit_game_action(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1

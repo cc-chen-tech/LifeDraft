@@ -355,6 +355,13 @@ _ACTION_OPERATOR = _before(
 )
 _REQUEST_VERB = r"(?:(?:ask|remind|instruct|order|help|prompt|direct|request)(?:s|ed|ing)?|tell(?:s|ing)?|told)"
 _SWITCH_REQUEST = _before(rf"{_SUBJECT_MODAL}{_REQUEST_VERB}[ \t]+{_ACTOR}[ \t]+to{_ACTION_ADVERBS}")
+# In "they each turn off the light", "each" distributes the action
+# over a subject. After "on" or "during" it modifies the turn instead.
+_SWITCH_SUBJECT = _before(
+    rf"(?:we|they|you|us|them|(?:the|both|{_CARDINAL}|{_POSSESSIVE})[ \t]+"
+    rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?:[a-z-]+s|men|women|children|people))"
+    rf"(?:[ \t]+{_MODAL})?[ \t]+(?:each|only|first|next)"
+)
 _TURN_NOUN_END = _before(rf"{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
 _SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
 
@@ -512,7 +519,18 @@ _EMBEDDED_REQUEST = re.compile(
 _GESTURE_RESULT = re.compile(r"open\b", re.I)
 # Only an uncaptioned physical control can be part of a narrated action.
 # A colon, "marked ...", or an interface-only noun still introduces a label.
-_BARE_HARDWARE = re.compile(r"(?:[\w-]+\s+){0,3}(?:button|control)\s*", re.I)
+# Match the whole object before looking for a conjunction. The first
+# noun alone can be misleading in a control knob or a link in a chain.
+_BARE_HARDWARE = re.compile(
+    rf"(?:(?!{_CONTROL_NOUN}\b)[\w-]+[ \t]+){{0,3}}"
+    r"(?:(?:button|control)(?:[ \t]+(?:knob|switch|rod|lever|arm|wheel|dial|handle|panel|valve))?"
+    r"|chain[ \t]+link|link[ \t]+(?:in|of|on)[ \t]+(?:[\w-]+[ \t]+){0,3}chain)\b[ \t]*", re.I,
+)
+# A title and the initials following it belong to the next name. Do not
+# consume a period after the surname or a standalone option like "A.".
+_ABBREVIATED_TITLE = re.compile(
+    r"\b(?:mr|mrs|ms|dr|prof|rev|capt|lt|gen|sgt|col|hon)\.(?:[ \t]*[a-z]\.)*(?=[ \t]+[a-z])", re.I
+)
 _HARDWARE_LINK = re.compile(
     rf",|(?:(?:{_STEP_WORD}|{_GESTURE_ADVERB}|once|twice)[ \t]+){{0,2}}"
     r"(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with)\b",
@@ -698,14 +716,20 @@ def _imperative_gesture(lead: str) -> bool:
 
 def _describes_hardware(command: re.Match[str]) -> bool:
     """The actor can join a button press to another action or describe its location."""
-    return bool(
-        command["target"] and not command["quoted"] and _BARE_HARDWARE.fullmatch(command["target"])
-        and _HARDWARE_LINK.match(command.string, command.end("target"))
-    )
+    if not command["target"] or command["quoted"]:
+        return False
+    obj = _BARE_HARDWARE.match(command.string, command.start("target"))
+    return bool(obj and obj.end() >= command.end("target") and _HARDWARE_LINK.match(command.string, obj.end()))
+
+
+def _join_titles(text: str) -> str:
+    """Keep the words on both sides of an abbreviated title in the same clause."""
+    return _ABBREVIATED_TITLE.sub(lambda title: title[0].replace(".", ""), text) if "." in text else text
 
 
 def _enclosing_command(lead: str) -> bool:
     """Keep the governing instruction when a label embeds a second clause."""
+    lead = _join_titles(lead)
     # A previous prompt in a closed quotation does not own the next verb.
     clause = re.split(r"""[.!?;\n”"]|['’](?!\w)""", lead)[-1]
     for start in _COMMAND_START.finditer(clause):
@@ -790,7 +814,7 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
 
 
 def _sentence_sides(before: str, after: str) -> tuple[str, str]:
-    return re.split(r"[.!?\n]", before)[-1], re.split(r"[.!?\n]", after, maxsplit=1)[0]
+    return re.split(r"[.!?\n]", _join_titles(before))[-1], re.split(r"[.!?\n]", _join_titles(after), maxsplit=1)[0]
 
 
 def _game_action_in_sentence(before: str, after: str) -> bool:
@@ -900,7 +924,11 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         return False
     # An embedded request can govern any of the physical senses below.
     # In "Click Turn it a quarter turn", only the first verb is the command.
-    lead = re.split(r"\bturn\b", before, flags=re.I)[-1] if word == "turn" else before
+    # The start of an instruction can be further back than the local
+    # noun phrase. Only extend the window for the enclosing clause.
+    lead = text[max(0, start - 256):start]
+    if word == "turn":
+        lead = re.split(r"\bturn\b", lead, flags=re.I)[-1]
     if _enclosing_command(lead):
         return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
@@ -1004,6 +1032,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             # start a new clause. A verb cue can independently license
             # "her" as an object ("saw her turn the lights on").
             verb = _ACTION_OPERATOR.search(before) or _SWITCH_REQUEST.search(before) or _DIRECTED_VERB.search(before)
+            if not verb and not cost:
+                verb = _SWITCH_SUBJECT.search(before)
             if not verb and not _INSTRUCTION_START.search(before):
                 noun = _BEND_REFERENCE.search(before)
                 if (
