@@ -488,3 +488,60 @@ def test_choice_consistency_rechecks_the_exact_edited_text(pass_revision):
                 continue_story()
             assert chunks == []
         assert len(requests) == 4 and final in requests[3][0]["messages"][-1]["content"]
+
+
+def test_specific_english_options_cannot_cause_a_second_story_or_fallback():
+    story = "Mara held a sealed letter at the foot of the observatory. " + "The bolt held. " * 200
+    choices = ["Study the sealed letter", "Restore the brass lock", "Follow the forest path"]
+    options = [
+        {"text": t, "effects": {"mood": 1}, "likely_choice": i == 0} for i, t in enumerate(choices)
+    ]
+    chunks = []
+    with provider((story, "stop"), (json.dumps({"options": options}), "stop")) as (
+        gen,
+        requests,
+        _,
+    ):
+        event = _daily(gen, "en", chunks)
+    assert [option.text for option in event.options] == choices
+    assert len(requests) == 2
+    assert chunks == [story.strip()] and event.delivery_notice is None
+
+
+def test_regeneration_checks_local_issues_on_the_consistency_edit_before_rejudging():
+    from src.ai.story_exceptions import StoryRewriteFailure
+    from src.game.world_model import WorldModel
+    from tests.test_story_generation_repair_gates import _CONFLICT
+
+    state = PlayerState(player_name="Mara", timeline=_TIMELINE.copy(), timeline_version=2)
+    chunks = []
+    with provider(
+        ("Mara left the gate.", "stop"),
+        (_CONFLICT, "stop"),
+        ("Rain fell. " * 451, "stop"),
+        ("Click the Save button.", "stop"),
+        ('{"issues":[],"should_retry":false}', "stop"),
+    ) as (gen, requests, _):
+        with pytest.raises(StoryRewriteFailure):
+            gen.regenerate_story(
+                state.to_dict(),
+                {},
+                "",
+                "en",
+                stream_callback=chunks.append,
+                world_model=WorldModel.from_player_state(state),
+            )
+    assert not chunks and len(requests) == 4
+
+
+def test_quick_choice_retry_cannot_publish_an_empty_normalized_result():
+    from src.ai.story_exceptions import StoryContinuationFailure
+    from src.game.story_service import StoryService
+
+    chunks = []
+    with provider(("Click the Save button.", "stop"), ("energy +5", "stop")) as (gen, requests, _):
+        with pytest.raises(StoryContinuationFailure):
+            StoryService(gen, language="en").generate_story_continuation(
+                "A sealed gate.", "Wait.", {}, stream_callback=chunks.append
+            )
+    assert len(requests) == 2 and not chunks

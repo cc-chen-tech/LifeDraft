@@ -6,7 +6,8 @@ Handles segment-level story rewriting and full story regeneration.
 import json
 import logging
 from dataclasses import replace
-from typing import Any, Callable, Dict, Optional
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
 from config.prompts import get_story_only_prompt
@@ -18,8 +19,11 @@ from src.ai.budgets import (GenerationCallTracker,
 from src.ai.client import AIClient
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
-from src.ai.story_exceptions import StoryRewriteFailure
+from src.ai.story_exceptions import StoryGenerationFailure, StoryRewriteFailure
 from src.ai.system_prompts import get_system_prompt
+
+if TYPE_CHECKING:
+    from src.ai.quick_validator import QuickValidationResult
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +97,36 @@ class StoryRewriter:
             return story
 
         return generate_bounded_prose(prompt, generation_tracker.budget, generate)
+
+    @staticmethod
+    def _check_revision(
+        story: str, settings: Optional[Dict[str, Any]], language: str
+    ) -> "QuickValidationResult":
+        from config.prompts._helpers import _collect_available_people
+        from src.ai.quick_validator import quick_validate_story
+
+        return quick_validate_story(
+            story_text=story,
+            character_settings=settings or {},
+            available_people=[
+                person["name"]
+                for person in _collect_available_people(settings or {})
+                if person.get("name")
+            ],
+            language=language,
+        )
+
+    def _call_consistency_repair(
+        self, settings: Optional[Dict[str, Any]], **kwargs: Any
+    ) -> str:
+        """Check the actual edited draft locally before the consistency judge sees it."""
+        story = self._call_prose(**kwargs)
+        result = self._check_revision(story, settings, kwargs["language"])
+        if not result.passed:
+            raise StoryGenerationFailure(
+                "Story revision failed local validation", findings=result.hard_findings
+            )
+        return story
 
     @staticmethod
     def _normalize_story_for_rewrite_comparison(story: str) -> str:
@@ -293,7 +327,11 @@ Please rewrite the specified segment according to the user's request:
                     status_callback=status_callback,
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
-                    story_call=self._call_prose if generation_tracker is not None else None,
+                    story_call=(
+                        partial(self._call_consistency_repair, character_settings)
+                        if generation_tracker is not None
+                        else None
+                    ),
                 )
 
             rewritten_story = apply_professional_risk_guardrail(
@@ -330,20 +368,7 @@ Please rewrite the specified segment according to the user's request:
         if not rewritten_story:
             return rewritten_story
 
-        from config.prompts._helpers import _collect_available_people
-        from src.ai.quick_validator import quick_validate_story
-
-        available_people_names = [
-            person.get("name", "")
-            for person in _collect_available_people(character_settings)
-            if person.get("name")
-        ]
-        result = quick_validate_story(
-            story_text=rewritten_story,
-            character_settings=character_settings,
-            available_people=available_people_names,
-            language=language,
-        )
+        result = self._check_revision(rewritten_story, character_settings, language)
         if result.passed:
             return rewritten_story
 
@@ -384,12 +409,7 @@ Please rewrite the specified segment according to the user's request:
             presence_penalty=0.3,
             thinking=False,
         )
-        retry_result = quick_validate_story(
-            story_text=retry_story,
-            character_settings=character_settings,
-            available_people=available_people_names,
-            language=language,
-        )
+        retry_result = self._check_revision(retry_story, character_settings, language)
         if retry_result.passed:
             return retry_story
 
@@ -504,20 +524,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                 thinking=False,
             )
 
-            from config.prompts._helpers import _collect_available_people
-            from src.ai.quick_validator import quick_validate_story
-
-            available_people_names = [
-                person.get("name", "")
-                for person in _collect_available_people(character_settings)
-                if person.get("name")
-            ]
-            quick_result = quick_validate_story(
-                story_text=regenerated_story,
-                character_settings=character_settings,
-                available_people=available_people_names,
-                language=language,
-            )
+            quick_result = self._check_revision(regenerated_story, character_settings, language)
             if not quick_result.passed:
                 logger.warning(
                     "[StoryRegenerate] Quick validation failed: %s",
@@ -558,12 +565,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                     presence_penalty=0.3,
                     thinking=False,
                 )
-                retry_result = quick_validate_story(
-                    story_text=regenerated_story,
-                    character_settings=character_settings,
-                    available_people=available_people_names,
-                    language=language,
-                )
+                retry_result = self._check_revision(regenerated_story, character_settings, language)
                 if not retry_result.passed:
                     if retry_result.issues == ["unsafe_professional_guarantee"]:
                         regenerated_story = apply_professional_risk_guardrail(
@@ -594,7 +596,11 @@ Please generate a brand new story based on the above context, ensuring logical c
                     status_callback=status_callback,
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
-                    story_call=self._call_prose if generation_tracker is not None else None,
+                    story_call=(
+                        partial(self._call_consistency_repair, character_settings)
+                        if generation_tracker is not None
+                        else None
+                    ),
                 )
 
             regenerated_story = apply_professional_risk_guardrail(regenerated_story, language=language)
