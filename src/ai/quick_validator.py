@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from src.ai.harness.era_validator import validate_era_consistency
 from src.ai.narrative_perspective import without_attributed_speech
+from src.ai.narrative_word_senses import is_ordinary_english_use
 from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_validation import (
     FindingSeverity,
@@ -95,58 +96,6 @@ class QuickValidator:
         "turn",
         "option",
         "storyline",
-    ]
-
-    # Mark only the particular word used in its ordinary narrative sense.
-    # A later "next turn" or "save slot" in the same story is still a finding.
-    _NARRATIVE_USES_EN = re.compile(
-        r"\b(?:"
-        r"(turn)\s+(?:(?:hard\s+)?(?:to\s+(?:the\s+)?)?"
-        r"(?:port|starboard|left|right|north|south|east|west)|back|around|(?:it|them)\s+over)"
-        r"|(?:at\s+the|sharp|wide|gentle)\s+(turn)"
-        r"|(?:by|on|at)\s+the\s+(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
-        r"\s+(?P<bend>turn)"
-        r"|(save)\s+(?:for|lives|(?:a|his|her|their)\s+life|(?:their|our)\s+lives"
-        r"|(?:the\s+)?(?:remaining\s+)?(?:fuel|water|oil|time|money))"
-        r"|(?:sea|eye|water|fuel|oil|ground|noise)\s+(level)"
-        r"|(?:emergency|backup|alarm|warning|electrical|navigation)\s+(system)"
-        r")\b",
-        re.IGNORECASE,
-    )
-    _ROUTE_EN = re.compile(r"\b(?:stairs?|staircase|stairwell|treads?|steps?|road|path|trail)\b", re.I)
-    _BEFORE_TURN_VERB_EN = re.compile(
-        r"\b(?:I|we|you|they|can|could|will|would|must|might|should|[a-z]+n['’]t"
-        r"|(?:have|has|had)\s+to"
-        r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her))\s+$",
-        re.I,
-    )
-    _TURN_LABEL_EN = re.compile(
-        r"(?:-based\b|\s+(?:#?\d|(?:counter|limit|number|order|timer)\b))", re.I
-    )
-    _TURN_PLAY_EN = re.compile(
-        r"\b(?:moves?\s+(?:left|remaining)|remaining\s+moves?"
-        r"|(?:spends?|spent|uses?|used|claims?|claimed|collects?|collected)\s+"
-        r"(?:(?:the|a|your|her|his|their)\s+)?bonus(?:es)?"
-        r"|(?:rolls?|rolled|throw|threw)\s+(?:(?:the|a)\s+)?(?:die|dice)"
-        r"|(?:action|victory|skill)\s+points?)\b",
-        re.I,
-    )
-    _UI_COMMAND_EN = re.compile(
-        r"""\b(?:press|tap|click|select|choose)\s+(?:on\s+)?(?:(?:the|an?)\s+)?["'“‘]?$""",
-        re.I,
-    )
-
-    # 故事中可能出现的合理词汇（避免误判）
-    ALLOWED_CONTEXTS = [
-        # "游戏" 在某些上下文中是合理的
-        "做游戏",
-        "玩游戏",
-        "游戏厅",
-        "游戏机",
-        "电子游戏",
-        "游乐园",
-        "游戏规则",
-        "游戏公司",
     ]
 
     COMMON_CHINESE_SURNAMES = (
@@ -306,12 +255,9 @@ class QuickValidator:
         words = self.FORBIDDEN_WORDS_ZH if language == "zh" else self.FORBIDDEN_WORDS_EN
         # 匹配独立词汇，避免部分匹配
         terms = "|".join(re.escape(w) for w in words)
-        # English exceptions apply at individual positions. Keep the separator
-        # available for the next match, including adjacent words in "save game".
-        if language == "en":
-            pattern = rf"(?<!\w)({terms})(?!\w)"
-        else:
-            pattern = rf"(?:^|[^\w])({terms})(?:[^\w]|$)"
+        # Matches consume no separator, so adjacent commands are checked
+        # independently. Chinese compounds such as 玩游戏 are not standalone.
+        pattern = rf"(?<!\w)({terms})(?!\w)"
         return re.compile(pattern, re.IGNORECASE)
 
     def validate(
@@ -600,50 +546,12 @@ class QuickValidator:
         issues = []
         pattern = self._forbidden_pattern_zh if language == "zh" else self._forbidden_pattern_en
 
-        ordinary_positions: set[int] = set()
-        if language == "en":
-            for phrase in self._NARRATIVE_USES_EN.finditer(text):
-                # "On the third turn" also describes a game. Require a nearby
-                # physical route before allowing that particular occurrence.
-                if phrase.lastgroup == "bend":
-                    start = max(0, phrase.start() - 80)
-                    end = phrase.end() + 80
-                    if not self._ROUTE_EN.search(text, start, end):
-                        continue
-                    # A road in the preceding sentence does not make
-                    # "on the third turn she had two moves left" a bend.
-                    before = re.split(r"[.!?\n]", text[start:phrase.start()])[-1]
-                    after = re.split(r"[.!?\n]", text[phrase.end():end], maxsplit=1)[0]
-                    if self._TURN_PLAY_EN.search(before) or self._TURN_PLAY_EN.search(after):
-                        continue
-                if phrase.lastindex is not None:
-                    ordinary_positions.add(phrase.start(phrase.lastindex))
-
         for occurrence in pattern.finditer(text):
-            start = occurrence.start(1)
             match = occurrence.group(1)
-            ordinary = start in ordinary_positions
-            if language == "en" and match.lower() == "turn":
-                verb = self._BEFORE_TURN_VERB_EN.search(text, max(0, start - 32), start)
-                ordinary = bool(ordinary or verb) and not self._TURN_LABEL_EN.match(
-                    text, occurrence.end(1)
-                )
-            if ordinary and not self._UI_COMMAND_EN.search(text, max(0, start - 32), start):
-                continue
-
-            # 检查是否在允许的上下文中
-            is_allowed = False
-            for allowed in self.ALLOWED_CONTEXTS:
-                if allowed in text and match in allowed:
-                    is_allowed = True
-                    break
-
-            if not is_allowed:
-                if language == "zh":
-                    issues.append(f"检测到违禁词「{match}」，可能打破第四面墙")
-                else:
-                    issues.append(f"Forbidden word '{match}' detected, may break fourth wall")
-
+            if language == "zh":
+                issues.append(f"检测到违禁词「{match}」，可能打破第四面墙")
+            elif not is_ordinary_english_use(text, occurrence):
+                issues.append(f"Forbidden word '{match}' detected, may break fourth wall")
         return issues
 
     def _check_character_names(
