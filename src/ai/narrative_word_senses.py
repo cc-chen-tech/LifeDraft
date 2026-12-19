@@ -448,7 +448,6 @@ _REPORTED_AUXILIARY = _before(
     rf"(?:that[ \t]+)?(?:please[ \t]+)?(?:do(?:n['’]t)?"
     rf"|(?P<subject>{_SUBJECT_PRONOUN})(?:[ \t]+{_LABEL_AUXILIARY}|['’](?:ll|d))?){_GESTURE_ADVERBS}"
 )
-_SPEECH_REPORT = _before(r"said|says?|told[ \t]+(?:me|you|him|her|us|them)")
 _INTERFACE_SOURCE = r"(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
 _INTERFACE_SUBJECT = _before(
     rf"(?:{_INTERFACE_SOURCE}|dialog[ \t]+box|sign|label|button|icon|notice|banner|alert|tooltip)"
@@ -484,8 +483,9 @@ _CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
 _LEVEL_UP_CONTROL = re.compile(
     rf"^(?:[ \t]+|[-‐‑])up[ \t]+(?:{_CONTROL_NOUN}|menu|prompt|screen|bonus|reward)\b", re.I
 )
+_UI_VERB = r"(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)"
 _UI_PREFIX = (
-    r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
+    rf"\b{_UI_VERB}\s+"
     # Prefer a location ("a click on the first turn") over treating
     # "on" as part of the command and "first" as an instruction step.
     r"(?P<on>on\s+)??(?:(?:the|an?)\s+)?"
@@ -569,10 +569,13 @@ _DISPLAY_LOCATION = re.compile(
 # the icon while she tried to save ...", the rescue has its own subject.
 _NEW_SUBJECT = re.compile(
     r"\b(?:while|after|before|as|when|whereas|although|but|then|and|yet)[ \t]+"
-    # A singular actor can take "tries" or "tried". A plural one
-    # can take the bare verb. "And try to ..." has no new subject.
-    rf"(?:{_SUBJECT_PRONOUN}|{_ACTOR}[ \t]+(?:{_MODAL}|[a-z-]+(?:ed|s)|went|had|was|were|did)"
-    rf"|(?:{_TURN_DETERMINER}[ \t]+)?{_PLURAL_ACTOR}[ \t]+{_ACTOR_WORD})\b", re.I
+    # Look for another subject and predicate ("Mara ran", "the men
+    # came"). A modifier or a continuing action ("and hold down" or
+    # "while trying to") does not supply another subject.
+    # Names such as Lily and King also end in -ly or -ing. Restrict
+    # the suffix heuristic to lowercase words, and keep UI verbs intact.
+    rf"(?:{_SUBJECT_PRONOUN}|(?!(?:{_UI_VERB}|{_LABEL_VERB}|{_MODIFIER}|(?-i:[a-z-]+(?:ly|ing)))\b)"
+    rf"{_ACTOR}[ \t]+{_ACTOR_WORD})\b", re.I
 )
 # A mechanical action can give rise to another ("press the switch to
 # turn on the lamp"). This is different from an explicit label or icon.
@@ -609,13 +612,14 @@ _IMPERATIVE_DO = re.compile(r"^do(?:n['’]t)?\b", re.I)
 # Reporting verbs introduce the instruction even without quotes or a
 # colon. Only inspect the words immediately before the suspected command.
 _REPORTED_COMMAND = _before(
-    r"(?:(?:display|print|flash|instruct|suggest|recommend|warn|request|report|prompt|ask)(?:s|ed|ing)?"
-    r"|show(?:s|ed|n|ing)?|read(?:s|ing)?|say(?:s|ing)?|said|told"
-    r"|(?:stat|announc|indicat|advis|writ|urg)(?:es?|ed|ing)|wrote|written"
+    r"(?:(?P<report>(?:instruct|suggest|recommend|warn|request|report|ask)(?:s|ed|ing)?"
+    r"|read(?:s|ing)?|say(?:s|ing)?|said|told"
+    r"|(?:stat|announc|indicat|advis|writ|urg)(?:es?|ed|ing)|wrote|written)"
+    r"|(?:display|print|flash|prompt)(?:s|ed|ing)?|show(?:s|ed|n|ing)?"
     r"|label(?:s|led|ed|ling|ing)?|mark(?:s|ed|ing)?|the[ \t]+words)"
-    r"(?:[ \t]+(?:me|you|him|her|us|them|aloud"
+    r"(?:[ \t]+(?:me|you|him|her|us|them|(?P<explicit>aloud"
     r"|(?:the|an?|this|these|its)[ \t]+(?:[\w-]+[ \t]+){0,3}"
-    r"(?:following|words?|message|text|label|instructions?|command|operator|users?)))?"
+    r"(?:following|words?|message|text|label|instructions?|command|operator|users?))))?"
 )
 # The same hardware can describe a location ("on the panel click ...")
 # or the action itself ("with a button press ...").
@@ -713,6 +717,12 @@ _HAND_ON_MECHANISM = re.compile(
     rf"[ \t]+(?:on|around)[ \t]+{_MECHANISM}\b", re.I
 )
 _POSITION_INTRO = _before(_POSITION_WORD)
+# A device after a complete time phrase can begin a new clause. Limit
+# these extra prepositions to switching, not evidence of a road or bend.
+_TURN_INTERVAL = _before(
+    rf"{_POSITION_WORD}|during|throughout|within|until|since|following|through|for|upon"
+    r"|(?:start|beginning|middle|end|course)[ \t]+of"
+)
 # A consequence can supply its own independent location. A direct object
 # alone ("it left the stairwell") doesn't locate a mark or trace.
 _RESULT_LOCATION = re.compile(
@@ -748,9 +758,10 @@ def _reported_instruction(lead: str) -> bool:
     if not auxiliary:
         return bool(_REPORTED_COMMAND.search(lead) and not _INTERFACE_LOCATION.search(lead))
     intro = lead[:auxiliary.start()]
-    if not _REPORTED_COMMAND.search(intro):
+    speech = _REPORTED_COMMAND.search(intro)
+    if not speech:
         return False
-    if not auxiliary["subject"] or not (speech := _SPEECH_REPORT.search(intro)):
+    if not auxiliary["subject"] or not speech["report"] or speech["explicit"]:
         return True
     # "The man beside the screen" is the speaker, not the screen.
     speaker = intro[:speech.start()]
@@ -1097,7 +1108,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 noun = _BEND_REFERENCE.search(before)
                 if (
                     cost or _TURN_NOUN_END.search(before)
-                    or (noun and _POSITION_INTRO.search(before[:noun.start()]))
+                    or (noun and _TURN_INTERVAL.search(before[:noun.start()]))
                 ):
                     return False
             return not _game_action_in_sentence(before, after)

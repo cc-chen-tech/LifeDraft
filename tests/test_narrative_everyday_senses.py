@@ -1777,3 +1777,82 @@ def test_a_second_actor_is_independent_in_present_and_past_tense(clause):
 def test_a_linked_action_is_not_a_new_subject(clause):
     text = f"She watches him click the icon {clause} to save the child."
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "interval",
+    [
+        "During that same", "During my previous", "Throughout our unusually long",
+        "During their second consecutive", "Within the allotted", "Following his previous",
+        "At the end of that same", "At the beginning of my previous", "Halfway through the extended",
+        "Until her previous", "For that entire extra", "After that same", "Before his previous",
+    ],
+)
+def test_a_modified_turn_interval_does_not_operate_a_device(interval):
+    for suffix in ("the lights on the board flashed", "the radio on the shelf went silent"):
+        text = f"{interval} turn {suffix}."
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "During the night the guards turn on the lights.",
+        "During the storm they turn off the radio.",
+        "At the end of the day the guards turn the lights off.",
+        "Throughout the concert he watched her turn the radio down.",
+        "Following the instructions they each turn on the pump.",
+        "Before leaving she told them to turn the lights off.",
+    ],
+)
+def test_a_time_phrase_does_not_absorb_the_operator_of_a_device(scene):
+    assert quick_validate_story(scene, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "announced", "announces", "wrote", "writes", "stated", "indicated", "reported", "suggested",
+        "recommended", "warned him", "advised her", "told him", "said", "says",
+    ],
+)
+def test_reporting_verb_alone_does_not_determine_the_source_of_an_instruction(report):
+    for clause in ("she would touch the old record player", "that she would touch the old record player"):
+        for person in ("She", "Her father", "Dr. Chen"):
+            text = f"{person} {report} {clause}."
+            assert quick_validate_story(text, language="en").passed, text
+            assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
+        for control in ("The screen", "The prompt", "A warning", "The label"):
+            text = f"{control} {report} {clause}."
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    ["ran", "came", "went", "hurried", "rushed", "stood up", "began", "fell back", "drove away", "rose"],
+)
+def test_an_independent_action_does_not_depend_on_the_verb_ending(predicate):
+    for actor in ("Mara", "the guard", "her younger brother", "the other men", "Dr. Chen"):
+        text = f"She watched him click the icon while {actor} {predicate} to save the child."
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
+
+
+@pytest.mark.parametrize("name", ["Lily", "Billy", "Holly", "Emily", "Kelly", "King", "Sally"])
+def test_a_name_ending_in_ly_or_ing_can_be_an_independent_actor(name):
+    text = f"She watched him click the icon while {name} ran to save the child."
+    assert quick_validate_story(text, language="en").passed
+    assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "next_action",
+    [
+        "press Enter", "click Confirm", "select Yes", "choose Continue", "tap Continue",
+        "touch Confirm", "hit Enter", "push Start", "activate Help",
+    ],
+)
+def test_another_gesture_and_its_object_are_not_a_second_actor(next_action):
+    text = f"She watched him click the icon and {next_action} to save the child."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
