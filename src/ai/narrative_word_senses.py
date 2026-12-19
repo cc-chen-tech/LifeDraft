@@ -63,6 +63,11 @@ _ROUNDING_BEND = _before(
 # of modifiers ("on her very last turn it left the board"). Require a
 # verb or an instruction for that reading of "left" as a direction.
 _DIRECTED_OBJECT = _after(rf"(?P<ambiguous>it[ \t]+left)|(?:it|them)[ \t]+(?:a[ \t]+little[ \t]+)?{_DIRECTION}")
+_SEQUENCE_BEND = _before(r"the[ \t]+(?:next|last|final)")
+_LEAVING_ROUTE = _after(
+    r"it[ \t]+left[ \t]+(?:the|its|a)[ \t]+(?:road|path|trail|bridge|highway|lane|tracks?|rails?)"
+)
+_LEAVING_PLAY_AREA = _after(r"it[ \t]+left[ \t]+(?:the|its|a)[ \t]+(?:board|deck|table)")
 _STEP_WORD = r"(?:first|next|then|finally|now|please)"
 _INSTRUCTION_START = re.compile(
     rf"""(?:^|[.!?,;:…—\n])[ \t]*(?:["'“‘][ \t]*)?(?:{_STEP_WORD}[ \t]+)?\Z""", re.I
@@ -184,7 +189,7 @@ _DIRECTED_VERB = _before(
 
 _LEFT = {
     "turn": _before(
-        r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half"
+        r"at the|in|(?P<rotation>sharp|wide|gentle|left|right|wrong|sudden|quarter|half)"
         rf"|{_TURN_VERB_PHRASE}"
         r"|(?:above|below|around|beyond|past)\s+the"
     ),
@@ -300,6 +305,28 @@ def _game_action_in_sentence(before: str, after: str) -> bool:
     return bool(_GAME_ACTION.search(left) or _GAME_ACTION.search(right))
 
 
+def _directed_turn(before: str, after: str, directed: re.Match[str]) -> bool:
+    cue = _DIRECTED_VERB.search(before)
+    if directed.group("ambiguous") and not (cue or _INSTRUCTION_START.search(before)):
+        # "It left" begins a clause. Preserve independent noun/idiom
+        # evidence ("a sharp turn", "in turn"). A position alone is
+        # insufficient next to an explicit board, deck or table.
+        cue = _LEFT["turn"].search(before)
+        if _LEAVING_ROUTE.match(after):
+            cue = cue or _ROUTE_POSITION.search(before) or _SEQUENCE_BEND.search(before)
+        elif cue and not cue.group("rotation") and _LEAVING_PLAY_AREA.match(after):
+            return False
+        if not cue or _SPENT_TURN.search(before):
+            return False
+    if not cue and (label := _BEND_REFERENCE.search(before)) and _UI_COMMAND.search(before[:label.start()]):
+        return False
+    # Also account for leading modifiers in "First carefully turn".
+    lead = before[:cue.start()] if cue else before
+    if step := _DIRECTION_STEP.search(lead):
+        lead = lead[:step.start()]
+    return not (_UI_COMMAND.search(lead) or _game_action_in_sentence(before, after))
+
+
 def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     """Check one word in a bounded window, giving explicit UI commands priority."""
     word = occurrence.group(1).lower()
@@ -344,19 +371,14 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 and not _UI_COMMAND.search(before[:command.start()])
                 and not _game_action_in_sentence(before, after)
             )
-        if directed := _DIRECTED_OBJECT.match(after):
-            verb = _DIRECTED_VERB.search(before)
-            if directed.group("ambiguous") and not (verb or _INSTRUCTION_START.search(before)):
-                return False
-            # Also account for leading modifiers in "First carefully turn".
-            if not verb and (label := _BEND_REFERENCE.search(before)) and _UI_COMMAND.search(before[:label.start()]):
-                return False
-            lead = before[:verb.start()] if verb else before
-            if step := _DIRECTION_STEP.search(lead):
-                lead = lead[:step.start()]
-            return not (_UI_COMMAND.search(lead) or _game_action_in_sentence(before, after))
+        # Resolve independently identified movement before inspecting
+        # a following clause ("with a quarter-turn it left its socket").
+        if fraction := _FRACTION.search(before):
+            return not _UI_COMMAND.search(before[:fraction.start()])
         if motion := _ROUNDING_BEND.search(before):
             return not _UI_COMMAND.search(before[:motion.start()]) and not _game_action_in_sentence(before, after)
+        if directed := _DIRECTED_OBJECT.match(after):
+            return _directed_turn(before, after, directed)
         route = _ROUTE_COMPLEMENT.match(after)
         if route and (cost := _SPENT_TURN.search(before)):
             # "Used the turn" spends a turn unless the bend has an
@@ -381,8 +403,6 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                     reason.group()[-1] == _DIALOGUE_QUOTES[handoff.group(1)]
                     and not _HANDOFF_GAME.search(reason.group())
                 )
-        if fraction := _FRACTION.search(before):
-            return not _UI_COMMAND.search(before[:fraction.start()])
         if position := _ROUTE_POSITION.search(before):
             # The route might be in adjacent dialogue, but a game action in
             # the same sentence wins even if the previous sentence named stairs.

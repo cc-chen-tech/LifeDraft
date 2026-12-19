@@ -1627,3 +1627,102 @@ def test_named_road_bends_are_not_ordinal_numbers(direction):
     assert not validator._check_forbidden_words(text, "en")
     assert len(validator._check_forbidden_words(f"Press the {direction} turn. {text}", "en")) == 1
     assert len(validator._check_forbidden_words(f"The road curved. On the {direction} turn he rolled a die.", "en")) == 1
+
+
+@pytest.mark.parametrize("part", ["quarter", "half"])
+@pytest.mark.parametrize("separator", ["-", "‐", "‑", " "])
+def test_fractional_rotation_stays_physical_before_a_departure_clause(part, separator):
+    validator = QuickValidator()
+    noun = f"{part}{separator}turn"
+    for text in (f"With a {noun} it left its socket.", f"After a {noun} it left the lock."):
+        assert quick_validate_story(text, language="en").passed
+        for command in (
+            "On her final turn it left the board.",
+            "On every other turn it left the deck.",
+            f"Press {noun} it left the lock.",
+            f"Select the button marked “{text}”",
+        ):
+            for pair in (f"{text} {command}", f"{command} {text}"):
+                assert len(validator._check_forbidden_words(pair, "en")) == 1, pair
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "After a sharp turn it left the road.",
+        "After a left turn it left the bridge.",
+        "With a sudden turn it left them behind.",
+        "After a wrong turn it left the trail.",
+        "After a wide turn it left the harbor.",
+        "Beyond the turn it left the road.",
+        "At the turn it left the road.",
+        "Around the turn it left its track.",
+        "At the first turn it left the path.",
+        "The locomotive rounded the turn it left behind on the next lap.",
+    ],
+)
+def test_a_departure_clause_does_not_erase_independent_evidence_of_motion(text):
+    assert quick_validate_story(text, language="en").passed
+    for prompt in ("On her next turn it left the road.", "During the bonus turn it left the board."):
+        assert len(QuickValidator()._check_forbidden_words(f"{text} {prompt}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "At the turn it left the board.",
+        "On her final turn it left the road.",
+        "On the first turn it left the stairwell.",
+        "After her first turn it left the deck.",
+        "She spent the remaining half turn in the stairwell.",
+        "Click Quarter turn it left the lock.",
+        "Press Half-turn it left the rod.",
+        "Select Sharp turn it left the road.",
+        "Press At the turn it left the road.",
+        "Click The first turn it left the road.",
+        "At the first turn it left the path and she rolled the dice.",
+        "After a sharp turn it left the road and she claimed a bonus.",
+    ],
+)
+def test_departures_do_not_override_ui_or_game_evidence(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She gave the knob a quarter-turn while he rolled the dice.",
+        "She gave the wheel a half-turn while he won the match.",
+        "He rolled a die after a quarter-turn of the wheel.",
+        "The latch needed a half-turn and she had two moves left.",
+        "At the next turn it left the path.",
+        "After the last turn it left the road.",
+        "Beyond the final turn it left its track.",
+    ],
+)
+def test_independent_rotation_and_visible_routes_survive_neighboring_actions(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    for prompt in (
+        "At the next turn it left the board.",
+        "He spent the last turn in the stairwell.",
+        "Press the next turn it left the road.",
+        "Click on the button marked “Quarter-turn”.",
+    ):
+        assert len(validator._check_forbidden_words(f"{text} {prompt}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["In", "At the", "Beyond the", "Around the", "Above the", "Past the", "Below the"],
+)
+def test_a_clause_can_describe_the_result_of_a_turn_as_well_as_departure(prefix):
+    text = f"{prefix} turn it left a mark on the stone."
+    assert quick_validate_story(text, language="en").passed
+    for prompt in (
+        f"Press {prefix} turn it left a mark on the stone.",
+        "On her last turn it left a mark on the board.",
+        "At the turn it left the deck.",
+        "On every other turn it left the table.",
+    ):
+        assert len(QuickValidator()._check_forbidden_words(f"{text} {prompt}", "en")) == 1
