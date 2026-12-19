@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 
 def _before(pattern: str) -> re.Pattern[str]:
@@ -265,9 +266,8 @@ _LABEL_AUXILIARY = rf"(?:{_MODAL}|do|does|did|(?:do|does|did)n['’]t)"
 _LABEL_INFINITIVE = r"(?:be[ \t]+able|have|has|had|tr(?:y|ied|ies)|want(?:s|ed)?|need(?:s|ed)?)[ \t]+to"
 _LABEL_TAIL = rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
 _LABEL_CLAUSE = (
-    rf"(?:(?P<predicate>{_LABEL_AUXILIARY}{_LABEL_TAIL}|{_LABEL_INFINITIVE})"
-    rf"|(?:{_LABEL_SUBJECT}[ \t]+{_LABEL_AUXILIARY}|{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT}"
-    rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|{_LABEL_SUBJECT}[ \t]+{_LABEL_INFINITIVE})"
+    rf"(?:(?:(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_AUXILIARY}|{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT}"
+    rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_INFINITIVE})"
 )
 _UI_COMMAND = re.compile(
     r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
@@ -284,16 +284,15 @@ _UI_COMMAND = re.compile(
     rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?$",
     re.I,
 )
-# An article can introduce an arbitrary description, even a participle
-# ("a satisfying click"). Require a grammatical role for the noun: either
-# a physical circumstance or the subject of the following predicate.
 _IMPERATIVE_DO = re.compile(r"^do(?:n['’]t)?\b", re.I)
+# A determiner can govern the gesture no matter what introduces the noun
+# phrase ("despite a push", "at the sound of a click", "one push can").
+# Don't borrow a determiner across a clause, instruction or UI location.
 _GESTURE_BOUNDARY = (
     rf"(?:{_NOUN_BOUNDARY}|{_LABEL_AUXILIARY}|prompt|warning|menu|screen|panel|dialog|button|control"
-    r"|link|icon|instructions?|read|reads|said|says?|players?|users?)"
+    r"|link|icon|app|page|window|toolbar|bar|interface|instructions?|reads?|said|says?|players?|users?)"
 )
 _GESTURE_NOUN = _before(
-    r"(?:(?P<adjunct>with|after|before|at|by|following|upon|without|from|heard|felt)[ \t]+)?"
     rf"(?:{_TURN_DETERMINER}|one|its|[a-z-]+['’]s)"
     rf"(?:,?[ \t]+(?:and[ \t]+)?(?:all[ \t]+but|(?!{_GESTURE_BOUNDARY}\b)[a-z][a-z-]*(?:['’]s)?))*"
 )
@@ -341,7 +340,7 @@ _GAME_ACTION = re.compile(
 )
 
 
-def _is_ui_command(before: str, end: int | None = None) -> bool:
+def _is_ui_command(before: str, end: Optional[int] = None) -> bool:
     if not (command := _UI_COMMAND.search(before, 0, end if end is not None else len(before))):
         return False
     # A local check can stop before "she could" in "with a click she could
@@ -353,9 +352,7 @@ def _is_ui_command(before: str, end: int | None = None) -> bool:
         return True
     if _IMPERATIVE_DO.match(clause) or any(command[key] for key in ("on", "target", "quoted", "step")):
         return True
-    noun = _GESTURE_NOUN.search(before[:command.start()])
-    # "With a tiny click she could ..." and "One push can ...".
-    return not (noun and (noun["adjunct"] or command["predicate"]))
+    return not _GESTURE_NOUN.search(before[:command.start()])
 
 
 def _game_action_in_sentence(before: str, after: str) -> bool:

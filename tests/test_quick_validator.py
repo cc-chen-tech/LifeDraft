@@ -1974,3 +1974,53 @@ def test_control_evidence_outranks_an_apparent_noun_phrase(noun):
         "Tap First save the child.",
     ):
         assert len(validator._check_forbidden_words(f"{noun} {label}", "en")) == 1, label
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Despite a firm push", "At the sound of a click", "In spite of a powerful push",
+        "Only with a gentle touch", "Notwithstanding a hefty push",
+        "Following the sound of an unexpected click", "Thanks to one insistent tap",
+        "For want of a firm push", "Until the final click", "Between the whir and a barely audible click",
+        "When the lock gave a soft click", "Once she heard a tiny click",
+        "The moment the lock gave a click", "As soon as the latch made a clear click",
+        "After a rattle and a soft tap", "Even after a scrape and a heavy push",
+        "Only when she felt the second tap", "When the latch snapped shut with an audible click",
+        "With no more than a feather-light touch", "On hearing the telltale click",
+        "But for a gentle push", "Beyond the faint click", "Until she registered a distinct click",
+        "As the dial made its last click", "Once the latch gave its customary click",
+    ],
+)
+def test_a_sound_or_gesture_noun_survives_different_governing_phrases(lead):
+    validator = QuickValidator()
+    for predicate in (
+        "she could not turn the key.", "she could turn the key.", "he could restart the engine.",
+        "they could turn it left.", "he could save it from the fire.", "they could load the cart.",
+    ):
+        text = f"{lead} {predicate}"
+        assert not validator._check_forbidden_words(text, "en"), text
+        for command in ("Tap", "Click", "Press", "Choose the icon marked"):
+            label = f"{command} {predicate}"
+            assert len(validator._check_forbidden_words(f"{label} {text}", "en")) == 1
+            assert len(validator._check_forbidden_words(f"{text} {label}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "On the next page", "In the mobile app", "In the settings window", "From the toolbar",
+        "On the title screen", "On the top bar", "In the confirmation dialog", "At the menu",
+        "On the panel", "In the user interface", "After the warning", "When the message says",
+        "The label reads", "The sign said", "The instructions say", "The user can",
+        "Select the message and", "Open the app then", "When the screen says",
+        "Ask the user to", "The instructions tell you to", "After the prompt",
+    ],
+)
+def test_control_context_before_a_gesture_verb_cannot_supply_a_noun(lead):
+    validator = QuickValidator()
+    for verb in ("Click", "Press", "Tap"):
+        for label in ("She could turn the key.", "Can we save it from the fire?", "He could restart the engine."):
+            text = f"{lead} {verb} {label}"
+            issues = validator._check_forbidden_words(text, "en")
+            assert any(word in issue.lower() for issue in issues for word in ("'turn'", "'save'", "'restart'")), text
