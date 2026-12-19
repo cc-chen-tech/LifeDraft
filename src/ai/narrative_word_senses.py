@@ -406,6 +406,14 @@ _LABEL_CLAUSE = (
     rf"|(?P<inverted>{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT})"
     rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_INFINITIVE})"
 )
+# An unquoted label can include an action before the object that
+# establishes its ordinary meaning ("Click Keep the Camera Level").
+# Match a governing verb, not arbitrary words after a physical gesture.
+_LABEL_ACTION = (
+    r"(?:use|keep|hold|watch|play|start|find|show|view|open|close|read|check|inspect|examine"
+    r"|adjust|measure|test|repair|fix|operate|install|activate|raise|lower|move|pick[ \t]+up|look[ \t]+at)"
+    rf"(?:[ \t]+(?:{_TOOL_OWNER}|an|this|that))?"
+)
 _CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
 # "Hold the level up" describes motion. "Hold the level-up button"
 # names a control even when the hyphen is missing.
@@ -425,7 +433,7 @@ _UI_COMMAND = re.compile(
     # an open quote already belong to the quoted text.
     rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}"
     r"""(?P<quoted>"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?"""
-    rf"(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?$",
+    rf"(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?$",
     re.I,
 )
 # A bare object of the gesture ("push of the button") must end before
@@ -804,13 +812,14 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             intro = motion or _POSITION_INTRO.search(before[:position.start()]) or position
             if _is_ui_command(before, intro.start()) or _TURN_COMMAND.search(before[:position.start()]):
                 return False
-            left, right = _sentence_sides(before, after)
-            if _TABLETOP_ACTION.search(left) or _TABLETOP_ACTION.search(right):
-                return False
-            # A local route is independent of an earlier game. Scenery
-            # alone from a previous sentence must not override a move.
-            if _TABLETOP_ACTION.search(before) and not (_ROUTE.search(left) or _ROUTE.search(right)):
-                return False
+            # A chess game can take place at a bend. Only an ambiguous
+            # reference needs the nearby action to disambiguate it.
+            if not route:
+                left, right = _sentence_sides(before, after)
+                if _TABLETOP_ACTION.search(left) or _TABLETOP_ACTION.search(right):
+                    return False
+                if _TABLETOP_ACTION.search(before) and not (_ROUTE.search(left) or _ROUTE.search(right)):
+                    return False
         if not cost and (position or motion) and _earlier_motion(text, start, before, after, position):
             return True
         if position:

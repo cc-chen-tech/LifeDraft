@@ -200,3 +200,81 @@ def test_modifier_or_use_verb_in_a_label_does_not_hide_a_command(prefix, label):
 )
 def test_use_can_still_govern_a_game_turn(text):
     assert QuickValidator()._check_forbidden_words(text, "en")
+
+
+@pytest.mark.parametrize("prefix", ["Click ", "Select ", "Tap the button marked ", "Press Next "])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Use the Bubble in the Level",
+        "Inspect the Bubble Inside His Level",
+        "Keep the Camera Level",
+        "Hold Your Camera Level",
+        "Keep Your Head Level",
+        "Use the System of Gears",
+        "Check the Power System",
+        "Repair the Pumping System",
+        "Measure the Load on the Beam",
+        "Watch the Soccer Game",
+        "Play a Game of Tennis",
+        "Find the Cricket Player",
+        "Start the Chess Game",
+        "You Can Use the System of Gears",
+        "Can You Keep the Camera Level",
+    ],
+)
+def test_unquoted_control_includes_the_action_before_a_physical_object(prefix, label):
+    assert len(QuickValidator()._check_forbidden_words(prefix + label + ".", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Use the bubble in the level.",
+        "She planned to use the system of gears.",
+        "With a click she could keep the camera level.",
+        "After a click he could check the power system.",
+        "Press the lever to keep the camera level.",
+        "He heard a click from the power system.",
+        "With a soft tap he could use the system of gears.",
+        "Click the button marked Continue. Keep the camera level.",
+        "She read the label “Click Here” and checked the power system.",
+        "They played a game of tennis.",
+        "A tap on the shoulder reminded her to keep her head level.",
+    ],
+)
+def test_the_same_actions_in_prose_are_not_interface_commands(text):
+    assert quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize("place", ["stairs", "staircase", "path", "road", "trail"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "At the first turn of the {place}, she saw two men playing chess.",
+        "At the second turn of the {place}, he saw a child moving a pawn.",
+        "Playing a card, he pointed to the first turn in the {place}.",
+        "Two men played chess at the third turn of the {place}.",
+    ],
+)
+def test_explicit_bend_and_independent_tabletop_action(place, text):
+    scene = text.format(place=place)
+    assert quick_validate_story(scene, language="en").passed
+    for control in ("End the turn.", "Click At the First Turn of the Stairs."):
+        assert len(QuickValidator()._check_forbidden_words(scene + " " + control, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He moved a pawn on the first turn.",
+        "She played chess. On the first turn she moved a pawn.",
+        "Skip the first turn of the stairs.",
+        "He spent the second turn of the road playing chess.",
+        "They climbed the stairs. He played a card on the first turn.",
+        "He moved a pawn at the second turn of the road and rolled the dice.",
+        "They played chess. Click At the First Turn of the Stairs.",
+    ],
+)
+def test_bends_cannot_negate_turn_costs_controls_or_gameplay(text):
+    assert QuickValidator()._check_forbidden_words(text, "en")
