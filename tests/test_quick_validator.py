@@ -1804,3 +1804,94 @@ def test_a_step_is_part_of_a_ui_label_across_word_senses(ordinary, step):
         assert len(validator._check_forbidden_words(command, "en")) == 1, command
         assert len(validator._check_forbidden_words(f"{prose} {command}", "en")) == 1
         assert len(validator._check_forbidden_words(f"{command} {prose}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "You can", "Can we", "She could still", "Could they ever", "He will", "Will he",
+        "We should be able to", "Could she possibly", "They must", "You must not",
+        "You’ll not", "You'll never", "They'd still", "You can't", "Can’t we",
+        "Should we not", "Would she be able to", "Can anyone", "One person could actually",
+        "A person with a brush might", "Do not", "Don't", "You have to", "We need to",
+        "She wants to", "You should try to", "You may still be able to", "He tried to",
+    ],
+)
+def test_an_unquoted_rescue_label_includes_its_governing_clause(lead):
+    validator = QuickValidator()
+    for action in ("save it with soap", "save it from the fire", "save your breath", "save him from drowning"):
+        sentence = f"{lead} {action}."
+        assert not validator._check_forbidden_words(sentence, "en"), sentence
+        for command in ("Press", "Click", "Select the button marked", "Choose the blue button labeled", "Tap First"):
+            label = f"{command} {sentence}"
+            assert len(validator._check_forbidden_words(label, "en")) == 1, label
+            assert len(validator._check_forbidden_words(f"{sentence} {label}", "en")) == 1
+            assert len(validator._check_forbidden_words(f"{label} {sentence}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "verb",
+    [
+        "save your breath", "save the child", "save the dome", "load the cart",
+        "restart the engine", "turn it to the right", "turn the key", "lift the load",
+        "use the turn in the road as cover", "miss your turn in the road",
+    ],
+)
+def test_subject_and_auxiliary_label_detection_is_shared_and_sentence_local(verb):
+    validator = QuickValidator()
+    for clause in ("You can", "Can we", "Could she still", "They might", "You should be able to"):
+        physical = f"{clause} {verb}."
+        assert not validator._check_forbidden_words(f"Press the latch. {physical}", "en"), physical
+        for start in ("Click", "Select the icon labeled", "Tap on the button marked First"):
+            command = f"{start} {physical}"
+            assert len(validator._check_forbidden_words(command, "en")) == 1, command
+            assert not validator._check_forbidden_words(f"{start} “Start”. {physical}", "en")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The lock gave a click. You can save it with soap.",
+        "With a click she could turn the key.",
+        "After a click he could save it from the fire.",
+        "Press the handle to turn the lock.",
+        "Press the latch and you can save it with soap.",
+        "Tap the rail, then you can save it with soap.",
+        "He heard a click and wondered, “Can we save it with soap?”",
+        "He tried to press her to save the child.",
+        "He tried to press you to save the child.",
+        "Press the valve first. Can we save it from the fire?",
+        "Press the button marked “Start”. You can save your breath.",
+    ],
+)
+def test_ui_clause_matching_does_not_consume_a_physical_gesture_or_a_click_sound(text):
+    assert not QuickValidator()._check_forbidden_words(text, "en")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "With a soft click she could turn the key.",
+        "After the last click she could save it with soap.",
+        "A faint click could save the child.",
+        "One tap can restart the engine.",
+        "One push can save a life.",
+        "With one touch she could save the child.",
+        "With a single push he could turn the key.",
+        "With a deliberate metallic click she could turn it left.",
+        "She heard a click before she tried to turn the key.",
+        "A single touch might save the child.",
+        "With a quick tap they could restart the engine.",
+    ],
+)
+def test_a_sound_or_gesture_can_precede_a_modal_without_becoming_a_button(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    for command in (
+        "The sign read Click You can save it with soap.",
+        "Select the icon marked Only you can save it from the fire.",
+        "Tap the button labeled She can save her strength.",
+        "Press the button marked “You can save your breath”.",
+        "Choose the button marked Could you save it with soap?",
+    ):
+        assert len(validator._check_forbidden_words(f"{text} {command}", "en")) == 1, command
