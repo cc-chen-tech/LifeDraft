@@ -4,18 +4,18 @@ import json
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from config.feature_flags import get_feature
 from src.ai.budgets import (
     GenerationBudgetError,
     GenerationCallTracker,
-    GenerationOperation,
-    NarrativeBudget,
     NarrativeKind,
+    format_length_guard,
     format_length_requirement,
-    resolve_narrative_budget,
+    length_correction,
+    resolve_scene_budget,
 )
 from src.ai.generator import EventGenerator
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
+from src.ai.prose_length import StoryTooLongError, check_prose_limit, generate_bounded_prose
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
@@ -33,6 +33,39 @@ class StoryService:
     def __init__(self, ai_generator: EventGenerator, language: str = "zh"):
         self.ai_generator = ai_generator
         self.language = language
+
+    def _choice_tracker(self) -> GenerationCallTracker:
+        quality = getattr(self.ai_generator, "quality_level", None) or "expert"
+        return GenerationCallTracker(
+            resolve_scene_budget(NarrativeKind.CONTINUATION, quality, self.language)
+        )
+
+    def _continuation_draft(
+        self,
+        prompt: str,
+        sys_prompt: str,
+        tracker: GenerationCallTracker,
+        temperature: float,
+        status_callback: Optional[Callable[[str], None]],
+    ) -> str:
+        def generate(request: str) -> str:
+            text = self.ai_generator.generate_completion(
+                prompt=request,
+                system_prompt=sys_prompt,
+                thinking=False,
+                temperature=temperature,
+                max_tokens=tracker.budget.max_output_tokens,
+                stream_callback=None,
+                retry_count=1,
+                language=self.language,
+                request_timeout=tracker.cap_timeout(STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS),
+                generation_tracker=tracker,
+            )
+            return normalize_generated_story(text, language=self.language)
+
+        return generate_bounded_prose(
+            prompt, tracker.budget, generate, status_callback=status_callback
+        )
 
     def generate_story_continuation(
         self,
@@ -73,55 +106,22 @@ class StoryService:
         from config.prompts import get_result_generation_prompt
 
         try:
-            narrative_budget = None
-            generation_tracker = None
-            length_requirement = None
-            if get_feature("unified_narrative_budgets"):
-                quality_level = str(
-                    getattr(self.ai_generator, "quality_level", None) or "expert"
-                )
-                narrative_budget = resolve_narrative_budget(
-                    NarrativeKind.CONTINUATION,
-                    GenerationOperation.GENERATE,
-                    quality_level,
-                    self.language,
-                )
-                generation_tracker = GenerationCallTracker(narrative_budget)
-                length_requirement = format_length_requirement(narrative_budget)
-
+            generation_tracker = self._choice_tracker()
+            budget = generation_tracker.budget
+            length_requirement = f"{format_length_requirement(budget)}. {format_length_guard(budget)}"
             prompt = get_result_generation_prompt(
                 event_description=event_description,
                 chosen_option=sanitized_chosen_option,
                 effects=effects,
                 language=self.language,
-                character_settings=character_settings or {},  # type: ignore[arg-type]
+                character_settings=character_settings or {},
                 is_custom=is_custom,
                 length_requirement=length_requirement,
             )
 
             sys_prompt = get_system_prompt("story_continuation", self.language)
-            # Keep the output allowance for the visible story on every attempt.
-            continuation = self.ai_generator.generate_completion(
-                prompt=prompt,
-                system_prompt=sys_prompt,
-                thinking=False,
-                temperature=0.8,
-                max_tokens=(
-                    narrative_budget.max_output_tokens
-                    if narrative_budget is not None
-                    else 4096
-                ),
-                stream_callback=stream_callback,
-                retry_count=1,
-                language=self.language,
-                request_timeout=(
-                    generation_tracker.cap_timeout(
-                        STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS
-                    )
-                    if generation_tracker is not None
-                    else STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS
-                ),
-                generation_tracker=generation_tracker,
+            continuation = self._continuation_draft(
+                prompt, sys_prompt, generation_tracker, 0.8, status_callback
             )
             logger.debug(f"Generated story continuation: {len(continuation)} chars")
 
@@ -131,9 +131,7 @@ class StoryService:
                 player_name=str((player_state or {}).get("player_name") or "").strip(),
                 original_prompt=prompt,
                 sys_prompt=sys_prompt,
-                stream_callback=stream_callback,
                 status_callback=status_callback,
-                narrative_budget=narrative_budget,
                 generation_tracker=generation_tracker,
             )
 
@@ -145,13 +143,15 @@ class StoryService:
                     character_settings=character_settings or {},
                     original_prompt=prompt,
                     sys_prompt=sys_prompt,
-                    stream_callback=stream_callback,
                     status_callback=status_callback,
-                    narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
                 )
 
-            return normalize_generated_story(continuation, language=self.language)
+            continuation = normalize_generated_story(continuation, language=self.language)
+            check_prose_limit(continuation, budget)
+            if stream_callback and continuation:
+                stream_callback(continuation)
+            return continuation
 
         except StoryContinuationFailure:
             raise
@@ -173,10 +173,8 @@ class StoryService:
         player_name: str,
         original_prompt: str,
         sys_prompt: str,
-        stream_callback: Optional[Callable[[str], None]] = None,
+        generation_tracker: GenerationCallTracker,
         status_callback: Optional[Callable[[str], None]] = None,
-        narrative_budget: Optional[NarrativeBudget] = None,
-        generation_tracker: Optional[GenerationCallTracker] = None,
     ) -> str:
         """Fast local validation for post-choice story continuations."""
         if not continuation:
@@ -225,27 +223,8 @@ class StoryService:
             )
 
         try:
-            retry_continuation = self.ai_generator.generate_completion(
-                prompt=retry_prompt,
-                system_prompt=sys_prompt,
-                thinking=False,
-                temperature=0.65,
-                max_tokens=(
-                    narrative_budget.max_output_tokens
-                    if narrative_budget is not None
-                    else 4096
-                ),
-                stream_callback=stream_callback,
-                retry_count=1,
-                language=self.language,
-                request_timeout=(
-                    generation_tracker.cap_timeout(
-                        STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS
-                    )
-                    if generation_tracker is not None
-                    else STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS
-                ),
-                generation_tracker=generation_tracker,
+            retry_continuation = self._continuation_draft(
+                retry_prompt, sys_prompt, generation_tracker, 0.65, status_callback
             )
         except GenerationBudgetError as exc:
             logger.warning(
@@ -341,10 +320,8 @@ class StoryService:
         character_settings: Dict[str, Any],
         original_prompt: str,
         sys_prompt: str,
-        stream_callback: Optional[Callable[[str], None]] = None,
+        generation_tracker: GenerationCallTracker,
         status_callback: Optional[Callable[[str], None]] = None,
-        narrative_budget: Optional[NarrativeBudget] = None,
-        generation_tracker: Optional[GenerationCallTracker] = None,
     ) -> str:
         """
         Validate story continuation consistency and retry if CRITICAL issues found.
@@ -355,7 +332,7 @@ class StoryService:
             character_settings: Character settings
             original_prompt: Original generation prompt
             sys_prompt: System prompt
-            stream_callback: Optional streaming callback for retry
+            generation_tracker: Shared request budget
             status_callback: Optional status callback
 
         Returns:
@@ -403,11 +380,7 @@ class StoryService:
                 character_settings=character_settings,
                 language=self.language,
                 generation_tracker=generation_tracker,
-                max_output_tokens=(
-                    narrative_budget.max_output_tokens
-                    if narrative_budget is not None
-                    else 4096
-                ),
+                max_output_tokens=generation_tracker.budget.max_output_tokens,
             )
 
             if validation.passed:
@@ -434,27 +407,8 @@ class StoryService:
             # 重试时注入修正指令
             retry_prompt = original_prompt + validation.fix_instructions
 
-            retry_continuation = self.ai_generator.generate_completion(
-                prompt=retry_prompt,
-                system_prompt=sys_prompt,
-                thinking=False,
-                temperature=0.7,  # 降低温度确保更保守
-                max_tokens=(
-                    narrative_budget.max_output_tokens
-                    if narrative_budget is not None
-                    else 4096
-                ),
-                stream_callback=stream_callback,
-                retry_count=1,
-                language=self.language,
-                request_timeout=(
-                    generation_tracker.cap_timeout(
-                        STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS
-                    )
-                    if generation_tracker is not None
-                    else STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS
-                ),
-                generation_tracker=generation_tracker,
+            retry_continuation = self._continuation_draft(
+                retry_prompt, sys_prompt, generation_tracker, 0.7, status_callback
             )
 
             if retry_continuation:
@@ -465,6 +419,8 @@ class StoryService:
 
             return continuation
 
+        except StoryTooLongError:
+            raise
         except (ImportError, ValueError, TypeError, KeyError) as e:
             logger.warning(f"[StoryContinuation] Validation/retry failed: {e}")
             return continuation
@@ -673,22 +629,9 @@ class StoryService:
 
         current_state = current_state or {}
 
-        narrative_budget = None
-        generation_tracker = None
-        length_requirement = None
-        if get_feature("unified_narrative_budgets"):
-            quality_level = str(
-                getattr(self.ai_generator, "quality_level", None) or "expert"
-            )
-            narrative_budget = resolve_narrative_budget(
-                NarrativeKind.CONTINUATION,
-                GenerationOperation.GENERATE,
-                quality_level,
-                self.language,
-            )
-            generation_tracker = GenerationCallTracker(narrative_budget)
-            length_requirement = format_length_requirement(narrative_budget)
-
+        generation_tracker = self._choice_tracker()
+        budget = generation_tracker.budget
+        length_requirement = f"{format_length_requirement(budget)}. {format_length_guard(budget)}"
         system_prompt = get_custom_choice_result_prompt(
             character_settings=character_settings or {},
             current_state=current_state,
@@ -709,7 +652,11 @@ class StoryService:
             try:
                 prompt = user_prompt
                 if attempt > 0 and last_error:
-                    prompt += f"\n\n【上次生成失败，原因：{last_error}。请避免同样的问题，确保输出有效的JSON格式。】"
+                    prompt += (
+                        f"\n\n【上次生成失败，原因：{last_error}。请修正并返回完整的JSON。】"
+                        if self.language == "zh"
+                        else f"\n\nPrevious attempt failed. {last_error} Return corrected, complete JSON."
+                    )
 
                 result = self.ai_generator.generate_completion_json(
                     prompt=prompt,
@@ -717,14 +664,17 @@ class StoryService:
                     language=self.language,
                     thinking=False,
                     temperature=0.8,
-                    max_tokens=(
-                        narrative_budget.max_output_tokens
-                        if narrative_budget is not None
-                        else 4096
-                    ),
+                    max_tokens=budget.max_output_tokens,
                     generation_tracker=generation_tracker,
+                    request_timeout=generation_tracker.cap_timeout(
+                        STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS
+                    ),
                 )
                 if result:
+                    correction = length_correction(str(result.get("story_continuation") or ""), budget)
+                    if correction:
+                        last_error = f"story_too_long. {correction}"
+                        continue
                     validation_error = self._validate_custom_choice_result_story(
                         result,
                         character_settings or {},

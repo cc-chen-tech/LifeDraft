@@ -84,9 +84,11 @@ def _daily(gen, language, chunks, *, quality="expert", legacy_entry=False):
 )
 def test_only_in_range_story_reaches_options_and_stream(language, long_draft, exact, legacy_entry):
     chunks = []
-    with provider(
-        (long_draft, "stop"), (exact, "stop"), (json.dumps(_OPTIONS), "stop")
-    ) as (gen, requests, _):
+    with provider((long_draft, "stop"), (exact, "stop"), (json.dumps(_OPTIONS), "stop")) as (
+        gen,
+        requests,
+        _,
+    ):
         event = _daily(gen, language, chunks, legacy_entry=legacy_entry)
     assert event.event_description == exact
     assert chunks == [exact]
@@ -127,7 +129,9 @@ def test_double_cut_and_length_repair_share_the_same_prose_budget():
 def test_no_over_limit_fallback_when_fast_prose_allowance_is_gone():
     chunks = []
     with provider(("Rain fell. " * 226, "stop"), ("Too long. " * 226, "stop")) as (
-        gen, requests, events,
+        gen,
+        requests,
+        events,
     ):
         with pytest.raises(StoryGenerationFailure) as failure:
             _daily(gen, "en", chunks, quality="fast")
@@ -137,9 +141,7 @@ def test_no_over_limit_fallback_when_fast_prose_allowance_is_gone():
 
 
 def test_scheduled_daily_event_retries_overlong_prose_before_publishing_choices():
-    state = PlayerState(
-        player_name="Mara", timeline=_TIMELINE.copy(), timeline_version=2, age=25
-    )
+    state = PlayerState(player_name="Mara", timeline=_TIMELINE.copy(), timeline_version=2, age=25)
     chunks = []
     exact = "Mara checked the seal. " * 200 + "The bolt held."
     responses = [
@@ -160,3 +162,203 @@ def test_scheduled_daily_event_retries_overlong_prose_before_publishing_choices(
     assert len(requests) == 2
     assert "500-900 words" in requests[0][0]["messages"][-1]["content"]
     assert "902" in requests[1][0]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "unified,language,limit",
+    [(False, "en", 800), (False, "zh", 800), (True, "en", 450), (True, "zh", 700)],
+)
+@pytest.mark.parametrize("custom", [False, True])
+def test_choice_length_is_measured_on_prose_alone_and_uses_the_revised_result(
+    unified, language, limit, custom
+):
+    from src.game.story_service import StoryService
+
+    set_feature("unified_narrative_budgets", unified)
+    story = ("林岚说话。" if language == "zh" else "Mara watched the rain fall. ") * (limit // 5)
+    story = story.rstrip()
+    oversized = ("雨" if language == "zh" else "Rain. ") + story
+    chunks = []
+    if custom:
+        invalid = {"story_continuation": oversized, "effects": {"mood": -1}}
+        fixed = {"story_continuation": story, "effects": {"mood": 1}}
+        replies = (json.dumps(invalid), json.dumps(fixed))
+    else:
+        replies = (oversized, story)
+    with provider(*[(reply, "stop") for reply in replies]) as (gen, requests, _):
+        service = StoryService(gen, language=language)
+        if custom:
+            result = service.generate_custom_choice_result("Rain.", "Wait.", {})
+            assert result == fixed
+        else:
+            result = service.generate_story_continuation(
+                "Rain.", "Wait.", {}, stream_callback=chunks.append
+            )
+            assert chunks == [result] == [story]
+    assert len(requests) == 2
+    assert str(limit + 1) in requests[1][0]["messages"][-1]["content"]
+    assert all(timeout <= 120 for _, timeout in requests)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_fast_choice_exhausts_the_original_call_allowance_without_publishing(custom):
+    from src.ai.story_exceptions import StoryContinuationFailure
+    from src.game.story_service import StoryService
+
+    draft = "The rain continued. " * 267
+    if custom:
+        draft = json.dumps({"story_continuation": draft, "effects": {"mood": -1}})
+    chunks = []
+    with provider((draft, "stop"), (draft, "stop")) as (gen, requests, _):
+        gen.quality_level = "fast"
+        service = StoryService(gen, language="en")
+        with pytest.raises(StoryContinuationFailure, match="story_too_long"):
+            if custom:
+                service.generate_custom_choice_result("Rain.", "Wait.", {})
+            else:
+                service.generate_story_continuation(
+                    "Rain.", "Wait.", {}, stream_callback=chunks.append
+                )
+    assert not chunks
+    assert len(requests) == 2
+    assert all(timeout <= 60 for _, timeout in requests)
+
+
+@pytest.mark.parametrize("retry", ["quick", "consistency"])
+def test_choice_repair_is_checked_again_before_it_can_be_streamed(monkeypatch, retry):
+    from src.ai.consistency_validator import (
+        ConsistencyIssue,
+        ConsistencyValidator,
+        ValidationResult,
+    )
+    from src.game.story_service import StoryService
+
+    first = "Click the Save button." if retry == "quick" else "Mara left the lamp dark."
+    if retry == "consistency":
+        monkeypatch.setattr(
+            ConsistencyValidator,
+            "validate_story",
+            lambda *_a, **_kw: ValidationResult(
+                passed=False,
+                issues=[ConsistencyIssue("causal", "CRITICAL", "Unlit lamp", "Light it")],
+                fix_instructions="Light the lamp.",
+            ),
+        )
+    chunks = []
+    final = "Mara lit the lamp."
+    with provider((first, "stop"), ("The lamp was lit. " * 201, "stop"), (final, "stop")) as (
+        gen,
+        requests,
+        _,
+    ):
+        result = StoryService(gen, language="en").generate_story_continuation(
+            "Dark.",
+            "Light it.",
+            {},
+            stream_callback=chunks.append,
+            player_state={"week": 3} if retry == "consistency" else None,
+        )
+    assert chunks == [result] == [final]
+    assert len(requests) == 3
+    assert "804" in requests[2][0]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_regenerated_daily_story_cannot_exceed_the_same_ceiling(retry):
+    story = "At night the lamp still burned."
+    chunks = []
+    parts = [("Click the Save button.", "stop")] if retry else []
+    with provider(*parts, ("Rain fell. " * 451, "stop"), (story, "stop")) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert chunks == [result] == [story]
+    assert len(requests) == len(parts) + 2
+    assert "902" in requests[-1][0]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("changes_preview", [False, True])
+def test_opening_repair_preserves_the_live_intro_and_never_appends_a_second_draft(changes_preview):
+    from src.game.character_creation import CharacterCreator
+
+    chunks = []
+    intro = "The rain stopped."
+    final = ("The night fell." if changes_preview else intro) + " Mara went inside."
+
+    class Streaming:
+        quality_level = "expert"
+
+        def generate_completion(self, *, prompt, stream_callback, generation_tracker, **kwargs):
+            if generation_tracker.consume("prose") == 1:
+                stream_callback("The rain")
+                stream_callback(" stopped.")
+                assert "".join(chunks) == intro
+                tail = " She waited." * 200
+                stream_callback(tail)
+                return intro + tail
+            assert "403" in prompt and intro in prompt
+            stream_callback(final)
+            return final
+
+    def create():
+        return CharacterCreator(Streaming(), language="en").generate_opening_story(
+            {}, "Mara", "See the sky", stream_callback=chunks.append
+        )
+
+    if changes_preview:
+        with pytest.raises(ValueError, match="preview"):
+            create()
+        assert "".join(chunks) == intro
+    else:
+        assert create() == "".join(chunks) == final
+
+
+def test_quality_enum_does_not_fall_back_to_expert_limits():
+    from src.ai.generator import EventGenerator
+    from src.ai.harness.quality_level import QualityLevel
+
+    gen = EventGenerator(api_key="test-only", quality_level=QualityLevel.FAST)
+    assert gen.quality_level == gen.rewriter.quality_level == "fast"
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_daily_segment_rewrite_is_bounded_before_options_or_commit(success):
+    from src.ai.story_exceptions import StoryRewriteFailure
+    from src.game.daily_event_revision import rewrite_daily_event_atomically
+    from tests.test_daily_event_revision import FakeLoop
+
+    loop = FakeLoop()
+    original = "Mara waited. " * 420 + "The clock struck."
+    loop.current_event.event_description = original
+    loop.player_state.current_event_data = loop.current_event.model_dump()
+    previous = loop.current_event.model_dump()
+    too_long = original.replace("The clock struck.", "Rain fell. " * 31)
+    fixed = original.replace("The clock struck.", "The rain stopped.")
+    replies = [(too_long, "stop"), (fixed if success else too_long, "stop")]
+    if success:
+        replies.append((json.dumps(_OPTIONS), "stop"))
+    with provider(*replies) as (gen, requests, _):
+        loop.ai_generator = gen
+
+        def rewrite():
+            return rewrite_daily_event_atomically(
+                loop,
+                full_story=original,
+                segment_to_replace="The clock struck.",
+                user_instruction="Make the weather change.",
+                language="en",
+            )
+
+        if success:
+            event = rewrite()
+            assert event.event_description == fixed and event.revision == 2
+            assert len(requests) == 3
+            assert "902" in requests[1][0]["messages"][-1]["content"]
+            assert fixed in requests[2][0]["messages"][-1]["content"]
+        else:
+            with pytest.raises(StoryRewriteFailure, match="story_too_long"):
+                rewrite()
+            assert len(requests) == 2
+            assert (
+                loop.current_event.model_dump() == loop.player_state.current_event_data == previous
+            )

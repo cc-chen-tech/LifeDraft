@@ -33,15 +33,16 @@ from src.ai.budgets import (
     GenerationCallTracker,
     GenerationOperation,
     NarrativeKind,
+    length_correction,
     resolve_narrative_budget,
     resolve_option_length_requirement,
-    length_correction,
     resolve_prompt_length_requirement,
 )
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
 from src.ai.option_generator import OptionGenerator
 from src.ai.story_exceptions import StoryGenerationFailure
+from src.ai.story_validation import ValidationFinding
 from src.game.daily_timeline import narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
@@ -1140,7 +1141,7 @@ class RoundEventGenerator:
             ]
             last_validation_error = ""
             last_rejected_story = ""
-            last_validation_findings = []
+            last_validation_findings: list[ValidationFinding] = []
             raw_quality_level = (
                 getattr(self.ai_generator, "quality_level", None) or "expert"
             )

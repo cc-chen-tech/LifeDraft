@@ -354,6 +354,23 @@ def resolve_narrative_budget(
     )
 
 
+def resolve_scene_budget(
+    kind: NarrativeKind, quality_level: str, language: str
+) -> NarrativeBudget:
+    """Respect the opening and choice limits advertised by the active prompts."""
+    from config.feature_flags import get_feature
+
+    budget = resolve_narrative_budget(kind, GenerationOperation.GENERATE, quality_level, language)
+    if get_feature("unified_narrative_budgets") or kind == NarrativeKind.ROUND:
+        return budget
+    low, high = _LEGACY_PROMPT_BANDS[kind][budget.language]
+    return replace(
+        budget,
+        length=replace(budget.length, target_min=low, target_max=high),
+        max_output_tokens=4096,
+    )
+
+
 def format_length_requirement(budget: NarrativeBudget) -> str:
     """Render the prompt constraint from the same band used for measurement."""
     if budget.length.unit == "characters":
@@ -367,6 +384,16 @@ def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = No
     """Leave space for a natural ending without cutting off the model's output."""
     band = budget.length
     aim = band.target_min + (band.target_max - band.target_min) // 3
+    if budget.operation == GenerationOperation.REWRITE and measured is not None:
+        if band.unit == "characters":
+            return (
+                f"上一稿实测{measured}字。仅精简所选段落，保留未选正文和用户修改要求。"
+                f"全文含标点、忽略空白，最多{band.target_max}字。"
+            )
+        return (
+            f"The draft contains {measured} words. Shorten only the selected passage. "
+            f"Keep the requested changes and unselected text. Limit the whole story to {band.target_max} words."
+        )
     if band.unit == "characters":
         correction = (
             f"上一稿实测{measured}字。删去次要细节和重复，保留人物、关键行动和结尾。"
@@ -427,10 +454,9 @@ def resolve_prompt_length_requirement(
             localized_language
         )
 
-    target_min, target_max = _LEGACY_PROMPT_BANDS[resolved_kind][localized_language]
-    if localized_language == "zh":
-        return f"故事应该{target_min}-{target_max}字"
-    return f"Story should be {target_min}-{target_max} words"
+    return format_length_requirement(
+        resolve_scene_budget(resolved_kind, quality_level, localized_language)
+    )
 
 
 _OPTION_LENGTH_REQUIREMENTS = {

@@ -138,6 +138,7 @@ def rewrite_daily_event_atomically(
                 user_instruction=user_instruction,
                 character_settings=loop.player_state.character_settings,
                 story_context=_daily_story_context(loop.player_state),
+                player_state=loop.player_state.to_dict(),
                 language=language,
             )
             options_event = loop.ai_generator.generate_options_only(

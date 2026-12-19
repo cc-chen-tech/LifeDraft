@@ -5,6 +5,7 @@ Handles segment-level story rewriting and full story regeneration.
 
 import json
 import logging
+from dataclasses import replace
 from typing import Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
@@ -16,6 +17,7 @@ from src.ai.budgets import (GenerationBudgetError, GenerationCallTracker,
                             measure_narrative_length, resolve_narrative_budget)
 from src.ai.client import AIClient
 from src.ai.professional_risk import apply_professional_risk_guardrail
+from src.ai.prose_length import check_prose_limit, generate_bounded_prose
 from src.ai.story_exceptions import StoryRewriteFailure
 from src.ai.system_prompts import get_system_prompt
 
@@ -34,9 +36,12 @@ class StoryRewriter:
         operation: GenerationOperation,
         language: str,
         *,
+        player_state: Optional[Dict[str, Any]],
         original_story: Optional[str] = None,
     ) -> tuple[Optional[NarrativeBudget], Optional[GenerationCallTracker]]:
-        if not get_feature("unified_narrative_budgets"):
+        timeline = (player_state or {}).get("timeline")
+        daily = isinstance(timeline, dict) and timeline.get("version") == 2
+        if not daily and not get_feature("unified_narrative_budgets"):
             return None, None
         original_length = (
             measure_narrative_length(original_story, language)
@@ -50,6 +55,17 @@ class StoryRewriter:
             language,
             original_length=original_length,
         )
+        if daily and operation == GenerationOperation.REWRITE:
+            # The usual 20% rewrite margin cannot enlarge a daily chapter past
+            # its publication limit. The original save is never trimmed in place.
+            chapter = resolve_narrative_budget(
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level, language
+            )
+            limit = min(budget.length.target_max, chapter.length.target_max)
+            band = replace(
+                budget.length, target_min=min(budget.length.target_min, limit), target_max=limit
+            )
+            budget = replace(budget, length=band)
         return budget, GenerationCallTracker(budget)
 
     def _call_prose(
@@ -57,15 +73,26 @@ class StoryRewriter:
         generation_tracker: Optional[GenerationCallTracker],
         **call_kwargs: Any,
     ) -> str:
-        if generation_tracker is not None:
+        if generation_tracker is None:
+            return self.client.call(generation_tracker=None, **call_kwargs)
+        prompt = call_kwargs.pop("user_prompt")
+        timeout = call_kwargs.pop("request_timeout", None)
+        call_kwargs["stream_callback"] = None
+        call_kwargs.setdefault("thinking", False)
+
+        def generate(request: str) -> str:
             generation_tracker.consume("prose")
-            call_kwargs.setdefault(
-                "request_timeout", generation_tracker.cap_timeout()
+            story = self.client.call(
+                user_prompt=request,
+                request_timeout=generation_tracker.cap_timeout(timeout),
+                generation_tracker=generation_tracker,
+                **call_kwargs,
             )
-        return self.client.call(
-            generation_tracker=generation_tracker,
-            **call_kwargs,
-        )
+            if not story.strip():
+                raise ValueError("Empty story revision")
+            return story
+
+        return generate_bounded_prose(prompt, generation_tracker.budget, generate)
 
     @staticmethod
     def _normalize_story_for_rewrite_comparison(story: str) -> str:
@@ -97,6 +124,9 @@ class StoryRewriter:
             return ""
 
         state = player_state or {}
+        timeline = state.get("timeline")
+        if isinstance(timeline, dict) and timeline.get("version") == 2:
+            return "日期由界面统一展示。保留原有正文格式，不加标题或日期行。"
         raw_week = int(state.get("week", 0) or 0)
         current_round = int(state.get("current_round", 0) or 0)
         rounds_per_week = int(state.get("rounds_per_week", 3) or 3)
@@ -150,6 +180,7 @@ class StoryRewriter:
         narrative_budget, generation_tracker = self._request_budget(
             GenerationOperation.REWRITE,
             language,
+            player_state=player_state,
             original_story=full_story,
         )
         title_constraint = self._build_rewrite_title_constraint(
@@ -262,6 +293,7 @@ Please rewrite the specified segment according to the user's request:
                     status_callback=status_callback,
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
+                    story_call=self._call_prose if generation_tracker is not None else None,
                 )
 
             rewritten_story = apply_professional_risk_guardrail(
@@ -272,6 +304,10 @@ Please rewrite the specified segment according to the user's request:
                 rewritten_story
             ) == self._normalize_story_for_rewrite_comparison(full_story):
                 raise ValueError("Story rewrite did not change the submitted story")
+            if narrative_budget is not None:
+                check_prose_limit(rewritten_story, narrative_budget)
+                if stream_callback:
+                    stream_callback(rewritten_story)
             return rewritten_story
 
         except Exception as e:
@@ -403,6 +439,7 @@ Please rewrite the specified segment according to the user's request:
         narrative_budget, generation_tracker = self._request_budget(
             GenerationOperation.REGENERATE,
             language,
+            player_state=player_state,
         )
 
         # Determine life phase
@@ -571,12 +608,20 @@ Please generate a brand new story based on the above context, ensuring logical c
                     status_callback=status_callback,
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
+                    story_call=self._call_prose if generation_tracker is not None else None,
                 )
 
-            return apply_professional_risk_guardrail(regenerated_story, language=language)
+            regenerated_story = apply_professional_risk_guardrail(regenerated_story, language=language)
+            if narrative_budget is not None:
+                check_prose_limit(regenerated_story, narrative_budget)
+                if stream_callback:
+                    stream_callback(regenerated_story)
+            return regenerated_story
 
         except Exception as e:
             logger.error(f"Failed to regenerate story: {e}")
+            if narrative_budget is not None:
+                raise StoryRewriteFailure(f"Story regeneration failed: {e}") from e
             if language == "zh":
                 return "生成故事失败，请重试。"
             else:

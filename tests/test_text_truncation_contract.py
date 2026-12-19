@@ -869,11 +869,45 @@ async def test_opening_sse_recovers_twice_and_replays_only_the_completed_story(
 async def test_opening_recovery_counts_the_whole_draft_beyond_the_excerpt(
     opening_sse, language, part, end, hint
 ):
-    with provider((part, "length"), (end, "stop")) as (gen, requests, events):
+    fixed = "The light fades." if language == "en" else "灯熄灭了。"
+    with provider((part, "length"), (end, "stop"), (fixed, "stop")) as (gen, requests, events):
         response = await opening_sse(gen, language)
-    assert response[-1] == ("complete", {"full_story": part + end})
+        cached = await opening_sse(gen, language)
+    assert response[-1] == cached[-1] == ("complete", {"full_story": fixed})
+    assert "".join(s for k, s in response if k == "story") == fixed
     assert hint in requests[1][0]["messages"][-1]["content"]
-    assert len(requests) == len(events) == 2
+    assert ("356" if language == "en" else "509") in requests[2][0]["messages"][-1]["content"]
+    assert len(requests) == len(events) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_legacy_opening_only_streams_and_caches_in_range_content(opening_sse, language):
+    set_feature("unified_narrative_budgets", False)
+    fixed = ("Lights faded. " * 200).strip() if language == "en" else "灯灭了。" * 100
+    overflow = ("Cold. " if language == "en" else "夜") + fixed
+    with provider((overflow, "stop"), (fixed, "stop")) as (gen, requests, _):
+        result = await opening_sse(gen, language)
+        cached = await opening_sse(gen, language)
+    assert result[-1] == cached[-1] == ("complete", {"full_story": fixed})
+    assert "".join(s for k, s in result if k == "story") == fixed
+    assert cached[0][1]["phase"] == "cached"
+    assert len(requests) == 2 and all(req["max_tokens"] == 4096 for req, _ in requests)
+    assert "401" in requests[1][0]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_overlong_opening_after_a_cut_cannot_escape_fast_budget_or_enter_cache(opening_sse):
+    with provider(("Rain fell. " * 175, "length"), ("Dawn.", "stop"), ("Day broke.", "stop")) as (
+        gen, requests, _,
+    ):
+        gen.quality_level = "fast"
+        result = await opening_sse(gen, "en")
+        assert result[-1][0] == "error" and len(requests) == 2
+        assert all(kind not in {"complete", "story"} for kind, _ in result)
+        fresh = await opening_sse(gen, "en")
+        assert fresh[-1] == ("complete", {"full_story": "Day broke."})
+        assert len(requests) == 3
 
 
 @pytest.mark.asyncio
@@ -887,7 +921,7 @@ async def test_opening_sse_exhaustion_does_not_cache_or_complete_a_fragment(open
         assert len(requests) == 4
         second = await opening_sse(gen, "en")
     assert first[-1][0] == "error" and all(kind != "complete" for kind, _ in first)
-    assert [text for kind, text in first if kind == "story"] == ["Not finished. "]
+    assert [text for kind, text in first if kind == "story"] == ["Not finished."]
     assert second[-1] == ("complete", {"full_story": "All done."})
     assert len(requests) == len(events) == 5
 
@@ -1384,3 +1418,31 @@ def test_relationship_summary_confirms_an_english_word_boundary():
         )
     assert summary == "Mara is the lighthouse keeper."
     assert requests[1][0]["messages"][-1]["content"].endswith("Mara is the lighthouse")
+
+
+@pytest.mark.asyncio
+async def test_opening_cache_rechecks_limits_after_switching_config(opening_sse):
+    set_feature("unified_narrative_budgets", False)
+    old = ("Rain fell. " * 192).strip()
+    with provider((old, "stop"), ("Mara rested.", "stop")) as (gen, requests, _):
+        legacy = await opening_sse(gen, "en")
+        assert legacy[-1][1]["full_story"] == old
+        set_feature("unified_narrative_budgets", True)
+        result = await opening_sse(gen, "en")
+        assert result[-1] == ("complete", {"full_story": "Mara rested."})
+        assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_oversized_local_opening_never_enters_the_replay_cache(monkeypatch, opening_sse):
+    from src.game.character_creation import CharacterCreator
+
+    monkeypatch.setattr(
+        CharacterCreator, "generate_opening_story", lambda *_a, **_kw: iter(["Rain. " * 351])
+    )
+    with provider() as (gen, requests, _):
+        result = await opening_sse(gen, "en")
+        assert result[-1][0] == "error"
+        assert all(kind not in {"story", "complete"} for kind, _ in result)
+        assert (await opening_sse(gen, "en"))[0] == ("status", {"phase": "preparing"})
+    assert not requests

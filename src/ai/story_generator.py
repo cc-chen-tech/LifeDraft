@@ -1075,8 +1075,11 @@ class StoryGenerator:
                                 game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                 attempt=provider_requests_used, attempt_id=f"{generation_operation_id}:{provider_requests_used}",
                                 error_code="VALIDATION_SERVICE_ERROR")
-                raise StoryGenerationFailure("Story quick validator implementation failed",
-                    failure_code=GenerationFailureCode.VALIDATION_SERVICE_ERROR, circuit_break=True) from error
+                raise StoryGenerationFailure(
+                    "Story quick validator implementation failed",
+                    failure_code=GenerationFailureCode.VALIDATION_SERVICE_ERROR,
+                    circuit_break=True,
+                ) from error
 
         committed_stories = self._committed_round_stories(
             player_state,
@@ -1903,9 +1906,11 @@ class StoryGenerator:
                     except StoryGenerationFailure:
                         raise
                     except Exception as error:
-                        raise StoryGenerationFailure("Story harness implementation failed",
+                        raise StoryGenerationFailure(
+                            "Story harness implementation failed",
                             failure_code=GenerationFailureCode.VALIDATION_SERVICE_ERROR,
-                            circuit_break=True) from error
+                            circuit_break=True,
+                        ) from error
                     emit_diagnostic("story_validation", phase="harness", outcome="passed" if validation_result.passed else "rejected",
                                     game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                     attempt=provider_requests_used,
