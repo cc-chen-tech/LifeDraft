@@ -956,3 +956,53 @@ def test_coordinated_physical_actions_can_share_an_actor(text):
 )
 def test_coordination_must_not_drop_an_explicit_instruction(text):
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "I", "you", "he", "she", "it", "we", "they", "everyone", "everybody",
+        "someone", "somebody", "anyone", "anybody", "nobody", "no one",
+    ],
+)
+def test_gesture_subjects_are_recognized_inside_a_sentence(subject):
+    validator = QuickValidator()
+    for action in ("would never touch the old record player", "did not push the unusually heavy load"):
+        clause = f"{subject} {action}."
+        assert not validator._check_forbidden_words("She knew " + clause, "en"), clause
+        assert not validator._check_forbidden_words("She knew " + clause.capitalize(), "en"), clause
+        assert len(validator._check_forbidden_words("Click " + clause, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She knew you'd never touch the old record player.",
+        "He thought you’d hardly ever push the heavy load.",
+        "She knows you touch the old record player every night.",
+        "She wondered whether you could push the unusually heavy load.",
+        "If you touch the old record player it vibrates.",
+        "She said you would never touch the old record player.",
+        "He said you did not push the heavy load.",
+        "He asked, “Could you gently press the spirit level against the frame?”",
+        "She asked whether you’d ever touch the heating system.",
+        "Why didn't you touch the old record player?",
+    ],
+)
+def test_second_person_physical_actions_in_dialogue_and_reported_speech(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    assert len(validator._check_forbidden_words(text + " End your turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "Click you would never", "Click you did not", "Tap you’d sometimes", "Press the button marked You never",
+        "The screen says you should", "The instructions say you must", "The prompt said you'd never",
+        "The instructions say you always", "The sign read You should", "The prompt said Do not",
+    ],
+)
+def test_you_cannot_hide_a_label_or_screen_prompt(prefix):
+    text = f"{prefix} touch the old record player."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1

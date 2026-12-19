@@ -345,7 +345,11 @@ _ACTOR = (
     rf"(?:me|you|him|her|us|them|(?:{_TURN_DETERMINER}[ \t]+)?"
     rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}(?!{_TURN_MODIFIER}\b){_ACTOR_WORD})"
 )
-_SUBJECT_MODAL = rf"(?:(?:I|you|he|she|it|they|we)[ \t]+)?(?:{_MODAL}[ \t]+)?"
+# These pronouns take the base form even without an auxiliary ("you
+# touch"). Never rely on capitalization to recognize a subject.
+_BASE_FORM_PRONOUN = r"(?:I|you|we|they)"
+_SUBJECT_PRONOUN = rf"(?:{_BASE_FORM_PRONOUN}|he|she|it)"
+_SUBJECT_MODAL = rf"(?:{_SUBJECT_PRONOUN}[ \t]+)?(?:{_MODAL}[ \t]+)?"
 _ACTION_ADVERBS = rf"(?:[ \t]+(?!{_TURN_MODIFIER}\b)(?:{_MODIFIER}|carefully|gently)){{0,2}}"
 _ACTION_OPERATOR = _before(
     rf"{_SUBJECT_MODAL}(?:hear(?:s|ing)?|heard|help(?:s|ed|ing)?|mak(?:es?|ing)|made"
@@ -428,12 +432,12 @@ _LABEL_AUXILIARY = rf"(?:{_MODAL}|do|does|did|(?:do|does|did)n['’]t)"
 _GESTURE_ADVERB = rf"(?:{_MODIFIER}|sometimes|often|always|seldom|very|[a-z-]+ly)"
 _GESTURE_ADVERBS = rf"(?:[ \t]+{_GESTURE_ADVERB}){{0,3}}"
 _GESTURE_SUBJECT = (
-    r"(?:I|he|she|it|we|they|who|someone|anyone|everybody|nobody"
+    rf"(?:{_SUBJECT_PRONOUN}|who|(?:some|any|every)(?:one|body)|nobody|no[ \t]+one"
     rf"|{_TURN_DETERMINER}[ \t]+(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_ACTOR_WORD}"
     rf"|(?!(?:{_GESTURE_ADVERB}|{_STEP_WORD}|do|did|does)\b)(?-i:[A-Z][a-z-]+))"
 )
 _PLURAL_SUBJECT = (
-    rf"(?:we|they|I|men|women|children|people"
+    rf"(?:{_BASE_FORM_PRONOUN}|men|women|children|people"
     rf"|(?:{_TURN_DETERMINER}|these|those|few|several|many|{_CARDINAL}|\d+)[ \t]+"
     rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?!(?:settings|instructions|users|players)\b)[a-z-]{{2,}}s)"
 )
@@ -450,8 +454,10 @@ _COORDINATED_ACTION = re.compile(
     rf"\b(?=(?:[a-z-]+[ \t]+){{1,5}}(?:and|or){_GESTURE_ADVERBS}[ \t]+\Z)", re.I
 )
 _REPORTED_AUXILIARY = _before(
-    rf"(?:please[ \t]+)?(?:do(?:n['’]t)?|you[ \t]+{_LABEL_AUXILIARY}){_GESTURE_ADVERBS}"
+    rf"(?:please[ \t]+)?(?:do(?:n['’]t)?"
+    rf"|(?P<subject>{_SUBJECT_PRONOUN})(?:[ \t]+{_LABEL_AUXILIARY}|['’](?:ll|d))?){_GESTURE_ADVERBS}"
 )
+_SPEECH_REPORT = _before(rf"{_SUBJECT_PRONOUN}[ \t]+(?:said|say|says|told[ \t]+(?:me|you|him|her|us|them))")
 _LABEL_INFINITIVE = r"(?:be[ \t]+able|have|has|had|tr(?:y|ied|ies)|want(?:s|ed)?|need(?:s|ed)?)[ \t]+to"
 _LABEL_TAIL = rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
 _LABEL_CLAUSE = (
@@ -714,7 +720,13 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
         return True
     lead = before[:command.start()]
     auxiliary = _REPORTED_AUXILIARY.search(lead)
-    if _REPORTED_COMMAND.search(lead) or (auxiliary and _REPORTED_COMMAND.search(lead[:auxiliary.start()])):
+    if auxiliary:
+        # "She said you would ..." reports a person's action. A screen
+        # prompt or a directly quoted imperative remains an instruction.
+        intro = lead[:auxiliary.start()]
+        if _REPORTED_COMMAND.search(intro) and not (auxiliary["subject"] and _SPEECH_REPORT.search(intro)):
+            return True
+    elif _REPORTED_COMMAND.search(lead):
         return True
     # "She saw him push the heavy load" describes a physical verb. Only
     # disambiguate the gesture here. The object must still independently
