@@ -2800,3 +2800,87 @@ def test_a_move_or_reward_is_not_a_spirit_level_reading(game):
     reading = "The bubble in the level stayed in the center."
     assert quick_validate_story(reading, language="en").passed
     assert len(QuickValidator()._check_forbidden_words(reading + " " + game, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Get Started by Keeping the Camera Level", "Get Prepared to Turn the Key",
+        "Get Used to Carrying the Heavy Load", "Be Prepared to Turn the Key",
+        "Stay Focused on the Water Level", "Remain Seated and Keep the Camera Level",
+        "Keep Focused on the Cooling System", "Stay Balanced and Keep the Camera Level",
+        "Be Advised to Check the Cooling System", "Get Ready to Keep the Camera Level",
+    ],
+)
+def test_a_participle_after_an_imperative_is_not_a_new_person_and_predicate(command):
+    for connector in ("and", "and Then", ", then", ", and then"):
+        text = f"The prompt said Wait{connector if connector.startswith(',') else ' ' + connector} {command}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        'in bold "Keep the Camera Level."', 'a large "Keep the Camera Level" warning',
+        'in bold red letters "Turn the Key."', 'a flashing "Start the Cooling System" message',
+        "a huge ‘Keep the Camera Level’ notice", "in small print “Lift the Heavy Load”",
+        "in bright letters ‘Turn the Key’", "a bright red 'Save the Child' button",
+        'in the corner "Get Started by Keeping the Camera Level."',
+    ],
+)
+def test_a_style_or_a_position_before_displayed_text_is_not_a_speaker(caption):
+    for verb in ("showed", "displayed"):
+        text = f"The screen {verb} {caption}"
+        if not text.endswith('."'):
+            text += "."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "operator",
+    [
+        "police", "personnel", "staff", "crew", "security personnel", "local police",
+        "maintenance staff", "technical staff", "people", "schoolchildren", "workers", "two men",
+    ],
+)
+def test_the_end_of_a_time_phrase_can_precede_an_operator_with_any_plural_form(operator):
+    for time in ("Every morning", "Every evening", "Each night", "Every single day", "Every other Saturday"):
+        for action in ("turn off the lamp", "turn off the radio", "turn the lights on"):
+            text = f"{time} {operator} {action}."
+            assert quick_validate_story(text, language="en").passed, text
+            assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "relation",
+    [
+        "built", "repaired", "designed", "had built", "had repaired", "was fixing",
+        "fixed", "had installed", "had put up", "cleaned", "was cleaning", "maintains",
+        "painted", "had just mounted", "designed and built", "had designed and installed",
+    ],
+)
+def test_a_screen_in_a_relative_clause_describes_the_speaker(relation):
+    for device in ("screen that hung on the wall", "screen mounted high on the wall", "sign above the door"):
+        source = f"The man who {relation} the {device}"
+        for action in ("repair the old record player", "touch the old record player", "turn the key"):
+            story = f"{source} said she would {action}."
+            assert quick_validate_story(story, language="en").passed, story
+            command = f"The {device} said she would {action}."
+            assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "touch the old record player", "touch the spirit level", "push the heavy load",
+        "touch the old heating system", "turn the key", "press the button to turn the lights off",
+        "touch the old brass spirit level", "repair the old record player", "play a game of chess",
+    ],
+)
+def test_local_noun_checks_do_not_drop_the_speaker_at_the_short_window_boundary(action):
+    device = "the screen that was mounted high on the wall"
+    story = f"The man who had designed and installed {device} said she would {action}."
+    assert len(story) > 96
+    assert quick_validate_story(story, language="en").passed, story
+    for command in ("Click " + story, f"{device} said she would {action}."):
+        assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command

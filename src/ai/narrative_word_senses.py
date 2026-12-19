@@ -369,9 +369,15 @@ _SWITCH_SUBJECT = _before(
 _TURN_FREQUENCY = _before(
     rf"(?:each|every|per)(?:[ \t]+(?!{_SUBJECT_PRONOUN}\b){_ACTOR_WORD}){{0,4}}"
 )
-# The plural actor in "every day workers turn the lights on" is the
-# operator. "Every single turn" has no actor, wherever the lights are.
-_FREQUENCY_OPERATOR = _before(rf"{_PLURAL_ACTOR}|both")
+# End the time adjunct before looking for an operator. In "every
+# morning staff turn ...", neither the spelling of the subject nor
+# the location of the device tells us what "every" modifies.
+_FREQUENCY_OPERATOR = _before(
+    rf"(?:each|every|per)(?:[ \t]+{_ACTOR_WORD}){{0,2}}[ \t]+"
+    r"(?:[a-z-]*day|[a-z-]*time|morning|evening|afternoon|night|dawn|dusk|noon|week|month|year"
+    r"|weekend|hour|minute|second|season|spring|summer|autumn|fall|winter|shift|break|occasion|visit)"
+    rf"(?:[ \t]+{_ACTOR_WORD}){{1,4}}"
+)
 _AUTOMATIC_DEVICE = _before(
     rf"(?:{_TURN_DETERMINER}|these|those|both)[ \t]+(?:{_ACTOR_WORD}[ \t]+){{0,2}}"
     r"(?:lights|lamps|radios|taps|motors|engines|pumps|generators|heaters|fans|stoves)"
@@ -472,7 +478,10 @@ _PERSONAL_MESSAGE = _before(rf"(?:{_POSSESSIVE}|{_NAMED_OWNER})[ \t]+message")
 _SUBJECT_DESCRIPTOR = _before(
     r"(?:at|on|in|of|near|by|beside|behind|above|below|beneath|under|underneath|with|alongside|against|opposite"
     r"|in[ \t]+front[ \t]+of|next[ \t]+to|holding(?:[ \t]+up)?|held|carrying|carried|read(?:ing)?"
-    r"|wearing|watching|facing|studying|touching|pointing[ \t]+to)"
+    r"|wearing|watching|facing|studying|touching|pointing[ \t]+to"
+    # The speaker can be described by work on the object, even when
+    # the object itself carries a second relative clause.
+    r"|(?:who|that)(?:[ \t]+(?!(?:said|says?|told|knew|thought|asked|saw|heard|the|an?)\b)[a-z-]+){1,5})"
     rf"[ \t]+(?:(?:{_TURN_DETERMINER}|{_NAMED_OWNER})[ \t]+)?"
     rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_INTERFACE_NAME}{_GESTURE_ADVERBS}"
 )
@@ -681,7 +690,10 @@ _REPORTED_CONDITION = re.compile(
 _NARRATION_RESTART = re.compile(
     r"(?P<pause>,[ \t]+)?\b(?P<link>but|yet|and(?:[ \t]+then)?|then)[ \t]+"
     rf"(?:{_SUBJECT_PRONOUN}|(?:{_TURN_DETERMINER}[ \t]+)(?:{_ACTOR_WORD}[ \t]+){{0,2}}{_ACTOR_WORD}"
-    rf"|(?:(?:dr|ms|mr|mrs)[ \t]+)?{_ACTOR_WORD})[ \t]+{_FINITE_VERB}\b", re.I,
+    # "Get started" and "stay focused" contain a linking verb and
+    # participle, which by themselves are not a subject and past verb.
+    rf"|(?!(?:be|get|stay|keep|remain|feel|look|seem|become|{_UI_VERB}|{_LABEL_VERB}|{_REQUEST_VERB})\b)"
+    rf"(?:(?:dr|ms|mr|mrs)[ \t]+)?{_ACTOR_WORD})[ \t]+{_FINITE_VERB}\b", re.I,
 )
 _OTHER_ACTIVITY = re.compile(
     rf"while[ \t]+(?!{_SUBJECT_PRONOUN}\b){_ACTOR}[ \t]+"
@@ -752,6 +764,15 @@ _DISPLAY_SOURCE = (
     rf"(?:{_CONTROL_NOUN}|{_INTERFACE_NAME}|words?|text|captions?|commands?|directions?|orders?|tips?|hints?"
     r"|(?:reminder|request|suggestion|recommendation|invitation|notification|instruction|prompt|warning)s?"
     r"|notes?|books?|letters?|inscriptions?|legends?|tasks?|objectives?)"
+)
+_DISPLAY_QUOTE = re.compile(r"""["“‘]|(?<!\w)'""")
+# A style, size or location is not a speaker. An attributed quotation
+# can instead be spoken by a person in a picture.
+_PICTURE_SPEECH = re.compile(
+    r"\b(?:say(?:s|ing)?|said|ask(?:s|ed|ing)?|tell(?:s|ing)?|told|repl(?:y|ies|ied|ying)"
+    r"|(?:whisper|shout|call|murmur|yell|repeat|exclaim|answer|explain|announce|scream)(?:s|ed|ing)?"
+    r"|speaking|spoke|crying|cried)(?:[ \t]+(?:out|aloud|[a-z-]+ly|to|me|us|them|her|him))"
+    r"{0,3}[ \t]*[,:\-–—]?[ \t]*\Z", re.I,
 )
 _DISPLAY_TEXT = re.compile(
     r"""^["“‘'：:]|\b(?:label(?:l?ed)|marked|captioned)\b"""
@@ -1024,6 +1045,8 @@ def _depicts_scene(content: str) -> bool:
     """A picture needs no particular subject, article or number of people."""
     if not content or _DISPLAY_TEXT.search(content) or _DISPLAY_ORDER.match(content):
         return False
+    if quote := _DISPLAY_QUOTE.search(content):
+        return bool(_PICTURE_SPEECH.search(content, 0, quote.start()))
     requirement = _DIRECT_REQUIREMENT.search(content)
     return not requirement or bool(
         requirement.start() and not _DISPLAY_ADDRESSEE.fullmatch(content, 0, requirement.start())
@@ -1128,7 +1151,10 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
 
 
 def _sentence_sides(before: str, after: str) -> tuple[str, str]:
-    return re.split(r"[.!?\n]", _join_titles(before))[-1], re.split(r"[.!?\n]", _join_titles(after), maxsplit=1)[0]
+    # Keep incidental game and scenery cues local even when subject
+    # reconstruction needs a longer prefix.
+    left = re.split(r"[.!?\n]", _join_titles(before[-96:]))[-1]
+    return left, re.split(r"[.!?\n]", _join_titles(after), maxsplit=1)[0]
 
 
 def _game_action_in_sentence(before: str, after: str) -> bool:
@@ -1258,17 +1284,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     """Check one word in a bounded window, giving explicit UI commands priority."""
     word = occurrence.group(1).lower()
     start, end = occurrence.span(1)
-    before, after = text[max(0, start - 96):start], text[end:end + 96]
+    # Every command check that may reconstruct the speaker needs
+    # the same prefix. Cropping just before "who built the screen"
+    # can change a human report into an instruction from a screen.
+    before, after = text[max(0, start - 256):start], text[end:end + 96]
     allow_modifiers = word in {"system", "load", "level", "game", "player", "quest"}
     if _is_ui_command(before, allow_modifiers=allow_modifiers):
         return False
     # An embedded request can govern any of the physical senses below.
     # In "Click Turn it a quarter turn", only the first verb is the command.
-    # The start of an instruction can be further back than the local
-    # noun phrase. Only extend the window for the enclosing clause.
-    lead = text[max(0, start - 256):start]
-    if word == "turn":
-        lead = re.split(r"\bturn\b", lead, flags=re.I)[-1]
+    lead = re.split(r"\bturn\b", before, flags=re.I)[-1] if word == "turn" else before
     if _enclosing_command(lead, word):
         return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
