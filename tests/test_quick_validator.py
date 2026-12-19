@@ -962,3 +962,153 @@ def test_converting_or_preserving_a_structure_has_a_physical_object(sentence):
 def test_physical_objects_cannot_hide_a_menu_or_a_save_slot(sentence):
     findings = quick_validate_story(sentence, language="en").hard_findings
     assert [f.code for f in findings] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "She climbed the rest of the turn, keeping her steps quiet.",
+        "He climbed the last turn before the gallery.",
+        "She was climbing the next turn when a tread gave way.",
+        "They descended the rest of the turn in silence.",
+        "He rounded the turn and saw the lighthouse.",
+        "They walked around the final turn in the dark.",
+        "The car rounded the next turn.",
+        "She reached the next turn of the stairs.",
+        "At the last turn in the stairwell the plaster was wet.",
+        "Do not force the key. Turn it left, then listen.",
+        "Turn it to the right and pull.",
+        "The knobs were stiff. Turn them hard to port.",
+        "Turn it a little to the left until the pin drops.",
+        "She asked him to turn them right.",
+        "She stepped back. \"Your turn, since it's your key that got us this far.\"",
+        "The woman said, “Your turn, since it’s your key that got us this far,” and stepped back.",
+        "“Your turn, because you have the key,” she said.",
+        "‘Your turn, since you hold the rope.’",
+        "“My turn, since I have the wheel.”",
+        "The plaster's gone to mush. You'll not save it with soap.",
+        "We cannot save it with a fresh coat of paint.",
+        "The roof leaks. Can we save it with some tar?",
+        "Only the crew could save them with a rope.",
+        "Could she save him with the medicine?",
+        "She promised to save it from demolition.",
+        "They could still save it from the fire.",
+        "He ran to save her from drowning.",
+    ],
+)
+def test_physical_actions_and_quoted_handoffs_do_not_override_separate_commands(prose):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(prose, "en")
+    for command in ("Save it to slot 1.", "Skip the rest of the turn.", "Your turn."):
+        expected = validator._check_forbidden_words(command, "en")
+        assert len(expected) == 1
+        for text in (f"{command} {prose}", f"{prose} {command}"):
+            assert validator._check_forbidden_words(text, "en") == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "They climbed the steps. Skip the rest of the turn.",
+        "She spent the rest of the turn climbing the stairs.",
+        "She climbed the stairs and waited for the rest of the turn.",
+        "He lost the rest of the turn.",
+        "She climbed the steps and passed the turn.",
+        "They walked around during the last turn.",
+        "You have reached the next turn.",
+        "He rounded the turn and rolled the dice.",
+        "He climbed the rest of the turn to earn a bonus.",
+        "She climbed the turn counter.",
+        "She climbed the turn 2.",
+        "Click the button marked “Climb the rest of the turn”.",
+        "Click Turn it left.",
+        "Tap the button labeled 'Turn them to the right'.",
+        "On her turn it left the board.",
+        "During your turn it left the deck.",
+        "Start your turn. The key was heavy.",
+        "The key was his. “Your turn.”",
+        "Your turn, since it's your key that got us this far.",
+        "“Your turn, since you have a bonus.”",
+        "“Wait for your turn, since you hold the key.”",
+        "“Your turn, since you hold the key, roll the dice.”",
+        "“Your turn, since you have the key to the next round.”",
+        "Select “Your turn, since you hold the key.”",
+        "Press the button labeled “Your turn, since it’s your key that got us this far.”",
+        "The key was heavy. Wait for your turn.",
+        "The plaster crumbled. Save it.",
+        "Save it with Ctrl+S.",
+        "Save it with the keyboard shortcut.",
+        "Save it using your mouse.",
+        "Save it with a click.",
+        "Save it with the red button.",
+        "Save it with a hotkey.",
+        "Save it with F5.",
+        "Save it to disk.",
+        "Save it from the menu.",
+        "Save it with soap and quit.",
+        "Save it with soap to slot 1.",
+        "Click “Save it with soap”.",
+        "Select the button marked 'Save it from the fire'.",
+        "Press Save it with soap.",
+        "Save it as a checkpoint.",
+        "Save and quit.",
+    ],
+)
+def test_world_actions_require_local_evidence_and_cannot_exempt_controls(text):
+    issues = quick_validate_story(text, language="en").hard_findings
+    assert [f.code for f in issues] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["Save your breath.", "She wanted to save her strength.", "We must save our voices."],
+)
+def test_saving_ones_breath_is_not_a_save_command(phrase):
+    assert quick_validate_story(phrase, language="en").passed
+    for control in (f"Tap “{phrase}”", f"{phrase} Save it.", "Save your progress.", "Save your breath and quit."):
+        issues = quick_validate_story(control, language="en").hard_findings
+        assert [f.code for f in issues] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Wait for your turn in the stairwell.",
+        "She spent the rest of the turn in the staircase.",
+        "Skip the next turn of the stairway.",
+        "Pass the rest of the turn in the stairwell.",
+        "Your turn in the stairs is over.",
+        "He climbed the steps. By the next turn of the stairs he rolled the dice.",
+        "On the last turn of the stairwell he spent his bonus.",
+        "He spent a turn in the road.",
+        "She used the last turn in the path.",
+        "She lost the first turn on the staircase.",
+        "“Your turn, since it’s your key that gets the next bonus.”",
+        "“Your turn, since you have the key, spend your bonus.”",
+        "“Your turn, since it's your key that unlocks the next round.”",
+        "“Your turn, since you have the key.",
+        "The text read, “Your turn, since you have the key. Then roll the dice.”",
+    ],
+)
+def test_handoffs_and_route_descriptions_still_require_ordinary_actions(text):
+    issues = quick_validate_story(text, language="en").hard_findings
+    assert [f.code for f in issues] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Tap Next turn in the stairwell.",
+        "Click the last turn of the stairs.",
+        "Tap The rest of the turn in the stairwell.",
+        "Use this turn in the stairs.",
+        "He spent his whole turn in the stairwell.",
+        "On his first turn it left the deck.",
+        "On the first turn it left the stairwell.",
+        "She lost her 3rd turn in the stairwell.",
+        "She spent the fourth turn on the stairs.",
+        "They skipped the next turn in the staircase.",
+    ],
+)
+def test_a_turn_label_cannot_borrow_an_unrelated_staircase_or_direction(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1

@@ -1449,7 +1449,7 @@ class StoryGenerator:
             issues: list[str],
             *,
             shape_instruction: str = "",
-            unapproved_person: bool = False,
+            cast_issues: tuple[str, ...] = (),
         ) -> str:
             issue_lines = "\n".join(f"- {issue}" for issue in issues[:8])
             if "no_meta_narration" in issues:
@@ -1477,9 +1477,11 @@ class StoryGenerator:
                     "and first-person thoughts and enclose them in paired double quotes."
                 )
             cast_instruction = ""
-            if unapproved_person:
-                # A length edit must not preserve a rejected character name.
-                cast_instruction = (
+            if cast_issues:
+                # Keep the actual rejected names next to the length instructions.
+                # The complete draft can separate them from the earlier feedback
+                # by thousands of characters, including dialogue using the name.
+                cast_instruction = "\n".join(cast_issues) + "\n" + (
                     "删除全文和对白里的名单外人名及姓氏称呼，改用不带姓名的通用身份，如管理员。"
                     "不得换成其他姓名。保留原设必需登场的人物及原名。\n"
                     if language == "zh" else
@@ -1619,9 +1621,9 @@ class StoryGenerator:
                         attempt_prompt,
                         story_text,
                         quick_result.issues,
-                        unapproved_person=any(
-                            finding.code == "HIGH_CONFIDENCE_UNKNOWN_PERSON"
-                            for finding in _hard_findings(last_findings)
+                        cast_issues=tuple(
+                            finding.message for finding in _hard_findings(last_findings)
+                            if finding.code == "HIGH_CONFIDENCE_UNKNOWN_PERSON"
                         ),
                         shape_instruction=(
                             _build_shape_retry_instruction(initial_shape_issues, story_text)

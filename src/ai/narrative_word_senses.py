@@ -52,6 +52,50 @@ _FRONTED_STRUCTURE = _before(
 )
 _OBJECT_BOUNDARY = r"""(?=[ \t]*(?:$|[.,;:!?”’"'])|\n)"""
 
+# Motion must govern this particular bend. Stairs elsewhere in the story
+# do not change the meaning of "spend the rest of the turn".
+_ROUNDING_BEND = _before(
+    r"(?:(?:climb|ascend|descend|round)(?:s|ed|ing)?|walk(?:s|ed|ing)?[ \t]+(?:up|down|around))"
+    r"[ \t]+(?:the[ \t]+rest[ \t]+of[ \t]+)?(?:a|the)(?:[ \t]+(?:last|next|final))?"
+)
+_DIRECTED_OBJECT = _after(rf"(?:it|them)[ \t]+(?:a[ \t]+little[ \t]+)?{_DIRECTION}")
+_POSSESSIVE = r"(?:my|your|his|her|our|their)"
+_ORDINAL_NUMBER = r"(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
+_TURN_DETERMINER = _before(rf"{_POSSESSIVE}|this|that|a|the|each|every|next|last|{_ORDINAL_NUMBER}")
+_ROUTE_COMPLEMENT = _after(r"(?:in|of)[ \t]+the[ \t]+(?:road|stairs?|staircase|stairwell|stairway|path|trail)")
+_SPENT_TURN = _before(
+    r"(?:spend|spent|use|used|lose|lost|skip|skipped|pass|passed|wait(?:ed)?[ \t]+for)"
+    r"(?:[ \t]+the[ \t]+rest[ \t]+of)?"
+    rf"(?:[ \t]+(?:a|the|{_POSSESSIVE}))?(?:[ \t]+(?:last|next|final|{_ORDINAL_NUMBER}))?"
+)
+_BEND_REFERENCE = _before(r"(?:the[ \t]+rest[ \t]+of[ \t]+)?(?:the|a)(?:[ \t]+(?:next|last|final))?")
+
+# A direct handoff in dialogue needs a reason tied to a physical object.
+# Neither a bare "Your turn" nor a command in a quoted label qualifies.
+_DIALOGUE_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+_HANDOFF = re.compile(rf"""(?:^|[\s,])(["'“‘]){_POSSESSIVE}[ \t]+$""", re.I)
+_HANDOFF_GAME = re.compile(r"\b(?:rounds?|bonus|points?|dice|roll|moves?|timer|scores?)\b", re.I)
+_HANDOFF_REASON = re.compile(
+    r"^[ \t]*,[ \t]+(?:since|because)[ \t]+"
+    r"(?:it(?:['’]s|[ \t]+is)|(?:you|I|we|they)[ \t]+(?:have|hold)|(?:he|she)[ \t]+(?:has|holds))"
+    rf"[ \t]+(?:{_POSSESSIVE}|the)[ \t]+"
+    rf"(?:{_ROTATING_PART}|rope|torch|lantern|map|compass|hammer)"
+    r"(?:[ \t]+(?:that|which)[ \t]+[\w \t-]{1,48})?"
+    r"""[,.!?]["'”’]""",
+    re.I,
+)
+
+# An object pronoun alone is ambiguous ("save it"). Require an instrument
+# or a hazard and the end of the phrase, never a slot, shortcut or filename.
+_RESCUE = _after(
+    r"(?:it|them|him|her|us|me|you)[ \t]+(?:"
+    r"with[ \t]+(?:(?:a|the|some|an)[ \t]+)?"
+    r"(?:soap|tar|plaster|glue|cement|rope|ladder|medicine|(?:fresh[ \t]+)?coat[ \t]+of[ \t]+paint)"
+    r"|from[ \t]+(?:(?:the|a)[ \t]+)?(?:demolition|fire|flood|flames|drowning|collapse|ruin|wreckage)"
+    rf"){_OBJECT_BOUNDARY}"
+    rf"|{_POSSESSIVE}[ \t]+(?:breath|strength|voices?){_OBJECT_BOUNDARY}"
+)
+
 _LEFT = {
     "turn": _before(
         r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
@@ -99,7 +143,7 @@ _RIGHT = {
         rf"|(?:the|a|his|her|their)\s+(?:(?:brass|old|rusty|iron|metal|wooden)\s+)?"
         rf"(?:{_ROTATING_PART}|corner)"
         r"|(?:off|on)\s+the\s+(?:light|lamp|radio|tap|motor)"
-        r"|(?:in|of)\s+the\s+(?:lock|road|staircase|path|trail)|at\s+the\s+wheel"
+        r"|(?:in|of)\s+the\s+lock|at\s+the\s+wheel"
         r"|of\s+(?:the\s+)?(?:century|year|tide|events)|for\s+the\s+(?:worse|better)"
     ),
     "level": _after(r"with|ground|surface|floor"),
@@ -162,7 +206,7 @@ _NAVIGATION = _after(
 _TURN_NUMBER = _after(_CARDINAL)
 _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
-_ORDINAL = _before(r"the\s+(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))")
+_ORDINAL = _before(rf"the\s+{_ORDINAL_NUMBER}")
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
 _GAME_ACTION = re.compile(
     r"\b(?:moves?\s+(?:left|remaining)|remaining\s+moves?|extra\s+move|timer\s+(?:ran out|expired)"
@@ -192,6 +236,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
 
+    if word == "save" and _RESCUE.match(after):
+        return True
     if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
         return not _UI_COMMAND.search(before[:obj.start()])
     if word == "load" and _LOAD_COMPOUND.match(after):
@@ -208,26 +254,44 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             or (not turn_quantity and _game_action_in_sentence(before, after))
         ):
             return False
-    if word == "turn" and (command := _TURN_COMMAND.search(before)):
-        # "Finish the turn to starboard" describes a maneuver. A quoted
-        # button label or an accompanying game action still takes priority.
-        return bool(
-            command.group("maneuver")
-            and _NAVIGATION.match(after)
-            and not _UI_COMMAND.search(before[:command.start()])
-            and not _game_action_in_sentence(before, after)
-        )
-    if word == "turn" and (fraction := _FRACTION.search(before)):
-        return not _UI_COMMAND.search(before[:fraction.start()])
-    if word == "turn" and (ordinal := _ORDINAL.search(before)):
-        # The route might be in adjacent dialogue, but a game action in
-        # the same sentence wins even if the previous sentence named stairs.
-        return bool(
-            (_ROUTE.search(before) or _ROUTE.search(after))
-            and not _game_action_in_sentence(before, after)
-            and not _UI_COMMAND.search(before[:ordinal.start()])
-            and not _TURN_COMMAND.search(before[:ordinal.start()])
-        )
+        if (command := _TURN_COMMAND.search(before)):
+            # "Finish the turn to starboard" describes a maneuver. A quoted
+            # button label or an accompanying game action still takes priority.
+            return bool(
+                command.group("maneuver")
+                and _NAVIGATION.match(after)
+                and not _UI_COMMAND.search(before[:command.start()])
+                and not _game_action_in_sentence(before, after)
+            )
+        if _SPENT_TURN.search(before):
+            return False
+        if (motion := _ROUNDING_BEND.search(before)):
+            return not _UI_COMMAND.search(before[:motion.start()]) and not _game_action_in_sentence(before, after)
+        if _DIRECTED_OBJECT.match(after):
+            # "Turn it left" is an instruction about an object. In "on her
+            # turn it left the board", 'it' is the subject of a new clause.
+            return not _TURN_DETERMINER.search(before) and not _game_action_in_sentence(before, after)
+        if (handoff := _HANDOFF.search(before)):
+            reason = _HANDOFF_REASON.match(after)
+            return bool(
+                reason
+                and reason.group()[-1] == _DIALOGUE_QUOTES[handoff.group(1)]
+                and not _HANDOFF_GAME.search(reason.group())
+                and not _game_action_in_sentence(before, after)
+            )
+        if (fraction := _FRACTION.search(before)):
+            return not _UI_COMMAND.search(before[:fraction.start()])
+        if (ordinal := _ORDINAL.search(before)):
+            # The route might be in adjacent dialogue, but a game action in
+            # the same sentence wins even if the previous sentence named stairs.
+            return bool(
+                (_ROUTE.search(before) or _ROUTE.search(after))
+                and not _game_action_in_sentence(before, after)
+                and not _UI_COMMAND.search(before[:ordinal.start()])
+                and not _TURN_COMMAND.search(before[:ordinal.start()])
+            )
+        if _ROUTE_COMPLEMENT.match(after) and (bend := _BEND_REFERENCE.search(before)):
+            return not _UI_COMMAND.search(before[:bend.start()]) and not _game_action_in_sentence(before, after)
     if word == "option":
         prefix = None
         if re.match(r" (?:but|except) to\b", after, re.I):
