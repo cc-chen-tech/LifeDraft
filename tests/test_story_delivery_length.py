@@ -1136,6 +1136,13 @@ def test_name_rejected_before_compression_is_identified_after_the_entire_draft(
         "She measured the dome's drift with a borrowed level and a notebook.",
         '"Then turn it by hand and let me see."',
         '"The ring won\'t turn." "The ring is supposed to turn."',
+        "“I've been up here three days with a level and a notebook, and that's the whole of it.”",
+        "That's a decision for the person holding the level, not for me.",
+        "The workbench held a few survivors: a brass level, a tin of dried-out grease, and a ledger.",
+        "The key fit the lock with a stiff turn.",
+        "One turn of the crank, and the whole thing moves a hair's width.",
+        "“You’ll not turn it from the ground floor.”",
+        "“A vote to decide whether it’s worth the money to save it.”",
     ],
 )
 def test_physical_action_keeps_the_first_regenerated_chapter(sentence):
@@ -1172,3 +1179,30 @@ def test_manual_motion_does_not_hide_an_actual_command_or_stream_the_rejected_dr
     assert len(requests) == 3 and "Click End Turn" not in str(requests[-1][0]["messages"])
     assert chunks == [event.event_description] == [story]
     assert event.delivery_notice is None and len(event.options) == 3
+
+
+@pytest.mark.parametrize(
+    "language,text",
+    [
+        (
+            "zh",
+            "林岚蹲在天文台台阶上，把信纸展开。海风从坡下卷上来，纸角扑簌簌地抖。"
+            "\n\n“致打开这扇门的人：\n\n我是当年的值班员。\n\n我把星图留在了观测室。\n\n周明远”"
+            "\n\n林岚仔细读了两遍。",
+        ),
+        ("en", "Mara tried the key. The key fit the lock with a stiff turn."),
+    ],
+)
+def test_custom_choice_keeps_the_first_physical_action_and_effects(language, text):
+    from src.game.story_service import StoryService
+
+    effects = {"energy": -1, "knowledge": 3, "mood": 1}
+    output = {"story_continuation": text, "effects": effects}
+    with provider((json.dumps(output), "stop")) as (gen, requests, _):
+        result = StoryService(gen, language=language).generate_custom_choice_result(
+            "A sealed gate." if language == "en" else "一扇锁住的门。",
+            "Try the key." if language == "en" else "先拆信读完。",
+            {},
+        )
+    assert result["story_continuation"] == text
+    assert result["effects"] == effects and len(requests) == 1

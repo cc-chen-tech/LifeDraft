@@ -37,6 +37,34 @@ pytestmark = pytest.mark.unit
         'The stairwell waited above her, dark and patient.\n\n"One more turn," she said.',
         "The spiral staircase rose in the dark. “One more turn,” he whispered.",
         "There were still steps ahead. ‘One more turn,’ she muttered.",
+        "“I've been up here three days with a level and a notebook, and that's the whole of it.”",
+        "That's a decision for the person holding the level, not for me.",
+        "The workbench held a few survivors: a brass level, a tin of dried-out grease, and a ledger.",
+        "The carpenter carried a level and a measuring tape.",
+        "They packed a level and two pencils.",
+        "He put down his level and a ruler.",
+        "Her father held the wooden level against the door.",
+        "She was holding a level in one hand and a tape measure in the other.",
+        "The workbench held a steel level and a box of nails.",
+        "The key fit the lock with a stiff turn.",
+        "He gave the brass handle a slow turn.",
+        "The lock opened with a single firm turn.",
+        "The valve came free with one hard turn.",
+        "One turn of the crank, and the whole thing moves a hair's width.",
+        "Every turn of the wheel raised the gate an inch.",
+        "A full turn of the brass key opened the door.",
+        "Another turn of the handle brought the bucket up.",
+        "They gave the dial one more turn.",
+        "“You’ll not turn it from the ground floor.”",
+        "“You'll never turn it from down here.”",
+        "“She'd barely turn in her sleep,” he said.",
+        "They’ll turn at the next junction.",
+        "The wheel is stuck but it'll still turn if you push.",
+        "“A vote to decide whether it’s worth the money to save it.”",
+        "It was worth the effort to save it.",
+        "They raised enough money to save it.",
+        "She spent the money to save it.",
+        "The repairs were costly. Was it worth the trouble to save it?",
     ],
 )
 def test_physical_meaning_keeps_ordinary_words_local_to_the_occurrence(text):
@@ -95,8 +123,71 @@ def test_physical_meaning_keeps_ordinary_words_local_to_the_occurrence(text):
         'They were playing dice on the stairs. "One more turn," she said.',
         'The stairs creaked. "One more turn," flashed the screen.',
         'A staircase rose behind him. "One more turn," she said. End your turn.',
+        "Select a brass level.",
+        "Click Holding the level.",
+        "Click Hold the brass level.",
+        "Press the button labeled “Carry a level and a notebook”.",
+        "Choose Pack a level and a ruler.",
+        "Tap on the icon labeled Next Use a level and a measuring tape.",
+        "Choose the person holding the level.",
+        "She gained a brass level.",
+        "He reached the brass level.",
+        "They unlocked a steel level.",
+        "He completed a level and a notebook appeared.",
+        "Start the level and a notebook will appear.",
+        "He was holding the level 5 badge.",
+        "She was holding the level up button.",
+        "He started with a level and a bonus.",
+        "Click With a stiff turn.",
+        "Choose A stiff turn.",
+        "Press Give the handle a slow turn.",
+        "Click the button marked “One turn of the brass key”.",
+        "Press One turn of the crank.",
+        "Tap the icon labeled Every turn of the wheel.",
+        "Pick up the key and skip one turn of the crank.",
+        "He spent a full turn of the wheel.",
+        "On her last turn of the wheel she rolled the dice.",
+        "They took a bonus turn of the wheel.",
+        "They gave the dial one more turn and claimed the bonus.",
+        "The lock opened with a stiff turn 3.",
+        "Click You’ll not turn it from the ground floor.",
+        "Select the icon marked They’ll turn at the junction.",
+        "Press It'll still turn.",
+        "They'll turn three.",
+        "She’d turn 3.",
+        "“You’ll not turn the key.” End your turn.",
+        "It is worth the money to save it to disk.",
+        "It was worth the effort to save it as a file.",
+        "She spent the money to save it and quit.",
+        "Click It’s worth the money to save it.",
+        "Press Worth the effort to save it.",
+        "Select the button labeled “Was it worth the trouble to save it?”",
+        "Click Raise enough money to save it.",
+        "Save it.",
+        "She decided to save it.",
     ],
 )
 def test_tool_and_motion_exceptions_do_not_override_gameplay_or_controls(text):
     hits = QuickValidator()._check_forbidden_words(text, "en")
     assert len(hits) == 1, hits
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "One turn of the crank",
+        "She’d barely turn in time",
+        "Hold the level",
+        "Save your breath",
+        "Load the van",
+        "Restart the engine",
+    ],
+)
+@pytest.mark.parametrize("prefix", ["Click First", "Press Next,", "Choose the button labeled Please"])
+@pytest.mark.parametrize("quotes", ['""', "“”", "''", "‘’"])
+def test_step_before_a_quoted_control_still_marks_the_action_as_ui(label, prefix, quotes):
+    validator = QuickValidator()
+    control = f"{prefix} {quotes[0]}{label}{quotes[1]}."
+    narrative = f"{prefix} {quotes[0]}Continue{quotes[1]}. {label}."
+    assert len(validator._check_forbidden_words(control, "en")) == 1
+    assert not validator._check_forbidden_words(narrative, "en")

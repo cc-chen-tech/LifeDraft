@@ -20,12 +20,20 @@ _ATTRIBUTED_SPEECH = re.compile(
     r"[，,:：][ \t\u3000]*我[^。！？；….!?;\n]*"
 )
 
+# In 把信纸展开 the document precedes its verb. Require a completed
+# clause, and check negation and disposal in the same word order.
+_ZH_LETTER = r"(?:(?:这|那|一)[封张])?信(?:纸|封|件)?"
+_ZH_FRONTED = rf"(?:把|将){_ZH_LETTER}(?:轻轻|慢慢|小心(?:翼翼)?|仔细)?地?"
+_ZH_OPEN = r"(?:拆开?|打开|展开|摊开|读(?:完)?)"
+_ZH_PUT_AWAY = r"(?:放下|收起|合上|烧掉|撕碎|丢掉|折好)"
 _ZH_DOCUMENT = re.compile(
-    r"(?:拆开?|打开|展开|读)(?:了)?(?:这封)?信|信纸(?:泛黄|上|写)"
+    rf"{_ZH_OPEN}了?{_ZH_LETTER}|信纸(?:泛黄|上|写)"
+    rf"|{_ZH_FRONTED}{_ZH_OPEN}了?(?=$|[，。；：,.;:！？])"
 )
 _ZH_NOT_READING = re.compile(
-    r"(?:没有?|未曾?|不曾?|拒绝)(?:再)?(?:拆|打开|展开|读)"
-    r"|(?:放下|收起|合上|烧掉|撕碎|丢掉|折好)(?:了)?(?:这封)?信"
+    r"(?:没(?:有|能|来得及)?|未(?:曾|能)?|不(?:曾|肯|愿|敢)?|拒绝|打算|准备|试图|正要|想要?)"
+    rf"再?(?:{_ZH_FRONTED})?{_ZH_OPEN}"
+    rf"|{_ZH_PUT_AWAY}了?{_ZH_LETTER}|{_ZH_FRONTED}{_ZH_PUT_AWAY}"
 )
 _ZH_GREETING = re.compile(r"“致[^“”\n：:。！？]{1,36}[：:]")
 _ZH_SIGNATURE = re.compile(r"[\u3400-\u9fff]{2,4}”")

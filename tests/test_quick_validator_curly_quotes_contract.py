@@ -264,7 +264,19 @@ def test_english_excerpt_requires_evidence_and_cannot_hide_a_narrator(story):
 _LETTER = "“致打开这扇门的人：\n\n我是当年的值班员。\n\n封台之前，我把星图留给你了。\n\n周明远”"
 
 
-@pytest.mark.parametrize("intro", ["林岚打开信封，信纸泛黄。", "她拆开了信封。", "她展开信纸，上面写道："])
+@pytest.mark.parametrize(
+    "intro",
+    [
+        "林岚打开信封，信纸泛黄。",
+        "她拆开了信封。",
+        "她展开信纸，上面写道：",
+        "林岚蹲在天文台台阶上，把信纸展开。海风从坡下卷上来，纸角扑簌簌地抖。",
+        "她将这封信轻轻展开。",
+        "她把那张信纸摊开了。",
+        "林岚把信封拆开，上面写着：",
+        "他把信读完了。",
+    ],
+)
 @pytest.mark.parametrize("separator", ["\n", "\n\n", "\r\n"])
 def test_chinese_signed_excerpt_is_not_first_person_narration(intro, separator):
     letter = _LETTER.replace("\n\n", separator)
@@ -279,6 +291,20 @@ def test_chinese_signed_excerpt_is_not_first_person_narration(intro, separator):
     "intro,letter",
     [
         ("林岚站在天文台前。", _LETTER),
+        ("她没有把信纸展开。", _LETTER),
+        ("她不肯将这封信轻轻展开。", _LETTER),
+        ("他还没来得及把信封拆开。", _LETTER),
+        ("她拒绝再把信纸摊开。", _LETTER),
+        ("她没能把信纸打开。", _LETTER),
+        ("她并未将这封信拆开。", _LETTER),
+        ("她把信纸展开前停了手。", _LETTER),
+        ("她把信纸展开，又把信纸收起。", _LETTER),
+        ("她展开信纸，又将这封信烧掉了。", _LETTER),
+        ("她打算把信封拆开。", _LETTER),
+        ("她把信封放在桌上。", _LETTER),
+        ("她把信息展开。", _LETTER),
+        ("她把信纸展开。\n远处传来了脚步声。", _LETTER),
+        ("她把信纸展开。", _LETTER.replace("周明远”", "")),
         ("林岚收起信纸。", _LETTER),
         ("林岚打开信封，然后烧掉了信纸。", _LETTER),
         ("她没有拆开信封。", _LETTER),
