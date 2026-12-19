@@ -12,6 +12,7 @@ import copy
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -166,6 +167,71 @@ def _configure_safe_logging(event_log_path: Optional[Path] = None) -> ModelEvent
     return collector
 
 
+_SENTENCE_END = re.compile(r"""[.!?]+["”’')\]]*(?=\s|$)""")
+
+
+def _english_fixture_issue(text: str, *, opening: bool) -> str:
+    """Check the fixed release fixture only. Never put generated text in the report."""
+    size = len(text.split())
+    if opening:
+        if not re.search(r"\bobservatory\b", text, re.I) or not re.search(
+            r"\b(?:sealed|locked|padlocked|bolted|barred|shuttered|boarded up)\b", text, re.I
+        ):
+            return "opening_topic"
+        if not 60 <= size <= 90:
+            return "opening_length"
+    elif not 1 <= size <= 40:
+        return "continuation_length"
+    ends = list(_SENTENCE_END.finditer(text))
+    if not ends or ends[-1].end() != len(text):
+        return "opening_incomplete" if opening else "continuation_incomplete"
+    if not opening and len(ends) != 2:
+        return "continuation_sentences"
+    return ""
+
+
+def _generate_english_fixture(generator: Any, retries: list[str], *, story: str = "") -> str:
+    opening = not story
+    if opening:
+        prompt = (
+            "Write a fictional opening in 60-90 words about a traveler finding a sealed observatory. "
+            'Use the words "sealed observatory" in the first sentence. Aim for 75 words. '
+            "End on a complete sentence. Return only the story text."
+        )
+        system = "You are a production story writer. Do not mention this test."
+    else:
+        prompt = (
+            "Continue this opening in two complete sentences, using at most 40 words in total. "
+            "Keep the observatory setting. Return only the continuation.\n\n" + story
+        )
+        system = "You are continuing a production story."
+
+    # A successful HTTP response can still miss a content constraint. One new
+    # sample per stage, keeping the accepted opening on a continuation retry.
+    for attempt in range(2):
+        result = generator.generate_completion(
+            prompt,
+            system_prompt=system,
+            language="en",
+            retry_count=1,
+            max_tokens=512 if opening else 256,
+            thinking=False,
+        )
+        text = (result or "").strip()
+        issue = _english_fixture_issue(text, opening=opening)
+        if not issue:
+            return text
+        if attempt:
+            break
+        retries.append(issue)
+        correction = (
+            'Start with the traveler discovering a "sealed observatory". Write 70 to 80 words.'
+            if opening else "Write exactly two short sentences of about 12 words each."
+        )
+        prompt = f"Try again. {correction} Finish each sentence with punctuation.\n\n{prompt}"
+    raise ValueError(issue)
+
+
 def _run_text_checks(generator: Any) -> Dict[str, Any]:
     from src.observability.request_context import RequestContext, request_context
 
@@ -175,29 +241,9 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
         feature="release_model_smoke",
     )
     with request_context(context):
-        story = generator.generate_completion(
-            "Write a fictional opening in 60-90 words about a traveler finding a sealed observatory."
-            " End on a complete sentence. Return only the story text.",
-            system_prompt="You are a production story writer. Do not mention this test.",
-            language="en",
-            retry_count=1,
-            max_tokens=512,
-            thinking=False,
-        )
-        if not story or not story.strip():
-            raise ValueError("empty story output")
-        continuation = generator.generate_completion(
-            "Continue this opening in two complete sentences, using at most 40 words in total."
-            " Keep the observatory setting. Return only the continuation.\n\n"
-            f"{story}",
-            system_prompt="You are continuing a production story.",
-            language="en",
-            retry_count=1,
-            max_tokens=256,
-            thinking=False,
-        )
-        if not continuation or not continuation.strip():
-            raise ValueError("empty continuation output")
+        retries: list[str] = []
+        story = _generate_english_fixture(generator, retries)
+        continuation = _generate_english_fixture(generator, retries, story=story)
         options = generator.generate_options_only(
             story_description=story,
             player_state={"week": 0, "age": 22, "energy": 70, "mood": 60, "knowledge": 50},
@@ -221,6 +267,8 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
     return {
         "story_nonempty": True,
         "opening_words": len(story.split()),
+        "opening_topic_matched": True,
+        "quality_retries": retries,
         "continuation_nonempty": True,
         "continuation_words": len(continuation.split()),
         "options": len(options.options),

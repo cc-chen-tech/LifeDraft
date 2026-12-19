@@ -209,14 +209,14 @@ def test_unfinished_recovery_cannot_be_accepted(bad_end):
     assert len(requests) == 2
 
 
-@pytest.mark.parametrize("double_cut", [False, True])
-def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(double_cut):
+@pytest.fixture
+def smoke_text():
     opening = (
         "On the last morning of winter, a traveler reached a sealed observatory. "
         "She brushed snow from the brass lock and held her lantern close. "
         "Inside the keyhole a star was turning, its light just bright enough "
         "to reveal a tiny inscription in her own handwriting. She knew that "
-        "the words would fade the instant she read them aloud."
+        "the words would fade the instant she read them aloud to herself."
     )
     continuation = "She closed her eyes. Behind the door a clock began to strike."
     options = json.dumps(
@@ -232,6 +232,12 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
             ]
         }
     )
+    return opening, continuation, options, '{"ok":true,"items":["ready"]}'
+
+
+@pytest.mark.parametrize("double_cut", [False, True])
+def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(double_cut, smoke_text):
+    opening, continuation, options, structured = smoke_text
     opening_parts = (
         # The first cut is inside "traveler". The second includes the requested
         # four-word overlap and ends at a space, so the third needs no overlap.
@@ -243,7 +249,7 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
         *opening_parts,
         (continuation, "stop"),
         (options, "stop"),
-        ('{"ok":true,"items":["ready"]}', "stop"),
+        (structured, "stop"),
     ) as (gen, requests, events):
         details = _run_text_checks(gen)
     assert len(requests) == len(events) == len(opening_parts) + 3
@@ -259,6 +265,79 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
     assert details["opening_words"] == len(opening.split())
     assert details["continuation_words"] == len(continuation.split())
     assert opening not in json.dumps(details)
+
+
+@pytest.mark.parametrize(
+    "invalid,reason",
+    [
+        ("door", "opening_topic"),
+        ("observatorykeeper", "opening_topic"),
+        ("unsealed", "opening_topic"),
+        ("too few", "opening_length"),
+        ("too many", "opening_length"),
+        ("unfinished", "opening_incomplete"),
+    ],
+)
+def test_smoke_rechecks_the_revised_opening_before_using_it(smoke_text, invalid, reason):
+    opening = smoke_text[0]
+    rejected = {
+        "door": opening.replace("sealed observatory", "iron door"),
+        "observatorykeeper": opening.replace("observatory", "observatorykeeper"),
+        "unsealed": opening.replace("sealed observatory", "open observatory"),
+        "too few": opening.replace("last morning", "morning"),
+        "too many": opening + " The snow fell." * 11,
+        "unfinished": opening.rstrip("."),
+    }[invalid]
+    with provider(*[(s, "stop") for s in (rejected, *smoke_text)]) as (gen, requests, events):
+        details = _run_text_checks(gen)
+    assert len(requests) == len(events) == 5
+    assert details["opening_words"] == 60 and details["opening_topic_matched"]
+    assert details["quality_retries"] == [reason]
+    assert opening in requests[2][0]["messages"][-1]["content"]
+    assert rejected not in requests[1][0]["messages"][-1]["content"]
+    assert rejected not in json.dumps(details)
+
+
+@pytest.mark.parametrize(
+    "draft,reason",
+    [
+        ("She waited. " + "Snow " * 38 + "fell.", "continuation_length"),
+        ("She waited. He listened", "continuation_incomplete"),
+        ("Night fell.", "continuation_sentences"),
+        ("She waited. Night fell. The stars rose.", "continuation_sentences"),
+    ],
+)
+def test_smoke_repairs_only_the_out_of_contract_continuation(smoke_text, draft, reason):
+    opening, continuation, options, structured = smoke_text
+    parts = (opening, draft, continuation, options, structured)
+    with provider(*[(s, "stop") for s in parts]) as (gen, requests, events):
+        details = _run_text_checks(gen)
+    assert len(requests) == len(events) == 5
+    assert all(opening in req["messages"][-1]["content"] for req, _ in requests[1:3])
+    assert details["continuation_words"] == 12 and details["quality_retries"] == [reason]
+
+
+def test_smoke_rejects_repeated_off_topic_stops_before_generating_options(smoke_text):
+    wrong = smoke_text[0].replace("sealed observatory", "iron door")
+    parts = (wrong, wrong, *smoke_text[2:])
+    with provider(*[(s, "stop") for s in parts]) as (gen, requests, events):
+        with pytest.raises(ValueError, match="opening_topic") as exc:
+            _run_text_checks(gen)
+    assert wrong not in str(exc.value)
+    assert len(requests) == len(events) == 2
+
+
+def test_smoke_accepts_inclusive_upper_bounds_and_closing_quotes(smoke_text):
+    opening, _, options, structured = smoke_text
+    opening += " The snow fell." * 10
+    continuation = "“" + "Go " * 18 + "now!” She " + "ran " * 19 + "home."
+    with provider(
+        (opening, "stop"), (continuation, "stop"), (options, "stop"), (structured, "stop")
+    ) as (gen, requests, events):
+        details = _run_text_checks(gen)
+    assert (details["opening_words"], details["continuation_words"]) == (90, 40)
+    assert not details["quality_retries"]
+    assert len(requests) == len(events) == 4
 
 
 def test_extraction_recovery_keeps_non_thinking_policy_and_language():
