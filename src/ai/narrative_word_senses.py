@@ -90,7 +90,7 @@ _APPROACH_BEND = _before(
     r"miss(?:es|ed|ing)?|oversh(?:oot(?:s|ing)?|ot)|(?:approach|reach)(?:es|ed|ing)?"
     r"|round(?:s|ed|ing)?|look(?:s|ed|ing)?[ \t]+for|mak(?:es?|ing)|made"
 )
-_TAKE_BEND = _before(r"tak(?:es?|ing|en)|took")
+_ROAD_MANEUVER = _before(r"tak(?:es?|ing|en)|took")
 _BEND_REFERENCE = _before(rf"{_TURN_REFERENCE}|{_TURN_MODIFIER}")
 
 # A direct handoff in dialogue needs a reason tied to a physical object.
@@ -341,7 +341,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 lead = before[:owner.start()]
                 motion = _APPROACH_BEND.search(lead)
                 if not motion and route.group("road"):
-                    motion = _TAKE_BEND.search(lead)
+                    motion = _ROAD_MANEUVER.search(lead)
                 return bool(motion and not _UI_COMMAND.search(lead[:motion.start()]))
             bend = _BEND_REFERENCE.search(before)
             return not (bend and _UI_COMMAND.search(before[:bend.start()]))
