@@ -2048,3 +2048,121 @@ def test_readings_and_personal_messages_are_not_automatically_interface_commands
 )
 def test_an_explicit_instruction_is_not_a_measurement_or_personal_report(command):
     assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "to call for help and Mara ran", "to raise the alarm and she hurried",
+        "to open the gate and the guard came", "to send a message and Dr. Chen tried",
+        "so that the doors would open and her younger brother went",
+        "to call the captain and the other men rushed", "to get help and Lily came",
+        "to ask for help and Mara scrambled", "to call for help and then Mara ran",
+        "to warn the others and King rushed", "to help Mara and John ran",
+    ],
+)
+def test_an_action_with_its_own_subject_can_follow_the_purpose_of_a_control(clause):
+    for action in ("save the child", "turn the key", "lift the heavy load"):
+        story = f"She watched him click the icon {clause} to {action}."
+        assert quick_validate_story(story, language="en").passed, story
+        label = f"She watched him click the icon marked Wait {clause} to {action}."
+        assert len(QuickValidator()._check_forbidden_words(label, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "object_phrase",
+    [
+        "a game of chess", "the old record player", "a picture of the old record player",
+        "the cooling system", "a sharp turn in the road", "a heavy load", "a football player",
+        "the current water level", "the spirit level", "an old record player",
+    ],
+)
+def test_a_display_can_depict_a_physical_object_or_event(object_phrase):
+    for verb in ("showed", "shows", "displayed", "was showing"):
+        scene = f"The screen {verb} {object_phrase}."
+        assert quick_validate_story(scene, language="en").passed, scene
+        assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "the words Play a Game of Chess", "the instruction to turn the key",
+        "a message asking her to save the child", "a label reading Old Record Player",
+        "a button marked Start the Cooling System", "a prompt to keep the camera level",
+        "the following text Check the Water Level", "an option to restart the engine",
+        "how to turn on the pump", "Start the Cooling System", '"Keep the Camera Level"',
+    ],
+)
+def test_displayed_text_or_instructions_retain_their_source(label):
+    for verb in ("showed", "displayed"):
+        text = f"The screen {verb} {label}."
+        expected = 2 if "option" in label else 1  # Both the option and its restart action.
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == expected, text
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "while keeping the camera level", "before Starting the Cooling System",
+        "before starting the cooling system", "after Checking the Water Level",
+        "when lifting the heavy load", "while slowly lifting the heavy load",
+        "after playing a game of chess", "upon touching the record player",
+    ],
+)
+def test_a_dependent_action_still_belongs_to_a_reported_instruction(action):
+    for report in ("The screen instructed her to wait", "The prompt said Wait", "The menu displayed Wait"):
+        text = f"{report} {action}."
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+    scene = f"She watched him click the icon {action}."
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "part",
+    ["back", "base", "rear", "frame", "housing", "bezel", "underside", "metal casing", "back panel"],
+)
+def test_a_button_on_the_monitor_housing_can_be_a_physical_object(part):
+    for device in ("the monitor", "the screen", "his phone display"):
+        for preposition in ("on", "at"):
+            action = f"press the button {preposition} the {part} of {device} and turn the key."
+            story = "She watched him " + action
+            assert quick_validate_story(story, language="en").passed, story
+            assert len(QuickValidator()._check_forbidden_words("Please " + action, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The screen showed them playing a game of chess.",
+        "The screen showed two men playing a game of chess.",
+        "The screen showed him playing a game of chess.",
+        "The screen showed a boy trying to save the child.",
+        "The screen showed her an old record player.",
+        "The screen said Wait while King ran to save the child.",
+        "The screen said Wait while Lily went to turn the key.",
+    ],
+)
+def test_people_in_a_picture_and_a_new_subject_are_not_command_text(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "The screen showed a hint to save the child.", "The screen displayed a tip to turn the key.",
+        "The prompt said Wait Before Starting Main Cooling System.",
+        "The screen said Wait before Gently Lifting the Heavy Load.",
+        "She saw him press the button in the top-left of the screen and turn the key.",
+        "She saw him press the button at the upper-right of the display and turn the key.",
+        "She saw him press the button in the lower left of the monitor and turn the key.",
+    ],
+)
+def test_caps_and_hyphens_do_not_change_the_ownership_of_an_instruction(prompt):
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt
+
+
+@pytest.mark.parametrize("action", ["Start Cooling System", "Test Heating System", "Inspect Ventilation System"])
+def test_equipment_labels_are_not_people_depicted_performing_an_action(action):
+    assert len(QuickValidator()._check_forbidden_words(f"The screen displayed {action}.", "en")) == 1

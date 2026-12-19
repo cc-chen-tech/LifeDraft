@@ -570,7 +570,12 @@ _DISPLAY_LOCATION = re.compile(
     # The control may be in a named region of the display. Do not
     # extend the match to an unrelated object beside the display.
     rf"(?:on|in|at|within|inside)[ \t]+"
-    rf"(?:(?:{_TURN_DETERMINER}[ \t]+)?(?:{_ACTOR_WORD}[ \t]+){{1,4}}of[ \t]+)?"
+    # Match a region of the picture, not an arbitrary part of the
+    # device. A bezel, back or base can carry a physical button.
+    rf"(?:(?:{_TURN_DETERMINER}[ \t]+)?(?:{_ACTOR_WORD}[ \t]+){{0,3}}"
+    r"(?:(?:top|bottom|upper|lower)[-‐‑])?"
+    r"(?:top|bottom|left|right|middle|cent(?:er|re)|corner|side|edge|half|region|area|section|pane|quadrant)"
+    r"[ \t]+of[ \t]+)?"
     rf"(?:{_TURN_DETERMINER}[ \t]+)?"
     rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_DISPLAY_PART}\b", re.I
 )
@@ -595,8 +600,15 @@ _NEW_SUBJECT = re.compile(
 _ACCOMPANYING_ACTION = re.compile(
     r"\b(?:while|before|after|when|upon)[ \t]+(?:[a-z-]+ly[ \t]+){0,2}[a-z-]+ing\b(?![ \t]+to\b)", re.I
 )
-# "To help Mara and John ..." coordinates two recipients, not actions.
-_CONTROL_PURPOSE = re.compile(r"\b(?:to|so[ \t]+that)\b[^,;]*\Z", re.I)
+# "To help Mara and John ..." coordinates two recipients. An earlier
+# infinitive on its own does not govern a later "and Mara ran ...".
+_JOINT_RECIPIENT = _before(
+    rf"(?:to[ \t]+(?:{_REQUEST_VERB}|let|allow|enable|make|have|give|invite|teach)|so[ \t]+that)[ \t]+{_ACTOR}"
+)
+# The second person can also start a fresh clause after "to help Mara".
+_PAST_VERB = r"(?:[a-z-]+ed|ran|came|went|stood|began|fell|drove|rose|had|was|were|did|took|left)"
+_PAST_ACTION = re.compile(rf"and[ \t]+{_ACTOR}[ \t]+{_PAST_VERB}\b", re.I)
+_PERSON_PREDICATE = _after(rf"{_PAST_VERB}|{_MODAL}|is|has|[a-z-]+s")
 # A mechanical action can give rise to another ("press the switch to
 # turn on the lamp"). This is different from an explicit label or icon.
 _MECHANICAL_PURPOSE = re.compile(
@@ -641,6 +653,18 @@ _REPORTING_VERB = (
 _DIRECT_REPORT = re.compile(
     rf"\b{_INTERFACE_NAME}{_GESTURE_ADVERBS}[ \t]+"
     rf"(?P<action>(?:{_MODAL}[ \t]+)?(?:{_REPORTING_VERB}|{_REQUEST_VERB}))\b", re.I,
+)
+# A display can show a scene or an object. Only remove the source as
+# evidence of a command. The word still needs an ordinary sense, and
+# explicit captions, instructions and gestures are checked separately.
+_DEPICTED_OBJECT = re.compile(
+    rf"(?:{_MODAL}[ \t]+)?(?:show(?:s|ed|n|ing)?|display(?:s|ed|ing)?)[ \t]+"
+    rf"(?:(?:{_TURN_DETERMINER}|{_CARDINAL})|(?:me|you|him|her|us|them)[ \t]+"
+    rf"(?:{_TURN_DETERMINER}|{_CARDINAL}|[a-z-]+ing))[ \t]+", re.I,
+)
+_DISPLAY_TEXT = re.compile(
+    rf"""\b(?:{_CONTROL_NOUN}|{_INTERFACE_NAME}|words?|text|captions?|commands?|directions?|orders?|tips?|hints?|"""
+    r"""label(?:l?ed|s)?|marked|saying|reading|how[ \t]+to)\b|["“‘:：]""", re.I,
 )
 _REPORTED_COMMAND = _before(
     _REPORTING_VERB
@@ -823,22 +847,29 @@ def _describes_hardware(command: re.Match[str]) -> bool:
 
 
 def _independent_clause(tail: str) -> bool:
-    if _ACCOMPANYING_ACTION.search(tail):
+    for action in _NEW_SUBJECT.finditer(tail):
+        # Titles often capitalize a participle ("Before Starting ...").
+        # A name in the same position can have its own verb ("King ran").
+        if gerund := _ACCOMPANYING_ACTION.match(tail, action.start()):
+            if not _PERSON_PREDICATE.match(tail[gerund.end():]):
+                continue
+        if action["joint"] and _JOINT_RECIPIENT.search(tail, 0, action.start()):
+            if not _PAST_ACTION.match(tail, action.start()):
+                continue
         return True
-    return any(
-        not action["joint"] or not _CONTROL_PURPOSE.search(tail, 0, action.start())
-        for action in _NEW_SUBJECT.finditer(tail)
-    )
+    return False
 
 
 def _separate_action(command: re.Match[str]) -> bool:
     """A new subject can end a narrated gesture, but cannot end an explicit label."""
-    return bool(
-        command["target"] and not (command["caption"] or command["quoted"])
-        and not command["target"].rstrip().endswith((":", "："))
-        # "Then" can introduce the new subject or a step in a label.
-        and _independent_clause(command.string[command.end("target"):])
-    )
+    if not command["target"] or command["caption"] or command["quoted"]:
+        return False
+    if command["target"].rstrip().endswith((":", "：")):
+        return False
+    # An actor may click while carrying a load. Inside a reported
+    # instruction, "while carrying ..." still belongs to the instruction.
+    tail = command.string[command.end("target"):]
+    return _independent_clause(tail) or bool(_ACCOMPANYING_ACTION.search(tail))
 
 
 def _join_titles(text: str) -> str:
@@ -854,6 +885,8 @@ def _enclosing_command(lead: str, word: str = "") -> bool:
     # A screen can give instructions without saying "click". The person
     # beside the screen, or a subsequent independent action, is different.
     for report in _DIRECT_REPORT.finditer(clause):
+        if _DEPICTED_OBJECT.match(clause, report.start("action")) and not _DISPLAY_TEXT.search(clause, report.end()):
+            continue
         if word == "level" and _INSTRUMENT_READING.match(clause, report.start("action")):
             continue
         if _interface_subject(clause[:report.start("action")]) and not _independent_clause(clause[report.end():]):
