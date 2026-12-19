@@ -1288,12 +1288,6 @@ class CharacterCreator:
 
         def generate(user_prompt: str) -> str:
             nonlocal hold
-            if user_prompt != prompt and preview:
-                user_prompt += (
-                    f"\n开头已展示，必须原样保留以下开头，只精简后文。返回含此开头的全文。\n{preview}"
-                    if self.language == "zh"
-                    else f"\nCopy this visible opening verbatim at the start of the full revision.\n{preview}"
-                )
             story = self.ai_generator.generate_completion(
                 **request, prompt=user_prompt, language=self.language,
                 stream_callback=forward, request_timeout=tracker.cap_timeout(),
@@ -1306,9 +1300,7 @@ class CharacterCreator:
                 return self.ai_generator.generate_stream(  # type: ignore[no-any-return]
                     **request, prompt=prompt, request_timeout=tracker.cap_timeout()
                 )
-            story = generate_bounded_prose(prompt, tracker, generate)
-            if not story.startswith(preview):
-                raise ValueError("Opening revision changed the visible preview")
+            story = generate_bounded_prose(prompt, tracker, generate, opening_preview=lambda: preview)
             if len(story) > len(preview):
                 stream_callback(story[len(preview):])
             return story

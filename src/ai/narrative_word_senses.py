@@ -163,17 +163,46 @@ _PASS_VEHICLE = _after(
 # ambiguous ("they played a borrowed level"). Keep the whole phrase for
 # commands such as "Press Use a spirit level".
 _TOOL_OWNER = rf"(?:a|the|{_POSSESSIVE})"
+_HOLD_TOOL = r"(?:hold(?:s|ing)?|held|pick(?:s|ed|ing)?[ \t]+up)"
+_CARRY_TOOL = r"(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?|carr(?:y|ies|ied|ying)|put(?:ting)?[ \t]+down)"
+_TOOL_ACTION = (
+    rf"(?:{_HOLD_TOOL}|{_CARRY_TOOL}|lift(?:s|ed|ing)?|reach(?:es|ed|ing)?[ \t]+for)"
+)
 _LEVEL_TOOL = _before(
     r"(?:measur(?:e[sd]?|ing)|(?:check|inspect)(?:s|ed|ing)?)(?:[ \t]+[a-z-]+){1,4}"
     rf"[ \t]+(?:with|using)[ \t]+{_TOOL_OWNER}(?:[ \t]+borrowed)?"
-    rf"|(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?)[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
-    rf"|(?:(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?)[ \t]+)?(?:{_TOOL_OWNER}[ \t]+)?"
+    rf"|{_TOOL_ACTION}[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
+    rf"|(?:{_TOOL_ACTION}[ \t]+)?(?:{_TOOL_OWNER}[ \t]+)?"
     r"(?:borrowed[ \t]+)?(?:spirit|bubble|laser|(?:carpenter|builder|surveyor)['’]s)"
 )
-_LEVEL_PROGRESS = _before(
-    r"(?:earn(?:ed|s|ing)?|gain(?:ed|s|ing)?|unlock(?:ed|s|ing)?)(?:[ \t]+[a-z-]+){0,3}"
+# A later mention of the instrument often drops its full name. Require
+# handling the tool or listing it alongside another piece of equipment.
+_LEVEL_MATERIAL = r"(?:brass|steel|wooden|metal|aluminium|aluminum)"
+_HELD_LEVEL = _before(
+    rf"(?:(?:the[ \t]+)?person[ \t]+)?{_HOLD_TOOL}"
+    rf"[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
 )
+_CARRIED_LEVEL = _before(
+    rf"{_CARRY_TOOL}[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
+)
+_TOOL_LIST = _after(
+    r"and[ \t]+(?:a|the|two|some)[ \t]+"
+    r"(?:notebooks?|rulers?|pencils?|tape[ \t]+measures?|measuring[ \t]+tape|hammers?|chisels?)"
+)
+_MATERIAL_LEVEL = _before(rf"{_TOOL_OWNER}[ \t]+{_LEVEL_MATERIAL}")
+_SUPPLIES = re.compile(r"^,[ \t]+(?:a|the)[ \t]+(?:tin|box|roll|coil|bag|jar)[ \t]+of\b", re.I)
 _LEVEL_LABEL = _before(r"(?:new|previous|next|current|last|bonus|starting|difficulty)")
+# A progression verb must govern the instrument phrase directly. In
+# "reached for her spirit level", the preposition prevents that reading.
+_LEVEL_BOUNDARY = (
+    rf"(?:{_TOOL_ACTION}|for|to|by|from|across|along|over|under|behind|past|above|below|into"
+    r"|through|at|on|in|inside|outside|around|near|beyond|beside|towards?|beneath|onto"
+    r"|between|underneath|alongside|as|while|and|or|but|then)"
+)
+_LEVEL_PROGRESS = _before(
+    r"(?:(?:earn|gain|unlock)(?:ed|s|ing)?|reach(?:ed|es|ing)?|complet(?:e[sd]?|ing))"
+    rf"(?:[ \t]+(?!{_LEVEL_BOUNDARY}\b)[a-z-]+(?:['’]s)?){{0,4}}"
+)
 # Recognize the physical subject together with its predicate, so that
 # an unquoted label cannot hide a command behind "is supposed to".
 _MECHANISM = (
@@ -189,6 +218,12 @@ _BY_HAND = _after(
     r"(?:(?:it|them)[ \t]+)?(?:by[ \t]+hand|manually|with[ \t]+both[ \t]+hands)"
 )
 _MANUAL_SUBJECT = _before(rf"{_MECHANISM}|{_MODAL}[ \t]+{_RESCUER}")
+_TWIST = _before(
+    rf"(?:with|(?:give[sn]?|gave|giving)[ \t]+{_MECHANISM})[ \t]+"
+    r"(?:a|one)(?:[ \t]+single)?[ \t]+(?:stiff|firm|slow|hard|quick|careful|deliberate|slight)"
+    rf"|(?:give[sn]?|gave|giving)[ \t]+{_MECHANISM}[ \t]+(?:a|one)(?:[ \t]+more)?"
+)
+_ROTATING_OBJECT = _after(rf"of[ \t]+{_MECHANISM}")
 
 # A direct handoff in dialogue needs a reason tied to a physical object.
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
@@ -225,9 +260,18 @@ _RESCUE = _after(
     rf"){_OBJECT_BOUNDARY}"
     rf"|{_POSSESSIVE}[ \t]+(?:breath|strength|voices?){_OBJECT_BOUNDARY}"
 )
+# "Save it" remains ambiguous without both a cost and a complete object.
+_PRESERVATION_COST = _before(
+    r"(?:(?:(?:it(?:['’]s|[ \t]+(?:is|was))|(?:is|was)[ \t]+it)[ \t]+)?"
+    r"(?:well[ \t]+)?worth[ \t]+the[ \t]+(?:money|effort|trouble|expense|risk)"
+    r"|(?:rais(?:e[sd]?|ing)|spend(?:s|ing)?|spent)[ \t]+(?:the|enough)[ \t]+(?:money|funds))"
+    r"[ \t]+to"
+)
+_PRESERVED_OBJECT = _after(rf"it{_OBJECT_BOUNDARY}")
 
 _TURN_VERB_PHRASE = (
     rf"gears?|wheels?|I|we|you|they|{_MODAL}(?:[ \t]+{_MODIFIER}){{0,2}}|[a-z]+n['’]t"
+    rf"|(?:I|we|you|he|she|it|they)['’](?:ll|d)(?:[ \t]+{_MODIFIER}){{0,2}}"
     r"|(?:have|has|had|begins?|began|begun|beginning|start(?:s|ed|ing)?|tried|refused|managed)\s+to"
     # "The leaves turn" has a plant as its subject. Bare "leaves" can
     # also be a verb, as in "She leaves turn three with a bonus."
@@ -321,6 +365,11 @@ _LABEL_CLAUSE = (
     rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_INFINITIVE})"
 )
 _CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
+# "Hold the level up" describes motion. "Hold the level-up button"
+# names a control even when the hyphen is missing.
+_LEVEL_UP_CONTROL = re.compile(
+    rf"^(?:[ \t]+|[-‐‑])up[ \t]+(?:{_CONTROL_NOUN}|menu|prompt|screen|bonus|reward)\b", re.I
+)
 _UI_COMMAND = re.compile(
     r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
     r"(?P<on>on\s+)?(?:(?:the|an?)\s+)?"
@@ -330,10 +379,11 @@ _UI_COMMAND = re.compile(
     r"(?:\s+(?:labelled|labeled|marked|named|called|reading|saying|"
     r"(?:that\s+)?(?:says|reads|shows)|with\s+(?:the\s+)?(?:text|label)))?"
     r"\s*[:：]?\s*)?"
+    # A step can introduce a label with or without quotes. Steps inside
+    # an open quote already belong to the quoted text.
+    rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}"
     r"""(?P<quoted>"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?"""
-    # Steps belong to the unquoted label even when an ordinary phrase
-    # starts after them ("Click First save your breath", "Press Next turn").
-    rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?$",
+    rf"(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?$",
     re.I,
 )
 # A bare object of the gesture ("push of the button") must end before
@@ -495,13 +545,23 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
 
     if word == "save" and _RESCUE.match(after):
         return True
+    if word == "save" and _PRESERVED_OBJECT.match(after) and (cost := _PRESERVATION_COST.search(before)):
+        return not (_is_ui_command(before, cost.start()) or _game_action_in_sentence(before, after))
     if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
         return not _is_ui_command(before, obj.start())
     if word == "level":
         if (label := _LEVEL_LABEL.search(before)) and _is_ui_command(before, label.start()):
             return False
-        if tool := _LEVEL_TOOL.search(before):
-            return not (_is_ui_command(before, tool.start()) or _LEVEL_PROGRESS.search(before))
+        tool = _LEVEL_TOOL.search(before) or _HELD_LEVEL.search(before)
+        if not tool and _TOOL_LIST.match(after):
+            tool = _CARRIED_LEVEL.search(before)
+        if not tool and _SUPPLIES.match(after):
+            tool = _MATERIAL_LEVEL.search(before)
+        if tool:
+            return not (
+                _is_ui_command(before, tool.start()) or _LEVEL_PROGRESS.search(before)
+                or _LEVEL_UP_CONTROL.match(after)
+            )
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -545,6 +605,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
             return not _is_ui_command(before, fraction.start())
+        if twist := _TWIST.search(before):
+            return not _is_ui_command(before, twist.start()) and not _game_action_in_sentence(before, after)
+        if _ROTATING_OBJECT.match(after) and (reference := _BEND_REFERENCE.search(before)):
+            return not (
+                cost or _GAME_TURN_QUALIFIER.search(reference[0]) or _is_ui_command(before, reference.start())
+                or _game_action_in_sentence(before, after)
+            )
         if motion := _ROUNDING_BEND.search(before):
             return not _is_ui_command(before, motion.start()) and not _game_action_in_sentence(before, after)
         if subject := _DESIGNED_TO_TURN.search(before):

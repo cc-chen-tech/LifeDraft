@@ -288,11 +288,13 @@ def test_opening_repair_preserves_the_live_intro_and_never_appends_a_second_draf
     chunks = []
     intro = "The rain stopped."
     final = ("The night fell." if changes_preview else intro) + " Mara went inside."
+    prompts = []
 
     class Streaming:
         quality_level = "expert"
 
         def generate_completion(self, *, prompt, stream_callback, generation_tracker, **kwargs):
+            prompts.append(prompt)
             if generation_tracker.consume("prose") == 1:
                 stream_callback("The rain")
                 stream_callback(" stopped.")
@@ -300,7 +302,11 @@ def test_opening_repair_preserves_the_live_intro_and_never_appends_a_second_draf
                 tail = " She waited." * 200
                 stream_callback(tail)
                 return intro + tail
-            assert "403" in prompt and intro in prompt
+            assert prompt.endswith(intro)
+            if len(prompts) == 2:
+                assert "403" in prompt
+            else:
+                assert changes_preview and final in prompt and "visible opening changed" in prompt
             stream_callback(final)
             return final
 
@@ -312,9 +318,9 @@ def test_opening_repair_preserves_the_live_intro_and_never_appends_a_second_draf
     if changes_preview:
         with pytest.raises(ValueError, match="preview"):
             create()
-        assert "".join(chunks) == intro
+        assert "".join(chunks) == intro and len(prompts) == 3
     else:
-        assert create() == "".join(chunks) == final
+        assert create() == "".join(chunks) == final and len(prompts) == 2
 
 
 def test_quality_enum_does_not_fall_back_to_expert_limits():
@@ -1136,6 +1142,17 @@ def test_name_rejected_before_compression_is_identified_after_the_entire_draft(
         "She measured the dome's drift with a borrowed level and a notebook.",
         '"Then turn it by hand and let me see."',
         '"The ring won\'t turn." "The ring is supposed to turn."',
+        "“I've been up here three days with a level and a notebook, and that's the whole of it.”",
+        "That's a decision for the person holding the level, not for me.",
+        "The workbench held a few survivors: a brass level, a tin of dried-out grease, and a ledger.",
+        "The key fit the lock with a stiff turn.",
+        "One turn of the crank, and the whole thing moves a hair's width.",
+        "“You’ll not turn it from the ground floor.”",
+        "“A vote to decide whether it’s worth the money to save it.”",
+        "She reached for her spirit level.",
+        "He lifted the bubble level up to eye height.",
+
+
     ],
 )
 def test_physical_action_keeps_the_first_regenerated_chapter(sentence):
@@ -1172,3 +1189,30 @@ def test_manual_motion_does_not_hide_an_actual_command_or_stream_the_rejected_dr
     assert len(requests) == 3 and "Click End Turn" not in str(requests[-1][0]["messages"])
     assert chunks == [event.event_description] == [story]
     assert event.delivery_notice is None and len(event.options) == 3
+
+
+@pytest.mark.parametrize(
+    "language,text",
+    [
+        (
+            "zh",
+            "林岚蹲在天文台台阶上，把信纸展开。海风从坡下卷上来，纸角扑簌簌地抖。"
+            "\n\n“致打开这扇门的人：\n\n我是当年的值班员。\n\n我把星图留在了观测室。\n\n周明远”"
+            "\n\n林岚仔细读了两遍。",
+        ),
+        ("en", "Mara tried the key. The key fit the lock with a stiff turn."),
+    ],
+)
+def test_custom_choice_keeps_the_first_physical_action_and_effects(language, text):
+    from src.game.story_service import StoryService
+
+    effects = {"energy": -1, "knowledge": 3, "mood": 1}
+    output = {"story_continuation": text, "effects": effects}
+    with provider((json.dumps(output), "stop")) as (gen, requests, _):
+        result = StoryService(gen, language=language).generate_custom_choice_result(
+            "A sealed gate." if language == "en" else "一扇锁住的门。",
+            "Try the key." if language == "en" else "先拆信读完。",
+            {},
+        )
+    assert result["story_continuation"] == text
+    assert result["effects"] == effects and len(requests) == 1

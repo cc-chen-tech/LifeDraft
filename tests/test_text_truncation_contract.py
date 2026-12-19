@@ -904,6 +904,103 @@ async def test_legacy_opening_only_streams_and_caches_in_range_content(opening_s
     assert "401" in requests[1][0]["messages"][-1]["content"]
 
 
+def _opening_response(*pieces):
+    """A single real SDK stream can show an intro before the oversized tail arrives."""
+    frames = []
+    for i, piece in enumerate(pieces):
+        choice = {"index": 0, "delta": {"content": piece}, "finish_reason": "stop" if i == len(pieces) - 1 else None}
+        frames.append("data: " + json.dumps({"choices": [choice]}) + "\n\n")
+    return httpx.Response(
+        200, headers={"Content-Type": "text/event-stream"}, text="".join(frames) + "data: [DONE]\n\n"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("unified", [False, True])
+@pytest.mark.parametrize("second", ["oversized", "same", "changed", "both"])
+async def test_opening_rechecks_each_revision_against_length_and_visible_prefix(
+    opening_sse, caplog, language, unified, second
+):
+    from src.ai.budgets import measure_narrative_length, resolve_scene_budget
+
+    set_feature("unified_narrative_budgets", unified)
+    budget = resolve_scene_budget(NarrativeKind.OPENING, "expert", language)
+    intro, other = ("海风吹来。", "她关上门。") if language == "zh" else ("Wind rose.", "Mara stopped.")
+    filler = "星" if language == "zh" else " star"
+
+    def draft(prefix, length):
+        return prefix + filler * (length - measure_narrative_length(prefix + ".", language)) + "."
+
+    initial = draft(intro, max(budget.length.target_max + 25, 525))
+    revised = {
+        "same": initial,
+        "oversized": draft(intro, budget.length.target_max + 89),
+        "changed": draft(other, budget.length.target_max),
+        "both": draft(other, budget.length.target_max + 1),
+    }[second]
+    accepted = draft(intro, budget.length.target_max)
+    with caplog.at_level("INFO", logger="diagnostic"), provider(
+        _opening_response(intro, initial[len(intro):]), (revised, "stop"), (accepted, "stop")
+    ) as (gen, requests, events):
+        frames = await opening_sse(gen, language)
+        replay = await opening_sse(gen, language)
+    assert frames[-1] == replay[-1] == ("complete", {"full_story": accepted})
+    assert [s for k, s in frames if k == "story"] == [intro, accepted[len(intro):]]
+    assert replay[0] == ("status", {"phase": "cached"})
+    assert len(requests) == len(events) == 3
+    assert all(req["stream"] and req["max_tokens"] == budget.max_output_tokens for req, _ in requests)
+    prompt = requests[-1][0]["messages"][-1]["content"]
+    assert prompt.endswith(intro) and revised in prompt
+    if second != "changed":
+        assert str(measure_narrative_length(revised, language)) in prompt
+    diagnostics = [r.event_data for r in caplog.records if getattr(r, "phase", "") == "opening"]
+    flags = [set(d["finding_codes"]) for d in diagnostics if d["outcome"] == "rejected"]
+    expected = {"story_too_long"} if second != "changed" else set()
+    if second in ("changed", "both"):
+        expected.add("opening_preview_changed")
+    assert flags == [{"story_too_long"}, expected]
+    assert all(intro not in str(d) and other not in str(d) for d in diagnostics)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("quality,limit", [("fast", 2), ("expert", 5)])
+@pytest.mark.parametrize("reason", ["length", "preview"])
+async def test_opening_failed_revisions_never_publish_or_cache_a_bad_result(opening_sse, quality, limit, reason):
+    set_feature("unified_narrative_budgets", False)
+    intro = "港口起雾了。"
+    first = _opening_response(intro, "星" * 519 + "。")
+    failed = [
+        (intro + "云" * (490 - i) + "。" if reason == "length" else "另一个开头。" + "星" * i + "。", "stop")
+        for i in range(1, limit)
+    ]
+    with provider(first, *failed, ("雾散了。", "stop")) as (gen, requests, _):
+        gen.quality_level = quality
+        frames = await opening_sse(gen, "zh")
+        assert len(requests) == limit
+        assert frames[-1][0] == "error" and not any(k == "complete" for k, _ in frames)
+        assert [s for k, s in frames if k == "story"] == [intro]
+        fresh = await opening_sse(gen, "zh")
+    assert fresh[0] == ("status", {"phase": "preparing"})
+    assert fresh[-1] == ("complete", {"full_story": "雾散了。"})
+    assert len(requests) == limit + 1
+
+
+@pytest.mark.asyncio
+async def test_opening_uses_only_the_budget_left_after_a_cut_and_multiple_edits(opening_sse):
+    set_feature("unified_narrative_budgets", False)
+    with provider(
+        ("灯" * 450, "length"), ("熄灭了。", "stop"),
+        ("潮" * 437 + "。", "stop"), ("风" * 417 + "。", "stop"), ("天亮了。", "stop"),
+    ) as (gen, requests, events):
+        frames = await opening_sse(gen, "zh")
+        replay = await opening_sse(gen, "zh")
+    assert frames[-1] == replay[-1] == ("complete", {"full_story": "天亮了。"})
+    assert [s for k, s in frames if k == "story"] == ["天亮了。"]
+    assert len(requests) == len(events) == 5
+    assert [e["finish_reason"] for e in events] == ["length", "stop", "stop", "stop", "stop"]
+
+
 @pytest.mark.asyncio
 async def test_overlong_opening_after_a_cut_cannot_escape_fast_budget_or_enter_cache(opening_sse):
     with provider(("Rain fell. " * 175, "length"), ("Dawn.", "stop"), ("Day broke.", "stop")) as (
