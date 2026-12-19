@@ -1112,3 +1112,76 @@ def test_handoffs_and_route_descriptions_still_require_ordinary_actions(text):
 )
 def test_a_turn_label_cannot_borrow_an_unrelated_staircase_or_direction(text):
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She paused at each turn of the staircase.",
+        "They stopped at another turn in the road.",
+        "The trail narrowed with every turn of the path.",
+        "Around each turn of the stairwell she found another mark.",
+        "There might be a lantern at any turn in the trail.",
+        "They heard voices beyond that turn of the road.",
+        "This turn in the path was steep.",
+        "She rounded one more turn in the stairway.",
+        "At every other turn of the staircase he rested.",
+        "There was frost on either turn of the road.",
+        "They passed another turn in the road.",
+        "They waited for the turn of the tide.",
+        "She waited for the turn of the tide.",
+        "They waited for the turn of the century.",
+        "She waited for the turn of the year.",
+        "He waited for a turn for the better.",
+        "He waited for his turn at the wheel.",
+        "She waited for her turn to board.",
+        "She waited for her turn to speak.",
+    ],
+)
+def test_route_determiners_and_waiting_for_physical_changes_are_ordinary(text):
+    assert quick_validate_story(text, language="en").passed
+    for command in ("Wait for your turn.", "Use this turn.", "Press End turn."):
+        result = quick_validate_story(f"{text} {command}", language="en")
+        assert [f.code for f in result.hard_findings] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Press each turn of the staircase.",
+        "Tap another turn in the road.",
+        "Click on every turn of the path.",
+        "Press the button labeled “Wait for the turn of the tide”.",
+        "She waited for the turn counter.",
+        "At each turn of the staircase she spent her bonus.",
+        "She rolled a die on another turn in the road.",
+        "He spent another turn in the stairwell.",
+        "They spent every turn in the stairway.",
+        "She used this turn in the road.",
+        "Use each turn in the staircase to earn a bonus.",
+        "They waited for the turn of the tide. Click “End turn”.",
+        "She waited for her turn to roll the dice.",
+        "She spent the last turn in the stairwell.",
+        "Use the next turn in the road.",
+    ],
+)
+def test_ui_and_spending_a_turn_take_priority_over_route_words(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text,forbidden",
+    [
+        ("She paused to touch the railing at each turn of the staircase.", False),
+        ("He tried to press his ear to every turn of the staircase.", False),
+        ("She passed the next turn in the road.", False),
+        ("They passed the first turn of the trail.", False),
+        ("He passed the rest of the turn in the stairwell.", True),
+        ("He passed his turn in the stairwell.", True),
+        ("She passed the next turn in the road and rolled the dice.", True),
+        ("Click every other turn of the staircase.", True),
+        ("Choose one more turn in the road.", True),
+    ],
+)
+def test_only_the_local_context_distinguishes_passing_a_bend_from_a_command(text, forbidden):
+    assert bool(QuickValidator()._check_forbidden_words(text, "en")) is forbidden

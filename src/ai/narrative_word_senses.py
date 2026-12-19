@@ -63,12 +63,21 @@ _POSSESSIVE = r"(?:my|your|his|her|our|their)"
 _ORDINAL_NUMBER = r"(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
 _TURN_DETERMINER = _before(rf"{_POSSESSIVE}|this|that|a|the|each|every|next|last|{_ORDINAL_NUMBER}")
 _ROUTE_COMPLEMENT = _after(r"(?:in|of)[ \t]+the[ \t]+(?:road|stairs?|staircase|stairwell|stairway|path|trail)")
-_SPENT_TURN = _before(
-    r"(?:spend|spent|use|used|lose|lost|skip|skipped|pass|passed|wait(?:ed)?[ \t]+for)"
-    r"(?:[ \t]+the[ \t]+rest[ \t]+of)?"
-    rf"(?:[ \t]+(?:a|the|{_POSSESSIVE}))?(?:[ \t]+(?:last|next|final|{_ORDINAL_NUMBER}))?"
+_TURN_MODIFIER = rf"(?:last|next|final|whole|entire|other|{_ORDINAL_NUMBER})"
+_TURN_REFERENCE = (
+    r"(?:the[ \t]+rest[ \t]+of[ \t]+)?"
+    rf"(?:a|the|each|every|another|any|either|this|that|one[ \t]+more|{_POSSESSIVE})"
+    rf"(?:[ \t]+{_TURN_MODIFIER})?"
 )
-_BEND_REFERENCE = _before(r"(?:the[ \t]+rest[ \t]+of[ \t]+)?(?:the|a)(?:[ \t]+(?:next|last|final))?")
+# Cost and timing cues qualify an otherwise ambiguous route, never an
+# independent meaning such as "waited for the turn of the tide".
+_SPENT_TURN = _before(
+    r"(?:spend|spent|use|used|lose|lost|skip|skipped|pass|wait(?:ed)?[ \t]+for"
+    r"|passed(?=[ \t]+the[ \t]+rest[ \t]+of))"
+    rf"[ \t]+(?:{_TURN_REFERENCE}|{_TURN_MODIFIER})"
+)
+_POSSESSIVE_TURN = _before(rf"{_POSSESSIVE}(?:[ \t]+{_TURN_MODIFIER})?")
+_BEND_REFERENCE = _before(rf"{_TURN_REFERENCE}|{_TURN_MODIFIER}")
 
 # A direct handoff in dialogue needs a reason tied to a physical object.
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
@@ -263,8 +272,6 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 and not _UI_COMMAND.search(before[:command.start()])
                 and not _game_action_in_sentence(before, after)
             )
-        if _SPENT_TURN.search(before):
-            return False
         if (motion := _ROUNDING_BEND.search(before)):
             return not _UI_COMMAND.search(before[:motion.start()]) and not _game_action_in_sentence(before, after)
         if _DIRECTED_OBJECT.match(after):
@@ -286,12 +293,21 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             # the same sentence wins even if the previous sentence named stairs.
             return bool(
                 (_ROUTE.search(before) or _ROUTE.search(after))
+                and not _SPENT_TURN.search(before)
                 and not _game_action_in_sentence(before, after)
                 and not _UI_COMMAND.search(before[:ordinal.start()])
                 and not _TURN_COMMAND.search(before[:ordinal.start()])
             )
-        if _ROUTE_COMPLEMENT.match(after) and (bend := _BEND_REFERENCE.search(before)):
-            return not _UI_COMMAND.search(before[:bend.start()]) and not _game_action_in_sentence(before, after)
+        if _ROUTE_COMPLEMENT.match(after):
+            # "Of the staircase" already identifies a route. An optional
+            # determiner only helps find the start of an unquoted UI label.
+            bend = _BEND_REFERENCE.search(before)
+            return not (
+                _SPENT_TURN.search(before)
+                or _POSSESSIVE_TURN.search(before)
+                or (bend and _UI_COMMAND.search(before[:bend.start()]))
+                or _game_action_in_sentence(before, after)
+            )
     if word == "option":
         prefix = None
         if re.match(r" (?:but|except) to\b", after, re.I):
