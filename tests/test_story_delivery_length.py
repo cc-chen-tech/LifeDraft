@@ -545,3 +545,140 @@ def test_quick_choice_retry_cannot_publish_an_empty_normalized_result():
                 "A sealed gate.", "Wait.", {}, stream_callback=chunks.append
             )
     assert len(requests) == 2 and not chunks
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("transition", ["A" * 81, "冷" * 91, {"bad": "shape"}])
+def test_unused_daily_transition_cannot_invalidate_a_real_choice_or_its_effects(
+    scheduled, transition
+):
+    from src.game.daily_transition import is_valid_daily_transition
+
+    story = "Mara checked the seal. " * 145 + "The bolt held."
+    player = PlayerState(player_name="Mara", timeline=_TIMELINE.copy(), timeline_version=2, age=25)
+    options = [{**opt, "transition_text": transition} for opt in _OPTIONS["options"]]
+    payload = {"options": options}
+    if scheduled:
+        payload["event_description"] = story
+    chunks = []
+    with provider((json.dumps(payload), "stop")) as (gen, requests, _):
+        if scheduled:
+            engine = RoundEventGenerator(
+                lambda: player, gen, lambda: "en", MagicMock(), MagicMock(), MagicMock()
+            )
+            event = engine._generate_scheduled_event(
+                [{"description": "Check the seal", "parties": ["Mara"]}],
+                player,
+                stream_callback=chunks.append,
+            )
+            assert chunks == [story]
+        else:
+            event = gen.generate_options_only(story, player.to_dict(), {}, "en")
+    assert [opt.text for opt in event.options] == [opt["text"] for opt in options]
+    assert [opt.effects for opt in event.options] == [opt["effects"] for opt in options]
+    assert [opt.likely_choice for opt in event.options] == [True, False, False]
+    assert len({opt.transition_text for opt in event.options}) == 3
+    assert all(
+        is_valid_daily_transition(opt.transition_text, language="en") for opt in event.options
+    )
+    assert len(requests) == 1
+    assert "80 characters" in requests[0][0]["messages"][-1]["content"]
+
+
+def test_weekly_transitions_and_invalid_choice_fields_still_use_the_strict_schema():
+    from src.ai.option_generator import OptionGenerator
+
+    valid = {
+        "text": "Study the chart",
+        "effects": {"mood": 2},
+        "transition_text": "An old light shines over the waves.",
+    }
+    bad = {**valid, "transition_text": "A" * 81}
+    wrong = {**valid, "text": "A" * 201}
+    assert [
+        opt.transition_text for opt in OptionGenerator._parse_candidate_options([bad, valid, wrong])
+    ] == [valid["transition_text"]]
+    assert not OptionGenerator._parse_candidate_options([wrong], daily_mode=True)
+
+
+@pytest.mark.parametrize("custom", [True, False])
+def test_english_letter_passes_before_a_second_post_choice_request(custom):
+    from src.game.story_service import StoryService
+
+    letter = (
+        "Mara studied the handwritten letter.\n\n'To whoever finds this key—\n\n"
+        "I sealed the old dome. Turn it counterclockwise to release the latch.\n\n"
+        "—E. Voss'\n\nShe looked up."
+    )
+    output = (
+        json.dumps(
+            {"story_continuation": letter, "effects": {"energy": -1, "knowledge": 3, "mood": 1}}
+        )
+        if custom
+        else letter
+    )
+    with provider((output, "stop")) as (gen, requests, _):
+        service = StoryService(gen, language="en")
+        if custom:
+            result = service.generate_custom_choice_result("A sealed gate.", "Read the letter.", {})
+            assert result["effects"]["knowledge"] == 3
+            assert result["story_continuation"] == letter
+        else:
+            chunks = []
+            assert (
+                service.generate_story_continuation(
+                    "A sealed gate.", "Read the letter.", {}, stream_callback=chunks.append
+                )
+                == letter
+            )
+            assert chunks == [letter]
+        assert len(requests) == 1
+
+
+def test_real_turn_constructions_share_a_single_story_request():
+    story = (
+        "One lock to turn. Halfway up the first turn she found a tread. "
+        "A voice came from somewhere above the turn. She watched the dome turn again. "
+        "Turn it counterclockwise. " + "The bolt held. " * 200
+    ).strip()
+    chunks = []
+    with provider((story, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert chunks == [event.event_description] == [story]
+    assert len(requests) == 2 and event.delivery_notice is None
+
+
+@pytest.mark.parametrize(
+    "language,n,limit,marker",
+    [
+        ("en", 1077, 900, "[End Rejected Draft]"),
+        ("zh", 2082, 1400, "【上一稿结束】"),
+    ],
+)
+@pytest.mark.parametrize("also_first_person", [False, True])
+def test_overrun_repair_ends_with_explicit_reduction_instead_of_minor_edits(
+    language, n, limit, marker, also_first_person
+):
+    oversized = ("Rain. " * n).strip() if language == "en" else "雨" * (n - 1) + "。"
+    if also_first_person:
+        oversized = (
+            ("I waited. " + "Rain. " * (n - 2)).strip()
+            if language == "en"
+            else "我" + oversized[1:]
+        )
+    final = ("Rain fell. " * 310 + "She waited.") if language == "en" else "雨落在海面上。" * 132
+    chunks = []
+    with provider((oversized, "stop"), (final, "stop"), (json.dumps(_OPTIONS), "stop")) as (
+        gen,
+        requests,
+        _,
+    ):
+        event = _daily(gen, language, chunks)
+    assert chunks == [event.event_description] == [final]
+    prompt = requests[1][0]["messages"][-1]["content"]
+    assert marker in prompt
+    tail = prompt.rsplit(marker, 1)[1]
+    assert str(n) in tail and str(limit) in tail and str(n - limit) in tail
+    assert "fix only the listed issues" not in tail.lower() and "只修正上述问题" not in tail
+    if also_first_person:
+        assert ("first-person" if language == "en" else "第一人称") in prompt

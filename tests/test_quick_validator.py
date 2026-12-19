@@ -519,3 +519,135 @@ class TestQuickValidateStory:
         result = quick_validate_story(story, available_people=["小明", "小红"], language="zh")
         # Should pass with correct names
         assert result.passed is True
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "One bar to cut through, one lock to turn, and whatever lay inside had waited long enough.",
+        "Then a voice, dry and careful, from somewhere above the turn: “Who is there?”",
+        "Halfway up the first turn she found a tread. A voice came from below the turn.",
+        "She waited just beyond the turn.",
+        "Around the turn there was only a stretch of wet stone.",
+        "The radiator valve sticks. Turn it counterclockwise, then once more clockwise.",
+        "Turn it anti-clockwise.",
+        "Turn clockwise until the pin drops.",
+        "Turn the rusty valve a little to the left.",
+        "It took both hands to turn the brass key.",
+        "She tried to turn the old crank.",
+        "“I want to see the dome turn again.” she said.",
+        "She saw the handle turn in the dark.",
+        "He listened to the gears turn.",
+        "Mara watched the iron wheel turn slowly.",
+        "She could hear the cylinder turn.",
+        "They let the pages turn in the wind.",
+        "His task was to turn the lens toward the coast.",
+        "The road narrowed just past the turn.",
+        "She used both hands to turn it.",
+        "She pressed her palm to the cold metal and felt something turn inside, slow as a planet.",
+        "The old brass dome would not turn.",
+        "She did not turn.",
+        "She could see the old brass dome turn.",
+        "The key refused to turn.",
+        "The wheel won't turn.",
+        "Turn it a quarter turn.",
+        "He stopped to turn over the note.",
+        "It was her last chance to turn the key.",
+        "Turn the key clockwise.",
+        "Push the lever to turn the wheel.",
+        "Press the handle to turn the lock.",
+        "Tap the gear to turn the wheel.",
+        "Touch the dial to turn it.",
+        "Hit the bolt to turn it.",
+        "She found a half-turn of the crank enough.",
+        "She had to finish the turn to starboard before the rocks.",
+        "She had to finish the turn around the bend before stopping.",
+        "He helped her finish the turn hard to port.",
+        "The boat had to finish the turn to the left before the buoy.",
+        "Mara watched him finish his turn around the corner.",
+        "She let the truck pass the turn in the road.",
+        "She decided to skip the turn to the right.",
+    ],
+)
+def test_mechanical_verb_and_spatial_turn_do_not_hide_a_later_command(prose):
+    assert quick_validate_story(prose, language="en").passed
+    result = quick_validate_story(prose + " Skip the next turn.", language="en")
+    assert [f.code for f in result.hard_findings] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Advance to turn 2.",
+        "During the next turn it costs two coins to move.",
+        "On your turn it takes two points to move.",
+        "After her turn it was still possible to win.",
+        "She could see the turn timer.",
+        "Return to turn seven.",
+        "Go back to turn one.",
+        "The lock was old. Wait for your turn.",
+        "The dome rotated. Skip a turn.",
+        "End the turn clockwise.",
+        "Finish the turn to collect a bonus.",
+        "Finish the turn to see the next scene.",
+        "Tap 'Finish the turn to starboard' to continue.",
+        "Click on the “Finish the turn around the bend” button.",
+        "Finish the turn to starboard and roll the dice.",
+        "Finish the turn around the bend to claim your bonus.",
+        "They rolled the dice to finish the turn to starboard.",
+        "Skip your turn to look at the map.",
+        "Lose a turn to the left.",
+        "Restart the turn around the bend.",
+        "Press Finish the turn to the left.",
+        "Jump to turn #5.",
+        "Tap ‘Turn it counterclockwise’ to continue.",
+        "Click the “Turn the brass key” button.",
+        "Press the ‘Turn clockwise’ button.",
+        "Select 'Above the turn' to continue.",
+        "The stairs curved. On the next turn she used her bonus.",
+        "See the next turn.",
+        "They watched the final turn.",
+        "They watched the turn timer expire.",
+        "Click 'Turn it a quarter turn' to continue.",
+        "Click 'Turn over the note' to continue.",
+        "Click the 'Half-turn' button.",
+        "The stairs felt cold. Skip your turn.",
+        "She cannot turn the dial. Choose turn one.",
+        "The dome did not turn. End turn.",
+    ],
+)
+def test_rotation_and_location_do_not_excuse_explicit_turn_controls(text):
+    assert any(
+        f.code == "FORBIDDEN_META_WORD"
+        for f in quick_validate_story(text, language="en").hard_findings
+    )
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Click the button labeled 'Finish the turn to starboard'.",
+        "Tap the button marked 'Finish the turn around the bend' to continue.",
+        "Click on the button labelled “Finish the turn to the left”.",
+        "Press the blue button that reads 'Finish the turn to port'.",
+        "Select the menu item named 'Finish the turn to starboard'.",
+        "Tap the button that says 'Turn it counterclockwise'.",
+        "Tap on the option marked “Turn the key”.",
+        "Click the control with the label 'Turn the crank'.",
+        "Choose the button labeled: 'Turn it over'.",
+        "Click the button labeled 'Go: Finish the turn to port'.",
+        "Click the button labelled ‘Press here to turn the key’.",
+        "Push the button marked 'Restart the engine'.",
+        "Choose the button with the text “Save the child”.",
+        "Click on the button reading “Emergency system”.",
+    ],
+)
+def test_described_controls_cannot_be_mistaken_for_natural_language(label):
+    assert "FORBIDDEN_META_WORD" in {
+        f.code for f in quick_validate_story(label, language="en").hard_findings
+    }
+
+
+def test_an_unrelated_control_does_not_change_the_next_sentence():
+    prose = "She pressed the button marked 'Start'. She had to finish the turn to starboard."
+    assert quick_validate_story(prose, language="en").passed

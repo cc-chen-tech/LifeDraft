@@ -205,6 +205,32 @@ _MODERN_FORBIDDEN_HISTORICAL = [
     "东市",
 ]
 
+# Only remove a local match when checking that specific keyword. A simile
+# about coins must not hide real payment, even in the same sentence.
+_NON_ERA_USES = {
+    "铜钱": re.compile(
+        r"铜钱(?=草(?![草率])|大小的|大的)"
+        r"|(?:(?<!好)像|犹如|宛如|如同|形如)(?:[一两几][枚把串撮])?"
+        r"(?:(?:碾碎|压扁|磨平|生锈|锈蚀)的)?[旧古小]?铜钱"
+        r"(?=$|[，。！？、；…”’]|般的|一样圆)"
+    ),
+    "长安": re.compile(r"(?<=[校班队店船厂院家组站馆])长安(?=排|慰|抚|静|心|全|顿|然)|北京长安街"),
+    "东市": re.compile(r"(?<=[广山浦])东市(?=场)"),
+    "西市": re.compile(r"(?<=[陕广山江])西市(?=场)"),
+    "娘子": re.compile(r"新娘子"),
+    "滴滴": re.compile(r"滴滴答答|(?<=[雨水汗血一])滴滴(?=落|淌|流|滑|滚|水|汗|血)"),
+    "拿铁": re.compile(r"拿铁(?=锤|锹|钳|斧|铲|锥|剑)"),
+    "手机": re.compile(r"身手机(?=敏|灵)"),
+}
+
+
+def _has_era_term(text: str, term: str) -> bool:
+    if term not in text:
+        return False
+    ordinary = _NON_ERA_USES.get(term)
+    return ordinary is None or term in ordinary.sub(" ", text)
+
+
 _EXTERNAL_CYBERPUNK_IP_TERMS = [
     "夜之城",
     "荒坂集团",
@@ -285,7 +311,7 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
     ):
         found_historical: List[str] = []
         for keyword in _MODERN_FORBIDDEN_HISTORICAL:
-            if keyword in story_text:
+            if _has_era_term(story_text, keyword):
                 found_historical.append(keyword)
 
         found_cyberpunk_ip = _find_terms(story_text, _MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK)
@@ -330,7 +356,7 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
     # 检测故事中是否包含现代元素
     found_modern: List[str] = []
     for keyword in _ANCIENT_FORBIDDEN_MODERN:
-        if keyword in story_text:
+        if _has_era_term(story_text, keyword):
             found_modern.append(keyword)
 
     if found_modern:

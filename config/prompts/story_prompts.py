@@ -1538,7 +1538,7 @@ def get_options_only_prompt(
             else ""
         )
         daily_transition_requirement_en = (
-            "\n8. Every option must include a hidden transition_text: one subtle sentence "
+            "\n8. Every option must include a hidden transition_text: one subtle sentence of at most 80 characters "
             "that carries the choice's emotional residue into the next day. Do not restate "
             "the option, show stats, predict unearned outcomes, or add new facts"
             if daily_mode

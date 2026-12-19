@@ -10,7 +10,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.ai.harness.era_validator import validate_era_consistency
-from src.ai.narrative_perspective import without_attributed_speech
+from src.ai.narrative_perspective import (
+    has_english_first_person_narration,
+    without_attributed_speech,
+)
 from src.ai.narrative_word_senses import is_ordinary_english_use
 from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_validation import (
@@ -1262,15 +1265,8 @@ class QuickValidator:
                 narrative,
             ):
                 issues.append("故事中使用了第一人称「我」，应使用第三人称")
-        else:
-            # Match only paired dialogue on a single line. Apostrophes in
-            # contractions must not hide first-person narration.
-            text_without_quotes = re.sub(r'"[^"\n]*"|“[^“”\n]*”', " ", text)
-
-            first_person_pattern = re.compile(r"\bI\b")
-
-            if first_person_pattern.search(text_without_quotes):
-                issues.append("Story uses first-person 'I', should use third-person")
+        elif has_english_first_person_narration(text):
+            issues.append("Story uses first-person 'I', should use third-person")
 
         return issues
 

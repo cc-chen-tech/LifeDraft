@@ -214,7 +214,9 @@ class OptionGenerator:
                 # Extract JSON from response
                 data = extract_json(content)
                 if data:
-                    parsed_options = self._parse_candidate_options(data.get("options", []))
+                    parsed_options = self._parse_candidate_options(
+                        data.get("options", []), daily_mode=daily_mode
+                    )
                     if daily_mode and len(retained_options) == display_budget.option_count:
                         flags = [
                             _normalize_option_text(opt.text)
@@ -288,7 +290,9 @@ class OptionGenerator:
         )
 
     @staticmethod
-    def _parse_candidate_options(raw_options: Any) -> List[EventOption]:
+    def _parse_candidate_options(
+        raw_options: Any, *, daily_mode: bool = False
+    ) -> List[EventOption]:
         """Keep well-formed candidates even when a sibling item is malformed."""
         if not isinstance(raw_options, list):
             return []
@@ -296,6 +300,11 @@ class OptionGenerator:
         for raw_option in raw_options:
             if not isinstance(raw_option, dict):
                 continue
+            if daily_mode:
+                # Daily transitions are always assigned by prepare_daily_option_transitions.
+                # A discarded provider field must not reject a usable action and its effects.
+                raw_option = raw_option.copy()
+                raw_option.pop("transition_text", None)
             try:
                 parsed.append(EventOption(**raw_option))
             except Exception as exc:
