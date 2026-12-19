@@ -2396,3 +2396,126 @@ def test_a_location_or_new_sentence_does_not_report_text(scene):
 )
 def test_a_modified_label_or_a_subject_list_still_belongs_to_the_instruction(prompt):
     assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "the words Please Wait and You Must Keep the Camera Level",
+        "the instruction Please Wait Until Dawn, and Then You Must Keep the Camera Level",
+        'the message "Wait, and then you must turn the key"',
+        "a reminder to wait and you should restart the engine",
+        "the text Wait until noon, then you must save the child",
+        "the words Stop While Mara and John Lift the Heavy Load",
+        "a request that she wait and he should check the cooling system",
+    ],
+)
+def test_explicit_displayed_instruction_owns_its_coordinated_actions(content):
+    for verb in ("showed", "displayed"):
+        text = f"The screen {verb} {content}."
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+    scene = 'The screen showed the words "Please Wait" and she ran to save the child.'
+    assert quick_validate_story(scene, language="en").passed
+
+
+@pytest.mark.parametrize("owner", ["the guards", "the two sailors", "James", "Chris", "Thomas", "the players", "Jess"])
+@pytest.mark.parametrize("apostrophe", ["'", "’"])
+def test_an_s_ending_possessive_marks_a_turn_not_a_light_switch(owner, apostrophe):
+    for preposition in ("During", "On", "After", "At the end of"):
+        for modifier in ("", " previous", " unusually long"):
+            for target in ("the lights on the board flashed", "the radio on the screen flashed"):
+                text = f"{preposition} {owner}{apostrophe}{modifier} turn {target}."
+                issues = QuickValidator()._check_forbidden_words(text, "en")
+                assert any("'turn'" in issue.lower() for issue in issues), text
+    for noun in ("guards", "friends", "brothers"):
+        story = f"She watched the {noun} turn the lights on."
+        assert quick_validate_story(story, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "description",
+    [
+        "that she had left", "that she wrote", "that he found", "that he had placed",
+        "that they had dropped", "that she pinned up", "which he set down", "that Mara left",
+        "that she would leave", "that the guard had left", "that he unfolded",
+    ],
+)
+def test_a_relative_clause_describing_a_note_is_not_its_contents(description):
+    for item in ("note", "book", "sign", "letter"):
+        scene = f"The screen showed a {item} {description} beside the old record player."
+        assert quick_validate_story(scene, language="en").passed, scene
+        assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "accompanying",
+    [
+        "without dropping the heavy load", "despite carrying the heavy load",
+        "without ever dropping the heavy load", "in spite of carrying the heavy load",
+        "without tilting the spirit level", "without disturbing the record player",
+        "despite having to keep the camera level", "without losing sight of the football player",
+        "without taking his eyes off the water level", "despite playing a game of chess",
+    ],
+)
+def test_a_concession_or_accompanying_action_is_not_the_label_of_a_control(accompanying):
+    scene = f"She watched him click the icon {accompanying}."
+    assert quick_validate_story(scene, language="en").passed, scene
+    for prefix in ("Click the icon", "She saw him tap the button labeled Wait", "The screen instructed him to wait"):
+        text = f"{prefix} {accompanying}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "speaker",
+    [
+        "The man holding the sign", "The man behind the screen", "The woman carrying a sign",
+        "The guard standing behind the screen", "The woman in front of the display",
+        "The man standing next to the screen", "Mara with the message", "The boy reading the sign",
+        "The man holding the old sign", "The woman beneath the screen", "The woman who held the sign",
+        "The man looking at the screen", "The guard near the sign", "The woman holding up the sign",
+        "The man behind the display", "The man beside the sign", "The man by the screen",
+    ],
+)
+def test_a_person_described_by_an_interface_object_can_report_speech(speaker):
+    for action in ("touch the old record player", "play a game of chess", "keep the camera level", "turn the key"):
+        text = f"{speaker} said she would {action}."
+        assert quick_validate_story(text, language="en").passed, text
+        for source in ("The sign", "The prompt on the screen", "The message on the sign"):
+            message = f"{source} said she would {action}."
+            assert len(QuickValidator()._check_forbidden_words(message, "en")) == 1, message
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "The screen showed a note that she must turn the key.",
+        "The prompt said Wait and You Must Keep the Camera Level.",
+        "The prompt said Wait Until Dawn, and Then You Must Turn the Key.",
+        'The prompt said "Wait and You Must Keep the Camera Level".',
+        "The screen instructed her to wait and she must keep the camera level.",
+        "The prompt on the screen behind him said she would play a game of chess.",
+        "The message displayed on the screen said she would play a game of chess.",
+        "The message behind the screen said she would play a game of chess.",
+        "The sign next to the screen said she would play a game of chess.",
+        "The prompt at the top of the screen said she would turn the key.",
+    ],
+)
+def test_an_explicit_request_or_interface_subject_cannot_be_lost_in_another_clause(line):
+    assert len(QuickValidator()._check_forbidden_words(line, "en")) == 1, line
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The custodian of the display said she would turn the key.",
+        "The man underneath the sign said she would touch the old record player.",
+        "The man holding James' sign said she would touch the old record player.",
+        "The woman who read the sign said she would play a game of chess.",
+        "The screen showed a note that said nothing about the old record player.",
+        "The man who was carrying the sign said she would play a game of chess.",
+        "The girl with a handwritten sign said she would touch the old record player.",
+    ],
+)
+def test_a_physical_sign_or_its_description_is_not_the_source_of_a_command(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
