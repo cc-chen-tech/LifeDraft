@@ -795,3 +795,54 @@ def test_seasonal_phrasing_cannot_hide_turn_controls(command):
 def test_numbered_turn_label_does_not_override_ordinary_counts(text, blocked):
     findings = quick_validate_story(text, language="en").hard_findings
     assert any(f.code == "FORBIDDEN_META_WORD" for f in findings) is blocked
+
+
+@pytest.mark.parametrize(
+    "quantity",
+    [
+        "one of the keys",
+        "two of her brass dials",
+        "one-quarter of the way",
+        "one‑quarter of the way",
+        "three-quarters of the way",
+        "one quarter of the way",
+        "two degrees",
+        "three times",
+        "two full revolutions",
+        "two pages",
+        "1 of the keys",
+        "3 degrees",
+    ],
+)
+@pytest.mark.parametrize("action_first", [True, False])
+def test_turn_quantity_is_not_a_turn_label_even_near_dice(quantity, action_first):
+    action = f"she tried to turn {quantity}"
+    story = (
+        f"He rolled the dice while {action}."
+        if action_first else f"{action.capitalize()} while he rolled the dice."
+    )
+    assert quick_validate_story(story, language="en").passed
+    for with_label in (story + " End turn one.", f"Click 'Turn {quantity}'. " + story):
+        issues = quick_validate_story(with_label, language="en").hard_findings
+        assert len(issues) == 1 and issues[0].code == "FORBIDDEN_META_WORD"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "In turn one of the match, she rolled the dice.",
+        "In turn 1 of the match, she rolled the dice.",
+        "In turn 1 of the finals, she won.",
+        "Starting to turn one of the match, he rolled a die.",
+        "In turn three of five she won the round.",
+        "The stairs curved. On the first turn she rolled the dice three times.",
+        "End turn one of five.",
+        "Press the button labeled ‘Turn one-quarter of the way’.",
+        "The leaves turn three: roll the dice.",
+        "She was starting to turn two and rolled the dice.",
+        "We have to turn 1 of 5. Roll the dice.",
+    ],
+)
+def test_quantities_do_not_hide_a_numbered_turn_or_control(label):
+    findings = quick_validate_story(label, language="en").hard_findings
+    assert any(f.code == "FORBIDDEN_META_WORD" and "turn" in f.message.lower() for f in findings)

@@ -112,9 +112,18 @@ _LABEL = re.compile(
 )
 # Units can follow an ordinary noun or action. This only rules out a
 # numbered label. The word still needs independent evidence of its sense.
-_QUANTITY = _after(
-    r"\d+(?:[.,]\d+)?[ \t]+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?"
+_UNIT = (
+    r"(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?"
     r"|secs?|mins?|hrs?|times?|feet|meters?|metres?|miles?|degrees?)"
+)
+_QUANTITY = _after(rf"\d+(?:[.,]\d+)?[ \t]+{_UNIT}")
+_CARDINAL = r"(?:one|two|three|four|five|six|seven|eight|nine|ten)"
+_TURN_QUANTITY = _after(
+    rf"(?:{_CARDINAL}|\d+)(?:"
+    rf"[ \t]+(?:{_UNIT}|(?:full[ \t]+)?revolutions?|{_ROTATING_PART})"
+    r"|[ \t]+of[ \t]+(?:the|these|those|my|your|his|her|our|their)[ \t]+"
+    rf"(?:[a-z-]+[ \t]+){{0,2}}(?:{_ROTATING_PART}|cards?|coins?|tiles?|stones?|books?)"
+    r"|[-‐‑ \t](?:half|halves|thirds?|quarters?|fourths?|eighths?))"
 )
 _TURN_END = _after(r"(?:has |had )?ended|(?:is|was) (?:over|skipped)|begins?|expires?")
 _TURN_COMMAND = _before(
@@ -125,7 +134,7 @@ _NAVIGATION = _after(
     rf"{_DIRECTION}|around\s+(?:the|a)\s+(?:bend|corner|buoy|headland)"
     r"|(?:in|of)\s+the\s+(?:road|path|trail)"
 )
-_TURN_NUMBER = _after(r"one|two|three|four|five|six|seven|eight|nine|ten")
+_TURN_NUMBER = _after(_CARDINAL)
 _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
 _ORDINAL = _before(r"the\s+(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))")
@@ -152,7 +161,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     word = occurrence.group(1).lower()
     start, end = occurrence.span(1)
     before, after = text[max(0, start - 96):start], text[end:end + 96]
-    if _UI_COMMAND.search(before) or (_LABEL.match(after) and not _QUANTITY.match(after)):
+    if _UI_COMMAND.search(before):
+        return False
+    turn_quantity = word == "turn" and _TURN_QUANTITY.match(after) is not None
+    if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
 
     if word == "load" and _LOAD_COMPOUND.match(after):
@@ -166,7 +178,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if number and (
             re.search(r"\bin $", before, re.I)
             or re.match(r"""^\s*(?:$|[.:;!?"'”’])""", after[number.end():])
-            or _game_action_in_sentence(before, after)
+            or (not turn_quantity and _game_action_in_sentence(before, after))
         ):
             return False
     if word == "turn" and (command := _TURN_COMMAND.search(before)):
