@@ -501,10 +501,22 @@ _LABEL_MODIFIERS = rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:(?!{_NOUN_BOUNDARY}\b)[a-z
 _UI_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE})$", re.I)
 _UI_NOUN_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE}{_LABEL_MODIFIERS})$", re.I)
 _COMMAND_START = re.compile(_UI_PREFIX, re.I)
+# Only an uncaptioned physical control can be part of a narrated action.
+# A colon, "marked ...", or an interface-only noun still introduces a label.
+_BARE_HARDWARE = re.compile(r"(?:[\w-]+\s+){0,3}(?:button|control)\s*", re.I)
+_HARDWARE_LINK = re.compile(
+    rf",|(?:(?:{_STEP_WORD}|{_GESTURE_ADVERB}|once|twice)[ \t]+){{0,2}}"
+    r"(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with)\b",
+    re.I,
+)
 # A mechanical action can give rise to another ("press the switch to
 # turn on the lamp"). This is different from an explicit label or icon.
 _MECHANICAL_PURPOSE = re.compile(
-    rf"(?:[a-z-]+[ \t]+){{0,2}}(?:{_ROTATING_PART}|switch|pedal)[ \t]+(?:to|and)[ \t]+", re.I
+    rf"(?:[a-z-]+[ \t]+){{0,2}}(?:{_ROTATING_PART}|switch|pedal)[ \t]+(?:to|and)[ \t]+"
+    # A comma and "then" can also separate a completed gesture from
+    # the next physical action ("Tap the rail, then ...").
+    r"|(?:[a-z-]+[ \t]+){0,3}[a-z-]+,[ \t]+(?:and[ \t]+)?then[ \t]+",
+    re.I,
 )
 _INTERFACE_REQUEST = _before(
     rf"(?:(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
@@ -675,6 +687,14 @@ def _imperative_gesture(lead: str) -> bool:
     return bool(_ORDER_PREFIX.fullmatch(prefix) or _REPORTED_COMMAND.search(prefix))
 
 
+def _describes_hardware(command: re.Match[str]) -> bool:
+    """The actor can join a button press to another action or describe its location."""
+    return bool(
+        command["target"] and not command["quoted"] and _BARE_HARDWARE.fullmatch(command["target"])
+        and _HARDWARE_LINK.match(command.string, command.end("target"))
+    )
+
+
 def _enclosing_command(lead: str) -> bool:
     """Keep the governing instruction when a label embeds a second clause."""
     # A previous prompt in a closed quotation does not own the next verb.
@@ -684,9 +704,12 @@ def _enclosing_command(lead: str) -> bool:
         if start["gesture"] and _gesture_is_noun(prefix) and not start["quoted"]:
             if not start["target"] or _GESTURE_OBJECT.fullmatch(clause, start.end("gesture"), start.end("target")):
                 continue
+        # In "saw her press the button and turn the key", check who
+        # performs the gesture just as for a lever or a switch.
         if start["target"] or start["quoted"] or start["step"]:
-            return True
-        if (
+            if not _describes_hardware(start):
+                return True
+        elif (
             start["gesture"] and start["gesture"].lower() != "click"
             and _MECHANICAL_PURPOSE.match(clause, start.end())
         ):
@@ -723,6 +746,8 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
         allow_modifiers and not command["target"] and not command["predicate"]
         and (command["gesture"] or "").lower() != "click"
     )
+    if _describes_hardware(command):
+        return _action_in_command(before[:command.start()])
     if not command["gesture"] and not physical_object:
         return True
     # "Do we turn ...?" has a subject. "Do turn ..." is an instruction.
@@ -861,9 +886,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     allow_modifiers = word in {"system", "load", "level", "game", "player", "quest"}
     if _is_ui_command(before, allow_modifiers=allow_modifiers):
         return False
-    # In "Click Turn it a quarter turn" the first verb is the command.
-    # Do not report its ordinary unit of rotation as a second instruction.
-    if word == "turn" and _enclosing_command(re.split(r"\bturn\b", before, flags=re.I)[-1]):
+    # An embedded request can govern any of the physical senses below.
+    # In "Click Turn it a quarter turn", only the first verb is the command.
+    lead = re.split(r"\bturn\b", before, flags=re.I)[-1] if word == "turn" else before
+    if _enclosing_command(lead):
         return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
         tail = after[age.end():]

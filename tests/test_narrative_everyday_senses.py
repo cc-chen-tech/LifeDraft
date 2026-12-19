@@ -1242,3 +1242,94 @@ def test_a_physical_switch_is_distinct_from_an_instruction_label(scene):
 )
 def test_nested_control_cues_still_apply_to_physical_actions(command):
     assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She watched him press the button and turn the key.",
+        "He reached out to press the button and turn on the radio.",
+        "She would press the red button to turn on the lights.",
+        "He had to press the control and turn the wheel.",
+        "They saw her hit the button and lift the heavy load.",
+        "They watched him push the button and keep the camera level.",
+        "He watched them touch the button to start the cooling system.",
+        "She had to press the button first and turn the key.",
+        "She had to touch the control first and keep the camera level.",
+        "She watched him press the button next to the water level indicator.",
+        "She saw him choose a button and turn the key.",
+        "She watched them select the red button to turn on the radio.",
+        "She reached out to press the button that would turn on the lights.",
+        "He would press a button, then turn the radio down.",
+        'She watched him press the button marked "Start" and turn the key.',
+        "He reached out to press the button and touch the old record player.",
+        "She heard the switch click and saw the water level rise.",
+        "They heard a click from the old record player.",
+        "They felt a push of the button start the engine and raise the water level.",
+        "She would press the button and turn the key to restart the engine.",
+        "He could press on the button and turn the key.",
+    ],
+)
+def test_a_narrated_button_press_does_not_name_the_following_action(scene):
+    assert quick_validate_story(scene, language="en").passed
+    assert len(QuickValidator()._check_forbidden_words(scene + " Click Tell Her to Keep the Camera Level.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Tell Her to Keep the Camera Level", "Remind Him to Use the System of Gears",
+        "Ask Him to Lift the Heavy Load", "Make Sure They Check the Heating System",
+        "Tell the Guard to Save the Child", "Make Sure She Starts the Record Player",
+        "Tell Her to Play a Game of Chess", "Remind Him to Start the Engine and Raise the Water Level",
+        "Ask the Pilot to Start the Flight Simulation", "Find Out How to Restart the Pump",
+        "Tell Him to Begin a Quest for Justice", "Remind Her to Check the Batting Stats",
+        "Ask Her to Turn the Key",
+    ],
+)
+def test_nested_requests_do_not_hide_otherwise_ordinary_words(label):
+    assert quick_validate_story(label + ".", language="en").passed
+    for lead in (
+        "Click", "Tap", "Choose", "Press the button marked", "The screen said Click",
+        "She watched him press the button marked", "She watched him touch the icon labeled",
+        "Use the mouse to click", "She saw him push the button reading",
+    ):
+        text = f"{lead} {label}."
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Tap the icon to turn on the radio.", "Press the button to turn on the radio.",
+        "Click the button to restart the engine.", "The screen asked her to press the button and turn the key.",
+        "She watched him press the button: Tell Her to Keep the Camera Level.",
+        "She watched him press the button Tell Her to Keep the Camera Level.",
+        "She watched him press the button Next Tell Her to Keep the Camera Level.",
+        "She had to press the button that reads Tell Her to Keep the Camera Level.",
+        "Press the button first and turn the key.",
+        "Click the button next to the water level indicator.",
+        'She watched him press the button "Tell Her to Keep the Camera Level".',
+        "Choose the control to raise the water level.", "She saw him tap the icon to turn on the pump.",
+    ],
+)
+def test_explicit_control_or_caption_keeps_priority_over_narrated_action(command):
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "Tap the railing, then turn the key.",
+        "Press the switch, then check the heating system.",
+        "Push the front gate, and then lift the heavy load.",
+        "Touch the rail, then keep the camera level.",
+        "She saw him press the button twice and turn the key.",
+        "They had to push the button again to restart the engine.",
+    ],
+)
+def test_a_separate_physical_step_is_distinct_from_a_multi_step_label(scene):
+    assert quick_validate_story(scene, language="en").passed
+    for prefix in ("Click ", "Press the button labeled "):
+        assert len(QuickValidator()._check_forbidden_words(prefix + scene, "en")) == 1
