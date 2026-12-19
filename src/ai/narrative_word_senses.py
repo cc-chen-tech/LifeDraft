@@ -71,20 +71,43 @@ _ORDINAL_NUMBER = r"(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
 _ROUTE_COMPLEMENT = _after(
     r"(?:in|of)[ \t]+the[ \t]+(?:(?P<road>road|path|trail)|stairs?|staircase|stairwell|stairway)"
 )
-_TURN_MODIFIER = rf"(?:last|next|final|whole|entire|other|{_ORDINAL_NUMBER})"
+_PAIRED_MODIFIER = r"(?:one|first|next)[ \t]+and[ \t]+(?:only|last|final)"
+_TURN_MODIFIER = (
+    rf"(?:last|next|final|whole|entire|other|{_ORDINAL_NUMBER}|one|more|only|own|very|remaining"
+    rf"|current|extra|free|bonus|available|unused|full|sole|additional|{_PAIRED_MODIFIER})"
+)
+# A cost or control can govern a complete noun phrase, including modifiers
+# we have never seen ("the newly awarded extra turn"). Stop at a new
+# determiner, preposition or clause: "spent an hour at the next turn".
+_TURN_DETERMINER = rf"(?:an?|the|each|every|another|any|either|this|that|{_POSSESSIVE})"
+_PHRASE_BOUNDARY = (
+    rf"(?:{_TURN_DETERMINER}|at|in|on|by|for|from|of|to|into|near|past|around|through|with"
+    r"|before|after|as|while|when|until|and|or|but|then|watching|seeing|hearing|letting|helping"
+    r"|(?:moment|minute|hour|day|night|week|month|year)s?(?=[ \t]+[a-z-]+ing\b))"
+)
+# Cross "of" only for a quantity. "Used a map of the turn" has a
+# different object from "used the last part of the turn".
+_PART_OF_TURN = (
+    r"(?:(?:the|a|one|three)[ \t]+)?(?:(?:first|last|entire|remaining)[ \t]+)?"
+    r"(?:rest|whole|remainder|most|all|some|much|part|portion|half|quarters?|thirds?)[ \t]+of"
+)
 _TURN_REFERENCE = (
-    r"(?:the[ \t]+rest[ \t]+of[ \t]+)?"
-    rf"(?:a|the|each|every|another|any|either|this|that|one[ \t]+more|{_POSSESSIVE})"
-    rf"(?:[ \t]+{_TURN_MODIFIER})?"
+    r"(?:(?:almost|nearly|virtually|about|roughly|only|just)[ \t]+)?"
+    rf"(?:{_PART_OF_TURN}[ \t]+)?"
+    rf"(?:{_TURN_DETERMINER}|one|its|[a-z-]+['’]s)"
+    rf"(?:[ \t]+(?:{_PAIRED_MODIFIER}|(?!{_PHRASE_BOUNDARY}\b)[a-z0-9-]+(?:['’]s)?)){{0,4}}"
+    rf"|{_TURN_MODIFIER}(?:[ \t]+{_TURN_MODIFIER}){{0,3}}"
 )
 # Cost and timing cues qualify an otherwise ambiguous route, never an
 # independent meaning such as "waited for the turn of the tide".
 _SPENT_TURN = _before(
-    r"(?:spend(?:s|ing)?|spent|use[sd]?|using|los(?:es?|t|ing)|skip(?:s|ped|ping)?"
-    r"|wait(?:s|ed|ing)?[ \t]+for|pass(?:(?:ed|es|ing)(?=[ \t]+the[ \t]+rest[ \t]+of))?)"
-    rf"[ \t]+(?:{_TURN_REFERENCE}|{_TURN_MODIFIER})"
+    r"(?:spend(?:s|ing)?|spent|(?P<use>use[sd]?|using)|los(?:es?|t|ing)|skip(?:s|ped|ping)?"
+    rf"|wait(?:s|ed|ing)?[ \t]+for|pass(?:(?:ed|es|ing)(?=[ \t]+{_PART_OF_TURN}))?)"
+    rf"[ \t]+(?:{_TURN_REFERENCE})"
 )
-_POSSESSIVE_TURN = _before(rf"{_POSSESSIVE}(?:[ \t]+{_TURN_MODIFIER})?")
+# Ownership alone is less specific. Do not read "her mother turn"
+# as a modified game turn just because it starts with a possessive.
+_POSSESSIVE_TURN = _before(rf"{_POSSESSIVE}(?:[ \t]+{_TURN_MODIFIER}){{0,4}}")
 # A possessive can refer to a planned bend ("missed our turn in
 # the road"). "Take your turn" is ambiguous in a room or stairwell.
 _APPROACH_BEND = _before(
@@ -92,7 +115,11 @@ _APPROACH_BEND = _before(
     r"|round(?:s|ed|ing)?|look(?:s|ed|ing)?[ \t]+for|mak(?:es?|ing)|made"
 )
 _ROAD_MANEUVER = _before(r"tak(?:es?|ing|en)|took")
-_BEND_REFERENCE = _before(rf"{_TURN_REFERENCE}|{_TURN_MODIFIER}")
+_BEND_REFERENCE = _before(_TURN_REFERENCE)
+_PASS_VEHICLE = _after(
+    r"to[ \t]+(?:overtake|pass)[ \t]+(?:a|an|the)[ \t]+"
+    r"(?:car|truck|bus|lorry|van|vehicle|cart|coach|motorcycle|cyclist)"
+)
 
 # A direct handoff in dialogue needs a reason tied to a physical object.
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
@@ -310,6 +337,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if motion := _ROUNDING_BEND.search(before):
             return not _UI_COMMAND.search(before[:motion.start()]) and not _game_action_in_sentence(before, after)
         route = _ROUTE_COMPLEMENT.match(after)
+        if route and (cost := _SPENT_TURN.search(before)):
+            # "Used the turn" spends a turn unless the bend has an
+            # explicit driving purpose. UI and game actions still win.
+            return bool(
+                cost.group("use")
+                and route.group("road")
+                and _PASS_VEHICLE.match(after[route.end():])
+                and not _UI_COMMAND.search(before[:cost.start()])
+                and not _game_action_in_sentence(before, after)
+            )
         if route and (verb := _LEFT[word].search(before)):
             # In "watched her turn in the road", her is the object of watched.
             return not _UI_COMMAND.search(before[:verb.start()]) and not _game_action_in_sentence(before, after)
@@ -338,7 +375,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if route:
             # "Of the staircase" already identifies a route. An optional
             # determiner only helps find the start of an unquoted UI label.
-            if _SPENT_TURN.search(before) or _game_action_in_sentence(before, after):
+            if _game_action_in_sentence(before, after):
                 return False
             if owner := _POSSESSIVE_TURN.search(before):
                 lead = before[:owner.start()]

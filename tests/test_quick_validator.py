@@ -1389,3 +1389,142 @@ def test_mechanical_subjects_can_direct_an_object_without_hiding_a_turn_label(pa
     ):
         for text in (f"{prose} {control}", f"{control} {prose}"):
             assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "the remaining", "the last remaining", "their only remaining", "my final remaining",
+        "his very last", "your one remaining", "our next available", "her last free",
+        "one more", "one extra", "an additional", "a second bonus", "the entire next",
+        "the first unused", "the current", "the penalty", "the last uninterrupted",
+        "the sole unspent", "the newly awarded extra", "her own", "the rest of his last remaining",
+    ],
+)
+def test_spending_a_modified_turn_is_not_a_bend_even_on_a_route(reference):
+    validator = QuickValidator()
+    for verb in ("He spent", "They used", "She skipped", "They lost", "She waited for"):
+        for place in ("stairwell", "road"):
+            text = f"{verb} {reference} turn in the {place}."
+            assert len(validator._check_forbidden_words(text, "en")) == 1, text
+    for command in ("Tap", "Click on", "Choose the button marked"):
+        text = f"{command} {reference} turn in the road."
+        assert len(validator._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He spent an hour at the last remaining turn in the road.",
+        "She spent the afternoon waiting at the next turn of the trail.",
+        "He spent the night near the turn of the staircase.",
+        "They spent the day watching cars turn in the road.",
+        "She used a map to find the next turn in the road.",
+        "He used his cane to turn in the stairwell.",
+        "She used the brake before each turn in the road.",
+        "She used the rail at the last turn of the staircase.",
+        "She lost her balance at every other turn of the staircase.",
+        "He lost his footing on the first turn of the staircase.",
+        "They waited for the bus at the turn in the road.",
+        "He waited for the turn of the tide.",
+        "She watched her mother turn in the road and wave.",
+        "She missed her last remaining turn in the road.",
+        "He rounded the last remaining turn in the road.",
+        "A lantern burned at each turn of the staircase.",
+        "Press the latch and wait for the turn of the tide.",
+    ],
+)
+def test_a_cost_verb_does_not_reach_through_another_phrase_to_a_physical_turn(text):
+    assert quick_validate_story(text, language="en").passed
+    control = "He spent the remaining turn in the stairwell."
+    for pair in (f"{text} {control}", f"{control} {text}"):
+        assert len(QuickValidator()._check_forbidden_words(pair, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He spent the remaining turn in the stairwell.",
+        "She spent the last remaining turn in the stairwell.",
+        "She used her only remaining turn in the stairwell.",
+        "Use your final remaining turn in the road.",
+        "She spent her last remaining turn in the road and missed the bus.",
+        "Press the very last turn of the staircase.",
+        "Wait for your one remaining turn in the stairwell.",
+        "They spent the rest of the final remaining turn in the stairwell.",
+        "She is using her last remaining turn in the stairwell.",
+        "He spent the last remaining turn in the stairwell. The gears turn it left.",
+    ],
+)
+def test_remaining_turns_keep_their_hard_finding(text):
+    result = quick_validate_story(text, language="en")
+    assert [f.code for f in result.hard_findings] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text,blocked",
+    [
+        ("He spent his one and only turn in the stairwell.", True),
+        ("They used their first and last turn in the stairwell.", True),
+        ("She spent the next and final turn in the stairwell.", True),
+        ("Click on the one and only turn in the road.", True),
+        ("She spent a minute helping him turn in the road.", False),
+        ("He spent the day helping cars turn in the road.", False),
+        ("She spent a moment helping the boy turn in the road.", False),
+        ("He lost his map and missed his turn in the road.", False),
+        ("They used the mirror and watched her turn in the road.", False),
+        ("He waited for her to turn in the road.", False),
+        ("She missed her one and only turn in the road.", False),
+    ],
+)
+def test_parallel_modifiers_and_intervening_durations_have_distinct_scopes(text, blocked):
+    assert bool(QuickValidator()._check_forbidden_words(text, "en")) is blocked
+
+
+@pytest.mark.parametrize(
+    "text,blocked",
+    [
+        ("He spent the second remaining turn in the stairwell.", True),
+        ("He spent the whole of the last turn in the stairwell.", True),
+        ("He spent the remainder of his last turn in the stairwell.", True),
+        ("He used the remaining half turn in the stairwell.", True),
+        ("She spent one and only one turn in the stairwell.", True),
+        ("She spent a second watching cars turn in the road.", False),
+        ("She spent three seconds watching cars turn in the road.", False),
+        ("She used the remaining turn of the road to overtake the lorry.", False),
+        ("The driver used a sharp turn in the road to pass the truck.", False),
+        ("She used the last turn in the road to overtake the bus and won the match.", True),
+        ("Choose “Use the next turn in the road to overtake the van”.", True),
+        ("Press Use the remaining turn of the road to overtake the van.", True),
+        ("She used the remaining turn in the stairwell to pass the time.", True),
+        ("He used the last turn in the road to pass the die.", True),
+        ("She spent the second turn of the staircase waiting for a bonus.", True),
+    ],
+)
+def test_cost_phrases_and_driving_maneuvers_need_local_evidence(text, blocked):
+    assert bool(QuickValidator()._check_forbidden_words(text, "en")) is blocked
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "most of the", "all of the", "part of the", "half of the", "a quarter of the",
+        "a portion of the", "some of the", "the first half of the", "the last part of the",
+        "almost the entire", "nearly the whole", "virtually the whole", "almost all of the",
+        "the entire rest of the", "three quarters of the", "the rest of the only remaining",
+        "the remaining part of the", "Mara's remaining", "the other team’s final",
+    ],
+)
+def test_consuming_a_fraction_of_a_turn_still_refers_to_a_turn(reference):
+    validator = QuickValidator()
+    for prefix in ("She spent", "He used", "They lost", "Press"):
+        text = f"{prefix} {reference} turn in the stairwell."
+        assert len(validator._check_forbidden_words(text, "en")) == 1, text
+    for physical in (
+        "She used a map of the turn in the road.",
+        "They spent most of the day at the turn in the road.",
+        "He spent half an hour waiting by the turn in the stairs.",
+        "She climbed the rest of the turn in the stairwell.",
+        "She used the last part of the road to turn the wheel.",
+    ):
+        assert not validator._check_forbidden_words(physical, "en"), physical
