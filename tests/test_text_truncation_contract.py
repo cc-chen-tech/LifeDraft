@@ -1580,3 +1580,110 @@ def test_no_echo_requested_at_whitespace_or_for_an_unrelated_json_field(kind):
             text = gen.ai_client.call("Task", "Write", generation_tracker=tracker, language="en")
         assert text == head + end and tracker.prose_calls == 2
         assert "exact copy of the last line" not in requests[1][0]["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize("kind", [NarrativeKind.OPENING, NarrativeKind.CONTINUATION])
+def test_scene_echo_only_stop_can_use_last_retry_without_showing_replayed_words(kind, language):
+    from src.game.character_creation import CharacterCreator
+    from src.game.story_service import StoryService
+
+    set_feature("unified_narrative_budgets", False)
+    if language == "en":
+        first = "She raised the lamp"
+        replay = "the last bolt began to slide"
+        middle = " in the dark. " + "Light. " * 338 + replay
+        anchor, echo, tail = "bolt began to slide", first, " free."
+    else:
+        first = "她缓缓举起提灯"
+        replay = "她发现铜锁松动"
+        middle = "。" + "灯火摇曳。" * 62 + replay
+        anchor, echo, tail = replay[-6:], first[-6:], "了。"
+    chunks = []
+    with provider(
+        (first, "length"), (echo + middle, "length"), (replay + "  ", "stop"), (anchor + tail, "stop")
+    ) as (gen, requests, events):
+        if kind == NarrativeKind.OPENING:
+            result = CharacterCreator(gen, language=language).generate_opening_story(
+                {}, "Mara", "The sky", stream_callback=chunks.append
+            )
+        else:
+            result = StoryService(gen, language=language).generate_story_continuation(
+                "The sky.", "Look inside.", {}, stream_callback=chunks.append
+            )
+    assert result == "".join(chunks) == first + middle + tail
+    assert len(requests) == len(events) == 4
+    assert [e["finish_reason"] for e in events] == ["length", "length", "stop", "stop"]
+    (system, user) = (m["content"] for m in requests[-1][0]["messages"])
+    assert ("only repeated" if language == "en" else "只重复") in system
+    assert anchor not in system and user.endswith(anchor)
+    assert requests[-1][0]["messages"][-1] == requests[-2][0]["messages"][-1]
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_scene_echo_only_stop_never_publishes_a_partial_story_or_resets_the_budget(language):
+    from src.ai.budgets import resolve_scene_budget
+
+    tracker = GenerationCallTracker(resolve_scene_budget(NarrativeKind.OPENING, "expert", language))
+    tracker.consume("prose")
+    draft = "She raised the lamp" if language == "en" else "她缓缓举起提灯"
+    echo = draft if language == "en" else draft[-6:]
+    chunks = []
+    with provider((draft, "length"), *[(echo, "stop")] * 3) as (gen, requests, _):
+        with pytest.raises(AIResponseTruncatedError):
+            gen.ai_client.call(
+                "Story", "Open", generation_tracker=tracker, language=language, stream_callback=chunks.append
+            )
+    assert tracker.prose_calls == len(requests) == 4
+    assert "".join(chunks) == draft
+
+
+@pytest.mark.parametrize("mark", ["，", "。", "；", "：", "！", "？", "、", "…"])
+def test_chinese_round_joins_replayed_paragraph_at_punctuation_before_the_next_cut(mark):
+    tracker = GenerationCallTracker(
+        resolve_narrative_budget(NarrativeKind.ROUND, GenerationOperation.GENERATE, "expert", "zh")
+    )
+    paragraph = (
+        "屋里比外面更暗。她摸索着找到墙边的电闸箱，推上去，头顶一盏昏黄的灯闪了几下，亮了。"
+        "靠墙一排木柜，柜门半敞" + mark
+    )
+    first = "她推开了门。\n\n" + paragraph
+    middle = "她拉开其中一扇，里面塞满了发黄的登记簿"
+    end = "，纸页边角卷起。"
+    with provider(
+        (first, "length"), (paragraph + middle, "length"), (middle[-6:] + end, "stop")
+    ) as (gen, requests, _):
+        result = gen.story_gen._call_required_round_story(
+            language="zh", generation_tracker=tracker, system_prompt="写作", user_prompt="故事", max_tokens=240
+        )
+    assert result == first + middle + end
+    assert len(requests) == tracker.prose_calls == 3
+    assert requests[1][0]["messages"][-1]["content"].endswith(paragraph[-6:])
+    saved = len((first + middle).replace("\n", ""))
+    assert f"已写{saved}字" in requests[2][0]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_punctuation_overlap_keeps_deliberate_repetition_in_the_visible_opening(opening_sse):
+    intro = "她放下了手中的工具，轻声说：“再等一等，"
+    new = "再等一等，马上就好了。”"
+    with provider((intro, "length"), (intro[-6:] + new, "stop")) as (gen, requests, _):
+        frames = await opening_sse(gen, "zh")
+        cached = await opening_sse(gen, "zh")
+    for stream in (frames, cached):
+        assert stream[-1] == ("complete", {"full_story": intro + new})
+        assert "".join(s for k, s in stream if k == "story") == intro + new
+    assert len(requests) == 2
+
+
+def test_punctuation_overlap_does_not_delete_an_unrelated_clause():
+    from src.ai.budgets import resolve_scene_budget
+
+    tracker = GenerationCallTracker(resolve_scene_budget(NarrativeKind.CONTINUATION, "expert", "zh"))
+    tracker.consume("prose")
+    first = "那扇门仍然开着，"
+    new = "但木柜早已上锁。"
+    with provider((first, "length"), (new, "stop")) as (gen, requests, _):
+        result = gen.ai_client.call("写作", "故事", generation_tracker=tracker, language="zh")
+    assert result == first + new
+    assert tracker.prose_calls == len(requests) == 2
