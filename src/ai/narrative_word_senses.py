@@ -163,23 +163,27 @@ _PASS_VEHICLE = _after(
 # ambiguous ("they played a borrowed level"). Keep the whole phrase for
 # commands such as "Press Use a spirit level".
 _TOOL_OWNER = rf"(?:a|the|{_POSSESSIVE})"
+_HOLD_TOOL = r"(?:hold(?:s|ing)?|held|pick(?:s|ed|ing)?[ \t]+up)"
+_CARRY_TOOL = r"(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?|carr(?:y|ies|ied|ying)|put(?:ting)?[ \t]+down)"
+_TOOL_ACTION = (
+    rf"(?:{_HOLD_TOOL}|{_CARRY_TOOL}|lift(?:s|ed|ing)?|reach(?:es|ed|ing)?[ \t]+for)"
+)
 _LEVEL_TOOL = _before(
     r"(?:measur(?:e[sd]?|ing)|(?:check|inspect)(?:s|ed|ing)?)(?:[ \t]+[a-z-]+){1,4}"
     rf"[ \t]+(?:with|using)[ \t]+{_TOOL_OWNER}(?:[ \t]+borrowed)?"
-    rf"|(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?)[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
-    rf"|(?:(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?)[ \t]+)?(?:{_TOOL_OWNER}[ \t]+)?"
+    rf"|{_TOOL_ACTION}[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
+    rf"|(?:{_TOOL_ACTION}[ \t]+)?(?:{_TOOL_OWNER}[ \t]+)?"
     r"(?:borrowed[ \t]+)?(?:spirit|bubble|laser|(?:carpenter|builder|surveyor)['’]s)"
 )
 # A later mention of the instrument often drops its full name. Require
 # handling the tool or listing it alongside another piece of equipment.
 _LEVEL_MATERIAL = r"(?:brass|steel|wooden|metal|aluminium|aluminum)"
 _HELD_LEVEL = _before(
-    rf"(?:(?:the[ \t]+)?person[ \t]+)?(?:hold(?:s|ing)?|held|pick(?:s|ed|ing)?[ \t]+up)"
+    rf"(?:(?:the[ \t]+)?person[ \t]+)?{_HOLD_TOOL}"
     rf"[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
 )
 _CARRIED_LEVEL = _before(
-    r"(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?|carr(?:y|ies|ied|ying)|put(?:ting)?[ \t]+down)"
-    rf"[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
+    rf"{_CARRY_TOOL}[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
 )
 _TOOL_LIST = _after(
     r"and[ \t]+(?:a|the|two|some)[ \t]+"
@@ -187,11 +191,18 @@ _TOOL_LIST = _after(
 )
 _MATERIAL_LEVEL = _before(rf"{_TOOL_OWNER}[ \t]+{_LEVEL_MATERIAL}")
 _SUPPLIES = re.compile(r"^,[ \t]+(?:a|the)[ \t]+(?:tin|box|roll|coil|bag|jar)[ \t]+of\b", re.I)
+_LEVEL_LABEL = _before(r"(?:new|previous|next|current|last|bonus|starting|difficulty)")
+# A progression verb must govern the instrument phrase directly. In
+# "reached for her spirit level", the preposition prevents that reading.
+_LEVEL_BOUNDARY = (
+    rf"(?:{_TOOL_ACTION}|for|to|by|from|across|along|over|under|behind|past|above|below|into"
+    r"|through|at|on|in|inside|outside|around|near|beyond|beside|towards?|beneath|onto"
+    r"|between|underneath|alongside|as|while|and|or|but|then)"
+)
 _LEVEL_PROGRESS = _before(
     r"(?:(?:earn|gain|unlock)(?:ed|s|ing)?|reach(?:ed|es|ing)?|complet(?:e[sd]?|ing))"
-    r"(?:[ \t]+[a-z-]+){0,3}"
+    rf"(?:[ \t]+(?!{_LEVEL_BOUNDARY}\b)[a-z-]+(?:['’]s)?){{0,4}}"
 )
-_LEVEL_LABEL = _before(r"(?:new|previous|next|current|last|bonus|starting|difficulty)")
 # Recognize the physical subject together with its predicate, so that
 # an unquoted label cannot hide a command behind "is supposed to".
 _MECHANISM = (
@@ -354,6 +365,11 @@ _LABEL_CLAUSE = (
     rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_INFINITIVE})"
 )
 _CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
+# "Hold the level up" describes motion. "Hold the level-up button"
+# names a control even when the hyphen is missing.
+_LEVEL_UP_CONTROL = re.compile(
+    rf"^(?:[ \t]+|[-‐‑])up[ \t]+(?:{_CONTROL_NOUN}|menu|prompt|screen|bonus|reward)\b", re.I
+)
 _UI_COMMAND = re.compile(
     r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
     r"(?P<on>on\s+)?(?:(?:the|an?)\s+)?"
@@ -544,7 +560,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if tool:
             return not (
                 _is_ui_command(before, tool.start()) or _LEVEL_PROGRESS.search(before)
-                or re.match(r"^[ \t]+up\b", after, re.I)
+                or _LEVEL_UP_CONTROL.match(after)
             )
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True

@@ -1149,6 +1149,10 @@ def test_name_rejected_before_compression_is_identified_after_the_entire_draft(
         "One turn of the crank, and the whole thing moves a hair's width.",
         "“You’ll not turn it from the ground floor.”",
         "“A vote to decide whether it’s worth the money to save it.”",
+        "She reached for her spirit level.",
+        "He lifted the bubble level up to eye height.",
+
+
     ],
 )
 def test_physical_action_keeps_the_first_regenerated_chapter(sentence):
