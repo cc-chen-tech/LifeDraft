@@ -396,7 +396,8 @@ def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = No
         )
     if band.unit == "characters":
         correction = (
-            f"上一稿实测{measured}字。删去次要细节和重复，保留人物、关键行动和结尾。"
+            f"上一稿实测{measured}字。至少删减{measured - band.target_max}字。"
+            "删去次要细节和重复，保留人物、关键行动和结尾。"
             if measured is not None else ""
         )
         return (
@@ -404,7 +405,8 @@ def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = No
             f"绝不超过{band.target_max}字。聚焦一个场景，完整收束。"
         )
     correction = (
-        f"The draft contains {measured} words. Remove repetition and minor details, "
+        f"The draft contains {measured} words. Cut at least {measured - band.target_max} words. "
+        "Remove repetition and minor details, "
         "preserving the cast, key actions and ending. "
         if measured is not None else ""
     )

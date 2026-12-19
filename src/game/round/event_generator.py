@@ -1234,7 +1234,9 @@ class RoundEventGenerator:
                             continue
 
                     options_data = data.get("options", [])
-                    options = OptionGenerator._parse_candidate_options(options_data)
+                    options = OptionGenerator._parse_candidate_options(
+                        options_data, daily_mode=daily_mode
+                    )
 
                     if event_desc:
                         options = OptionGenerator.complete_new_event_options(
@@ -1514,7 +1516,7 @@ class RoundEventGenerator:
                 else f"Current time: Week {week}, {round_name}"
             )
             transition_requirement = (
-                "\n7. Every option must include transition_text: one subtle 5-18 word sentence "
+                "\n7. Every option must include transition_text: one subtle 5-18 word sentence of at most 80 characters "
                 "carrying the choice toward tomorrow without stats, predictions, or new facts"
                 if daily_mode
                 else ""

@@ -53,3 +53,65 @@ def without_attributed_speech(
         return "。"
 
     return _ATTRIBUTED_SPEECH.sub(mask_speech, narrative)
+
+
+# A contraction or possessive is not a closing quotation. Ordinary dialogue
+# stays on one line, even when the next paragraph also contains a quote.
+_EN_DIALOGUE = re.compile(
+    r""""[^"]*"|“[^“”]*”|(?<!\w)'(?:[^']|(?<=\w)'(?=\w))*'(?!\w)"""
+    r"|‘(?:[^‘’]|(?<=\w)’(?=\w))*’(?!\w)"
+)
+_DOCUMENT_CUE = re.compile(
+    r"\b(?:handwriting|handwritten|faded ink|read on"
+    r"|(?:read|reread|opened|unfolded|studied)\s+(?:the|a|her|his)\s+(?:letter|note)"
+    r"|(?:letter|note)\s+(?:read|said|began))\b",
+    re.I,
+)
+_PAPER_CUE = re.compile(r"\b(?:edge of the paper|pressed the paper flat)\b", re.I)
+_ITALIC = re.compile(r"\*[^*]+\*|_[^_]+_")
+_SALUTATION = re.compile(r"""^(['"‘“])(?:to whoever|to whom|(?:my )?dear)\b""", re.I)
+_SIGNATURE = re.compile(r"[—–-]\s*(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}")
+_CLOSING = {"‘": "’", "“": "”", "'": "'", '"': '"'}
+
+
+def _signed_letter_end(lines: list[str], start: int) -> int:
+    """Recognize a multiline quotation only from its greeting through its signature."""
+    greeting = _SALUTATION.match(lines[start])
+    if greeting:
+        opener = greeting[1]
+        closer = _CLOSING[opener]
+        for i in range(start, min(start + 24, len(lines))):
+            line = lines[i][1:] if i == start else lines[i]
+            if i > start and line.endswith(closer) and _SIGNATURE.fullmatch(line[:-1]):
+                return i + 1
+            content = re.sub(r"(?<=\w)['’](?=\w)", "", line)
+            if opener in content or closer in content:
+                break
+    return start
+
+
+def has_english_first_person_narration(text: str) -> bool:
+    """Check the narrator only. All other validators still see the entire original."""
+    if "I" not in text:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    letter_end = 0
+    reading = False
+    for i, line in enumerate(lines):
+        if i < letter_end:
+            continue
+        letter_end = _signed_letter_end(lines, i)
+        if i < letter_end:
+            reading = False
+            continue
+        if reading and _ITALIC.fullmatch(line):
+            continue
+        narration = _EN_DIALOGUE.sub(" ", line)
+        if re.search(r"\bI\b", narration.replace("_", " ")):
+            return True
+        # An intervening narrative paragraph breaks the excerpt unless it
+        # explicitly returns to the document.
+        reading = bool(
+            _DOCUMENT_CUE.search(narration) or (reading and _PAPER_CUE.search(narration))
+        )
+    return False

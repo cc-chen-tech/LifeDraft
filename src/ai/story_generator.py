@@ -1356,8 +1356,15 @@ class StoryGenerator:
             if "story_too_long" in hard_shape_issues and narrative_budget is not None:
                 correction = length_correction(candidate, narrative_budget)
                 if language == "zh":
-                    return "\n\n【篇幅与分段修正】" + correction + "使用2-5个自然段。"
-                return "\n\n[Length and Paragraph Fix] " + correction + " Use 2-5 paragraphs."
+                    return (
+                        "\n\n【篇幅与分段修正】" + correction
+                        + "重新组织场景，用2-5个自然段写完，不要逐句照抄。只返回精简后的完整正文。"
+                    )
+                return (
+                    "\n\n[Length and Paragraph Fix] " + correction
+                    + " Rewrite the scene in 2-5 paragraphs in your own words. "
+                    "Avoid a line-by-line edit. Return only the complete shorter story."
+                )
             if language == "zh":
                 issue_text = "；".join(
                     {
@@ -1443,6 +1450,8 @@ class StoryGenerator:
             base_prompt: str,
             rejected_story: str,
             issues: list[str],
+            *,
+            shape_instruction: str = "",
         ) -> str:
             issue_lines = "\n".join(f"- {issue}" for issue in issues[:8])
             if "no_meta_narration" in issues:
@@ -1478,7 +1487,7 @@ class StoryGenerator:
                     + "\n\n【上一稿全文】\n"
                     + rejected_story
                     + "\n【上一稿结束】\n"
-                    + "请保留合格的情节、文风和事实，只修正上述问题，并返回修订后的完整故事。"
+                    + (shape_instruction or "请保留合格的情节、文风和事实，只修正上述问题，并返回修订后的完整故事。")
                 )
             return (
                 base_prompt
@@ -1488,7 +1497,10 @@ class StoryGenerator:
                 + "\n\n[Full Rejected Draft]\n"
                 + rejected_story
                 + "\n[End Rejected Draft]\n"
-                + "Preserve valid plot, style, and facts; fix only the listed issues and return the full revised story."
+                + (
+                    shape_instruction
+                    or "Preserve valid plot, style, and facts; fix only the listed issues and return the full revised story."
+                )
             )
 
         # 初始化 Harness 组件（延迟初始化，避免每次构建时重复创建）
@@ -1597,9 +1609,11 @@ class StoryGenerator:
                         attempt_prompt,
                         story_text,
                         quick_result.issues,
+                        shape_instruction=(
+                            _build_shape_retry_instruction(initial_shape_issues, story_text)
+                            if initial_shape_issues else ""
+                        ),
                     )
-                    if initial_shape_issues:
-                        retry_prompt += _build_shape_retry_instruction(initial_shape_issues, story_text)
                     if status_callback:
                         status_callback("retry")
 
@@ -1731,7 +1745,10 @@ class StoryGenerator:
                     repair_prompt = attempt_prompt + instruction
                     if "story_too_long" in hard_shape_issues and narrative_budget is not None:
                         repair_prompt = _build_targeted_repair_prompt(
-                            attempt_prompt, story_text, [instruction.strip()]
+                            attempt_prompt,
+                            story_text,
+                            ["篇幅超过上限。" if language == "zh" else "The story is over the word limit."],
+                            shape_instruction=instruction,
                         )
                     story_text = _call_candidate_story(
                         language=language,

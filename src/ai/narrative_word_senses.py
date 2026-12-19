@@ -15,12 +15,26 @@ def _after(pattern: str) -> re.Pattern[str]:
 
 # Match only phrases touching this occurrence. Never suppress another use of
 # the same word elsewhere in the sentence, including adjacent "save game".
+_ROTATING_PART = (
+    r"(?:key|lock|knob|handle|latch|dial|valve|wheel|cylinder|gear|crank|lens|dome|"
+    r"page|screw|bolt|lever|pulley|shaft|rotor|head|shoulder)s?"
+)
+_ROTATION = r"(?:counter-?|anti-?)?clockwise"
+_FRACTION = re.compile(r"\b(?:half|quarter)[-‐‑]$", re.I)
+
 _LEFT = {
     "turn": _before(
         r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
         r"|I|we|you|they|can|could|will|would|must|might|should|[a-z]+n['’]t"
         r"|(?:have|has|had|begin|began|beginning|started|tried|refused|managed)\s+to"
-        r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her)"
+        r"|(?:do|did|does|could|would|will|can|must|should)\s+not"
+        r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her|something)"
+        # An object followed by an infinitive ("one lock to turn"), or a
+        # moving part as the subject of a verb ("watch the dome turn").
+        rf"|{_ROTATING_PART}\s+to"
+        rf"|(?:see|saw|seen|watch(?:ed|ing)?|hear|heard|feel|felt|let)\s+"
+        rf"(?:(?:the|a|an|his|her|its|their)\s+)?(?:[a-z-]+\s+){{0,2}}{_ROTATING_PART}"
+        r"|(?:above|below|around|beyond|past)\s+the"
     ),
     "level": _before(
         r"sea|eye|water|fuel|oil|ground|noise|shoulder|waist|street|upper|lower|flying|flew"
@@ -39,9 +53,13 @@ _LEFT = {
 _RIGHT = {
     "turn": _after(
         r"(?:hard\s+)?(?:to\s+(?:the\s+)?)?(?:port|starboard|left|right|north|south|east|west)"
-        r"|back|around|away|(?:it|them)\s+over|to\s+(?:face|look|see|speak|board|answer|drive|read)"
+        r"|back|around|away|to\s+(?:face|look|see|speak|board|answer|drive|read)"
+        r"""|it(?=$|[,.:;!?"'”’])|(?:it|them)\s+(?:over|a\s+(?:quarter|half)\s+turn)"""
+        r"|over\s+(?:the|a|his|her)\s+(?:note|page|letter|card|key|book|paper)"
         r"|red|brown|yellow|green|pale|cold|dark"
-        r"|(?:the|a|his|her|their)\s+(?:key|handle|knob|wheel|page|corner|head|shoulders)"
+        rf"|(?:(?:it|them)\s+)?{_ROTATION}"
+        rf"|(?:the|a|his|her|their)\s+(?:(?:brass|old|rusty|iron|metal|wooden)\s+)?"
+        rf"(?:{_ROTATING_PART}|corner)"
         r"|(?:off|on)\s+the\s+(?:light|lamp|radio|tap|motor)"
         r"|(?:in|of)\s+the\s+(?:lock|road|staircase|path|trail)|at\s+the\s+wheel"
         r"|of\s+(?:the\s+)?(?:century|year|tide|events)|for\s+the\s+(?:worse|better)"
@@ -77,7 +95,9 @@ _QUANTITY = _after(
     r"|secs?|mins?|hrs?|times?|feet|meters?|metres?|miles?|degrees?)"
 )
 _TURN_END = _after(r"(?:has |had )?ended|(?:is|was) (?:over|skipped)|begins?|expires?")
-_TURN_COMMAND = _before(r"skip|pass|lose|end|finish|restart|reset")
+_TURN_COMMAND = _before(
+    r"(?:skip|pass|lose|end|finish|restart|reset)(?:\s+(?:the|a|your|this|their|his|her))?"
+)
 _TURN_NUMBER = _after(r"one|two|three|four|five|six|seven|eight|nine|ten")
 _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
@@ -103,9 +123,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         return False
 
     if word == "turn" and (
-        _TURN_END.match(after) or (re.search(r"\bin $", before, re.I) and _TURN_NUMBER.match(after))
+        _TURN_COMMAND.search(before)
+        or _TURN_END.match(after)
+        or (re.search(r"\bin $", before, re.I) and _TURN_NUMBER.match(after))
     ):
         return False
+    if word == "turn" and (fraction := _FRACTION.search(before)):
+        return not _UI_COMMAND.search(before[:fraction.start()])
     if word == "turn" and (ordinal := _ORDINAL.search(before)):
         # The route might be in adjacent dialogue, but a game action in
         # the same sentence wins even if the previous sentence named stairs.
