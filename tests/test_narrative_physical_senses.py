@@ -246,3 +246,105 @@ def test_step_before_a_quoted_control_still_marks_the_action_as_ui(label, prefix
     narrative = f"{prefix} {quotes[0]}Continue{quotes[1]}. {label}."
     assert len(validator._check_forbidden_words(control, "en")) == 1
     assert not validator._check_forbidden_words(narrative, "en")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Mara's hand rested on the cold brass of the level.",
+        "She ran her fingers over the steel of the level.",
+        "The level was a brass thing with a bubble in greenish glass.",
+        "The old level had a bubble in its glass tube.",
+        "Mara looked at the brass level, its bubble resting a hair's breadth off center.",
+        "The workbench was empty except for a brass level and a tin of dried ink.",
+        "A steel level and a box of nails were on the shelf.",
+        '"Then turn it by hand and let me see." Mara frowned. "Turn what?"\n\n"The wheel."',
+        '“Turn what?” “The brass key,” she said.',
+        '"Turn what?" "The crank. The one behind the door."',
+        '"Does it still turn?"',
+        "Could the brass wheel still turn?",
+        "Did the key turn?",
+        "Does it turn freely?",
+        "Then turn it the rest of the way.",
+        "Turn the handle the rest of the way.",
+        "The road down has a gate at the second turn. It's chained, but the chain's old. "
+        "He went out and headed along the path.\n\n" + "Rain swept the harbor. " * 6
+        + "The customs house basement, or the chain at the second turn.",
+        "Footsteps started across the stone floor toward the stairs.\n\n"
+        "Mara folded the slip and slid it into her coat pocket. "
+        "She had a choice to make before he reached the turn: answer him, or stay quiet.",
+        "He climbed the narrow stairs. She heard him approach the turn.",
+        "They played chess. By the first turn of the staircase he needed a rest.",
+        "She played a card. He climbed the staircase and reached the first turn.",
+        "She walked up the staircase. A moment later she reached the first turn.",
+        "Mara's hand was still on the crank. " + "The instrument could not move. " * 20
+        + '"Ask me when you have made the first turn on your own."',
+    ],
+)
+def test_recognize_a_tool_or_a_motion_when_the_noun_is_not_repeated(text):
+    validator = QuickValidator()
+    assert quick_validate_story(text, language="en").passed
+    for signal in ("Click Level Up.", "End your turn."):
+        assert validator._check_forbidden_words(text + " " + signal, "en") == (
+            validator._check_forbidden_words(signal, "en")
+        )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Click the brass level and a tin of ink.",
+        "Press Brass of the Level.",
+        "Choose Brass Level, its bubble in view.",
+        "Select the level with a bubble in its glass tube.",
+        "Press the button marked “The level was a brass thing with a bubble in green glass”.",
+        "They unlocked a brass level and a box of nails appeared.",
+        "He completed a steel level and a tin of ink appeared.",
+        "The level was a brass puzzle.",
+        "A bubble appeared. The level was over.",
+        '"Turn what?" "The next card."',
+        "Does your turn count?",
+        "Click Does it still turn?",
+        "Click Does it turn freely?",
+        "Click Could the brass wheel still turn?",
+        "Press Then turn it the rest of the way.",
+        "Do you still have a turn?",
+        "The road down has a gate at the second turn. " + "Rain fell. " * 20
+        + "On the second turn, she played a card.",
+        "The road down has a gate at the second turn. " + "Rain fell. " * 20
+        + "Click the second turn.",
+        "The road down has a gate at the second turn. " + "Rain fell. " * 20
+        + "On the third turn he stopped.",
+        "The road down has a gate at the second turn. " + "Rain fell. " * 20
+        + "He spent the second turn waiting.",
+        '"Turn what?" The wheel was still.',
+        'Click “Turn what?” “The wheel.”',
+        'End your turn. "What?" "The wheel."',
+        "The staircase was dark. You have reached the next turn.",
+        "She climbed the staircase and reached the turn counter.",
+        "He climbed the stairs. Click Reach the Turn.",
+        "He climbed the stairs. You have reached the next turn.",
+        "He climbed the stairs. He reached the turn and rolled the dice.",
+        "She had a hand on the crank. They played chess. She made the first turn on her own.",
+        "She had a hand on the crank. She made the first turn and moved a pawn.",
+        "She had a hand on the crank. Press Make the First Turn.",
+        "He climbed the stairs. Press Make the First Turn.",
+        "He climbed the stairs. They played chess. She made the first turn.",
+        "The stairwell was dark. On the second turn he moved a pawn.",
+        "The road was empty. On the second turn he played a card.",
+        "The road was icy. Click At the Second Turn.",
+        "The road down has a gate at the second turn. " + "Rain fell. " * 20
+        + "Click At the Second Turn.",
+        "The road was empty at the second turning. " + "Rain fell. " * 20
+        + "On the second turn she stopped.",
+        "The road was empty at the second turntable. " + "Rain fell. " * 20
+        + "On the second turn she stopped.",
+        "She had a hand on the crank. Spend the first turn on your own.",
+        "She had a hand on the crank. You have made the first turn and gained a bonus.",
+        "She had a hand on the crank. " + "A long time passed. " * 100 + "He made the first turn.",
+        "She walked past a crank. It was her turn.",
+        "You have made the first turn on your own.",
+    ],
+)
+def test_a_physical_object_elsewhere_does_not_license_game_text(text):
+    assert QuickValidator()._check_forbidden_words(text, "en")

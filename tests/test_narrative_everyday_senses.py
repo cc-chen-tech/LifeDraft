@@ -146,3 +146,57 @@ def test_nearby_real_objects_cannot_license_game_text(text):
 def test_explicit_ui_labels_win_over_the_same_expression(prefix, label):
     text = prefix + label + ("”" if "“" in prefix else "") + "."
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "She used a sharp turn of phrase to silence him.",
+        "He used a sudden turn in the weather to escape.",
+        "She used that unexpected turn of phrase twice.",
+        "He used his turn of phrase to amuse them.",
+        "She used a hairpin turn to shake the tail.",
+        "A click sounded. She used a clever turn of phrase.",
+        "With a push he opened the gate and used a sudden turn in the weather to escape.",
+        "He had a gift for an unusual turn of phrase.",
+        "With a sharp turn of phrase, she defused the tension.",
+        "He ignored the sign marked “Click Here”. A sudden turn in the weather brought rain.",
+    ],
+)
+def test_independently_identified_idioms_can_be_used_in_prose(sentence):
+    assert quick_validate_story(sentence, language="en").passed
+
+
+@pytest.mark.parametrize("prefix", ["Click ", "Select ", "Tap the button marked ", "Press Next "])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Sharp Turn of Phrase",
+        "Unexpected Turn of Phrase",
+        "Very Unusual Turn of Phrase",
+        "Sudden Turn in the Weather",
+        "A Sharp Turn of Phrase",
+        "Use a Sharp Turn of Phrase",
+        "Use a Sudden Turn in the Weather",
+        "Wait for a Turn in the Weather",
+    ],
+)
+def test_modifier_or_use_verb_in_a_label_does_not_hide_a_command(prefix, label):
+    assert QuickValidator()._check_forbidden_words(prefix + label + ".", "en")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She spent a sharp turn of phrase.",
+        "She used her bonus turn in the weather.",
+        "He used the rest of the turn in the weather.",
+        "She used a sudden turn in the weather and won the match.",
+        "They used their turn in the stairwell.",
+        "He used a turn to roll the dice.",
+        "She used a bonus turn of phrase.",
+        "He lost his next turn in the weather.",
+    ],
+)
+def test_use_can_still_govern_a_game_turn(text):
+    assert QuickValidator()._check_forbidden_words(text, "en")

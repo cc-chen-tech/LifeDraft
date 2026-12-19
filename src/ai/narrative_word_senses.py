@@ -191,7 +191,18 @@ _TOOL_LIST = _after(
     r"(?:notebooks?|rulers?|pencils?|tape[ \t]+measures?|measuring[ \t]+tape|hammers?|chisels?)"
 )
 _MATERIAL_LEVEL = _before(rf"{_TOOL_OWNER}[ \t]+{_LEVEL_MATERIAL}")
-_SUPPLIES = re.compile(r"^,[ \t]+(?:a|the)[ \t]+(?:tin|box|roll|coil|bag|jar)[ \t]+of\b", re.I)
+_SUPPLIES = re.compile(
+    r"^,?[ \t]+(?:and[ \t]+)?(?:a|the)[ \t]+(?:tin|box|roll|coil|bag|jar)[ \t]+of\b", re.I
+)
+_TOOL_SURFACE = _before(
+    rf"(?:(?:the[ \t]+)?(?:cold[ \t]+)?{_LEVEL_MATERIAL})[ \t]+of[ \t]+{_TOOL_OWNER}"
+)
+_LEVEL_DESCRIPTION = _before(rf"{_TOOL_OWNER}(?:[ \t]+(?:old|{_LEVEL_MATERIAL}))?")
+_BUBBLE_DESCRIPTION = re.compile(
+    rf"^(?:,[ \t]+its|[ \t]+(?:has|had)[ \t]+a"
+    rf"|[ \t]+(?:is|was)[ \t]+a[ \t]+{_LEVEL_MATERIAL}[ \t]+[a-z-]+[ \t]+with[ \t]+a)"
+    r"[ \t]+bubble[ \t]+(?:in|resting|floating|sitting|drifting|sliding)\b", re.I,
+)
 _LEVEL_LABEL = _before(r"(?:new|previous|next|current|last|bonus|starting|difficulty)")
 # A progression verb must govern the instrument phrase directly. In
 # "reached for her spirit level", the preposition prevents that reading.
@@ -235,8 +246,16 @@ _TURN_EXPRESSION = _before(
     r"|(?:(?:a|the)[ \t]+)?hairpin"
 )
 _TURN_IDIOM = _after(r"of[ \t]+phrase|in[ \t]+the[ \t]+weather")
-_ROTATION_QUESTION = _before(rf"{_MODAL}[ \t]+(?:it|{_MECHANISM})(?:[ \t]+{_MODIFIER}){{0,2}}")
+_ROTATION_QUESTION = _before(rf"(?:{_MODAL}|do|does|did)[ \t]+(?:it|{_MECHANISM})(?:[ \t]+{_MODIFIER}){{0,2}}")
 _ROTATION_PREDICATE = _after(r"again|over|freely|slowly|smoothly")
+_ROTATION_ANSWER = re.compile(
+    rf"""^[ \t]+what\?["”’']\s+["“‘']{_MECHANISM}\b""", re.I
+)
+# A modifier can be part of an unquoted label ("Click Sharp Turn of Phrase").
+# Test the possible starts of the adjective phrase without crossing a clause.
+_IDIOM_MODIFIERS = re.compile(
+    rf"\b(?=(?:(?!{_NOUN_BOUNDARY}\b)[a-z-]+[ \t]+){{1,4}}\Z)", re.I
+)
 
 # A direct handoff in dialogue needs a reason tied to a physical object.
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
@@ -345,6 +364,7 @@ _RIGHT = {
         r"""|it(?=$|[,.:;!?"'”’])|(?:it|them)\s+(?:over|a\s+(?:quarter|half)\s+turn)"""
         rf"|(?:it|{_STRUCTURE})[ \t]+into[ \t]+[a-z]+"
         r"|over\s+(?:the|a|his|her)\s+(?:note|page|letter|card|key|book|paper)"
+        r"|(?:it|them)[ \t]+the[ \t]+rest[ \t]+of[ \t]+the[ \t]+way"
         r"|red|brown|yellow|green|pale|cold|dark"
         rf"|(?:(?:it|them)\s+)?{_ROTATION}"
         rf"|(?:the|a|his|her|their)\s+(?:(?:brass|old|rusty|iron|metal|wooden)\s+)?"
@@ -486,8 +506,28 @@ _NAVIGATION = _after(
 _TURN_NUMBER = _after(_CARDINAL)
 _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
-_ROUTE_POSITION = _before(rf"the\s+(?:{_ORDINAL_NUMBER}|north|south|east|west)")
+_POSITION_NAME = rf"the\s+(?P<place>{_ORDINAL_NUMBER}|north|south|east|west)"
+_ROUTE_POSITION = _before(_POSITION_NAME)
+_NAMED_TURN = re.compile(rf"\b{_POSITION_NAME}[ \t]+turn\b", re.I)
+_TABLETOP_ACTION = re.compile(
+    rf"\b(?:play(?:s|ed|ing)?\s+(?:chess|(?:a|the)\s+card)|mov(?:e[sd]?|ing)\s+(?:a|the|{_POSSESSIVE})\s+pawn)\b",
+    re.I,
+)
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
+# A later reference can omit "of the stairs" or "of the crank".
+# Require a matching movement, not just scenery somewhere in the story.
+_APPROACH_TURN = _before(
+    rf"(?:(?:reach|approach)(?:es|ed|ing)?|mak(?:e[sd]?|ing)|made)[ \t]+the(?:[ \t]+{_ORDINAL_NUMBER})?"
+)
+_ROUTE_MOTION = re.compile(
+    r"\b(?:towards?|up|down|along|(?:climb|ascend|descend)(?:s|ed|ing)?)"
+    r"[ \t]+(?:a|the)(?:[ \t]+(?:steep|narrow|spiral|winding))?[ \t]+"
+    r"(?:stairs?|stairwell|staircase|stairway|trail|road|path)\b", re.I
+)
+_HAND_ON_MECHANISM = re.compile(
+    rf"\b(?:hands?|palms?|fingers?)(?:[ \t]+(?:was|were|still|rested|resting)){{0,2}}"
+    rf"[ \t]+(?:on|around)[ \t]+{_MECHANISM}\b", re.I
+)
 _POSITION_INTRO = _before(r"(?:at|by|on|in|around|after|before|past|beyond|above|below|near)")
 # A consequence can supply its own independent location. A direct object
 # alone ("it left the stairwell") doesn't locate a mark or trace.
@@ -571,6 +611,52 @@ def _directed_turn(before: str, after: str, directed: re.Match[str]) -> bool:
     return not (_is_ui_command(before, cue.start() if cue else None) or _game_action_in_sentence(before, after))
 
 
+def _ordinary_turn_expression(
+    before: str, after: str, expression: Optional[re.Match[str]], cost: Optional[re.Match[str]]
+) -> bool:
+    if _game_action_in_sentence(before, after):
+        return False
+    reference = _BEND_REFERENCE.search(before)
+    if reference and _GAME_TURN_QUALIFIER.search(reference[0]):
+        return False
+    if cost:
+        # One can use a turn of phrase or wait for a change in the
+        # weather. Spending a move or using part of it has a different sense.
+        if cost["use"] and _TURN_IDIOM.match(after):
+            return not (cost["portion"] or _is_ui_command(before, cost.start()))
+        return bool((cost["wait"] or cost["use"]) and not _has_turn_cost_or_command(before, after, cost))
+    anchor = expression or reference
+    if anchor and _is_ui_command(before, anchor.start()):
+        return False
+    return not any(_is_ui_command(before, word.start()) for word in _IDIOM_MODIFIERS.finditer(before))
+
+
+def _earlier_motion(
+    text: str, start: int, before: str, after: str, position: Optional[re.Match[str]],
+) -> bool:
+    """Connect a definite reference to a recent action or the same named bend."""
+    recent = text[max(0, start - 768):start]
+    left, right = _sentence_sides(before, after)
+    # "Move" can be a physical verb in earlier paragraphs. Keep weak
+    # signals local to this sentence, and require stronger evidence elsewhere.
+    if _HANDOFF_GAME.search(left) or _HANDOFF_GAME.search(right):
+        return False
+    if any(pattern.search(recent) or pattern.search(right) for pattern in (_TABLETOP, _GAME_ACTION)):
+        return False
+    if motion := _APPROACH_TURN.search(before):
+        if _is_ui_command(before, motion.start()):
+            return False
+        if _ROUTE_MOTION.search(recent[-256:]) or _HAND_ON_MECHANISM.search(recent):
+            return True
+    if position and _POSITION_INTRO.search(before[:position.start()]):
+        # A repeated ordinal alone is ambiguous. Its previous use must
+        # actually describe a route in the same sentence.
+        for match in reversed(list(_NAMED_TURN.finditer(recent))):
+            if match["place"].lower() == position["place"].lower():
+                return bool(_ROUTE.search(_sentence_sides(recent[:match.start()], "")[0]))
+    return False
+
+
 def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     """Check one word in a bounded window, giving explicit UI commands priority."""
     word = occurrence.group(1).lower()
@@ -600,6 +686,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         tool = (
             _LEVEL_TOOL.search(before) or _HELD_LEVEL.search(before) or _LEVEL_BUBBLE.search(before)
         )
+        if not tool:
+            tool = _TOOL_SURFACE.search(before)
+        if not tool and _BUBBLE_DESCRIPTION.match(after):
+            tool = _LEVEL_DESCRIPTION.search(before)
         if not tool and _TOOL_LIST.match(after):
             tool = _CARRIED_LEVEL.search(before)
         if not tool and _SUPPLIES.match(after):
@@ -649,22 +739,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
             return not _is_ui_command(before, fraction.start())
+        if _ROTATION_ANSWER.match(after) and _INSTRUCTION_START.search(before):
+            return True
         expression = _TURN_EXPRESSION.search(before)
-        if not expression and _ROTATION_PREDICATE.match(after):
+        if not expression and (after.startswith("?") or _ROTATION_PREDICATE.match(after)):
             expression = _ROTATION_QUESTION.search(before)
         if expression or _TURN_IDIOM.match(after):
-            reference = _BEND_REFERENCE.search(before)
-            if reference and _GAME_TURN_QUALIFIER.search(reference[0]):
-                return False
-            if cost:
-                # A crew can wait for a change in the weather. Spending
-                # a turn or waiting for your own still indicates a move.
-                return bool(cost["wait"] and not _has_turn_cost_or_command(before, after, cost))
-            anchor = expression or reference
-            return not (
-                _game_action_in_sentence(before, after)
-                or (anchor and _is_ui_command(before, anchor.start()))
-            )
+            return _ordinary_turn_expression(before, after, expression, cost)
         if twist := _TWIST.search(before):
             return not _is_ui_command(before, twist.start()) and not _game_action_in_sentence(before, after)
         if _ROTATING_OBJECT.match(after) and (reference := _BEND_REFERENCE.search(before)):
@@ -715,15 +796,30 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                     reason.group()[-1] == _DIALOGUE_QUOTES[handoff.group(1)]
                     and not _HANDOFF_GAME.search(reason.group())
                 )
-        if position := _ROUTE_POSITION.search(before):
+        position = _ROUTE_POSITION.search(before)
+        motion = _APPROACH_TURN.search(before)
+        if position:
+            # Check the entire label before either a nearby staircase or a
+            # more distant mention can establish a physical interpretation.
+            intro = motion or _POSITION_INTRO.search(before[:position.start()]) or position
+            if _is_ui_command(before, intro.start()) or _TURN_COMMAND.search(before[:position.start()]):
+                return False
+            left, right = _sentence_sides(before, after)
+            if _TABLETOP_ACTION.search(left) or _TABLETOP_ACTION.search(right):
+                return False
+            # A local route is independent of an earlier game. Scenery
+            # alone from a previous sentence must not override a move.
+            if _TABLETOP_ACTION.search(before) and not (_ROUTE.search(left) or _ROUTE.search(right)):
+                return False
+        if not cost and (position or motion) and _earlier_motion(text, start, before, after, position):
+            return True
+        if position:
             # The route might be in adjacent dialogue, but a game action in
             # the same sentence wins even if the previous sentence named stairs.
             return bool(
                 (_ROUTE.search(before) or _ROUTE.search(after))
                 and not cost
                 and not _game_action_in_sentence(before, after)
-                and not _is_ui_command(before, position.start())
-                and not _TURN_COMMAND.search(before[:position.start()])
             )
         if route:
             # "Of the staircase" already identifies a route. An optional
