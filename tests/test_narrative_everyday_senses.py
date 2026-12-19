@@ -2299,3 +2299,100 @@ def test_someone_reading_in_a_scene_is_not_a_label(scene):
 )
 def test_a_caption_or_a_condition_is_not_a_new_scene(prompt):
     assert not quick_validate_story(prompt, language="en").passed, prompt
+
+
+@pytest.mark.parametrize(
+    "subject",
+    [
+        "Mara and John", "Lily and King", "the guard and his brother", "she and her mother",
+        "the guards and the sailors", "her friends and the two older boys",
+        "she and the other volunteers", "Dr. Chen and Mara", "you and I", "Mara, John and Lily",
+    ],
+)
+def test_the_whole_subject_list_belongs_to_a_reported_condition(subject):
+    for start in ("The prompt said Wait Until", "The screen instructed her to wait until", "The display said Wait While"):
+        for action in ("Can Keep the Camera Level", "could turn the key", "can save the child"):
+            story = f"{start} {subject} {action}."
+            assert len(QuickValidator()._check_forbidden_words(story, "en")) == 1, story
+
+
+@pytest.mark.parametrize(
+    "modifier",
+    ["gently", "twice", "again", "once more", "twice gently", "very carefully", "three times", "slowly", "once,"],
+)
+def test_action_modifiers_preserve_caption_and_instrument_distinctions(modifier):
+    for part in ("control panel", "control knob", "button"):
+        lead = f"She watched him touch the {part} {modifier} with "
+        for label in ("the label Start the Cooling System", "the text Keep the Camera Level", "the words Turn the Key"):
+            text = lead + label + "."
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+        for tool in ("a cloth", "two fingers", "his hand"):
+            story = lead + tool + " and turn the key."
+            assert quick_validate_story(story, language="en").passed, story
+
+
+@pytest.mark.parametrize(
+    "item",
+    ["a note", "a book", "a label", "a sign", "an old message", "a handwritten note", "a notice", "a letter"],
+)
+def test_displaying_an_object_is_distinct_from_reporting_its_words(item):
+    for position in ("lying beside", "on the desk beside", "pinned above", "next to", "under"):
+        story = f"The screen showed {item} {position} the old record player."
+        assert quick_validate_story(story, language="en").passed, story
+    for label in ("reading Turn the Key", "that said Keep the Camera Level", 'marked "Start the Cooling System"'):
+        text = f"The screen showed {item} {label}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "rushes over", "runs back", "hurries forward", "rushes straight over", "runs off",
+        "goes downstairs", "runs across the street", "hurries out of the room", "runs quickly",
+        "runs as fast as possible", "runs down the stairs", "walks very quietly", "rushes up",
+        "comes closer", "steps forward", "runs ahead", "reaches down", "heads outside",
+    ],
+)
+def test_direction_or_manner_follows_a_new_finite_predicate(action):
+    for act in ("save the child", "turn the key", "lift the heavy load"):
+        story = f"She watches him click the icon to help Mara and John {action} to {act}."
+        assert quick_validate_story(story, language="en").passed, story
+        assert len(QuickValidator()._check_forbidden_words("Click " + story, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The screen showed a note that lay beside the old record player.",
+        "The screen showed a message that was lying beside a record player.",
+        "The screen showed a book that was open beside the old record player.",
+        "The screen showed a label attached to the old record player.",
+        "The screen said Wait until dawn, but Mara ran to save the child.",
+        "The prompt said Wait until dawn, and then Mara ran to save the child.",
+        "The prompt said Wait until dawn, then she ran to save the child.",
+        "The prompt said Wait until dawn, and Mara ran to save the child.",
+    ],
+)
+def test_a_location_or_new_sentence_does_not_report_text(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+    assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "The screen showed the words Please Keep The Camera Level.",
+        "The screen displayed a reminder not to turn the key.",
+        "The screen displayed a reminder for Mara to turn the key.",
+        "The screen showed a warning against moving the heavy load.",
+        "The screen showed an instruction for him to turn on the pump.",
+        "The screen showed a tip on how to keep the camera level.",
+        "She watches him click the icon to ask Mara and her two brothers to turn the key.",
+        "She saw him touch the control panel gently with a printed label Keep the Camera Level.",
+        "The prompt said Wait Until Lily, Mara, and John Can Keep the Camera Level.",
+        "The prompt said Wait While Mara and John work to turn the key.",
+        "The screen showed a note which read Turn the Key.",
+    ],
+)
+def test_a_modified_label_or_a_subject_list_still_belongs_to_the_instruction(prompt):
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt

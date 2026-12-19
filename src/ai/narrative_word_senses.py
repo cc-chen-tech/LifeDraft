@@ -494,6 +494,10 @@ _LEVEL_UP_CONTROL = re.compile(
     rf"^(?:[ \t]+|[-‐‑])up[ \t]+(?:{_CONTROL_NOUN}|menu|prompt|screen|bonus|reward)\b", re.I
 )
 _UI_VERB = r"(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)"
+_HARDWARE_MODIFIER = (
+    rf"(?:{_STEP_WORD}|{_GESTURE_ADVERB}|(?:once|twice|(?:{_CARDINAL}|\d+)[ \t]+times)"
+    r"(?:[ \t]+(?:more|in[ \t]+succession))?)"
+)
 _UI_PREFIX = (
     rf"\b{_UI_VERB}\s+"
     # Prefer a location ("a click on the first turn") over treating
@@ -504,9 +508,11 @@ _UI_PREFIX = (
     # Read the complete object before looking for a caption. In
     # "control panel with the label ...", the label belongs to the panel.
     rf"(?P<target>(?:[\w-]+\s+){{0,3}}(?:{_HARDWARE_CONTROL}|{_CONTROL_NOUN})\b"
-    r"(?P<caption>\s+(?:labelled|labeled|marked|named|called|reading|saying|"
+    # Apply the same modifiers for captioned and uncaptioned controls.
+    rf"(?P<caption>(?:[ \t]+{_HARDWARE_MODIFIER}){{0,2}},?\s+"
+    r"(?:labelled|labeled|marked|named|called|reading|saying|"
     r"(?:(?:that|which)\s+)?(?:say|read|show)s?|with\s+(?:(?:the|a|an)\s+)?"
-    r"(?:text|label|word|caption|inscription|legend|marking|message|instruction)s?))?"
+    rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?:text|label|word|caption|inscription|legend|marking|message|instruction)s?))?"
     r"\s*[:：]?\s*)?"
     # A step can introduce a label with or without quotes. Steps inside
     # an open quote already belong to the quoted text.
@@ -552,10 +558,6 @@ _ABBREVIATED_TITLE = re.compile(
 # Only a closing quote with an opening partner ends a quoted command.
 # A trailing apostrophe alone can be a possessive ("the guards' captain").
 _CLOSED_QUOTE = re.compile(r"""(?<!\w)(?:'[^\n]*?'|‘[^\n]*?’)(?!\w)|"[^"\n]*"|“[^”\n]*”""")
-_HARDWARE_MODIFIER = (
-    rf"(?:{_STEP_WORD}|{_GESTURE_ADVERB}|(?:once|twice|(?:{_CARDINAL}|\d+)[ \t]+times)"
-    r"(?:[ \t]+(?:more|in[ \t]+succession))?)"
-)
 _HARDWARE_LINK = re.compile(
     rf"(?P<modifiers>(?:{_HARDWARE_MODIFIER}(?:[ \t]+|(?=,))){{0,2}})"
     r"(?:,|(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with|of"
@@ -614,9 +616,17 @@ _JOINT_RECIPIENT = _before(
 _PAST_VERB = r"(?:[a-z-]+ed|ran|came|went|stood|began|fell|drove|rose|had|was|were|did|took|left)"
 # With no complement, a word ending in s before the examined verb can
 # just be the last plural recipient ("and her two brothers turn ...").
-_PRESENT_VERB = rf"[a-z-]+s(?=[ \t]+(?:to|{_TURN_DETERMINER}|me|him|us|them|[a-z-]+ing)\b)"
+_PRESENT_VERB = (
+    rf"[a-z-]+s(?=[ \t]+(?:{_TURN_DETERMINER}|me|him|us|them|[a-z-]+ing)\b"
+    # Direction or manner may intervene before the purpose infinitive.
+    r"|(?:[ \t]+(?!(?:and|but|or)\b)[a-z-]+){0,6}[ \t]+to\b)"
+)
 _FINITE_VERB = rf"(?:{_PAST_VERB}|{_MODAL}|is|are|have|has|{_PRESENT_VERB})"
 _PERSON_PREDICATE = _after(_FINITE_VERB)
+_COUNTED_RECIPIENT = re.compile(
+    rf"and[ \t]+(?:{_TURN_DETERMINER}[ \t]+)?(?:{_CARDINAL}|\d+|several|many|both)[ \t]+"
+    rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}[a-z-]+s[ \t]+to\b", re.I,
+)
 _PREDICATE_STARTED = re.compile(rf"\b(?:{_MODAL}|is|are|has|had|were|was)\b", re.I)
 _INDEPENDENT_ACTION = re.compile(
     rf"and[ \t]+(?:{_TURN_DETERMINER}[ \t]+)?(?!{_TURN_DETERMINER}\b){_ACTOR}[ \t]+{_FINITE_VERB}\b", re.I,
@@ -625,8 +635,9 @@ _INDEPENDENT_ACTION = re.compile(
 # A different actor moving away for another purpose supplies independent
 # action ("Wait while Lily went to ..."), unlike "Wait until you can ...".
 _REPORTED_CONDITION = re.compile(
-    r"(?:while|when|until|before|after|once|whenever|as|because|since|though|although)\b", re.I,
+    r"\b(?:while|when|until|before|after|once|whenever|as|because|since|though|although)\b", re.I,
 )
+_AFTER_CONDITION = re.compile(r",[ \t]+(?:but|yet|(?:and[ \t]+)?then)\b", re.I)
 _OTHER_ACTIVITY = re.compile(
     rf"while[ \t]+(?!{_SUBJECT_PRONOUN}\b){_ACTOR}[ \t]+"
     r"(?:ran|went|came|hurried|rushed|drove|left|walked)[ \t]+to\b", re.I,
@@ -680,10 +691,20 @@ _DIRECT_REPORT = re.compile(
 # evidence of a command. The word still needs an ordinary sense, and
 # explicit captions, instructions and gestures are checked separately.
 _DISPLAY_VERB = re.compile(rf"(?:{_MODAL}[ \t]+)?(?:show(?:s|ed|n|ing)?|display(?:s|ed|ing)?)", re.I)
+# A written object can be part of the picture. Require an attribution
+# ("a note reading ...") or a command complement ("a reminder to ..."),
+# not just the word "note" somewhere before the object being checked.
+_DISPLAY_SOURCE = (
+    rf"(?:{_CONTROL_NOUN}|{_INTERFACE_NAME}|words?|text|captions?|commands?|directions?|orders?|tips?|hints?"
+    r"|(?:reminder|request|suggestion|recommendation|invitation|notification|instruction|prompt|warning)s?"
+    r"|notes?|books?|letters?|inscriptions?|legends?|tasks?|objectives?)"
+)
 _DISPLAY_TEXT = re.compile(
-    rf"""\b(?:{_CONTROL_NOUN}|{_INTERFACE_NAME}|words?|text|captions?|commands?|directions?|orders?|tips?|hints?"""
-    r"""|(?:reminder|request|suggestion|recommendation|invitation|notification|instruction|prompt|warning)s?"""
-    r"""|label(?:l?ed|s)?|marked|notes?|inscriptions?|legends?|task(?:s)?|objectives?)\b|(?<!\w)['"“‘:：]""", re.I,
+    r"""["“‘:：]|(?<!\w)'|\b(?:label(?:l?ed)|marked|captioned)\b"""
+    rf"|\b{_DISPLAY_SOURCE}\b[ \t]+(?:\Z|(?:(?:(?:that|which)[ \t]+)?"
+    r"(?:reads?|says?|said|shows?|asking|telling|instructing|saying|reading|requesting|reminding)"
+    rf"|that[ \t]+{_SUBJECT_PRONOUN}|(?:(?:not|is|was|are|were|for[ \t]+{_ACTOR}|on[ \t]+how)[ \t]+)?to"
+    rf"|against|please|{_LABEL_VERB}|{_UI_VERB})\b)", re.I,
 )
 _DISPLAY_ORDER = re.compile(
     rf"(?:(?:please|{_STEP_WORD})[ \t]+)*(?:{_LABEL_VERB}|{_UI_VERB}|{_REQUEST_VERB}"
@@ -874,9 +895,19 @@ def _describes_hardware(command: re.Match[str]) -> bool:
 
 
 def _independent_clause(tail: str, *, reported: bool = False) -> bool:
+    # A condition governs its complete subject list. "Until Mara and
+    # John ..." need not match _NEW_SUBJECT at "until" at all.
+    condition = _REPORTED_CONDITION.search(tail) if reported else None
     for action in _NEW_SUBJECT.finditer(tail):
-        if reported and _REPORTED_CONDITION.match(tail, action.start()):
-            if not _OTHER_ACTIVITY.match(tail, action.start()):
+        if condition and action.start() >= condition.start():
+            # A comma after the condition can start a new clause.
+            # Do not split a list such as "Lily, Mara, and John".
+            lead = tail[condition.end():action.start()].rstrip()
+            resumed = _AFTER_CONDITION.search(tail, condition.end(), action.end()) or (
+                action["joint"] and lead.endswith(",") and lead.count(",") == 1
+                and _INDEPENDENT_ACTION.match(tail, action.start())
+            )
+            if not resumed and not _OTHER_ACTIVITY.match(tail, condition.start()):
                 continue
         # Titles often capitalize a participle ("Before Starting ...").
         # A name in the same position can have its own verb ("King ran").
@@ -888,7 +919,7 @@ def _independent_clause(tail: str, *, reported: bool = False) -> bool:
             # "To help Mara and John runs ..." starts another action.
             if recipient["shared"] and not _PREDICATE_STARTED.search(recipient[0]):
                 continue
-            if not _INDEPENDENT_ACTION.match(tail, action.start()):
+            if _COUNTED_RECIPIENT.match(tail, action.start()) or not _INDEPENDENT_ACTION.match(tail, action.start()):
                 continue
         return True
     return False
