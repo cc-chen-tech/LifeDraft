@@ -80,7 +80,7 @@ _ORDINAL_NUMBER = (
     r"|[a-z]{2,6}(?:teenth|tieth)|hundredth|thousandth|millionth|\d+(?:st|nd|rd|th))"
 )
 _ROUTE_COMPLEMENT = _after(
-    r"(?:in|of)[ \t]+the[ \t]+(?:(?P<road>road|path|trail)|stairs?|staircase|stairwell|stairway)"
+    r"(?:in|of)\s+the\s+(?:(?P<road>road|path|trail)|stairs?|staircase|stairwell|stairway)"
 )
 _PAIRED_MODIFIER = r"(?:one|first|next)[ \t]+and[ \t]+(?:only|last|final)"
 _TURN_MODIFIER = (
@@ -476,6 +476,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # as "they passed it". Check the whole reference before the shorter
         # imperative pattern can split off a possessive or a modifier.
         route = _ROUTE_COMPLEMENT.match(after)
+        # A line wrap inside "in the road" must not hide a later game
+        # action. Keep every other line boundary, including those in UI text.
+        if route and "\n" in route[0]:
+            after = route[0].replace("\n", " ") + after[route.end():]
         cost = _SPENT_TURN.search(before)
         if cost and cost["passing"] and (
             route or _NAVIGATION.match(after)

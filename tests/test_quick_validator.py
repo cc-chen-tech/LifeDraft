@@ -2371,3 +2371,34 @@ def test_ordinal_and_local_route_evidence_survive_the_consequence_clause(text):
 )
 def test_an_ordinal_does_not_override_game_or_ui_sense_or_borrow_a_distant_route(text):
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize("space", ["\n", "\r\n", " \n   ", "\t", "\u00a0", "\u2009"])
+@pytest.mark.parametrize("place", ["road", "path", "trail", "staircase", "stairs", "stairwell", "stairway"])
+def test_wrapped_route_complements_remain_physical_without_hiding_controls(place, space):
+    validator = QuickValidator()
+    for prep in ("in", "of"):
+        for left, right in ((space, " "), (" ", space), (space, space)):
+            phrase = f"turn {prep}{left}the{right}{place}"
+            prose = f"She stopped at a {phrase}."
+            assert not validator._check_forbidden_words(prose, "en"), prose
+            assert not validator._check_forbidden_words(f"They pass the next {phrase}.", "en")
+            for bad in (
+                f"Click {phrase}.", f"Press The first {phrase}.", f"Select the button labeled “The next {phrase}”.",
+                f"They spent the next {phrase}.", f"She waits for her {phrase}.",
+                f"She passed the next {phrase} and rolled the dice.", f"They reached a {phrase} and claimed a bonus.",
+            ):
+                assert len(validator._check_forbidden_words(bad, "en")) == 1, bad
+            assert len(validator._check_forbidden_words(f"{prose} Click End turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She stopped at a turn in the\nroad.\nShe rolled the dice.",
+        "She stopped at a turn in the\nroad\nShe rolled the dice.",
+        "She stopped at a turn of\nthe staircase.\nClick Start.",
+    ],
+)
+def test_wrapping_inside_the_place_does_not_join_the_following_line(text):
+    assert not QuickValidator()._check_forbidden_words(text, "en")
