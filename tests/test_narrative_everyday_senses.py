@@ -278,3 +278,98 @@ def test_explicit_bend_and_independent_tabletop_action(place, text):
 )
 def test_bends_cannot_negate_turn_costs_controls_or_gameplay(text):
     assert QuickValidator()._check_forbidden_words(text, "en")
+
+
+@pytest.mark.parametrize("prefix", ["Click ", "Select ", "Tap the button marked ", "Press Next "])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "At the Hairpin Turn",
+        "By a Hairpin Turn",
+        "Near the Hairpin Turn",
+        "After the Hairpin Turn",
+        "Beyond the Hairpin Turn",
+        "Before the Sharp Turn of Phrase",
+        "After a Sudden Turn in the Weather",
+        "At the Sharp Turn in the Road",
+        "Make a Hairpin Turn",
+        "Take the Hairpin Turn",
+        "Stop at the Hairpin Turn",
+        "At the First Turn of the Road",
+    ],
+)
+def test_a_route_label_includes_its_location_and_action(prefix, label):
+    assert len(QuickValidator()._check_forbidden_words(prefix + label + ".", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "At the hairpin turn, he stopped.",
+        "She heard a click at the hairpin turn.",
+        "There was a soft click near the hairpin turn.",
+        "They heard a tap by a hairpin turn.",
+        "She heard a click before a sudden turn in the weather.",
+        "Click the button marked Continue. Stop at the hairpin turn.",
+        "With a click she could turn the lights on.",
+        "She watched him turn the radio down.",
+        "The two mechanics turn the pump on.",
+        "The guards turn the lights off at midnight.",
+        "The children turn the lights on every evening.",
+        '"I turn the radio on at six," he said.',
+        "She waited for him to turn the engine off.",
+        "Turn the lights on the moment you arrive.",
+        "Someone told her to turn the radio down.",
+        "First turn the heater on, then turn the stove off.",
+        "Turn down the heat.",
+        "Please turn up the volume.",
+        "Then turn it the rest of the way.",
+        "She saw her turn the lights on.",
+        "He heard her turn the radio on.",
+        "The guard helped her turn the engine off.",
+        "She made her turn the pump on.",
+        "They often hear her turn the heater off.",
+        "They could hear her turn the lights on.",
+    ],
+)
+def test_physical_actions_can_appear_beside_a_gesture_or_a_new_clause(text):
+    assert quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "On your turn the lights on the screen will flash.",
+        "When it is your turn the lights on the board flash.",
+        "On my last turn the lamps on the dashboard went out.",
+        "On his third turn the fan on the table started.",
+        "At the start of her turn the radio on the desk crackled.",
+        "On Mara's turn the lights on the screen flashed.",
+        "On their last remaining turn the lights on the panel went dark.",
+        "After each turn the lights on the console change.",
+        "During the next turn the lights on the board stay on.",
+        "On the first turn the lights on the board will flash.",
+        "On your bonus turn the heater on the wall will start.",
+        "On your turn the volume on the panel changes.",
+        "On her turn the radio down the hall went silent.",
+        "Wait for your turn on the pump.",
+        "She spent her last turn on the radio.",
+        "She lost her extra turn on the stove.",
+        "He used his turn on the generator.",
+        "Press Turn the Lights On.",
+        "Click You Can Turn the Radio Down.",
+        "Click Make Her Turn the Lights On.",
+        "Press Hear Her Turn the Pump On.",
+        "When it is her turn the lights on the board will flash.",
+        "He helped with her turn on the radio.",
+        "Click Please Turn On the Pump.",
+        "He spent the turn off the engine.",
+    ],
+)
+def test_a_device_in_the_next_clause_cannot_turn_a_move_into_a_switch(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+def test_switching_off_a_radio_does_not_exempt_narration_from_perspective_checks():
+    check = quick_validate_story("I turn the radio on at six.", language="en")
+    assert [issue.code for issue in check.hard_findings] == ["FIRST_PERSON_NARRATION"]
