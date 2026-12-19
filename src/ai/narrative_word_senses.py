@@ -521,9 +521,13 @@ _GESTURE_RESULT = re.compile(r"open\b", re.I)
 # A colon, "marked ...", or an interface-only noun still introduces a label.
 # Match the whole object before looking for a conjunction. The first
 # noun alone can be misleading in a control knob or a link in a chain.
+_HARDWARE_PART = (
+    r"(?:(?:knob|rod|lever|arm|wheel|dial|handle|panel|valve|stick|button|cable|wire|board|unit)s?"
+    r"|(?:switch|box)(?:es)?)"
+)
 _BARE_HARDWARE = re.compile(
     rf"(?:(?!{_CONTROL_NOUN}\b)[\w-]+[ \t]+){{0,3}}"
-    r"(?:(?:button|control)(?:[ \t]+(?:knob|switch|rod|lever|arm|wheel|dial|handle|panel|valve))?"
+    rf"(?:(?:button|control)(?:[ \t]+{_HARDWARE_PART})?"
     r"|chain[ \t]+link|link[ \t]+(?:in|of|on)[ \t]+(?:[\w-]+[ \t]+){0,3}chain)\b[ \t]*", re.I,
 )
 # A title and the initials following it belong to the next name. Do not
@@ -533,7 +537,8 @@ _ABBREVIATED_TITLE = re.compile(
 )
 _HARDWARE_LINK = re.compile(
     rf",|(?:(?:{_STEP_WORD}|{_GESTURE_ADVERB}|once|twice)[ \t]+){{0,2}}"
-    r"(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with)\b",
+    r"(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with|of"
+    r"|(?:attached|connected|mounted)[ \t]+(?:to|on))\b",
     re.I,
 )
 # A mechanical action can give rise to another ("press the switch to

@@ -1523,3 +1523,45 @@ def test_a_control_can_govern_an_action_beyond_the_local_noun_phrase(action):
 )
 def test_a_title_inside_a_sentence_does_not_hide_an_explicit_game_action(text):
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "knob", "lever", "dial", "rod", "arm", "wheel", "handle", "panel", "valve", "switch",
+        "stick", "button", "cable", "wire", "board", "unit", "box",
+    ],
+)
+def test_physical_parts_keep_their_role_in_the_plural(part):
+    plural = part + ("es" if part.endswith(("ch", "x")) else "s")
+    validator = QuickValidator()
+    for noun in (part, plural):
+        for detail in ("", " on the radio", " of the machine", " beside the gate"):
+            scene = f"She watched him touch the control {noun}{detail} and turn the key."
+            assert quick_validate_story(scene, language="en").passed, scene
+            assert len(validator._check_forbidden_words("Click " + scene, "en")) == 1
+        for label in (
+            f"She watched him touch the control {noun} labeled Turn the Key.",
+            f"She saw him touch the icon marked Control {noun} and Turn the Key.",
+            f"Touch the control {noun} and turn the key.",
+        ):
+            assert len(validator._check_forbidden_words(label, "en")) == 1, label
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She watched him touch the control knobs and turn the key.",
+        "He watched her touch the control levers and turn on the pump.",
+        "She watched him touch the brass control knobs and levers and turn the handle.",
+        "She felt him touch the old control switches to start the heating system.",
+        "She would touch the control dials before they could lift the heavy load.",
+        "He saw her touch the control knobs, then turn off the radio.",
+        "She watched him touch the control knobs attached to the pump and turn the key.",
+        "She watched him touch the control switches mounted on the panel and turn the key.",
+        "She saw him touch the control knob connected to the lever and turn on the radio.",
+    ],
+)
+def test_more_than_one_control_can_be_touched_in_the_same_action(text):
+    assert quick_validate_story(text, language="en").passed
+    assert len(QuickValidator()._check_forbidden_words("Press the button marked " + text, "en")) == 1
