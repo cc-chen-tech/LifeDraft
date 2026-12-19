@@ -351,16 +351,10 @@ _ACTION_OPERATOR = _before(
     r"|have|has|had|having|lets?|letting|see(?:s|ing)?|saw|seen"
     rf"|watch(?:es|ed|ing)?|feel(?:s|ing)?|felt)[ \t]+{_ACTOR}{_ACTION_ADVERBS}"
 )
-_SWITCH_REQUEST = _before(
-    rf"{_SUBJECT_MODAL}(?:(?:ask|remind|instruct|order|help)(?:s|ed|ing)?|tell(?:s|ing)?|told)"
-    rf"[ \t]+{_ACTOR}[ \t]+to{_ACTION_ADVERBS}"
-)
-_PHYSICAL_SUBJECT = _before(
-    rf"(?:we|they|(?:he|she|it|we|they)[ \t]+{_MODAL}"
-    rf"|{_SUBJECT_MODAL}(?:tr(?:y|ied|ies)|had|have|has|reach(?:es|ed)?(?:[ \t]+out)?"
-    r"|lean(?:s|ed)?(?:[ \t]+forward)?"
-    rf"|(?:raise[sd]?|lift(?:s|ed)?)[ \t]+{_TURN_DETERMINER}[ \t]+hand)[ \t]+to){_ACTION_ADVERBS}"
-)
+_REQUEST_VERB = r"(?:(?:ask|remind|instruct|order|help|prompt|direct|request)(?:s|ed|ing)?|tell(?:s|ing)?|told)"
+_SWITCH_REQUEST = _before(rf"{_SUBJECT_MODAL}{_REQUEST_VERB}[ \t]+{_ACTOR}[ \t]+to{_ACTION_ADVERBS}")
+_PHYSICAL_SUBJECT = _before(rf"(?:we|they|(?:he|she|it|we|they)[ \t]+{_MODAL}){_ACTION_ADVERBS}")
+_INFINITIVE = _before(rf"to{_ACTION_ADVERBS}")
 _TURN_NOUN_END = _before(rf"{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
 _SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
 
@@ -478,7 +472,7 @@ _UI_PREFIX = (
 # Keep the whole unquoted phrase together. The gesture before a bare
 # verb can also be a noun ("a gentle push move the heavy load").
 _LABEL_PHRASE = (
-    rf"(?:{_LABEL_CLAUSE}[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?"
+    rf"(?P<predicate>(?:{_LABEL_CLAUSE}[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?)"
     rf"(?:{_POSITION_WORD}[ \t]+(?:(?:{_POSITION_NAME}|the|an?)[ \t]+)?)?"
 )
 # Account for adjectives in labels such as "Click the Old System of Gears".
@@ -487,6 +481,14 @@ _LABEL_PHRASE = (
 _LABEL_MODIFIERS = rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:(?!{_NOUN_BOUNDARY}\b)[a-z-]+[ \t]+){{0,4}}"
 _UI_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE})$", re.I)
 _UI_NOUN_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE}{_LABEL_MODIFIERS})$", re.I)
+_COMMAND_START = re.compile(_UI_PREFIX, re.I)
+_INTERFACE_REQUEST = _before(
+    rf"(?:(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
+    rf"[ \t]+{_REQUEST_VERB}(?:[ \t]+{_ACTOR})?"
+    r"|us(?:e[sd]?|ing)[ \t]+(?:the[ \t]+)?(?:[a-z-]+[ \t]+){0,2}"
+    rf"(?:{_CONTROL_NOUN}|keyboard|mouse|pointer|cursor|trackpad|controller|touchscreen))"
+    rf"[ \t]+to{_ACTION_ADVERBS}"
+)
 # A bare object of the gesture ("push of the button") must end before
 # the clause. A label such as "marked ..." cannot be part of this object.
 _GESTURE_OBJECT = re.compile(rf"[ \t]+(?:of|on|at|against)[ \t]+(?:[\w-]+[ \t]+){{0,4}}{_CONTROL_NOUN}[ \t]+", re.I)
@@ -622,6 +624,27 @@ _GAME_ACTION = re.compile(
 )
 
 
+def _gesture_is_noun(lead: str) -> bool:
+    if _REPORTED_COMMAND.search(lead) or not (noun := _GESTURE_NOUN.search(lead)):
+        return False
+    return not (_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
+
+
+def _infinitive_in_command(lead: str) -> bool:
+    """A dependent action can still belong to a label or an interface request."""
+    clause = re.split(r"[.!?;\n]", lead)[-1]
+    if _INTERFACE_REQUEST.search(clause):
+        return True
+    for start in _COMMAND_START.finditer(clause):
+        # "With a click she decided to touch ..." starts with a sound.
+        # "Click Ask him to touch ..." starts with an instruction.
+        if not start["gesture"] or start["target"] or start["step"] or start["quoted"]:
+            return True
+        if not _gesture_is_noun(clause[:start.start()]):
+            return True
+    return False
+
+
 def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: bool = False) -> bool:
     # An exact clause takes precedence. In "only after a click do they
     # load the cart", "they" is the subject, never an adjective of "load".
@@ -653,13 +676,18 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     # "She saw him push the heavy load" describes a physical verb. Only
     # disambiguate the gesture here. The object must still independently
     # establish an ordinary word sense, and a control can name this action.
-    if allow_modifiers and not command["target"] and command["gesture"].lower() != "click":
+    if (
+        allow_modifiers and not command["target"] and not command["predicate"]
+        and command["gesture"].lower() != "click"
+    ):
+        # The infinitive already establishes a dependent verb. Its
+        # governor may express intent, a request or a physical movement.
+        if _INFINITIVE.search(lead):
+            return _infinitive_in_command(lead)
         actor = _ACTION_OPERATOR.search(lead) or _PHYSICAL_SUBJECT.search(lead)
         if actor:
             return _is_ui_command(lead, actor.start())
-    if not command["phrase"] or not (noun := _GESTURE_NOUN.search(lead)):
-        return True
-    return bool(_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
+    return not command["phrase"] or not _gesture_is_noun(lead)
 
 
 def _sentence_sides(before: str, after: str) -> tuple[str, str]:

@@ -773,3 +773,78 @@ def test_a_motion_can_introduce_a_physical_gesture(text):
     validator = QuickValidator()
     assert not validator._check_forbidden_words(text, "en")
     assert len(validator._check_forbidden_words(text + " Click Move the Heavy Load.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "She wanted to", "She asked him to", "He told the children to", "She needed to",
+        "He decided to", "She was afraid to", "He was finally ready to", "He allowed her to",
+        "He reminded her to", "They were eager to", "She got up to", "They encouraged the man to",
+        "He seemed to", "She was going to", "The guards were about to", "She could hardly wait to",
+        "She tried not to", "She was told to", "She wanted to gently", "For him to",
+        "She heard a click and decided to", "With a click she was able to",
+        "She had no reason to", "After a soft tap he started to",
+    ],
+)
+@pytest.mark.parametrize(
+    "action",
+    [
+        "touch the old record player", "push the unusually heavy load across the floor",
+        "press the spirit level to the wall", "tap the heating system", "push a load of bricks",
+    ],
+)
+def test_a_physical_infinitive_depends_on_its_clause(lead, action):
+    validator = QuickValidator()
+    text = f"{lead} {action}."
+    assert not validator._check_forbidden_words(text, "en"), text
+    assert len(validator._check_forbidden_words(text + f" Click {action}.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "Click Try to", "Click She wanted to", "Tap Ask him to", "Press Next Tell the porter to",
+        "Select the button marked Ask him to", "The sign read Click He had decided to",
+        "The screen instructed her to", "The app asked him to", "The prompt told her to",
+        "The instructions told him to", "The dialog reminded the guards to",
+        "Use the button to", "Click here to", "Tap the icon to", "On the panel click Ask them to",
+    ],
+)
+def test_an_infinitive_inside_an_explicit_instruction_stays_in_the_label(prefix):
+    for action in ("push the unusually heavy load", "touch the old record player", "tap the cooling system"):
+        text = f"{prefix} {action}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She wanted to touch the icon labeled Old Record Player.",
+        "She asked him to press the button named Heavy Load.",
+        "She had to tap Next Level.",
+        "She asked him to push the load button.",
+        "She wanted to touch the level-up control.",
+        "She asked him to tap the icon marked Old Heating System.",
+        "She decided to touch the old record player. Press Save.",
+        "The prompt told her to press the button. She wanted to touch the old record player. End your turn.",
+    ],
+)
+def test_the_physical_object_still_needs_its_own_evidence_after_an_infinitive(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "control", ["keyboard", "mouse", "pointer", "cursor", "trackpad", "controller", "touchscreen"]
+)
+def test_an_input_device_or_a_label_clause_is_not_a_physical_infinitive(control):
+    validator = QuickValidator()
+    for action in ("Press the Heavy Load", "Tap the Old Heating System", "Touch You can load the cart"):
+        assert len(validator._check_forbidden_words(f"Use the {control} to {action}.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "clause", ["You can load the cart", "Can we load the cart", "Keep the Camera Level", "Check the Power System"]
+)
+def test_an_infinitive_does_not_make_a_complete_label_a_physical_object(clause):
+    assert len(QuickValidator()._check_forbidden_words(f"He was asked to tap {clause}.", "en")) == 1
