@@ -1726,3 +1726,81 @@ def test_a_clause_can_describe_the_result_of_a_turn_as_well_as_departure(prefix)
         "On every other turn it left the table.",
     ):
         assert len(QuickValidator()._check_forbidden_words(f"{text} {prompt}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She used the turn in the road as cover from the gunfire.",
+        "She used the turn in the road to hide from the approaching truck.",
+        "She used the next turn in the path to take cover.",
+        "The driver used a sharp turn in the road to slow down.",
+        "They used the turn of the trail as a landmark.",
+        "He used the turn of the staircase as a hiding place.",
+        "She used the turn in the road for shelter from the wind.",
+        "They used the turn in the road to get out of sight.",
+        "They used the turn in the path to escape their pursuers.",
+        "She used the turn in the stairwell to hide the lantern.",
+        "They used the turn of the staircase for concealment.",
+        "He used the turn in the road as a vantage point.",
+        "Mara is using the turn in the road as a reference point.",
+        "A fox uses the turn in the trail for cover.",
+        "She used the bend for shelter. He used the turn in the road as a shield.",
+        "Use the next turn in the road to pass the lorry.",
+    ],
+)
+def test_explicit_spatial_purpose_identifies_a_bend_without_borrowing_another_turn(text):
+    assert quick_validate_story(text, language="en").passed, text
+    validator = QuickValidator()
+    for command in ("Use the next turn in the road.", "Wait for your turn.", "Click Next save it from the fire."):
+        for pair in (f"{text} {command}", f"{command} {text}"):
+            assert len(validator._check_forbidden_words(pair, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She spent the turn in the road as cover from the gunfire.",
+        "He waited for the turn in the road to hide from the truck.",
+        "They used the turn in the road as a bonus.",
+        "They used their last turn in the stairwell to hide.",
+        "He used the rest of his turn in the stairwell to take cover.",
+        "He used the rest of the turn in the stairwell to hide.",
+        "He used his turn in the road as cover.",
+        "She used the turn in the road to play a card.",
+        "Use the turn in the road to cast a spell.",
+        "She used the turn in the road to pass the die.",
+        "She used the turn in the stairwell to pass the bus.",
+        "He used the turn in the road to hide and win the match.",
+        "She used the turn in the road as cover and rolled the dice.",
+        "She rolled a die and used the turn in the road to hide.",
+        "Press Use the turn in the road as cover from the gunfire.",
+        "Click First use the turn in the road to hide from the truck.",
+        "Select the button marked Use the turn in the path for cover.",
+        "Choose the button marked “Use the turn in the road as cover”.",
+    ],
+)
+def test_a_role_for_a_bend_does_not_exempt_game_actions_and_controls(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "ordinary",
+    [
+        "save your breath", "save your strength", "save it from the fire", "save him from drowning",
+        "save it with soap", "save the observatory", "save the child", "save for later",
+        "load the cart", "restart the engine", "turn the key", "turn it right",
+        "lift the load", "use the turn in the road as cover",
+    ],
+)
+@pytest.mark.parametrize("step", ["First", "Next", "Next,", "Then", "Now", "Finally", "Please"])
+def test_a_step_is_part_of_a_ui_label_across_word_senses(ordinary, step):
+    validator = QuickValidator()
+    prose = f"{step} {ordinary}."
+    assert not validator._check_forbidden_words(prose, "en"), prose
+    assert not validator._check_forbidden_words(f"Press the latch. {prose}", "en")
+    for verb in ("Press", "Click", "Tap on", "Select the button marked", "Choose the icon labeled"):
+        command = f"{verb} {prose}"
+        assert len(validator._check_forbidden_words(command, "en")) == 1, command
+        assert len(validator._check_forbidden_words(f"{prose} {command}", "en")) == 1
+        assert len(validator._check_forbidden_words(f"{command} {prose}", "en")) == 1

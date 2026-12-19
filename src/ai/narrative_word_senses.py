@@ -72,7 +72,6 @@ _STEP_WORD = r"(?:first|next|then|finally|now|please)"
 _INSTRUCTION_START = re.compile(
     rf"""(?:^|[.!?,;:…—\n])[ \t]*(?:["'“‘][ \t]*)?(?:{_STEP_WORD}[ \t]+)?\Z""", re.I
 )
-_DIRECTION_STEP = re.compile(rf"\b{_STEP_WORD},?[ \t]+\Z", re.I)
 _POSSESSIVE = r"(?:my|your|his|her|our|their)"
 # "Both" and "north" also end in th. Neither numbers a turn.
 _ORDINAL_NUMBER = (
@@ -107,7 +106,7 @@ _PART_OF_TURN = (
 )
 _TURN_REFERENCE = (
     r"(?:(?:almost|nearly|virtually|about|roughly|only|just)[ \t]+)?"
-    rf"(?:{_PART_OF_TURN}[ \t]+)?"
+    rf"(?:(?P<portion>{_PART_OF_TURN})[ \t]+)?"
     rf"(?:{_TURN_DETERMINER}|one|its|[a-z-]+['’]s)"
     rf"(?:[ \t]+(?:{_PAIRED_MODIFIER}|(?!{_PHRASE_BOUNDARY}\b)[a-z0-9-]+(?:['’]s)?)){{0,4}}"
     rf"|{_TURN_MODIFIER}(?:[ \t]+{_TURN_MODIFIER}){{0,3}}"
@@ -130,6 +129,18 @@ _APPROACH_BEND = _before(
 )
 _ROAD_MANEUVER = _before(r"tak(?:es?|ing|en)|took")
 _BEND_REFERENCE = _before(_TURN_REFERENCE)
+# "Use the turn" can refer to the physical shape of the route. Require
+# a spatial role or maneuver, not just "to ..." (e.g. "to cast a spell").
+_BEND_ROLE = (
+    r"(?:cover|shelter|protection|concealment|screen|shield|windbreak|landmark|marker"
+    r"|(?:hiding|meeting|vantage|reference|rallying)[ \t]+(?:place|spot|point))"
+)
+_BEND_PURPOSE = _after(
+    r"(?:(?:as|for)|to[ \t]+(?:take|seek|find|provide|get))[ \t]+"
+    rf"(?:(?:a|an|the|some)[ \t]+)?{_BEND_ROLE}"
+    r"|to[ \t]+(?:hide|escape|evade|slow[ \t]+down|change[ \t]+direction"
+    r"|(?:get|stay|slip|move)[ \t]+out[ \t]+of[ \t]+sight)"
+)
 _PASS_VEHICLE = _after(
     r"to[ \t]+(?:overtake|pass)[ \t]+(?:a|an|the)[ \t]+"
     r"(?:car|truck|bus|lorry|van|vehicle|cart|coach|motorcycle|cyclist)"
@@ -252,7 +263,10 @@ _UI_COMMAND = re.compile(
     r"(?:\s+(?:labelled|labeled|marked|named|called|reading|saying|"
     r"(?:that\s+)?(?:says|reads|shows)|with\s+(?:the\s+)?(?:text|label)))?"
     r"\s*[:：]?\s*)?"
-    r"""(?:"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?$""",
+    r"""(?:"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?"""
+    # Steps belong to the unquoted label even when an ordinary phrase
+    # starts after them ("Click First save your breath", "Press Next turn").
+    rf"(?:{_STEP_WORD},?[ \t]+){{0,3}}$",
     re.I,
 )
 _LABEL = re.compile(
@@ -320,10 +334,7 @@ def _directed_turn(before: str, after: str, directed: re.Match[str]) -> bool:
             return False
     if not cue and (label := _BEND_REFERENCE.search(before)) and _UI_COMMAND.search(before[:label.start()]):
         return False
-    # Also account for leading modifiers in "First carefully turn".
     lead = before[:cue.start()] if cue else before
-    if step := _DIRECTION_STEP.search(lead):
-        lead = lead[:step.start()]
     return not (_UI_COMMAND.search(lead) or _game_action_in_sentence(before, after))
 
 
@@ -345,10 +356,6 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
-        # A step belongs to an unquoted label regardless of the following
-        # action: "Click First turn it right" and "Press Next turn the key".
-        if (step := _DIRECTION_STEP.search(before)) and _UI_COMMAND.search(before[:step.start()]):
-            return False
         if _TURN_END.match(after):
             return False
         # "Turn two:" is a label, but a written quantity can modify the
@@ -381,12 +388,12 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return _directed_turn(before, after, directed)
         route = _ROUTE_COMPLEMENT.match(after)
         if route and (cost := _SPENT_TURN.search(before)):
-            # "Used the turn" spends a turn unless the bend has an
-            # explicit driving purpose. UI and game actions still win.
+            purpose = after[route.end():]
             return bool(
                 cost.group("use")
-                and route.group("road")
-                and _PASS_VEHICLE.match(after[route.end():])
+                and not cost.group("portion")
+                and not _POSSESSIVE_TURN.search(before)
+                and (_BEND_PURPOSE.match(purpose) or (route.group("road") and _PASS_VEHICLE.match(purpose)))
                 and not _UI_COMMAND.search(before[:cost.start()])
                 and not _game_action_in_sentence(before, after)
             )
