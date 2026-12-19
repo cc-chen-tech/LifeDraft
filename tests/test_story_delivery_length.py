@@ -1021,3 +1021,110 @@ def test_renovating_a_building_does_not_force_another_whole_chapter_generation()
             {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
         )
     assert len(requests) == 1 and chunks == [result] == [story]
+
+
+def test_another_bend_on_the_stairway_keeps_the_first_daily_story_and_its_choices():
+    story = (
+        "Halfway up the first turn she found a tread. "
+        + "Mara inspected the wooden stairs. " * 120
+        + "She climbed the rest of the turn, keeping her steps quiet."
+    )
+    chunks = []
+    with provider((story, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert chunks == [event.event_description] == [story]
+    assert len(requests) == 2 and story in requests[-1][0]["messages"][-1]["content"]
+    assert event.delivery_notice is None and len(event.options) == 3
+
+
+def test_quoted_key_handoff_survives_three_cuts_and_the_last_length_repair():
+    handoff = '"Your turn, since it\'s your key that got us this far."'
+    final = "Rain fell. " * 350 + "The woman stepped back. " + handoff + " Mara knelt down."
+    chunks = []
+    with provider(
+        ("Rain fell. " * 100, "length"),
+        ("Wind rose. " * 200, "length"),
+        ("Thunder rolled. " * 200, "length"),
+        ("The woman stepped back. " + handoff, "stop"),
+        (final, "stop"),
+        (json.dumps(_OPTIONS), "stop"),
+    ) as (gen, requests, events):
+        event = _daily(gen, "en", chunks)
+    assert [e["continuation_index"] for e in events[:5]] == [0, 1, 2, 3, 0]
+    assert len(requests) == 6 and handoff in requests[4][0]["messages"][-1]["content"]
+    assert chunks == [event.event_description] == [final]
+    assert event.delivery_notice is None and len(event.options) == 3
+    assert final in requests[-1][0]["messages"][-1]["content"]
+
+
+def test_materials_for_restoring_the_plaster_do_not_force_an_extra_regeneration():
+    story = (
+        "The village wanted to turn the building into a storage shed. "
+        + "Mara inspected the damaged plaster. " * 112
+        + '"That\'s where the plaster\'s gone to mush. You\'ll not save it with soap."'
+    )
+    chunks = []
+    with provider((story, "stop")) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert len(requests) == 1 and chunks == [result] == [story]
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_key_instructions_after_a_choice_are_delivered_without_rewriting(custom):
+    from src.game.story_service import StoryService
+
+    text = 'The note read, "Do not force the key. Turn it left, then listen." Mara held still.'
+    effects = {"energy": -1, "knowledge": 3, "mood": 1}
+    output = json.dumps({"story_continuation": text, "effects": effects}) if custom else text
+    with provider((output, "stop")) as (gen, requests, _):
+        service = StoryService(gen, language="en")
+        if custom:
+            result = service.generate_custom_choice_result("A sealed gate.", "Read the note.", {})
+            assert result["story_continuation"] == text and result["effects"] == effects
+        else:
+            chunks = []
+            result = service.generate_story_continuation(
+                "A sealed gate.", "Read the note.", {}, stream_callback=chunks.append
+            )
+            assert chunks == [result] == [text]
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "language,name,foreign,body,accepted,marker",
+    [
+        (
+            "zh", "林岚", "沈老师",
+            "林岚去找沈老师。沈老师在天文台门前递给她一把旧钥匙。" + "雨落在海面上。" * 280,
+            "林岚去找管理员。管理员递给她一把旧钥匙。" + "雨落在海面上。" * 140,
+            "【上一稿结束】",
+        ),
+        (
+            "en", "Mara", "John Mason",
+            "John Mason, the teacher, told Mara to wait. " + "Rain fell. " * 500,
+            "The teacher told Mara to wait. " + "Rain fell. " * 310,
+            "[End Rejected Draft]",
+        ),
+    ],
+    ids=["zh", "en"],
+)
+def test_name_rejected_before_compression_is_identified_after_the_entire_draft(
+    language, name, foreign, body, accepted, marker
+):
+    chunks = []
+    with provider((body, "stop"), (accepted, "stop"), (json.dumps(_OPTIONS), "stop")) as (
+        gen, requests, _,
+    ):
+        event = gen.generate_round_event(
+            player_state={"player_name": name, "timeline": _TIMELINE, "timeline_version": 2, "week": 0},
+            language=language, character_settings={"name": name}, round_number=0, round_context="",
+            stream_callback=chunks.append,
+        )
+    prompt = requests[1][0]["messages"][-1]["content"]
+    assert marker in prompt
+    instructions = prompt.split(marker)[-1]
+    assert foreign in instructions and ("至少删减" if language == "zh" else "Cut at least") in instructions
+    assert chunks == [event.event_description] == [accepted.strip()] and len(requests) == 3
+    assert foreign not in requests[-1][0]["messages"][-1]["content"]
