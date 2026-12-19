@@ -1856,3 +1856,37 @@ def test_a_name_ending_in_ly_or_ing_can_be_an_independent_actor(name):
 def test_another_gesture_and_its_object_are_not_a_second_actor(next_action):
     text = f"She watched him click the icon and {next_action} to save the child."
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        " because Mara ran to", ", so Mara ran to", " so Mara ran to", " because she tried to",
+        " because the other guards came to", " since Mara hurried to", ", for Mara ran to",
+        " once Mara had to", " until she tried to", " though the guard tried to",
+        " whenever Mara ran to", " even though her brother had tried to", " because she could",
+        " because Mara could", " because Dr. Chen came to", ", so the two guards came to",
+    ],
+)
+def test_a_cause_or_independent_consequence_is_not_an_interface_label(clause):
+    for action in ("save the child", "turn the key", "lift the heavy load"):
+        text = f"She watched him click the icon{clause} {action}."
+        assert quick_validate_story(text, language="en").passed, text
+        for lead in ("Click ", "Press the button marked "):
+            assert len(QuickValidator()._check_forbidden_words(lead + text, "en")) == 1
+        caption = f"She watched him click the icon marked Stay{clause} {action}."
+        assert len(QuickValidator()._check_forbidden_words(caption, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "purpose",
+    [
+        "to", "in order to", "so that she could", "so that Mara would", "so that the guards could",
+        "so he could", "so they can", "so Mara could", "so the guards could", "so as to",
+        "because of an attempt to", "for the chance to",
+    ],
+)
+def test_a_control_purpose_does_not_supply_an_independent_actor(purpose):
+    for action in ("save the child", "turn on the pump", "keep the camera level"):
+        text = f"She watched him click the icon {purpose} {action}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text

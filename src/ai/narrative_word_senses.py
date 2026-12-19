@@ -568,7 +568,11 @@ _DISPLAY_LOCATION = re.compile(
 # "Click the icon to save ..." identifies the action. In "he clicked
 # the icon while she tried to save ...", the rescue has its own subject.
 _NEW_SUBJECT = re.compile(
-    r"\b(?:while|after|before|as|when|whereas|although|but|then|and|yet)[ \t]+"
+    r"(?:\b(?:while|after|before|as|when|whenever|whereas|although|though|but|then|and|yet"
+    r"|because|since|once|until)|,[ \t]+for"
+    # "So Mara ran ..." reports a consequence. "So (that) Mara could
+    # ..." and "so as to ..." specify the purpose of the control.
+    rf"|\bso(?![ \t]+(?:that|as|{_ACTOR}[ \t]+{_MODAL})\b))[ \t]+"
     # Look for another subject and predicate ("Mara ran", "the men
     # came"). A modifier or a continuing action ("and hold down" or
     # "while trying to") does not supply another subject.
