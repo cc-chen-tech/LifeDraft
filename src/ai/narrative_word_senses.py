@@ -345,10 +345,7 @@ _ACTOR = (
     rf"(?:me|you|him|her|us|them|(?:{_TURN_DETERMINER}[ \t]+)?"
     rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}(?!{_TURN_MODIFIER}\b){_ACTOR_WORD})"
 )
-# These pronouns take the base form even without an auxiliary ("you
-# touch"). Never rely on capitalization to recognize a subject.
-_BASE_FORM_PRONOUN = r"(?:I|you|we|they)"
-_SUBJECT_PRONOUN = rf"(?:{_BASE_FORM_PRONOUN}|he|she|it)"
+_SUBJECT_PRONOUN = r"(?:I|you|he|she|it|we|they)"
 _SUBJECT_MODAL = rf"(?:{_SUBJECT_PRONOUN}[ \t]+)?(?:{_MODAL}[ \t]+)?"
 _ACTION_ADVERBS = rf"(?:[ \t]+(?!{_TURN_MODIFIER}\b)(?:{_MODIFIER}|carefully|gently)){{0,2}}"
 _ACTION_OPERATOR = _before(
@@ -426,32 +423,19 @@ _RIGHT = {
 # physical object in "press the lever to turn" is not a clause.
 _LABEL_SUBJECT = rf"(?:(?:only|even)[ \t]+)?(?:{_RESCUER}|(?:(?:the|an?)[ \t]+)?[a-z][a-z-]*)"
 _LABEL_AUXILIARY = rf"(?:{_MODAL}|do|does|did|(?:do|does|did)n['’]t)"
-# A bare gesture can be governed by a finite clause in either word
-# order. Keep negation, contractions and adverbs with the auxiliary.
-# "Do not touch ..." has no subject; "She did not touch ..." does.
+# Check for imperative context when a gesture takes a physical object.
+# The subject of a statement can be arbitrarily varied ("they both",
+# "we all", "the porters on the second floor").
+# A direct imperative has no subject, even with negation or a step.
 _GESTURE_ADVERB = rf"(?:{_MODIFIER}|sometimes|often|always|seldom|very|[a-z-]+ly)"
 _GESTURE_ADVERBS = rf"(?:[ \t]+{_GESTURE_ADVERB}){{0,3}}"
-_GESTURE_SUBJECT = (
-    rf"(?:{_SUBJECT_PRONOUN}|who|(?:some|any|every)(?:one|body)|nobody|no[ \t]+one"
-    rf"|{_TURN_DETERMINER}[ \t]+(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_ACTOR_WORD}"
-    rf"|(?!(?:{_GESTURE_ADVERB}|{_STEP_WORD}|do|did|does)\b)(?-i:[A-Z][a-z-]+))"
-)
-_PLURAL_SUBJECT = (
-    rf"(?:{_BASE_FORM_PRONOUN}|men|women|children|people"
-    rf"|(?:{_TURN_DETERMINER}|these|those|few|several|many|{_CARDINAL}|\d+)[ \t]+"
-    rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?!(?:settings|instructions|users|players)\b)[a-z-]{{2,}}s)"
-)
-_PHYSICAL_SUBJECT = _before(
-    rf"(?:{_GESTURE_SUBJECT}(?:{_GESTURE_ADVERBS}[ \t]+{_LABEL_AUXILIARY}|['’](?:ll|d))"
-    rf"|{_LABEL_AUXILIARY}[ \t]+{_GESTURE_SUBJECT}"
-    rf"|{_PLURAL_SUBJECT})"
-    rf"{_GESTURE_ADVERBS}"
-)
-_INFINITIVE = _before(rf"to{_GESTURE_ADVERBS}")
-# In "she could reach over and touch", both actions share "she could".
-# Try the possible starts of a short first action without crossing a clause.
-_COORDINATED_ACTION = re.compile(
-    rf"\b(?=(?:[a-z-]+[ \t]+){{1,5}}(?:and|or){_GESTURE_ADVERBS}[ \t]+\Z)", re.I
+_ORDER_PREFIX = re.compile(
+    r"(?:[•*-][ \t]+)?"
+    r"(?:(?:to[ \t]+(?:continue|proceed|confirm|begin|start|resume|advance|finish)"
+    r"|(?:if|when|once)[ \t]+(?:ready|prompted|asked|necessary|required))[ \t]+)?"
+    rf"(?:(?:do(?:n['’]t)?|and|or|{_STEP_WORD}|{_GESTURE_ADVERB})[ \t]+){{0,4}}"
+    r"(?:(?:stop|continue|go[ \t]+ahead|proceed)[ \t]+and[ \t]+)?",
+    re.I,
 )
 _REPORTED_AUXILIARY = _before(
     rf"(?:please[ \t]+)?(?:do(?:n['’]t)?"
@@ -523,6 +507,12 @@ _INTERFACE_REQUEST = _before(
     r"|us(?:e[sd]?|ing)[ \t]+(?:the[ \t]+)?(?:[a-z-]+[ \t]+){0,2}"
     rf"(?:{_CONTROL_NOUN}|keyboard|mouse|pointer|cursor|trackpad|controller|touchscreen))"
     rf"[ \t]+to{_ACTION_ADVERBS}"
+)
+_INTERFACE_LOCATION = _before(
+    r"(?:on|in|from|at|under|above|below|beside|via|through|after|within|inside)[ \t]+"
+    r"(?:(?:the|an?|this|your)[ \t]+)?(?:[a-z-]+[ \t]+){0,3}"
+    r"(?:screen|panel|toolbar|prompt|menu|dialog|pop-?up|window|settings|app|interface|page|warning|display|bar|console|instructions?)"
+    rf"(?:[ \t]+{_STEP_WORD})?"
 )
 # A bare object of the gesture ("push of the button") must end before
 # the clause. A label such as "marked ..." cannot be part of this object.
@@ -664,21 +654,19 @@ def _gesture_is_noun(lead: str) -> bool:
     return not (_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
 
 
-def _has_gesture_actor(lead: str) -> bool:
-    patterns = (_INFINITIVE, _PHYSICAL_SUBJECT, _ACTION_OPERATOR)
-    if any(pattern.search(lead) for pattern in patterns):
-        return True
-    return any(
-        pattern.search(lead, 0, action.start())
-        for action in _COORDINATED_ACTION.finditer(lead)
-        for pattern in patterns
+def _imperative_gesture(lead: str) -> bool:
+    # Take only the part after the last break. A previous speaker or
+    # sentence cannot supply a subject for "..., push the heavy load".
+    prefix = re.split(r"""[.!?;:,()\n“”"‘—]|(?<!\w)['’]""", lead)[-1].lstrip()
+    return bool(
+        _ORDER_PREFIX.fullmatch(prefix) or _INTERFACE_LOCATION.search(prefix) or _REPORTED_COMMAND.search(prefix)
     )
 
 
 def _action_in_command(lead: str) -> bool:
     """A dependent action can still belong to a label or an interface request."""
     clause = re.split(r"[.!?;\n]", lead)[-1]
-    if _INTERFACE_REQUEST.search(clause):
+    if _imperative_gesture(clause) or _INTERFACE_REQUEST.search(clause):
         return True
     for start in _COMMAND_START.finditer(clause):
         # "With a click she decided to touch ..." starts with a sound.
@@ -688,7 +676,7 @@ def _action_in_command(lead: str) -> bool:
         prefix = clause[:start.start()]
         if _gesture_is_noun(prefix):
             continue
-        if start["gesture"].lower() == "click" or not _has_gesture_actor(prefix):
+        if start["gesture"].lower() == "click" or _imperative_gesture(prefix):
             return True
     return False
 
@@ -735,8 +723,7 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
         allow_modifiers and not command["target"] and not command["predicate"]
         and command["gesture"].lower() != "click"
     ):
-        if _has_gesture_actor(lead):
-            return _action_in_command(lead)
+        return _action_in_command(lead)
     return not command["phrase"] or not _gesture_is_noun(lead)
 
 

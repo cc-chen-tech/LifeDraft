@@ -1006,3 +1006,70 @@ def test_second_person_physical_actions_in_dialogue_and_reported_speech(text):
 def test_you_cannot_hide_a_label_or_screen_prompt(prefix):
     text = f"{prefix} touch the old record player."
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "They both", "We all", "They each", "You two", "Both of them", "All three of us",
+        "Both porters", "Two of the old guards", "He and his brother", "The men and women",
+        "She saw them both", "His two daughters", "They themselves", "They all agreed to",
+        "The guards would both", "They had each been told to", "They all used to",
+        "When the wind dies down they both", "She knew we would all", "None of us would ever",
+        "The porters on the second floor", "He could see both workers", "They took turns getting ready to",
+        "Each evening the brothers", "Her friends and neighbors", "When they all",
+    ],
+)
+def test_a_quantified_subject_does_not_make_physical_actions_into_commands(lead):
+    validator = QuickValidator()
+    for action in ("touch the old record player", "push the unusually heavy load", "tap the alarm system"):
+        text = f"{lead} {action}."
+        assert not validator._check_forbidden_words(text, "en"), text
+        for command in ("Click", "Select the icon labeled", "The screen said Tap"):
+            assert len(validator._check_forbidden_words(f"{command} {text}", "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        "Push", "Then push", "Please push", "Just push", "Now push", "Next push",
+        "Immediately push", "Do not push", "Don't push", "To continue push",
+        "To proceed, push", "If ready push", "On the panel push", "At the prompt push",
+        "In the settings window push", "From the toolbar push", "Use the keyboard to push",
+        "Click Try to push", "Tap the icon and push", "He read the instructions. Push",
+        "He saw the men. Do not push", "The screen said you must push", "The sign said push",
+        "The guard read aloud, “Push", "They stood still: push",
+    ],
+)
+def test_an_order_keeps_its_own_context_even_next_to_a_physical_object(order):
+    text = f"{order} the unusually heavy load."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "They both touch the button marked Old Record Player.",
+        "We all push the control labeled Heavy Load.",
+        "They both touch the level-up icon.",
+        "We each touch the load menu.",
+        "The porters both push the heavy load. Push Save.",
+        "They both touch the old record player. Click on Power System.",
+        "We all push the heavy load before we end the turn.",
+    ],
+)
+def test_a_quantifier_never_overrides_controls_or_turns(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Under these instructions", "On the console", "On the control bar", "At this menu",
+        "In the mobile app", "On the touch screen", "In the confirmation dialog",
+        "•", "-", "1)", "1.", "Step 2:", "The screen read '", "The prompt said “",
+    ],
+)
+def test_explicit_interface_locations_and_lists_introduce_instructions(lead):
+    text = f"{lead} Push the heavy load."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
