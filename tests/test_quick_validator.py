@@ -846,3 +846,119 @@ def test_turn_quantity_is_not_a_turn_label_even_near_dice(quantity, action_first
 def test_quantities_do_not_hide_a_numbered_turn_or_control(label):
     findings = quick_validate_story(label, language="en").hard_findings
     assert any(f.code == "FORBIDDEN_META_WORD" and "turn" in f.message.lower() for f in findings)
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "could ever turn again",
+        "would never turn",
+        "might still turn",
+        "may finally turn",
+        "should now turn smoothly",
+        "will eventually turn",
+        "would probably never turn",
+        "might occasionally turn",
+        "can safely turn",
+        "must first turn",
+        "can barely turn",
+        "could not even turn",
+        "would hardly ever turn",
+        "couldn’t quite turn",
+        "won't ever turn",
+        "would no longer turn",
+        "might once again turn",
+        "could\tstill\tturn",
+    ],
+)
+def test_modified_turn_verbs_do_not_trigger_a_rewrite(predicate):
+    sentence = f"She wondered if the dome {predicate}."
+    assert quick_validate_story(sentence, language="en").passed
+    for text in (
+        f"{sentence} Wait for your next turn.",
+        f"Click the button labeled “{sentence}”",
+        f"Press {predicate} to continue.",
+    ):
+        result = quick_validate_story(text, language="en")
+        assert [f.code for f in result.hard_findings] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She could still lose a turn.",
+        "He would never skip his turn.",
+        "Only one turn remained.",
+        "Wait for the next turn again.",
+        "It was finally her turn.",
+        "Will every turn grant a bonus?",
+        "She would end her turn now.",
+        "The dome could ever turn. Turn two: draw a card.",
+        "The dome could ever turn. Wait for your turn again.",
+        "The dome could still turn 2.",
+        "The dome could still turn three: roll the dice.",
+        "She could still turn two of the keys. She rolled the dice on her next turn.",
+        "She can still turn the dial. Check the turn counter.",
+        "She can barely turn the wheel. Tap the “End turn” button.",
+        "She asked whether the combat would remain turn-based.",
+        "The dome might still. Turn again.",
+        "The dome could ever\nTurn again.",
+        "The dome could ever \nTurn again.",
+        "The dome could ever\t\nTurn again.",
+    ],
+)
+def test_modified_verbs_never_exempt_an_independent_turn_label(text):
+    issues = quick_validate_story(text, language="en").hard_findings
+    assert [f.code for f in issues] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "They voted to seal the dome and turn the building into a storage shed.",
+        "The council planned to turn the old observatory into a museum.",
+        "His plan was to turn their abandoned warehouse into offices.",
+        "She wanted to turn it into a room for the children.",
+        "The town wanted to save the observatory.",
+        "Some volunteers came to save the old building.",
+        "Can we save the observatory before the walls fall?",
+        "They hoped to save the lighthouse from demolition.",
+        "She wondered how much of the dome one person with a brush could actually save.",
+        "He measured how much of the old roof they could save.",
+        "How much of this house can we still save?",
+        "She wondered how much of the lighthouse she might be able to save.",
+    ],
+)
+def test_converting_or_preserving_a_structure_has_a_physical_object(sentence):
+    assert quick_validate_story(sentence, language="en").passed
+    for ui in ("Press Save.", "End the current turn.", "Use the last save."):
+        result = quick_validate_story(f"{sentence} {ui}", language="en")
+        assert [f.code for f in result.hard_findings] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Click the button marked “Turn the building into a storage shed”.",
+        "Press Turn it into a shed.",
+        "End your turn the building into a theater.",
+        "A storage shed. Turn the bonus into coins.",
+        "Press 'Save the old building'.",
+        "Select the button labeled “How much of the dome could she save?”",
+        "She wondered how much of the dome he could actually save and quit.",
+        "She wondered how much of the dome he could save to slot 1.",
+        "The roof was damaged. She could actually save.",
+        "He wondered how much of the progress he could actually save.",
+        "He looked at the observatory. Choose a save.",
+        "The dome could spin. She clicked Save.",
+        "The last save slot was empty.",
+        "Save the building and quit.",
+        "Save the building to slot 2.",
+        "Press the button labeled Save the observatory.",
+        "How much of the old roof could he save to disk?",
+        "How much of the roof could he save as a checkpoint?",
+    ],
+)
+def test_physical_objects_cannot_hide_a_menu_or_a_save_slot(sentence):
+    findings = quick_validate_story(sentence, language="en").hard_findings
+    assert [f.code for f in findings] == ["FORBIDDEN_META_WORD"]
