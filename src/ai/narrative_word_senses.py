@@ -58,14 +58,18 @@ _ROUNDING_BEND = _before(
     r"(?:(?:climb|ascend|descend|round)(?:s|ed|ing)?|walk(?:s|ed|ing)?[ \t]+(?:up|down|around))"
     r"[ \t]+(?:the[ \t]+rest[ \t]+of[ \t]+)?(?:a|the)(?:[ \t]+(?:last|next|final))?"
 )
-_DIRECTED_OBJECT = _after(rf"(?:it|them)[ \t]+(?:a[ \t]+little[ \t]+)?{_DIRECTION}")
+# "It left" can also start a new clause after a noun, with any number
+# of modifiers ("on her very last turn it left the board"). Require a
+# verb or an instruction for that reading of "left" as a direction.
+_DIRECTED_OBJECT = _after(rf"(?P<ambiguous>it[ \t]+left)|(?:it|them)[ \t]+(?:a[ \t]+little[ \t]+)?{_DIRECTION}")
+_INSTRUCTION_START = re.compile(
+    r"""(?:^|[.!?,;:…—\n])[ \t]*(?:["'“‘][ \t]*)?(?:(?:first|next)[ \t]+)?\Z""", re.I
+)
 _POSSESSIVE = r"(?:my|your|his|her|our|their)"
 _ORDINAL_NUMBER = r"(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
-_TURN_DETERMINER = _before(
-    rf"{_POSSESSIVE}|this|that|a|the|each|every|next|last"
-    rf"|(?:the|{_POSSESSIVE}|on|during|after)[ \t]+{_ORDINAL_NUMBER}"
+_ROUTE_COMPLEMENT = _after(
+    r"(?:in|of)[ \t]+the[ \t]+(?:(?P<road>road|path|trail)|stairs?|staircase|stairwell|stairway)"
 )
-_ROUTE_COMPLEMENT = _after(r"(?:in|of)[ \t]+the[ \t]+(?:road|stairs?|staircase|stairwell|stairway|path|trail)")
 _TURN_MODIFIER = rf"(?:last|next|final|whole|entire|other|{_ORDINAL_NUMBER})"
 _TURN_REFERENCE = (
     r"(?:the[ \t]+rest[ \t]+of[ \t]+)?"
@@ -80,6 +84,13 @@ _SPENT_TURN = _before(
     rf"[ \t]+(?:{_TURN_REFERENCE}|{_TURN_MODIFIER})"
 )
 _POSSESSIVE_TURN = _before(rf"{_POSSESSIVE}(?:[ \t]+{_TURN_MODIFIER})?")
+# A possessive can refer to a planned bend ("missed our turn in
+# the road"). "Take your turn" is ambiguous in a room or stairwell.
+_APPROACH_BEND = _before(
+    r"miss(?:es|ed|ing)?|oversh(?:oot(?:s|ing)?|ot)|(?:approach|reach)(?:es|ed|ing)?"
+    r"|round(?:s|ed|ing)?|look(?:s|ed|ing)?[ \t]+for|mak(?:es?|ing)|made"
+)
+_TAKE_BEND = _before(r"tak(?:es?|ing|en)|took")
 _BEND_REFERENCE = _before(rf"{_TURN_REFERENCE}|{_TURN_MODIFIER}")
 
 # A direct handoff in dialogue needs a reason tied to a physical object.
@@ -108,21 +119,34 @@ _RESCUE = _after(
     rf"|{_POSSESSIVE}[ \t]+(?:breath|strength|voices?){_OBJECT_BOUNDARY}"
 )
 
+_TURN_VERB_PHRASE = (
+    rf"I|we|you|they|{_MODAL}(?:[ \t]+{_MODIFIER}){{0,2}}|[a-z]+n['’]t"
+    r"|(?:have|has|had|begins?|began|begun|beginning|start(?:s|ed|ing)?|tried|refused|managed)\s+to"
+    # "The leaves turn" has a plant as its subject. Bare "leaves" can
+    # also be a verb, as in "She leaves turn three with a bonus."
+    r"|the(?:\s+(?:first|last|autumn|maple|oak))?\s+(?:leaves|maples|oaks|birches|aspens|trees)"
+    r"|(?:do|did|does|could|would|will|can|must|should)\s+not"
+    r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her|something)"
+    # An object followed by an infinitive ("one lock to turn"), or a
+    # moving part as the subject of a verb ("watch the dome turn").
+    rf"|(?:(?:press|tap|push|hit|touch)\s+(?:the|a)\s+)?{_ROTATING_PART}\s+to"
+    rf"|(?:see|saw|seen|watch(?:ed|ing)?|hear|heard|feel|felt|let)\s+"
+    rf"(?:(?:the|a|an|his|her|its|their)\s+)?(?:[a-z-]+\s+){{0,2}}{_ROTATING_PART}"
+)
+# Include the governing phrase in a possible UI label, so that
+# "Press You can still turn it left" does not look like a standalone action.
+_DIRECTED_VERB = _before(
+    r"(?:(?:I|you|he|she|we|they)[ \t]+)?"
+    rf"(?:{_TURN_VERB_PHRASE}"
+    r"|(?:ask(?:ed|s)?|told|tell(?:s)?)[ \t]+(?:me|you|him|her|us|them)[ \t]+to"
+    r"|(?:to|then|please|now|both|and|or|just|never|always|do|not)"
+    r"(?:[ \t]+(?:slowly|carefully|gently|slightly))?|slowly|carefully|gently|slightly)"
+)
+
 _LEFT = {
     "turn": _before(
         r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
-        rf"|I|we|you|they|{_MODAL}(?:[ \t]+{_MODIFIER}){{0,2}}|[a-z]+n['’]t"
-        r"|(?:have|has|had|begins?|began|begun|beginning|start(?:s|ed|ing)?|tried|refused|managed)\s+to"
-        # "The leaves turn" has a plant as its subject. Bare "leaves" can
-        # also be a verb, as in "She leaves turn three with a bonus."
-        r"|the(?:\s+(?:first|last|autumn|maple|oak))?\s+(?:leaves|maples|oaks|birches|aspens|trees)"
-        r"|(?:do|did|does|could|would|will|can|must|should)\s+not"
-        r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her|something)"
-        # An object followed by an infinitive ("one lock to turn"), or a
-        # moving part as the subject of a verb ("watch the dome turn").
-        rf"|(?:(?:press|tap|push|hit|touch)\s+(?:the|a)\s+)?{_ROTATING_PART}\s+to"
-        rf"|(?:see|saw|seen|watch(?:ed|ing)?|hear|heard|feel|felt|let)\s+"
-        rf"(?:(?:the|a|an|his|her|its|their)\s+)?(?:[a-z-]+\s+){{0,2}}{_ROTATING_PART}"
+        rf"|{_TURN_VERB_PHRASE}"
         r"|(?:above|below|around|beyond|past)\s+the"
     ),
     "level": _before(
@@ -275,18 +299,17 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 and not _UI_COMMAND.search(before[:command.start()])
                 and not _game_action_in_sentence(before, after)
             )
+        if directed := _DIRECTED_OBJECT.match(after):
+            verb = _DIRECTED_VERB.search(before)
+            if directed.group("ambiguous") and not (verb or _INSTRUCTION_START.search(before)):
+                return False
+            return not ((verb and _UI_COMMAND.search(before[:verb.start()])) or _game_action_in_sentence(before, after))
         if motion := _ROUNDING_BEND.search(before):
             return not _UI_COMMAND.search(before[:motion.start()]) and not _game_action_in_sentence(before, after)
-        directed = _DIRECTED_OBJECT.match(after)
         route = _ROUTE_COMPLEMENT.match(after)
-        if (directed or route) and (verb := _LEFT[word].search(before)):
-            # In "watched her turn in the road", her is the object of
-            # watched. Test the verb phrase before treating her as an owner.
+        if route and (verb := _LEFT[word].search(before)):
+            # In "watched her turn in the road", her is the object of watched.
             return not _UI_COMMAND.search(before[:verb.start()]) and not _game_action_in_sentence(before, after)
-        if directed:
-            # "Turn it left" is an instruction about an object. In "on her
-            # turn it left the board", 'it' is the subject of a new clause.
-            return not _TURN_DETERMINER.search(before) and not _game_action_in_sentence(before, after)
         if handoff := _HANDOFF.search(before):
             if _game_action_in_sentence(before, after):
                 return False
@@ -312,13 +335,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if route:
             # "Of the staircase" already identifies a route. An optional
             # determiner only helps find the start of an unquoted UI label.
+            if _SPENT_TURN.search(before) or _game_action_in_sentence(before, after):
+                return False
+            if owner := _POSSESSIVE_TURN.search(before):
+                lead = before[:owner.start()]
+                motion = _APPROACH_BEND.search(lead)
+                if not motion and route.group("road"):
+                    motion = _TAKE_BEND.search(lead)
+                return bool(motion and not _UI_COMMAND.search(lead[:motion.start()]))
             bend = _BEND_REFERENCE.search(before)
-            return not (
-                _SPENT_TURN.search(before)
-                or _POSSESSIVE_TURN.search(before)
-                or (bend and _UI_COMMAND.search(before[:bend.start()]))
-                or _game_action_in_sentence(before, after)
-            )
+            return not (bend and _UI_COMMAND.search(before[:bend.start()]))
     if word == "option":
         prefix = None
         if re.match(r" (?:but|except) to\b", after, re.I):

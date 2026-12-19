@@ -1262,3 +1262,110 @@ def test_spending_the_rest_of_a_turn_is_not_motion_regardless_of_tense(verb):
         text = f"She {verb} the rest of the turn in the {route}."
         assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
     assert quick_validate_story("She waits for the turn of the tide.", language="en").passed
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "On her final", "On every other", "On his last", "During my next",
+        "On their second", "On the eighth", "After our 21st", "After another",
+        "On each bonus", "During that extra", "On the last remaining",
+        "On the very first", "On the first free", "On Arthur's next", "At the",
+    ],
+)
+def test_a_new_clause_starting_with_it_left_cannot_hide_a_turn_reference(reference):
+    for noun in ("board", "deck", "table"):
+        issues = quick_validate_story(f"{reference} turn it left the {noun}.", language="en").hard_findings
+        assert [f.code for f in issues] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Turn it left and listen for the click.",
+        "“Turn it left,” whispered Mara.",
+        "Then turn it left, just a little.",
+        "Please turn it left.",
+        "Lift the latch and turn it left.",
+        "She asked him to turn it left.",
+        "The locksmiths both turn it left.",
+        "He watched her turn it left.",
+        "You can still turn it left.",
+        "Carefully turn it left.",
+        "With both hands, turn it left.",
+        "Don't turn it left.",
+        "They slowly turn it left.",
+    ],
+)
+def test_imperative_or_governing_verb_can_direct_an_object_left(text):
+    assert quick_validate_story(text, language="en").passed
+    result = quick_validate_story(f"{text} On her final turn it left the board.", language="en")
+    assert [f.code for f in result.hard_findings] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She missed her turn in the road and drove back to the junction.",
+        "He almost missed his next turn in the path.",
+        "We overshot our turn in the road.",
+        "You will miss your turn in the trail.",
+        "She rounded her first turn of the staircase.",
+        "They were approaching their last turn in the road.",
+        "“I had reached my turn in the path when the rain began,” she said.",
+        "She was looking for her turn in the road.",
+        "He made his turn in the road and drove away.",
+        "She took her turn in the road and headed north.",
+    ],
+)
+def test_possessive_bends_with_navigation_verbs_are_ordinary_motion(text):
+    assert quick_validate_story(text, language="en").passed
+    issues = QuickValidator()._check_forbidden_words(f"{text} Wait for your turn in the road.", "en")
+    assert len(issues) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Click Miss your turn in the road.",
+        "Press the button marked “Miss your turn in the path”.",
+        "Tap Please turn it left.",
+        "Select “Carefully turn it left”.",
+        "She missed her turn in the road and lost the round.",
+        "He missed his turn in the road and threw a die.",
+        "They rolled the dice and took their turn in the road.",
+        "She missed her turn.",
+        "She waited for her last turn in the road.",
+        "He passed his next turn in the road.",
+        "Use your turn in the road.",
+        "He took his turn in the stairwell.",
+        "On her next turn in the road she gained a token.",
+        "She missed her turn in the road. Click Turn it left.",
+    ],
+)
+def test_ownership_alone_and_commands_are_not_navigation(text):
+    issues = quick_validate_story(text, language="en").hard_findings
+    assert [f.code for f in issues] == ["FORBIDDEN_META_WORD"]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "You can still turn it left",
+        "She asked him to turn it left",
+        "They both turn it left",
+        "She watched him turn it left",
+        "They had to turn it left",
+        "They tried to turn it left",
+        "He told her to turn it left",
+        "First turn it left",
+        "Next turn it left",
+    ],
+)
+def test_directed_phrases_identify_the_start_of_a_button_label(label):
+    assert quick_validate_story(label + ".", language="en").passed
+    for opener in ("Press", "Click on", "Tap", "Choose"):
+        findings = QuickValidator()._check_forbidden_words(f"{opener} {label}.", "en")
+        assert len(findings) == 1
+    assert quick_validate_story("Press the latch and turn it left.", language="en").passed
+    assert quick_validate_story(f"Press the latch. {label}.", language="en").passed
