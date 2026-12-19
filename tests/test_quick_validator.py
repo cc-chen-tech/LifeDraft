@@ -734,3 +734,64 @@ def test_transport_context_still_rejects_load_controls(command):
     assert any(
         f.code == "FORBIDDEN_META_WORD" for f in quick_validate_story(command, language="en").hard_findings
     )
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "The maples on the hill were just starting to turn.",
+        "The first maples along the cliff road had begun to turn, and the nights came earlier.",
+        "In October the maples start to turn.",
+        "The birch outside her window starts to turn in September.",
+        "The first leaves begin to turn.",
+        "A leaf begins to turn.",
+        "The leaves along the path began to turn.",
+        "The woods were beginning to turn.",
+        "The leaves turn in October.",
+        "They watched the first maples turn.",
+    ],
+)
+def test_seasonal_turn_verbs_stay_local_to_their_own_clause(clause):
+    assert quick_validate_story(clause, language="en").passed
+    for text in (f"{clause} End your turn.", f"Take another turn. {clause}"):
+        errors = quick_validate_story(text, language="en").hard_findings
+        assert [e.code for e in errors] == ["FORBIDDEN_META_WORD"] and "turn" in errors[0].message
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Choose 'Starting to turn'.",
+        "The maples were red. Click the button marked 'Starting to turn'.",
+        "Select the menu item named 'The leaves turn'.",
+        "Press 'Begins to turn' to continue.",
+        "The maples were starting to turn the page. Skip your turn.",
+        "Starting to turn #4.",
+        "Starting to turn the timer on. The next turn begins.",
+        "The leaves turn counter expired.",
+        "She leaves turn three with another bonus.",
+        "Start turn.",
+        "Begin your turn.",
+    ],
+)
+def test_seasonal_phrasing_cannot_hide_turn_controls(command):
+    assert any(
+        f.code == "FORBIDDEN_META_WORD" and "turn" in f.message
+        for f in quick_validate_story(command, language="en").hard_findings
+    )
+
+
+@pytest.mark.parametrize(
+    "text,blocked",
+    [
+        ("Starting to turn three: roll the dice.", True),
+        ("The leaves turn one. Roll the dice.", True),
+        ("She begins to turn two and loses the match.", True),
+        ("She was starting to turn one of the keys.", False),
+        ("The propeller had begun to turn three times a minute.", False),
+        ("The first maples had begun to turn. She rolled the dice.", False),
+    ],
+)
+def test_numbered_turn_label_does_not_override_ordinary_counts(text, blocked):
+    findings = quick_validate_story(text, language="en").hard_findings
+    assert any(f.code == "FORBIDDEN_META_WORD" for f in findings) is blocked

@@ -978,3 +978,17 @@ def test_stalled_regeneration_rebuilds_the_scene_with_a_tighter_dialogue_plan(la
         latest = drafts[i - 1].strip()
         assert latest in prompt and hint in prompt.split(latest)[-1]
         assert drafts[i - 2].strip() not in prompt
+
+
+def test_maples_turning_in_autumn_do_not_trigger_an_english_rewrite():
+    draft = (
+        "By September, the maples on the hill were just starting to turn. "
+        "The first maples along the cliff road had begun to turn, and the nights came earlier now. "
+        + "Mara checked the dome. " * 130
+        + "She shut the door."
+    )
+    chunks = []
+    with provider((draft, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert len(requests) == 2 and event.delivery_notice is None
+    assert chunks == [event.event_description] == [draft]

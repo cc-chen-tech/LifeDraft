@@ -33,7 +33,10 @@ _LEFT = {
     "turn": _before(
         r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
         r"|I|we|you|they|can|could|will|would|must|might|should|[a-z]+n['’]t"
-        r"|(?:have|has|had|begin|began|beginning|started|tried|refused|managed)\s+to"
+        r"|(?:have|has|had|begins?|began|begun|beginning|start(?:s|ed|ing)?|tried|refused|managed)\s+to"
+        # "The leaves turn" has a plant as its subject. Bare "leaves" can
+        # also be a verb, as in "She leaves turn three with a bonus."
+        r"|the(?:\s+(?:first|last|autumn|maple|oak))?\s+(?:leaves|maples|oaks|birches|aspens|trees)"
         r"|(?:do|did|does|could|would|will|can|must|should)\s+not"
         r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her|something)"
         # An object followed by an infinitive ("one lock to turn"), or a
@@ -129,7 +132,7 @@ _ORDINAL = _before(r"the\s+(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
 _GAME_ACTION = re.compile(
     r"\b(?:moves?\s+(?:left|remaining)|remaining\s+moves?|extra\s+move|timer\s+(?:ran out|expired)"
-    r"|(?:won|lost)\s+(?:the\s+)?(?:match|round)|(?:won|lost)\s+\d+\s+points?"
+    r"|(?:wins?|won|loses?|lost)\s+(?:the\s+)?(?:match|round)|(?:won|lost)\s+\d+\s+points?"
     r"|(?:spends?|spent|uses?|used|claims?|claimed|collects?|collected|earns?|earned)\s+"
     r"(?:(?:the|a|your|her|his|their)\s+)?bonus(?:es)?"
     r"|(?:rolls?|rolled|throw|threw)\s+(?:(?:the|a)\s+)?(?:die|dice)"
@@ -154,11 +157,18 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
 
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
-    if word == "turn" and (
-        _TURN_END.match(after)
-        or (re.search(r"\bin $", before, re.I) and _TURN_NUMBER.match(after))
-    ):
-        return False
+    if word == "turn":
+        if _TURN_END.match(after):
+            return False
+        # "Turn two:" is a label, but a written quantity can modify the
+        # following noun ("turn one of the keys", "turn three times").
+        number = _TURN_NUMBER.match(after)
+        if number and (
+            re.search(r"\bin $", before, re.I)
+            or re.match(r"""^\s*(?:$|[.:;!?"'”’])""", after[number.end():])
+            or _game_action_in_sentence(before, after)
+        ):
+            return False
     if word == "turn" and (command := _TURN_COMMAND.search(before)):
         # "Finish the turn to starboard" describes a maneuver. A quoted
         # button label or an accompanying game action still takes priority.
