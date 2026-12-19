@@ -119,7 +119,7 @@ _TURN_REFERENCE = (
 # independent meaning such as "waited for the turn of the tide".
 _SPENT_TURN = _before(
     r"(?:spend(?:s|ing)?|spent|(?P<use>use[sd]?|using)|los(?:es?|t|ing)|skip(?:s|ped|ping)?"
-    r"|wait(?:s|ed|ing)?[ \t]+for|(?P<passing>pass(?:ed|es|ing)?))"
+    r"|(?P<wait>wait(?:s|ed|ing)?[ \t]+for)|(?P<passing>pass(?:ed|es|ing)?))"
     rf"[ \t]+(?:{_TURN_REFERENCE})"
 )
 # Ownership alone is less specific. Do not read "her mother turn"
@@ -145,6 +145,14 @@ _BEND_PURPOSE = _after(
     rf"(?:(?:a|an|the|some)[ \t]+)?{_BEND_ROLE}"
     r"|to[ \t]+(?:hide|escape|evade|slow[ \t]+down|change[ \t]+direction"
     r"|(?:get|stay|slip|move)[ \t]+out[ \t]+of[ \t]+sight)"
+)
+# A visibility predicate belongs to the bend, unlike the goal of a person
+# waiting for a turn ("to hide", "to play a card").
+_BEND_VISIBILITY = _after(
+    r"to[ \t]+(?:(?:finally|slowly|gradually|eventually|again)[ \t]+){0,2}"
+    r"(?:come[ \t]+(?:back[ \t]+)?into[ \t]+(?:clear[ \t]+)?(?:view|sight|focus)"
+    r"|(?:re)?appear|emerge|(?:become|grow|be)[ \t]+(?:clearly[ \t]+)?visible"
+    r"|be[ \t]+revealed|(?:reveal|show)[ \t]+itself)"
 )
 _PASS_VEHICLE = _after(
     r"to[ \t]+(?:overtake|pass)[ \t]+(?:a|an|the)[ \t]+"
@@ -350,6 +358,15 @@ _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
 _ROUTE_POSITION = _before(rf"the\s+(?:{_ORDINAL_NUMBER}|north|south|east|west)")
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
+_POSITION_INTRO = _before(r"(?:at|by|on|in|around|after|before|past|beyond|above|below|near)")
+# A consequence can supply its own independent location. A direct object
+# alone ("it left the stairwell") doesn't locate a mark or trace.
+_RESULT_LOCATION = re.compile(
+    r"\b(?:on|in|across|along|over|onto|upon|beside|through|down|up|by|off|near|of)[ \t]+"
+    r"(?:[a-z-]+[ \t]+){0,4}(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path"
+    r"|trail|lane|bridge|highway|tracks?|rails?)\b",
+    re.I,
+)
 _GAME_ACTION = re.compile(
     r"\b(?:moves?\s+(?:left|remaining)|remaining\s+moves?|extra\s+move|timer\s+(?:ran out|expired)"
     r"|(?:wins?|won|loses?|lost)\s+(?:the\s+)?(?:match|round)|(?:won|lost)\s+\d+\s+points?"
@@ -388,10 +405,20 @@ def _is_ui_command(before: str, end: Optional[int] = None) -> bool:
     return bool(_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
 
 
+def _sentence_sides(before: str, after: str) -> tuple[str, str]:
+    return re.split(r"[.!?\n]", before)[-1], re.split(r"[.!?\n]", after, maxsplit=1)[0]
+
+
 def _game_action_in_sentence(before: str, after: str) -> bool:
-    left = re.split(r"[.!?\n]", before)[-1]
-    right = re.split(r"[.!?\n]", after, maxsplit=1)[0]
+    left, right = _sentence_sides(before, after)
     return bool(_GAME_ACTION.search(left) or _GAME_ACTION.search(right))
+
+
+def _has_turn_cost_or_command(before: str, after: str, cost: re.Match[str]) -> bool:
+    return bool(
+        cost["portion"] or _POSSESSIVE_TURN.search(before)
+        or _is_ui_command(before, cost.start()) or _game_action_in_sentence(before, after)
+    )
 
 
 def _directed_turn(before: str, after: str, directed: re.Match[str]) -> bool:
@@ -401,10 +428,12 @@ def _directed_turn(before: str, after: str, directed: re.Match[str]) -> bool:
         # evidence ("a sharp turn", "in turn"). A position alone is
         # insufficient next to an explicit board, deck or table.
         cue = _LEFT["turn"].search(before)
-        if _LEAVING_ROUTE.match(after):
-            cue = cue or _ROUTE_POSITION.search(before) or _SEQUENCE_BEND.search(before)
-        elif cue and not cue.group("rotation") and _LEAVING_PLAY_AREA.match(after):
+        if _LEAVING_PLAY_AREA.match(after) and not (cue and cue.group("rotation")):
             return False
+        if not cue and (position := _ROUTE_POSITION.search(before) or _SEQUENCE_BEND.search(before)):
+            left, right = _sentence_sides(before, after)
+            if _LEAVING_ROUTE.match(right) or _ROUTE.search(left) or _RESULT_LOCATION.search(right):
+                cue = _POSITION_INTRO.search(before[:position.start()]) or position
         if not cue or _SPENT_TURN.search(before):
             return False
     if not cue and (label := _BEND_REFERENCE.search(before)) and _is_ui_command(before, label.start()):
@@ -452,10 +481,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             route or _NAVIGATION.match(after)
             or (_ROUTE_POSITION.search(before) and (_ROUTE.search(before) or _ROUTE.search(after)))
         ):
-            return not (
-                cost["portion"] or _POSSESSIVE_TURN.search(before) or _GAME_TURN_QUALIFIER.search(cost[0])
-                or _is_ui_command(before, cost.start()) or _game_action_in_sentence(before, after)
-            )
+            return not (_has_turn_cost_or_command(before, after, cost) or _GAME_TURN_QUALIFIER.search(cost[0]))
         if command := _TURN_COMMAND.search(before):
             # "Finish the turn to starboard" describes a maneuver. A quoted
             # button label or an accompanying game action still takes priority.
@@ -475,13 +501,12 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return _directed_turn(before, after, directed)
         if route and cost:
             purpose = after[route.end():]
+            if _has_turn_cost_or_command(before, after, cost):
+                return False
+            if cost["wait"]:
+                return bool(_BEND_VISIBILITY.match(purpose) and not _GAME_TURN_QUALIFIER.search(cost[0]))
             return bool(
-                cost.group("use")
-                and not cost.group("portion")
-                and not _POSSESSIVE_TURN.search(before)
-                and (_BEND_PURPOSE.match(purpose) or (route.group("road") and _PASS_VEHICLE.match(purpose)))
-                and not _is_ui_command(before, cost.start())
-                and not _game_action_in_sentence(before, after)
+                cost["use"] and (_BEND_PURPOSE.match(purpose) or (route["road"] and _PASS_VEHICLE.match(purpose)))
             )
         if route and (verb := _LEFT[word].search(before)):
             # In "watched her turn in the road", her is the object of watched.

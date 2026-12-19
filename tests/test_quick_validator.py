@@ -2279,3 +2279,95 @@ def test_an_explicit_reward_or_round_still_qualifies_a_passed_turn(reward):
 def test_specific_physical_objects_and_activities_remain_ordinary(ordinary):
     text = f"They pass the next turn in the road and {ordinary}."
     assert not QuickValidator()._check_forbidden_words(text, "en")
+
+
+@pytest.mark.parametrize(
+    "appearance",
+    [
+        "come into view", "come into sight", "come into focus", "come back into view",
+        "come into clear view", "finally come into view", "slowly emerge from the fog",
+        "appear", "reappear", "emerge", "become visible", "be visible", "be revealed",
+        "grow visible in the headlights", "reveal itself", "show itself", "appear through the mist",
+    ],
+)
+def test_waiting_for_a_visible_bend_preserves_physical_navigation(appearance):
+    validator = QuickValidator()
+    for lead in ("They wait for", "She waits for", "She waited for", "He was waiting for"):
+        for bend in ("the next turn in the road", "a sharp turn in the trail", "the first turn of the staircase"):
+            prose = f"{lead} {bend} to {appearance}."
+            assert not validator._check_forbidden_words(prose, "en"), prose
+            assert len(validator._check_forbidden_words(f"{prose} Wait for your turn.", "en")) == 1
+    for command in ("Click Wait for", "Press the icon labeled Wait for", "Tap Next wait for"):
+        label = f"{command} the next turn in the road to {appearance}."
+        assert len(validator._check_forbidden_words(label, "en")) == 1, label
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "They wait for the next turn in the road.",
+        "She waited for her first turn in the road.",
+        "She waited for the rest of the turn in the road to come into view.",
+        "She waited for the last half of the turn in the road to come into view.",
+        "They waited for the bonus turn in the road to appear.",
+        "He waits for his last turn in the road to appear.",
+        "She waited for the next turn in the road to play a card.",
+        "She waited for the next turn in the road to hide from a truck.",
+        "She waited for the next turn in the road to roll the dice.",
+        "She waited for the next turn in the road to come into view and rolled the dice.",
+        "She won the match and waited for the next turn in the road to appear.",
+        "He spent the first turn in the road to come into view.",
+        "They used the first turn in the road to come into view.",
+        "She waited for the next turn in the road. The bend began to come into view.",
+    ],
+)
+def test_waiting_for_a_turn_still_requires_local_physical_evidence(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "At the third turn it left skid marks on the road.",
+        "At the 4th turn it left a streak across the path.",
+        "By the second turn it left scratches in the stone steps.",
+        "At the next turn it left tracks along the trail.",
+        "After the final turn it left a pool of oil on the lane.",
+        "Beyond the last turn it left marks on the wet bridge.",
+        "At the first turn it left a scar across the icy road.",
+        "At the north turn it left a dent in the staircase.",
+        "The road narrowed and at the second turn it left a long black streak.",
+        "The cart rattled down the path and at the first turn it left a wheel behind.",
+        "On the stairs at the third turn it left a wet footprint.",
+    ],
+)
+def test_ordinal_and_local_route_evidence_survive_the_consequence_clause(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en"), text
+    for command in ("Press End turn.", "On her turn it left the board."):
+        assert len(validator._check_forbidden_words(f"{text} {command}", "en")) == 1, text
+        assert len(validator._check_forbidden_words(f"{command} {text}", "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "At the third turn it left skid marks on the board.",
+        "They drove along the road. At the third turn it left a mark.",
+        "At the third turn it left a mark. The path was clear.",
+        "On the road at the third turn it left the board.",
+        "On the third turn it left the stairwell.",
+        "On her third turn it left skid marks on the road.",
+        "On the bonus turn it left skid marks on the road.",
+        "She spent the third turn it left tracks on the road.",
+        "Click At the third turn it left skid marks on the road.",
+        "Press The third turn it left skid marks on the road.",
+        "Tap After the next turn it left skid marks on the road.",
+        "Select the button labeled At the third turn it left skid marks on the road.",
+        "At the third turn it left skid marks on the road and she rolled the dice.",
+        "At the third turn it left the deck on the path.",
+        "During her last turn it left a mark on the trail.",
+    ],
+)
+def test_an_ordinal_does_not_override_game_or_ui_sense_or_borrow_a_distant_route(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
