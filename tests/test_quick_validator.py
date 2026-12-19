@@ -1895,3 +1895,82 @@ def test_a_sound_or_gesture_can_precede_a_modal_without_becoming_a_button(text):
         "Choose the button marked Could you save it with soap?",
     ):
         assert len(validator._check_forbidden_words(f"{text} {command}", "en")) == 1, command
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "With a satisfying click she could turn the key.",
+        "After a tiny click he could restart the engine.",
+        "After the first unexpected click he could save it with soap.",
+        "A muffled click might save the child.",
+        "With an almost imperceptible click she could turn the key.",
+        "With an unmistakably hollow, strangely reassuring click she could turn the key.",
+        "With a hair-thin metallic click she could turn the lock.",
+        "After one oddly familiar tap he could restart the engine.",
+        "With a surprisingly forceful push they could load the cart.",
+        "One well-timed push could save a life.",
+        "Another barely perceptible touch might save the child.",
+        "With every rhythmic tap she could turn the key.",
+        "With a gloved touch she could save it from the fire.",
+        "After its telltale click she could turn it left.",
+        "With her unexpectedly strong push she could turn the wheel.",
+        "After an almost undetectable, high-pitched click he could restart the engine.",
+        "A resonant tap could save the child.",
+        "With one more emphatic press she could turn the key.",
+        "After a gentle reassuring click she could save your breath.",
+        "With a faint and utterly unexpected click she could turn the key.",
+        "One well-timed push can turn it left.",
+        "The slightest push could turn it right.",
+        "One gentle push could turn the key.",
+        "With a quiet tap I could turn it right.",
+        "A tiny click might turn it to the right.",
+        "After an all but inaudible click she could turn the key.",
+        "With a watchmaker’s touch she could turn the key.",
+        "After the gate's satisfying click she could turn the key.",
+        "With Mara’s deft touch she could turn it left.",
+        "With an ever-so-slight, almost silent click she could restart the engine.",
+    ],
+)
+def test_descriptions_of_sounds_and_gestures_are_not_a_fixed_adjective_list(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    for label in ("Click She could turn the key.", "Press Can we save it with soap?"):
+        assert len(validator._check_forbidden_words(f"{text} {label}", "en")) == 1
+        assert len(validator._check_forbidden_words(f"{label} {text}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "The sign read", "The old sign said", "The instructions say", "The player must",
+        "The players", "The other users", "On the screen", "On the new menu",
+        "Select the icon and", "Select the file then", "Use the keyboard to",
+        "The words on the screen read", "The message reads", "The directions tell us to",
+        "The notice says", "The instructions were to", "In the dialog box",
+        "At the prompt", "On the next page", "On the blue panel", "After the warning",
+    ],
+)
+def test_a_determiner_in_the_previous_phrase_does_not_hide_a_control(lead):
+    validator = QuickValidator()
+    for name in ("Click", "Press", "Tap"):
+        for label, word in (
+            ("She could turn the key.", "turn"), ("Can we save it with soap?", "save"),
+            ("Restart the engine.", "restart"), ("Do not save it with soap.", "save"),
+        ):
+            text = f"{lead} {name} {label}"
+            issues = validator._check_forbidden_words(text, "en")
+            assert sum(f"'{word}'" in issue.lower() for issue in issues) == 1, text
+
+
+@pytest.mark.parametrize("noun", ["a tiny", "the soft", "the", "one", "a satisfying"])
+def test_control_evidence_outranks_an_apparent_noun_phrase(noun):
+    validator = QuickValidator()
+    for label in (
+        "Click the button marked She could turn the key.",
+        "Tap the green icon labeled You can save it from the fire.",
+        "Press “You can save your breath”.",
+        "Click on You can save it with soap.",
+        "Tap First save the child.",
+    ):
+        assert len(validator._check_forbidden_words(f"{noun} {label}", "en")) == 1, label

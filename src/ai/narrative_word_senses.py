@@ -90,9 +90,12 @@ _TURN_MODIFIER = (
 # we have never seen ("the newly awarded extra turn"). Stop at a new
 # determiner, preposition or clause: "spent an hour at the next turn".
 _TURN_DETERMINER = rf"(?:an?|the|each|every|another|any|either|this|that|{_POSSESSIVE})"
-_PHRASE_BOUNDARY = (
+_NOUN_BOUNDARY = (
     rf"(?:{_TURN_DETERMINER}|at|in|on|by|for|from|of|to|into|near|past|around|through|with"
-    r"|before|after|as|while|when|until|and|or|but|then"
+    r"|before|after|as|while|when|until|and|or|but|then)"
+)
+_PHRASE_BOUNDARY = (
+    rf"(?:{_NOUN_BOUNDARY}"
     # "Spent the afternoon observing cars turn" has an activity
     # with its own subject. "The last remaining bonus turn" does not.
     rf"|(?!{_TURN_MODIFIER}\b)[a-z-]+ing"
@@ -260,14 +263,15 @@ _RIGHT = {
 _LABEL_SUBJECT = rf"(?:(?:only|even)[ \t]+)?(?:{_RESCUER}|(?:(?:the|an?)[ \t]+)?[a-z][a-z-]*)"
 _LABEL_AUXILIARY = rf"(?:{_MODAL}|do|does|did|(?:do|does|did)n['’]t)"
 _LABEL_INFINITIVE = r"(?:be[ \t]+able|have|has|had|tr(?:y|ied|ies)|want(?:s|ed)?|need(?:s|ed)?)[ \t]+to"
+_LABEL_TAIL = rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
 _LABEL_CLAUSE = (
-    rf"(?:(?:(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_AUXILIARY}|{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT}"
-    rf"|{_LABEL_SUBJECT}['’](?:ll|d))(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
-    rf"|(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_INFINITIVE})"
+    rf"(?:(?P<predicate>{_LABEL_AUXILIARY}{_LABEL_TAIL}|{_LABEL_INFINITIVE})"
+    rf"|(?:{_LABEL_SUBJECT}[ \t]+{_LABEL_AUXILIARY}|{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT}"
+    rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|{_LABEL_SUBJECT}[ \t]+{_LABEL_INFINITIVE})"
 )
 _UI_COMMAND = re.compile(
     r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
-    r"(?:on\s+)?(?:(?:the|an?)\s+)?"
+    r"(?P<on>on\s+)?(?:(?:the|an?)\s+)?"
     # Labels may include a short introduction before the word being checked.
     # A closed quote must not swallow the next sentence's physical action.
     r"(?P<target>(?:[\w-]+\s+){0,3}(?:button|control|menu item|option|link|icon)\b"
@@ -277,13 +281,21 @@ _UI_COMMAND = re.compile(
     r"""(?P<quoted>"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?"""
     # Steps belong to the unquoted label even when an ordinary phrase
     # starts after them ("Click First save your breath", "Press Next turn").
-    rf"(?:{_STEP_WORD},?[ \t]+){{0,3}}(?:{_LABEL_CLAUSE}[ \t]+)?$",
+    rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?$",
     re.I,
 )
+# An article can introduce an arbitrary description, even a participle
+# ("a satisfying click"). Require a grammatical role for the noun: either
+# a physical circumstance or the subject of the following predicate.
+_IMPERATIVE_DO = re.compile(r"^do(?:n['’]t)?\b", re.I)
+_GESTURE_BOUNDARY = (
+    rf"(?:{_NOUN_BOUNDARY}|{_LABEL_AUXILIARY}|prompt|warning|menu|screen|panel|dialog|button|control"
+    r"|link|icon|instructions?|read|reads|said|says?|players?|users?)"
+)
 _GESTURE_NOUN = _before(
-    r"(?:a|an|the|one|another|each|every|its|my|your|his|her|their|our)"
-    r"(?:[ \t]+(?:soft|faint|quiet|sharp|loud|single|last|final|quick|light|slight|small"
-    r"|gentle|firm|hard|deliberate|metallic|audible)){0,2}"
+    r"(?:(?P<adjunct>with|after|before|at|by|following|upon|without|from|heard|felt)[ \t]+)?"
+    rf"(?:{_TURN_DETERMINER}|one|its|[a-z-]+['’]s)"
+    rf"(?:,?[ \t]+(?:and[ \t]+)?(?:all[ \t]+but|(?!{_GESTURE_BOUNDARY}\b)[a-z][a-z-]*(?:['’]s)?))*"
 )
 _LABEL = re.compile(
     r"""^(?:-based\b|["'”’]?\s+(?:#?\d|(?:button|menu|counter|limit|number|order|timer)\b))""",
@@ -329,14 +341,21 @@ _GAME_ACTION = re.compile(
 )
 
 
-def _is_ui_command(before: str) -> bool:
-    if not (command := _UI_COMMAND.search(before)):
+def _is_ui_command(before: str, end: int | None = None) -> bool:
+    if not (command := _UI_COMMAND.search(before, 0, end if end is not None else len(before))):
         return False
-    # "One push can save a life" describes a physical action. A named
-    # control or a quoted label still takes priority over the article.
-    if command.group("target") or command.group("quoted"):
+    # A local check can stop before "she could" in "with a click she could
+    # turn it left". Keep the clause when classifying the same gesture.
+    if end is not None and command["gesture"]:
+        command = _UI_COMMAND.match(before, command.start()) or command
+    # An explicit label or a direct imperative still controls the verb.
+    if not command["gesture"] or not (clause := command["clause"]):
         return True
-    return not (command.group("gesture") and _GESTURE_NOUN.search(before[:command.start()]))
+    if _IMPERATIVE_DO.match(clause) or any(command[key] for key in ("on", "target", "quoted", "step")):
+        return True
+    noun = _GESTURE_NOUN.search(before[:command.start()])
+    # "With a tiny click she could ..." and "One push can ...".
+    return not (noun and (noun["adjunct"] or command["predicate"]))
 
 
 def _game_action_in_sentence(before: str, after: str) -> bool:
@@ -358,10 +377,9 @@ def _directed_turn(before: str, after: str, directed: re.Match[str]) -> bool:
             return False
         if not cue or _SPENT_TURN.search(before):
             return False
-    if not cue and (label := _BEND_REFERENCE.search(before)) and _is_ui_command(before[:label.start()]):
+    if not cue and (label := _BEND_REFERENCE.search(before)) and _is_ui_command(before, label.start()):
         return False
-    lead = before[:cue.start()] if cue else before
-    return not (_is_ui_command(lead) or _game_action_in_sentence(before, after))
+    return not (_is_ui_command(before, cue.start() if cue else None) or _game_action_in_sentence(before, after))
 
 
 def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
@@ -378,7 +396,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "save" and _RESCUE.match(after):
         return True
     if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
-        return not _is_ui_command(before[:obj.start()])
+        return not _is_ui_command(before, obj.start())
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -401,15 +419,15 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return bool(
                 command.group("maneuver")
                 and _NAVIGATION.match(after)
-                and not _is_ui_command(before[:command.start()])
+                and not _is_ui_command(before, command.start())
                 and not _game_action_in_sentence(before, after)
             )
         # Resolve independently identified movement before inspecting
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
-            return not _is_ui_command(before[:fraction.start()])
+            return not _is_ui_command(before, fraction.start())
         if motion := _ROUNDING_BEND.search(before):
-            return not _is_ui_command(before[:motion.start()]) and not _game_action_in_sentence(before, after)
+            return not _is_ui_command(before, motion.start()) and not _game_action_in_sentence(before, after)
         if directed := _DIRECTED_OBJECT.match(after):
             return _directed_turn(before, after, directed)
         route = _ROUTE_COMPLEMENT.match(after)
@@ -420,12 +438,12 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 and not cost.group("portion")
                 and not _POSSESSIVE_TURN.search(before)
                 and (_BEND_PURPOSE.match(purpose) or (route.group("road") and _PASS_VEHICLE.match(purpose)))
-                and not _is_ui_command(before[:cost.start()])
+                and not _is_ui_command(before, cost.start())
                 and not _game_action_in_sentence(before, after)
             )
         if route and (verb := _LEFT[word].search(before)):
             # In "watched her turn in the road", her is the object of watched.
-            return not _is_ui_command(before[:verb.start()]) and not _game_action_in_sentence(before, after)
+            return not _is_ui_command(before, verb.start()) and not _game_action_in_sentence(before, after)
         if handoff := _HANDOFF.search(before):
             if _game_action_in_sentence(before, after):
                 return False
@@ -443,7 +461,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 (_ROUTE.search(before) or _ROUTE.search(after))
                 and not _SPENT_TURN.search(before)
                 and not _game_action_in_sentence(before, after)
-                and not _is_ui_command(before[:position.start()])
+                and not _is_ui_command(before, position.start())
                 and not _TURN_COMMAND.search(before[:position.start()])
             )
         if route:
@@ -456,16 +474,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 motion = _APPROACH_BEND.search(lead)
                 if not motion and route.group("road"):
                     motion = _ROAD_MANEUVER.search(lead)
-                return bool(motion and not _is_ui_command(lead[:motion.start()]))
+                return bool(motion and not _is_ui_command(before, motion.start()))
             bend = _BEND_REFERENCE.search(before)
-            return not (bend and _is_ui_command(before[:bend.start()]))
+            return not (bend and _is_ui_command(before, bend.start()))
     if word == "option":
         prefix = None
         if re.match(r" (?:but|except) to\b", after, re.I):
             prefix = _NO_OPTION.search(before)
         elif re.match(r" (?:was|is) to\b", after, re.I):
             prefix = _ONLY_OPTION.search(before)
-        return bool(prefix and not _is_ui_command(before[:prefix.start()]))
+        return bool(prefix and not _is_ui_command(before, prefix.start()))
     if word in _LEFT and (phrase := _LEFT[word].search(before)):
-        return not _is_ui_command(before[:phrase.start()])
+        return not _is_ui_command(before, phrase.start())
     return word in _RIGHT and bool(_RIGHT[word].match(after))
