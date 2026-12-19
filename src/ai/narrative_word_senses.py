@@ -70,6 +70,12 @@ _LABEL = re.compile(
     r"""^(?:-based\b|["'”’]?\s+(?:#?\d|(?:button|menu|counter|limit|number|order|timer)\b))""",
     re.I,
 )
+# Units can follow an ordinary noun or action. This only rules out a
+# numbered label. The word still needs independent evidence of its sense.
+_QUANTITY = _after(
+    r"\d+(?:[.,]\d+)?[ \t]+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?"
+    r"|secs?|mins?|hrs?|times?|feet|meters?|metres?|miles?|degrees?)"
+)
 _TURN_END = _after(r"(?:has |had )?ended|(?:is|was) (?:over|skipped)|begins?|expires?")
 _TURN_COMMAND = _before(r"skip|pass|lose|end|finish|restart|reset")
 _TURN_NUMBER = _after(r"one|two|three|four|five|six|seven|eight|nine|ten")
@@ -93,7 +99,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     word = occurrence.group(1).lower()
     start, end = occurrence.span(1)
     before, after = text[max(0, start - 96):start], text[end:end + 96]
-    if _UI_COMMAND.search(before) or _LABEL.match(after):
+    if _UI_COMMAND.search(before) or (_LABEL.match(after) and not _QUANTITY.match(after)):
         return False
 
     if word == "turn" and (
