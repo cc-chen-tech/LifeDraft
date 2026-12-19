@@ -187,8 +187,9 @@ _HELD_LEVEL = _before(
 )
 _CARRIED_LEVEL = _before(
     rf"{_CARRY_TOOL}[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
+    rf"|(?:saw|see|seen|found|find)[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
 )
-_LEVEL_BUBBLE = _before(rf"(?:the[ \t]+)?bubble[ \t]+(?:in|inside)[ \t]+{_TOOL_OWNER}")
+_LEVEL_BUBBLE = _before(rf"(?:the[ \t]+)?bubble[ \t]+(?:in|inside|on)[ \t]+{_TOOL_OWNER}")
 _TOOL_LIST = _after(
     r"and[ \t]+(?:a|the|two|some)[ \t]+"
     r"(?:notebooks?|rulers?|pencils?|tape[ \t]+measures?|measuring[ \t]+tape|hammers?|chisels?)"
@@ -217,6 +218,37 @@ _LEVEL_BOUNDARY = (
 _LEVEL_PROGRESS = _before(
     r"(?:(?:earn|gain|unlock)(?:ed|s|ing)?|reach(?:ed|es|ing)?|complet(?:e[sd]?|ing))"
     rf"(?:[ \t]+(?!{_LEVEL_BOUNDARY}\b)[a-z-]+(?:['’]s)?){{0,4}}"
+)
+# "Set the level" can also mean selecting difficulty. A work surface
+# identifies placement, while a definite reference without one needs a
+# recent identifiable tool and a handling or measurement predicate.
+_PLACE_TOOL = _before(
+    rf"(?:set(?:s|ting)?|plac(?:e[ds]?|ing)|rest(?:s|ed|ing)?|put(?:s|ting)?|lay(?:s|ing)?|laid)"
+    rf"[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
+)
+_WORK_SURFACE = _after(
+    r"(?:down[ \t]+)?(?:on(?:to)?|along|across|against|over|under|beside|atop)"
+    r"[ \t]+(?:the|a|an|its|his|her)[ \t]+(?:(?:iron|steel|wooden|stone|brass|old)[ \t]+)?"
+    r"(?:rail(?:ing)?|sill|windowsill|beam|table|(?:work)?bench|ledge|frame|doorframe|floor|board|wall|shelf|tripod)"
+)
+_LEVEL_ACTION = _after(
+    r"(?:the|a|his|her|their)[ \t]+(?:(?:tripod|camera)[ \t]+)?"
+    r"(?:camera|tripod|head|platform|table|beam|floor|frame|shelf|ground)"
+)
+_INSTRUMENT = re.compile(
+    rf"\b(?:(?:spirit|laser|bubble|borrowed|{_LEVEL_MATERIAL}|(?:builder|carpenter|surveyor)['’]s)"
+    rf"[ \t]+level|{_HOLD_TOOL}[ \t]+{_TOOL_OWNER}[ \t]+level)\b", re.I,
+)
+_HANDLE_INSTRUMENT = _before(
+    rf"(?:(?:lower|lift|check)(?:s|ed|ing)?|rais(?:e[ds]?|ing)|mov(?:e[sd]?|ing)|reads?|carried"
+    rf"|(?:start(?:s|ed|ing)?|begin(?:s|ning)?|began)[ \t]+with)[ \t]+(?:the|{_POSSESSIVE})"
+)
+_HANDLED = re.compile(
+    rf"^{_OBJECT_BOUNDARY}|^[ \t]+(?:and|before|after|while|as|until|towards?|back|gently|carefully)\b", re.I,
+)
+_READING = _after(
+    rf"(?:tells?|told)[ \t]+(?:me|us|him|her|them|you){_OBJECT_BOUNDARY}"
+    r"|(?:show(?:s|ed|ing)?|indicat(?:es?|ed|ing)|reads?)[ \t]+(?:a[ \t]+(?:slight[ \t]+)?(?:tilt|slope)|zero)"
 )
 # Recognize the physical subject together with its predicate, so that
 # an unquoted label cannot hide a command behind "is supposed to".
@@ -275,8 +307,16 @@ _DIALOGUE_TAG = re.compile(
 _STEPS = re.compile(r"\b(?:stairs?|stairwell|staircase|stairway|treads?|steps?)\b", re.I)
 _AT_STAIRS = _after(r"(?:on|in|by|at)[ \t]+the[ \t]+(?:stairs?|staircase|stairway|stairwell)")
 _TABLETOP = re.compile(r"\b(?:chess|pawns?|tokens?|cards?|games?|boards?|roll(?:ed|ing|s)?)\b", re.I)
+# A speech tag can separate two parts of a single utterance. Keep both
+# quote pairs and a single speaker, not arbitrary intervening dialogue.
+_HANDOFF_BRIDGE = (
+    r"""[,.](?P<close>["'”’])[ \t]+"""
+    r"(?:she|he|they|I|the[ \t]+(?:(?:old|young)[ \t]+)?(?:woman|man|worker|girl|boy|guard|keeper)"
+    r"|(?-i:[A-Z][a-z]+))[ \t]+(?:said|whispered|murmured|asked|called|muttered)"
+    r"""[,.][ \t]+(?P<reopen>["'“‘])"""
+)
 _HANDOFF_REASON = re.compile(
-    r"^[ \t]*,[ \t]+(?:since|because)[ \t]+"
+    rf"^(?:[ \t]*,[ \t]+|{_HANDOFF_BRIDGE})(?:since|because)[ \t]+"
     r"(?:it(?:['’]s|[ \t]+is)|(?:you|I|we|they)[ \t]+(?:have|hold)|(?:he|she)[ \t]+(?:has|holds))"
     rf"[ \t]+(?:{_POSSESSIVE}|the)[ \t]+"
     rf"(?:{_ROTATING_PART}|rope|torch|lantern|map|compass|hammer)"
@@ -296,6 +336,29 @@ _RESCUE = _after(
     rf"|{_POSSESSIVE}[ \t]+(?:breath|strength|voices?){_OBJECT_BOUNDARY}"
 )
 # "Save it" remains ambiguous without both a cost and a complete object.
+# A person and a cost or injury are two objects ("save her a trip").
+# A bare pronoun or a following save destination is not evidence.
+_SPARED = _after(
+    r"(?:me|us|you|them|him|her)[ \t]+(?:"
+    r"(?:a|another)[ \t]+(?:(?:broken|bruised|cracked|fractured)[ \t]+(?:rib|arm|leg|wrist|ankle|bone)"
+    r"|(?:long[ \t]+)?(?:walk|trip|journey|climb|drive)|lot[ \t]+of[ \t]+(?:time|work|trouble))"
+    rf"|(?:the[ \t]+)?(?:trouble|effort)|(?:some[ \t]+)?(?:time|money|work))"
+    rf"(?:{_OBJECT_BOUNDARY}|(?=[ \t]+(?:of|to|from|back|home|and[ \t]+money)\b))"
+)
+_RESCUE_ATTEMPT = _before(
+    r"(?:try(?:ing)?|tried|tries|fight(?:s|ing)?|fought|struggl(?:e[sd]?|ing))[ \t]+to"
+)
+# "Trying to save it" can refer back to a building. Do not look
+# through a later object ("the file", "my sketch", "another map").
+_OBJECT_START = re.compile(
+    rf"\b(?:a|an|the|this|that|another|some|its|{_POSSESSIVE})[ \t]+[a-z]", re.I,
+)
+_ENDANGERED = re.compile(rf"{_STRUCTURE}\b", re.I)
+_STORAGE = re.compile(
+    r"\b(?:files?|slots?|game|progress|document|software|menu|profile|data|settings|screen|checkpoint|disk|"
+    r"quick[- ]?save|backup|app|photos?|images?|drafts?|recordings?)\b", re.I,
+)
+
 _PRESERVATION_COST = _before(
     r"(?:(?:(?:it(?:['’]s|[ \t]+(?:is|was))|(?:is|was)[ \t]+it)[ \t]+)?"
     r"(?:well[ \t]+)?worth[ \t]+the[ \t]+(?:money|effort|trouble|expense|risk)"
@@ -606,6 +669,9 @@ _DISPLAY_PART = (
     r"(?:screen|monitor|touchscreen|display|keyboard|toolbar|menu|dialog|pop-?up"
     r"|window|settings|app|interface|page|sidebar)"
 )
+_PLAY_OR_DISPLAY = re.compile(
+    rf"\b(?:{_INTERFACE_NAME}|{_CONTROL_NOUN}|system|match(?:es)?|stages?|rewards?|levels?|turns?)\b", re.I,
+)
 _DISPLAY_MODIFIER = re.compile(rf"\b(?:on-?screen|virtual|{_DISPLAY_PART})\b", re.I)
 _DISPLAY_LOCATION = re.compile(
     # The control may be in a named region of the display. Do not
@@ -903,6 +969,31 @@ _MOVE_AFTER_TURN = re.compile(
 )
 _TABLETOP_ACTION = re.compile(rf"\b{_TABLETOP_MOVE}\b", re.I)
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
+# Require a governing action for pronouns. "On her turn it ..." and
+# "during the next turn its ..." introduce clauses, not moving objects.
+_ROTATE_IT = _after(r"(?:it|them)[ \t]+(?:again|slowly|carefully|gently|before|until|while|once|twice|further)")
+_INTENDED_MOTION = _before(
+    r"(?:(?:want|need)(?:s|ed|ing)?|tr(?:y|ied|ies|ying)|intend(?:s|ed|ing)?|meant)[ \t]+to"
+)
+_STEER = _after(
+    r"(?:its|her|his|their)[ \t]+(?:nose|bow|stern|head|face|wheels?)"
+    r"[ \t]+(?:towards?|away|back|around|into|to|from|north|south|west|east)"
+)
+_OBSERVED_ROTATION = _before(
+    r"(?:watch(?:es|ed|ing)?|saw|seen?|hear|heard|feel|felt)[ \t]+(?:this|that|the)[ \t]+"
+    r"(?:(?:old|new|brass|heavy|rusty|iron)[ \t]+)?(?:thing|machine|mechanism|device|engine|motor|ring)"
+)
+_TRIGGERED_MOTION = _before(
+    r"(?:a|the|her|his|their)[ \t]+(?:(?:sudden|loud|soft|faint|sharp)[ \t]+)?"
+    r"(?:sound|noise|knock|footsteps|voice|shout|whisper|cry|crash|scream)"
+    r"(?:[ \t]+(?:from|at|on|behind|in|outside|inside)(?:[ \t]+the)?[ \t]+[a-z-]+)?"
+    r"[ \t]+(?:made|makes?)[ \t]+(?:him|her|us|them|me|you)"
+)
+_TOWARD = _after(r"towards?|around|back|away|to[ \t]+(?:see|look|face)")
+_ON_ROUTE = _before(
+    r"(?:went|go(?:es|ing)?|start(?:s|ed|ing)?|walk(?:s|ed|ing)?|came|come|ran|run|climb(?:s|ed|ing)?)"
+    r"(?:[ \t]+back)?[ \t]+(?:up|down|around)[ \t]+the"
+)
 # A later reference can omit "of the stairs" or "of the crank".
 # Require a matching movement, not just scenery somewhere in the story.
 _APPROACH_TURN = _before(
@@ -1261,6 +1352,14 @@ def _tabletop_turn(before: str, after: str, position: re.Match[str]) -> bool:
     return bool(games and not _ROUTE.search(lead, games[-1].end()))
 
 
+def _rescuing_structure(context: str) -> bool:
+    objects = list(_OBJECT_START.finditer(context))
+    if not objects:
+        return False
+    last = objects[-1].start()
+    return bool(_ENDANGERED.match(context, last) and not _STORAGE.search(context, last))
+
+
 def _earlier_motion(
     text: str, start: int, before: str, after: str, position: Optional[re.Match[str]],
 ) -> bool:
@@ -1316,6 +1415,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
 
+    if word == "save" and _SPARED.match(after):
+        return not _game_action_in_sentence(before, after)
+    if word == "save" and _PRESERVED_OBJECT.match(after) and (effort := _RESCUE_ATTEMPT.search(before)):
+        return bool(
+            _rescuing_structure(context)
+            and not command_at(effort.start()) and not _game_action_in_sentence(before, after)
+        )
     if word == "save" and _RESCUE.match(after):
         return True
     if word == "save" and _PRESERVED_OBJECT.match(after) and (cost := _PRESERVATION_COST.search(before)):
@@ -1340,8 +1446,22 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             tool = _CARRIED_LEVEL.search(before)
         if not tool and _SUPPLIES.match(after):
             tool = _MATERIAL_LEVEL.search(before)
+        if not tool and _WORK_SURFACE.match(after):
+            tool = _PLACE_TOOL.search(before)
+        if not tool and not _bubble_game(before, after):
+            handle = _HANDLE_INSTRUMENT.search(before) if _HANDLED.match(after) else None
+            if not handle and _READING.match(after):
+                handle = _LEVEL_DESCRIPTION.search(before)
+            if handle and _INSTRUMENT.search(text, max(0, start - 1024), end + 128):
+                tool = handle
         if tool:
             return not (command_at(tool.start(), allow_modifiers=True) or _LEVEL_PROGRESS.search(before))
+        if _LEVEL_ACTION.match(after):
+            action = _DIRECTED_VERB.search(before)
+            if action or _INSTRUCTION_START.search(before):
+                return not (
+                    command_at(action.start() if action else None) or _game_action_in_sentence(before, after)
+                )
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -1387,6 +1507,20 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not command_at(fraction.start())
         if _ROTATION_ANSWER.match(after) and _INSTRUCTION_START.search(before):
             return True
+        if not cost and not _game_action_in_sentence(before, after):
+            motion = None
+            if _ROTATE_IT.match(after):
+                motion = _INTENDED_MOTION.search(before)
+            elif _STEER.match(after):
+                motion = _ACTION_OPERATOR.search(before) or _DIRECTED_VERB.search(before)
+            elif re.match(_OBJECT_BOUNDARY, after) or _TOWARD.match(after):
+                motion = _OBSERVED_ROTATION.search(before) or _TRIGGERED_MOTION.search(before)
+            if motion:
+                return not command_at(motion.start())
+            if climb := _ON_ROUTE.search(before):
+                left, right = _sentence_sides(before, after)
+                if _ROUTE.search(left) or _ROUTE.search(right):
+                    return not command_at(climb.start())
         expression = _TURN_EXPRESSION.search(before)
         if not expression and (after.startswith("?") or _ROTATION_PREDICATE.match(after)):
             expression = _ROTATION_QUESTION.search(before)
@@ -1458,10 +1592,18 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 return False
             # Quotation marks alone neither permit nor reject a turn.
             # "Your turn to speak" has its own independent complement.
-            if reason := _HANDOFF_REASON.match(after):
+            if reason := _HANDOFF_REASON.match(text[end:end + 192]):
+                opening = handoff[1]
+                closing = _DIALOGUE_QUOTES[opening]
+                if reason["close"] and (reason["close"] != closing or reason["reopen"] != opening):
+                    return False
+                rest = text[end + reason.end():end + reason.end() + 96]
                 return bool(
-                    reason.group()[-1] == _DIALOGUE_QUOTES[handoff.group(1)]
-                    and not _HANDOFF_GAME.search(reason.group())
+                    reason[0][-1] == closing
+                    and not _HANDOFF_GAME.search(reason[0])
+                    and not _TABLETOP.search(reason[0])
+                    and not _PLAY_OR_DISPLAY.search(reason[0])
+                    and not _GAME_ACTION.match(rest.lstrip())
                 )
         position = _ROUTE_POSITION.search(before)
         motion = _APPROACH_TURN.search(before)

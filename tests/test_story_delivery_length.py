@@ -1062,9 +1062,16 @@ def test_another_bend_on_the_stairway_keeps_the_first_daily_story_and_its_choice
     assert event.delivery_notice is None and len(event.options) == 3
 
 
-def test_quoted_key_handoff_survives_three_cuts_and_the_last_length_repair():
+@pytest.mark.parametrize(
+    "length,revised_handoff",
+    [
+        (350, '"Your turn, since it\'s your key that got us this far."'),
+        (250, '"Your turn," the woman said. "Since it\'s your key that got us this far."'),
+    ],
+)
+def test_quoted_key_handoff_survives_three_cuts_and_the_last_length_repair(length, revised_handoff):
     handoff = '"Your turn, since it\'s your key that got us this far."'
-    final = "Rain fell. " * 350 + "The woman stepped back. " + handoff + " Mara knelt down."
+    final = "Rain fell. " * length + "The woman stepped back. " + revised_handoff + " Mara knelt down."
     chunks = []
     with provider(
         ("Rain fell. " * 100, "length"),
@@ -1235,3 +1242,24 @@ def test_custom_choice_keeps_the_first_physical_action_and_effects(language, tex
         )
     assert result["story_continuation"] == text
     assert result["effects"] == effects and len(requests) == 1
+
+
+@pytest.mark.parametrize("control", ["", " Click End Turn.", " Press Save.", " Choose Level."])
+def test_instrument_references_reach_the_option_prompt_without_a_rewrite(control):
+    story = (
+        "Mara reached for a spirit level. "
+        + "The harbor was quiet. " * 36
+        + "Mara lowered the level and looked out. She watched the tug turn its nose toward the sea. "
+        + "A gull called. " * 125
+        + '"It might save you a broken rib," she said.'
+    )
+    replies = [(story + control, "stop")] if control else []
+    replies.extend([(story, "stop"), (json.dumps(_OPTIONS), "stop")])
+    chunks = []
+    with provider(*replies) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert chunks == [story] == [event.event_description]
+    assert len(requests) == (3 if control else 2)
+    prompt = requests[-1][0]["messages"][-1]["content"]
+    assert story in prompt and (not control or control not in prompt)
+    assert len(event.options) == 3 and event.delivery_notice is None
