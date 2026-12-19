@@ -109,6 +109,25 @@ def test_daily_english_landing_no_longer_triggers_a_second_draft():
     assert len(requests) == 2 and chunks == [story.strip()]
 
 
+@pytest.mark.parametrize("add_command", [False, True])
+def test_ordinary_phrases_reach_the_daily_choices_without_a_spurious_retry(add_command):
+    story = (
+        "They waited for the tide to turn. "
+        + "Mara studied the harbor. " * 140
+        + "The power system failed. She had to turn off the engine."
+    )
+    replies = [(story + " End your turn.", "stop")] if add_command else []
+    replies.extend([(story, "stop"), (json.dumps(_OPTIONS), "stop")])
+    chunks = []
+    with provider(*replies) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert chunks == [event.event_description] == [story]
+    assert len(requests) == (3 if add_command else 2)
+    prompt = requests[-1][0]["messages"][-1]["content"]
+    assert story in prompt and "End your turn." not in prompt
+    assert event.delivery_notice is None and len(event.options) == 3
+
+
 def test_double_cut_and_length_repair_share_the_same_prose_budget():
     chunks = []
     exact = "Rain fell. " * 300 + "She stopped."
