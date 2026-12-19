@@ -1729,3 +1729,51 @@ def test_explicit_interface_location_wins_over_a_possible_hardware_interpretatio
 def test_a_physical_button_can_be_near_a_screen_or_on_a_machine(part):
     scene = f"She watched him press {part} and turn the key."
     assert quick_validate_story(scene, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "modifier",
+    ["gently", "twice", "once", "three times", "again", "once more", "very carefully", "twice quickly"],
+)
+def test_hardware_location_follows_the_last_modifier(modifier):
+    validator = QuickValidator()
+    for location in ("on the screen", "on the display", "in the menu", "on the touch screen", "on her phone screen"):
+        for part in ("button", "control panel"):
+            text = f"She watched him press the {part} {modifier} {location} to turn on the pump."
+            assert not quick_validate_story(text, language="en").passed, text
+            assert len(validator._check_forbidden_words(text, "en")) == 1
+    for location in ("on the pump", "on the machine", "by the screen", "beside the monitor"):
+        text = f"She watched him press the button {modifier} {location} and turn the key."
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "while Mara tries", "while Mara tried", "while Mara is trying", "while Mara has tried",
+        "while the two guards try", "while guards try", "while the others go", "while the porter goes",
+        "as her father rushes", "as Dr. Chen runs", "before the children decide", "when the guard stops",
+        "while they try", "while the other workers are trying", "but Mara stays behind",
+        "and the guard runs", "but his brother stays behind", "then Mr. Hill comes over",
+    ],
+)
+def test_a_second_actor_is_independent_in_present_and_past_tense(clause):
+    validator = QuickValidator()
+    for action in ("save the child", "turn on the pump", "keep the tray level"):
+        text = f"She watches him click the icon {clause} to {action}."
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
+        assert len(validator._check_forbidden_words("Select the button marked " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "and try", "and then try", "while trying", "and immediately try", "and open the door",
+        "and hold down the mouse", "and choose the tool", "before trying", "after deciding",
+    ],
+)
+def test_a_linked_action_is_not_a_new_subject(clause):
+    text = f"She watches him click the icon {clause} to save the child."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1

@@ -357,9 +357,9 @@ _REQUEST_VERB = r"(?:(?:ask|remind|instruct|order|help|prompt|direct|request)(?:
 _SWITCH_REQUEST = _before(rf"{_SUBJECT_MODAL}{_REQUEST_VERB}[ \t]+{_ACTOR}[ \t]+to{_ACTION_ADVERBS}")
 # In "they each turn off the light", "each" distributes the action
 # over a subject. After "on" or "during" it modifies the turn instead.
+_PLURAL_ACTOR = rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?:[a-z-]+s|men|women|children|people)"
 _SWITCH_SUBJECT = _before(
-    rf"(?:we|they|you|us|them|(?:the|both|{_CARDINAL}|{_POSSESSIVE})[ \t]+"
-    rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?:[a-z-]+s|men|women|children|people))"
+    rf"(?:we|they|you|us|them|(?:the|both|{_CARDINAL}|{_POSSESSIVE})[ \t]+{_PLURAL_ACTOR})"
     rf"(?:[ \t]+{_MODAL})?[ \t]+(?:each|only|first|next)"
 )
 _TURN_NOUN_END = _before(rf"{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
@@ -548,7 +548,7 @@ _HARDWARE_MODIFIER = (
     r"(?:[ \t]+(?:more|in[ \t]+succession))?)"
 )
 _HARDWARE_LINK = re.compile(
-    rf"(?:{_HARDWARE_MODIFIER}(?:[ \t]+|(?=,))){{0,2}}"
+    rf"(?P<modifiers>(?:{_HARDWARE_MODIFIER}(?:[ \t]+|(?=,))){{0,2}})"
     r"(?:,|(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with|of"
     r"|under|above|below|beneath|behind"
     r"|(?:attached|connected|mounted)[ \t]+(?:to|on))\b)",
@@ -569,7 +569,10 @@ _DISPLAY_LOCATION = re.compile(
 # the icon while she tried to save ...", the rescue has its own subject.
 _NEW_SUBJECT = re.compile(
     r"\b(?:while|after|before|as|when|whereas|although|but|then|and|yet)[ \t]+"
-    rf"(?:{_SUBJECT_PRONOUN}\b|{_ACTOR}[ \t]+(?:{_MODAL}|[a-z-]+ed|went|had|was|were|did)\b)", re.I
+    # A singular actor can take "tries" or "tried". A plural one
+    # can take the bare verb. "And try to ..." has no new subject.
+    rf"(?:{_SUBJECT_PRONOUN}|{_ACTOR}[ \t]+(?:{_MODAL}|[a-z-]+(?:ed|s)|went|had|was|were|did)"
+    rf"|(?:{_TURN_DETERMINER}[ \t]+)?{_PLURAL_ACTOR}[ \t]+{_ACTOR_WORD})\b", re.I
 )
 # A mechanical action can give rise to another ("press the switch to
 # turn on the lamp"). This is different from an explicit label or icon.
@@ -771,18 +774,19 @@ def _describes_hardware(command: re.Match[str]) -> bool:
     if not command["target"] or command["quoted"] or _DISPLAY_MODIFIER.search(command["target"]):
         return False
     obj = _BARE_HARDWARE.match(command.string, command.start("target"))
-    return bool(
-        obj and obj.end() >= command.end("target") and _HARDWARE_LINK.match(command.string, obj.end())
-        and not _DISPLAY_LOCATION.match(command.string, obj.end())
-    )
+    if not obj or obj.end() < command.end("target"):
+        return False
+    link = _HARDWARE_LINK.match(command.string, obj.end())
+    return bool(link and not _DISPLAY_LOCATION.match(command.string, link.end("modifiers")))
 
 
 def _separate_action(command: re.Match[str]) -> bool:
     """A new subject can end a narrated gesture, but cannot end an explicit label."""
     return bool(
-        command["target"] and not (command["caption"] or command["step"] or command["quoted"])
+        command["target"] and not (command["caption"] or command["quoted"])
         and not command["target"].rstrip().endswith((":", "："))
-        and _NEW_SUBJECT.search(command.string, command.end())
+        # "Then" can introduce the new subject or a step in a label.
+        and _NEW_SUBJECT.search(command.string, command.end("target"))
     )
 
 
