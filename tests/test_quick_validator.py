@@ -554,6 +554,11 @@ class TestQuickValidateStory:
         "He stopped to turn over the note.",
         "It was her last chance to turn the key.",
         "Turn the key clockwise.",
+        "Push the lever to turn the wheel.",
+        "Press the handle to turn the lock.",
+        "Tap the gear to turn the wheel.",
+        "Touch the dial to turn it.",
+        "Hit the bolt to turn it.",
         "She found a half-turn of the crank enough.",
         "She had to finish the turn to starboard before the rocks.",
         "She had to finish the turn around the bend before stopping.",
@@ -616,3 +621,33 @@ def test_rotation_and_location_do_not_excuse_explicit_turn_controls(text):
         f.code == "FORBIDDEN_META_WORD"
         for f in quick_validate_story(text, language="en").hard_findings
     )
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Click the button labeled 'Finish the turn to starboard'.",
+        "Tap the button marked 'Finish the turn around the bend' to continue.",
+        "Click on the button labelled “Finish the turn to the left”.",
+        "Press the blue button that reads 'Finish the turn to port'.",
+        "Select the menu item named 'Finish the turn to starboard'.",
+        "Tap the button that says 'Turn it counterclockwise'.",
+        "Tap on the option marked “Turn the key”.",
+        "Click the control with the label 'Turn the crank'.",
+        "Choose the button labeled: 'Turn it over'.",
+        "Click the button labeled 'Go: Finish the turn to port'.",
+        "Click the button labelled ‘Press here to turn the key’.",
+        "Push the button marked 'Restart the engine'.",
+        "Choose the button with the text “Save the child”.",
+        "Click on the button reading “Emergency system”.",
+    ],
+)
+def test_described_controls_cannot_be_mistaken_for_natural_language(label):
+    assert "FORBIDDEN_META_WORD" in {
+        f.code for f in quick_validate_story(label, language="en").hard_findings
+    }
+
+
+def test_an_unrelated_control_does_not_change_the_next_sentence():
+    prose = "She pressed the button marked 'Start'. She had to finish the turn to starboard."
+    assert quick_validate_story(prose, language="en").passed

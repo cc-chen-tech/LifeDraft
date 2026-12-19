@@ -74,9 +74,9 @@ _RESUME_DOCUMENT = re.compile(
 )
 _ITALIC = re.compile(r"\*[^*]+\*|_[^_]+_")
 _SALUTATION = re.compile(r"""^(['"‘“])(?:to whoever|to whom|(?:my )?dear)\b""", re.I)
+_SIGN_OFF = r"(?:[—–-]|(?i:Yours(?: sincerely| truly)?|Sincerely|Regards|With love)\b[ ,]*)"
 _SIGNATURE = re.compile(
-    r"(?:[—–-]|Yours(?: sincerely)?[, ]|Sincerely[, ])\s*"
-    r"(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}"
+    _SIGN_OFF + r"\s*(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}[.!?…]?"
 )
 _CLOSING = {"‘": "’", "“": "”", "'": "'", '"': '"'}
 
@@ -112,7 +112,9 @@ def has_english_first_person_narration(text: str) -> bool:
             reading = False
             continue
         if reading and _ITALIC.fullmatch(line):
-            if _SIGNATURE.fullmatch(line[1:-1].strip()):
+            # A closing line ends attribution even if the name or title has
+            # unusual punctuation. Opening a multiline quote is stricter.
+            if re.match(_SIGN_OFF, line[1:-1].strip()):
                 reading = False
             continue
         narration = _EN_DIALOGUE.sub(" ", line)

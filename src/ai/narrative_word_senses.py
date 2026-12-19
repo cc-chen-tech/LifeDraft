@@ -32,7 +32,7 @@ _LEFT = {
         r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her|something)"
         # An object followed by an infinitive ("one lock to turn"), or a
         # moving part as the subject of a verb ("watch the dome turn").
-        rf"|{_ROTATING_PART}\s+to"
+        rf"|(?:(?:press|tap|push|hit|touch)\s+(?:the|a)\s+)?{_ROTATING_PART}\s+to"
         rf"|(?:see|saw|seen|watch(?:ed|ing)?|hear|heard|feel|felt|let)\s+"
         rf"(?:(?:the|a|an|his|her|its|their)\s+)?(?:[a-z-]+\s+){{0,2}}{_ROTATING_PART}"
         r"|(?:above|below|around|beyond|past)\s+the"
@@ -82,7 +82,15 @@ _RIGHT = {
     "quest": _after(r"for\s+(?:a\s+cure|the\s+truth|justice|knowledge|peace)"),
 }
 _UI_COMMAND = re.compile(
-    r"""\b(?:press|tap|click|select|choose)\s+(?:on\s+)?(?:(?:the|an?)\s+)?(?:["'“‘](?:the\s+)?)?$""",
+    r"\b(?:press|tap|click|select|choose|push|hit|touch|activate)\s+"
+    r"(?:on\s+)?(?:(?:the|an?)\s+)?"
+    # Labels may include a short introduction before the word being checked.
+    # A closed quote must not swallow the next sentence's physical action.
+    r"(?:(?:[\w-]+\s+){0,3}(?:button|control|menu item|option|link|icon)\b"
+    r"(?:\s+(?:labelled|labeled|marked|named|called|reading|saying|"
+    r"(?:that\s+)?(?:says|reads|shows)|with\s+(?:the\s+)?(?:text|label)))?"
+    r"\s*[:：]?\s*)?"
+    r"""(?:"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?$""",
     re.I,
 )
 _LABEL = re.compile(
