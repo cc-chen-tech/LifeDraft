@@ -43,6 +43,11 @@ class LocalizedLengthBand:
     absolute_max_chars: int
     unit: LengthUnit
 
+    @property
+    def revision_target(self) -> int:
+        """Leave extra headroom when the writer has already overrun the band."""
+        return self.target_min + (self.target_max - self.target_min) // 5
+
 
 @dataclass(frozen=True)
 class NarrativeBudget:
@@ -383,7 +388,10 @@ def format_length_requirement(budget: NarrativeBudget) -> str:
 def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = None) -> str:
     """Leave space for a natural ending without cutting off the model's output."""
     band = budget.length
-    aim = band.target_min + (band.target_max - band.target_min) // 3
+    aim = (
+        band.revision_target if measured is not None
+        else band.target_min + (band.target_max - band.target_min) // 3
+    )
     if budget.operation == GenerationOperation.REWRITE and measured is not None:
         if band.unit == "characters":
             return (
@@ -397,7 +405,7 @@ def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = No
     if band.unit == "characters":
         correction = (
             f"上一稿实测{measured}字。至少删减{measured - band.target_max}字。"
-            "删去次要细节和重复，保留人物、关键行动和结尾。"
+            "删去次要细节和重复，保留设定允许的人物、关键行动和结尾。"
             if measured is not None else ""
         )
         return (
@@ -407,7 +415,7 @@ def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = No
     correction = (
         f"The draft contains {measured} words. Cut at least {measured - band.target_max} words. "
         "Remove repetition and minor details, "
-        "preserving the cast, key actions and ending. "
+        "preserving only approved characters, key actions and the ending. "
         if measured is not None else ""
     )
     return (

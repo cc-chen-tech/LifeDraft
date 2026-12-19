@@ -259,3 +259,53 @@ def test_english_excerpts_can_resume_with_a_confirmed_ending_or_reading_cue(stor
 )
 def test_english_excerpt_requires_evidence_and_cannot_hide_a_narrator(story):
     assert any("first-person" in s for s in quick_validate_story(story, language="en").issues)
+
+
+_LETTER = "“致打开这扇门的人：\n\n我是当年的值班员。\n\n封台之前，我把星图留给你了。\n\n周明远”"
+
+
+@pytest.mark.parametrize("intro", ["林岚打开信封，信纸泛黄。", "她拆开了信封。", "她展开信纸，上面写道："])
+@pytest.mark.parametrize("separator", ["\n", "\n\n", "\r\n"])
+def test_chinese_signed_excerpt_is_not_first_person_narration(intro, separator):
+    letter = _LETTER.replace("\n\n", separator)
+    story = separator.join((intro, letter, "林岚合上信纸，推开门。"))
+    assert quick_validate_story(story, language="zh").passed
+    for contaminated in ("我迟到了。\n" + story, story + "\n我转过身。"):
+        result = quick_validate_story(contaminated, language="zh")
+        assert any("第一人称" in issue for issue in result.issues)
+
+
+@pytest.mark.parametrize(
+    "intro,letter",
+    [
+        ("林岚站在天文台前。", _LETTER),
+        ("林岚收起信纸。", _LETTER),
+        ("林岚打开信封，然后烧掉了信纸。", _LETTER),
+        ("她没有拆开信封。", _LETTER),
+        ("她拆开信封。\n窗外天亮了。", _LETTER),
+        ("她拆开信封。", _LETTER.replace("致打开这扇门的人：", "你好，")),
+        ("她拆开信封。", _LETTER.replace("周明远”", "")),
+        ("她拆开信封。", _LETTER.replace("周明远”", "我回家了”")),
+        ("她拆开信封。", _LETTER.replace("周明远”", "再见”")),
+        ("她拆开信封。", _LETTER.replace("周明远”", "回头见”")),
+        ("她拆开信封。", _LETTER.replace("周明远”", "周末再见”")),
+        ("她拆开信封。", _LETTER.replace("周明远”", "周明远写道。”")),
+        ("她拆开信封。", _LETTER.replace("周明远”", "周明远”她笑了。")),
+        ("她拆开信封。", _LETTER.replace("值班员。", "值班员。”\n我转过身。")),
+        ("她拆开信封。", _LETTER.replace("之前，", "之前，“")),
+        ("她拆开信封。", _LETTER.replace("周明远", ("离开了。\n" * 25) + "周明远")),
+        ("她拆开信封。", _LETTER.replace("我是", "“我是")),
+    ],
+)
+def test_ambiguous_multiline_quote_cannot_mask_first_person_narration(intro, letter):
+    result = quick_validate_story(intro + "\n" + letter, language="zh")
+    assert any("第一人称" in issue for issue in result.issues)
+
+
+def test_signed_letter_does_not_disable_other_story_checks():
+    story = "她展开信纸。\n" + _LETTER.replace("当年的值班员", "当年的值班员。玩家，周师傅拿来了钥匙。周师傅等在门口")
+    result = quick_validate_story(story, language="zh", available_people=["林岚"])
+    assert {"FORBIDDEN_META_WORD", "HIGH_CONFIDENCE_UNKNOWN_PERSON"} <= {
+        f.code for f in result.hard_findings
+    }
+    assert not any("第一人称" in issue for issue in result.issues)

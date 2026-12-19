@@ -1455,3 +1455,128 @@ async def test_oversized_local_opening_never_enters_the_replay_cache(monkeypatch
         assert all(kind not in {"story", "complete"} for kind, _ in result)
         assert (await opening_sse(gen, "en"))[0] == ("status", {"phase": "preparing"})
     assert not requests
+
+
+def test_short_story_continuation_leaves_headroom_before_its_hard_limit(smoke_text):
+    with provider(*[(reply, "stop") for reply in smoke_text]) as (gen, requests, _):
+        _run_text_checks(gen)
+    instruction = requests[1][0]["messages"][-1]["content"]
+    assert "12 words per sentence" in instruction and "at most 40 words" in instruction
+    assert instruction.endswith(smoke_text[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_second_opening_cut_requests_a_sentence_end_not_another_opening(opening_sse, language):
+    set_feature("unified_narrative_budgets", False)
+    if language == "en":
+        intro = "The clock started. " + "Rain. " * 77
+        middle = "Wind. " * 287 + "The key finally fit"
+        anchor, end = "The key finally fit", " the lock."
+        measured, goal, finish = "371 words", "220", "Finish the current sentence"
+        first_line = "The clock started."
+    else:
+        intro = "钟声响起。" + "雨" * 74 + "。"
+        middle = "风" * 284 + "。她终于打开了"
+        anchor, end = "她终于打开了", "门。"
+        measured, goal, finish = "371字", "220", "只收完当前句"
+        first_line = "钟声响起。"
+    expected = intro + middle + end
+    with provider((intro, "length"), (middle, "length"), (anchor + end, "stop")) as (
+        gen, requests, events,
+    ):
+        result = await opening_sse(gen, language)
+        replay = await opening_sse(gen, language)
+    assert result[-1] == replay[-1] == ("complete", {"full_story": expected})
+    assert "".join(s for k, s in result if k == "story") == expected
+    assert replay[0] == ("status", {"phase": "cached"})
+    assert len(events) == len(requests) == 3
+    for message in requests[1][0]["messages"]:
+        assert goal in message["content"] and "[MUST]" in message["content"]
+    for message in requests[2][0]["messages"]:
+        assert measured in message["content"] and finish in message["content"]
+        assert "then keep writing" not in message["content"]
+    context = requests[-1][0]["messages"][-1]["content"]
+    assert first_line in context and context.endswith(anchor)
+    system = requests[-1][0]["messages"][0]["content"]
+    assert first_line not in system
+    if language == "en":
+        assert "MUST start with an exact copy" in system and anchor not in system
+        assert "First copy this exact line, then finish that sentence." in context
+        assert "overlap" not in context
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_choice_near_ceiling_keeps_first_action_and_stops_at_current_sentence(language):
+    from src.game.story_service import StoryService
+
+    set_feature("unified_narrative_budgets", False)
+    if language == "en":
+        saved = "Mara unfolded the map. " + "Rain. " * 710 + "She found the missing"
+        anchor, suffix = "She found the missing", " star."
+        amount, action, stop = "718 words", "Mara unfolded the map.", "Finish the current sentence"
+    else:
+        saved = "林岚展开星图。" + "雨" * 705 + "她找到了星图"
+        anchor, suffix = "她找到了星图", "的碎片。"
+        amount, action, stop = "718字", "林岚展开星图。", "只收完当前句"
+    chunks = []
+    with provider((saved, "length"), (anchor + suffix, "stop")) as (gen, requests, _):
+        result = StoryService(gen, language=language).generate_story_continuation(
+            "A brass plate.", "Read the inscription.", {}, stream_callback=chunks.append
+        )
+    assert chunks == [result] == [saved + suffix]
+    assert len(requests) == 2
+    system, user = [m["content"] for m in requests[-1][0]["messages"]]
+    assert action in user and action not in system
+    assert user.endswith(anchor) and "then keep writing" not in user
+    for part in system, user:
+        assert "[MUST]" in part and amount in part and stop in part
+
+
+@pytest.mark.parametrize("kind", [NarrativeKind.OPENING, NarrativeKind.CONTINUATION])
+@pytest.mark.parametrize("changed", [False, True])
+def test_scene_recovery_keeps_verified_longer_overlap_without_leaking_text_to_system(kind, changed):
+    from src.ai.budgets import resolve_scene_budget
+    from src.game.character_creation import CharacterCreator
+    from src.game.story_service import StoryService
+
+    set_feature("unified_narrative_budgets", False)
+    passage = "A narrow shaft of light from the attic window crossed the floor as the first rays of the morning came"
+    echo = "of the morning came"
+    tail = " through the cracked panes."
+    first = "Mara opened the shutters. " + "Light. " * 500 + passage
+    replay = passage.replace("attic", "kitchen") if changed else passage
+    if kind == NarrativeKind.OPENING:
+        first = first.replace("Light. " * 500, "Light. " * 350)
+    replies = [(first, "length"), (replay + tail, "stop")]
+    if changed:
+        replies.append((echo + tail, "stop"))
+    chunks = []
+    with provider(*replies) as (gen, requests, _):
+        if kind == NarrativeKind.OPENING:
+            text = CharacterCreator(gen, language="en").generate_opening_story(
+                {}, "Mara", "The sky", stream_callback=chunks.append
+            )
+        else:
+            text = StoryService(gen, language="en").generate_story_continuation(
+                "The sky.", "Look inside.", {}, stream_callback=chunks.append
+            )
+    assert "".join(chunks) == text == first + tail
+    assert len(requests) == len(replies) <= resolve_scene_budget(kind, "expert", "en").prose_call_limit
+    system, user = (m["content"] for m in requests[1][0]["messages"])
+    assert "exact copy of the last line" in system and echo not in system
+    assert user.endswith(echo) and user.count(echo) == 1
+    assert "kitchen" not in str(requests[-1][0]["messages"])
+
+
+@pytest.mark.parametrize("kind", [NarrativeKind.OPENING, NarrativeKind.CONTINUATION])
+def test_no_echo_requested_at_whitespace_or_for_an_unrelated_json_field(kind):
+    from src.ai.budgets import resolve_scene_budget
+
+    for head, end in (("Mara opened the ", "door."), ('{"note":"Mara opened the ', 'door."}')):
+        tracker = GenerationCallTracker(resolve_scene_budget(kind, "expert", "en"))
+        tracker.consume("prose")
+        with provider((head, "length"), (end, "stop")) as (gen, requests, _):
+            text = gen.ai_client.call("Task", "Write", generation_tracker=tracker, language="en")
+        assert text == head + end and tracker.prose_calls == 2
+        assert "exact copy of the last line" not in requests[1][0]["messages"][0]["content"]

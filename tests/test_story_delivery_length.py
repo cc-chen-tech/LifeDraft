@@ -825,3 +825,156 @@ def test_regeneration_and_length_recovery_are_charged_to_the_same_five_calls(fit
     assert [e["continuation_index"] for e in events] == [0, 0, 0, 1, 0]
     assert len(requests) == 5
     assert "1517" in requests[4][0]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("foreign", ["沈老师", "周师傅"])
+@pytest.mark.parametrize("overlong", [True, False])
+def test_cast_repair_removes_unapproved_names_even_when_story_needs_compression(foreign, overlong):
+    scene = f"林岚去找{foreign}。{foreign}站在天文台门前，递给她一把旧钥匙。"
+    rejected = scene + "雨落在海面上。" * (280 if overlong else 140)
+    final = scene.replace(foreign, "管理员") + "雨落在海面上。" * 140
+    chunks = []
+    with provider((rejected, "stop"), (final, "stop"), (json.dumps(_OPTIONS), "stop")) as (
+        gen, requests, _,
+    ):
+        event = gen.generate_round_event(
+            player_state={"player_name": "林岚", "timeline": _TIMELINE, "timeline_version": 2, "week": 0},
+            language="zh", character_settings={"name": "林岚"}, round_number=0, round_context="",
+            stream_callback=chunks.append,
+        )
+    assert chunks == [event.event_description] == [final]
+    assert event.delivery_notice is None and len(requests) == 3
+    prompt = requests[1][0]["messages"][-1]["content"]
+    assert foreign in prompt.split("【上一稿全文】")[0]
+    tail = prompt.split("【上一稿结束】")[-1]
+    assert "名单外" in tail and "通用身份" in tail and "不得换成其他姓名" in tail
+    assert "必需" in tail and "保留人物、" not in tail
+    assert ("至少删减" in tail) == overlong
+    assert foreign not in requests[-1][0]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("foreign", ["沈老师", "周师傅"])
+def test_repeated_unknown_person_in_shorter_draft_cannot_be_delivered(foreign):
+    scene = f"林岚去找{foreign}。{foreign}站在天文台门前，递给她一把旧钥匙。"
+    chunks = []
+    with provider((scene + "雨落在海面上。" * 280, "stop"), (scene + "雨停了。" * 245, "stop")) as (
+        gen, requests, _,
+    ):
+        with pytest.raises(StoryGenerationFailure):
+            gen.generate_round_event(
+                player_state={"player_name": "林岚", "timeline": _TIMELINE, "timeline_version": 2, "week": 0},
+                language="zh", character_settings={"name": "林岚"}, round_number=0, round_context="",
+                stream_callback=chunks.append,
+            )
+    assert not chunks and len(requests) == 2
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize("operation", ["regenerate", "opening", "choice", "daily"])
+def test_whole_story_edits_rebuild_the_scene_from_plot_and_preserve_ending(language, operation):
+    from src.game.character_creation import CharacterCreator
+    from src.game.story_service import StoryService
+
+    if language == "zh":
+        scene = "林岚望向天文台。"
+        detail = "潮" * 75 + "。"
+        end = "她收好钥匙。"
+        final = scene + "海面映出微光。" * (140 if operation in {"regenerate", "daily"} else 47) + end
+        markers = ("情节提纲", "四个自然段", "结尾", "整段", "每段约")
+    else:
+        scene, detail, end = "Mara waited.", ("Rain. " * 49).strip(), "She kept the key."
+        final = scene + " Light filled the room." * (155 if operation in {"regenerate", "daily"} else 80) + " " + end
+        markers = ("plot notes", "four compact paragraphs", "ending", "entire", "words each")
+    gap = "" if language == "zh" else " "
+    rejected = "\n\n".join([scene + gap + detail] + [detail] * 20 + [detail + gap + end])
+    chunks = []
+    replies = [(rejected, "stop"), (final, "stop")]
+    if operation == "daily":
+        replies.append((json.dumps(_OPTIONS), "stop"))
+    with provider(*replies) as (gen, requests, _):
+        if operation == "regenerate":
+            result = gen.regenerate_story(
+                {"timeline": _TIMELINE}, {}, "", language=language, stream_callback=chunks.append
+            )
+        elif operation == "opening":
+            result = CharacterCreator(gen, language=language).generate_opening_story(
+                {}, "Mara", "The sky", stream_callback=chunks.append
+            )
+        elif operation == "choice":
+            result = StoryService(gen, language=language).generate_story_continuation(
+                scene, end, {}, stream_callback=chunks.append
+            )
+        else:
+            result = _daily(gen, language, chunks).event_description
+    assert result == final == "".join(chunks)
+    assert len(requests) == len(replies)
+    prompt = requests[1][0]["messages"][-1]["content"]
+    assert rejected in prompt
+    instructions = prompt.split(rejected)[-1]
+    assert all(marker in instructions for marker in markers)
+    assert "保留人物、" not in instructions and "preserving the cast" not in instructions
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_compress_only_selected_text_without_restructuring_the_entire_story(language):
+    if language == "en":
+        before, selection, after = "Rain fell. " * 410, "Mara turned.", " A bell rang."
+        invalid, accepted, expected = "Cold. " * 120, "She waited.", "only the selected passage"
+    else:
+        before, selection, after = "雨停了。" * 320, "她转过身。", "钟响了。"
+        invalid, accepted, expected = "雨" * 200 + "。", "她停住。", "仅精简所选段落"
+    original = before + selection + after
+    fixed = before + accepted + after
+    with provider((before + invalid + after, "stop"), (fixed, "stop")) as (gen, requests, _):
+        result = gen.rewrite_story_segment(
+            original, selection, "Make her wait.", {}, "", language=language,
+            player_state={"timeline": _TIMELINE},
+        )
+    assert result == fixed and len(requests) == 2
+    tail = requests[1][0]["messages"][-1]["content"].split(invalid)[-1]
+    assert expected in tail and "每段约" not in tail and "words each" not in tail and "情节提纲" not in tail and "plot notes" not in tail
+
+
+@pytest.mark.parametrize("quality", ["fast", "expert", "master"])
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_draft_paragraph_target_uses_the_same_band_as_the_rejected_chapter(quality, language):
+    from src.ai.budgets import resolve_narrative_budget
+    from src.ai.prose_length import draft_correction
+
+    budget = resolve_narrative_budget("round", "regenerate", quality, language)
+    band = budget.length
+    token = "雾" if language == "zh" else "Fog. "
+    assert draft_correction(token * band.target_max, budget) == ""
+    guidance = draft_correction(token * (band.target_max + 1), budget)
+    target = band.target_min + (band.target_max - band.target_min) // 5
+    if language == "zh":
+        assert f"约{target}字" in guidance and f"每段约{target // 4}字" in guidance
+    else:
+        assert f"Aim for {target} words" in guidance and f"{target // 4} words each" in guidance
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_stalled_regeneration_rebuilds_the_scene_with_a_tighter_dialogue_plan(language):
+    if language == "zh":
+        drafts = ["雨" * (size - 1) + "。" for size in (1696, 1645, 1612, 1608)]
+        ending = "她合上图册。"
+        final = "林岚核对星图。" * 128 + ending
+        hint = "对话至多三轮"
+    else:
+        drafts = ["Rain. " * size for size in (1080, 997, 987, 938)]
+        ending = "She closed the book."
+        final = "Mara reviewed the chart. " * 139 + ending
+        hint = "at most three brief exchanges"
+    chunks = []
+    with provider(*[(d, "stop") for d in drafts + [final]]) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language=language, stream_callback=chunks.append
+        )
+    assert len(requests) == 5 and chunks == [result] == [final]
+    assert hint not in requests[0][0]["messages"][-1]["content"]
+    assert hint not in requests[1][0]["messages"][-1]["content"]
+    for i in range(2, len(requests)):
+        prompt = requests[i][0]["messages"][-1]["content"]
+        latest = drafts[i - 1].strip()
+        assert latest in prompt and hint in prompt.split(latest)[-1]
+        assert drafts[i - 2].strip() not in prompt

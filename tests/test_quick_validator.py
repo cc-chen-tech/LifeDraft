@@ -692,3 +692,45 @@ def test_load_commands_remain_blocked(text):
         f.code == "FORBIDDEN_META_WORD" and "load" in f.message.lower()
         for f in quick_validate_story(text, language="en").hard_findings
     )
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "swinging its load with the indifference of a clock",
+        "swung the load over the dock",
+        "swings a load of timber",
+        "hoisted the load above the roof",
+        "hoisting its load clear",
+        "lifts the load out of the hold",
+        "lifted the load onto a ship",
+        "lowered its load onto the quay",
+    ],
+)
+def test_working_crane_does_not_trigger_a_load_command(phrase):
+    story = f"The crane {phrase}." if "ing " not in phrase else f"She noticed the crane {phrase}."
+    assert quick_validate_story(story, language="en").passed
+    for other in ("Load the saved story.", "Click the button marked 'Swing the load'."):
+        result = quick_validate_story(story + " " + other, language="en")
+        assert any(
+            f.code == "FORBIDDEN_META_WORD" and "load" in f.message.lower()
+            for f in result.hard_findings
+        )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Click 'Swing the load'.",
+        "Tap the menu item labeled 'Hoist a load'.",
+        "Press the button marked 'Lift the load'.",
+        "She lifted the Load button.",
+        "Select 'Lower its load'.",
+        "She adjusted its load menu.",
+        "They saved the load.",
+    ],
+)
+def test_transport_context_still_rejects_load_controls(command):
+    assert any(
+        f.code == "FORBIDDEN_META_WORD" for f in quick_validate_story(command, language="en").hard_findings
+    )

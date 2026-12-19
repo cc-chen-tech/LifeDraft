@@ -51,7 +51,11 @@ _LEFT = {
         r"emergency|backup|alarm|warning|electrical|navigation|solar|heating|security|school|legal"
         r"|ventilation|drainage|irrigation|nervous|immune|public transit"
     ),
-    "load": _before(r"heavy|light|full|cargo|truck|laundry|bear the"),
+    "load": _before(
+        r"heavy|light|full|cargo|truck|laundry|bear the"
+        r"|(?:swing(?:s|ing)?|swung|(?:hoist|lift|lower)(?:s|ing|ed)?)"
+        r"[ \t]+(?:the|a|its|their)"
+    ),
     "player": _before(r"record|cassette|piano|violin|guitar|flute|chess|football|baseball|tennis|basketball|soccer"),
     "game": _before(r"chess|card|board|football|baseball|basketball|tennis"),
     "simulation": _before(r"storm|weather|flight|climate|computer"),

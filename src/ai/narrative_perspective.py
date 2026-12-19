@@ -3,6 +3,8 @@
 import re
 from typing import Iterable, Optional
 
+from src.utils.chinese_names import COMMON_SURNAMES, COMPOUND_SURNAMES
+
 # Reject unpaired openers and never look past another opener or line break.
 # Replacing a quote with a sentence boundary keeps 她说：“好。”我走了。 distinct.
 _QUOTED = re.compile(
@@ -18,6 +20,51 @@ _ATTRIBUTED_SPEECH = re.compile(
     r"[，,:：][ \t\u3000]*我[^。！？；….!?;\n]*"
 )
 
+_ZH_DOCUMENT = re.compile(
+    r"(?:拆开?|打开|展开|读)(?:了)?(?:这封)?信|信纸(?:泛黄|上|写)"
+)
+_ZH_NOT_READING = re.compile(
+    r"(?:没有?|未曾?|不曾?|拒绝)(?:再)?(?:拆|打开|展开|读)"
+    r"|(?:放下|收起|合上|烧掉|撕碎|丢掉|折好)(?:了)?(?:这封)?信"
+)
+_ZH_GREETING = re.compile(r"“致[^“”\n：:。！？]{1,36}[：:]")
+_ZH_SIGNATURE = re.compile(r"[\u3400-\u9fff]{2,4}”")
+
+
+def _is_chinese_signature(line: str) -> bool:
+    if not _ZH_SIGNATURE.fullmatch(line) or re.search(r"[我你您他她它]", line):
+        return False
+    name = line[:-1]
+    if name.startswith(COMPOUND_SURNAMES):
+        return len(name) >= 3
+    return name[0] in COMMON_SURNAMES and len(name) <= 3
+
+
+def _without_signed_chinese_letters(text: str) -> str:
+    """Only a document cue, standalone salutation and signature can span lines."""
+    lines = text.splitlines()
+    if "“致" not in text:
+        return "\n".join(lines)
+    previous = ""
+    for i, raw in enumerate(lines):
+        line = raw.strip()
+        if not line:
+            continue
+        if (
+            _ZH_GREETING.fullmatch(line)
+            and _ZH_DOCUMENT.search(previous)
+            and not _ZH_NOT_READING.search(previous)
+        ):
+            for j in range(i + 1, min(i + 24, len(lines))):
+                body = lines[j].strip()
+                if _is_chinese_signature(body):
+                    lines[i:j + 1] = ["。"] * (j - i + 1)
+                    break
+                if "“" in body or "”" in body:
+                    break
+        previous = line
+    return "\n".join(lines)
+
 
 def without_attributed_speech(
     text: str, available_people: Optional[Iterable[str]] = None
@@ -29,7 +76,7 @@ def without_attributed_speech(
     """
     if "我" not in text:
         return text
-    narrative = _QUOTED.sub("。", "\n".join(text.splitlines()))
+    narrative = _QUOTED.sub("。", _without_signed_chinese_letters(text))
     if "我" not in narrative:
         return narrative
 

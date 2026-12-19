@@ -29,6 +29,11 @@ DEFAULT_CONTINUATION_PROMPT_EN = (
     "Continue output from where it was cut off. Finish the original task concisely "
     "in the same format and within its length limit. Do not restart or explain."
 )
+_ENGLISH_SCENE_ECHO = (
+    "\nYour reply MUST start with an exact copy of the last line of the user's message, "
+    "even if those words already appear in the saved text. "
+    "This short overlap is required to join the fragments."
+)
 _ENGLISH_PREFIX_RETRY = (
     "\n[MUST] Your last reply could not be joined. Begin this reply by copying the final line "
     "of the user's message character for character, even if it ends a sentence. "
@@ -44,9 +49,9 @@ DEFAULT_CONTINUATION_MAX_TOKENS_CAP = 8000
 # 第一次续写用 1.5x（避免续写也被同样截断），后续轮次用同一值（保持稳定）。
 DEFAULT_CONTINUATION_GROWTH_FACTOR = 1.5
 
-# A round can span many exchanges. Include the earlier ones so the model
-# can see which story and dialogue requirements it has already satisfied.
-ROUND_EXCERPT_CHARS = 8_000
+# Include earlier exchanges so the writer can see which story and dialogue
+# requirements have already been satisfied. Keep structured tasks separate.
+PROSE_EXCERPT_CHARS = 8_000
 
 
 class AIResponseTruncatedError(RuntimeError):
@@ -213,12 +218,7 @@ def _recovery_suffix(
         if label or any(previous.endswith(rest[:n]) for n in range(2, len(prose_anchor))):
             return None
     prefixes = _english_prefixes(previous, language)
-    if (
-        budget
-        and budget.kind == NarrativeKind.ROUND
-        and _tracks_story_length(budget)
-        and len(prefixes) == 1
-    ):
+    if budget and _tracks_story_length(budget) and len(prefixes) == 1:
         suffix = _replayed_prose_suffix(previous, part.lstrip(), prefixes[0], whole_words=True)
         if suffix is not None:
             return suffix
@@ -254,8 +254,8 @@ def _prose_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
         return ""
     used = measure_narrative_length(text, budget.language)
     remaining = budget.length.target_max - used
+    needed = budget.length.target_min - used
     if budget.kind == NarrativeKind.ROUND:
-        needed = budget.length.target_min - used
         if budget.language == "zh":
             if needed <= 0:
                 return (
@@ -278,29 +278,27 @@ def _prose_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
             f" Write {needed} to {remaining} more words, aiming near the lower bound."
             " Finish the required ending, close any open quotation and stop. Stay within the original cast."
         )
-    if budget.kind == NarrativeKind.CONTINUATION:
-        if budget.language == "zh":
-            if used >= budget.length.target_min:
-                return " 选择结果的篇幅已达标。只收完当前句就停，不增加新场景或对话。"
-            return (
-                f" 篇幅和对话轮次要求针对整个选择结果，已写{used}字。"
-                f"只补完当前场景，最多再写{remaining}字就结束。不要另起一轮对话。"
-            )
-        if used >= budget.length.target_min:
-            return " The choice scene is long enough. Finish the current sentence and stop."
-        return (
-            f" The length and dialogue goals cover the entire choice scene. You have already written {used} words."
-            f" End this scene in at most {remaining} more words. Do not start another exchange."
-        )
+    opening = budget.kind == NarrativeKind.OPENING
     if budget.language == "zh":
-        if used >= budget.length.target_min:
-            return " 开场篇幅已达标，只收完当前句就结束，不再展开新情节。"
-        return f" 篇幅要求针对整个开场。已写{used}字，最多再写{remaining}字就结束。"
-    if used >= budget.length.target_min:
-        return " The opening is long enough. Finish the current sentence and stop."
+        scene = "开场" if opening else "选择结果"
+        saved = f"\n[MUST] {scene}已写{used}字。"
+        if needed <= 0:
+            return saved + "篇幅已达标。只收完当前句就停，补齐标点。不加新段落、情节或对白。"
+        return (
+            saved + f"篇幅和对话要求针对全文。再写约{needed}字，最多再写{remaining}字。"
+            "完成原有场景并收尾，不另起一轮对话。"
+        )
+    scene = "opening" if opening else "choice scene"
+    saved = f"\n[MUST] The {scene} has {used} words already saved."
+    if needed <= 0:
+        return (
+            saved + " Finish the current sentence and stop. Only its closing words and punctuation "
+            "are needed. Do not add another paragraph, event or exchange."
+        )
     return (
-        f" The length target covers the whole opening. You have written {used} words."
-        f" Finish the opening in at most {remaining} more words."
+        saved + f" The length and dialogue goals cover the entire {scene}."
+        f" Aim for {needed} more words. End this scene in at most {remaining} more words."
+        " Do not start another exchange."
     )
 
 
@@ -383,8 +381,8 @@ class TruncationRecovery:
         progress = _prose_progress(partial_response, budget)
         instruction += progress
         excerpt_chars = 500
-        if progress and budget and budget.kind == NarrativeKind.ROUND:
-            excerpt_chars = ROUND_EXCERPT_CHARS
+        if progress:
+            excerpt_chars = PROSE_EXCERPT_CHARS
             label = "已完成的正文（已计入篇幅）" if zh else "Story already saved (counts toward length)"
         prefixes = _english_prefixes(partial_response, language)
         # A JSON string can also break on whitespace or in Chinese, where
@@ -407,20 +405,29 @@ class TruncationRecovery:
         if prose_anchor:
             partial_response = partial_response[: -len(prose_anchor)]
             instruction += (
-                " 从最后一行的原文开始，原样抄这六个字符一次，再接着写，不加任何标签。\n"
+                " 从最后一行的原文开始，原样抄这六个字符一次，只补缺失的部分，不加任何标签。\n"
                 + prose_anchor
             )
         elif prefixes:
             overlap = prefixes[0]
             # Show the required beginning once. Repeating it in the preceding
             # context encourages a model to skip it and trim the leading space.
+            if (
+                budget and budget.kind in {NarrativeKind.OPENING, NarrativeKind.CONTINUATION}
+                and measure_narrative_length(partial_response, language) >= budget.length.target_min
+            ):
+                instruction += (
+                    " First copy this exact line, then finish that sentence. Output nothing else.\n"
+                    + overlap
+                )
+            else:
+                instruction += (
+                    " The excerpt above stops BEFORE the next line. Start your answer "
+                    "with the exact characters on the last line below, once, then supply "
+                    "only the missing suffix. Keep normal word spacing and finish any partial word "
+                    "without a space. Do not put a label or opening quote before it.\n" + overlap
+                )
             partial_response = partial_response[: -len(overlap)]
-            instruction += (
-                " The excerpt above stops BEFORE the next line. Start your answer "
-                "with the exact characters on the last line below, once, then keep "
-                "writing. Keep normal word spacing and finish any partial word "
-                "without a space. Do not put a label or opening quote before it.\n" + overlap
-            )
         elif not zh:
             instruction += " Return only the missing suffix."
         return f"{original_prompt}\n\n{label}\n{partial_response[-excerpt_chars:]}\n\n{instruction}"
@@ -482,8 +489,16 @@ class TruncationRecovery:
                     self._config.max_continuations,
                     limit,
                 )
+                # The joining rule belongs here. Never promote model text to a system message.
+                join_hint = retry_hint
+                if (
+                    not join_hint
+                    and budget and budget.kind in {NarrativeKind.OPENING, NarrativeKind.CONTINUATION}
+                    and _english_prefixes(full_text, language)
+                ):
+                    join_hint = _ENGLISH_SCENE_ECHO
                 part = client_call(
-                    system_prompt=system_prompt + _prose_progress(full_text, budget) + retry_hint,
+                    system_prompt=system_prompt + _prose_progress(full_text, budget) + join_hint,
                     user_prompt=self.build_continuation_prompt(
                         original_prompt,
                         full_text,

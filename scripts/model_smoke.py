@@ -210,7 +210,7 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
     else:
         prompt = (
             "Continue this opening in two complete sentences, using at most 40 words in total. "
-            "Keep the observatory setting. Return only the continuation.\n\n" + story
+            "Aim for 12 words per sentence. Keep the observatory setting. Return only the continuation.\n\n" + story
         )
         system = "You are continuing a production story."
 
