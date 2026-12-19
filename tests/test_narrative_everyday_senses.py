@@ -1656,3 +1656,76 @@ def test_an_adverb_and_comma_can_follow_a_narrated_button_press(modifier):
         assert quick_validate_story("She watched him " + phrase, language="en").passed
         assert len(validator._check_forbidden_words("Click " + phrase, "en")) == 1
         assert len(validator._check_forbidden_words("Press the button marked " + phrase, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She watched him click the icon while she tried to save the child.",
+        "He watched her select the menu item, but he stayed behind to save the child.",
+        "She watched him click the link before she tried to turn the key.",
+        "She saw him select the menu item, and she went to turn the radio down.",
+        "She saw him tap the icon, then he went to turn on the pump.",
+        "She watched him click the icon as the two guards tried to lift the heavy load.",
+        "She saw him press the button on the screen while she tried to save the child.",
+        "She watched him click the icon while Mara tried to keep the camera level.",
+        "He saw her click the icon while he moved to turn the wheel.",
+        "They saw him press the button on the screen, but the guards went to restart the pump.",
+        "She watched him tap the icon while she tried to touch the old record player.",
+        "They saw him click the link after they had checked the heating system.",
+    ],
+)
+def test_an_independent_clause_is_not_part_of_a_narrated_interface_action(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+    for lead in ("Click ", "Tap the button marked "):
+        assert len(QuickValidator()._check_forbidden_words(lead + scene, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "She watched him click the icon to save the child.",
+        "He watched her select the menu item and turn the key.",
+        "She saw him press the button on the screen and turn off the radio.",
+        "She saw him press the button on the screen so that he could turn off the radio.",
+        "He watched her click the icon marked Wait While She Tries to Save the Child.",
+        "She saw him press the button labeled Ask Her to Check the Heating System.",
+        "She saw him click the icon while she tried to save the child. Click Save.",
+        "She saw him click the icon, but the screen said she must push the heavy load.",
+        "She saw him click the icon while she tried to end the turn.",
+        "Click the icon while she tries to save the child.",
+        "The screen said Tap the icon while she tries to turn the key.",
+    ],
+)
+def test_an_action_belonging_to_a_control_or_a_second_command_is_still_checked(command):
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        "the button on the screen", "the control panel on the screen", "the red button on a monitor",
+        "the button on the display", "the button on his phone screen", "an on-screen button",
+        "the virtual button", "the touchscreen button", "the button in the dialog box",
+        "the button in the pop-up", "the button on the keyboard", "the button on the toolbar",
+        "the control in the menu", "the control on screen", "the button on the login page",
+    ],
+)
+def test_explicit_interface_location_wins_over_a_possible_hardware_interpretation(control):
+    for action in ("turn on the pump", "turn the radio down", "save the child", "lift the heavy load"):
+        for gesture in ("press", "touch"):
+            text = f"She watched him {gesture} {control} to {action}."
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "the red button on the pump", "the button on the machine", "the control knob on the radio",
+        "the control panel on the boiler", "the button beside the screen", "the button under the monitor",
+        "the button by the display", "the button on the wooden box", "the control lever near the menu",
+    ],
+)
+def test_a_physical_button_can_be_near_a_screen_or_on_a_machine(part):
+    scene = f"She watched him press {part} and turn the key."
+    assert quick_validate_story(scene, language="en").passed

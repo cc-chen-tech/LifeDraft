@@ -492,7 +492,7 @@ _UI_PREFIX = (
     # Labels may include a short introduction before the word being checked.
     # A closed quote must not swallow the next sentence's physical action.
     rf"(?P<target>(?:[\w-]+\s+){{0,3}}{_CONTROL_NOUN}\b"
-    r"(?:\s+(?:labelled|labeled|marked|named|called|reading|saying|"
+    r"(?P<caption>\s+(?:labelled|labeled|marked|named|called|reading|saying|"
     r"(?:that\s+)?(?:says|reads|shows)|with\s+(?:the\s+)?(?:text|label)))?"
     r"\s*[:：]?\s*)?"
     # A step can introduce a label with or without quotes. Steps inside
@@ -550,8 +550,26 @@ _HARDWARE_MODIFIER = (
 _HARDWARE_LINK = re.compile(
     rf"(?:{_HARDWARE_MODIFIER}(?:[ \t]+|(?=,))){{0,2}}"
     r"(?:,|(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with|of"
+    r"|under|above|below|beneath|behind"
     r"|(?:attached|connected|mounted)[ \t]+(?:to|on))\b)",
     re.I,
+)
+# Proximity to a screen does not make a control virtual. Its modifier
+# or location must put the control itself on the interface.
+_DISPLAY_PART = (
+    r"(?:screen|monitor|touchscreen|display|keyboard|toolbar|menu|dialog|pop-?up"
+    r"|window|settings|app|interface|page|sidebar)"
+)
+_DISPLAY_MODIFIER = re.compile(rf"\b(?:on-?screen|virtual|{_DISPLAY_PART})\b", re.I)
+_DISPLAY_LOCATION = re.compile(
+    rf"(?:on|in|within|inside)[ \t]+(?:{_TURN_DETERMINER}[ \t]+)?"
+    rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_DISPLAY_PART}\b", re.I
+)
+# "Click the icon to save ..." identifies the action. In "he clicked
+# the icon while she tried to save ...", the rescue has its own subject.
+_NEW_SUBJECT = re.compile(
+    r"\b(?:while|after|before|as|when|whereas|although|but|then|and|yet)[ \t]+"
+    rf"(?:{_SUBJECT_PRONOUN}\b|{_ACTOR}[ \t]+(?:{_MODAL}|[a-z-]+ed|went|had|was|were|did)\b)", re.I
 )
 # A mechanical action can give rise to another ("press the switch to
 # turn on the lamp"). This is different from an explicit label or icon.
@@ -750,10 +768,22 @@ def _imperative_gesture(lead: str) -> bool:
 
 def _describes_hardware(command: re.Match[str]) -> bool:
     """The actor can join a button press to another action or describe its location."""
-    if not command["target"] or command["quoted"]:
+    if not command["target"] or command["quoted"] or _DISPLAY_MODIFIER.search(command["target"]):
         return False
     obj = _BARE_HARDWARE.match(command.string, command.start("target"))
-    return bool(obj and obj.end() >= command.end("target") and _HARDWARE_LINK.match(command.string, obj.end()))
+    return bool(
+        obj and obj.end() >= command.end("target") and _HARDWARE_LINK.match(command.string, obj.end())
+        and not _DISPLAY_LOCATION.match(command.string, obj.end())
+    )
+
+
+def _separate_action(command: re.Match[str]) -> bool:
+    """A new subject can end a narrated gesture, but cannot end an explicit label."""
+    return bool(
+        command["target"] and not (command["caption"] or command["step"] or command["quoted"])
+        and not command["target"].rstrip().endswith((":", "："))
+        and _NEW_SUBJECT.search(command.string, command.end())
+    )
 
 
 def _join_titles(text: str) -> str:
@@ -776,7 +806,7 @@ def _enclosing_command(lead: str) -> bool:
         # In "saw her press the button and turn the key", check who
         # performs the gesture just as for a lever or a switch.
         if start["target"] or start["quoted"] or start["step"]:
-            if not _describes_hardware(start):
+            if not (_describes_hardware(start) or _separate_action(start)):
                 return True
         elif (
             start["gesture"] and start["gesture"].lower() != "click"
