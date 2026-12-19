@@ -200,3 +200,62 @@ def test_character_letters_still_run_other_story_checks():
         f.code == "FORBIDDEN_META_WORD"
         for f in quick_validate_story(story, language="en").hard_findings
     )
+
+
+@pytest.mark.parametrize(
+    "story",
+    [
+        "The handwriting was narrow.\n\n*If you are reading this, I am gone.*\n\n"
+        "Her stomach tightened. Its shadow lay across the water like a closed eyelid.\n\n"
+        "*I am only asking you to look.*\n\nThe letter was signed with a single initial.",
+        "She opened the letter.\n\n*I left the key.*\n\nMara lowered the letter and looked out.\n\n"
+        "She read the last lines twice.\n\n*I kept it for a reason.*\n\n*I cannot ask for more.*",
+        "She unfolded a single sheet of letterhead.\n\n*To whoever finds this—*\n\n"
+        "*If you are reading this, I am gone.*\n\n*I did my best.*\n\n*—Elias Voss, Caretaker*",
+        "A folded sheet lay on the desk.\n\n_Dear Mara,_\n\n_I kept your secret._\n\n_Yours, Leo._",
+        "She found a note.\n\n*Dear Mara,*\n\n*I cannot stay.*\n\n*—E. Voss*",
+    ],
+)
+def test_english_excerpts_can_resume_with_a_confirmed_ending_or_reading_cue(story):
+    assert quick_validate_story(story, language="en").passed
+    for outside in (story + "\n\nI went home.", "I ran.\n\n" + story):
+        assert any("first-person" in s for s in quick_validate_story(outside, language="en").issues)
+
+
+@pytest.mark.parametrize(
+    "story",
+    [
+        "*Dear Mara,*\n\n*I left.*",
+        "*Dear Mara,*\n\n_I waited._\n\n*—Leo*",
+        "*Dear Mara,*\n\n*I waited.*\n\n*—Leo. I left.*\n\n*—Alice*",
+        "*Dear Mara,*\n\n*I waited. “After dusk.”*\n\n*—Leo*",
+        "She read the letter.\n\n*I left.*\n\nHer heart sank.\n\n*I miss you.*",
+        "She read the letter.\n\n*I left.*\n\nHer heart sank.\n\n*I left.*\n\nThe letter was signed.",
+        "She read the letter.\n\n*I left.*\n\nHer heart sank.\n\n*I miss you.*\n\n"
+        "The letter was signed.\n\n*I walked out.*",
+        "She read the letter.\n\n*I left.*\n\nMara lowered the letter.\n\n"
+        "She read the last lines twice. I walked out.\n\n*I waited.*",
+        "She read the letter.\n\n*I left.*\n\nShe lowered the letter and put it away.\n\n"
+        "She read the last lines.\n\n*I waited.*",
+        "She read the letter.\n\n*I left.*\n\nHer heart sank. She burned the letter.\n\n"
+        "*I miss you.*\n\nThe letter was signed.",
+        "*Dear Mara,*\n\n*I stayed.*\n\nShe walked home.\n\n*—Leo*",
+        "*Dear Mara,*\n\nI waited.\n\n*—Leo*",
+        "*Dear Mara,*\n\n*I left.*\n\n*—Leo*\n\n*I overslept.*",
+        "*Dear Mara,*\n\n*I left.*\n\n*—Leo. I ran.*",
+        "She read the last lines twice.\n\n*I ran home.*",
+        "Mara read the letter.\n\n*I am safe.*\n\nShe put the letter away.\n\n*I waited.*",
+        "Mara read the letter.\n\n*I left.*\n\nHe went home.\n\n*I arrived.*",
+        "Her stomach tightened.\n\n*I left.*\n\nThe letter was signed with one initial.",
+        "She read the letter.\n\n*I waited.*\n\nI walked out.\n\n*I miss you.*\n\nThe letter was signed.",
+        "She closed her book.\n\nShe read the final lines.\n\n*I waited.*",
+        "She read the letter.\n\n*I left.*\n\nShe burned it.\n\n*I miss you.*\n\nThe letter was signed.",
+        "She read the letter.\n\n*I left.*\n\n*—Leo. I walked home.*",
+        "She read the note and put it away.\n\n*I stayed.*",
+        "She read the letter.\n\n*I left.*\n\nShe burned it. She read on.\n\n*I walked home.*",
+        "She read the letter.\n\n*I left.*\n\nHer heart sank. She closed the note.\n\n"
+        "*I miss you.*\n\nThe letter was signed.",
+    ],
+)
+def test_english_excerpt_requires_evidence_and_cannot_hide_a_narrator(story):
+    assert any("first-person" in s for s in quick_validate_story(story, language="en").issues)

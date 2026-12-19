@@ -73,12 +73,44 @@ _RESUME_DOCUMENT = re.compile(
     r"\b(?:read on[.!?:]?$|edge of the paper\b|pressed the paper flat\b)", re.I
 )
 _ITALIC = re.compile(r"\*[^*]+\*|_[^_]+_")
-_SALUTATION = re.compile(r"""^(['"‘“])(?:to whoever|to whom|(?:my )?dear)\b""", re.I)
+_SALUTATION = re.compile(r"""^(['"‘“*_])(?:to whoever|to whom|(?:my )?dear)\b""", re.I)
 _SIGN_OFF = r"(?:[—–-]|(?i:Yours(?: sincerely| truly)?|Sincerely|Regards|With love)\b[ ,]*)"
 _SIGNATURE = re.compile(
     _SIGN_OFF + r"\s*(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}[.!?…]?"
 )
 _CLOSING = {"‘": "’", "“": "”", "'": "'", '"': '"'}
+_LOWERED = re.compile(r"\blowered (?:the|her|his) (?:letter|note|paper)\b", re.I)
+_READ_LINES = re.compile(
+    r"(?:She|He|They) (?:re)?read the (?:last|final|next) lines?(?: twice| again)?[.:]?", re.I
+)
+_REACTION = re.compile(
+    r"\b(?:her|his|their) (?:heart|stomach|throat|breath|chest) "
+    r"(?:sank|caught|tightened|ached|clenched|lurched)\b", re.I
+)
+_DOCUMENT = r"(?:it|(?:the|her|his|their) (?:letter|note|paper|page))"
+_PUT_AWAY = re.compile(
+    rf"\b(?:(?:burned|burnt|closed|destroyed|discarded|folded|tore) {_DOCUMENT}"
+    rf"|put {_DOCUMENT} away|{_DOCUMENT} (?:was )?(?:burned|burnt|destroyed|discarded))\b",
+    re.I,
+)
+_SIGNED_AFTER = re.compile(r"^The (?:letter|note) was signed\b", re.I)
+
+
+def _italic_letter_end(lines: list[str], start: int) -> int:
+    """Every paragraph, including greeting and signature, must share the markup."""
+    mark = lines[start][0]
+    for i in range(start, min(start + 24, len(lines))):
+        line = lines[i]
+        if not line.startswith(mark) or not _ITALIC.fullmatch(line):
+            break
+        content = line[1:-1].strip()
+        if i > start and re.match(_SIGN_OFF, content):
+            if _SIGNATURE.fullmatch(content):
+                return i + 1
+            break
+        if re.search(r"""['"‘’“”]""", re.sub(r"(?<=\w)['’](?=\w)", "", content)):
+            break
+    return start
 
 
 def _signed_letter_end(lines: list[str], start: int) -> int:
@@ -86,6 +118,8 @@ def _signed_letter_end(lines: list[str], start: int) -> int:
     greeting = _SALUTATION.match(lines[start])
     if greeting:
         opener = greeting[1]
+        if opener in "*_":
+            return _italic_letter_end(lines, start)
         closer = _CLOSING[opener]
         for i in range(start, min(start + 24, len(lines))):
             line = lines[i][1:] if i == start else lines[i]
@@ -103,26 +137,50 @@ def has_english_first_person_narration(text: str) -> bool:
         return False
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     letter_end = 0
-    reading = False
+    reading = paused = False
     for i, line in enumerate(lines):
         if i < letter_end:
             continue
         letter_end = _signed_letter_end(lines, i)
         if i < letter_end:
-            reading = False
+            reading = paused = False
             continue
         if reading and _ITALIC.fullmatch(line):
             # A closing line ends attribution even if the name or title has
             # unusual punctuation. Opening a multiline quote is stricter.
             if re.match(_SIGN_OFF, line[1:-1].strip()):
+                if re.search(r"\bI\b", line[1:-1]):
+                    return True
                 reading = False
             continue
         narration = _EN_DIALOGUE.sub(" ", line)
         if re.search(r"\bI\b", narration.replace("_", " ")):
             return True
-        # An intervening narrative paragraph breaks the excerpt unless it
-        # explicitly returns to the document.
+        # Only an already attributed italic excerpt can survive a pause.
+        # Check the reaction itself above and never skip ordinary narration.
+        resume = paused and _READ_LINES.fullmatch(narration)
+        paused = False
+        # A new document can appear after the previous one was put away.
+        put_away = _PUT_AWAY.search(narration)
+        if put_away:
+            reading = False
+            narration = narration[put_away.end():]
+        if reading and i and _ITALIC.fullmatch(lines[i - 1]):
+            paused = bool(_LOWERED.search(narration))
+            if (
+                _REACTION.search(narration)
+                and i + 2 < len(lines)
+                and lines[i + 1][0] == lines[i - 1][0]
+                and _ITALIC.fullmatch(lines[i + 1])
+                and re.search(r"\byou(?:r)?\b", lines[i + 1].strip("*_"), re.I)
+                and _SIGNED_AFTER.match(lines[i + 2])
+            ):
+                letter_end = i + 2  # Skip only the final excerpt, not the signature report.
+                reading = paused = False
+                continue
         reading = bool(
-            _DOCUMENT_CUE.search(narration) or (reading and _RESUME_DOCUMENT.search(narration))
+            resume
+            or _DOCUMENT_CUE.search(narration)
+            or (reading and _RESUME_DOCUMENT.search(narration))
         )
     return False

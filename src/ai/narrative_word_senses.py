@@ -23,6 +23,12 @@ _ROTATION = r"(?:counter-?|anti-?)?clockwise"
 _DIRECTION = r"(?:hard\s+)?(?:to\s+(?:the\s+)?)?(?:port|starboard|left|right|north|south|east|west)"
 _FRACTION = re.compile(r"\b(?:half|quarter)[-‐‑]$", re.I)
 
+_LOAD_COMPOUND = re.compile(
+    r"^[-‐‑](?:bearing|carrying)\b|^[ \t]+bearing[ \t]+"
+    r"(?:walls?|columns?|beams?|capacity|structures?|supports?)\b",
+    re.I,
+)
+
 _LEFT = {
     "turn": _before(
         r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
@@ -45,7 +51,7 @@ _LEFT = {
         r"emergency|backup|alarm|warning|electrical|navigation|solar|heating|security|school|legal"
         r"|ventilation|drainage|irrigation|nervous|immune|public transit"
     ),
-    "load": _before(r"heavy|light|full|cargo|truck|laundry"),
+    "load": _before(r"heavy|light|full|cargo|truck|laundry|bear the"),
     "player": _before(r"record|cassette|piano|violin|guitar|flute|chess|football|baseball|tennis|basketball|soccer"),
     "game": _before(r"chess|card|board|football|baseball|basketball|tennis"),
     "simulation": _before(r"storm|weather|flight|climate|computer"),
@@ -74,8 +80,8 @@ _RIGHT = {
         r"|(?:him|her|them)(?:\s+from|(?!\s+\w))"
     ),
     "load": _after(
-        r"of\s+(?:bricks|wood|coal|laundry|grain|cargo|hay)"
-        r"|(?:the\s+|to\s+the\s+|onto\s+the\s+)?(?:cart|wagon|truck|boat|ship|cargo|crates|boxes)"
+        r"of\s+(?:bricks|wood|timber|coal|laundry|grain|cargo|hay)"
+        r"|(?:the\s+|to\s+the\s+|onto\s+the\s+)?(?:cart|wagon|truck|van|boat|ship|cargo|crates|boxes)"
     ),
     "game": _after(r"of\s+(?:chess|cards|football|baseball|tennis|checkers|tag|hide-and-seek)"),
     "restart": _after(r"(?:the\s+)?(?:engine|motor|generator|pump|boiler|machine)"),
@@ -142,6 +148,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if _UI_COMMAND.search(before) or (_LABEL.match(after) and not _QUANTITY.match(after)):
         return False
 
+    if word == "load" and _LOAD_COMPOUND.match(after):
+        return True
     if word == "turn" and (
         _TURN_END.match(after)
         or (re.search(r"\bin $", before, re.I) and _TURN_NUMBER.match(after))

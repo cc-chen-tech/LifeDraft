@@ -1306,7 +1306,7 @@ class CharacterCreator:
                 return self.ai_generator.generate_stream(  # type: ignore[no-any-return]
                     **request, prompt=prompt, request_timeout=tracker.cap_timeout()
                 )
-            story = generate_bounded_prose(prompt, budget, generate)
+            story = generate_bounded_prose(prompt, tracker, generate)
             if not story.startswith(preview):
                 raise ValueError("Opening revision changed the visible preview")
             if len(story) > len(preview):
