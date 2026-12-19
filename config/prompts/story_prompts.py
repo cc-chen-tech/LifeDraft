@@ -1859,7 +1859,7 @@ def get_story_only_prompt(
     # ★ 构建公共叙事约束（根据质量级别）
     common_constraints = _build_common_story_constraints(language, quality_level)
     length_requirement = resolve_prompt_length_requirement(
-        NarrativeKind.ROUND, quality_level, language
+        NarrativeKind.ROUND, quality_level, language, daily=daily_mode
     )
     pacing_guard = _build_round_pacing_guard(language)
 
@@ -2061,9 +2061,6 @@ def get_round_event_prompt(
     Returns:
         Formatted prompt string for story generation
     """
-    length_requirement = resolve_prompt_length_requirement(
-        NarrativeKind.ROUND, quality_level, language
-    )
     age = player_state.get("age", 22)
     week = player_state.get("week", 0) + 1  # ★ week 从0开始，显示时+1，与前端一致
     energy = player_state.get("energy", 70)
@@ -2076,6 +2073,9 @@ def get_round_event_prompt(
     total_chapter = raw_week * rounds_per_week + current_round + 1
     timeline = player_state.get("timeline")
     daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
+    length_requirement = resolve_prompt_length_requirement(
+        NarrativeKind.ROUND, quality_level, language, daily=daily_mode
+    )
     chapter_constraint = (
         ""
         if daily_mode

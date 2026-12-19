@@ -12,6 +12,7 @@ import openai
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
+from src.ai.budgets import NarrativeKind, length_correction, resolve_scene_budget
 from src.ai.truncation_recovery import AIResponseTruncatedError, TruncationRecovery
 from src.api.schemas import (GenerateAttributesRequest,
                              GenerateRelationshipRequest,
@@ -187,6 +188,7 @@ async def generate_attributes(req: GenerateAttributesRequest):
 async def generate_opening_story(req: OpeningStoryRequest) -> StreamingResponse:
     """Generate opening story via SSE streaming."""
     cache_key = _build_opening_story_cache_key(req)
+    budget = resolve_scene_budget(NarrativeKind.OPENING, "expert", req.language)
 
     # ★ 检查是否正在生成或已有缓存
     with _cache_lock:
@@ -210,7 +212,10 @@ async def generate_opening_story(req: OpeningStoryRequest) -> StreamingResponse:
                     # 继续执行，重新生成
 
             # 如果有缓存结果且不超过 5 分钟，直接返回
-            if cache_entry.get("result") and cache_age < 300:
+            if (
+                cache_entry.get("result") and cache_age < 300
+                and not length_correction(cache_entry["result"], budget)
+            ):
                 logger.info(f"[opening-story] Returning cached result for {cache_key}")
                 cached_text = cache_entry["result"]
 
@@ -275,6 +280,9 @@ async def generate_opening_story(req: OpeningStoryRequest) -> StreamingResponse:
                     stream_callback=publish_story,
                 )
                 if isinstance(stream_response, str):
+                    if length_correction(stream_response, budget):
+                        error_holder[0] = "Opening story exceeds length limit"
+                        return
                     # Completion is authoritative. Preview chunks alone must never
                     # enter the replay cache after a provider error or interruption.
                     if not full_text_holder[0]:
@@ -282,22 +290,29 @@ async def generate_opening_story(req: OpeningStoryRequest) -> StreamingResponse:
                     full_text_holder[0] = stream_response
                     return
 
-                # Compatibility with creators that expose raw provider chunks.
+                # Legacy iterators and local fallbacks have no validated preview.
+                legacy_parts = []
                 for chunk in stream_response:
                     if hasattr(chunk, "choices") and len(chunk.choices) > 0:
                         if getattr(chunk.choices[0], "finish_reason", None):
                             finish_reason_holder[0] = chunk.choices[0].finish_reason
-                        publish_story(getattr(chunk.choices[0].delta, "content", None))
+                        legacy_parts.append(getattr(chunk.choices[0].delta, "content", None) or "")
                     elif isinstance(chunk, str):
                         # A local fallback is a single complete string, never a
                         # suffix for an interrupted provider response.
-                        if full_text_holder[0]:
+                        if full_text_holder[0] or legacy_parts:
                             error_holder[0] = "Opening story appears truncated"
                             return
-                        publish_story(chunk)
-                        return
-                if full_text_holder[0] and finish_reason_holder[0] != "stop":
+                        legacy_parts.append(chunk)
+                        finish_reason_holder[0] = "stop"
+                        break
+                legacy_story = "".join(legacy_parts)
+                if length_correction(legacy_story, budget):
+                    error_holder[0] = "Opening story exceeds length limit"
+                elif legacy_story and finish_reason_holder[0] != "stop":
                     error_holder[0] = "Opening story appears truncated"
+                else:
+                    publish_story(legacy_story)
             except AIResponseTruncatedError:
                 error_holder[0] = "Opening story appears truncated"
             except Exception as exc:

@@ -171,3 +171,27 @@ def test_two_distinct_conflicts_do_not_start_an_unverifiable_draft(local_rejecti
     assert [kind for kind, _ in provider.calls] == expected_calls
     assert failure.value.findings[0].message == "人物身份冲突"
     assert provider.streamed == []
+
+
+@pytest.mark.parametrize("source", ["initial", "quick", "consistency", "repeated"])
+def test_over_limit_revision_cannot_use_up_a_judgment_or_reach_options(monkeypatch, source):
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "false")
+    oversized = _FIRST + _SCENE * 40
+    first = {
+        "initial": [],
+        "quick": [_FIRST.replace("林见微回到", "我回到")],
+        "consistency": [_FIRST],
+        "repeated": [_OLD],
+    }[source]
+    verdicts = [_CONFLICT] if source == "consistency" else []
+    provider = ScriptedProvider(
+        [*first, oversized, _FIXED], [*verdicts, '{"issues":[],"should_retry":false}']
+    )
+    event, tracker = _day_sixteen(provider, "expert")
+    assert event.event_description == _FIXED
+    assert tracker.prose_calls == len(first) + 2
+    assert tracker.validation_calls == len(verdicts) + 1
+    assert all(oversized not in text for kind, text in provider.calls if kind != "prose")
+    assert provider.calls[-2][0] == "validation" and _FIXED in provider.calls[-2][1]
+    assert provider.calls[-1][0] == "option" and _FIXED in provider.calls[-1][1]

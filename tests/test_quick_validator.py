@@ -124,6 +124,133 @@ def test_ordinary_usage_cannot_hide_adjacent_meta_references():
     ]
 
 
+@pytest.mark.parametrize(
+    "prose,meta,word",
+    [
+        ("Halfway up the first turn she found a tread.", "This turn is over.", "turn"),
+        ("It was her turn to speak.", "It was her turn to play.", "turn"),
+        ("She waited her turn to board.", "Wait your turn.", "turn"),
+        ("He took a wrong turn at the station.", "Lose a turn.", "turn"),
+        ("He could hear the gears turn.", "The turn is over.", "turn"),
+        ("The tide was beginning to turn.", "Return to turn five.", "turn"),
+        ("The road took a sudden turn.", "Skip this turn.", "turn"),
+        ("He watched the leaves turn brown.", "Use your turn.", "turn"),
+        ("He tried to save his brother.", "Choose a save slot.", "save"),
+        ("She hoped to save the village.", "Tap save now.", "save"),
+        ("The plane was flying level.", "Choose a level.", "level"),
+        ("The crate rested on level ground.", "She reached level 3.", "level"),
+        ("She checked the security system.", "View the system message.", "system"),
+        ("He was a tennis player.", "The player earned a reward.", "player"),
+        ("The children played a game of tag.", "End the game.", "game"),
+        ("She tied the load to the cart.", "Click Load.", "Load"),
+        ("She reached the first turn of the stairs.", "Wait for your turn.", "turn"),
+        ("She made a left turn by the pier.", "Skip a turn.", "turn"),
+        ("Turn the key, Mara.", "Open the turn counter.", "turn"),
+        ("He took the next turn in the road.", "Pass the turn.", "turn"),
+        ("The key would not turn in the lock.", "Start your turn.", "turn"),
+        ("They took a turn at the wheel.", "Your turn begins.", "turn"),
+        ("He gave the key a quarter turn.", "A turn costs a coin.", "turn"),
+        ("Turn off the light.", "The turn counter flashed.", "turn"),
+        ("On the first turn of the stairs the kitchen timer rang.", "End turn.", "turn"),
+        ("They saw the wheel begin to turn.", "The turn timer expired.", "turn"),
+        ("She took a turn for the worse.", "End your turn.", "turn"),
+        ("She was born at the turn of the century.", "The turn order changed.", "turn"),
+        ("He watched each lamp in turn.", "Pass the turn.", "turn"),
+        ("Her voice was level and clear.", "Reach level 12.", "level"),
+        ("They reached sea level 3 hours before dusk.", "Reach level 3.", "level"),
+        ("She checked the emergency system 10 minutes before departure.", "Open system 10.", "system"),
+        ("The fuel level 20 seconds later was unchanged.", "Open level #2.", "level"),
+        ("He saw the wheel turn 3 times.", "Skip turn 3.", "turn"),
+        ("She found the record player 2 days later.", "Player 2 won.", "Player"),
+        ("The chess game 4 years ago was different.", "Begin game 4.", "game"),
+        ("She checked the alarm system 1.5 hours later.", "Open system 1.", "system"),
+        ("He kept the tray level.", "Tap level up.", "level"),
+        ("The sun was level with the window.", "Reach level 12.", "level"),
+        ("Keep the lamp level.", "Open the level menu.", "level"),
+        ("She used the rope to save him from drowning.", "Open a save file.", "save"),
+        ("The oil rose to shoulder level.", "Your level is seven.", "level"),
+        ("They crossed the upper level of the tower.", "Unlock the next level.", "level"),
+        ("She set down the heavy load.", "Open the load menu.", "load"),
+        ("A load of bricks arrived.", "Press load.", "load"),
+        ("They helped load the cart.", "Tap load to resume.", "load"),
+        ("She tried to save the child.", "Use the save slot.", "save"),
+        ("He jumped in to save her.", "Choose save.", "save"),
+        ("They hoped to save enough money.", "A save point appeared.", "save"),
+        ("The solar system filled the chart.", "The system granted a reward.", "system"),
+        ("The heating system rattled.", "Open the system menu.", "system"),
+        ("The record player still worked.", "The player gained a reward.", "player"),
+        ("A piano player took the stage.", "Reset the player profile.", "player"),
+        ("A chess game lasted all night.", "The game was over.", "game"),
+        ("The children played a game of cards.", "Pause the game.", "game"),
+        ("She had no option but to wait.", "Choose option B.", "option"),
+        ("The only option was to leave.", "Select the second option.", "option"),
+        ("They tried to restart the engine.", "Tap restart to begin.", "restart"),
+        ("The quest for a cure lasted years.", "The quest is complete.", "quest"),
+        ("The storm simulation ran all night.", "Stop the simulation.", "simulation"),
+        ("She checked the batting stats.", "View your stats.", "stats"),
+    ],
+)
+def test_ordinary_meaning_is_local_to_each_occurrence(prose, meta, word):
+    assert quick_validate_story(prose, language="en").passed
+    for sample in (prose + " " + meta, meta + " " + prose):
+        findings = quick_validate_story(sample, language="en").hard_findings
+        assert [f.code for f in findings] == ["FORBIDDEN_META_WORD"]
+        assert f"'{word}'" in findings[0].message
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "The stairway rose ahead. During the first turn she rolled a die.",
+        "The steps were steep. On the first turn she earned a bonus.",
+        "She climbed a staircase. Skip the first turn.",
+        "The staircase rose. End the first turn now.",
+        "Press the ‘Turn to speak’ button.",
+        "The first turn was skipped. The stairs were steep.",
+        "Follow the path. On the first turn she won the match.",
+        "Click the ‘Level ground’ button.",
+        "Click the ‘Tennis Player’ button.",
+        "Press the ‘Security System’ button.",
+        "After the first turn, spend the bonus on the next step.",
+        "She climbed the stairs. On the first turn she gained an extra move.",
+        "The path curved. By the second turn the timer ran out.",
+        "Turn the key. Select the ‘Turn the key’ button.",
+        "Click on the “Record Player” button.",
+        "Tap on the Heavy Load button.",
+        "Select the “Emergency System” button.",
+        "Choose the ‘Quest for a cure’ option.",
+        "Press “Save the child” to continue.",
+        "Click “Restart the engine” now.",
+        "Select ‘Load the cart’ to continue.",
+        "Tap the “Chess Game” button.",
+        "She climbed the stairs. The first turn has ended.",
+        "The stairs creaked. The first turn was over.",
+        "She reached the stairs. Wait for your next turn.",
+        "In turn two she won.",
+        "The indicator flashed at sea level 3.",
+        "Select the emergency system 10 minutes before departure.",
+        "It was her turn 3 days later.",
+        "The emergency system #10 failed.",
+        "They reached the upper level 3 hours before the level timer expired.",
+        "She could turn seven into eight on the turn counter.",
+        "Click “The Record Player” to continue.",
+        "Select the “Only option is to wait” button.",
+        "The player can load a saved game.",
+        "Check stats and gain XP.",
+    ],
+)
+def test_game_commands_still_take_priority_over_ordinary_phrases(sentence):
+    result = quick_validate_story(sentence, language="en")
+    assert any(f.code == "FORBIDDEN_META_WORD" for f in result.hard_findings)
+
+
+def test_chinese_everyday_compound_does_not_exempt_an_unrelated_menu_label():
+    ordinary = "她修好供暖系统，陪孩子玩游戏。"
+    assert quick_validate_story(ordinary, language="zh").passed
+    result = quick_validate_story(ordinary + "点击“游戏、存档”。", language="zh")
+    assert [f.code for f in result.hard_findings] == ["FORBIDDEN_META_WORD"] * 2
+
+
 def _seven_person_character_settings():
     return {
         "relationships": {

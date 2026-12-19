@@ -78,7 +78,7 @@ class EventGenerator:
         self.story_gen = StoryGenerator(self.ai_client, quality_level=quality_level)
         self.option_gen = OptionGenerator(self.ai_client)
         self.summary_gen = SummaryGenerator(self.ai_client)
-        self.quality_level = str(quality_level or "expert")
+        self.quality_level = self.story_gen.quality_level.value
         self.rewriter = StoryRewriter(
             self.ai_client,
             quality_level=self.quality_level,

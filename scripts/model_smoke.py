@@ -12,6 +12,7 @@ import copy
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -166,6 +167,81 @@ def _configure_safe_logging(event_log_path: Optional[Path] = None) -> ModelEvent
     return collector
 
 
+def _english_words(text: str) -> int:
+    from src.ai.budgets import measure_narrative_length
+
+    return measure_narrative_length(text, "en")
+
+
+_SENTENCE_END = re.compile(r"""[.!?]+["”’')\]]*(?=\s|$)""")
+
+
+def _english_fixture_issue(text: str, *, opening: bool) -> str:
+    """Check the fixed release fixture only. Never put generated text in the report."""
+    size = _english_words(text)
+    if opening:
+        # A sealed letter beside an open observatory would miss the assignment.
+        first = _SENTENCE_END.split(text, maxsplit=1)[0]
+        if not re.search(r"\btravell?er\b", first, re.I) or not re.search(
+            r"\bsealed\s+observatory\b", first, re.I
+        ):
+            return "opening_topic"
+        if not 60 <= size <= 90:
+            return "opening_length"
+    elif not 1 <= size <= 40:
+        return "continuation_length"
+    ends = list(_SENTENCE_END.finditer(text))
+    if not ends or ends[-1].end() != len(text):
+        return "opening_incomplete" if opening else "continuation_incomplete"
+    if not opening and len(ends) != 2:
+        return "continuation_sentences"
+    return ""
+
+
+def _generate_english_fixture(generator: Any, retries: list[str], *, story: str = "") -> str:
+    opening = not story
+    if opening:
+        prompt = (
+            "Write a fictional opening in 60-90 words about a traveler finding a sealed observatory. "
+            'Include both "traveler" and "sealed observatory" in the first sentence. Aim for 75 words. '
+            "End on a complete sentence. Return only the story text."
+        )
+        system = "You are a production story writer. Do not mention this test."
+    else:
+        prompt = (
+            "Continue this opening in two complete sentences, using at most 40 words in total. "
+            "Keep the observatory setting. Return only the continuation.\n\n" + story
+        )
+        system = "You are continuing a production story."
+
+    def sample(request: str) -> str:
+        result = generator.generate_completion(
+            request,
+            system_prompt=system,
+            language="en",
+            retry_count=1,
+            max_tokens=512 if opening else 256,
+            thinking=False,
+        )
+        return str(result or "").strip()
+
+    text = sample(prompt)
+    issue = _english_fixture_issue(text, opening=opening)
+    if not issue:
+        return text
+    # Retry just this stage once, keeping the accepted opening for a continuation.
+    retries.append(issue)
+    correction = (
+        'Start with the traveler discovering a "sealed observatory". Write 70 to 80 words.'
+        if opening else "Write exactly two short sentences of about 12 words each."
+    )
+    text = sample(f"Try again. {correction} Finish each sentence with punctuation.\n\n{prompt}")
+    issue = _english_fixture_issue(text, opening=opening)
+    if issue:
+        raise ValueError(issue)
+    return text
+
+
 def _run_text_checks(generator: Any) -> Dict[str, Any]:
     from src.observability.request_context import RequestContext, request_context
 
@@ -175,29 +251,9 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
         feature="release_model_smoke",
     )
     with request_context(context):
-        story = generator.generate_completion(
-            "Write a fictional opening in 60-90 words about a traveler finding a sealed observatory."
-            " End on a complete sentence. Return only the story text.",
-            system_prompt="You are a production story writer. Do not mention this test.",
-            language="en",
-            retry_count=1,
-            max_tokens=512,
-            thinking=False,
-        )
-        if not story or not story.strip():
-            raise ValueError("empty story output")
-        continuation = generator.generate_completion(
-            "Continue this opening in two complete sentences, using at most 40 words in total."
-            " Keep the observatory setting. Return only the continuation.\n\n"
-            f"{story}",
-            system_prompt="You are continuing a production story.",
-            language="en",
-            retry_count=1,
-            max_tokens=256,
-            thinking=False,
-        )
-        if not continuation or not continuation.strip():
-            raise ValueError("empty continuation output")
+        retries: list[str] = []
+        story = _generate_english_fixture(generator, retries)
+        continuation = _generate_english_fixture(generator, retries, story=story)
         options = generator.generate_options_only(
             story_description=story,
             player_state={"week": 0, "age": 22, "energy": 70, "mood": 60, "knowledge": 50},
@@ -220,9 +276,11 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
             raise ValueError("invalid JSON output")
     return {
         "story_nonempty": True,
-        "opening_words": len(story.split()),
+        "opening_words": _english_words(story),
+        "opening_topic_matched": True,
+        "quality_retries": retries,
         "continuation_nonempty": True,
-        "continuation_words": len(continuation.split()),
+        "continuation_words": _english_words(continuation),
         "options": len(options.options),
         "json_ok": True,
     }
@@ -274,6 +332,7 @@ def _run_story_origin_check(generator: Any, collector: ModelEventCollector) -> D
 
 def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optional[str]) -> Dict[str, Any]:
     """Exercise the real daily generator and durable save/reload used by play."""
+    from src.ai.budgets import measure_narrative_length, resolve_narrative_budget
     from src.ai.story_generator import StoryGenerator
     from src.ai.harness.quality_level import QualityLevel
     from src.api.deps import create_token
@@ -336,6 +395,10 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
             paragraphs = [p for p in event.event_description.split("\n\n") if p.strip()]
             if not paragraphs:
                 raise ValueError("daily_opening_body_missing")
+            limit = resolve_narrative_budget("round", "generate", "master", "zh").length.target_max
+            units = measure_narrative_length(event.event_description, "zh")
+            if units > limit:
+                raise ValueError("daily_opening_too_long")
             if not database.save_game_progress(game_id, loop.player_state):
                 raise RuntimeError("daily_opening_save_failed")
             reloaded = database.load_saved_game(game_id, user_id)
@@ -359,7 +422,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
             return {"game_id": game_id, "event_id": event.event_id, "persisted": True,
                     "options": len(event.options), "paragraphs": len(paragraphs), "provider_calls": calls,
                     "quality_level": generator.story_gen.quality_level.value, "story_date": event.story_date,
-                    "delivery_mode": delivery_mode}
+                    "story_units": units, "story_limit": limit, "delivery_mode": delivery_mode}
     finally:
         generator.ai_client.call = original_call
         loop.shutdown()

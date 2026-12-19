@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import json
-import logging
 import time
-from contextlib import contextmanager
 from dataclasses import replace
 
 import httpx
-import openai
 import pytest
 
 from config.feature_flags import reset_features, set_feature
-from scripts.model_smoke import ModelEventCollector, _run_text_checks
+from scripts.model_smoke import _run_text_checks
 from src.ai.budgets import (
     GenerationBudgetExceeded,
     GenerationCallTracker,
@@ -22,9 +19,9 @@ from src.ai.budgets import (
     resolve_narrative_budget,
 )
 from src.ai.client import AIResponseTruncatedError
-from src.ai.generator import EventGenerator
 from src.observability.model_telemetry import classify_model_error
 from src.services.base_extraction import BaseExtractionService
+from tests.story_provider import provider
 
 pytestmark = pytest.mark.unit
 
@@ -35,56 +32,6 @@ def features():
     set_feature("truncation_recovery", True)
     yield
     reset_features()
-
-
-@contextmanager
-def provider(*parts):
-    """Keep the real SDK, application client, telemetry and text/stream parsers."""
-    requests = []
-    collector = ModelEventCollector()
-    logger = logging.getLogger("model")
-    level = logger.level
-    logger.setLevel(logging.INFO)
-    logger.addHandler(collector)
-
-    def handle(request):
-        body = json.loads(request.content)
-        requests.append((body, request.extensions["timeout"]["read"]))
-        assert len(requests) <= len(parts), "unexpected extra provider call"
-        part = parts[len(requests) - 1]
-        if isinstance(part, httpx.Response):
-            return part
-        text, reason = part
-        chunk = {"id": "test", "model": body["model"], "created": 1}
-        chunk["usage"] = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
-        choice = {"index": 0, "finish_reason": reason}
-        if body.get("stream"):
-            choice["delta"] = {"content": text}
-            chunk.update(object="chat.completion.chunk", choices=[choice])
-            return httpx.Response(
-                200,
-                headers={"Content-Type": "text/event-stream"},
-                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
-            )
-        choice["message"] = {"role": "assistant", "content": text}
-        chunk.update(object="chat.completion", choices=[choice])
-        return httpx.Response(200, json=chunk)
-
-    try:
-        with httpx.Client(transport=httpx.MockTransport(handle)) as http:
-            generator = EventGenerator(
-                api_key="test-only", model="deepseek-v4-flash", use_cache=False
-            )
-            generator.ai_client.client = openai.OpenAI(
-                api_key="test-only",
-                base_url="https://test.invalid/v1",
-                http_client=http,
-                max_retries=0,
-            )
-            yield generator, requests, collector.events
-    finally:
-        logger.removeHandler(collector)
-        logger.setLevel(level)
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -209,14 +156,14 @@ def test_unfinished_recovery_cannot_be_accepted(bad_end):
     assert len(requests) == 2
 
 
-@pytest.mark.parametrize("double_cut", [False, True])
-def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(double_cut):
+@pytest.fixture
+def smoke_text():
     opening = (
         "On the last morning of winter, a traveler reached a sealed observatory. "
         "She brushed snow from the brass lock and held her lantern close. "
         "Inside the keyhole a star was turning, its light just bright enough "
         "to reveal a tiny inscription in her own handwriting. She knew that "
-        "the words would fade the instant she read them aloud."
+        "the words would fade the instant she read them aloud to herself."
     )
     continuation = "She closed her eyes. Behind the door a clock began to strike."
     options = json.dumps(
@@ -232,6 +179,12 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
             ]
         }
     )
+    return opening, continuation, options, '{"ok":true,"items":["ready"]}'
+
+
+@pytest.mark.parametrize("double_cut", [False, True])
+def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(double_cut, smoke_text):
+    opening, continuation, options, structured = smoke_text
     opening_parts = (
         # The first cut is inside "traveler". The second includes the requested
         # four-word overlap and ends at a space, so the third needs no overlap.
@@ -243,7 +196,7 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
         *opening_parts,
         (continuation, "stop"),
         (options, "stop"),
-        ('{"ok":true,"items":["ready"]}', "stop"),
+        (structured, "stop"),
     ) as (gen, requests, events):
         details = _run_text_checks(gen)
     assert len(requests) == len(events) == len(opening_parts) + 3
@@ -259,6 +212,87 @@ def test_release_smoke_bounds_english_text_and_continues_the_actual_opening(doub
     assert details["opening_words"] == len(opening.split())
     assert details["continuation_words"] == len(continuation.split())
     assert opening not in json.dumps(details)
+
+
+@pytest.mark.parametrize(
+    "invalid,reason",
+    [
+        ("door", "opening_topic"),
+        ("observatorykeeper", "opening_topic"),
+        ("unsealed", "opening_topic"),
+        ("sealed letter", "opening_topic"),
+        ("late topic", "opening_topic"),
+        ("no traveler", "opening_topic"),
+        ("word boundary", "opening_length"),
+        ("too few", "opening_length"),
+        ("too many", "opening_length"),
+        ("unfinished", "opening_incomplete"),
+    ],
+)
+def test_smoke_rechecks_the_revised_opening_before_using_it(smoke_text, invalid, reason):
+    opening = smoke_text[0]
+    rejected = {
+        "door": opening.replace("sealed observatory", "iron door"),
+        "observatorykeeper": opening.replace("observatory", "observatorykeeper"),
+        "unsealed": opening.replace("sealed observatory", "open observatory"),
+        "sealed letter": opening.replace("sealed observatory", "sealed letter at an open observatory"),
+        "late topic": "The traveler stared. " + opening,
+        "no traveler": opening.replace("traveler", "cat"),
+        "word boundary": opening + " snow—ice" * 16 + ".",
+        "too few": opening.replace("last morning", "morning"),
+        "too many": opening + " The snow fell." * 11,
+        "unfinished": opening.rstrip("."),
+    }[invalid]
+    with provider(*[(s, "stop") for s in (rejected, *smoke_text)]) as (gen, requests, events):
+        details = _run_text_checks(gen)
+    assert len(requests) == len(events) == 5
+    assert details["opening_words"] == 60 and details["opening_topic_matched"]
+    assert details["quality_retries"] == [reason]
+    assert opening in requests[2][0]["messages"][-1]["content"]
+    assert rejected not in requests[1][0]["messages"][-1]["content"]
+    assert rejected not in json.dumps(details)
+
+
+@pytest.mark.parametrize(
+    "draft,reason",
+    [
+        ("She waited. " + "Snow " * 38 + "fell.", "continuation_length"),
+        ("She waited. He listened", "continuation_incomplete"),
+        ("Night fell.", "continuation_sentences"),
+        ("She waited. Night fell. The stars rose.", "continuation_sentences"),
+    ],
+)
+def test_smoke_repairs_only_the_out_of_contract_continuation(smoke_text, draft, reason):
+    opening, continuation, options, structured = smoke_text
+    parts = (opening, draft, continuation, options, structured)
+    with provider(*[(s, "stop") for s in parts]) as (gen, requests, events):
+        details = _run_text_checks(gen)
+    assert len(requests) == len(events) == 5
+    assert all(opening in req["messages"][-1]["content"] for req, _ in requests[1:3])
+    assert details["continuation_words"] == 12 and details["quality_retries"] == [reason]
+
+
+def test_smoke_rejects_repeated_off_topic_stops_before_generating_options(smoke_text):
+    wrong = smoke_text[0].replace("sealed observatory", "iron door")
+    parts = (wrong, wrong, *smoke_text[2:])
+    with provider(*[(s, "stop") for s in parts]) as (gen, requests, events):
+        with pytest.raises(ValueError, match="opening_topic") as exc:
+            _run_text_checks(gen)
+    assert wrong not in str(exc.value)
+    assert len(requests) == len(events) == 2
+
+
+def test_smoke_accepts_inclusive_upper_bounds_and_closing_quotes(smoke_text):
+    opening, _, options, structured = smoke_text
+    opening += " The snow fell." * 10
+    continuation = "“" + "Go " * 18 + "now!” She " + "ran " * 19 + "home."
+    with provider(
+        (opening, "stop"), (continuation, "stop"), (options, "stop"), (structured, "stop")
+    ) as (gen, requests, events):
+        details = _run_text_checks(gen)
+    assert (details["opening_words"], details["continuation_words"]) == (90, 40)
+    assert not details["quality_retries"]
+    assert len(requests) == len(events) == 4
 
 
 def test_extraction_recovery_keeps_non_thinking_policy_and_language():
@@ -843,11 +877,45 @@ async def test_opening_sse_recovers_twice_and_replays_only_the_completed_story(
 async def test_opening_recovery_counts_the_whole_draft_beyond_the_excerpt(
     opening_sse, language, part, end, hint
 ):
-    with provider((part, "length"), (end, "stop")) as (gen, requests, events):
+    fixed = "The light fades." if language == "en" else "灯熄灭了。"
+    with provider((part, "length"), (end, "stop"), (fixed, "stop")) as (gen, requests, events):
         response = await opening_sse(gen, language)
-    assert response[-1] == ("complete", {"full_story": part + end})
+        cached = await opening_sse(gen, language)
+    assert response[-1] == cached[-1] == ("complete", {"full_story": fixed})
+    assert "".join(s for k, s in response if k == "story") == fixed
     assert hint in requests[1][0]["messages"][-1]["content"]
-    assert len(requests) == len(events) == 2
+    assert ("356" if language == "en" else "509") in requests[2][0]["messages"][-1]["content"]
+    assert len(requests) == len(events) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_legacy_opening_only_streams_and_caches_in_range_content(opening_sse, language):
+    set_feature("unified_narrative_budgets", False)
+    fixed = ("Lights faded. " * 200).strip() if language == "en" else "灯灭了。" * 100
+    overflow = ("Cold. " if language == "en" else "夜") + fixed
+    with provider((overflow, "stop"), (fixed, "stop")) as (gen, requests, _):
+        result = await opening_sse(gen, language)
+        cached = await opening_sse(gen, language)
+    assert result[-1] == cached[-1] == ("complete", {"full_story": fixed})
+    assert "".join(s for k, s in result if k == "story") == fixed
+    assert cached[0][1]["phase"] == "cached"
+    assert len(requests) == 2 and all(req["max_tokens"] == 4096 for req, _ in requests)
+    assert "401" in requests[1][0]["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_overlong_opening_after_a_cut_cannot_escape_fast_budget_or_enter_cache(opening_sse):
+    with provider(("Rain fell. " * 175, "length"), ("Dawn.", "stop"), ("Day broke.", "stop")) as (
+        gen, requests, _,
+    ):
+        gen.quality_level = "fast"
+        result = await opening_sse(gen, "en")
+        assert result[-1][0] == "error" and len(requests) == 2
+        assert all(kind not in {"complete", "story"} for kind, _ in result)
+        fresh = await opening_sse(gen, "en")
+        assert fresh[-1] == ("complete", {"full_story": "Day broke."})
+        assert len(requests) == 3
 
 
 @pytest.mark.asyncio
@@ -861,7 +929,7 @@ async def test_opening_sse_exhaustion_does_not_cache_or_complete_a_fragment(open
         assert len(requests) == 4
         second = await opening_sse(gen, "en")
     assert first[-1][0] == "error" and all(kind != "complete" for kind, _ in first)
-    assert [text for kind, text in first if kind == "story"] == ["Not finished. "]
+    assert [text for kind, text in first if kind == "story"] == ["Not finished."]
     assert second[-1] == ("complete", {"full_story": "All done."})
     assert len(requests) == len(events) == 5
 
@@ -1035,7 +1103,8 @@ def test_post_choice_providers_reserve_the_output_for_content(path, monkeypatch)
         monkeypatch.setattr(
             ConsistencyValidator,
             "validate_story",
-            lambda *_a, **_kw: ValidationResult(
+            lambda *_a, **_kw: ValidationResult(passed=True)
+            if _kw["story_text"] == "She lit the lamp." else ValidationResult(
                 passed=False,
                 issues=[ConsistencyIssue("causal", "CRITICAL", "Unlit lamp", "Light it")],
                 fix_instructions="Light the lamp.",
@@ -1358,3 +1427,31 @@ def test_relationship_summary_confirms_an_english_word_boundary():
         )
     assert summary == "Mara is the lighthouse keeper."
     assert requests[1][0]["messages"][-1]["content"].endswith("Mara is the lighthouse")
+
+
+@pytest.mark.asyncio
+async def test_opening_cache_rechecks_limits_after_switching_config(opening_sse):
+    set_feature("unified_narrative_budgets", False)
+    old = ("Rain fell. " * 192).strip()
+    with provider((old, "stop"), ("Mara rested.", "stop")) as (gen, requests, _):
+        legacy = await opening_sse(gen, "en")
+        assert legacy[-1][1]["full_story"] == old
+        set_feature("unified_narrative_budgets", True)
+        result = await opening_sse(gen, "en")
+        assert result[-1] == ("complete", {"full_story": "Mara rested."})
+        assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_oversized_local_opening_never_enters_the_replay_cache(monkeypatch, opening_sse):
+    from src.game.character_creation import CharacterCreator
+
+    monkeypatch.setattr(
+        CharacterCreator, "generate_opening_story", lambda *_a, **_kw: iter(["Rain. " * 351])
+    )
+    with provider() as (gen, requests, _):
+        result = await opening_sse(gen, "en")
+        assert result[-1][0] == "error"
+        assert all(kind not in {"story", "complete"} for kind, _ in result)
+        assert (await opening_sse(gen, "en"))[0] == ("status", {"phase": "preparing"})
+    assert not requests

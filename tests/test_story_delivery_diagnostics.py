@@ -146,7 +146,7 @@ def test_safe_first_day_reloads_from_file_database_and_owned_api(file_story_data
         loop.shutdown()
 
 
-@pytest.mark.parametrize('rejection', ['none', 'judge', 'ledger', 'keyword_variance', 'past_age', 'delayed_opening', 'single_paragraph', 'cross_sentence_age', 'historical_document', 'attributed_speech'])
+@pytest.mark.parametrize('rejection', ['oversize', 'none', 'judge', 'ledger', 'keyword_variance', 'past_age', 'delayed_opening', 'single_paragraph', 'cross_sentence_age', 'historical_document', 'attributed_speech'])
 def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(file_story_database, monkeypatch, tmp_path, rejection, caplog):
     caplog.set_level('INFO', logger='diagnostic')
     from scripts import model_smoke
@@ -190,7 +190,22 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
             {'text': '整理粮道文书，列出待查问题', 'effects': {}},
             {'text': '走访熟悉边地的人，询问行程', 'effects': {}}]}, ensure_ascii=False)
     monkeypatch.setattr(ai.ai_client, 'call', provider)
+    if rejection == 'oversize':
+        from src.game.game_loop import GameLoop
+        generate = GameLoop.generate_round_event
+
+        def bypass_product_limit(self, **kwargs):
+            event = generate(self, **kwargs)
+            event.event_description = '雨。' * 1100 + '夜'
+            return event
+
+        monkeypatch.setattr(GameLoop, 'generate_round_event', bypass_product_limit)
+        with pytest.raises(ValueError, match='daily_opening_too_long'):
+            model_smoke._run_daily_opening_check(ai, tmp_path, None)
+        assert not (tmp_path / 'smoke-browser-session.json').exists()
+        return
     result = model_smoke._run_daily_opening_check(ai, tmp_path, None)
+    assert 0 < result["story_units"] <= result["story_limit"] == 2200
     assert result['delivery_mode'] == ('model' if rejection in {'none', 'keyword_variance', 'past_age', 'delayed_opening', 'single_paragraph', 'cross_sentence_age', 'historical_document', 'attributed_speech'} else 'safe_first_day')
     if rejection in {'judge', 'ledger'}:
         checks = [r.event_data for r in caplog.records if hasattr(r, 'event_data')

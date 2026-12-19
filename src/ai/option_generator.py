@@ -34,8 +34,35 @@ OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS = 45.0
 
 
 def _normalize_option_text(text: str) -> str:
-    """Normalize option text for generic-option matching."""
+    """Normalize option text for deduplication and recommendation matching."""
     return re.sub(r"[\s，。！？、,.!?]+", "", text).lower()
+
+
+# Match generic choices as whole actions. "rest" inside "forest" and the
+# verb in "Study the sealed letter" do not make the choice generic.
+_GENERIC_EN = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, GENERIC_OPTION_TEXTS["en"])) + r")\b"
+)
+_GENERIC_ZH = re.compile("|".join(map(re.escape, GENERIC_OPTION_TEXTS["zh"])))
+_FILLER_EN = frozenset(
+    "a an the to for some now just it this that about on over and or take have keep "
+    "maintain stay go do again more hard harder while little bit longer going doing "
+    "things as they are focus get back briefly quietly first then ahead further".split()
+)
+_FILLER_ZH = re.compile(
+    r"保持平常心|一会儿?|一下子?|好好|继续|努力|暂时|暂且|选择|原地|一点|一阵|再说"
+    r"|然后|或者|还是|先|再|去|多|下|吧|了|就|和|或"
+)
+
+
+def _is_generic_option(text: str, language: str) -> bool:
+    if language == "zh":
+        compact = re.sub(r"[\W_]+", "", text)
+        rest, count = _GENERIC_ZH.subn("", compact)
+        return count > 0 and not _FILLER_ZH.sub("", rest)
+    words = " ".join(re.findall(r"[^\W_]+", text.casefold()))
+    rest, count = _GENERIC_EN.subn(" ", words)
+    return count > 0 and all(word in _FILLER_EN for word in rest.split())
 
 
 class OptionGenerator:
@@ -306,6 +333,9 @@ class OptionGenerator:
             if not text or not key or key in seen or key in recent:
                 continue
             if measure_option_length(text, language) > display_budget.repair_threshold:
+                continue
+            # Repair only this slot while sibling choices and prose are still available.
+            if _is_generic_option(text, language):
                 continue
             merged.append(option.model_copy(update={"text": text}))
             seen.add(key)
@@ -734,9 +764,6 @@ class OptionGenerator:
         """
         issues = []
 
-        # 使用共享常量
-        generic_options = GENERIC_OPTION_TEXTS
-
         if not event.options or len(event.options) < 2:
             issues.append("Less than 2 options generated")
             return issues
@@ -756,14 +783,7 @@ class OptionGenerator:
                     )
 
             # 检查是否是通用选项（与故事无关）
-            normalized_option_text = _normalize_option_text(option.text)
-            normalized_generic_options = [
-                _normalize_option_text(g) for g in generic_options.get(language, [])
-            ]
-            if normalized_option_text in normalized_generic_options or any(
-                generic in normalized_option_text
-                for generic in normalized_generic_options
-            ):
+            if _is_generic_option(option.text, language):
                 if language == "zh":
                     issues.append(
                         f"选项{i+1}「{option.text}」过于通用，应与故事情境相关"

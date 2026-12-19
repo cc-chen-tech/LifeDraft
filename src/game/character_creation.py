@@ -9,16 +9,21 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 import openai
 
-from config.feature_flags import get_feature
 from config.prompts import (get_character_setting_prompt,
                             get_initial_attributes_prompt,
                             get_opening_story_prompt,
                             get_relationship_person_prompt,
                             get_relationships_summary_prompt,
                             get_story_origin_prompt)
-from src.ai.budgets import (GenerationCallTracker, GenerationOperation,
-                            NarrativeKind, format_length_requirement,
-                            resolve_narrative_budget)
+from src.ai.budgets import (
+    GenerationCallTracker,
+    NarrativeKind,
+    format_length_guard,
+    format_length_requirement,
+    measure_narrative_length,
+    resolve_scene_budget,
+)
+from src.ai.prose_length import generate_bounded_prose
 from src.ai.generator import EventGenerator
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
@@ -1233,19 +1238,10 @@ class CharacterCreator:
         formatted_members = self._format_family_members(
             family.get("family_members", []), self.language
         )
-        narrative_budget = None
-        generation_tracker = None
-        length_requirement = None
-        if get_feature("unified_narrative_budgets"):
-            quality_level = str(getattr(self.ai_generator, "quality_level", None) or "expert")
-            narrative_budget = resolve_narrative_budget(
-                NarrativeKind.OPENING,
-                GenerationOperation.GENERATE,
-                quality_level,
-                self.language,
-            )
-            generation_tracker = GenerationCallTracker(narrative_budget)
-            length_requirement = format_length_requirement(narrative_budget)
+        quality = getattr(self.ai_generator, "quality_level", None) or "expert"
+        budget = resolve_scene_budget(NarrativeKind.OPENING, quality, self.language)
+        tracker = GenerationCallTracker(budget)
+        length_requirement = f"{format_length_requirement(budget)}. {format_length_guard(budget)}"
 
         prompt = get_opening_story_prompt(
             character_settings=character_settings,
@@ -1257,38 +1253,70 @@ class CharacterCreator:
         )
 
         request: Dict[str, Any] = {
-            "prompt": prompt,
             "system_prompt": (
                 "You are a skilled storyteller. Create engaging narrative openings "
                 "based on character backgrounds."
             ),
             "temperature": 0.9,
-            "max_tokens": narrative_budget.max_output_tokens if narrative_budget is not None else 4096,
+            "max_tokens": budget.max_output_tokens,
             "thinking": False,
-            "generation_tracker": generation_tracker,
-            "request_timeout": generation_tracker.cap_timeout() if generation_tracker else None,
+            "generation_tracker": tracker,
         }
-        preview_started = False
+        preview = ""
+        hold = False
+        started = False
 
         def forward(text: str) -> None:
-            nonlocal preview_started
-            if text and stream_callback is not None:
-                preview_started = True
-                stream_callback(text)
+            nonlocal preview, hold, started
+            if not text or stream_callback is None:
+                return
+            started = True
+            if hold:
+                return
+            # Preview a short introduction immediately. Keep the rest private
+            # until the whole opening (including recovered prose) fits.
+            fragment = text if preview else text.lstrip()
+            if measure_narrative_length(preview + fragment, self.language) > budget.length.target_min // 4:
+                hold = True
+                return
+            hold = bool(re.search(r"[.!?。！？\n]", fragment))
+            if hold:
+                fragment = fragment.rstrip()
+            preview += fragment
+            if fragment:
+                stream_callback(fragment)
+
+        def generate(user_prompt: str) -> str:
+            nonlocal hold
+            if user_prompt != prompt and preview:
+                user_prompt += (
+                    f"\n开头已展示，必须原样保留以下开头，只精简后文。返回含此开头的全文。\n{preview}"
+                    if self.language == "zh"
+                    else f"\nCopy this visible opening verbatim at the start of the full revision.\n{preview}"
+                )
+            story = self.ai_generator.generate_completion(
+                **request, prompt=user_prompt, language=self.language,
+                stream_callback=forward, request_timeout=tracker.cap_timeout(),
+            )
+            hold = True
+            return story
 
         try:
             if stream_callback is None:
-                return self.ai_generator.generate_stream(**request)  # type: ignore[no-any-return]
-
-            # Preview deltas go to SSE. Only a verified final result can be cached.
-            return self.ai_generator.generate_completion(
-                **request, language=self.language, stream_callback=forward
-            )
+                return self.ai_generator.generate_stream(  # type: ignore[no-any-return]
+                    **request, prompt=prompt, request_timeout=tracker.cap_timeout()
+                )
+            story = generate_bounded_prose(prompt, budget, generate)
+            if not story.startswith(preview):
+                raise ValueError("Opening revision changed the visible preview")
+            if len(story) > len(preview):
+                stream_callback(story[len(preview):])
+            return story
         except Exception as exc:
             # Preserve the local fallback for an initial provider outage. Never
             # replace a streamed prefix, filtered text or failed recovery with it.
             if stream_callback is not None and (
-                preview_started or not isinstance(exc, openai.APIError)
+                started or not isinstance(exc, openai.APIError)
             ):
                 raise
             logger.warning("Opening story unavailable (%s), using fallback", type(exc).__name__)
