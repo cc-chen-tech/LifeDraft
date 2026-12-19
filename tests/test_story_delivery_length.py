@@ -288,11 +288,13 @@ def test_opening_repair_preserves_the_live_intro_and_never_appends_a_second_draf
     chunks = []
     intro = "The rain stopped."
     final = ("The night fell." if changes_preview else intro) + " Mara went inside."
+    prompts = []
 
     class Streaming:
         quality_level = "expert"
 
         def generate_completion(self, *, prompt, stream_callback, generation_tracker, **kwargs):
+            prompts.append(prompt)
             if generation_tracker.consume("prose") == 1:
                 stream_callback("The rain")
                 stream_callback(" stopped.")
@@ -300,7 +302,11 @@ def test_opening_repair_preserves_the_live_intro_and_never_appends_a_second_draf
                 tail = " She waited." * 200
                 stream_callback(tail)
                 return intro + tail
-            assert "403" in prompt and intro in prompt
+            assert prompt.endswith(intro)
+            if len(prompts) == 2:
+                assert "403" in prompt
+            else:
+                assert changes_preview and final in prompt and "visible opening changed" in prompt
             stream_callback(final)
             return final
 
@@ -312,9 +318,9 @@ def test_opening_repair_preserves_the_live_intro_and_never_appends_a_second_draf
     if changes_preview:
         with pytest.raises(ValueError, match="preview"):
             create()
-        assert "".join(chunks) == intro
+        assert "".join(chunks) == intro and len(prompts) == 3
     else:
-        assert create() == "".join(chunks) == final
+        assert create() == "".join(chunks) == final and len(prompts) == 2
 
 
 def test_quality_enum_does_not_fall_back_to_expert_limits():
