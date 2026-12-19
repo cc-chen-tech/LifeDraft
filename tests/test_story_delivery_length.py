@@ -238,10 +238,14 @@ def test_choice_repair_is_checked_again_before_it_can_be_streamed(monkeypatch, r
         monkeypatch.setattr(
             ConsistencyValidator,
             "validate_story",
-            lambda *_a, **_kw: ValidationResult(
-                passed=False,
-                issues=[ConsistencyIssue("causal", "CRITICAL", "Unlit lamp", "Light it")],
-                fix_instructions="Light the lamp.",
+            lambda *_a, **_kw: (
+                ValidationResult(passed=True)
+                if _kw["story_text"] == "Mara lit the lamp."
+                else ValidationResult(
+                    passed=False,
+                    issues=[ConsistencyIssue("causal", "CRITICAL", "Unlit lamp", "Light it")],
+                    fix_instructions="Light the lamp.",
+                )
             ),
         )
     chunks = []
@@ -362,3 +366,125 @@ def test_daily_segment_rewrite_is_bounded_before_options_or_commit(success):
             assert (
                 loop.current_event.model_dump() == loop.player_state.current_event_data == previous
             )
+
+
+def test_fast_choice_cannot_commit_an_invalid_edit_when_the_prose_budget_is_spent():
+    from src.ai.models import GameEvent
+    from src.ai.story_exceptions import StoryContinuationFailure
+    from src.game.game_loop import GameLoop
+
+    chunks = []
+    with provider(("Rain fell. " * 401, "stop"), ("Click the Save button.", "stop")) as (
+        gen,
+        requests,
+        _,
+    ):
+        gen.quality_level = "fast"
+        loop = GameLoop(language="en", ai_generator=gen, quality_level="fast")
+        try:
+            loop.load_game(PlayerState(player_name="Mara", week=3).to_dict())
+            loop.current_event = GameEvent(event_description="Rain fell.", **_OPTIONS)
+            before = loop.player_state.model_dump()
+            with pytest.raises(StoryContinuationFailure):
+                loop.make_round_choice(0, stream_callback=chunks.append)
+            assert loop.player_state.model_dump() == before
+            assert not chunks
+        finally:
+            loop.shutdown()
+    assert len(requests) == 2
+
+
+@pytest.mark.parametrize("regenerate", [True, False])
+def test_fast_rewrite_rejects_an_invalid_edit_even_if_no_further_call_is_possible(regenerate):
+    from src.ai.story_exceptions import StoryRewriteFailure
+    from src.ai.story_rewriter import StoryRewriter
+    from src.game.daily_event_revision import rewrite_daily_event_atomically
+    from tests.test_daily_event_revision import FakeLoop
+
+    loop = FakeLoop()
+    original = ("Mara waited. " * 208).strip()
+    loop.current_event.event_description = original
+    loop.player_state.current_event_data = loop.current_event.model_dump()
+    before = loop.current_event.model_dump()
+    chunks = []
+    with provider(
+        ("Rain fell. " * 226, "stop"),
+        ("Click the Save button.", "stop"),
+        (json.dumps(_OPTIONS), "stop"),
+    ) as (gen, requests, _):
+        gen.rewriter = StoryRewriter(gen.ai_client, "fast")
+        loop.ai_generator = gen
+        with pytest.raises(StoryRewriteFailure):
+            if regenerate:
+                gen.regenerate_story(
+                    {"timeline": _TIMELINE}, {}, "", "en", stream_callback=chunks.append
+                )
+            else:
+                rewrite_daily_event_atomically(
+                    loop,
+                    full_story=original,
+                    segment_to_replace=original,
+                    language="en",
+                    user_instruction="Shorten the scene.",
+                )
+    assert loop.current_event.model_dump() == loop.player_state.current_event_data == before
+    assert len(requests) == 2
+    assert not chunks
+
+
+def test_choice_consistency_repair_cannot_deliver_an_invalid_shortened_revision():
+    from src.ai.story_exceptions import StoryContinuationFailure
+    from src.game.story_service import StoryService
+    from tests.test_story_generation_repair_gates import _CONFLICT
+
+    chunks = []
+    with provider(
+        ("Mara opened the door.", "stop"),
+        (_CONFLICT, "stop"),
+        ("Rain fell. " * 401, "stop"),
+        ("Click the Save button.", "stop"),
+    ) as (gen, requests, _):
+        with pytest.raises(StoryContinuationFailure):
+            StoryService(gen, language="en").generate_story_continuation(
+                "A sealed gate.",
+                "Wait.",
+                {},
+                player_state={"week": 3},
+                stream_callback=chunks.append,
+            )
+    assert len(requests) == 4 and not chunks
+
+
+@pytest.mark.parametrize("pass_revision", [False, True])
+def test_choice_consistency_rechecks_the_exact_edited_text(pass_revision):
+    from src.ai.story_exceptions import StoryContinuationFailure
+    from src.game.story_service import StoryService
+    from tests.test_story_generation_repair_gates import _CONFLICT
+
+    final = "Mara waited for the courier."
+    verdict = '{"issues":[],"should_retry":false}' if pass_revision else _CONFLICT
+    chunks = []
+    with provider(
+        ("Mara left immediately.", "stop"),
+        (_CONFLICT, "stop"),
+        (final, "stop"),
+        (verdict, "stop"),
+    ) as (gen, requests, _):
+
+        def continue_story():
+            return StoryService(gen, language="en").generate_story_continuation(
+                "A sealed gate.",
+                "Wait.",
+                {},
+                player_state={"week": 3},
+                stream_callback=chunks.append,
+            )
+
+        if pass_revision:
+            assert continue_story() == final
+            assert chunks == [final]
+        else:
+            with pytest.raises(StoryContinuationFailure):
+                continue_story()
+            assert chunks == []
+        assert len(requests) == 4 and final in requests[3][0]["messages"][-1]["content"]

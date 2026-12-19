@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Optional
 from config.feature_flags import get_feature
 from config.prompts import get_story_only_prompt
 from config.prompts.story_prompts import _build_zh_chapter_constraint
-from src.ai.budgets import (GenerationBudgetError, GenerationCallTracker,
+from src.ai.budgets import (GenerationCallTracker,
                             GenerationOperation, NarrativeBudget,
                             NarrativeKind, format_length_requirement,
                             measure_narrative_length, resolve_narrative_budget)
@@ -370,24 +370,20 @@ Please rewrite the specified segment according to the user's request:
                 + "\nRewrite the complete story while strictly following the character setup, world boundary, and preset key people relationships."
             )
 
-        try:
-            retry_story = self._call_prose(
-                generation_tracker,
-                language=language,
-                system_prompt=sys_prompt,
-                user_prompt=retry_prompt,
-                temperature=0.65,
-                max_tokens=(
-                    narrative_budget.max_output_tokens if narrative_budget is not None else 4096
-                ),
-                stream_callback=stream_callback,
-                frequency_penalty=0.3,
-                presence_penalty=0.3,
-                thinking=False,
-            )
-        except GenerationBudgetError as exc:
-            logger.warning("Keeping complete rewrite after budget exhaustion: %s", exc)
-            return rewritten_story
+        retry_story = self._call_prose(
+            generation_tracker,
+            language=language,
+            system_prompt=sys_prompt,
+            user_prompt=retry_prompt,
+            temperature=0.65,
+            max_tokens=(
+                narrative_budget.max_output_tokens if narrative_budget is not None else 4096
+            ),
+            stream_callback=stream_callback,
+            frequency_penalty=0.3,
+            presence_penalty=0.3,
+            thinking=False,
+        )
         retry_result = quick_validate_story(
             story_text=retry_story,
             character_settings=character_settings,
@@ -546,32 +542,22 @@ Please generate a brand new story based on the above context, ensuring logical c
                         + retry_lines
                         + "\nRegenerate the story while strictly following the character setup, realistic-world boundary, and preset key people relationships."
                     )
-                try:
-                    regenerated_story = self._call_prose(
-                        generation_tracker,
-                        language=language,
-                        system_prompt=sys_prompt,
-                        user_prompt=retry_prompt,
-                        temperature=0.65,
-                        max_tokens=(
-                            narrative_budget.max_output_tokens
-                            if narrative_budget is not None
-                            else 4096
-                        ),
-                        stream_callback=stream_callback,
-                        frequency_penalty=0.3,
-                        presence_penalty=0.3,
-                        thinking=False,
-                    )
-                except GenerationBudgetError as exc:
-                    logger.warning(
-                        "Keeping complete regeneration after budget exhaustion: %s",
-                        exc,
-                    )
-                    return apply_professional_risk_guardrail(
-                        regenerated_story,
-                        language=language,
-                    )
+                regenerated_story = self._call_prose(
+                    generation_tracker,
+                    language=language,
+                    system_prompt=sys_prompt,
+                    user_prompt=retry_prompt,
+                    temperature=0.65,
+                    max_tokens=(
+                        narrative_budget.max_output_tokens
+                        if narrative_budget is not None
+                        else 4096
+                    ),
+                    stream_callback=stream_callback,
+                    frequency_penalty=0.3,
+                    presence_penalty=0.3,
+                    thinking=False,
+                )
                 retry_result = quick_validate_story(
                     story_text=regenerated_story,
                     character_settings=character_settings,

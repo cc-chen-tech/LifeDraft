@@ -1103,7 +1103,8 @@ def test_post_choice_providers_reserve_the_output_for_content(path, monkeypatch)
         monkeypatch.setattr(
             ConsistencyValidator,
             "validate_story",
-            lambda *_a, **_kw: ValidationResult(
+            lambda *_a, **_kw: ValidationResult(passed=True)
+            if _kw["story_text"] == "She lit the lamp." else ValidationResult(
                 passed=False,
                 issues=[ConsistencyIssue("causal", "CRITICAL", "Unlit lamp", "Light it")],
                 fix_instructions="Light the lamp.",
