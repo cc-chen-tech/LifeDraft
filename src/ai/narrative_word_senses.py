@@ -416,10 +416,16 @@ _LABEL_CLAUSE = (
 # establishes its ordinary meaning ("Click Keep the Camera Level").
 # Match a governing verb, not arbitrary words after a physical gesture.
 _POSITION_WORD = r"(?:at|by|on|in|around|after|before|past|beyond|above|below|near)"
-_LABEL_ACTION = (
+_LABEL_VERB = (
     r"(?:use|keep|hold|watch|play|start|find|show|view|open|close|read|check|inspect|examine"
     r"|adjust|measure|test|repair|fix|operate|install|activate|raise|lower|move|pick[ \t]+up|look[ \t]+at"
-    r"|make|take|stop|pass|round|reach|approach|follow)"
+    r"|make|take|stop|pass|round|reach|approach|follow|lift)"
+)
+# A second action can share the label ("Use the key to turn..." or
+# "Start the pump and raise..."). Never cross punctuation or a line.
+_LABEL_ACTION = (
+    rf"{_LABEL_VERB}"
+    rf"(?:[ \t]+(?:(?!(?:and|or|to)\b)[a-z-]+[ \t]+){{1,3}}(?:to|and)(?:[ \t]+{_LABEL_VERB})?)?"
     rf"(?:[ \t]+(?:{_TOOL_OWNER}|an|this|that))?"
 )
 _CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
@@ -441,8 +447,10 @@ _UI_COMMAND = re.compile(
     # an open quote already belong to the quoted text.
     rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}"
     r"""(?P<quoted>"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?"""
-    rf"(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?"
-    rf"(?:(?P<location>{_POSITION_WORD})[ \t]+(?:(?:the|an?)[ \t]+)?)?$",
+    # Keep the whole unquoted phrase together. The gesture before a bare
+    # verb can also be a noun ("a gentle push move the heavy load").
+    rf"(?P<phrase>(?:{_LABEL_CLAUSE}[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?"
+    rf"(?:{_POSITION_WORD}[ \t]+(?:(?:the|an?)[ \t]+)?)?)$",
     re.I,
 )
 # A bare object of the gesture ("push of the button") must end before
@@ -591,13 +599,13 @@ def _is_ui_command(before: str, end: Optional[int] = None) -> bool:
     # An explicit label or a direct imperative still controls the verb.
     # "At the hairpin turn" can follow either the command "Click"
     # or the sound described by "she heard a click".
-    if not command["gesture"] or not (clause := command["clause"] or command["location"]):
+    if not command["gesture"] or not command["phrase"]:
         return True
     # "Do we turn ...?" has a subject. "Do turn ..." is an instruction.
-    if command["quoted"] or command["step"] or (not command["inverted"] and _IMPERATIVE_DO.match(clause)):
+    if command["quoted"] or command["step"] or (not command["inverted"] and _IMPERATIVE_DO.match(command["phrase"])):
         return True
     if (command["on"] or command["target"]) and not _GESTURE_OBJECT.fullmatch(
-        before, command.end("gesture"), command.start("clause" if command["clause"] else "location")
+        before, command.end("gesture"), command.start("phrase")
     ):
         return True
     lead = before[:command.start()]
@@ -785,21 +793,6 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 and not _is_ui_command(before, command.start())
                 and not _game_action_in_sentence(before, after)
             )
-        if _SWITCH.match(after):
-            # In "on your turn the lights on the board flash", the lights
-            # start a new clause. A verb cue can independently license
-            # "her" as an object ("saw her turn the lights on").
-            verb = _DIRECTED_VERB.search(before) or _SWITCH_OPERATOR.search(before)
-            if not verb and not _INSTRUCTION_START.search(before):
-                noun = _BEND_REFERENCE.search(before)
-                if (
-                    cost or _TURN_NOUN_END.search(before)
-                    or (noun and _POSITION_INTRO.search(before[:noun.start()]))
-                ):
-                    return False
-            return not (
-                _is_ui_command(before, verb.start() if verb else None) or _game_action_in_sentence(before, after)
-            )
         # Resolve independently identified movement before inspecting
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
@@ -822,6 +815,24 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not _is_ui_command(before, motion.start()) and not _game_action_in_sentence(before, after)
         if subject := _DESIGNED_TO_TURN.search(before):
             return not _is_ui_command(before, subject.start()) and not _game_action_in_sentence(before, after)
+        # Only infer a switching action after establishing whether an
+        # explicit rotation is located on the device ("give the dial
+        # one turn on the radio").
+        if _SWITCH.match(after):
+            # In "on your turn the lights on the board flash", the lights
+            # start a new clause. A verb cue can independently license
+            # "her" as an object ("saw her turn the lights on").
+            verb = _DIRECTED_VERB.search(before) or _SWITCH_OPERATOR.search(before)
+            if not verb and not _INSTRUCTION_START.search(before):
+                noun = _BEND_REFERENCE.search(before)
+                if (
+                    cost or _TURN_NOUN_END.search(before)
+                    or (noun and _POSITION_INTRO.search(before[:noun.start()]))
+                ):
+                    return False
+            return not (
+                _is_ui_command(before, verb.start() if verb else None) or _game_action_in_sentence(before, after)
+            )
         if _BY_HAND.match(after):
             verb = _DIRECTED_VERB.search(before) or _MANUAL_SUBJECT.search(before)
             if verb or _INSTRUCTION_START.search(before):

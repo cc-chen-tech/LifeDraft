@@ -427,3 +427,89 @@ def test_a_board_game_in_the_scene_is_independent_of_the_route(text):
 )
 def test_only_a_board_action_linked_to_this_turn_counts_as_play(text):
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She felt a gentle push move the heavy load across the floor.",
+        "She watched the tap lower the water level in the tank.",
+        "He felt a push raise the heavy load.",
+        "She saw the tap raise the water level.",
+        "They saw a single push activate the alarm system.",
+        "They watched one push move the heavy load.",
+        "She felt a soft touch keep the tray level.",
+        "She heard a click start the heating system.",
+        "She watched the tap lower the water level and heard a click.",
+        "A slight push could move the heavy load.",
+        "With one tap she could lower the water level.",
+        "Did a gentle push move the heavy load?",
+        "He watched a button press start the heating system.",
+        "She saw a push lift the heavy load.",
+        "They heard a click start the engine and raise the water level.",
+        "Click Open the Door. Turn the key.",
+        "Press the handle to turn the lock.",
+        "She heard the tap open and saw the water level rise.",
+    ],
+)
+def test_a_physical_gesture_can_govern_a_bare_verb(text):
+    validator = QuickValidator()
+    assert quick_validate_story(text, language="en").passed
+    assert len(validator._check_forbidden_words(text + " Tap Lower the Water Level.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "Push ",
+        "Tap ",
+        "Click ",
+        "Select ",
+        "Press the button marked ",
+        "The sign read Click ",
+        "The prompt said Tap ",
+        "On the panel click ",
+        "Click Next ",
+    ],
+)
+@pytest.mark.parametrize(
+    "action",
+    [
+        "Move the Heavy Load",
+        "Lower the Water Level",
+        "Start the Heating System",
+        "Lift the Heavy Load",
+        "Start the Engine and Raise the Water Level",
+        "Use Words to Turn the Key",
+        "Use the Brass Key to Turn the Lock",
+    ],
+)
+def test_verb_phrases_are_still_part_of_a_control(prefix, action):
+    assert len(QuickValidator()._check_forbidden_words(prefix + action + ".", "en")) == 1
+
+
+@pytest.mark.parametrize("mechanism", ["the dial", "the knob", "the brass key", "the wheel"])
+@pytest.mark.parametrize("amount", ["one", "one more", "a", "a stiff", "one slow"])
+@pytest.mark.parametrize("device", ["radio", "engine", "generator", "pump"])
+def test_physical_rotation_can_be_located_on_a_device(mechanism, amount, device):
+    action = f"give {mechanism} {amount} turn on the {device}"
+    text = f"She gave {mechanism} {amount} turn on the {device}."
+    assert quick_validate_story(text, language="en").passed
+    validator = QuickValidator()
+    assert len(validator._check_forbidden_words(f"Click {action}.", "en")) == 1
+    assert len(validator._check_forbidden_words(text + " Spend one turn on the radio.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She gave the dial one more turn on the radio and rolled the dice.",
+        "He spent one more turn on the engine.",
+        "She used her next turn on the pump.",
+        "On her next turn the lights on the screen went dark.",
+        "On the last turn the engine on the board was disabled.",
+        "Click Give the Knob One More Turn on the Radio.",
+    ],
+)
+def test_a_nearby_device_does_not_override_a_cost_or_action(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
