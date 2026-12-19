@@ -15,10 +15,11 @@ def _after(pattern: str) -> re.Pattern[str]:
 
 # Match only phrases touching this occurrence. Never suppress another use of
 # the same word elsewhere in the sentence, including adjacent "save game".
-_ROTATING_PART = (
+_ROTATING_NOUN = (
     r"(?:key|lock|knob|handle|latch|dial|valve|wheel|cylinder|gear|crank|lens|dome|"
-    r"page|screw|bolt|lever|pulley|shaft|rotor|head|shoulder)s?"
+    r"page|screw|bolt|lever|pulley|shaft|rotor|head|shoulder)"
 )
+_ROTATING_PART = rf"{_ROTATING_NOUN}s?"
 _ROTATION = r"(?:counter-?|anti-?)?clockwise"
 _DIRECTION = r"(?:hard\s+)?(?:to\s+(?:the\s+)?)?(?:port|starboard|left|right|north|south|east|west)"
 _FRACTION = re.compile(r"\b(?:half|quarter)[-‐‑]$", re.I)
@@ -120,7 +121,7 @@ _RESCUE = _after(
 )
 
 _TURN_VERB_PHRASE = (
-    rf"I|we|you|they|{_MODAL}(?:[ \t]+{_MODIFIER}){{0,2}}|[a-z]+n['’]t"
+    rf"gears?|wheels?|I|we|you|they|{_MODAL}(?:[ \t]+{_MODIFIER}){{0,2}}|[a-z]+n['’]t"
     r"|(?:have|has|had|begins?|began|begun|beginning|start(?:s|ed|ing)?|tried|refused|managed)\s+to"
     # "The leaves turn" has a plant as its subject. Bare "leaves" can
     # also be a verb, as in "She leaves turn three with a bonus."
@@ -137,7 +138,9 @@ _TURN_VERB_PHRASE = (
 # "Press You can still turn it left" does not look like a standalone action.
 _DIRECTED_VERB = _before(
     r"(?:(?:I|you|he|she|we|they)[ \t]+)?"
-    rf"(?:{_TURN_VERB_PHRASE}"
+    # Other plural rotating parts also govern "turn it left". Keeping
+    # the plural matters for "on a key turn it left the board".
+    rf"(?:{_TURN_VERB_PHRASE}|{_ROTATING_NOUN}s"
     r"|(?:ask(?:ed|s)?|told|tell(?:s)?)[ \t]+(?:me|you|him|her|us|them)[ \t]+to"
     r"|(?:to|then|please|now|both|and|or|just|never|always|do|not)"
     r"(?:[ \t]+(?:slowly|carefully|gently|slightly))?|slowly|carefully|gently|slightly)"
@@ -145,7 +148,7 @@ _DIRECTED_VERB = _before(
 
 _LEFT = {
     "turn": _before(
-        r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
+        r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half"
         rf"|{_TURN_VERB_PHRASE}"
         r"|(?:above|below|around|beyond|past)\s+the"
     ),

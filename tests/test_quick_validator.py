@@ -1369,3 +1369,23 @@ def test_directed_phrases_identify_the_start_of_a_button_label(label):
         assert len(findings) == 1
     assert quick_validate_story("Press the latch and turn it left.", language="en").passed
     assert quick_validate_story(f"Press the latch. {label}.", language="en").passed
+
+
+@pytest.mark.parametrize(
+    "part",
+    ["gears", "wheels", "cranks", "rotors", "levers", "shafts", "cylinders", "handles"],
+)
+def test_mechanical_subjects_can_direct_an_object_without_hiding_a_turn_label(part):
+    prose = f"The {part} turn it left as the shaft rotates."
+    assert quick_validate_story(prose, language="en").passed
+    assert quick_validate_story(f"Two brass {part} turn it left.", language="en").passed
+    for control in (
+        "On her final turn it left the board.",
+        "During every other turn it left the deck.",
+        "On a key turn it left the board.",
+        f"Press The {part} turn it left.",
+        f"Click on the button marked “The {part} turn it left”.",
+        f"The {part} turn it left and he rolls a die.",
+    ):
+        for text in (f"{prose} {control}", f"{control} {prose}"):
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
