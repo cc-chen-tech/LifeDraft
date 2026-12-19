@@ -513,3 +513,83 @@ def test_physical_rotation_can_be_located_on_a_device(mechanism, amount, device)
 )
 def test_a_nearby_device_does_not_override_a_cost_or_action(text):
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "New System of Gears",
+        "the Old System of Gears",
+        "Large Load on the Roof",
+        "the Unusually Heavy Load on the Beam",
+        "the Damaged Hydraulic System",
+        "the Old Hand-Cranked System of Pulleys",
+        "the Local Soccer Game",
+        "a New Game of Cricket",
+        "an Excellent Football Player",
+        "the Old Brass Spirit Level",
+        "the Old Camera Level",
+        "the Wooden Tray Level",
+        "the Bright Red Record Player",
+        "the Brass Level, its bubble resting off center",
+        "the New Power System",
+    ],
+)
+def test_an_adjective_in_a_control_does_not_hide_an_ordinary_noun(label):
+    validator = QuickValidator()
+    for start in ("Click", "Select", "Tap the button marked", "Press Next", "Choose", "Click Inspect"):
+        assert len(validator._check_forbidden_words(f"{start} {label}.", "en")) == 1, start
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "A new system of gears turned beneath the floor.",
+        "She tugged at the old system of gears.",
+        "There was a large load on the roof.",
+        "The gear made a click inside the old system of gears.",
+        "He heard a faint click from the damaged hydraulic system.",
+        "She felt a gentle push move the unusually heavy load.",
+        "He saw the tap lower the water level.",
+        "A single push could start the new heating system.",
+        "They watched a local soccer game.",
+        "They found an excellent football player.",
+        "The new record player made a satisfying click.",
+        "She heard the old record player click. The new system of gears hummed.",
+    ],
+)
+def test_adjectives_and_physical_gestures_can_describe_ordinary_nouns(sentence):
+    validator = QuickValidator()
+    assert quick_validate_story(sentence, language="en").passed
+    assert len(validator._check_forbidden_words(sentence + " Click the Old System of Gears.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "governor",
+    [
+        "had", "has", "will have", "lets", "let", "will let", "helped", "helps", "made", "makes",
+        "saw", "sees", "watched", "watches", "heard", "hears", "felt", "feels",
+    ],
+)
+def test_the_operator_of_a_device_can_be_an_object_pronoun(governor):
+    validator = QuickValidator()
+    for pronoun in ("him", "her", "them"):
+        for action in ("turn off the light", "turn on the radio", "turn the radio down"):
+            sentence = f"He {governor} {pronoun} {action}."
+            assert not validator._check_forbidden_words(sentence, "en"), sentence
+            assert len(validator._check_forbidden_words("Click " + sentence, "en")) == 1, sentence
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "He waited for her turn on the radio.",
+        "He said it was her turn on the pump.",
+        "On her turn the light on the screen flashed.",
+        "She used her turn on the engine.",
+        "She lost her last remaining turn on the generator.",
+        "They let her turn on the radio and rolled the dice.",
+    ],
+)
+def test_device_operator_cues_do_not_suppress_independent_game_turns(sentence):
+    assert len(QuickValidator()._check_forbidden_words(sentence, "en")) == 1

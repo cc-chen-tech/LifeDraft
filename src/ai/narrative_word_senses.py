@@ -334,8 +334,14 @@ _SWITCH = _after(
     rf"(?:off|on)[ \t]+the[ \t]+{_DEVICE}|the[ \t]+{_DEVICE}[ \t]+(?:off|on)"
     rf"|(?:up|down)[ \t]+the[ \t]+{_SETTING}|the[ \t]+{_SETTING}[ \t]+(?:up|down)"
 )
+# "Her" in "he had her turn on the radio" is the operator, unlike
+# "on her turn". Retain the subject for the surrounding command check.
 _SWITCH_OPERATOR = _before(
-    r"(?:hear(?:s|ing)?|heard|help(?:s|ed|ing)?|mak(?:e[sd]?|ing)|made)[ \t]+(?:me|him|her|us|them)"
+    rf"(?:(?:I|you|he|she|it|they|we)[ \t]+)?(?:{_MODAL}[ \t]+)?"
+    r"(?:hear(?:s|ing)?|heard|help(?:s|ed|ing)?|mak(?:es?|ing)|made"
+    r"|have|has|had|having|lets?|letting|see(?:s|ing)?|saw|seen"
+    r"|watch(?:es|ed|ing)?|feel(?:s|ing)?|felt)[ \t]+(?:me|you|him|her|us|them)"
+    rf"(?:[ \t]+{_MODIFIER}){{0,2}}"
 )
 _TURN_NOUN_END = _before(rf"{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
 _SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
@@ -434,7 +440,7 @@ _CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
 _LEVEL_UP_CONTROL = re.compile(
     rf"^(?:[ \t]+|[-‐‑])up[ \t]+(?:{_CONTROL_NOUN}|menu|prompt|screen|bonus|reward)\b", re.I
 )
-_UI_COMMAND = re.compile(
+_UI_PREFIX = (
     r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
     r"(?P<on>on\s+)?(?:(?:the|an?)\s+)?"
     # Labels may include a short introduction before the word being checked.
@@ -447,12 +453,19 @@ _UI_COMMAND = re.compile(
     # an open quote already belong to the quoted text.
     rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}"
     r"""(?P<quoted>"[^"\n]*|'[^'\n]*|“[^“”\n]*|‘[^‘’\n]*)?"""
-    # Keep the whole unquoted phrase together. The gesture before a bare
-    # verb can also be a noun ("a gentle push move the heavy load").
-    rf"(?P<phrase>(?:{_LABEL_CLAUSE}[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?"
-    rf"(?:{_POSITION_WORD}[ \t]+(?:(?:the|an?)[ \t]+)?)?)$",
-    re.I,
 )
+# Keep the whole unquoted phrase together. The gesture before a bare
+# verb can also be a noun ("a gentle push move the heavy load").
+_LABEL_PHRASE = (
+    rf"(?:{_LABEL_CLAUSE}[ \t]+)?(?:{_LABEL_ACTION}[ \t]+)?"
+    rf"(?:{_POSITION_WORD}[ \t]+(?:(?:the|an?)[ \t]+)?)?"
+)
+# Account for adjectives in labels such as "Click the Old System of Gears".
+# Restrict this extension to nouns. An object before a verb can instead
+# describe a physical action ("press the lever to turn the wheel").
+_LABEL_MODIFIERS = rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:(?!{_NOUN_BOUNDARY}\b)[a-z-]+[ \t]+){{0,4}}"
+_UI_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE})$", re.I)
+_UI_NOUN_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE}{_LABEL_MODIFIERS})$", re.I)
 # A bare object of the gesture ("push of the button") must end before
 # the clause. A label such as "marked ..." cannot be part of this object.
 _GESTURE_OBJECT = re.compile(rf"[ \t]+(?:of|on|at|against)[ \t]+(?:[\w-]+[ \t]+){{0,4}}{_CONTROL_NOUN}[ \t]+", re.I)
@@ -589,13 +602,19 @@ _GAME_ACTION = re.compile(
 )
 
 
-def _is_ui_command(before: str, end: Optional[int] = None) -> bool:
-    if not (command := _UI_COMMAND.search(before, 0, end if end is not None else len(before))):
+def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: bool = False) -> bool:
+    # An exact clause takes precedence. In "only after a click do they
+    # load the cart", "they" is the subject, never an adjective of "load".
+    limit = len(before) if end is None else end
+    command = _UI_COMMAND.search(before, 0, limit)
+    if not command and allow_modifiers:
+        command = _UI_NOUN_COMMAND.search(before, 0, limit)
+    if not command:
         return False
     # A local check can stop before "she could" in "with a click she could
     # turn it left". Keep the clause when classifying the same gesture.
     if end is not None and command["gesture"]:
-        command = _UI_COMMAND.match(before, command.start()) or command
+        command = command.re.match(before, command.start()) or command
     # An explicit label or a direct imperative still controls the verb.
     # "At the hairpin turn" can follow either the command "Click"
     # or the sound described by "she heard a click".
@@ -720,7 +739,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     word = occurrence.group(1).lower()
     start, end = occurrence.span(1)
     before, after = text[max(0, start - 96):start], text[end:end + 96]
-    if _is_ui_command(before):
+    allow_modifiers = word in {"system", "load", "level", "game", "player", "quest"}
+    if _is_ui_command(before, allow_modifiers=allow_modifiers):
         return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
         tail = after[age.end():]
@@ -822,7 +842,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             # In "on your turn the lights on the board flash", the lights
             # start a new clause. A verb cue can independently license
             # "her" as an object ("saw her turn the lights on").
-            verb = _DIRECTED_VERB.search(before) or _SWITCH_OPERATOR.search(before)
+            verb = _SWITCH_OPERATOR.search(before) or _DIRECTED_VERB.search(before)
             if not verb and not _INSTRUCTION_START.search(before):
                 noun = _BEND_REFERENCE.search(before)
                 if (
