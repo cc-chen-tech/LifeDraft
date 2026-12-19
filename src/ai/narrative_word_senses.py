@@ -501,6 +501,11 @@ _LABEL_MODIFIERS = rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:(?!{_NOUN_BOUNDARY}\b)[a-z
 _UI_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE})$", re.I)
 _UI_NOUN_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE}{_LABEL_MODIFIERS})$", re.I)
 _COMMAND_START = re.compile(_UI_PREFIX, re.I)
+# A mechanical action can give rise to another ("press the switch to
+# turn on the lamp"). This is different from an explicit label or icon.
+_MECHANICAL_PURPOSE = re.compile(
+    rf"(?:[a-z-]+[ \t]+){{0,2}}(?:{_ROTATING_PART}|switch|pedal)[ \t]+(?:to|and)[ \t]+", re.I
+)
 _INTERFACE_REQUEST = _before(
     rf"(?:(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
     rf"(?:[ \t]+{_MODAL})?[ \t]+{_REQUEST_VERB}(?:[ \t]+{_ACTOR})?"
@@ -670,22 +675,32 @@ def _imperative_gesture(lead: str) -> bool:
     return bool(_ORDER_PREFIX.fullmatch(prefix) or _REPORTED_COMMAND.search(prefix))
 
 
-def _action_in_command(lead: str) -> bool:
-    """A dependent action can still belong to a label or an interface request."""
-    clause = re.split(r"[.!?;\n]", lead)[-1]
-    if _imperative_gesture(clause) or _INTERFACE_REQUEST.search(clause):
-        return True
+def _enclosing_command(lead: str) -> bool:
+    """Keep the governing instruction when a label embeds a second clause."""
+    # A previous prompt in a closed quotation does not own the next verb.
+    clause = re.split(r"""[.!?;\n”"]|['’](?!\w)""", lead)[-1]
     for start in _COMMAND_START.finditer(clause):
-        # "With a click she decided to touch ..." starts with a sound.
-        # "Click Ask him to touch ..." starts with an instruction.
-        if not start["gesture"] or start["target"] or start["step"] or start["quoted"]:
-            return True
         prefix = clause[:start.start()]
-        if _gesture_is_noun(prefix):
+        if start["gesture"] and _gesture_is_noun(prefix) and not start["quoted"]:
+            if not start["target"] or _GESTURE_OBJECT.fullmatch(clause, start.end("gesture"), start.end("target")):
+                continue
+        if start["target"] or start["quoted"] or start["step"]:
+            return True
+        if (
+            start["gesture"] and start["gesture"].lower() != "click"
+            and _MECHANICAL_PURPOSE.match(clause, start.end())
+        ):
             continue
-        if start["gesture"].lower() == "click" or _imperative_gesture(prefix):
+        # "They choose to touch ..." has an actor. "Choose a way to
+        # touch ..." and "Click Make Sure You Turn 18" are instructions.
+        if _imperative_gesture(prefix) or _INTERFACE_REQUEST.search(prefix):
             return True
     return False
+
+
+def _action_in_command(lead: str) -> bool:
+    """A dependent action can still belong to a label or an interface request."""
+    return bool(_imperative_gesture(lead) or _INTERFACE_REQUEST.search(lead) or _enclosing_command(lead))
 
 
 def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: bool = False) -> bool:
@@ -704,7 +719,11 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     # An explicit label or a direct imperative still controls the verb.
     # "At the hairpin turn" can follow either the command "Click"
     # or the sound described by "she heard a click".
-    if not command["gesture"]:
+    physical_object = (
+        allow_modifiers and not command["target"] and not command["predicate"]
+        and (command["gesture"] or "").lower() != "click"
+    )
+    if not command["gesture"] and not physical_object:
         return True
     # "Do we turn ...?" has a subject. "Do turn ..." is an instruction.
     if command["quoted"] or command["step"] or (not command["inverted"] and _IMPERATIVE_DO.match(command["phrase"])):
@@ -728,10 +747,7 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     # "She saw him push the heavy load" describes a physical verb. Only
     # disambiguate the gesture here. The object must still independently
     # establish an ordinary word sense, and a control can name this action.
-    if (
-        allow_modifiers and not command["target"] and not command["predicate"]
-        and command["gesture"].lower() != "click"
-    ):
+    if physical_object:
         return _action_in_command(lead)
     return not command["phrase"] or not _gesture_is_noun(lead)
 
@@ -845,6 +861,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     allow_modifiers = word in {"system", "load", "level", "game", "player", "quest"}
     if _is_ui_command(before, allow_modifiers=allow_modifiers):
         return False
+    # In "Click Turn it a quarter turn" the first verb is the command.
+    # Do not report its ordinary unit of rotation as a second instruction.
+    if word == "turn" and _enclosing_command(re.split(r"\bturn\b", before, flags=re.I)[-1]):
+        return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
         tail = after[age.end():]
         if _BIRTHDAY_DATE.match(tail) or (subject["coming"] and re.match(_OBJECT_BOUNDARY, tail)):
@@ -953,9 +973,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                     or (noun and _POSITION_INTRO.search(before[:noun.start()]))
                 ):
                     return False
-            return not (
-                _is_ui_command(before, verb.start() if verb else None) or _game_action_in_sentence(before, after)
-            )
+            return not _game_action_in_sentence(before, after)
         if _BY_HAND.match(after):
             verb = _DIRECTED_VERB.search(before) or _MANUAL_SUBJECT.search(before)
             if verb or _INSTRUCTION_START.search(before):

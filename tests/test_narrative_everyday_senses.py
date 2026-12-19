@@ -1125,3 +1125,120 @@ def test_a_location_can_modify_the_person_who_performs_an_action(place):
 def test_an_order_can_contain_an_aside_or_begin_with_an_interface_location(lead):
     text = f"{lead} touch the old record player."
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "They choose to touch the old record player.",
+        "He helped her select a brush to touch the old record player.",
+        "They choose the old record player.",
+        "She watched them select the old record player.",
+        "They activate the old heating system.",
+        "She watched them choose the old record player.",
+        "They select a place to push the heavy load.",
+        "He asked them to activate the engine and push the heavy load.",
+        "They choose a place near the bar to touch the old record player.",
+        "She heard the switch click and decided to touch the old record player.",
+        "He watched them choose to push the heavy load.",
+        "She watched them select a record and touch the old record player.",
+        "The guards activate the pump before they touch the heating system.",
+    ],
+)
+def test_narrative_choice_and_activation_verbs_do_not_introduce_a_label(scene):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(scene, "en"), scene
+    assert len(validator._check_forbidden_words(scene + " Select the Old Record Player.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "Choose to Touch the Old Record Player", "Select the Old Record Player", "Activate the Heating System",
+        "Choose a Place to Push the Heavy Load", "Select a Brush to Touch the Old Record Player",
+        "Choose a Way to Turn On the Pump",
+    ],
+)
+def test_an_actual_selection_instruction_still_controls_the_action(action):
+    for lead in ("", "Please ", "Click ", "The prompt said ", "On the panel ", "Use the mouse to "):
+        text = lead + action + "."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Make Sure You Turn 18 Tomorrow", "Tell Her She Will Turn 18 Tomorrow",
+        "Remind Him He Will Turn 21 Next Month", "Check Whether She Will Turn 18 Tomorrow",
+        "Confirm They Turn 19 Next Week", "Find Out When You Turn Eighteen Tomorrow",
+        "Tell Her She Is About To Turn 18", "Make Sure You Turn On the Pump",
+        "Tell Her She Will Turn the Radio Down", "Remind Him He Will Turn the Radio Down",
+        "Make Sure the Children Turn Off the Lights", "Ask Her to Turn the Pump On",
+    ],
+)
+def test_a_nested_predicate_does_not_hide_an_unquoted_ui_label(label):
+    validator = QuickValidator()
+    for command in ("Click", "Tap", "Choose", "Press the button marked", "The sign read Select", "Click Next"):
+        text = f"{command} {label}."
+        assert len(validator._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "Tell her she will turn 18 tomorrow.",
+        "He wanted to make sure she would turn 18 tomorrow.",
+        "She chose an old song because he would turn 21 tomorrow.",
+        "They choose a time to turn on the pump.",
+        "She helped him select the hour to turn the radio down.",
+        "They select a present because she will turn 18 tomorrow.",
+        "She heard a click and remembered he would turn 18 tomorrow.",
+        'She read the words “Click Continue” and remembered he would turn 18 tomorrow.',
+        "Click the button marked Continue. She will turn 18 tomorrow.",
+        "They would activate the lights when she was about to turn 18.",
+        "She thought she heard a click, then decided to turn on the pump.",
+    ],
+)
+def test_an_earlier_narrative_choice_or_closed_label_does_not_control_a_birthday(scene):
+    assert not QuickValidator()._check_forbidden_words(scene, "en"), scene
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "Press the lever to turn on the pump.",
+        "Press the switch to turn the radio down.",
+        "Tap the switch to turn the radio on.",
+        "Press the red switch to turn off the generator.",
+        "Press the lever to turn the key.",
+        "She reached out to press the switch to turn on the lights.",
+        "They choose to turn on the pump.",
+        "They choose to turn the key.",
+        "She saw him choose to turn the radio down.",
+        "She heard a click first and remembered she would turn 18 tomorrow.",
+        "She heard a click at the second turn in the road.",
+        "They heard a click on the radio and decided to touch the old record player.",
+    ],
+)
+def test_a_physical_switch_is_distinct_from_an_instruction_label(scene):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(scene, "en")
+    assert len(validator._check_forbidden_words(scene + " Click Make Sure You Turn 18 Tomorrow.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Click Make Sure You Turn the Key.",
+        "Tap Make Sure You Turn the Key.",
+        "Click the button marked Press the lever to turn on the pump.",
+        "Select a Way to Turn the Key.",
+        "Click Find Out How to Turn the Wheel.",
+        "The prompt said Select a Way to Turn On the Pump.",
+        "Use the keyboard to select a way to turn on the pump.",
+        "Click Tell the Guard to Turn the Wheel.",
+        "Tap the icon to turn on the pump.",
+    ],
+)
+def test_nested_control_cues_still_apply_to_physical_actions(command):
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1
