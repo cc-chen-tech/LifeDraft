@@ -63,11 +63,17 @@ _ROUNDING_BEND = _before(
 # of modifiers ("on her very last turn it left the board"). Require a
 # verb or an instruction for that reading of "left" as a direction.
 _DIRECTED_OBJECT = _after(rf"(?P<ambiguous>it[ \t]+left)|(?:it|them)[ \t]+(?:a[ \t]+little[ \t]+)?{_DIRECTION}")
+_STEP_WORD = r"(?:first|next|then|finally|now|please)"
 _INSTRUCTION_START = re.compile(
-    r"""(?:^|[.!?,;:…—\n])[ \t]*(?:["'“‘][ \t]*)?(?:(?:first|next)[ \t]+)?\Z""", re.I
+    rf"""(?:^|[.!?,;:…—\n])[ \t]*(?:["'“‘][ \t]*)?(?:{_STEP_WORD}[ \t]+)?\Z""", re.I
 )
+_DIRECTION_STEP = re.compile(rf"\b{_STEP_WORD},?[ \t]+\Z", re.I)
 _POSSESSIVE = r"(?:my|your|his|her|our|their)"
-_ORDINAL_NUMBER = r"(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
+# "Both" and "north" also end in th. Neither numbers a turn.
+_ORDINAL_NUMBER = (
+    r"(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth"
+    r"|[a-z]{2,6}(?:teenth|tieth)|hundredth|thousandth|millionth|\d+(?:st|nd|rd|th))"
+)
 _ROUTE_COMPLEMENT = _after(
     r"(?:in|of)[ \t]+the[ \t]+(?:(?P<road>road|path|trail)|stairs?|staircase|stairwell|stairway)"
 )
@@ -82,8 +88,11 @@ _TURN_MODIFIER = (
 _TURN_DETERMINER = rf"(?:an?|the|each|every|another|any|either|this|that|{_POSSESSIVE})"
 _PHRASE_BOUNDARY = (
     rf"(?:{_TURN_DETERMINER}|at|in|on|by|for|from|of|to|into|near|past|around|through|with"
-    r"|before|after|as|while|when|until|and|or|but|then|watching|seeing|hearing|letting|helping"
-    r"|(?:moment|minute|hour|day|night|week|month|year)s?(?=[ \t]+[a-z-]+ing\b))"
+    r"|before|after|as|while|when|until|and|or|but|then"
+    # "Spent the afternoon observing cars turn" has an activity
+    # with its own subject. "The last remaining bonus turn" does not.
+    rf"|(?!{_TURN_MODIFIER}\b)[a-z-]+ing"
+    rf"(?=(?:[ \t]+{_TURN_MODIFIER}){{0,2}}[ \t]+(?!{_TURN_MODIFIER}\b)[a-z]))"
 )
 # Cross "of" only for a quantity. "Used a map of the turn" has a
 # different object from "used the last part of the turn".
@@ -257,7 +266,7 @@ _TURN_QUANTITY = _after(
     rf"(?:{_CARDINAL}|\d+)(?:"
     rf"[ \t]+(?:{_UNIT}|(?:full[ \t]+)?revolutions?|{_ROTATING_PART})"
     r"|[ \t]+of[ \t]+(?:the|these|those|my|your|his|her|our|their)[ \t]+"
-    rf"(?:[a-z-]+[ \t]+){{0,2}}(?:{_ROTATING_PART}|cards?|coins?|tiles?|stones?|books?)"
+    rf"(?:[a-z-]+[ \t]+){{0,2}}(?:(?P<part>{_ROTATING_PART})|cards?|coins?|tiles?|stones?|books?)"
     r"|[-‐‑ \t](?:half|halves|thirds?|quarters?|fourths?|eighths?))"
 )
 _TURN_END = _after(r"(?:has |had )?ended|(?:is|was) (?:over|skipped)|begins?|expires?")
@@ -272,7 +281,7 @@ _NAVIGATION = _after(
 _TURN_NUMBER = _after(_CARDINAL)
 _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
-_ORDINAL = _before(rf"the\s+{_ORDINAL_NUMBER}")
+_ROUTE_POSITION = _before(rf"the\s+(?:{_ORDINAL_NUMBER}|north|south|east|west)")
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
 _GAME_ACTION = re.compile(
     r"\b(?:moves?\s+(?:left|remaining)|remaining\s+moves?|extra\s+move|timer\s+(?:ran out|expired)"
@@ -298,7 +307,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     before, after = text[max(0, start - 96):start], text[end:end + 96]
     if _UI_COMMAND.search(before):
         return False
-    turn_quantity = word == "turn" and _TURN_QUANTITY.match(after) is not None
+    turn_quantity = _TURN_QUANTITY.match(after) if word == "turn" else None
     if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
 
@@ -309,6 +318,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
+        # A step belongs to an unquoted label regardless of the following
+        # action: "Click First turn it right" and "Press Next turn the key".
+        if (step := _DIRECTION_STEP.search(before)) and _UI_COMMAND.search(before[:step.start()]):
+            return False
         if _TURN_END.match(after):
             return False
         # "Turn two:" is a label, but a written quantity can modify the
@@ -320,6 +333,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             or (not turn_quantity and _game_action_in_sentence(before, after))
         ):
             return False
+        if turn_quantity and turn_quantity.group("part") and _INSTRUCTION_START.search(before):
+            return not _game_action_in_sentence(before, after)
         if command := _TURN_COMMAND.search(before):
             # "Finish the turn to starboard" describes a maneuver. A quoted
             # button label or an accompanying game action still takes priority.
@@ -333,7 +348,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             verb = _DIRECTED_VERB.search(before)
             if directed.group("ambiguous") and not (verb or _INSTRUCTION_START.search(before)):
                 return False
-            return not ((verb and _UI_COMMAND.search(before[:verb.start()])) or _game_action_in_sentence(before, after))
+            # Also account for leading modifiers in "First carefully turn".
+            if not verb and (label := _BEND_REFERENCE.search(before)) and _UI_COMMAND.search(before[:label.start()]):
+                return False
+            lead = before[:verb.start()] if verb else before
+            if step := _DIRECTION_STEP.search(lead):
+                lead = lead[:step.start()]
+            return not (_UI_COMMAND.search(lead) or _game_action_in_sentence(before, after))
         if motion := _ROUNDING_BEND.search(before):
             return not _UI_COMMAND.search(before[:motion.start()]) and not _game_action_in_sentence(before, after)
         route = _ROUTE_COMPLEMENT.match(after)
@@ -362,15 +383,15 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 )
         if fraction := _FRACTION.search(before):
             return not _UI_COMMAND.search(before[:fraction.start()])
-        if ordinal := _ORDINAL.search(before):
+        if position := _ROUTE_POSITION.search(before):
             # The route might be in adjacent dialogue, but a game action in
             # the same sentence wins even if the previous sentence named stairs.
             return bool(
                 (_ROUTE.search(before) or _ROUTE.search(after))
                 and not _SPENT_TURN.search(before)
                 and not _game_action_in_sentence(before, after)
-                and not _UI_COMMAND.search(before[:ordinal.start()])
-                and not _TURN_COMMAND.search(before[:ordinal.start()])
+                and not _UI_COMMAND.search(before[:position.start()])
+                and not _TURN_COMMAND.search(before[:position.start()])
             )
         if route:
             # "Of the staircase" already identifies a route. An optional

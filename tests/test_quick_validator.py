@@ -1528,3 +1528,102 @@ def test_consuming_a_fraction_of_a_turn_still_refers_to_a_turn(reference):
         "She used the last part of the road to turn the wheel.",
     ):
         assert not validator._check_forbidden_words(physical, "en"), physical
+
+
+@pytest.mark.parametrize(
+    "duration",
+    [
+        "the morning", "the afternoon", "the evening", "the whole night", "his whole morning",
+        "the early afternoon", "the rest of the day", "a moment", "her break", "a weekend",
+        "the summer", "their holiday", "every afternoon", "an hour", "the last minute",
+    ],
+)
+def test_spent_duration_does_not_reach_the_subject_of_an_observed_turn(duration):
+    for activity in ("observing cars", "studying how vehicles", "watching buses", "filming lorries"):
+        text = f"She spent {duration} {activity} turn in the road."
+        assert quick_validate_story(text, language="en").passed, text
+        for added in ("She spent the last remaining turn in the road.", "Tap Next turn it right."):
+            assert len(QuickValidator()._check_forbidden_words(f"{text} {added}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "the remaining", "the remaining bonus", "the last remaining", "the second remaining",
+        "the last remaining half", "the opening", "the opening bonus", "the deciding final",
+        "his first qualifying", "her next available", "her very last remaining",
+    ],
+)
+def test_participial_modifiers_of_a_turn_still_belong_to_the_noun_phrase(phrase):
+    assert len(QuickValidator()._check_forbidden_words(f"He spent {phrase} turn in the stairwell.", "en")) == 1
+
+
+@pytest.mark.parametrize("step", ["First", "Next", "First,", "Next,", "Next slowly", "First carefully"])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "turn it left", "turn it right", "turn it to the right", "turn them left", "turn them right",
+        "turn them hard to port", "turn it north", "turn them a little to the west",
+    ],
+)
+def test_step_prefix_belongs_to_the_button_label_for_every_directed_object(step, action):
+    instruction = f"{step} {action}."
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(instruction, "en")
+    for command in ("Click", "Press", "Tap on", "Choose the button marked"):
+        label = f"{command} {instruction}"
+        for text in (label, f"{instruction} {label}", f"{label} {instruction}"):
+            assert len(validator._check_forbidden_words(text, "en")) == 1, text
+    assert not validator._check_forbidden_words(f"Press the latch. {instruction}", "en")
+    assert not validator._check_forbidden_words(f"Press the latch and {action}.", "en")
+
+
+@pytest.mark.parametrize(
+    "text,blocked",
+    [
+        ("Click Your next turn it right.", True),
+        ("Press Last turn it right.", True),
+        ("Choose the first turn them to the right.", True),
+        ("Click the button labeled “First turn it to starboard”.", True),
+        ("Finally turn it left.", False),
+        ("Next turn it to the right and pull.", False),
+        ("Click Start. Finally turn it left.", False),
+        ("Press the lever to turn it to the right.", False),
+        ("She spent the morning watching both cars turn in the road.", False),
+        ("They spent the afternoon observing both cars turn in the road.", False),
+        ("They spent the evening watching one car turn in the road.", False),
+        ("He spent the afternoon filming one truck turn in the road.", False),
+        ("She spent her vacation watching them turn in the road.", False),
+        ("She spent her second remaining turn in the road.", True),
+        ("He spent the fourth remaining turn in the road.", True),
+        ("He spent the fiftieth turn in the stairwell.", True),
+    ],
+)
+def test_instruction_labels_and_observation_subjects_keep_their_own_context(text, blocked):
+    assert bool(QuickValidator()._check_forbidden_words(text, "en")) is blocked
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "turn it clockwise", "turn it counterclockwise", "turn it over", "turn it a quarter turn",
+        "turn the key", "turn to look", "turn left", "turn one of the keys", "turn them hard to port",
+    ],
+)
+def test_unquoted_step_labels_are_checked_before_any_turn_exception(body):
+    validator = QuickValidator()
+    for intro in ("First", "Next", "Next,", "Now", "Then", "Finally"):
+        text = f"{intro} {body}."
+        assert not validator._check_forbidden_words(text, "en"), text
+        for ui in ("Press", "Select the button marked", "Click on"):
+            assert validator._check_forbidden_words(f"{ui} {text}", "en"), text
+        assert not validator._check_forbidden_words(f"Press the lever. {text}", "en")
+
+
+@pytest.mark.parametrize("direction", ["north", "south", "east", "west"])
+def test_named_road_bends_are_not_ordinal_numbers(direction):
+    validator = QuickValidator()
+    text = f"The hills swallowed the road beyond the {direction} turn."
+    assert not validator._check_forbidden_words(text, "en")
+    assert len(validator._check_forbidden_words(f"Press the {direction} turn. {text}", "en")) == 1
+    assert len(validator._check_forbidden_words(f"The road curved. On the {direction} turn he rolled a die.", "en")) == 1
