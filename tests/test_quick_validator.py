@@ -692,3 +692,157 @@ def test_load_commands_remain_blocked(text):
         f.code == "FORBIDDEN_META_WORD" and "load" in f.message.lower()
         for f in quick_validate_story(text, language="en").hard_findings
     )
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "swinging its load with the indifference of a clock",
+        "swung the load over the dock",
+        "swings a load of timber",
+        "hoisted the load above the roof",
+        "hoisting its load clear",
+        "lifts the load out of the hold",
+        "lifted the load onto a ship",
+        "lowered its load onto the quay",
+    ],
+)
+def test_working_crane_does_not_trigger_a_load_command(phrase):
+    story = f"The crane {phrase}." if "ing " not in phrase else f"She noticed the crane {phrase}."
+    assert quick_validate_story(story, language="en").passed
+    for other in ("Load the saved story.", "Click the button marked 'Swing the load'."):
+        result = quick_validate_story(story + " " + other, language="en")
+        assert any(
+            f.code == "FORBIDDEN_META_WORD" and "load" in f.message.lower()
+            for f in result.hard_findings
+        )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Click 'Swing the load'.",
+        "Tap the menu item labeled 'Hoist a load'.",
+        "Press the button marked 'Lift the load'.",
+        "She lifted the Load button.",
+        "Select 'Lower its load'.",
+        "She adjusted its load menu.",
+        "They saved the load.",
+    ],
+)
+def test_transport_context_still_rejects_load_controls(command):
+    assert any(
+        f.code == "FORBIDDEN_META_WORD" for f in quick_validate_story(command, language="en").hard_findings
+    )
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "The maples on the hill were just starting to turn.",
+        "The first maples along the cliff road had begun to turn, and the nights came earlier.",
+        "In October the maples start to turn.",
+        "The birch outside her window starts to turn in September.",
+        "The first leaves begin to turn.",
+        "A leaf begins to turn.",
+        "The leaves along the path began to turn.",
+        "The woods were beginning to turn.",
+        "The leaves turn in October.",
+        "They watched the first maples turn.",
+    ],
+)
+def test_seasonal_turn_verbs_stay_local_to_their_own_clause(clause):
+    assert quick_validate_story(clause, language="en").passed
+    for text in (f"{clause} End your turn.", f"Take another turn. {clause}"):
+        errors = quick_validate_story(text, language="en").hard_findings
+        assert [e.code for e in errors] == ["FORBIDDEN_META_WORD"] and "turn" in errors[0].message
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Choose 'Starting to turn'.",
+        "The maples were red. Click the button marked 'Starting to turn'.",
+        "Select the menu item named 'The leaves turn'.",
+        "Press 'Begins to turn' to continue.",
+        "The maples were starting to turn the page. Skip your turn.",
+        "Starting to turn #4.",
+        "Starting to turn the timer on. The next turn begins.",
+        "The leaves turn counter expired.",
+        "She leaves turn three with another bonus.",
+        "Start turn.",
+        "Begin your turn.",
+    ],
+)
+def test_seasonal_phrasing_cannot_hide_turn_controls(command):
+    assert any(
+        f.code == "FORBIDDEN_META_WORD" and "turn" in f.message
+        for f in quick_validate_story(command, language="en").hard_findings
+    )
+
+
+@pytest.mark.parametrize(
+    "text,blocked",
+    [
+        ("Starting to turn three: roll the dice.", True),
+        ("The leaves turn one. Roll the dice.", True),
+        ("She begins to turn two and loses the match.", True),
+        ("She was starting to turn one of the keys.", False),
+        ("The propeller had begun to turn three times a minute.", False),
+        ("The first maples had begun to turn. She rolled the dice.", False),
+    ],
+)
+def test_numbered_turn_label_does_not_override_ordinary_counts(text, blocked):
+    findings = quick_validate_story(text, language="en").hard_findings
+    assert any(f.code == "FORBIDDEN_META_WORD" for f in findings) is blocked
+
+
+@pytest.mark.parametrize(
+    "quantity",
+    [
+        "one of the keys",
+        "two of her brass dials",
+        "one-quarter of the way",
+        "one‑quarter of the way",
+        "three-quarters of the way",
+        "one quarter of the way",
+        "two degrees",
+        "three times",
+        "two full revolutions",
+        "two pages",
+        "1 of the keys",
+        "3 degrees",
+    ],
+)
+@pytest.mark.parametrize("action_first", [True, False])
+def test_turn_quantity_is_not_a_turn_label_even_near_dice(quantity, action_first):
+    action = f"she tried to turn {quantity}"
+    story = (
+        f"He rolled the dice while {action}."
+        if action_first else f"{action.capitalize()} while he rolled the dice."
+    )
+    assert quick_validate_story(story, language="en").passed
+    for with_label in (story + " End turn one.", f"Click 'Turn {quantity}'. " + story):
+        issues = quick_validate_story(with_label, language="en").hard_findings
+        assert len(issues) == 1 and issues[0].code == "FORBIDDEN_META_WORD"
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "In turn one of the match, she rolled the dice.",
+        "In turn 1 of the match, she rolled the dice.",
+        "In turn 1 of the finals, she won.",
+        "Starting to turn one of the match, he rolled a die.",
+        "In turn three of five she won the round.",
+        "The stairs curved. On the first turn she rolled the dice three times.",
+        "End turn one of five.",
+        "Press the button labeled ‘Turn one-quarter of the way’.",
+        "The leaves turn three: roll the dice.",
+        "She was starting to turn two and rolled the dice.",
+        "We have to turn 1 of 5. Roll the dice.",
+    ],
+)
+def test_quantities_do_not_hide_a_numbered_turn_or_control(label):
+    findings = quick_validate_story(label, language="en").hard_findings
+    assert any(f.code == "FORBIDDEN_META_WORD" and "turn" in f.message.lower() for f in findings)

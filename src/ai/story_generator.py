@@ -55,6 +55,7 @@ from src.ai.daily_scene import aftershock, daily_records, recent_decisions
 from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
+from src.ai.prose_length import draft_correction
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import (
     FindingSeverity,
@@ -1354,16 +1355,12 @@ class StoryGenerator:
             hard_shape_issues: list[str], candidate: str
         ) -> str:
             if "story_too_long" in hard_shape_issues and narrative_budget is not None:
-                correction = length_correction(candidate, narrative_budget)
+                correction = draft_correction(candidate, narrative_budget)
                 if language == "zh":
-                    return (
-                        "\n\n【篇幅与分段修正】" + correction
-                        + "重新组织场景，用2-5个自然段写完，不要逐句照抄。只返回精简后的完整正文。"
-                    )
+                    return "\n\n【篇幅与分段修正】" + correction + "只返回精简后的完整正文。"
                 return (
                     "\n\n[Length and Paragraph Fix] " + correction
-                    + " Rewrite the scene in 2-5 paragraphs in your own words. "
-                    "Avoid a line-by-line edit. Return only the complete shorter story."
+                    + " Return only the complete shorter story."
                 )
             if language == "zh":
                 issue_text = "；".join(
@@ -1452,6 +1449,7 @@ class StoryGenerator:
             issues: list[str],
             *,
             shape_instruction: str = "",
+            unapproved_person: bool = False,
         ) -> str:
             issue_lines = "\n".join(f"- {issue}" for issue in issues[:8])
             if "no_meta_narration" in issues:
@@ -1478,6 +1476,16 @@ class StoryGenerator:
                     "\n- Use third person for narration. Attribute direct speech, letters "
                     "and first-person thoughts and enclose them in paired double quotes."
                 )
+            cast_instruction = ""
+            if unapproved_person:
+                # A length edit must not preserve a rejected character name.
+                cast_instruction = (
+                    "删除全文和对白里的名单外人名及姓氏称呼，改用不带姓名的通用身份，如管理员。"
+                    "不得换成其他姓名。保留原设必需登场的人物及原名。\n"
+                    if language == "zh" else
+                    "Remove unapproved names and surnames from narration and dialogue. Use an unnamed "
+                    "role instead, never another name. Keep required characters by their exact names.\n"
+                )
             if language == "zh":
                 return (
                     base_prompt
@@ -1487,6 +1495,7 @@ class StoryGenerator:
                     + "\n\n【上一稿全文】\n"
                     + rejected_story
                     + "\n【上一稿结束】\n"
+                    + cast_instruction
                     + (shape_instruction or "请保留合格的情节、文风和事实，只修正上述问题，并返回修订后的完整故事。")
                 )
             return (
@@ -1497,6 +1506,7 @@ class StoryGenerator:
                 + "\n\n[Full Rejected Draft]\n"
                 + rejected_story
                 + "\n[End Rejected Draft]\n"
+                + cast_instruction
                 + (
                     shape_instruction
                     or "Preserve valid plot, style, and facts; fix only the listed issues and return the full revised story."
@@ -1609,6 +1619,10 @@ class StoryGenerator:
                         attempt_prompt,
                         story_text,
                         quick_result.issues,
+                        unapproved_person=any(
+                            finding.code == "HIGH_CONFIDENCE_UNKNOWN_PERSON"
+                            for finding in _hard_findings(last_findings)
+                        ),
                         shape_instruction=(
                             _build_shape_retry_instruction(initial_shape_issues, story_text)
                             if initial_shape_issues else ""

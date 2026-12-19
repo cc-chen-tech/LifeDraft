@@ -33,7 +33,10 @@ _LEFT = {
     "turn": _before(
         r"at the|sharp|wide|gentle|left|right|wrong|sudden|in|quarter|half|gears?|wheels?"
         r"|I|we|you|they|can|could|will|would|must|might|should|[a-z]+n['’]t"
-        r"|(?:have|has|had|begin|began|beginning|started|tried|refused|managed)\s+to"
+        r"|(?:have|has|had|begins?|began|begun|beginning|start(?:s|ed|ing)?|tried|refused|managed)\s+to"
+        # "The leaves turn" has a plant as its subject. Bare "leaves" can
+        # also be a verb, as in "She leaves turn three with a bonus."
+        r"|the(?:\s+(?:first|last|autumn|maple|oak))?\s+(?:leaves|maples|oaks|birches|aspens|trees)"
         r"|(?:do|did|does|could|would|will|can|must|should)\s+not"
         r"|(?:let|watch(?:ed)?|see|saw|feel|felt)\s+(?:it|them|him|her|something)"
         # An object followed by an infinitive ("one lock to turn"), or a
@@ -51,7 +54,11 @@ _LEFT = {
         r"emergency|backup|alarm|warning|electrical|navigation|solar|heating|security|school|legal"
         r"|ventilation|drainage|irrigation|nervous|immune|public transit"
     ),
-    "load": _before(r"heavy|light|full|cargo|truck|laundry|bear the"),
+    "load": _before(
+        r"heavy|light|full|cargo|truck|laundry|bear the"
+        r"|(?:swing(?:s|ing)?|swung|(?:hoist|lift|lower)(?:s|ing|ed)?)"
+        r"[ \t]+(?:the|a|its|their)"
+    ),
     "player": _before(r"record|cassette|piano|violin|guitar|flute|chess|football|baseball|tennis|basketball|soccer"),
     "game": _before(r"chess|card|board|football|baseball|basketball|tennis"),
     "simulation": _before(r"storm|weather|flight|climate|computer"),
@@ -105,9 +112,18 @@ _LABEL = re.compile(
 )
 # Units can follow an ordinary noun or action. This only rules out a
 # numbered label. The word still needs independent evidence of its sense.
-_QUANTITY = _after(
-    r"\d+(?:[.,]\d+)?[ \t]+(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?"
+_UNIT = (
+    r"(?:seconds?|minutes?|hours?|days?|weeks?|months?|years?"
     r"|secs?|mins?|hrs?|times?|feet|meters?|metres?|miles?|degrees?)"
+)
+_QUANTITY = _after(rf"\d+(?:[.,]\d+)?[ \t]+{_UNIT}")
+_CARDINAL = r"(?:one|two|three|four|five|six|seven|eight|nine|ten)"
+_TURN_QUANTITY = _after(
+    rf"(?:{_CARDINAL}|\d+)(?:"
+    rf"[ \t]+(?:{_UNIT}|(?:full[ \t]+)?revolutions?|{_ROTATING_PART})"
+    r"|[ \t]+of[ \t]+(?:the|these|those|my|your|his|her|our|their)[ \t]+"
+    rf"(?:[a-z-]+[ \t]+){{0,2}}(?:{_ROTATING_PART}|cards?|coins?|tiles?|stones?|books?)"
+    r"|[-‐‑ \t](?:half|halves|thirds?|quarters?|fourths?|eighths?))"
 )
 _TURN_END = _after(r"(?:has |had )?ended|(?:is|was) (?:over|skipped)|begins?|expires?")
 _TURN_COMMAND = _before(
@@ -118,14 +134,14 @@ _NAVIGATION = _after(
     rf"{_DIRECTION}|around\s+(?:the|a)\s+(?:bend|corner|buoy|headland)"
     r"|(?:in|of)\s+the\s+(?:road|path|trail)"
 )
-_TURN_NUMBER = _after(r"one|two|three|four|five|six|seven|eight|nine|ten")
+_TURN_NUMBER = _after(_CARDINAL)
 _NO_OPTION = _before(r"no(?: other)?")
 _ONLY_OPTION = _before(r"only")
 _ORDINAL = _before(r"the\s+(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))")
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
 _GAME_ACTION = re.compile(
     r"\b(?:moves?\s+(?:left|remaining)|remaining\s+moves?|extra\s+move|timer\s+(?:ran out|expired)"
-    r"|(?:won|lost)\s+(?:the\s+)?(?:match|round)|(?:won|lost)\s+\d+\s+points?"
+    r"|(?:wins?|won|loses?|lost)\s+(?:the\s+)?(?:match|round)|(?:won|lost)\s+\d+\s+points?"
     r"|(?:spends?|spent|uses?|used|claims?|claimed|collects?|collected|earns?|earned)\s+"
     r"(?:(?:the|a|your|her|his|their)\s+)?bonus(?:es)?"
     r"|(?:rolls?|rolled|throw|threw)\s+(?:(?:the|a)\s+)?(?:die|dice)"
@@ -145,16 +161,26 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     word = occurrence.group(1).lower()
     start, end = occurrence.span(1)
     before, after = text[max(0, start - 96):start], text[end:end + 96]
-    if _UI_COMMAND.search(before) or (_LABEL.match(after) and not _QUANTITY.match(after)):
+    if _UI_COMMAND.search(before):
+        return False
+    turn_quantity = word == "turn" and _TURN_QUANTITY.match(after) is not None
+    if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
 
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
-    if word == "turn" and (
-        _TURN_END.match(after)
-        or (re.search(r"\bin $", before, re.I) and _TURN_NUMBER.match(after))
-    ):
-        return False
+    if word == "turn":
+        if _TURN_END.match(after):
+            return False
+        # "Turn two:" is a label, but a written quantity can modify the
+        # following noun ("turn one of the keys", "turn three times").
+        number = _TURN_NUMBER.match(after)
+        if number and (
+            re.search(r"\bin $", before, re.I)
+            or re.match(r"""^\s*(?:$|[.:;!?"'”’])""", after[number.end():])
+            or (not turn_quantity and _game_action_in_sentence(before, after))
+        ):
+            return False
     if word == "turn" and (command := _TURN_COMMAND.search(before)):
         # "Finish the turn to starboard" describes a maneuver. A quoted
         # button label or an accompanying game action still takes priority.
