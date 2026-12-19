@@ -2884,3 +2884,73 @@ def test_local_noun_checks_do_not_drop_the_speaker_at_the_short_window_boundary(
     assert quick_validate_story(story, language="en").passed, story
     for command in ("Click " + story, f"{device} said she would {action}."):
         assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
+
+
+@pytest.mark.parametrize(
+    "speech",
+    [
+        "saying to Mara", "saying to her daughter", "whispering to the guard",
+        "saying softly to Mara", "saying to her daughter softly", "whispering to Dr. Chen",
+        "saying to the old woman", "saying to Mara and John", "telling her daughter",
+        "asking the young guard", "saying to her", "saying to the two children",
+        "saying to her youngest child", "calling out to John", "telling Mara",
+    ],
+)
+def test_named_listeners_do_not_turn_a_pictured_conversation_into_a_prompt(speech):
+    for quote in ('"I will repair the old record player."', '“I must turn the key.”'):
+        story = f"The screen showed a woman {speech} {quote}"
+        assert quick_validate_story(story, language="en").passed, story
+        assert len(QuickValidator()._check_forbidden_words(story + " Click Save.", "en")) == 1
+    for label in ("in bold", "in the corner", "in large letters", "in bright yellow"):
+        text = f'The screen displayed {label} "Turn the Key."'
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "interval",
+    [
+        "Every two hours", "Every few minutes", "Every five seconds", "Every six months",
+        "Every three days", "Every two weeks", "Every few nights", "Every two years",
+        "Every two shifts", "Every ten minutes", "Every two Saturdays", "Every other hour",
+        "Every two or three hours", "Every 24 hours", "Every few weekends",
+    ],
+)
+def test_a_multi_unit_time_phrase_can_precede_a_device_operator(interval):
+    for actor in ("workers", "staff", "personnel", "guards"):
+        for action in ("turn off the lamp", "turn the radio down", "turn the lights on"):
+            story = f"{interval} {actor} {action}."
+            assert quick_validate_story(story, language="en").passed, story
+            assert len(QuickValidator()._check_forbidden_words("Click " + story, "en")) == 1
+    assert len(QuickValidator()._check_forbidden_words(
+        "Every single turn the lights on John's board flash.", "en"
+    )) == 1
+
+
+@pytest.mark.parametrize(
+    "place",
+    ["stairs", "stairway", "stairwell", "road", "path", "trail", "steps", "staircase"],
+)
+def test_the_long_speaker_window_cannot_supply_route_evidence(place):
+    lead = (
+        f"She left the {place} behind. They settled at a table beside the fireplace, "
+        "shuffled the deck, and agreed that everyone would draw twice. On the first "
+    )
+    assert place in lead[-256:] and place not in lead[-96:]
+    for action in ("she drew two cards", "she drew a card", "she moved her pawn", "he played a card"):
+        game = f"{lead}turn {action}."
+        assert not quick_validate_story(game, language="en").passed, game
+        assert len(QuickValidator()._check_forbidden_words(game, "en")) == 1
+    # Keep a genuine mention in the local story.
+    scene = f"She climbed the {place}. Halfway up the first turn she found a tread."
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "draw",
+    ["she drew two cards", "he draws a card", "the boy drew three cards", "she drew another card", "they drew 2 cards"],
+)
+def test_drawing_cards_on_a_turn_is_a_move_even_with_nearby_stairs(draw):
+    game = f"She sat by the stairs. On the first turn {draw}."
+    assert len(QuickValidator()._check_forbidden_words(game, "en")) == 1, game
+    scene = f"At the first turn of the stairs {draw} from an old envelope."
+    assert quick_validate_story(scene, language="en").passed, scene

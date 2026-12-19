@@ -375,7 +375,7 @@ _TURN_FREQUENCY = _before(
 _FREQUENCY_OPERATOR = _before(
     rf"(?:each|every|per)(?:[ \t]+{_ACTOR_WORD}){{0,2}}[ \t]+"
     r"(?:[a-z-]*day|[a-z-]*time|morning|evening|afternoon|night|dawn|dusk|noon|week|month|year"
-    r"|weekend|hour|minute|second|season|spring|summer|autumn|fall|winter|shift|break|occasion|visit)"
+    r"|weekend|hour|minute|second|season|spring|summer|autumn|fall|winter|shift|break|occasion|visit)s?"
     rf"(?:[ \t]+{_ACTOR_WORD}){{1,4}}"
 )
 _AUTOMATIC_DEVICE = _before(
@@ -771,8 +771,12 @@ _DISPLAY_QUOTE = re.compile(r"""["“‘]|(?<!\w)'""")
 _PICTURE_SPEECH = re.compile(
     r"\b(?:say(?:s|ing)?|said|ask(?:s|ed|ing)?|tell(?:s|ing)?|told|repl(?:y|ies|ied|ying)"
     r"|(?:whisper|shout|call|murmur|yell|repeat|exclaim|answer|explain|announce|scream)(?:s|ed|ing)?"
-    r"|speaking|spoke|crying|cried)(?:[ \t]+(?:out|aloud|[a-z-]+ly|to|me|us|them|her|him))"
-    r"{0,3}[ \t]*[,:\-–—]?[ \t]*\Z", re.I,
+    r"|speaking|spoke|crying|cried)"
+    r"(?:[ \t]+(?:out|aloud|[a-z-]+ly)){0,2}"
+    # Both direct objects ("telling Mara") and recipients ("saying
+    # to her daughter") belong to the gesture of speaking.
+    rf"(?:[ \t]+(?:(?:to|at|with)[ \t]+)?{_ACTOR}(?:[ \t]+and[ \t]+{_ACTOR})?)?"
+    r"(?:[ \t]+(?:aloud|[a-z-]+ly)){0,2}[ \t]*[,:\-–—]?[ \t]*\Z", re.I,
 )
 _DISPLAY_TEXT = re.compile(
     r"""^["“‘'：:]|\b(?:label(?:l?ed)|marked|captioned)\b"""
@@ -881,7 +885,10 @@ _ROUTE_POSITION = _before(_POSITION_NAME)
 _NAMED_TURN = re.compile(rf"\b{_POSITION_NAME}[ \t]+turn\b", re.I)
 _TABLETOP_MOVE = (
     r"(?:play(?:s|ed|ing)?[ \t]+(?:chess|(?:a|the)[ \t]+card)"
-    rf"|mov(?:e[sd]?|ing)[ \t]+(?:a|the|{_POSSESSIVE})[ \t]+pawn)"
+    rf"|mov(?:e[sd]?|ing)[ \t]+(?:a|the|{_POSSESSIVE})[ \t]+pawn"
+    r"|(?:draw(?:s|n|ing)?|drew)[ \t]+"
+    rf"(?:(?:{_TURN_DETERMINER}|{_CARDINAL}|\d+|some|several)[ \t]+)?"
+    r"(?:(?:extra|more|additional|playing|top)[ \t]+)?cards?)"
 )
 _MOVE_INTERVAL = r"(?:during|on|in|for)"
 _TURN_AFTER_MOVE = _before(rf"{_TABLETOP_MOVE}[ \t]+{_MOVE_INTERVAL}")
@@ -1284,22 +1291,27 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     """Check one word in a bounded window, giving explicit UI commands priority."""
     word = occurrence.group(1).lower()
     start, end = occurrence.span(1)
-    # Every command check that may reconstruct the speaker needs
-    # the same prefix. Cropping just before "who built the screen"
-    # can change a human report into an instruction from a screen.
-    before, after = text[max(0, start - 256):start], text[end:end + 96]
+    # Keep route, game and other word-sense evidence local. Only
+    # command checks need a longer prefix to reconstruct the speaker.
+    context = text[max(0, start - 256):start]
+    before, after = context[-96:], text[end:end + 96]
+    offset = len(context) - len(before)
+
+    def command_at(local_end: Optional[int] = None, *, allow_modifiers: bool = False) -> bool:
+        limit = None if local_end is None else offset + local_end
+        return _is_ui_command(context, limit, allow_modifiers=allow_modifiers)
+
     allow_modifiers = word in {"system", "load", "level", "game", "player", "quest"}
-    if _is_ui_command(before, allow_modifiers=allow_modifiers):
+    if command_at(allow_modifiers=allow_modifiers):
         return False
-    # An embedded request can govern any of the physical senses below.
     # In "Click Turn it a quarter turn", only the first verb is the command.
-    lead = re.split(r"\bturn\b", before, flags=re.I)[-1] if word == "turn" else before
+    lead = re.split(r"\bturn\b", context, flags=re.I)[-1] if word == "turn" else context
     if _enclosing_command(lead, word):
         return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
         tail = after[age.end():]
         if _BIRTHDAY_DATE.match(tail) or (subject["coming"] and re.match(_OBJECT_BOUNDARY, tail)):
-            return not _is_ui_command(before, subject.start()) and not _game_action_in_sentence(before, after)
+            return not command_at(subject.start()) and not _game_action_in_sentence(before, after)
     turn_quantity = _TURN_QUANTITY.match(after) if word == "turn" else None
     if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
@@ -1307,13 +1319,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "save" and _RESCUE.match(after):
         return True
     if word == "save" and _PRESERVED_OBJECT.match(after) and (cost := _PRESERVATION_COST.search(before)):
-        return not (_is_ui_command(before, cost.start()) or _game_action_in_sentence(before, after))
+        return not (command_at(cost.start()) or _game_action_in_sentence(before, after))
     if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
-        return not _is_ui_command(before, obj.start())
+        return not command_at(obj.start())
     if word == "level":
         if _LEVEL_UP_CONTROL.match(after):
             return False
-        if (label := _LEVEL_LABEL.search(before)) and _is_ui_command(before, label.start(), allow_modifiers=True):
+        if (label := _LEVEL_LABEL.search(before)) and command_at(label.start(), allow_modifiers=True):
             return False
         tool = _LEVEL_TOOL.search(before) or _HELD_LEVEL.search(before)
         if not tool and (bubble := _LEVEL_BUBBLE.search(before)):
@@ -1329,7 +1341,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if not tool and _SUPPLIES.match(after):
             tool = _MATERIAL_LEVEL.search(before)
         if tool:
-            return not (_is_ui_command(before, tool.start(), allow_modifiers=True) or _LEVEL_PROGRESS.search(before))
+            return not (command_at(tool.start(), allow_modifiers=True) or _LEVEL_PROGRESS.search(before))
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -1366,13 +1378,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return bool(
                 command.group("maneuver")
                 and _NAVIGATION.match(after)
-                and not _is_ui_command(before, command.start())
+                and not command_at(command.start())
                 and not _game_action_in_sentence(before, after)
             )
         # Resolve independently identified movement before inspecting
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
-            return not _is_ui_command(before, fraction.start())
+            return not command_at(fraction.start())
         if _ROTATION_ANSWER.match(after) and _INSTRUCTION_START.search(before):
             return True
         expression = _TURN_EXPRESSION.search(before)
@@ -1381,16 +1393,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if expression or _TURN_IDIOM.match(after):
             return _ordinary_turn_expression(before, after, expression, cost)
         if twist := _TWIST.search(before):
-            return not _is_ui_command(before, twist.start()) and not _game_action_in_sentence(before, after)
+            return not command_at(twist.start()) and not _game_action_in_sentence(before, after)
         if _ROTATING_OBJECT.match(after) and (reference := _BEND_REFERENCE.search(before)):
             return not (
-                cost or _GAME_TURN_QUALIFIER.search(reference[0]) or _is_ui_command(before, reference.start())
+                cost or _GAME_TURN_QUALIFIER.search(reference[0]) or command_at(reference.start())
                 or _game_action_in_sentence(before, after)
             )
         if motion := _ROUNDING_BEND.search(before):
-            return not _is_ui_command(before, motion.start()) and not _game_action_in_sentence(before, after)
+            return not command_at(motion.start()) and not _game_action_in_sentence(before, after)
         if subject := _DESIGNED_TO_TURN.search(before):
-            return not _is_ui_command(before, subject.start()) and not _game_action_in_sentence(before, after)
+            return not command_at(subject.start()) and not _game_action_in_sentence(before, after)
         # Only infer a switching action after establishing whether an
         # explicit rotation is located on the device ("give the dial
         # one turn on the radio").
@@ -1416,7 +1428,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             verb = _DIRECTED_VERB.search(before) or _MANUAL_SUBJECT.search(before)
             if verb or _INSTRUCTION_START.search(before):
                 return not (
-                    _is_ui_command(before, verb.start() if verb else None) or _game_action_in_sentence(before, after)
+                    command_at(verb.start() if verb else None) or _game_action_in_sentence(before, after)
                 )
         if directed := _DIRECTED_OBJECT.match(after):
             return _directed_turn(before, after, directed)
@@ -1431,7 +1443,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             )
         if route and (verb := _LEFT[word].search(before)):
             # In "watched her turn in the road", her is the object of watched.
-            return not _is_ui_command(before, verb.start()) and not _game_action_in_sentence(before, after)
+            return not command_at(verb.start()) and not _game_action_in_sentence(before, after)
         if (more := _MORE_TURN.search(before)) and (tag := _DIALOGUE_TAG.match(after)):
             context = re.split(r"[.!?\n]", before[:more.start()].rstrip(" \t\r\n.!?"))[-1]
             speech = re.split(r"[.!?\n]", after, maxsplit=1)[0]
@@ -1457,7 +1469,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             # Check the entire label before either a nearby staircase or a
             # more distant mention can establish a physical interpretation.
             intro = motion or _POSITION_INTRO.search(before[:position.start()]) or position
-            if _is_ui_command(before, intro.start()) or _TURN_COMMAND.search(before[:position.start()]):
+            if command_at(intro.start()) or _TURN_COMMAND.search(before[:position.start()]):
                 return False
             if not route and _tabletop_turn(before, after, position):
                 return False
@@ -1481,16 +1493,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 motion = _APPROACH_BEND.search(lead)
                 if not motion and route.group("road"):
                     motion = _ROAD_MANEUVER.search(lead)
-                return bool(motion and not _is_ui_command(before, motion.start()))
+                return bool(motion and not command_at(motion.start()))
             bend = _BEND_REFERENCE.search(before)
-            return not (bend and _is_ui_command(before, bend.start()))
+            return not (bend and command_at(bend.start()))
     if word == "option":
         prefix = None
         if re.match(r" (?:but|except) to\b", after, re.I):
             prefix = _NO_OPTION.search(before)
         elif re.match(r" (?:was|is) to\b", after, re.I):
             prefix = _ONLY_OPTION.search(before)
-        return bool(prefix and not _is_ui_command(before, prefix.start()))
+        return bool(prefix and not command_at(prefix.start()))
     if word in _LEFT and (phrase := _LEFT[word].search(before)):
-        return not _is_ui_command(before, phrase.start(), allow_modifiers=allow_modifiers)
+        return not command_at(phrase.start(), allow_modifiers=allow_modifiers)
     return word in _RIGHT and bool(_RIGHT[word].match(after))
