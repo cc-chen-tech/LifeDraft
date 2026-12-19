@@ -848,3 +848,111 @@ def test_an_input_device_or_a_label_clause_is_not_a_physical_infinitive(control)
 )
 def test_an_infinitive_does_not_make_a_complete_label_a_physical_object(clause):
     assert len(QuickValidator()._check_forbidden_words(f"He was asked to tap {clause}.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "She did not", "She would sometimes", "He does not", "They do not", "The men did not",
+        "She didn't", "He couldn’t", "The two guards wouldn't", "She would never again",
+        "She might occasionally", "They would often", "The workers can barely", "He could not quite",
+        "He should never", "She must not", "She could still", "They could very gently",
+        "She’ll probably", "He'd sometimes", "The children sometimes", "They rarely",
+        "His brothers", "The two mechanics", "We do sometimes", "Mira did not", "Mira would often",
+        "Did she", "Would he ever", "Can the workers safely", "Why didn't the two guards",
+        "They sometimes had to", "The children never", "She simply could not",
+        "They will no longer", "She certainly wouldn't", "He would not even",
+    ],
+)
+def test_subjects_and_auxiliaries_can_govern_transitive_gestures(lead):
+    validator = QuickValidator()
+    for action in (
+        "touch the old record player", "push the unusually heavy load", "press the spirit level against the wall",
+        "tap the old heating system", "push the heavy load", "touch the system of gears",
+    ):
+        text = f"{lead} {action}."
+        assert not validator._check_forbidden_words(text, "en"), text
+        for prompt in ("Click", "Press the button marked", "Tap Next"):
+            assert len(validator._check_forbidden_words(f"{prompt} {text}", "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "lead", ["", "Next ", "Please ", "Do ", "Do not ", "Never ", "Don't ", "On the panel ", "The screen said "]
+)
+def test_an_auxiliary_or_adverb_alone_does_not_prove_there_is_an_actor(lead):
+    for action in ("touch the old record player", "push the heavy load", "press the spirit level"):
+        assert len(QuickValidator()._check_forbidden_words(lead + action + ".", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She did not touch the icon marked Old Record Player.",
+        "They would sometimes press the button marked Heavy Load.",
+        "The guards would tap Next Level.",
+        "She would sometimes touch the old record player. Click Save.",
+        "He did not push the heavy load. End your turn.",
+        "She did not touch the button labeled System of Gears.",
+        "Did the guards touch the icon marked Old Record Player?",
+    ],
+)
+def test_an_actor_does_not_excuse_a_control_or_an_independent_command(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "The sign said Do not", "The instructions say do not", "The screen says you should",
+        "The prompt said Don't", "The screen will prompt her to", "The panel says You must",
+        "From the settings", "In the settings", "The message said please do not",
+    ],
+)
+def test_visible_instructions_keep_their_auxiliary(lead):
+    assert len(QuickValidator()._check_forbidden_words(f"{lead} touch the old record player.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Two sailors", "Their friends", "The porters", "A few men", "Several boys",
+        "All the couriers", "Those women", "Her neighbors frequently", "Three apprentices often",
+    ],
+)
+def test_a_plural_subject_can_govern_a_gesture_without_an_auxiliary(lead):
+    validator = QuickValidator()
+    text = f"{lead} push the heavy load."
+    assert not validator._check_forbidden_words(text, "en"), text
+    assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She would sometimes reach over and touch the old record player.",
+        "She did not stop and touch the old record player.",
+        "She wanted to reach out and touch the old record player.",
+        "He saw her stoop and push the heavy load.",
+        "She could turn the key and touch the old record player.",
+        "They could push the heavy load and touch the old record player.",
+        "The two workers did not touch the door or push the heavy load.",
+    ],
+)
+def test_coordinated_physical_actions_can_share_an_actor(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    assert validator._check_forbidden_words("Click " + text, "en")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Tap the icon and touch the old record player.",
+        "Click Continue and press the spirit level.",
+        "Use the keyboard to select the icon and push the heavy load.",
+        "She would wait. Stop and touch the old record player.",
+        "He could stop and press the button marked Heavy Load.",
+    ],
+)
+def test_coordination_must_not_drop_an_explicit_instruction(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1

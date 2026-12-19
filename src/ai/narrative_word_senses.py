@@ -74,6 +74,7 @@ _INSTRUCTION_START = re.compile(
     rf"""(?:^|[.!?,;:…—\n])[ \t]*(?:["'“‘][ \t]*)?(?:{_STEP_WORD}[ \t]+)?\Z""", re.I
 )
 _POSSESSIVE = r"(?:my|your|his|her|our|their)"
+_CARDINAL = r"(?:one|two|three|four|five|six|seven|eight|nine|ten)"
 # "Both" and "north" also end in th. Neither numbers a turn.
 _ORDINAL_NUMBER = (
     r"(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth"
@@ -353,8 +354,6 @@ _ACTION_OPERATOR = _before(
 )
 _REQUEST_VERB = r"(?:(?:ask|remind|instruct|order|help|prompt|direct|request)(?:s|ed|ing)?|tell(?:s|ing)?|told)"
 _SWITCH_REQUEST = _before(rf"{_SUBJECT_MODAL}{_REQUEST_VERB}[ \t]+{_ACTOR}[ \t]+to{_ACTION_ADVERBS}")
-_PHYSICAL_SUBJECT = _before(rf"(?:we|they|(?:he|she|it|we|they)[ \t]+{_MODAL}){_ACTION_ADVERBS}")
-_INFINITIVE = _before(rf"to{_ACTION_ADVERBS}")
 _TURN_NOUN_END = _before(rf"{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
 _SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
 
@@ -423,6 +422,36 @@ _RIGHT = {
 # physical object in "press the lever to turn" is not a clause.
 _LABEL_SUBJECT = rf"(?:(?:only|even)[ \t]+)?(?:{_RESCUER}|(?:(?:the|an?)[ \t]+)?[a-z][a-z-]*)"
 _LABEL_AUXILIARY = rf"(?:{_MODAL}|do|does|did|(?:do|does|did)n['’]t)"
+# A bare gesture can be governed by a finite clause in either word
+# order. Keep negation, contractions and adverbs with the auxiliary.
+# "Do not touch ..." has no subject; "She did not touch ..." does.
+_GESTURE_ADVERB = rf"(?:{_MODIFIER}|sometimes|often|always|seldom|very|[a-z-]+ly)"
+_GESTURE_ADVERBS = rf"(?:[ \t]+{_GESTURE_ADVERB}){{0,3}}"
+_GESTURE_SUBJECT = (
+    r"(?:I|he|she|it|we|they|who|someone|anyone|everybody|nobody"
+    rf"|{_TURN_DETERMINER}[ \t]+(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_ACTOR_WORD}"
+    rf"|(?!(?:{_GESTURE_ADVERB}|{_STEP_WORD}|do|did|does)\b)(?-i:[A-Z][a-z-]+))"
+)
+_PLURAL_SUBJECT = (
+    rf"(?:we|they|I|men|women|children|people"
+    rf"|(?:{_TURN_DETERMINER}|these|those|few|several|many|{_CARDINAL}|\d+)[ \t]+"
+    rf"(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?!(?:settings|instructions|users|players)\b)[a-z-]{{2,}}s)"
+)
+_PHYSICAL_SUBJECT = _before(
+    rf"(?:{_GESTURE_SUBJECT}(?:{_GESTURE_ADVERBS}[ \t]+{_LABEL_AUXILIARY}|['’](?:ll|d))"
+    rf"|{_LABEL_AUXILIARY}[ \t]+{_GESTURE_SUBJECT}"
+    rf"|{_PLURAL_SUBJECT})"
+    rf"{_GESTURE_ADVERBS}"
+)
+_INFINITIVE = _before(rf"to{_GESTURE_ADVERBS}")
+# In "she could reach over and touch", both actions share "she could".
+# Try the possible starts of a short first action without crossing a clause.
+_COORDINATED_ACTION = re.compile(
+    rf"\b(?=(?:[a-z-]+[ \t]+){{1,5}}(?:and|or){_GESTURE_ADVERBS}[ \t]+\Z)", re.I
+)
+_REPORTED_AUXILIARY = _before(
+    rf"(?:please[ \t]+)?(?:do(?:n['’]t)?|you[ \t]+{_LABEL_AUXILIARY}){_GESTURE_ADVERBS}"
+)
 _LABEL_INFINITIVE = r"(?:be[ \t]+able|have|has|had|tr(?:y|ied|ies)|want(?:s|ed)?|need(?:s|ed)?)[ \t]+to"
 _LABEL_TAIL = rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
 _LABEL_CLAUSE = (
@@ -484,7 +513,7 @@ _UI_NOUN_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE}{_LABEL_
 _COMMAND_START = re.compile(_UI_PREFIX, re.I)
 _INTERFACE_REQUEST = _before(
     rf"(?:(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
-    rf"[ \t]+{_REQUEST_VERB}(?:[ \t]+{_ACTOR})?"
+    rf"(?:[ \t]+{_MODAL})?[ \t]+{_REQUEST_VERB}(?:[ \t]+{_ACTOR})?"
     r"|us(?:e[sd]?|ing)[ \t]+(?:the[ \t]+)?(?:[a-z-]+[ \t]+){0,2}"
     rf"(?:{_CONTROL_NOUN}|keyboard|mouse|pointer|cursor|trackpad|controller|touchscreen))"
     rf"[ \t]+to{_ACTION_ADVERBS}"
@@ -513,7 +542,7 @@ _CONTROL_PART = re.compile(r"\b(?:screen|panel|button|control|bar|console|termin
 # Don't borrow a determiner across a clause, instruction or UI location.
 _GESTURE_BOUNDARY = (
     rf"(?:{_NOUN_BOUNDARY}|{_LABEL_AUXILIARY}|prompt|warning|menu|dialog|pop-?up|link|icon"
-    r"|app|page|window|toolbar|sidebar|interface|instructions?|players?|users?|is|are|was|were)"
+    r"|app|page|window|toolbar|sidebar|interface|settings|instructions?|players?|users?|is|are|was|were)"
 )
 _GESTURE_NOUN = _before(
     rf"(?:{_TURN_DETERMINER}|one|its|[a-z-]+['’]s)"
@@ -530,7 +559,6 @@ _UNIT = (
     r"|secs?|mins?|hrs?|times?|feet|meters?|metres?|miles?|degrees?)"
 )
 _QUANTITY = _after(rf"\d+(?:[.,]\d+)?[ \t]+{_UNIT}")
-_CARDINAL = r"(?:one|two|three|four|five|six|seven|eight|nine|ten)"
 # A number is normally a turn label. Keep the subject with the whole
 # predicate so that both "Go to Turn 18" and button labels still fail.
 _AGE_CONTEXT = _before(
@@ -630,7 +658,18 @@ def _gesture_is_noun(lead: str) -> bool:
     return not (_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
 
 
-def _infinitive_in_command(lead: str) -> bool:
+def _has_gesture_actor(lead: str) -> bool:
+    patterns = (_INFINITIVE, _PHYSICAL_SUBJECT, _ACTION_OPERATOR)
+    if any(pattern.search(lead) for pattern in patterns):
+        return True
+    return any(
+        pattern.search(lead, 0, action.start())
+        for action in _COORDINATED_ACTION.finditer(lead)
+        for pattern in patterns
+    )
+
+
+def _action_in_command(lead: str) -> bool:
     """A dependent action can still belong to a label or an interface request."""
     clause = re.split(r"[.!?;\n]", lead)[-1]
     if _INTERFACE_REQUEST.search(clause):
@@ -640,7 +679,10 @@ def _infinitive_in_command(lead: str) -> bool:
         # "Click Ask him to touch ..." starts with an instruction.
         if not start["gesture"] or start["target"] or start["step"] or start["quoted"]:
             return True
-        if not _gesture_is_noun(clause[:start.start()]):
+        prefix = clause[:start.start()]
+        if _gesture_is_noun(prefix):
+            continue
+        if start["gesture"].lower() == "click" or not _has_gesture_actor(prefix):
             return True
     return False
 
@@ -671,7 +713,8 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     ):
         return True
     lead = before[:command.start()]
-    if _REPORTED_COMMAND.search(lead):
+    auxiliary = _REPORTED_AUXILIARY.search(lead)
+    if _REPORTED_COMMAND.search(lead) or (auxiliary and _REPORTED_COMMAND.search(lead[:auxiliary.start()])):
         return True
     # "She saw him push the heavy load" describes a physical verb. Only
     # disambiguate the gesture here. The object must still independently
@@ -680,13 +723,8 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
         allow_modifiers and not command["target"] and not command["predicate"]
         and command["gesture"].lower() != "click"
     ):
-        # The infinitive already establishes a dependent verb. Its
-        # governor may express intent, a request or a physical movement.
-        if _INFINITIVE.search(lead):
-            return _infinitive_in_command(lead)
-        actor = _ACTION_OPERATOR.search(lead) or _PHYSICAL_SUBJECT.search(lead)
-        if actor:
-            return _is_ui_command(lead, actor.start())
+        if _has_gesture_actor(lead):
+            return _action_in_command(lead)
     return not command["phrase"] or not _gesture_is_noun(lead)
 
 
