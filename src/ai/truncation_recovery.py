@@ -172,8 +172,11 @@ def _tracks_story_length(budget: NarrativeBudget) -> bool:
 
 def _chinese_prose_anchor(text: str, budget: Optional[NarrativeBudget]) -> str:
     if budget and budget.language == "zh" and _tracks_story_length(budget):
-        if re.fullmatch(r"\S{5}[\u4e00-\u9fff]", text[-6:]):
-            return text[-6:]
+        # A comma or sentence mark can be the cut too. Ask for the
+        # same six characters there, so a paragraph replay can be verified.
+        tail = text[-6:]
+        if re.fullmatch(r"\S{4}(?:\S[\u4e00-\u9fff]|[\u4e00-\u9fff][，。；：！？、…])", tail):
+            return tail
     return ""
 
 
@@ -523,6 +526,18 @@ class TruncationRecovery:
                     # A cut inside the requested echo left no new text. Keep
                     # the same draft, charging the next attempt as usual.
                     if part.finish_reason == "length":
+                        continue
+                    # A writer may copy the requested overlap (or a longer
+                    # passage ending there) and stop. The draft is still cut.
+                    # Retry from the same boundary within the original limits.
+                    if budget and _tracks_story_length(budget):
+                        retry_hint = (
+                            "\n[MUST] 上次只重复了已保存的正文。原样抄写最后一行一次，"
+                            "然后补上缺失的文字或标点，不要仅返回原文。"
+                            if language == "zh"
+                            else "\n[MUST] You only repeated saved text. Copy the last line once, "
+                            "then add the missing words or closing punctuation. Do not stop after the copy."
+                        )
                         continue
                     raise AIResponseTruncatedError(part.max_tokens)
                 if part.finish_reason == "stop" and _invalid_json_join(full_text + suffix):

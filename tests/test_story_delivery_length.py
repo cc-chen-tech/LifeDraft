@@ -1128,3 +1128,47 @@ def test_name_rejected_before_compression_is_identified_after_the_entire_draft(
     assert foreign in instructions and ("至少删减" if language == "zh" else "Cut at least") in instructions
     assert chunks == [event.event_description] == [accepted.strip()] and len(requests) == 3
     assert foreign not in requests[-1][0]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "She measured the dome's drift with a borrowed level and a notebook.",
+        '"Then turn it by hand and let me see."',
+        '"The ring won\'t turn." "The ring is supposed to turn."',
+    ],
+)
+def test_physical_action_keeps_the_first_regenerated_chapter(sentence):
+    draft = "Mara checked the brass fittings. " * 115 + sentence
+    chunks = []
+    with provider((draft, "stop"), ("Mara closed the door.", "stop")) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert len(requests) == 1
+    assert chunks == [result] == [draft]
+
+
+def test_stairwell_dialogue_keeps_the_first_daily_draft_and_three_choices():
+    draft = (
+        "Halfway up the first turn she found a tread. "
+        + "Mara inspected the wooden stairs. " * 115
+        + 'The stairwell waited above her, dark and patient.\n\n"One more turn," she said.'
+    )
+    chunks = []
+    with provider((draft, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert chunks == [event.event_description] == [draft]
+    assert len(requests) == 2 and draft in requests[-1][0]["messages"][-1]["content"]
+    assert event.delivery_notice is None and len(event.options) == 3
+
+
+def test_manual_motion_does_not_hide_an_actual_command_or_stream_the_rejected_draft():
+    story = "Mara checked the brass fittings. " * 115 + '"Then turn it by hand and let me see."'
+    with_ui = story + " Click End Turn."
+    chunks = []
+    with provider((with_ui, "stop"), (story, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert len(requests) == 3 and "Click End Turn" not in str(requests[-1][0]["messages"])
+    assert chunks == [event.event_description] == [story]
+    assert event.delivery_notice is None and len(event.options) == 3

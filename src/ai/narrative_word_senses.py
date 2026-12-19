@@ -159,11 +159,52 @@ _PASS_VEHICLE = _after(
     r"(?:car|truck|bus|lorry|van|vehicle|cart|coach|motorcycle|cyclist)"
 )
 
+# A tool has a name or a role as an instrument. "Borrowed" alone is
+# ambiguous ("they played a borrowed level"). Keep the whole phrase for
+# commands such as "Press Use a spirit level".
+_TOOL_OWNER = rf"(?:a|the|{_POSSESSIVE})"
+_LEVEL_TOOL = _before(
+    r"(?:measur(?:e[sd]?|ing)|(?:check|inspect)(?:s|ed|ing)?)(?:[ \t]+[a-z-]+){1,4}"
+    rf"[ \t]+(?:with|using)[ \t]+{_TOOL_OWNER}(?:[ \t]+borrowed)?"
+    rf"|(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?)[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
+    rf"|(?:(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?)[ \t]+)?(?:{_TOOL_OWNER}[ \t]+)?"
+    r"(?:borrowed[ \t]+)?(?:spirit|bubble|laser|(?:carpenter|builder|surveyor)['’]s)"
+)
+_LEVEL_PROGRESS = _before(
+    r"(?:earn(?:ed|s|ing)?|gain(?:ed|s|ing)?|unlock(?:ed|s|ing)?)(?:[ \t]+[a-z-]+){0,3}"
+)
+_LEVEL_LABEL = _before(r"(?:new|previous|next|current|last|bonus|starting|difficulty)")
+# Recognize the physical subject together with its predicate, so that
+# an unquoted label cannot hide a command behind "is supposed to".
+_MECHANISM = (
+    r"(?:(?:the|an?|its|this|these|those|their)[ \t]+)?"
+    r"(?:(?:brass|old|rusty|iron|metal|wooden|steel)[ \t]+)?"
+    rf"(?:{_ROTATING_PART}|rings?|motors?|engines?)"
+)
+_DESIGNED_TO_TURN = _before(
+    rf"(?:{_MECHANISM}|it|they)[ \t]+(?:is|are|was|were)[ \t]+(?:(?:not|never)[ \t]+)?"
+    r"(?:supposed|meant|designed|built|intended)[ \t]+to"
+)
+_BY_HAND = _after(
+    r"(?:(?:it|them)[ \t]+)?(?:by[ \t]+hand|manually|with[ \t]+both[ \t]+hands)"
+)
+_MANUAL_SUBJECT = _before(rf"{_MECHANISM}|{_MODAL}[ \t]+{_RESCUER}")
+
 # A direct handoff in dialogue needs a reason tied to a physical object.
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
 _DIALOGUE_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _HANDOFF = re.compile(rf"""(?:^|[\s,])(["'“‘]){_POSSESSIVE}[ \t]+$""", re.I)
 _HANDOFF_GAME = re.compile(r"\b(?:rounds?|bonus|points?|dice|roll|moves?|timer|scores?)\b", re.I)
+# A quoted "one more turn" can count a bend when the speaker is on
+# stairs. Neither distant scenery nor quotation marks alone suffice.
+_MORE_TURN = re.compile(r"""(?:^|(?<=\s))(["'“‘])one[ \t]+more[ \t]+\Z""", re.I)
+_DIALOGUE_TAG = re.compile(
+    r"""^,["'”’][ \t]+(?:she|he|they|I)[ \t]+(?:said|whispered|muttered|asked|called|murmured)\b""",
+    re.I,
+)
+_STEPS = re.compile(r"\b(?:stairs?|stairwell|staircase|stairway|treads?|steps?)\b", re.I)
+_AT_STAIRS = _after(r"(?:on|in|by|at)[ \t]+the[ \t]+(?:stairs?|staircase|stairway|stairwell)")
+_TABLETOP = re.compile(r"\b(?:chess|pawns?|tokens?|cards?|games?|boards?|roll(?:ed|ing|s)?)\b", re.I)
 _HANDOFF_REASON = re.compile(
     r"^[ \t]*,[ \t]+(?:since|because)[ \t]+"
     r"(?:it(?:['’]s|[ \t]+is)|(?:you|I|we|they)[ \t]+(?:have|hold)|(?:he|she)[ \t]+(?:has|holds))"
@@ -456,6 +497,11 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         return True
     if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
         return not _is_ui_command(before, obj.start())
+    if word == "level":
+        if (label := _LEVEL_LABEL.search(before)) and _is_ui_command(before, label.start()):
+            return False
+        if tool := _LEVEL_TOOL.search(before):
+            return not (_is_ui_command(before, tool.start()) or _LEVEL_PROGRESS.search(before))
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -501,6 +547,14 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not _is_ui_command(before, fraction.start())
         if motion := _ROUNDING_BEND.search(before):
             return not _is_ui_command(before, motion.start()) and not _game_action_in_sentence(before, after)
+        if subject := _DESIGNED_TO_TURN.search(before):
+            return not _is_ui_command(before, subject.start()) and not _game_action_in_sentence(before, after)
+        if _BY_HAND.match(after):
+            verb = _DIRECTED_VERB.search(before) or _MANUAL_SUBJECT.search(before)
+            if verb or _INSTRUCTION_START.search(before):
+                return not (
+                    _is_ui_command(before, verb.start() if verb else None) or _game_action_in_sentence(before, after)
+                )
         if directed := _DIRECTED_OBJECT.match(after):
             return _directed_turn(before, after, directed)
         if route and cost:
@@ -515,6 +569,15 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if route and (verb := _LEFT[word].search(before)):
             # In "watched her turn in the road", her is the object of watched.
             return not _is_ui_command(before, verb.start()) and not _game_action_in_sentence(before, after)
+        if (more := _MORE_TURN.search(before)) and (tag := _DIALOGUE_TAG.match(after)):
+            context = re.split(r"[.!?\n]", before[:more.start()].rstrip(" \t\r\n.!?"))[-1]
+            speech = re.split(r"[.!?\n]", after, maxsplit=1)[0]
+            return bool(
+                after[1] == _DIALOGUE_QUOTES[more[1]]
+                and (_STEPS.search(context) or _AT_STAIRS.match(after[tag.end():]))
+                and not any(p.search(context) or p.search(speech) for p in (_HANDOFF_GAME, _TABLETOP))
+                and not _game_action_in_sentence(before, after)
+            )
         if handoff := _HANDOFF.search(before):
             if _game_action_in_sentence(before, after):
                 return False
