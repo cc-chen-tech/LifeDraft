@@ -167,15 +167,23 @@ def _configure_safe_logging(event_log_path: Optional[Path] = None) -> ModelEvent
     return collector
 
 
+def _english_words(text: str) -> int:
+    from src.ai.budgets import measure_narrative_length
+
+    return measure_narrative_length(text, "en")
+
+
 _SENTENCE_END = re.compile(r"""[.!?]+["”’')\]]*(?=\s|$)""")
 
 
 def _english_fixture_issue(text: str, *, opening: bool) -> str:
     """Check the fixed release fixture only. Never put generated text in the report."""
-    size = len(text.split())
+    size = _english_words(text)
     if opening:
-        if not re.search(r"\bobservatory\b", text, re.I) or not re.search(
-            r"\b(?:sealed|locked|padlocked|bolted|barred|shuttered|boarded up)\b", text, re.I
+        # A sealed letter beside an open observatory would miss the assignment.
+        first = _SENTENCE_END.split(text, maxsplit=1)[0]
+        if not re.search(r"\btravell?er\b", first, re.I) or not re.search(
+            r"\bsealed\s+observatory\b", first, re.I
         ):
             return "opening_topic"
         if not 60 <= size <= 90:
@@ -195,7 +203,7 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
     if opening:
         prompt = (
             "Write a fictional opening in 60-90 words about a traveler finding a sealed observatory. "
-            'Use the words "sealed observatory" in the first sentence. Aim for 75 words. '
+            'Include both "traveler" and "sealed observatory" in the first sentence. Aim for 75 words. '
             "End on a complete sentence. Return only the story text."
         )
         system = "You are a production story writer. Do not mention this test."
@@ -206,30 +214,32 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
         )
         system = "You are continuing a production story."
 
-    # A successful HTTP response can still miss a content constraint. One new
-    # sample per stage, keeping the accepted opening on a continuation retry.
-    for attempt in range(2):
+    def sample(request: str) -> str:
         result = generator.generate_completion(
-            prompt,
+            request,
             system_prompt=system,
             language="en",
             retry_count=1,
             max_tokens=512 if opening else 256,
             thinking=False,
         )
-        text = (result or "").strip()
-        issue = _english_fixture_issue(text, opening=opening)
-        if not issue:
-            return text
-        if attempt:
-            break
-        retries.append(issue)
-        correction = (
-            'Start with the traveler discovering a "sealed observatory". Write 70 to 80 words.'
-            if opening else "Write exactly two short sentences of about 12 words each."
-        )
-        prompt = f"Try again. {correction} Finish each sentence with punctuation.\n\n{prompt}"
-    raise ValueError(issue)
+        return str(result or "").strip()
+
+    text = sample(prompt)
+    issue = _english_fixture_issue(text, opening=opening)
+    if not issue:
+        return text
+    # Retry just this stage once, keeping the accepted opening for a continuation.
+    retries.append(issue)
+    correction = (
+        'Start with the traveler discovering a "sealed observatory". Write 70 to 80 words.'
+        if opening else "Write exactly two short sentences of about 12 words each."
+    )
+    text = sample(f"Try again. {correction} Finish each sentence with punctuation.\n\n{prompt}")
+    issue = _english_fixture_issue(text, opening=opening)
+    if issue:
+        raise ValueError(issue)
+    return text
 
 
 def _run_text_checks(generator: Any) -> Dict[str, Any]:
@@ -266,11 +276,11 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
             raise ValueError("invalid JSON output")
     return {
         "story_nonempty": True,
-        "opening_words": len(story.split()),
+        "opening_words": _english_words(story),
         "opening_topic_matched": True,
         "quality_retries": retries,
         "continuation_nonempty": True,
-        "continuation_words": len(continuation.split()),
+        "continuation_words": _english_words(continuation),
         "options": len(options.options),
         "json_ok": True,
     }
