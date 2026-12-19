@@ -682,3 +682,146 @@ def test_overrun_repair_ends_with_explicit_reduction_instead_of_minor_edits(
     assert "fix only the listed issues" not in tail.lower() and "只修正上述问题" not in tail
     if also_first_person:
         assert ("first-person" if language == "en" else "第一人称") in prompt
+
+
+@pytest.mark.parametrize(
+    "language,first,second,final,excess",
+    [
+        ("zh", "雾" * 1695 + "。", "雨" * 1644 + "。", "雨停了。" * 266, "245"),
+        ("en", "Fog. " * 1077, "Rain. " * 931, "The rain stopped. " * 220, "31"),
+    ],
+    ids=["1696-1645-1064", "1077-931-660"],
+)
+def test_regeneration_remeasures_the_latest_draft_until_it_fits(
+    language, first, second, final, excess
+):
+    chunks, statuses = [], []
+    with provider(*[(draft, "stop") for draft in (first, second, final)]) as (gen, requests, _):
+        story = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language=language,
+            stream_callback=chunks.append, status_callback=statuses.append,
+        )
+    assert statuses == ["retry", "retry"]
+    assert chunks == [story] == [final.strip()]
+    assert len(requests) == 3
+    prompt = requests[-1][0]["messages"][-1]["content"]
+    assert first.strip() not in prompt and prompt.count(second.strip()) == 1
+    feedback = prompt.split(second.strip())[-1]
+    assert ("1645" if language == "zh" else "931") in feedback and excess in feedback
+    assert all(0 < timeout <= 120 for _, timeout in requests)
+
+
+@pytest.mark.parametrize("quality,limit", [("fast", 2), ("expert", 5), ("master", 10)])
+def test_regeneration_keeps_one_shared_allowance_for_all_overruns(quality, limit):
+    from src.ai.story_exceptions import StoryRewriteFailure
+    from src.ai.story_rewriter import StoryRewriter
+
+    chunks = []
+    parts = [("雨" * (2399 - i) + "。", "stop") for i in range(limit)]
+    with provider(*parts) as (gen, requests, events):
+        gen.rewriter = StoryRewriter(gen.ai_client, quality)
+        with pytest.raises(StoryRewriteFailure, match="story_too_long"):
+            gen.regenerate_story(
+                {"timeline": _TIMELINE}, {}, "", language="zh", stream_callback=chunks.append
+            )
+    assert len(requests) == len(events) == limit
+    assert not chunks
+
+
+def test_regeneration_after_multiple_edits_still_requires_third_person_and_no_commands():
+    chunks = []
+    parts = [
+        ("Fog. " * 1037, "stop"),
+        ("Rain. " * 959, "stop"),
+        ("I clicked the Load button.", "stop"),
+        ("Mara inspected the load-bearing wall.", "stop"),
+    ]
+    with provider(*parts) as (gen, requests, _):
+        story = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert len(requests) == 4
+    assert "first-person" in requests[-1][0]["messages"][-1]["content"]
+    assert chunks == [story] == [parts[-1][0]]
+
+
+def test_regeneration_does_not_spend_the_remaining_calls_on_an_identical_oversized_draft():
+    from src.ai.story_exceptions import StoryRewriteFailure
+
+    chunks = []
+    with provider(*[("Rain. " * 933, "stop")] * 2) as (gen, requests, _):
+        with pytest.raises(StoryRewriteFailure, match="story_too_long"):
+            gen.regenerate_story(
+                {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+            )
+    assert not chunks and len(requests) == 2
+
+
+@pytest.mark.parametrize("custom", [True, False])
+def test_post_choice_dialogue_and_letters_have_a_per_paragraph_quotation_contract(custom):
+    from src.game.story_service import StoryService
+
+    story = "She lifted the letter.\n\n“I left the key.”\n\nShe read on.\n\n“Do keep it.”"
+    output = json.dumps({"story_continuation": story, "effects": {"mood": 2}}) if custom else story
+    with provider((output, "stop")) as (gen, requests, _):
+        service = StoryService(gen, language="en")
+        if custom:
+            assert service.generate_custom_choice_result("Rain.", "Read it.", {})[
+                "story_continuation"
+            ] == story
+        else:
+            assert service.generate_story_continuation("Rain.", "Read it.", {}) == story
+    assert len(requests) == 1
+    prompt = "\n".join(m["content"] for m in requests[0][0]["messages"])
+    assert "each paragraph" in prompt and "letters" in prompt and "“…”" in prompt
+    if custom:
+        assert r"\n" in prompt and "JSON" in prompt
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_custom_action_requests_one_json_object_and_never_accepts_detached_effects(language):
+    from src.game.story_service import StoryService
+
+    story, option = ("她读完了信。", "拆信") if language == "zh" else ("Mara read the letter.", "Read it.")
+    invalid = story + '\n\n{"effects": {"mood": -8}}'
+    valid = {"story_continuation": story, "effects": {"mood": 2}}
+    with provider((invalid, "stop"), (json.dumps(valid), "stop")) as (gen, requests, _):
+        result = StoryService(gen, language=language).generate_custom_choice_result(
+            story, option, {}
+        )
+    assert result == valid and len(requests) == 2
+    final_instruction = requests[0][0]["messages"][-1]["content"].split(option)[-1]
+    assert "JSON" in final_instruction
+    assert "story_continuation" in final_instruction and "effects" in final_instruction
+    assert r"\n" in final_instruction
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_regeneration_and_length_recovery_are_charged_to_the_same_five_calls(fits):
+    from src.ai.story_exceptions import StoryRewriteFailure
+
+    final = "雨停了。" * 282
+    parts = [
+        ("雾" * 1695 + "。", "stop"),
+        ("风" * 1611 + "。", "stop"),
+        ("雨" * 1511 + "。", "length"),
+        ("天放晴了。", "stop"),
+        (final if fits else "雨" * 1444 + "。", "stop"),
+    ]
+    chunks = []
+    with provider(*parts) as (gen, requests, events):
+
+        def regenerate():
+            return gen.regenerate_story(
+                {"timeline": _TIMELINE}, {}, "", language="zh", stream_callback=chunks.append
+            )
+
+        if fits:
+            assert regenerate() == final and chunks == [final]
+        else:
+            with pytest.raises(StoryRewriteFailure, match="story_too_long"):
+                regenerate()
+            assert not chunks
+    assert [e["continuation_index"] for e in events] == [0, 0, 0, 1, 0]
+    assert len(requests) == 5
+    assert "1517" in requests[4][0]["messages"][-1]["content"]

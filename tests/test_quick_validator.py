@@ -651,3 +651,44 @@ def test_described_controls_cannot_be_mistaken_for_natural_language(label):
 def test_an_unrelated_control_does_not_change_the_next_sentence():
     prose = "She pressed the button marked 'Start'. She had to finish the turn to starboard."
     assert quick_validate_story(prose, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She had questions about wiring and load-bearing walls.",
+        "The load‐bearing wall had a crack.",
+        "They inspected the load‑bearing beam.",
+        "They were checking a load bearing column.",
+        "The load-bearing capacity of the bridge was unknown.",
+        "The old ship had lost much of its load-carrying capacity.",
+        "The bridge could bear the load.",
+        "He carried a load of timber to the shore.",
+        "She helped load the van.",
+    ],
+)
+def test_load_in_construction_and_transport_is_local_to_the_action(text):
+    assert quick_validate_story(text, language="en").passed
+    for both in (text + " Load the last save.", "Click Load. " + text):
+        findings = quick_validate_story(both, language="en").hard_findings
+        assert any(f.code == "FORBIDDEN_META_WORD" and "load" in f.message.lower() for f in findings)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Load the next chapter.",
+        "Choose load-bearing walls from the menu.",
+        "Click on the button marked 'Load-bearing capacity'.",
+        "Open the load menu.",
+        "Load the saved chapter.",
+        "She pressed the Load button.",
+        "Load bearing 2.",
+        "Select 'Bear the load' to resume.",
+    ],
+)
+def test_load_commands_remain_blocked(text):
+    assert any(
+        f.code == "FORBIDDEN_META_WORD" and "load" in f.message.lower()
+        for f in quick_validate_story(text, language="en").hard_findings
+    )

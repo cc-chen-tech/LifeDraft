@@ -452,6 +452,7 @@ def get_custom_choice_result_prompt(
         return f"""你是一个人生模拟游戏的叙事引擎。玩家选择了一个自定义的行动，你需要：
 1. 根据当前情境和玩家的选择，生成合理的故事续写（{localized_length}）
 2. 生成合理的属性变化（必须符合逻辑）
+3. 采用第三人称叙述，对话和信件原文的每一段都用成对的“…”标明，即使中间穿插了人物的反应。
 
 角色设定：{json.dumps(character_settings or {}, ensure_ascii=False)}
 当前状态：精力={current_state.get('energy', 50)}, 情绪={current_state.get('mood', 50)}, 学识={current_state.get('knowledge', 50)}
@@ -480,6 +481,7 @@ def get_custom_choice_result_prompt(
         return f"""You are a narrative engine for a life simulation game. The player chose a custom action. You need to:
 1. Generate a reasonable story continuation ({localized_length}) based on the situation and choice
 2. Generate reasonable attribute changes (must be logical)
+3. Narrate in third person. Enclose each paragraph of dialogue and letters in paired “…” marks, including after a reaction. Avoid Markdown italics.
 
 Character settings: {json.dumps(character_settings or {}, ensure_ascii=False)}
 Current state: Energy={current_state.get('energy', 50)}, Mood={current_state.get('mood', 50)}, Knowledge={current_state.get('knowledge', 50)}
@@ -525,14 +527,14 @@ def get_custom_choice_user_prompt(
 
 玩家的选择：{custom_text}
 
-请生成合理的结果。"""
+只返回一个 JSON 对象，首字符为 {{，末字符为 }}。将全部故事写入 story_continuation 字符串，段落间用 \\n\\n 分隔。将属性变化写入同一对象的 effects 字段。对象外不要输出正文或其他内容。"""
     else:
         return f"""Current situation:
 {event_description}
 
 Player's choice: {custom_text}
 
-Generate reasonable results."""
+Return one JSON object starting with {{ and ending with }}. Put the entire story in the story_continuation string, separating paragraphs with \\n\\n. Include effects in the same object. No text outside the object."""
 
 
 # ==================== 事件生成 Prompts ====================
@@ -1228,7 +1230,7 @@ def get_result_generation_prompt(
 3. Show immediate consequences and emotional changes from this choice
 4. Maintain third-person narrative, using the protagonist's name or "he/she"; do not use narrative "you" for the protagonist
 5. Vivid and fluid language with good details, dialogue should reflect character personality
-6. Proper punctuation: dialogue MUST be in quotation marks, every sentence MUST end with a period/question/exclamation, use commas for clause breaks. No run-on paragraphs without punctuation
+6. Enclose each paragraph of dialogue and letters in paired “…” marks, including after a reaction. Avoid Markdown italics. End every sentence with a period, question mark or exclamation mark. Use commas for clause breaks.
 7. NO FOURTH-WALL BREAKING: never mention 'game', 'simulation', 'system', 'stats', etc. No author asides
 8. **Choice must have UNIQUE impact**: This continuation MUST be a direct result of THIS specific choice. It cannot be a generic outcome that would apply to any option. Show that if the player had chosen a completely different option, the story direction and development would be noticeably different
 9. **Paragraph breaks**: {paragraph_rule}

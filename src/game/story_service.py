@@ -63,7 +63,7 @@ class StoryService:
             return normalize_generated_story(text, language=self.language)
 
         return generate_bounded_prose(
-            prompt, tracker.budget, generate, status_callback=status_callback
+            prompt, tracker, generate, status_callback=status_callback
         )
 
     def generate_story_continuation(

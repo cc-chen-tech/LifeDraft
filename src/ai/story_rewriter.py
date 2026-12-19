@@ -75,6 +75,8 @@ class StoryRewriter:
     def _call_prose(
         self,
         generation_tracker: Optional[GenerationCallTracker],
+        *,
+        status_callback: Optional[Callable[[str], None]] = None,
         **call_kwargs: Any,
     ) -> str:
         if generation_tracker is None:
@@ -96,7 +98,9 @@ class StoryRewriter:
                 raise ValueError("Empty story revision")
             return story
 
-        return generate_bounded_prose(prompt, generation_tracker.budget, generate)
+        return generate_bounded_prose(
+            prompt, generation_tracker, generate, status_callback=status_callback
+        )
 
     @staticmethod
     def _check_revision(
@@ -328,7 +332,10 @@ Please rewrite the specified segment according to the user's request:
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
                     story_call=(
-                        partial(self._call_consistency_repair, character_settings)
+                        partial(
+                            self._call_consistency_repair, character_settings,
+                            status_callback=status_callback,
+                        )
                         if generation_tracker is not None
                         else None
                     ),
@@ -511,6 +518,7 @@ Please generate a brand new story based on the above context, ensuring logical c
         try:
             regenerated_story = self._call_prose(
                 generation_tracker,
+                status_callback=status_callback,
                 language=language,
                 system_prompt=sys_prompt,
                 user_prompt=story_prompt,
@@ -551,6 +559,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                     )
                 regenerated_story = self._call_prose(
                     generation_tracker,
+                    status_callback=status_callback,
                     language=language,
                     system_prompt=sys_prompt,
                     user_prompt=retry_prompt,
@@ -597,7 +606,10 @@ Please generate a brand new story based on the above context, ensuring logical c
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
                     story_call=(
-                        partial(self._call_consistency_repair, character_settings)
+                        partial(
+                            self._call_consistency_repair, character_settings,
+                            status_callback=status_callback,
+                        )
                         if generation_tracker is not None
                         else None
                     ),
