@@ -526,10 +526,22 @@ _ONLY_OPTION = _before(r"only")
 _POSITION_NAME = rf"the\s+(?P<place>{_ORDINAL_NUMBER}|north|south|east|west)"
 _ROUTE_POSITION = _before(_POSITION_NAME)
 _NAMED_TURN = re.compile(rf"\b{_POSITION_NAME}[ \t]+turn\b", re.I)
-_TABLETOP_ACTION = re.compile(
-    rf"\b(?:play(?:s|ed|ing)?\s+(?:chess|(?:a|the)\s+card)|mov(?:e[sd]?|ing)\s+(?:a|the|{_POSSESSIVE})\s+pawn)\b",
+_TABLETOP_MOVE = (
+    r"(?:play(?:s|ed|ing)?[ \t]+(?:chess|(?:a|the)[ \t]+card)"
+    rf"|mov(?:e[sd]?|ing)[ \t]+(?:a|the|{_POSSESSIVE})[ \t]+pawn)"
+)
+_MOVE_INTERVAL = r"(?:during|on|in|for)"
+_TURN_AFTER_MOVE = _before(rf"{_TABLETOP_MOVE}[ \t]+{_MOVE_INTERVAL}")
+_POSSIBLE_MOVE = _before(rf"{_MOVE_INTERVAL}|mak(?:e[sd]?|ing)|made")
+_MOVE_AFTER_TURN = re.compile(
+    # A subordinate clause ("where playing chess was allowed") is
+    # not the move taken on this turn.
+    r"^,?[ \t]+(?!(?:where|when|while|as|before|after|since|until|because|although)\b)"
+    r"(?:(?:the[ \t]+)?[a-z-]+[ \t]+)?(?:(?:can|may|must|will|was|is)[ \t]+)?"
+    rf"(?:(?:[a-z]+ly|then|also)[ \t]+)?{_TABLETOP_MOVE}\b",
     re.I,
 )
+_TABLETOP_ACTION = re.compile(rf"\b{_TABLETOP_MOVE}\b", re.I)
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
 # A later reference can omit "of the stairs" or "of the crank".
 # Require a matching movement, not just scenery somewhere in the story.
@@ -648,6 +660,25 @@ def _ordinary_turn_expression(
     if anchor and _is_ui_command(before, anchor.start()):
         return False
     return not any(_is_ui_command(before, word.start()) for word in _IDIOM_MODIFIERS.finditer(before))
+
+
+def _tabletop_turn(before: str, after: str, position: re.Match[str]) -> bool:
+    """A move can use this turn. A chess game can also just be part of the scenery."""
+    lead = before[:position.start()]
+    # "Moved a pawn on the first turn" and "on the first turn she
+    # moved a pawn" attach the move directly to this interval.
+    possible = _POSSIBLE_MOVE.search(lead)
+    if _TURN_AFTER_MOVE.search(lead) or (possible and _MOVE_AFTER_TURN.match(after)):
+        return True
+    # Only use an earlier game to disambiguate an otherwise ungrounded
+    # move. A route described after the game supplies its own context.
+    if not possible:
+        return False
+    left, right = _sentence_sides(before, after)
+    if _ROUTE.search(left) or _ROUTE.search(right):
+        return False
+    games = list(_TABLETOP_ACTION.finditer(lead))
+    return bool(games and not _ROUTE.search(lead, games[-1].end()))
 
 
 def _earlier_motion(
@@ -838,14 +869,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             intro = motion or _POSITION_INTRO.search(before[:position.start()]) or position
             if _is_ui_command(before, intro.start()) or _TURN_COMMAND.search(before[:position.start()]):
                 return False
-            # A chess game can take place at a bend. Only an ambiguous
-            # reference needs the nearby action to disambiguate it.
-            if not route:
-                left, right = _sentence_sides(before, after)
-                if _TABLETOP_ACTION.search(left) or _TABLETOP_ACTION.search(right):
-                    return False
-                if _TABLETOP_ACTION.search(before) and not (_ROUTE.search(left) or _ROUTE.search(right)):
-                    return False
+            if not route and _tabletop_turn(before, after, position):
+                return False
         if not cost and (position or motion) and _earlier_motion(text, start, before, after, position):
             return True
         if position:

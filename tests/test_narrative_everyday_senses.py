@@ -373,3 +373,57 @@ def test_a_device_in_the_next_clause_cannot_turn_a_move_into_a_switch(text):
 def test_switching_off_a_radio_does_not_exempt_narration_from_perspective_checks():
     check = quick_validate_story("I turn the radio on at six.", language="en")
     assert [issue.code for issue in check.hard_findings] == ["FIRST_PERSON_NARRATION"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She climbed the stairs and reached the first turn while two men played chess.",
+        "She walked along the road and reached the first turn, where a child was moving a pawn.",
+        "He climbed the stairs. At the first turn, two men were playing chess.",
+        "They followed the road. At the second turn he saw a child moving a pawn.",
+        "She followed the road. She reached the second turn while two men played chess.",
+        "She climbed the stairs and at the second turn she saw him play a card.",
+        "While two men played chess, she climbed the stairs and approached the first turn.",
+        "She passed two men playing chess, climbed the stairs and reached the first turn.",
+        "On the first turn in the road two men sat playing chess.",
+        "He reached the first turn on the winding staircase, where a man played a card.",
+        "She reached the first turn. Two boys on the stairs were playing chess.",
+        "Two boys played chess. She reached the first turn on the stairs.",
+        "At the first turn, a boy sitting on the steps moved a pawn.",
+        "On the road she reached the second turn, watching a boy moving a pawn.",
+        "On the first turn she saw two men playing chess on the stairs.",
+        "They climbed the stairs. On the first turn, they noticed a child moving a pawn.",
+        "At the first turn they saw a chess club playing chess along the road.",
+        "He walked up the stairs and made the first turn while playing chess.",
+        "She followed the path and made the first turn, where playing chess was allowed.",
+        "They went up the stairs and made the first turn after playing a card.",
+    ],
+)
+def test_a_board_game_in_the_scene_is_independent_of_the_route(text):
+    validator = QuickValidator()
+    assert quick_validate_story(text, language="en").passed
+    assert len(validator._check_forbidden_words(text + " On your turn, move a pawn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "They sat on the stairs and played a card on the first turn.",
+        "The child on the road moved a pawn on the first turn.",
+        "They sat on the stairs and on the first turn he moved a pawn.",
+        "The staircase was dark. During the first turn he played a card.",
+        "While sitting on the steps, she moved a pawn during the second turn.",
+        "They climbed the stairs. On the third turn, she played a card.",
+        "On the first turn he moved a pawn. The stairs were dark.",
+        "She walked along the path. They played chess. She made the first turn.",
+        "The stairs were dark. He made the first turn and moved a pawn.",
+        "She climbed the stairs. Click Reach the First Turn while they play chess.",
+        "She climbed the stairs and spent the first turn playing chess.",
+        "The stairs were busy. On the first turn she quickly moved a pawn.",
+        "On the second turn the boy will slowly move a pawn. The stairs were dark.",
+        "She climbed the stairs. On the first turn she rolled a die.",
+    ],
+)
+def test_only_a_board_action_linked_to_this_turn_counts_as_play(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
