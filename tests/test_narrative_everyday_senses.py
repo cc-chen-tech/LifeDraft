@@ -1890,3 +1890,161 @@ def test_a_control_purpose_does_not_supply_an_independent_actor(purpose):
     for action in ("save the child", "turn on the pump", "keep the camera level"):
         text = f"She watched him click the icon {purpose} {action}."
         assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "while carrying the heavy load", "before lifting the heavy load", "after moving the heavy load",
+        "while keeping the camera level", "after checking the cooling system", "while slowly lifting the heavy load",
+        "before switching off the record player", "while watching the water level", "after playing a game of chess",
+        "to call for help, while Mara ran to save the child",
+    ],
+)
+def test_an_accompanying_narrative_action_can_omit_a_repeated_subject(action):
+    story = f"She watched him click the icon {action}."
+    assert quick_validate_story(story, language="en").passed
+    for prefix in ("Click ", "Press the button marked ", "Tap the icon labeled "):
+        assert len(QuickValidator()._check_forbidden_words(prefix + story, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "purpose",
+    [
+        "in order to help Mara and John keep the camera level",
+        "to help Mara and her mother save the child", "to let the guard and his brother turn the key",
+        "to help her and the captain start the cooling system", "to let Mara and John restart the engine",
+        "so that Mara and John could save the child", "to ask Mara and her father to turn the key",
+        "before trying to save the child", "while trying to turn on the pump",
+    ],
+)
+def test_recipients_joined_by_and_belong_to_the_control_purpose(purpose):
+    text = f"She watched him click the icon {purpose}."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "at the top of", "at the bottom of", "in the bottom right corner of", "in the upper-left corner of",
+        "in the middle of", "on the left side of", "in the center of", "on the right of",
+    ],
+)
+def test_a_control_in_a_region_of_the_screen_is_still_an_interface_control(location):
+    for target in ("the screen", "his phone screen", "the display", "the settings window"):
+        text = f"She watched him press the button {location} {target} to turn on the pump."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+    for part in ("the machine", "the radio", "the pump beside the screen"):
+        story = f"She watched him press the button {location} {part} to turn on the pump."
+        assert quick_validate_story(story, language="en").passed, story
+
+
+@pytest.mark.parametrize("controls", ["buttons", "icons", "options", "links", "controls", "menu items"])
+def test_a_caption_on_more_than_one_control_is_also_a_label(controls):
+    for action in ("press", "click", "select"):
+        for label in ("labeled Turn On the Pump", "marked Keep the Camera Level", "that say Start the Cooling System"):
+            text = f"She watched him {action} the {controls} {label}."
+            assert not quick_validate_story(text, language="en").passed, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She watched him press the buttons and turn the key.",
+        "She watched him touch the controls and turn the key.",
+        "She watched him touch the links in the chain and turn the key.",
+        "She saw him touch the rusty chain links and turn the key.",
+        "She saw him touch the control buttons and lift the heavy load.",
+        "She saw him press the buttons on the machine to restart the engine.",
+    ],
+)
+def test_a_plural_object_can_still_be_physical(scene):
+    assert quick_validate_story(scene, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "The screen instructed her to keep the camera level.",
+        "The prompt said Start the Cooling System.",
+        "The screen said She Will Turn 18 Tomorrow.",
+        "The prompt said “Start the Cooling System”.",
+        'The screen said "She Will Turn 18 Tomorrow".',
+        "The menu displayed 'Keep the Camera Level'.",
+        "The display told him to save the child.",
+        "The app asked her to turn off the lamp.",
+        "The screen will prompt her to start the cooling system.",
+        "The warning instructed the guard to restart the pump.",
+        "The button reads Turn on the Pump.",
+        "The dialog box reminded him to lift the heavy load.",
+        "The pop-up requested that he turn the key.",
+        "The screen showed the words Hold the Spirit Level.",
+    ],
+)
+def test_explicit_interface_text_does_not_require_a_gesture(prompt):
+    assert not quick_validate_story(prompt, language="en").passed, prompt
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "Her mother instructed her to keep the camera level.",
+        "The guard told him to turn on the pump.",
+        "Her father said she will turn 18 tomorrow.",
+        "The man beside the screen asked her to turn the key.",
+        "The old man beside the display said she would touch the old record player.",
+        "The screen showed a map while Mara tried to save the child.",
+        'The screen said "Ready" and she reached out to turn the key.',
+        "The screen said ‘Ready’ and she tried to keep the tray level.",
+        "The prompt said Continue. She went to check the heating system.",
+        "The screen went dark. They had to turn on the pump.",
+    ],
+)
+def test_only_the_content_of_an_interface_report_is_an_instruction(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize("frequency", ["Once", "Twice", "Three times", "One move", "Only once"])
+def test_per_turn_describes_frequency_even_without_a_determiner(frequency):
+    for suffix in ("the lights on the board flash", "the radio on the screen flashes", "the fan on the tile spins"):
+        text = f"{frequency} per turn {suffix}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+    assert quick_validate_story(f"{frequency} per day they turn on the pump.", language="en").passed
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The screen showed the water level.",
+        "The display showed the fuel level.",
+        "The display indicated the oil level.",
+        "The screen displayed the current water level.",
+        "The message said the water level was rising.",
+        "Her father's message said she would turn eighteen tomorrow.",
+        "His message said that he had to turn off the lights.",
+        "Mara’s message said she would touch the old record player.",
+        "Her letter said she would turn 18 tomorrow.",
+    ],
+)
+def test_readings_and_personal_messages_are_not_automatically_interface_commands(scene):
+    validator = QuickValidator()
+    assert quick_validate_story(scene, language="en").passed, scene
+    for command in ("The screen said Turn On the Pump.", "The prompt said Keep the Camera Level."):
+        assert len(validator._check_forbidden_words(scene + " " + command, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "The screen showed the words Check the Water Level.",
+        'The screen displayed "Check the Oil Level".',
+        "The screen instructed her to raise the water level.",
+        "The display showed him how to turn on the pump.",
+        "His message said Click Tell Her to Keep the Camera Level.",
+        "The message said Click Turn the Key.",
+    ],
+)
+def test_an_explicit_instruction_is_not_a_measurement_or_personal_report(command):
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1

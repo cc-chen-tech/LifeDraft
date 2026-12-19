@@ -362,7 +362,7 @@ _SWITCH_SUBJECT = _before(
     rf"(?:we|they|you|us|them|(?:the|both|{_CARDINAL}|{_POSSESSIVE})[ \t]+{_PLURAL_ACTOR})"
     rf"(?:[ \t]+{_MODAL})?[ \t]+(?:each|only|first|next)"
 )
-_TURN_NOUN_END = _before(rf"{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
+_TURN_NOUN_END = _before(rf"per|{_TURN_DETERMINER}|{_TURN_MODIFIER}|[a-z-]+['’]s")
 _SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
 
 _LEFT = {
@@ -449,9 +449,14 @@ _REPORTED_AUXILIARY = _before(
     rf"|(?P<subject>{_SUBJECT_PRONOUN})(?:[ \t]+{_LABEL_AUXILIARY}|['’](?:ll|d))?){_GESTURE_ADVERBS}"
 )
 _INTERFACE_SOURCE = r"(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
-_INTERFACE_SUBJECT = _before(
-    rf"(?:{_INTERFACE_SOURCE}|dialog[ \t]+box|sign|label|button|icon|notice|banner|alert|tooltip)"
-    rf"{_GESTURE_ADVERBS}"
+_INTERFACE_NAME = rf"(?:{_INTERFACE_SOURCE}|dialog[ \t]+box|sign|label|button|icon|notice|banner|alert|tooltip)"
+_INTERFACE_SUBJECT = _before(rf"{_INTERFACE_NAME}{_GESTURE_ADVERBS}")
+_PERSONAL_MESSAGE = _before(rf"(?:{_POSSESSIVE}|[a-z-]+(?:['’]s|s['’]))[ \t]+message")
+# A bare instrument reading has no label or action ("showed the current
+# water level"). "Showed the words Check the Water Level" still has both.
+_INSTRUMENT_READING = _before(
+    r"(?:show(?:s|ed|n|ing)?|display(?:s|ed|ing)?|indicat(?:es?|ed|ing)|read(?:s|ing)?|said|says?)"
+    r"[ \t]+(?:the[ \t]+)?(?:(?:current|present|actual)[ \t]+)?(?:water|oil|fuel|noise|sea)"
 )
 _LABEL_INFINITIVE = r"(?:be[ \t]+able|have|has|had|tr(?:y|ied|ies)|want(?:s|ed)?|need(?:s|ed)?)[ \t]+to"
 _LABEL_TAIL = rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
@@ -477,7 +482,7 @@ _LABEL_ACTION = (
     rf"(?:[ \t]+(?:(?!(?:and|or|to)\b)[a-z-]+[ \t]+){{1,3}}(?:to|and)(?:[ \t]+{_LABEL_VERB})?)?"
     rf"(?:[ \t]+(?:{_TOOL_OWNER}|an|this|that))?"
 )
-_CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
+_CONTROL_NOUN = r"(?:button|control|menu[ \t]+item|option|link|icon)s?"
 # "Hold the level up" describes motion. "Hold the level-up button"
 # names a control even when the hyphen is missing.
 _LEVEL_UP_CONTROL = re.compile(
@@ -493,7 +498,7 @@ _UI_PREFIX = (
     # A closed quote must not swallow the next sentence's physical action.
     rf"(?P<target>(?:[\w-]+\s+){{0,3}}{_CONTROL_NOUN}\b"
     r"(?P<caption>\s+(?:labelled|labeled|marked|named|called|reading|saying|"
-    r"(?:that\s+)?(?:says|reads|shows)|with\s+(?:the\s+)?(?:text|label)))?"
+    r"(?:that\s+)?(?:say|read|show)s?|with\s+(?:the\s+)?(?:text|label)s?))?"
     r"\s*[:：]?\s*)?"
     # A step can introduce a label with or without quotes. Steps inside
     # an open quote already belong to the quoted text.
@@ -532,8 +537,8 @@ _HARDWARE_PART = (
 )
 _BARE_HARDWARE = re.compile(
     rf"(?:(?!{_CONTROL_NOUN}\b)[\w-]+[ \t]+){{0,3}}"
-    rf"(?:(?:button|control)(?:[ \t]+{_HARDWARE_PART})?"
-    r"|chain[ \t]+link|link[ \t]+(?:in|of|on)[ \t]+(?:[\w-]+[ \t]+){0,3}chain)\b[ \t]*", re.I,
+    rf"(?:(?:button|control)s?(?:[ \t]+{_HARDWARE_PART})?"
+    r"|chain[ \t]+links?|links?[ \t]+(?:in|of|on)[ \t]+(?:[\w-]+[ \t]+){0,3}chains?)\b[ \t]*", re.I,
 )
 # A title and the initials following it belong to the next name. Do not
 # consume a period after the surname or a standalone option like "A.".
@@ -542,7 +547,7 @@ _ABBREVIATED_TITLE = re.compile(
 )
 # Only a closing quote with an opening partner ends a quoted command.
 # A trailing apostrophe alone can be a possessive ("the guards' captain").
-_SINGLE_QUOTED = re.compile(r"(?<!\w)(?:'[^\n]*?'|‘[^\n]*?’)(?!\w)")
+_CLOSED_QUOTE = re.compile(r"""(?<!\w)(?:'[^\n]*?'|‘[^\n]*?’)(?!\w)|"[^"\n]*"|“[^”\n]*”""")
 _HARDWARE_MODIFIER = (
     rf"(?:{_STEP_WORD}|{_GESTURE_ADVERB}|(?:once|twice|(?:{_CARDINAL}|\d+)[ \t]+times)"
     r"(?:[ \t]+(?:more|in[ \t]+succession))?)"
@@ -562,13 +567,17 @@ _DISPLAY_PART = (
 )
 _DISPLAY_MODIFIER = re.compile(rf"\b(?:on-?screen|virtual|{_DISPLAY_PART})\b", re.I)
 _DISPLAY_LOCATION = re.compile(
-    rf"(?:on|in|within|inside)[ \t]+(?:{_TURN_DETERMINER}[ \t]+)?"
+    # The control may be in a named region of the display. Do not
+    # extend the match to an unrelated object beside the display.
+    rf"(?:on|in|at|within|inside)[ \t]+"
+    rf"(?:(?:{_TURN_DETERMINER}[ \t]+)?(?:{_ACTOR_WORD}[ \t]+){{1,4}}of[ \t]+)?"
+    rf"(?:{_TURN_DETERMINER}[ \t]+)?"
     rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_DISPLAY_PART}\b", re.I
 )
 # "Click the icon to save ..." identifies the action. In "he clicked
 # the icon while she tried to save ...", the rescue has its own subject.
 _NEW_SUBJECT = re.compile(
-    r"(?:\b(?:while|after|before|as|when|whenever|whereas|although|though|but|then|and|yet"
+    r"(?:\b(?:while|after|before|as|when|whenever|whereas|although|though|but|then|(?P<joint>and)|yet"
     r"|because|since|once|until)|,[ \t]+for"
     # "So Mara ran ..." reports a consequence. "So (that) Mara could
     # ..." and "so as to ..." specify the purpose of the control.
@@ -581,6 +590,13 @@ _NEW_SUBJECT = re.compile(
     rf"(?:{_SUBJECT_PRONOUN}|(?!(?:{_UI_VERB}|{_LABEL_VERB}|{_MODIFIER}|(?-i:[a-z-]+(?:ly|ing)))\b)"
     rf"{_ACTOR}[ \t]+{_ACTOR_WORD})\b", re.I
 )
+# "While carrying a load" has no repeated subject. "While trying to
+# save ..." can still be the purpose of the control.
+_ACCOMPANYING_ACTION = re.compile(
+    r"\b(?:while|before|after|when|upon)[ \t]+(?:[a-z-]+ly[ \t]+){0,2}[a-z-]+ing\b(?![ \t]+to\b)", re.I
+)
+# "To help Mara and John ..." coordinates two recipients, not actions.
+_CONTROL_PURPOSE = re.compile(r"\b(?:to|so[ \t]+that)\b[^,;]*\Z", re.I)
 # A mechanical action can give rise to another ("press the switch to
 # turn on the lamp"). This is different from an explicit label or icon.
 _MECHANICAL_PURPOSE = re.compile(
@@ -615,13 +631,20 @@ _GESTURE_OBJECT = re.compile(rf"[ \t]+(?:of|on|at|against)[ \t]+(?:[\w-]+[ \t]+)
 _IMPERATIVE_DO = re.compile(r"^do(?:n['’]t)?\b", re.I)
 # Reporting verbs introduce the instruction even without quotes or a
 # colon. Only inspect the words immediately before the suspected command.
-_REPORTED_COMMAND = _before(
+_REPORTING_VERB = (
     r"(?:(?P<report>(?:instruct|suggest|recommend|warn|request|report|ask)(?:s|ed|ing)?"
     r"|read(?:s|ing)?|say(?:s|ing)?|said|told"
     r"|(?:stat|announc|indicat|advis|writ|urg)(?:es?|ed|ing)|wrote|written)"
     r"|(?:display|print|flash|prompt)(?:s|ed|ing)?|show(?:s|ed|n|ing)?"
     r"|label(?:s|led|ed|ling|ing)?|mark(?:s|ed|ing)?|the[ \t]+words)"
-    r"(?:[ \t]+(?:me|you|him|her|us|them|(?P<explicit>aloud"
+)
+_DIRECT_REPORT = re.compile(
+    rf"\b{_INTERFACE_NAME}{_GESTURE_ADVERBS}[ \t]+"
+    rf"(?P<action>(?:{_MODAL}[ \t]+)?(?:{_REPORTING_VERB}|{_REQUEST_VERB}))\b", re.I,
+)
+_REPORTED_COMMAND = _before(
+    _REPORTING_VERB
+    + r"(?:[ \t]+(?:me|you|him|her|us|them|(?P<explicit>aloud"
     r"|(?:the|an?|this|these|its)[ \t]+(?:[\w-]+[ \t]+){0,3}"
     r"(?:following|words?|message|text|label|instructions?|command|operator|users?))))?"
 )
@@ -756,6 +779,13 @@ def _gesture_is_noun(lead: str) -> bool:
     return not (_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
 
 
+def _interface_subject(source: str) -> bool:
+    # A location can describe the speaker ("the man beside the screen").
+    if location := _INTERFACE_LOCATION.search(source):
+        source = source[:location.start()]
+    return bool(_INTERFACE_SUBJECT.search(source) and not _PERSONAL_MESSAGE.search(source))
+
+
 def _reported_instruction(lead: str) -> bool:
     """A speaker can report someone's intentions. An interface issues instructions."""
     auxiliary = _REPORTED_AUXILIARY.search(lead)
@@ -767,11 +797,8 @@ def _reported_instruction(lead: str) -> bool:
         return False
     if not auxiliary["subject"] or not speech["report"] or speech["explicit"]:
         return True
-    # "The man beside the screen" is the speaker, not the screen.
     speaker = intro[:speech.start()]
-    if location := _INTERFACE_LOCATION.search(speaker):
-        speaker = speaker[:location.start()]
-    return not speaker.rstrip()[-1:].isalnum() or bool(_INTERFACE_SUBJECT.search(speaker))
+    return not speaker.rstrip()[-1:].isalnum() or _interface_subject(speaker)
 
 
 def _imperative_gesture(lead: str) -> bool:
@@ -795,13 +822,22 @@ def _describes_hardware(command: re.Match[str]) -> bool:
     return bool(link and not _DISPLAY_LOCATION.match(command.string, link.end("modifiers")))
 
 
+def _independent_clause(tail: str) -> bool:
+    if _ACCOMPANYING_ACTION.search(tail):
+        return True
+    return any(
+        not action["joint"] or not _CONTROL_PURPOSE.search(tail, 0, action.start())
+        for action in _NEW_SUBJECT.finditer(tail)
+    )
+
+
 def _separate_action(command: re.Match[str]) -> bool:
     """A new subject can end a narrated gesture, but cannot end an explicit label."""
     return bool(
         command["target"] and not (command["caption"] or command["quoted"])
         and not command["target"].rstrip().endswith((":", "："))
         # "Then" can introduce the new subject or a step in a label.
-        and _NEW_SUBJECT.search(command.string, command.end("target"))
+        and _independent_clause(command.string[command.end("target"):])
     )
 
 
@@ -810,11 +846,18 @@ def _join_titles(text: str) -> str:
     return _ABBREVIATED_TITLE.sub(lambda title: title[0].replace(".", ""), text) if "." in text else text
 
 
-def _enclosing_command(lead: str) -> bool:
+def _enclosing_command(lead: str, word: str = "") -> bool:
     """Keep the governing instruction when a label embeds a second clause."""
     lead = _join_titles(lead)
     # A previous prompt in a closed quotation does not own the next verb.
-    clause = re.split(r"""[.!?;\n”"]""", _SINGLE_QUOTED.sub(".", lead))[-1]
+    clause = re.split(r"[.!?;\n”]", _CLOSED_QUOTE.sub(".", lead))[-1]
+    # A screen can give instructions without saying "click". The person
+    # beside the screen, or a subsequent independent action, is different.
+    for report in _DIRECT_REPORT.finditer(clause):
+        if word == "level" and _INSTRUMENT_READING.match(clause, report.start("action")):
+            continue
+        if _interface_subject(clause[:report.start("action")]) and not _independent_clause(clause[report.end():]):
+            return True
     for start in _COMMAND_START.finditer(clause):
         prefix = clause[:start.start()]
         if _EMBEDDED_REQUEST.match(clause, start.end()):
@@ -1003,7 +1046,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     lead = text[max(0, start - 256):start]
     if word == "turn":
         lead = re.split(r"\bturn\b", lead, flags=re.I)[-1]
-    if _enclosing_command(lead):
+    if _enclosing_command(lead, word):
         return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
         tail = after[age.end():]
