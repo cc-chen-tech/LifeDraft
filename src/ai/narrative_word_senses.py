@@ -269,12 +269,13 @@ _LABEL_CLAUSE = (
     rf"(?:(?:(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_AUXILIARY}|{_LABEL_AUXILIARY}[ \t]+{_LABEL_SUBJECT}"
     rf"|{_LABEL_SUBJECT}['’](?:ll|d)){_LABEL_TAIL}|(?:{_LABEL_SUBJECT}[ \t]+)?{_LABEL_INFINITIVE})"
 )
+_CONTROL_NOUN = r"(?:button|control|menu item|option|link|icon)"
 _UI_COMMAND = re.compile(
     r"\b(?:(?P<gesture>press|tap|click|push|hit|touch)|select|choose|activate)\s+"
     r"(?P<on>on\s+)?(?:(?:the|an?)\s+)?"
     # Labels may include a short introduction before the word being checked.
     # A closed quote must not swallow the next sentence's physical action.
-    r"(?P<target>(?:[\w-]+\s+){0,3}(?:button|control|menu item|option|link|icon)\b"
+    rf"(?P<target>(?:[\w-]+\s+){{0,3}}{_CONTROL_NOUN}\b"
     r"(?:\s+(?:labelled|labeled|marked|named|called|reading|saying|"
     r"(?:that\s+)?(?:says|reads|shows)|with\s+(?:the\s+)?(?:text|label)))?"
     r"\s*[:：]?\s*)?"
@@ -284,13 +285,31 @@ _UI_COMMAND = re.compile(
     rf"(?P<step>{_STEP_WORD},?[ \t]+){{0,3}}(?:(?P<clause>{_LABEL_CLAUSE})[ \t]+)?$",
     re.I,
 )
+# A bare object of the gesture ("push of the button") must end before
+# the clause. A label such as "marked ..." cannot be part of this object.
+_GESTURE_OBJECT = re.compile(rf"[ \t]+(?:of|on|at|against)[ \t]+(?:[\w-]+[ \t]+){{0,4}}{_CONTROL_NOUN}[ \t]+", re.I)
 _IMPERATIVE_DO = re.compile(r"^do(?:n['’]t)?\b", re.I)
+# Reporting verbs introduce the instruction even without quotes or a
+# colon. Only inspect the words immediately before the suspected command.
+_REPORTED_COMMAND = _before(
+    r"(?:(?:display|print|flash|instruct|suggest|recommend|warn|request|report|prompt|ask)(?:s|ed|ing)?"
+    r"|show(?:s|ed|n|ing)?|read(?:s|ing)?|say(?:s|ing)?|said|told"
+    r"|(?:stat|announc|indicat|advis|writ|urg)(?:es?|ed|ing)|wrote|written"
+    r"|label(?:s|led|ed|ling|ing)?|mark(?:s|ed|ing)?|the[ \t]+words)"
+    r"(?:[ \t]+(?:me|you|him|her|us|them|aloud"
+    r"|(?:the|an?|this|these|its)[ \t]+(?:[\w-]+[ \t]+){0,3}"
+    r"(?:following|words?|message|text|label|instructions?|command|operator|users?)))?"
+)
+# The same hardware can describe a location ("on the panel click ...")
+# or the action itself ("with a button press ...").
+_UI_LOCATION = _before(r"(?:on|in|at|inside|within|from|under|above|below|beside|via|through)")
+_CONTROL_PART = re.compile(r"\b(?:screen|panel|button|control|bar|console|terminal|monitor|display)\b", re.I)
 # A determiner can govern the gesture no matter what introduces the noun
 # phrase ("despite a push", "at the sound of a click", "one push can").
 # Don't borrow a determiner across a clause, instruction or UI location.
 _GESTURE_BOUNDARY = (
-    rf"(?:{_NOUN_BOUNDARY}|{_LABEL_AUXILIARY}|prompt|warning|menu|screen|panel|dialog|button|control"
-    r"|link|icon|app|page|window|toolbar|bar|interface|instructions?|reads?|said|says?|players?|users?)"
+    rf"(?:{_NOUN_BOUNDARY}|{_LABEL_AUXILIARY}|prompt|warning|menu|dialog|pop-?up|link|icon"
+    r"|app|page|window|toolbar|sidebar|interface|instructions?|players?|users?|is|are|was|were)"
 )
 _GESTURE_NOUN = _before(
     rf"(?:{_TURN_DETERMINER}|one|its|[a-z-]+['’]s)"
@@ -350,9 +369,16 @@ def _is_ui_command(before: str, end: Optional[int] = None) -> bool:
     # An explicit label or a direct imperative still controls the verb.
     if not command["gesture"] or not (clause := command["clause"]):
         return True
-    if _IMPERATIVE_DO.match(clause) or any(command[key] for key in ("on", "target", "quoted", "step")):
+    if _IMPERATIVE_DO.match(clause) or command["quoted"] or command["step"]:
         return True
-    return not _GESTURE_NOUN.search(before[:command.start()])
+    if (command["on"] or command["target"]) and not _GESTURE_OBJECT.fullmatch(
+        before, command.end("gesture"), command.start("clause")
+    ):
+        return True
+    lead = before[:command.start()]
+    if _REPORTED_COMMAND.search(lead) or not (noun := _GESTURE_NOUN.search(lead)):
+        return True
+    return bool(_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
 
 
 def _game_action_in_sentence(before: str, after: str) -> bool:

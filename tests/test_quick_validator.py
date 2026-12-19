@@ -2024,3 +2024,140 @@ def test_control_context_before_a_gesture_verb_cannot_supply_a_noun(lead):
             text = f"{lead} {verb} {label}"
             issues = validator._check_forbidden_words(text, "en")
             assert any(word in issue.lower() for issue in issues for word in ("'turn'", "'save'", "'restart'")), text
+
+
+@pytest.mark.parametrize(
+    "intro",
+    [
+        "The popup displayed", "The pop-up displays", "The popup was displaying",
+        "A message displayed", "A message shows", "The hint showed", "The hint has shown",
+        "The popup flashed", "The dialog box stated", "The popup instructed",
+        "The console printed", "A banner announced", "The message requested",
+        "The hint suggested", "The tip recommends", "The popup warns",
+        "A sign bearing the words", "The highlighted text reads", "The notice said",
+        "The old notice instructed", "The warning indicated", "The pop-up says",
+        "A tooltip advised", "The text on the console displayed", "Then the speaker announced",
+        "At dawn the handwritten note stated", "Before them a caption appeared saying",
+        "The message that appeared next displayed", "The message on the button read",
+        "The sticker was labeled", "The banner is showing", "The small sign flashed",
+    ],
+)
+def test_reporting_predicates_cannot_modify_a_gesture_noun(intro):
+    validator = QuickValidator()
+    for verb in ("Click", "Press", "Tap"):
+        for clause, word in (
+            ("You can save it with soap.", "save"), ("Can we save it from the fire?", "save"),
+            ("She could turn the key.", "turn"), ("He could restart the engine.", "restart"),
+        ):
+            label = f"{intro} {verb} {clause}"
+            for text in (label, f"With a click she could turn the key. {label}"):
+                issues = validator._check_forbidden_words(text, "en")
+                assert sum(f"'{word}'" in issue.lower() for issue in issues) == 1, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "With a button press she could restart the engine.",
+        "With a button click he could restart the engine.",
+        "A button press could restart the engine.",
+        "A gentle button press might save a life.",
+        "A single button press could turn it left.",
+        "With the first button press they could turn the key.",
+        "After a tentative button press he could turn it to the right.",
+        "At the sound of a button click she could turn the key.",
+        "With one red button press he could save the child.",
+        "With a quick button tap they could restart the engine.",
+        "After a faint button click she could load the cart.",
+        "Despite a firm button press she could not restart the engine.",
+        "After a switch click she could turn the key.",
+        "One key press could restart the engine.",
+        "With a mouse click she could save a life.",
+        "A screen tap could restart the engine.",
+        "With a single screen tap he could turn the wheel.",
+        "With a control panel tap they could restart the engine.",
+        "After a control lever push she could restart the engine.",
+        "With one push of the button she could restart the engine.",
+        "The popup displayed a warning. With a button press she could restart the engine.",
+        "The message read “Ready”. After a button click she could turn the key.",
+    ],
+)
+def test_physical_controls_can_be_part_of_the_sound_or_action(text):
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en"), text
+    for ui in (
+        "The popup displayed Click You can save it with soap.",
+        "Press the button marked He could restart the engine.",
+        "Click the icon labeled She could turn the key.",
+    ):
+        assert len(validator._check_forbidden_words(f"{text} {ui}", "en")) == 1
+        assert len(validator._check_forbidden_words(f"{ui} {text}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "On the button", "On the blue button", "In the panel", "On the screen",
+        "On the control panel", "From the control panel", "Inside the dialog",
+        "At the prompt", "In the pop-up", "On the menu bar", "In a window",
+        "On the touch screen", "On the right-hand button", "In the sidebar",
+    ],
+)
+def test_ui_locations_and_explicit_targets_still_govern_a_gesture(location):
+    validator = QuickValidator()
+    for verb in ("Press", "Click", "Tap"):
+        for target in ("", "the button marked ", "the icon labeled "):
+            text = f"{location} {verb} {target}You can save it with soap."
+            assert len(validator._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "With one push of the button", "At the press of a red button", "With a tap on the button",
+        "After a quick push on the control", "With a single press on a button", "With one tap on the icon",
+        "With a tap on the power button", "With a push against the button", "With a tap at the control",
+        "With a touch of the button", "With a mouse click on the icon", "After a press of the switch",
+    ],
+)
+def test_a_gesture_can_name_its_object_without_introducing_a_button_label(phrase):
+    validator = QuickValidator()
+    for action in ("restart the engine", "turn it left", "save the child"):
+        assert not validator._check_forbidden_words(f"{phrase} she could {action}.", "en")
+        for label in ("marked", "labeled", "that says", "with the text"):
+            command = f"Tap on the button {label} She could {action}."
+            assert len(validator._check_forbidden_words(command, "en")) == 1
+
+
+@pytest.mark.parametrize("lead", ["With one push of the button", "After a tap on the icon", "With a press of the button"])
+def test_physical_gesture_does_not_exempt_an_explicit_label_on_its_object(lead):
+    validator = QuickValidator()
+    for label in (
+        "marked She could restart the engine.", "labeled You can save it with soap.",
+        "that reads You can turn the key.", "with the text He could restart the engine.",
+        "“You can save the child”.", "marked First turn the key.",
+    ):
+        assert len(validator._check_forbidden_words(f"{lead} {label}", "en")) == 1, label
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "The notice displayed the message", "The sign displayed the text",
+        "The message was", "The words were", "The instruction is",
+        "The banner displayed a new message", "The display showed the following text",
+        "The sign bore the words", "The computer told the operator",
+        "The computer instructed the new operator", "The speaker told her",
+        "The notice read aloud", "At the console", "On the monitor", "On the display",
+        "At the terminal", "The sign displayed these words", "The panel showed the following",
+    ],
+)
+def test_an_address_or_description_can_separate_the_reporting_verb_and_instruction(lead):
+    validator = QuickValidator()
+    for ui in ("Click You can save it with soap.", "Press Can we turn the key?", "Tap He could restart the engine."):
+        assert len(validator._check_forbidden_words(f"{lead} {ui}", "en")) == 1, lead
+    for physical in (
+        "With a tiny click she could restart the engine.",
+        "With a single button press he could turn the key.",
+    ):
+        assert not validator._check_forbidden_words(f"{lead} “Ready”. {physical}", "en")
