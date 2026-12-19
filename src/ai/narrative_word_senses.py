@@ -445,10 +445,15 @@ _ORDER_PREFIX = re.compile(
     re.I,
 )
 _REPORTED_AUXILIARY = _before(
-    rf"(?:please[ \t]+)?(?:do(?:n['’]t)?"
+    rf"(?:that[ \t]+)?(?:please[ \t]+)?(?:do(?:n['’]t)?"
     rf"|(?P<subject>{_SUBJECT_PRONOUN})(?:[ \t]+{_LABEL_AUXILIARY}|['’](?:ll|d))?){_GESTURE_ADVERBS}"
 )
-_SPEECH_REPORT = _before(rf"{_SUBJECT_PRONOUN}[ \t]+(?:said|say|says|told[ \t]+(?:me|you|him|her|us|them))")
+_SPEECH_REPORT = _before(r"said|says?|told[ \t]+(?:me|you|him|her|us|them)")
+_INTERFACE_SOURCE = r"(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
+_INTERFACE_SUBJECT = _before(
+    rf"(?:{_INTERFACE_SOURCE}|dialog[ \t]+box|sign|label|button|icon|notice|banner|alert|tooltip)"
+    rf"{_GESTURE_ADVERBS}"
+)
 _LABEL_INFINITIVE = r"(?:be[ \t]+able|have|has|had|tr(?:y|ied|ies)|want(?:s|ed)?|need(?:s|ed)?)[ \t]+to"
 _LABEL_TAIL = rf"(?:[ \t]+{_MODIFIER}){{0,2}}(?:[ \t]+{_LABEL_INFINITIVE})?"
 _LABEL_CLAUSE = (
@@ -535,10 +540,17 @@ _BARE_HARDWARE = re.compile(
 _ABBREVIATED_TITLE = re.compile(
     r"\b(?:mr|mrs|ms|dr|prof|rev|capt|lt|gen|sgt|col|hon)\.(?:[ \t]*[a-z]\.)*(?=[ \t]+[a-z])", re.I
 )
+# Only a closing quote with an opening partner ends a quoted command.
+# A trailing apostrophe alone can be a possessive ("the guards' captain").
+_SINGLE_QUOTED = re.compile(r"(?<!\w)(?:'[^\n]*?'|‘[^\n]*?’)(?!\w)")
+_HARDWARE_MODIFIER = (
+    rf"(?:{_STEP_WORD}|{_GESTURE_ADVERB}|(?:once|twice|(?:{_CARDINAL}|\d+)[ \t]+times)"
+    r"(?:[ \t]+(?:more|in[ \t]+succession))?)"
+)
 _HARDWARE_LINK = re.compile(
-    rf",|(?:(?:{_STEP_WORD}|{_GESTURE_ADVERB}|once|twice)[ \t]+){{0,2}}"
-    r"(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with|of"
-    r"|(?:attached|connected|mounted)[ \t]+(?:to|on))\b",
+    rf"(?:{_HARDWARE_MODIFIER}(?:[ \t]+|(?=,))){{0,2}}"
+    r"(?:,|(?:and|or|but|to|then|that|which|so|when|while|as|until|before|after|on|in|at|by|beside|near|with|of"
+    r"|(?:attached|connected|mounted)[ \t]+(?:to|on))\b)",
     re.I,
 )
 # A mechanical action can give rise to another ("press the switch to
@@ -551,7 +563,7 @@ _MECHANICAL_PURPOSE = re.compile(
     re.I,
 )
 _INTERFACE_REQUEST = _before(
-    rf"(?:(?:screen|prompt|app|menu|panel|display|dialog|pop-?up|instructions?|message|interface|warning)"
+    rf"(?:{_INTERFACE_SOURCE}"
     rf"(?:[ \t]+{_MODAL})?[ \t]+{_REQUEST_VERB}(?:[ \t]+{_ACTOR})?"
     r"|us(?:e[sd]?|ing)[ \t]+(?:the[ \t]+)?(?:[a-z-]+[ \t]+){0,2}"
     rf"(?:{_CONTROL_NOUN}|keyboard|mouse|pointer|cursor|trackpad|controller|touchscreen))"
@@ -709,6 +721,23 @@ def _gesture_is_noun(lead: str) -> bool:
     return not (_CONTROL_PART.search(noun[0]) and _UI_LOCATION.search(lead[:noun.start()]))
 
 
+def _reported_instruction(lead: str) -> bool:
+    """A speaker can report someone's intentions. An interface issues instructions."""
+    auxiliary = _REPORTED_AUXILIARY.search(lead)
+    if not auxiliary:
+        return bool(_REPORTED_COMMAND.search(lead) and not _INTERFACE_LOCATION.search(lead))
+    intro = lead[:auxiliary.start()]
+    if not _REPORTED_COMMAND.search(intro):
+        return False
+    if not auxiliary["subject"] or not (speech := _SPEECH_REPORT.search(intro)):
+        return True
+    # "The man beside the screen" is the speaker, not the screen.
+    speaker = intro[:speech.start()]
+    if location := _INTERFACE_LOCATION.search(speaker):
+        speaker = speaker[:location.start()]
+    return not speaker.rstrip()[-1:].isalnum() or bool(_INTERFACE_SUBJECT.search(speaker))
+
+
 def _imperative_gesture(lead: str) -> bool:
     joined = _GESTURE_ASIDE.sub(" ", lead)
     prefix = re.split(r"""[.!?;:,()\n“”"‘—]|(?<!\w)['’]""", joined)[-1].lstrip()
@@ -716,7 +745,7 @@ def _imperative_gesture(lead: str) -> bool:
     # In "she watched the man at the window touch ...", keep the actor.
     if location := _INTERFACE_LOCATION.search(prefix):
         prefix = prefix[:location.start()]
-    return bool(_ORDER_PREFIX.fullmatch(prefix) or _REPORTED_COMMAND.search(prefix))
+    return bool(_ORDER_PREFIX.fullmatch(prefix) or _reported_instruction(prefix))
 
 
 def _describes_hardware(command: re.Match[str]) -> bool:
@@ -736,7 +765,7 @@ def _enclosing_command(lead: str) -> bool:
     """Keep the governing instruction when a label embeds a second clause."""
     lead = _join_titles(lead)
     # A previous prompt in a closed quotation does not own the next verb.
-    clause = re.split(r"""[.!?;\n”"]|['’](?!\w)""", lead)[-1]
+    clause = re.split(r"""[.!?;\n”"]""", _SINGLE_QUOTED.sub(".", lead))[-1]
     for start in _COMMAND_START.finditer(clause):
         prefix = clause[:start.start()]
         if _EMBEDDED_REQUEST.match(clause, start.end()):
@@ -799,16 +828,7 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     ):
         return True
     lead = before[:command.start()]
-    auxiliary = _REPORTED_AUXILIARY.search(lead)
-    if auxiliary:
-        # "She said you would ..." reports a person's action. A screen
-        # prompt or a directly quoted imperative remains an instruction.
-        intro = lead[:auxiliary.start()]
-        if _REPORTED_COMMAND.search(intro) and not (auxiliary["subject"] and _SPEECH_REPORT.search(intro)):
-            return True
-    # A location can end in a noun ("beside the display") that is
-    # also a reporting verb. Check the position of the whole phrase.
-    elif _REPORTED_COMMAND.search(lead) and not _INTERFACE_LOCATION.search(lead):
+    if _reported_instruction(lead):
         return True
     # "She saw him push the heavy load" describes a physical verb. Only
     # disambiguate the gesture here. The object must still independently

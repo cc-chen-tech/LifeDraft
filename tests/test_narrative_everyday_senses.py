@@ -1565,3 +1565,94 @@ def test_physical_parts_keep_their_role_in_the_plural(part):
 def test_more_than_one_control_can_be_touched_in_the_same_action(text):
     assert quick_validate_story(text, language="en").passed
     assert len(QuickValidator()._check_forbidden_words("Press the button marked " + text, "en")) == 1
+
+
+@pytest.mark.parametrize("apostrophe", ["'", "’"])
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Remind the Guards{a} Captain to Keep the Camera Level",
+        "Tell the Girls{a} Mother She Will Turn 40 Tomorrow",
+        "Tell James{a} Sister to Use the System of Gears",
+        "Ask the Boys{a} Father to Turn the Key",
+        "Remind the Workers{a} Foreman to Lift the Heavy Load",
+        "Ask the Guard{a}s Friend to Save the Child",
+        "Tell the Twins{a} Mother She{a}ll Turn 40 Tomorrow",
+    ],
+)
+def test_an_apostrophe_in_a_label_is_not_a_closing_quote(label, apostrophe):
+    story = label.format(a=apostrophe) + "."
+    assert quick_validate_story(story, language="en").passed
+    for prefix in ("Click", "Choose", "Tap the icon labeled", "The screen said Press"):
+        assert len(QuickValidator()._check_forbidden_words(prefix + " " + story, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She read 'Click Settings' and decided to turn the key.",
+        "She read ‘Click Settings’ and decided to turn the key.",
+        "She read ‘Click Continue’ and planned to keep the camera level.",
+        "She read 'Click Don’t Stop' and planned to turn on the pump.",
+        "She heard 'Click the guard's name' and reached over to turn the key.",
+        "She read ‘Click the girl’s name’ and touched the old record player.",
+        "The guards' captain read 'Click Next' and asked her to turn the key.",
+        "The twins’ mother said ‘Click Next’ before she could turn on the light.",
+    ],
+)
+def test_a_closed_single_quoted_command_does_not_own_a_later_action(scene):
+    assert quick_validate_story(scene, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "speaker",
+    [
+        "Mara", "Her father", "Mara's father", "Dr. Chen", "The elderly station guard",
+        "One of the guards", "The girls’ mother", "Her sister and brother", "The man at the window",
+        "The old man beside the screen", "She", "They", "Someone", "Mr. A. Smith",
+    ],
+)
+def test_a_reported_action_can_have_a_named_or_described_speaker(speaker):
+    validator = QuickValidator()
+    for report in (
+        "said she would touch the old record player", "said he would touch the old record player",
+        "said he'd never push the heavy load", "says you should tap the old heating system",
+        "told her she would press the spirit level against the frame", "said you touch the old record player",
+        "said that she would touch the old record player",
+    ):
+        text = f"{speaker} {report}."
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
+        assert len(validator._check_forbidden_words(text + " Click Save.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["The screen", "The sign", "The instructions", "A message", "The on-screen prompt",
+     "The panel", "The display", "The menu", "The warning", "The dialog box", "The label"],
+)
+def test_an_interface_speaking_in_a_sentence_still_introduces_an_instruction(source):
+    for report in (
+        "said she would touch the old record player", "said he would push the heavy load",
+        "says you should tap the heating system", "said that she should touch the old record player",
+        "told him he must push the heavy load", "said you touch the old record player",
+    ):
+        text = f"{source} {report}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "modifier",
+    [
+        "twice", "gently", "once", "slowly", "once again", "once more", "two times", "three times",
+        "very gently", "twice more", "twice in succession", "first", "again", "twice quickly",
+    ],
+)
+def test_an_adverb_and_comma_can_follow_a_narrated_button_press(modifier):
+    validator = QuickValidator()
+    for step in ("and", ", then", ", and then"):
+        suffix = step if step.startswith(",") else " " + step
+        phrase = f"press the button {modifier}{suffix} turn the key."
+        assert quick_validate_story("She watched him " + phrase, language="en").passed
+        assert len(validator._check_forbidden_words("Click " + phrase, "en")) == 1
+        assert len(validator._check_forbidden_words("Press the button marked " + phrase, "en")) == 1
