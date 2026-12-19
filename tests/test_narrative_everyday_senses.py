@@ -2166,3 +2166,136 @@ def test_caps_and_hyphens_do_not_change_the_ownership_of_an_instruction(prompt):
 @pytest.mark.parametrize("action", ["Start Cooling System", "Test Heating System", "Inspect Ventilation System"])
 def test_equipment_labels_are_not_people_depicted_performing_an_action(action):
     assert len(QuickValidator()._check_forbidden_words(f"The screen displayed {action}.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "picture",
+    [
+        "children playing a game of chess", "Mara touching the old record player",
+        "men playing a game of chess", "people trying to save the child",
+        "Lily carrying a heavy load", "Mara and John checking the cooling system",
+        "Dr. Chen checking the cooling system", "guards lifting a heavy load",
+        "John teaching Mara how to hold the spirit level", "two children reaching for a record player",
+        "oil level", "water level", "Mara trying to turn the key",
+    ],
+)
+def test_a_picture_does_not_require_an_article_or_count(picture):
+    for verb in ("showed", "displayed", "was showing"):
+        text = f"The screen {verb} {picture}."
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text + " Click Save.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "clause",
+    [
+        "John runs to", "John will try to", "she can", "the guard rushes to", "he helps them",
+        "Dr. Chen tries to", "John has tried to", "her brother will", "he wants to",
+        "John must", "John should try to", "John goes to", "John had to", "John is going to",
+    ],
+)
+def test_finite_predicates_start_a_new_action_in_other_tenses_too(clause):
+    for action in ("save the child", "turn the key", "lift the heavy load"):
+        text = f"She watches him click the icon to help Mara and {clause} {action}."
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "to help Mara and her friends turn the key", "to let the guards and the other men lift the heavy load",
+        "to help Mara and John keep the camera level", "to ask Mara and her friends to save the child",
+        "so that Mara and John can save the child", "so that Mara and her brother should turn the key",
+        "so that Mara and John will lift the heavy load",
+    ],
+)
+def test_a_shared_modal_or_plural_recipient_is_not_an_independent_action(action):
+    text = f"She watched him click the icon {action}."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        "a reminder to", "a request to", "a request that she", "a suggestion to",
+        "a recommendation to", "a warning to", "a message asking her to", "a direction to",
+        "a written order to", "instructions to", "an invitation to", "a notification to",
+        "the reminder that she must", "a reminder asking Mara to", "a prompt to", "a hint to",
+    ],
+)
+def test_reported_requests_still_govern_actions_inside_displayed_text(instructions):
+    for action in ("keep the camera level", "save the child", "turn the key"):
+        text = f"The screen showed {instructions} {action}."
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "The prompt said Wait Until You Can Keep the Camera Level.",
+        "The screen instructed her to wait while she kept the camera level.",
+        "The screen told him to wait until he could turn the key.",
+        "The prompt said Wait While You Lift the Heavy Load.",
+        "The screen instructed them to wait until they could restart the engine.",
+        "The prompt said Wait Before You Turn the Key.",
+        "The app instructed her to wait while she checked the cooling system.",
+        "The screen said Wait until you can save the child.",
+        "The display told Mara to wait until she could turn the key.",
+        "The screen told the guard to wait while he moved the heavy load.",
+    ],
+)
+def test_a_condition_in_an_instruction_can_have_an_explicit_subject(instruction):
+    assert not quick_validate_story(instruction, language="en").passed, instruction
+    assert len(QuickValidator()._check_forbidden_words(instruction, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "part",
+    ["control panel", "control knob", "control wheel", "control switch", "control buttons", "control lever"],
+)
+def test_the_caption_can_follow_the_complete_hardware_name(part):
+    for marker in ("with the label", "with the text", "with the words", "that says", "which reads", "labeled"):
+        for caption in ("Start the Cooling System", "Keep the Camera Level", "Turn the Key"):
+            text = f"She watched him touch the {part} {marker} {caption}."
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+    for tool in ("with his hand", "with two fingers", "with a cloth"):
+        story = f"She watched him touch the {part} {tool} and turn the key."
+        assert quick_validate_story(story, language="en").passed, story
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The screen showed a man in a boat reading beside a record player.",
+        "The screen showed her reading a book next to the old record player.",
+        "The screen showed a woman reading the water level.",
+        "The screen showed a boy reading beside a game of chess.",
+        "The screen showed children reading a book about the cooling system.",
+    ],
+)
+def test_someone_reading_in_a_scene_is_not_a_label(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "The screen instructed the guard to wait while the guard kept the camera level.",
+        "The screen instructed John to wait while John kept the camera level.",
+        "The prompt said Wait Until The User Can Keep the Camera Level.",
+        "The screen said Wait Until The Operator Can Turn The Key.",
+        "The screen instructed her to wait until the camera was level.",
+        "The screen instructed him to wait until the water level fell.",
+        "The screen displayed You Must Turn the Key.",
+        "The screen displayed You Can Keep the Camera Level.",
+        "The screen displayed Your task is to save the child.",
+        "The screen showed a note reading Turn the Key.",
+        "She watches him click the icon to help Mara and her two brothers turn the key.",
+        "She watches him click the icon to help Mara and her younger brothers keep the camera level.",
+        "She sees him press the control knob with the inscription Turn the Key.",
+    ],
+)
+def test_a_caption_or_a_condition_is_not_a_new_scene(prompt):
+    assert not quick_validate_story(prompt, language="en").passed, prompt
