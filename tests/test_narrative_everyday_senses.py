@@ -2683,3 +2683,120 @@ def test_a_separate_event_or_frequency_does_not_remove_an_actual_operator(scene)
 )
 def test_a_direct_request_is_not_a_pictured_operator(prompt):
     assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        'The screen showed a woman saying "I will repair the old record player."',
+        "The screen showed Mara in distress because she must repair the old record player.",
+        'The screen showed a girl whispering "I must keep the camera level."',
+        "The screen showed a musician saying “I can repair the record player.”",
+        "The screen showed a man crying because he must turn the key.",
+        "The screen showed two people arguing over whether they should restart the engine.",
+        "The screen showed a child upset that she has to turn off the lamp.",
+        "The screen showed Mara in tears since she had to save the child.",
+        "The screen showed the keeper complaining that he must lift the heavy load.",
+    ],
+)
+def test_dialogue_and_obligations_of_people_in_the_picture_belong_to_them(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+    assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "John's board", "nearby towers", "the board", "their boards", "her desk", "screen",
+        "nearby ships", "James’ console", "the desk by the window", "Mara’s screen", "towers nearby",
+    ],
+)
+def test_a_turn_frequency_does_not_depend_on_the_location_of_the_lights(location):
+    for lead in ("Every single", "Each successive", "With each new", "Per additional", "Every newly granted"):
+        text = f"{lead} turn the lights on {location} flash."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        "Be Sure to Keep the Camera Level", "Ensure Mara Keeps the Camera Level",
+        "Be Certain to Turn the Key", "Remember to Turn the Key", "Be Ready to Restart the Engine",
+        "Prepare to Save the Child", "Check That Mara Keeps the Camera Level",
+        "Get Ready to Lift the Heavy Load", "Be Careful to Turn the Key", "Proceed to Save the Child",
+        "Arrange for Mara to Turn the Key", "Have Mara Turn the Key", "Let the Guard Turn the Key",
+    ],
+)
+def test_sequential_requests_inside_a_report_need_a_real_boundary_to_end_the_instruction(directive):
+    for connector in ("and", "and Then", ", then", ", and then"):
+        text = f"The prompt said Wait {connector} {directive}."
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "position",
+    [
+        "mounted high on the wall", "that hung on the wall", "which hung over the door",
+        "that was mounted on the wall", "which was hanging above the door", "mounted directly above the door",
+        "hanging just above the door", "that was attached to the wall", "that stood in the corner",
+        "mounted low by the door", "fixed firmly to the wall", "placed high on the shelf",
+        "hanging from the ceiling", "hanging directly over the counter", "standing alone in the corner",
+    ],
+)
+def test_a_modifier_of_the_installation_does_not_change_the_subject(position):
+    for tail in ("said Keep the Camera Level", "instructed her to turn the key", "showed the words Save the Child"):
+        instruction = f"The screen {position} {tail}."
+        assert len(QuickValidator()._check_forbidden_words(instruction, "en")) == 1, instruction
+    story = f"The man behind the screen {position} said she would turn the key."
+    assert quick_validate_story(story, language="en").passed, story
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "the heavy load balanced on his shoulders", "his heavy load balanced on his shoulders",
+        "a heavy load hanging from his back", "the heavy load still on his shoulders",
+        "the old record player still humming", "the spirit level tucked under his arm",
+        "the water level rising fast", "the cooling system running at full power",
+    ],
+)
+@pytest.mark.parametrize("intro", ["", "with "])
+def test_a_narrated_gesture_can_have_an_absolute_phrase(intro, state):
+    action = f"click the icon, {intro}{state}."
+    assert quick_validate_story("She watched him " + action, language="en").passed, action
+    for command in ("Please ", "The prompt said ", "Tap the button marked "):
+        assert len(QuickValidator()._check_forbidden_words(command + action, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "event",
+    ["Having won the match", "Having rolled the dice", "Having lost the match", "Having already won the match"],
+)
+def test_a_completed_background_event_can_precede_or_follow_switching(event):
+    for device in ("turn off the lamp", "turn on the radio", "turn the lights off"):
+        for scene in (f"{event}, she could {device}.", f"She could {device}, {event.lower()}."):
+            assert quick_validate_story(scene, language="en").passed, scene
+            assert len(QuickValidator()._check_forbidden_words(scene + " End your turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "game",
+    [
+        "The bubble in the level must be popped to earn an extra move.",
+        "Pop the bubble in the level to earn an extra move.",
+        "The bubble inside the level grants an extra move when popped.",
+        "Pop the bubble in the level to earn two extra moves.",
+        "The bubble inside the level grants three bonus moves.",
+        "Pop the bubble in the level to earn ten points.",
+        "To earn an extra move, pop the bubble inside the level.",
+        "The bubble in the level must be popped to win the match.",
+        "The bubble in the level is worth ten points.",
+    ],
+)
+def test_a_move_or_reward_is_not_a_spirit_level_reading(game):
+    assert not quick_validate_story(game, language="en").passed, game
+    assert len(QuickValidator()._check_forbidden_words(game, "en")) == 1
+    reading = "The bubble in the level stayed in the center."
+    assert quick_validate_story(reading, language="en").passed
+    assert len(QuickValidator()._check_forbidden_words(reading + " " + game, "en")) == 1
