@@ -508,6 +508,12 @@ _INTERFACE_REQUEST = _before(
     rf"(?:{_CONTROL_NOUN}|keyboard|mouse|pointer|cursor|trackpad|controller|touchscreen))"
     rf"[ \t]+to{_ACTION_ADVERBS}"
 )
+# Join a parenthetical interruption before deciding whether a gesture
+# starts a command. Take the last pair of commas so an opening time or
+# place ("At dawn, she would, of course, ...") keeps its own boundary.
+_GESTURE_ASIDE = re.compile(
+    r"""\([^()\n]*\)|—[^—\n]+—|–[^–\n]+–|,[^,;:\n“”"‘—()]+,(?=[^,]*\Z)"""
+)
 _INTERFACE_LOCATION = _before(
     r"(?:on|in|from|at|under|above|below|beside|via|through|after|within|inside)[ \t]+"
     r"(?:(?:the|an?|this|your)[ \t]+)?(?:[a-z-]+[ \t]+){0,3}"
@@ -655,12 +661,13 @@ def _gesture_is_noun(lead: str) -> bool:
 
 
 def _imperative_gesture(lead: str) -> bool:
-    # Take only the part after the last break. A previous speaker or
-    # sentence cannot supply a subject for "..., push the heavy load".
-    prefix = re.split(r"""[.!?;:,()\n“”"‘—]|(?<!\w)['’]""", lead)[-1].lstrip()
-    return bool(
-        _ORDER_PREFIX.fullmatch(prefix) or _INTERFACE_LOCATION.search(prefix) or _REPORTED_COMMAND.search(prefix)
-    )
+    joined = _GESTURE_ASIDE.sub(" ", lead)
+    prefix = re.split(r"""[.!?;:,()\n“”"‘—]|(?<!\w)['’]""", joined)[-1].lstrip()
+    # "At the window" introduces a command only in instruction position.
+    # In "she watched the man at the window touch ...", keep the actor.
+    if location := _INTERFACE_LOCATION.search(prefix):
+        prefix = prefix[:location.start()]
+    return bool(_ORDER_PREFIX.fullmatch(prefix) or _REPORTED_COMMAND.search(prefix))
 
 
 def _action_in_command(lead: str) -> bool:
@@ -714,7 +721,9 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
         intro = lead[:auxiliary.start()]
         if _REPORTED_COMMAND.search(intro) and not (auxiliary["subject"] and _SPEECH_REPORT.search(intro)):
             return True
-    elif _REPORTED_COMMAND.search(lead):
+    # A location can end in a noun ("beside the display") that is
+    # also a reporting verb. Check the position of the whole phrase.
+    elif _REPORTED_COMMAND.search(lead) and not _INTERFACE_LOCATION.search(lead):
         return True
     # "She saw him push the heavy load" describes a physical verb. Only
     # disambiguate the gesture here. The object must still independently

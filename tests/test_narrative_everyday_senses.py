@@ -1073,3 +1073,55 @@ def test_a_quantifier_never_overrides_controls_or_turns(text):
 def test_explicit_interface_locations_and_lists_introduce_instructions(lead):
     text = f"{lead} Push the heavy load."
     assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "She would, of course,", "She will (if asked)", "He would—if he could—",
+        "On Tuesdays, she would, of course,", "She might, if she wished, gently",
+        "She did (against all advice) occasionally", "She did, once or twice,",
+        "He saw both of them (still wearing gloves)", "She asked him, very quietly, to",
+        "She could, for the first time, actually", "They both (even the younger one)",
+        "The old man at the window would, as usual,", "She could (with help) easily",
+        "He could — even with one hand —", "She would, now and then, (as he recalled)",
+    ],
+)
+def test_parenthetical_breaks_do_not_make_an_action_imperative(lead):
+    validator = QuickValidator()
+    for action in ("touch the old record player", "push the heavy load", "tap the old alarm system"):
+        text = f"{lead} {action}."
+        assert not validator._check_forbidden_words(text, "en"), text
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        "at the window", "at the tall window", "at the bar", "beside the panel", "behind the screen",
+        "in the window", "beside the display", "under the screen", "at the console", "at the table", "at the prompt",
+    ],
+)
+def test_a_location_can_modify_the_person_who_performs_an_action(place):
+    validator = QuickValidator()
+    for lead in ("She watched the man", "He saw two people", "They heard the old woman"):
+        text = f"{lead} {place} touch the old record player."
+        assert not validator._check_forbidden_words(text, "en"), text
+        assert len(validator._check_forbidden_words("Tap the button marked " + text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "In the settings window", "From the window", "On the panel", "Please, in the settings window,",
+        "Please (if ready)", "Now, as instructed,", "To continue, please,", "If ready,",
+        "The sign read, “Please,", "He opened the door. (Next)", "She said,",
+        "The prompt said (if ready)", "Then in the settings window", "The screen says on the panel",
+        "On the display", "At the prompt", "The sign read On the display",
+        "They stood beside the window. On the panel", "Use the mouse to",
+        "Step two (if necessary):", "The prompt said, if ready,",
+    ],
+)
+def test_an_order_can_contain_an_aside_or_begin_with_an_interface_location(lead):
+    text = f"{lead} touch the old record player."
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
