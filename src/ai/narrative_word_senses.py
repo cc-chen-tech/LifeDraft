@@ -61,7 +61,10 @@ _ROUNDING_BEND = _before(
 _DIRECTED_OBJECT = _after(rf"(?:it|them)[ \t]+(?:a[ \t]+little[ \t]+)?{_DIRECTION}")
 _POSSESSIVE = r"(?:my|your|his|her|our|their)"
 _ORDINAL_NUMBER = r"(?:first|second|third|[a-z]{2,16}th|\d+(?:st|nd|rd|th))"
-_TURN_DETERMINER = _before(rf"{_POSSESSIVE}|this|that|a|the|each|every|next|last|{_ORDINAL_NUMBER}")
+_TURN_DETERMINER = _before(
+    rf"{_POSSESSIVE}|this|that|a|the|each|every|next|last"
+    rf"|(?:the|{_POSSESSIVE}|on|during|after)[ \t]+{_ORDINAL_NUMBER}"
+)
 _ROUTE_COMPLEMENT = _after(r"(?:in|of)[ \t]+the[ \t]+(?:road|stairs?|staircase|stairwell|stairway|path|trail)")
 _TURN_MODIFIER = rf"(?:last|next|final|whole|entire|other|{_ORDINAL_NUMBER})"
 _TURN_REFERENCE = (
@@ -72,8 +75,8 @@ _TURN_REFERENCE = (
 # Cost and timing cues qualify an otherwise ambiguous route, never an
 # independent meaning such as "waited for the turn of the tide".
 _SPENT_TURN = _before(
-    r"(?:spend|spent|use|used|lose|lost|skip|skipped|pass|wait(?:ed)?[ \t]+for"
-    r"|passed(?=[ \t]+the[ \t]+rest[ \t]+of))"
+    r"(?:spend(?:s|ing)?|spent|use[sd]?|using|los(?:es?|t|ing)|skip(?:s|ped|ping)?"
+    r"|wait(?:s|ed|ing)?[ \t]+for|pass(?:(?:ed|es|ing)(?=[ \t]+the[ \t]+rest[ \t]+of))?)"
     rf"[ \t]+(?:{_TURN_REFERENCE}|{_TURN_MODIFIER})"
 )
 _POSSESSIVE_TURN = _before(rf"{_POSSESSIVE}(?:[ \t]+{_TURN_MODIFIER})?")
@@ -263,7 +266,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             or (not turn_quantity and _game_action_in_sentence(before, after))
         ):
             return False
-        if (command := _TURN_COMMAND.search(before)):
+        if command := _TURN_COMMAND.search(before):
             # "Finish the turn to starboard" describes a maneuver. A quoted
             # button label or an accompanying game action still takes priority.
             return bool(
@@ -272,23 +275,31 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 and not _UI_COMMAND.search(before[:command.start()])
                 and not _game_action_in_sentence(before, after)
             )
-        if (motion := _ROUNDING_BEND.search(before)):
+        if motion := _ROUNDING_BEND.search(before):
             return not _UI_COMMAND.search(before[:motion.start()]) and not _game_action_in_sentence(before, after)
-        if _DIRECTED_OBJECT.match(after):
+        directed = _DIRECTED_OBJECT.match(after)
+        route = _ROUTE_COMPLEMENT.match(after)
+        if (directed or route) and (verb := _LEFT[word].search(before)):
+            # In "watched her turn in the road", her is the object of
+            # watched. Test the verb phrase before treating her as an owner.
+            return not _UI_COMMAND.search(before[:verb.start()]) and not _game_action_in_sentence(before, after)
+        if directed:
             # "Turn it left" is an instruction about an object. In "on her
             # turn it left the board", 'it' is the subject of a new clause.
             return not _TURN_DETERMINER.search(before) and not _game_action_in_sentence(before, after)
-        if (handoff := _HANDOFF.search(before)):
-            reason = _HANDOFF_REASON.match(after)
-            return bool(
-                reason
-                and reason.group()[-1] == _DIALOGUE_QUOTES[handoff.group(1)]
-                and not _HANDOFF_GAME.search(reason.group())
-                and not _game_action_in_sentence(before, after)
-            )
-        if (fraction := _FRACTION.search(before)):
+        if handoff := _HANDOFF.search(before):
+            if _game_action_in_sentence(before, after):
+                return False
+            # Quotation marks alone neither permit nor reject a turn.
+            # "Your turn to speak" has its own independent complement.
+            if reason := _HANDOFF_REASON.match(after):
+                return bool(
+                    reason.group()[-1] == _DIALOGUE_QUOTES[handoff.group(1)]
+                    and not _HANDOFF_GAME.search(reason.group())
+                )
+        if fraction := _FRACTION.search(before):
             return not _UI_COMMAND.search(before[:fraction.start()])
-        if (ordinal := _ORDINAL.search(before)):
+        if ordinal := _ORDINAL.search(before):
             # The route might be in adjacent dialogue, but a game action in
             # the same sentence wins even if the previous sentence named stairs.
             return bool(
@@ -298,7 +309,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 and not _UI_COMMAND.search(before[:ordinal.start()])
                 and not _TURN_COMMAND.search(before[:ordinal.start()])
             )
-        if _ROUTE_COMPLEMENT.match(after):
+        if route:
             # "Of the staircase" already identifies a route. An optional
             # determiner only helps find the start of an unquoted UI label.
             bend = _BEND_REFERENCE.search(before)

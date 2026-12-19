@@ -1185,3 +1185,80 @@ def test_ui_and_spending_a_turn_take_priority_over_route_words(text):
 )
 def test_only_the_local_context_distinguishes_passing_a_bend_from_a_command(text, forbidden):
     assert bool(QuickValidator()._check_forbidden_words(text, "en")) is forbidden
+
+
+@pytest.mark.parametrize(
+    "dialogue",
+    [
+        "“Your turn to speak,” she said.",
+        '"My turn at the wheel," he said.',
+        "‘Her turn to board,’ said the ferryman.",
+        '"Our turn to read," they said.',
+        "“Your turn to answer.”",
+        '"My turn to drive," he said.',
+        "“Your turn to look at the stars,” she whispered.",
+    ],
+)
+def test_possessive_dialogue_can_have_an_independent_ordinary_complement(dialogue):
+    assert quick_validate_story(dialogue, language="en").passed
+    for command in ("“Your turn.”", '"My turn to play."', "‘Your turn to roll the dice.’"):
+        assert len(QuickValidator()._check_forbidden_words(f"{dialogue} {command}", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He watched her turn in the road and walk back toward the house.",
+        "Mara saw her turn in the path and wave.",
+        "He could see her turn in the trail.",
+        "He let her turn in the stairwell.",
+        "She felt her turn in the staircase.",
+        "He watched her turn it left.",
+        "She saw her turn it to the right.",
+        "She let her turn them left.",
+        "The two women both turn it left.",
+    ],
+)
+def test_an_object_in_a_movement_clause_is_not_a_possessive_turn(text):
+    assert quick_validate_story(text, language="en").passed
+    issues = QuickValidator()._check_forbidden_words(text + " She lost her turn.", "en")
+    assert len(issues) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Press "My turn at the wheel".',
+        "Tap the button marked “Your turn to speak”.",
+        "Press Watch her turn in the road.",
+        "Click the button labeled ‘Let her turn it left’.",
+        "On her turn it left the board.",
+        "She waited for her turn in the road.",
+        "She loses her turn in the stairwell.",
+        "He watched her turn counter.",
+        "She saw her turn was skipped.",
+        "He watched her turn in the road and roll the dice.",
+        "“Your turn to speak and roll the dice.”",
+        "“Your turn.”",
+        "“Your turn to play.”",
+        "“Her turn is over.”",
+        "‘His turn to earn a bonus.’",
+    ],
+)
+def test_explicit_controls_still_override_quoted_and_observed_action(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "verb",
+    [
+        "spends", "uses", "loses", "skips", "passes", "waits for",
+        "is spending", "is using", "is losing", "is skipping", "is passing", "is waiting for",
+        "spent", "used", "lost", "skipped", "passed", "waited for",
+    ],
+)
+def test_spending_the_rest_of_a_turn_is_not_motion_regardless_of_tense(verb):
+    for route in ("stairwell", "road", "staircase"):
+        text = f"She {verb} the rest of the turn in the {route}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+    assert quick_validate_story("She waits for the turn of the tide.", language="en").passed
