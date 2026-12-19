@@ -185,6 +185,7 @@ _HELD_LEVEL = _before(
 _CARRIED_LEVEL = _before(
     rf"{_CARRY_TOOL}[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
 )
+_LEVEL_BUBBLE = _before(rf"(?:the[ \t]+)?bubble[ \t]+(?:in|inside)[ \t]+{_TOOL_OWNER}")
 _TOOL_LIST = _after(
     r"and[ \t]+(?:a|the|two|some)[ \t]+"
     r"(?:notebooks?|rulers?|pencils?|tape[ \t]+measures?|measuring[ \t]+tape|hammers?|chisels?)"
@@ -224,6 +225,18 @@ _TWIST = _before(
     rf"|(?:give[sn]?|gave|giving)[ \t]+{_MECHANISM}[ \t]+(?:a|one)(?:[ \t]+more)?"
 )
 _ROTATING_OBJECT = _after(rf"of[ \t]+{_MECHANISM}")
+
+# Include the governing verb in a possible button label. Without it,
+# "turn again" and "a good turn" can both refer to another move.
+_TURN_EXPRESSION = _before(
+    r"(?:(?:wait(?:s|ed|ing)?[ \t]+)?for[ \t]+the[ \t]+(?:tide|wind)[ \t]+to"
+    r"|(?:see|saw|watch(?:es|ed|ing)?|feel|felt)[ \t]+the[ \t]+(?:tide|wind))"
+    r"|(?:do(?:es|ing|ne)?|did)[ \t]+(?:me|you|him|her|us|them|the[ \t]+[a-z-]+)[ \t]+a[ \t]+good"
+    r"|(?:(?:a|the)[ \t]+)?hairpin"
+)
+_TURN_IDIOM = _after(r"of[ \t]+phrase|in[ \t]+the[ \t]+weather")
+_ROTATION_QUESTION = _before(rf"{_MODAL}[ \t]+(?:it|{_MECHANISM})(?:[ \t]+{_MODIFIER}){{0,2}}")
+_ROTATION_PREDICATE = _after(r"again|over|freely|slowly|smoothly")
 
 # A direct handoff in dialogue needs a reason tied to a physical object.
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
@@ -296,6 +309,10 @@ _DIRECTED_VERB = _before(
     r"(?:[ \t]+(?:slowly|carefully|gently|slightly))?|slowly|carefully|gently|slightly)"
 )
 
+_DEVICE = r"(?:lights?|lamps?|radio|tap|motor|engine|pump|generator|heater|fan|stove)"
+_SETTING = r"(?:radio|volume|heat|music|lights?)"
+_SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
+
 _LEFT = {
     "turn": _before(
         r"at the|in|(?P<rotation>sharp|wide|gentle|left|right|wrong|sudden|quarter|half)"
@@ -304,19 +321,20 @@ _LEFT = {
     ),
     "level": _before(
         r"sea|eye|water|fuel|oil|ground|noise|shoulder|waist|street|upper|lower|flying|flew"
-        r"|(?:voice|gaze|chin|head|tray|lamp)(?:\s+(?:was|stayed|remained))?"
+        r"|(?:voice|gaze|chin|head|tray|lamp|camera)(?:\s+(?:was|stayed|remained))?"
     ),
     "system": _before(
         r"emergency|backup|alarm|warning|electrical|navigation|solar|heating|security|school|legal"
         r"|ventilation|drainage|irrigation|nervous|immune|public transit"
+        r"|clockwork|pulley|pumping|power|cooling|plumbing|wiring|hydraulic"
     ),
     "load": _before(
         r"heavy|light|full|cargo|truck|laundry|bear the"
         r"|(?:swing(?:s|ing)?|swung|(?:hoist|lift|lower)(?:s|ing|ed)?)"
         r"[ \t]+(?:the|a|its|their)"
     ),
-    "player": _before(r"record|cassette|piano|violin|guitar|flute|chess|football|baseball|tennis|basketball|soccer"),
-    "game": _before(r"chess|card|board|football|baseball|basketball|tennis"),
+    "player": _before(rf"record|cassette|piano|violin|guitar|flute|chess|{_SPORT}"),
+    "game": _before(rf"chess|card|board|{_SPORT}"),
     "simulation": _before(r"storm|weather|flight|climate|computer"),
     "stats": _before(r"batting|pitching|season|match"),
 }
@@ -331,14 +349,16 @@ _RIGHT = {
         rf"|(?:(?:it|them)\s+)?{_ROTATION}"
         rf"|(?:the|a|his|her|their)\s+(?:(?:brass|old|rusty|iron|metal|wooden)\s+)?"
         rf"(?:{_ROTATING_PART}|corner)"
-        r"|(?:off|on)\s+the\s+(?:light|lamp|radio|tap|motor)"
+        rf"|(?:off|on)[ \t]+the[ \t]+{_DEVICE}|the[ \t]+{_DEVICE}[ \t]+(?:off|on)"
+        rf"|(?:up|down)[ \t]+the[ \t]+{_SETTING}|the[ \t]+{_SETTING}[ \t]+(?:up|down)"
         r"|(?:in|of)\s+the\s+lock|at\s+the\s+wheel"
         r"|of\s+(?:the\s+)?(?:century|year|tide|events)|for\s+the\s+(?:worse|better)"
     ),
     "level": _after(r"with|ground|surface|floor"),
     "save": _after(
         r"for|lives|(?:a|his|her|their)\s+life|(?:their|our)\s+lives"
-        r"|(?:the\s+)?(?:remaining\s+|enough\s+)?(?:fuel|water|oil|time|money)"
+        r"|(?:the\s+)?(?:(?:remaining|enough|more|some|a[ \t]+little)\s+)?(?:fuel|water|oil|time|money)"
+        rf"|the[ \t]+(?:old|family)[ \t]+photographs?(?:{_OBJECT_BOUNDARY}|(?=[ \t]+from\b))"
         rf"|{_STRUCTURE}(?:{_OBJECT_BOUNDARY}|(?=[ \t]+(?:from|before)\b))"
         r"|(?:the|a)\s+(?:child|boy|girl|baby|crew|ship|village)"
         r"|(?:his|her|their|our)\s+(?:mother|father|brother|sister|son|daughter|family|friend)"
@@ -346,9 +366,11 @@ _RIGHT = {
     ),
     "load": _after(
         r"of\s+(?:bricks|wood|timber|coal|laundry|grain|cargo|hay)"
+        r"|on[ \t]+the[ \t]+(?:roof|beams?|bridge|floor|supports?|axle|cables?)"
         r"|(?:the\s+|to\s+the\s+|onto\s+the\s+)?(?:cart|wagon|truck|van|boat|ship|cargo|crates|boxes)"
     ),
-    "game": _after(r"of\s+(?:chess|cards|football|baseball|tennis|checkers|tag|hide-and-seek)"),
+    "system": _after(r"of[ \t]+(?:pulleys|gears|ropes|pipes|valves|levers|canals|tunnels)"),
+    "game": _after(rf"of\s+(?:chess|cards|{_SPORT}|checkers|tag|hide-and-seek)"),
     "restart": _after(r"(?:the\s+)?(?:engine|motor|generator|pump|boiler|machine)"),
     "quest": _after(r"for\s+(?:a\s+cure|the\s+truth|justice|knowledge|peace)"),
 }
@@ -428,6 +450,23 @@ _UNIT = (
 )
 _QUANTITY = _after(rf"\d+(?:[.,]\d+)?[ \t]+{_UNIT}")
 _CARDINAL = r"(?:one|two|three|four|five|six|seven|eight|nine|ten)"
+# A number is normally a turn label. Keep the subject with the whole
+# predicate so that both "Go to Turn 18" and button labels still fail.
+_AGE_CONTEXT = _before(
+    r"(?:I|you|he|she|we|they)(?:['’](?:ll|d))?"
+    rf"|(?!(?:it|that|this)\b)[a-z-]+[ \t]+(?:{_MODAL}"
+    r"|(?:am|is|are|was|were)[ \t]+(?P<coming>about|the[ \t]+(?:first|last|youngest|oldest))[ \t]+to)"
+)
+_AGE = _after(
+    rf"[1-9]\d?|{_CARDINAL}|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
+    r"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+    r"(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?"
+)
+_BIRTHDAY_DATE = _after(
+    r"today|tomorrow|(?:this|next)[ \t]+(?:week|month|year|spring|summer|autumn|fall|winter)"
+    r"|in[ \t]+(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+)
+
 _TURN_QUANTITY = _after(
     rf"(?:{_CARDINAL}|\d+)(?:"
     rf"[ \t]+(?:{_UNIT}|(?:full[ \t]+)?revolutions?|{_ROTATING_PART})"
@@ -539,6 +578,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     before, after = text[max(0, start - 96):start], text[end:end + 96]
     if _is_ui_command(before):
         return False
+    if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
+        tail = after[age.end():]
+        if _BIRTHDAY_DATE.match(tail) or (subject["coming"] and re.match(_OBJECT_BOUNDARY, tail)):
+            return not _is_ui_command(before, subject.start()) and not _game_action_in_sentence(before, after)
     turn_quantity = _TURN_QUANTITY.match(after) if word == "turn" else None
     if _LABEL.match(after) and not (_QUANTITY.match(after) or turn_quantity):
         return False
@@ -550,18 +593,19 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
         return not _is_ui_command(before, obj.start())
     if word == "level":
+        if _LEVEL_UP_CONTROL.match(after):
+            return False
         if (label := _LEVEL_LABEL.search(before)) and _is_ui_command(before, label.start()):
             return False
-        tool = _LEVEL_TOOL.search(before) or _HELD_LEVEL.search(before)
+        tool = (
+            _LEVEL_TOOL.search(before) or _HELD_LEVEL.search(before) or _LEVEL_BUBBLE.search(before)
+        )
         if not tool and _TOOL_LIST.match(after):
             tool = _CARRIED_LEVEL.search(before)
         if not tool and _SUPPLIES.match(after):
             tool = _MATERIAL_LEVEL.search(before)
         if tool:
-            return not (
-                _is_ui_command(before, tool.start()) or _LEVEL_PROGRESS.search(before)
-                or _LEVEL_UP_CONTROL.match(after)
-            )
+            return not (_is_ui_command(before, tool.start()) or _LEVEL_PROGRESS.search(before))
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -605,6 +649,22 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
             return not _is_ui_command(before, fraction.start())
+        expression = _TURN_EXPRESSION.search(before)
+        if not expression and _ROTATION_PREDICATE.match(after):
+            expression = _ROTATION_QUESTION.search(before)
+        if expression or _TURN_IDIOM.match(after):
+            reference = _BEND_REFERENCE.search(before)
+            if reference and _GAME_TURN_QUALIFIER.search(reference[0]):
+                return False
+            if cost:
+                # A crew can wait for a change in the weather. Spending
+                # a turn or waiting for your own still indicates a move.
+                return bool(cost["wait"] and not _has_turn_cost_or_command(before, after, cost))
+            anchor = expression or reference
+            return not (
+                _game_action_in_sentence(before, after)
+                or (anchor and _is_ui_command(before, anchor.start()))
+            )
         if twist := _TWIST.search(before):
             return not _is_ui_command(before, twist.start()) and not _game_action_in_sentence(before, after)
         if _ROTATING_OBJECT.match(after) and (reference := _BEND_REFERENCE.search(before)):
