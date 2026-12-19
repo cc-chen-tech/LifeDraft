@@ -1333,3 +1333,64 @@ def test_a_separate_physical_step_is_distinct_from_a_multi_step_label(scene):
     assert quick_validate_story(scene, language="en").passed
     for prefix in ("Click ", "Press the button labeled "):
         assert len(QuickValidator()._check_forbidden_words(prefix + scene, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She watched him push open the gate and turn the crank.",
+        "She watched him push open the door to save the child.",
+        "They saw him push open the gate to lift the heavy load.",
+        "She would push open the gate and turn on the pump.",
+        "They helped him push open the door and load the cart.",
+        "She watched him push open the door and restart the engine.",
+        "He had to push open the load-bearing door.",
+        "He could push open the door to start the heating system.",
+        "She watched them push open the gate to keep the tray level.",
+        "They saw him press open the lid to turn the key.",
+        "He watched her tap open the hatch and turn the handle.",
+        "She could, at last, push open the door and turn back.",
+        "They watched her push open the door and adjust the record player.",
+        "They watched him push open the gate to start a game of chess.",
+        "He had to push the gate open to save the child.",
+        "She felt a push open the door to save the child.",
+    ],
+)
+def test_a_gesture_can_describe_the_result_of_a_physical_action(scene):
+    assert quick_validate_story(scene, language="en").passed
+    for prefix in ("Click ", "Press the button labeled ", "Tap the icon marked "):
+        assert len(QuickValidator()._check_forbidden_words(prefix + scene, "en")) == 1
+    assert len(QuickValidator()._check_forbidden_words(scene + " End your turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Push", "Tap", "Press", "Click", "Next push", "Please press", "The instructions said push",
+        "She had to click", "He watched them click", "The prompt asked him to push",
+        "On the screen tap", "Use the mouse to press", "They saw him push the button marked",
+        "She watched him press the button labeled", "The screen said you should press",
+    ],
+)
+def test_action_complements_keep_an_explicit_instruction(lead):
+    for action in ("Open the Door to Save the Child", "Open the Gate and Turn the Crank", "Open the Load-bearing Door"):
+        text = f"{lead} {action}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She watched him press Start the Cooling System.",
+        "He tried to tap Move the Heavy Load.",
+        "She saw him push Next Open the Gate and Turn the Crank.",
+        "She watched him click Tell Her to Keep the Camera Level.",
+        "He watched the guard click Make Sure You Turn 18 Tomorrow.",
+        "She watched him tap Ask Her to Save the Child.",
+        "They could choose Remind Him to Use the System of Gears.",
+        "He could push the button marked Push Open the Door to Save the Child.",
+        'She saw him press "Open the Door to Save the Child".',
+    ],
+)
+def test_a_caption_is_not_a_physical_result_just_because_an_actor_is_present(text):
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1

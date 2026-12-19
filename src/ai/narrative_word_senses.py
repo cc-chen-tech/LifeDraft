@@ -501,6 +501,15 @@ _LABEL_MODIFIERS = rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:(?!{_NOUN_BOUNDARY}\b)[a-z
 _UI_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE})$", re.I)
 _UI_NOUN_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE}{_LABEL_MODIFIERS})$", re.I)
 _COMMAND_START = re.compile(_UI_PREFIX, re.I)
+# An unquoted request still introduces the label in "saw him click Tell
+# Her to ...". The subject of "click" is not the subject of "Tell".
+_EMBEDDED_REQUEST = re.compile(
+    r"(?:ask|tell|remind|instruct|make[ \t]+sure|find[ \t]+out|check[ \t]+whether)\b", re.I
+)
+# Of the bare action words in _LABEL_VERB, "open" can also describe
+# a result ("push open the gate"). An action like "press Start the
+# Engine" remains a label even when the operator is named.
+_GESTURE_RESULT = re.compile(r"open\b", re.I)
 # Only an uncaptioned physical control can be part of a narrated action.
 # A colon, "marked ...", or an interface-only noun still introduces a label.
 _BARE_HARDWARE = re.compile(r"(?:[\w-]+\s+){0,3}(?:button|control)\s*", re.I)
@@ -701,6 +710,8 @@ def _enclosing_command(lead: str) -> bool:
     clause = re.split(r"""[.!?;\n”"]|['’](?!\w)""", lead)[-1]
     for start in _COMMAND_START.finditer(clause):
         prefix = clause[:start.start()]
+        if _EMBEDDED_REQUEST.match(clause, start.end()):
+            return True
         if start["gesture"] and _gesture_is_noun(prefix) and not start["quoted"]:
             if not start["target"] or _GESTURE_OBJECT.fullmatch(clause, start.end("gesture"), start.end("target")):
                 continue
@@ -742,13 +753,14 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     # An explicit label or a direct imperative still controls the verb.
     # "At the hairpin turn" can follow either the command "Click"
     # or the sound described by "she heard a click".
-    physical_object = (
-        allow_modifiers and not command["target"] and not command["predicate"]
-        and (command["gesture"] or "").lower() != "click"
+    gesture = (command["gesture"] or "").lower()
+    physical_action = (
+        not command["target"] and gesture != "click"
+        and ((allow_modifiers and not command["predicate"]) or (gesture and _GESTURE_RESULT.match(command["predicate"])))
     )
     if _describes_hardware(command):
         return _action_in_command(before[:command.start()])
-    if not command["gesture"] and not physical_object:
+    if not gesture and not physical_action:
         return True
     # "Do we turn ...?" has a subject. "Do turn ..." is an instruction.
     if command["quoted"] or command["step"] or (not command["inverted"] and _IMPERATIVE_DO.match(command["phrase"])):
@@ -772,7 +784,7 @@ def _is_ui_command(before: str, end: Optional[int] = None, *, allow_modifiers: b
     # "She saw him push the heavy load" describes a physical verb. Only
     # disambiguate the gesture here. The object must still independently
     # establish an ordinary word sense, and a control can name this action.
-    if physical_object:
+    if physical_action:
         return _action_in_command(lead)
     return not command["phrase"] or not _gesture_is_noun(lead)
 
