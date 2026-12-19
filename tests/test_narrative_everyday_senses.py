@@ -2519,3 +2519,167 @@ def test_an_explicit_request_or_interface_subject_cannot_be_lost_in_another_clau
 )
 def test_a_physical_sign_or_its_description_is_not_the_source_of_a_command(scene):
     assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Every single", "Each successive", "With each successive", "Every other",
+        "With every single", "Every second", "Each new", "Each additional", "Every alternate",
+        "Every newly granted", "Every consecutive", "With each passing", "Every subsequent",
+        "Each and every", "With each additional", "Every third consecutive", "Per additional",
+    ],
+)
+def test_frequency_is_a_complete_turn_reference_even_without_an_introductory_preposition(lead):
+    for description in ("the lights on the board flash", "the radio on the screen flashes", "the fan on the desk stops"):
+        text = f"{lead} turn {description}."
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "Every single evening they turn the lights on.", "Every night the guards turn the lights on.",
+        "Each day they turn off the radio.", "With each passing day they turn the radio down.",
+        "Every other morning we turn on the pump.", "The two guards each turn the lamps off.",
+        "Every day the two guards turn on the pump.", "With a sharp click the lights turn on.",
+    ],
+)
+def test_a_frequency_adverb_can_precede_the_actual_operator(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Mara explaining why she must repair the old record player",
+        "a musician who has to repair the old record player",
+        "a boy who must lift a heavy load", "a mechanic who needs to restart the engine",
+        "Mara explaining why she should keep the camera level",
+        "a nurse describing why they have to save the child",
+        "a child who must play a game of chess", "a guard explaining why he must turn the key",
+        "two men who have to turn the radio off", "a woman who has to check the cooling system",
+    ],
+)
+def test_the_person_in_the_picture_can_have_an_obligation(content):
+    for verb in ("showed", "displayed"):
+        scene = f"The screen {verb} {content}."
+        assert quick_validate_story(scene, language="en").passed, scene
+        assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "and Then Have Mara", "and Let Mara", "and Have John", "and Then Get John to",
+        "and Ask Mara to", "and Help Mara", "and Then Tell Mara to", "and Remind Mara to",
+        "and Make the Guard", "and Let the Other Guard", "and Then Instruct Mara to",
+        "and Then Have Dr. Chen", "and Let Her", "and Make Him", "and Then Let Them",
+    ],
+)
+def test_a_causative_imperative_inside_an_instruction_is_not_an_independent_subject(command):
+    for action in ("Keep the Camera Level", "Turn the Key", "Lift the Heavy Load"):
+        text = f"The prompt said Wait {command} {action}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+
+
+@pytest.mark.parametrize(
+    "companion",
+    [
+        "carrying the heavy load", "still carrying the heavy load", "holding the camera level",
+        "carefully lifting the heavy load", "keeping the camera level", "watching the water level",
+        "moving the old record player", "balancing a heavy load", "playing a game of chess",
+    ],
+)
+def test_a_comma_can_introduce_a_narrated_accompanying_action(companion):
+    scene = f"She watched him click the icon, {companion}."
+    assert quick_validate_story(scene, language="en").passed, scene
+    for prefix in ("Click the icon", "The prompt said Wait", "He saw her tap the icon labeled Start"):
+        command = f"{prefix}, {companion}."
+        assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
+
+
+@pytest.mark.parametrize(
+    "separate_event",
+    [
+        "after she won the match", "after she rolled the dice", "before she rolled a die",
+        "when she won the match", "while he rolled the dice", "once they won the match",
+        "as soon as they won the match", "before he lost the match",
+    ],
+)
+def test_a_separate_event_can_locate_a_physical_switching_action_in_time(separate_event):
+    for switch in ("turn off the lamp", "turn off the radio", "turn the lights on", "turn the music down"):
+        for story in (
+            f"She could {switch} {separate_event}.",
+            f"{separate_event.capitalize()}, she would {switch}.",
+            f"She began to {switch} {separate_event}.",
+        ):
+            assert quick_validate_story(story, language="en").passed, story
+            assert len(QuickValidator()._check_forbidden_words(story + " End your turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "on the wall", "above the door", "in the corner", "beside the stairs", "by the doorway",
+        "in front of them", "on the far wall", "next to the door", "in the old house",
+        "on the wall behind him", "under the clock", "near the window", "at the top of the stairs",
+    ],
+)
+def test_a_position_after_a_screen_does_not_remove_its_instruction(location):
+    for action in (
+        "instructed her to keep the camera level", "said Keep the Camera Level",
+        "showed the words Keep the Camera Level", "said Start the Cooling System",
+    ):
+        text = f"The screen {location} {action}."
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
+        person = f"The woman standing {location} asked her to keep the camera level."
+        assert quick_validate_story(person, language="en").passed, person
+
+
+@pytest.mark.parametrize("device", ["lights", "lamps", "radios", "motors", "engines", "pumps", "fans", "heaters"])
+def test_devices_can_also_switch_on_by_themselves(device):
+    for state in ("on", "off"):
+        text = f"The {device} turn {state} at dusk."
+        assert quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
+        assert len(QuickValidator()._check_forbidden_words(text + " End your turn.", "en")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She would turn off the lamp because she won the match.",
+        "She could turn off the lamp although she lost the match.",
+        "She would turn the radio on once the boys had rolled the dice.",
+        "She could turn on the radio long after they had won the match.",
+        "Every day workers turn on the pump.", "Every morning guards turn the lights off.",
+        "Each night volunteers turn on the lamps.", "Every morning people turn the radio on.",
+        "Every night children turn off the lights.", "Every night both guards turn the lights off.",
+        "With every passing day more people turn on the radio.",
+        "The screen showed a guard explaining that he must turn the key.",
+        "The screen showed a woman describing why she has to keep the camera level.",
+        "The man holding the sign near the wall said he should turn the key.",
+    ],
+)
+def test_a_separate_event_or_frequency_does_not_remove_an_actual_operator(scene):
+    assert quick_validate_story(scene, language="en").passed, scene
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "The screen displayed Mara Must Keep The Camera Level.",
+        "The screen displayed She Must Keep the Camera Level.",
+        "The screen showed a note that she has to turn the key.",
+        "The screen showed the words She Must Keep The Camera Level.",
+        "The screen mounted on the wall said Keep the Camera Level.",
+        "The screen hanging above the door instructed her to turn the key.",
+        "The sign attached to the wall said Turn the Key.",
+        "The screen at the far end of the room said Keep the Camera Level.",
+        "The screen in the middle of the room said Start the Cooling System.",
+    ],
+)
+def test_a_direct_request_is_not_a_pictured_operator(prompt):
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt

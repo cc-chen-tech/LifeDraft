@@ -364,6 +364,21 @@ _SWITCH_SUBJECT = _before(
     rf"(?:we|they|you|us|them|(?:the|both|{_CARDINAL}|{_POSSESSIVE})[ \t]+{_PLURAL_ACTOR})"
     rf"(?:[ \t]+{_MODAL})?[ \t]+(?:each|only|first|next)"
 )
+# A frequency can introduce the clause without "during". Do not
+# consume an intervening subject ("every day they turn the lights on").
+_TURN_FREQUENCY = _before(
+    rf"(?:each|every|per)(?:[ \t]+(?!{_SUBJECT_PRONOUN}\b){_ACTOR_WORD}){{0,4}}"
+)
+# In "the lights on the board flash", on introduces a location. In
+# "every day workers turn the lights on", it completes the action.
+_DEVICE_LOCATION = _after(
+    rf"{_TURN_DETERMINER}|these|those|screen|display|board|stage|deck|panel|table|top|either[ \t]+side"
+)
+_AUTOMATIC_DEVICE = _before(
+    rf"(?:{_TURN_DETERMINER}|these|those|both)[ \t]+(?:{_ACTOR_WORD}[ \t]+){{0,2}}"
+    r"(?:lights|lamps|radios|taps|motors|engines|pumps|generators|heaters|fans|stoves)"
+)
+_POWER_STATE = _after(r"on|off")
 _TURN_NOUN_END = _before(rf"per|{_TURN_DETERMINER}|{_TURN_MODIFIER}|{_NAMED_OWNER}")
 _SPORT = r"(?:football|soccer|baseball|basketball|tennis|hockey|volleyball|cricket)"
 
@@ -611,14 +626,18 @@ _NEW_SUBJECT = re.compile(
     # "while trying to") does not supply another subject.
     # Names such as Lily and King also end in -ly or -ing. Restrict
     # the suffix heuristic to lowercase words, and keep UI verbs intact.
-    rf"(?:{_SUBJECT_PRONOUN}|(?!(?:{_UI_VERB}|{_LABEL_VERB}|{_MODIFIER}|(?-i:[a-z-]+(?:ly|ing)))\b)"
+    # "And then have Mara ..." is another directive, not an actor
+    # named Have. Its object can be a full name or a pronoun.
+    rf"(?:{_SUBJECT_PRONOUN}|(?!(?:{_UI_VERB}|{_LABEL_VERB}|{_MODIFIER}|{_REQUEST_VERB}"
+    r"|let|have|get|allow|enable|invite|teach|(?-i:[a-z-]+(?:ly|ing)))\b)"
     rf"{_ACTOR}[ \t]+{_ACTOR_WORD})\b", re.I
 )
 # "While carrying a load" has no repeated subject. "While trying to
 # save ..." can still be the purpose of the control.
 _ACCOMPANYING_ACTION = re.compile(
-    r"\b(?:(?:while|before|after|when|upon)[ \t]+(?:[a-z-]+ly[ \t]+){0,2}[a-z-]+ing\b(?![ \t]+to\b)"
-    r"|(?:without|despite|in[ \t]+spite[ \t]+of)[ \t]+(?:(?:even|ever|still|[a-z-]+ly)[ \t]+){0,2}[a-z-]+ing\b)",
+    r"(?:(?:\b(?:while|before|after|when|upon)|,)[ \t]+"
+    r"(?:(?:still|also|[a-z-]+ly)[ \t]+){0,2}[a-z-]+ing\b(?![ \t]+to\b)"
+    r"|\b(?:without|despite|in[ \t]+spite[ \t]+of)[ \t]+(?:(?:even|ever|still|[a-z-]+ly)[ \t]+){0,2}[a-z-]+ing\b)",
     re.I,
 )
 # "To help Mara and John ..." coordinates two recipients. An earlier
@@ -700,8 +719,12 @@ _REPORTING_VERB = (
 )
 _DIRECT_REPORT = re.compile(
     rf"\b(?P<source>{_INTERFACE_NAME}{_GESTURE_ADVERBS}[ \t]+)"
-    r"(?:(?:behind|beside|above|below|before|near|in[ \t]+front[ \t]+of)[ \t]+"
-    r"(?:me|him|her|them|us|you)[ \t]+)?"
+    # The subject may be located relative to a person or a physical
+    # landmark. Keep "the screen" in "the screen on the wall said".
+    r"(?:(?:(?:mounted|hanging|hung|fixed|posted|attached|located|placed|positioned|installed|standing)[ \t]+)?"
+    r"(?:on|in|at|of|under|underneath|beneath|over|behind|beside|above|below|before|near|by|to"
+    r"|next[ \t]+to|in[ \t]+front[ \t]+of)[ \t]+"
+    rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:{_ACTOR_WORD}[ \t]+){{1,4}}){{0,2}}?"
     rf"(?P<action>(?:{_MODAL}[ \t]+)?(?:{_REPORTING_VERB}|{_REQUEST_VERB}))\b", re.I,
 )
 # A display can show a scene or an object. Only remove the source as
@@ -723,6 +746,7 @@ _DISPLAY_TEXT = re.compile(
     r"(?![ \t]+nothing[ \t]+(?:about|regarding|of)\b)"
     rf"|(?:(?:not|is|was|are|were|for[ \t]+{_ACTOR}|on[ \t]+how)[ \t]+)?to"
     rf"|against|please|wait|{_LABEL_VERB}|{_UI_VERB})\b)"
+    rf"|\b{_DISPLAY_SOURCE}[ \t]+that[ \t]+{_ACTOR}[ \t]+(?:must|should|shall|needs?[ \t]+to)\b"
     # A request can introduce its contents with "that she ...".
     # A note that she left beside a player is just an object.
     r"|\b(?:requests?|reminders?|warnings?|instructions?|orders?|prompts?|suggestions?|recommendations?)"
@@ -733,6 +757,9 @@ _DISPLAY_TEXT = re.compile(
 _DIRECT_REQUIREMENT = re.compile(
     r"\b(?:must|should|shall|ought[ \t]+to|(?:have|has|needs?|(?:is|are)[ \t]+required)[ \t]+to"
     r"|you[ \t]+(?:can|may|will))\b", re.I,
+)
+_DEPICTED_EXPLANATION = re.compile(
+    r"\b(?:who|which|why|whether|how|where|explaining|describing|discussing|saying|telling|wondering)\b", re.I,
 )
 _DISPLAY_ORDER = re.compile(
     rf"(?:(?:please|{_STEP_WORD})[ \t]+)*(?:{_LABEL_VERB}|{_UI_VERB}|{_REQUEST_VERB}"
@@ -972,7 +999,10 @@ def _join_titles(text: str) -> str:
 
 def _depicts_scene(content: str) -> bool:
     """A picture needs no particular subject, article or number of people."""
-    return bool(content and not _DISPLAY_TEXT.search(content) and not _DISPLAY_ORDER.match(content))
+    if not content or _DISPLAY_TEXT.search(content) or _DISPLAY_ORDER.match(content):
+        return False
+    requirement = _DIRECT_REQUIREMENT.search(content)
+    return not requirement or bool(_DEPICTED_EXPLANATION.search(content, 0, requirement.start()))
 
 
 def _enclosing_command(lead: str, word: str = "") -> bool:
@@ -990,11 +1020,13 @@ def _enclosing_command(lead: str, word: str = "") -> bool:
         content = clause[report.end():].lstrip()
         # Explicitly displayed words have the same scope as a label. A
         # conjunction inside those words cannot end the instruction.
-        if _DIRECT_REQUIREMENT.search(content) or content.startswith(('"', "'", "“", "‘")):
-            return True
         if _DISPLAY_VERB.fullmatch(report["action"]):
+            # What a person in a picture has to do is not an order
+            # from the screen. Look for a caption or a direct order.
             if _depicts_scene(content):
                 continue
+            return True
+        if _DIRECT_REQUIREMENT.search(content) or content.startswith(('"', "'", "“", "‘")):
             return True
         if not _independent_clause(content, reported=True):
             return True
@@ -1077,6 +1109,22 @@ def _sentence_sides(before: str, after: str) -> tuple[str, str]:
 def _game_action_in_sentence(before: str, after: str) -> bool:
     left, right = _sentence_sides(before, after)
     return bool(_GAME_ACTION.search(left) or _GAME_ACTION.search(right))
+
+
+# A game action can merely supply context for an otherwise ordinary
+# device operation. Keep direct sequences ("turn it on and roll ...").
+_SEPARATE_EVENT = _before(
+    r"(?:when|whenever|before|after|while|once|until|since|as|because|if|though|although|unless|as[ \t]+soon[ \t]+as)"
+    rf"[ \t]+{_ACTOR}{_ACTION_ADVERBS}"
+)
+
+
+def _switch_in_game_action(before: str, after: str) -> bool:
+    return any(
+        not _SEPARATE_EVENT.search(side, 0, action.start())
+        for side in _sentence_sides(before, after)
+        for action in _GAME_ACTION.finditer(side)
+    )
 
 
 def _has_turn_cost_or_command(before: str, after: str, cost: re.Match[str]) -> bool:
@@ -1284,7 +1332,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # Only infer a switching action after establishing whether an
         # explicit rotation is located on the device ("give the dial
         # one turn on the radio").
-        if _SWITCH.match(after):
+        if switch := _SWITCH.match(after):
             # In "on your turn the lights on the board flash", the lights
             # start a new clause. A verb cue can independently license
             # "her" as an object ("saw her turn the lights on").
@@ -1295,10 +1343,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 noun = _BEND_REFERENCE.search(before)
                 if (
                     cost or _TURN_NOUN_END.search(before)
+                    or (_TURN_FREQUENCY.search(before) and _DEVICE_LOCATION.match(after[switch.end():]))
                     or (noun and _TURN_INTERVAL.search(before[:noun.start()]))
                 ):
                     return False
-            return not _game_action_in_sentence(before, after)
+            return not _switch_in_game_action(before, after)
+        if _POWER_STATE.match(after) and _AUTOMATIC_DEVICE.search(before):
+            return not (cost or _switch_in_game_action(before, after))
         if _BY_HAND.match(after):
             verb = _DIRECTED_VERB.search(before) or _MANUAL_SUBJECT.search(before)
             if verb or _INSTRUCTION_START.search(before):
