@@ -48,6 +48,48 @@ describe("StepPortrait", () => {
     await waitFor(() => expect(retry).toHaveBeenCalledWith(9));
   });
 
+  it.each([
+    ["image_content_rejected", "未通过内容审核"],
+    ["image_provider_timeout", "生成超时"],
+    ["minimax_1001", "生成超时"],
+    ["minimax_1002", "请求较多"],
+    ["image_provider_http_429_generate", "请求较多"],
+    ["image_provider_network_error", "服务连接失败"],
+    ["image_provider_http_503_generate", "服务暂时不可用"],
+    ["minimax_2056", "额度暂时不可用"],
+    ["private-provider-detail", "生成失败"],
+  ])("explains the failed slot for %s and keeps ready images selectable", (code, message) => {
+    render(<StepPortrait {...baseProps} selectedImageId={11}
+      playerImages={[{ image_id: 11, image_url: "one" }, { image_id: 22, image_url: "two" }]}
+      portraitCandidates={{ batch_id: 9, job_id: 8, game_id: 1, mode: "initial", status: "partial_failed",
+        selected_image_id: 11, completed_count: 2, slots: [
+          { slot_index: 0, image_id: 11, status: "ready" },
+          { slot_index: 1, image_id: 22, status: "ready" },
+          { slot_index: 2, image_id: null, status: "failed", error_code: code },
+        ] }} />);
+    expect(screen.getByRole("button", { name: /选择人物形象 2/ })).toBeEnabled();
+    const failed = screen.getByRole("button", { name: /选择人物形象 3/ });
+    expect(failed).toHaveTextContent(message);
+    expect(failed).toHaveAccessibleDescription(expect.stringContaining(message));
+    expect(document.body).not.toHaveTextContent(code);
+  });
+
+  it("shows mixed failures when all three fail and offers only the missing-slot retry", () => {
+    render(<StepPortrait {...baseProps} imageGenerationError="部分候选形象未完成，请重试未完成的图片"
+      portraitCandidates={{ batch_id: 9, job_id: 8, game_id: 1, mode: "initial", status: "failed",
+        selected_image_id: null, completed_count: 0, error_message: "部分候选形象未完成，请重试未完成的图片",
+        slots: ["image_content_rejected", "image_provider_timeout", "minimax_1024"].map(
+          (error_code, slot_index) => ({ slot_index, image_id: null, status: "failed", error_code }),
+        ) }} onRetryMissing={jest.fn()} />);
+    expect(screen.queryByText(/部分候选形象未完成/)).not.toBeInTheDocument();
+    expect(screen.getByText(/未通过内容审核/)).toBeVisible();
+    expect(screen.getByText(/生成超时/)).toBeVisible();
+    expect(screen.getByText(/服务暂时不可用/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "重试未完成的形象" })).toBeEnabled();
+    expect(screen.queryByText("重试生成人物形象")).not.toBeInTheDocument();
+    expect(screen.queryByText(/选择已完成的形象/)).not.toBeInTheDocument();
+  });
+
   it('offers an explicit initial request for an empty restored game', () => {
     const retry = jest.fn().mockResolvedValue(undefined);
     render(<StepPortrait {...baseProps} onRetryGeneration={retry} />);

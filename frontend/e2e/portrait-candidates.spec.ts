@@ -34,6 +34,9 @@ async function installPortraitRoutes(page: Page, options: {
       fixture.batch.status = status;
       fixture.batch.slots = slots.map((slotStatus, slot_index) => ({
         slot_index, status: slotStatus, image_id: slotStatus === 'ready' ? imageBase + slot_index : null,
+        error_code: slotStatus === 'failed'
+          ? (slot_index === 2 ? 'image_content_rejected' : 'image_provider_timeout')
+          : null,
       }));
       fixture.batch.completed_count = slots.filter(value => value === 'ready').length;
     },
@@ -139,8 +142,10 @@ test('restores three candidates after a disconnected enqueue and reload, then re
   await expect(page.getByRole('button', { name: '选择人物形象 1', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByText('已完成 1/3')).toBeVisible();
   expect(await portraitEnqueueCount(page)).toBe(1);
-  fixture.advance(['ready', 'failed', 'failed'], 'failed');
+  await expect(page.getByText('未通过内容审核', { exact: true })).toBeVisible();
+  fixture.advance(['ready', 'failed', 'failed'], 'partial_failed');
   await page.getByRole('button', { name: '刷新状态', exact: true }).click();
+  await expect(page.getByText(/生成超时/)).toBeVisible();
   await page.getByRole('button', { name: '重试未完成的形象', exact: true }).click();
   expect(fixture.retryBodies).toEqual([11]);
   expect(await portraitEnqueueCount(page)).toBe(1);

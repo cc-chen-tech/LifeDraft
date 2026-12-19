@@ -3,7 +3,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from contextlib import ExitStack
-import json
 import logging
 from threading import BoundedSemaphore
 
@@ -11,6 +10,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from src.ai.prompt_sanitizer import sanitize_user_input
 from src.api.schemas import PortraitCandidateBatchResponse, PortraitCandidateSlotResponse
 from src.database.models import (Game, GameState, Image, PortraitCandidateBatch,
                                  PortraitCandidateSlot, PortraitImageGenerationJob,
@@ -45,6 +45,48 @@ def _lock_game(db, game_id):
         {Game.game_id: Game.game_id}, synchronize_session=False)
 
 
+def _visual_text(value: object, limit: int) -> str:
+    """Bound each visual detail independently. Never stringify nested story data."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return ""
+    return sanitize_user_input(" ".join(str(value).split()), enforce_length=False)[:limit]
+
+
+def _candidate_visuals(settings: dict, fallback_era: str = "") -> tuple[str, str]:
+    """Read the frozen settings for both new batches and retries of old JSON descriptions."""
+    origin = settings.get("story_origin") or {}
+    era = settings.get("era") or {}
+    era_fields = era if isinstance(era, dict) else {}
+    period = (origin.get("era_description") or era_fields.get("era_name")
+              or era_fields.get("era_description") or era_fields.get("era")
+              or (era if isinstance(era, str) else None))
+    period = _visual_text(period, 120)
+    year = _visual_text(origin.get("start_date") or era_fields.get("year"), 4)
+    if year.isdigit() and year not in period:
+        period = f"{year}年，{period}" if period else f"{year}年"
+    period = period or _visual_text(fallback_era, 120) or "现代"
+
+    age = settings.get("age")
+    if isinstance(age, dict):
+        age = age.get("age", age.get("age_range"))
+    age = _visual_text(origin.get("starting_age", age), 16)
+    gender = settings.get("gender")
+    if isinstance(gender, dict):
+        gender = gender.get("gender")
+
+    facts = [age + "岁" if age.isdigit() else age, _visual_text(gender, 16)]
+    appearance = settings.get("appearance")
+    if isinstance(appearance, dict):
+        for key in ("clothing", "typical_outfit", "clothing_style", "style", "face", "face_shape",
+                    "hair", "hair_style", "hair_color", "eyes", "height", "build", "body_type",
+                    "skin_tone", "description"):
+            facts.append(_visual_text(appearance.get(key), 36))
+    else:
+        facts.append(_visual_text(appearance, 180))
+    facts.append(_visual_text(settings.get("clothing"), 64))
+    return period, "，".join(filter(None, facts))
+
+
 def _snapshot(db, game):
     latest = db.query(GameState).filter_by(game_id=game.game_id).order_by(GameState.state_id.desc()).first()
     state = deepcopy((latest.state_json if latest else game.initial_state) or {})
@@ -54,15 +96,12 @@ def _snapshot(db, game):
     revision = origin.get("revision")
     if not isinstance(revision, int) or isinstance(revision, bool):
         revision = None
-    era = settings.get("era") or "现代"
-    if isinstance(era, dict):
-        era = era.get("era_name") or era.get("era_description") or "现代"
+    era, description = _candidate_visuals(settings)
     return {
         "operation": "candidate_batch", "game_id": game.game_id,
-        "snapshot_version": 1, "origin_revision": revision,
+        "snapshot_version": 2, "origin_revision": revision,
         "name": state.get("player_name") or identity.get("name") or "主角",
-        "description": json.dumps(settings, ensure_ascii=False),
-        "era": str(era), "character_settings": settings,
+        "era": era, "description": description, "character_settings": settings,
     }
 
 
@@ -264,12 +303,18 @@ def _process_candidate_slot(job_id, index, *, session_factory, image_service_fac
         try:
             diagnostic_phase = "generation"
             if image is None:
+                settings = request["character_settings"]
+                if request.get("snapshot_version") == 2:
+                    era, description = request["era"], request["description"]
+                else:
+                    # Version 1 put the entire settings JSON in description.
+                    era, description = _candidate_visuals(settings, request.get("era", ""))
                 image = image_service_factory(db).generate_character_candidate(
                     game_id=job.game_id,
                     name=request["name"],
-                    description=request["description"],
-                    era=request["era"],
-                    character_settings=deepcopy(request["character_settings"]),
+                    description=description,
+                    era=era,
+                    character_settings=settings,
                     direction=DIRECTIONS[index],
                     batch_id=batch.batch_id,
                     slot_index=index,
@@ -405,7 +450,7 @@ def run_candidate_batch(
         if completed < 3:
             job.error_code, job.error_message = (
                 "image_generation_failed",
-                "部分候选形象未完成，请重试未完成的图片",
+                "部分候选形象未完成" if completed else "这次未能生成人物形象",
             )
         batch.active_key = None
         outcome = job.status
