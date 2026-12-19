@@ -20,6 +20,7 @@ _ROTATING_PART = (
     r"page|screw|bolt|lever|pulley|shaft|rotor|head|shoulder)s?"
 )
 _ROTATION = r"(?:counter-?|anti-?)?clockwise"
+_DIRECTION = r"(?:hard\s+)?(?:to\s+(?:the\s+)?)?(?:port|starboard|left|right|north|south|east|west)"
 _FRACTION = re.compile(r"\b(?:half|quarter)[-‐‑]$", re.I)
 
 _LEFT = {
@@ -52,7 +53,7 @@ _LEFT = {
 }
 _RIGHT = {
     "turn": _after(
-        r"(?:hard\s+)?(?:to\s+(?:the\s+)?)?(?:port|starboard|left|right|north|south|east|west)"
+        rf"{_DIRECTION}"
         r"|back|around|away|to\s+(?:face|look|see|speak|board|answer|drive|read)"
         r"""|it(?=$|[,.:;!?"'”’])|(?:it|them)\s+(?:over|a\s+(?:quarter|half)\s+turn)"""
         r"|over\s+(?:the|a|his|her)\s+(?:note|page|letter|card|key|book|paper)"
@@ -96,7 +97,12 @@ _QUANTITY = _after(
 )
 _TURN_END = _after(r"(?:has |had )?ended|(?:is|was) (?:over|skipped)|begins?|expires?")
 _TURN_COMMAND = _before(
-    r"(?:skip|pass|lose|end|finish|restart|reset)(?:\s+(?:the|a|your|this|their|his|her))?"
+    r"(?:(?P<maneuver>finish|pass|skip|end)|lose|restart|reset)"
+    r"(?:\s+(?:the|a|your|this|their|his|her))?"
+)
+_NAVIGATION = _after(
+    rf"{_DIRECTION}|around\s+(?:the|a)\s+(?:bend|corner|buoy|headland)"
+    r"|(?:in|of)\s+the\s+(?:road|path|trail)"
 )
 _TURN_NUMBER = _after(r"one|two|three|four|five|six|seven|eight|nine|ten")
 _NO_OPTION = _before(r"no(?: other)?")
@@ -114,6 +120,12 @@ _GAME_ACTION = re.compile(
 )
 
 
+def _game_action_in_sentence(before: str, after: str) -> bool:
+    left = re.split(r"[.!?\n]", before)[-1]
+    right = re.split(r"[.!?\n]", after, maxsplit=1)[0]
+    return bool(_GAME_ACTION.search(left) or _GAME_ACTION.search(right))
+
+
 def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     """Check one word in a bounded window, giving explicit UI commands priority."""
     word = occurrence.group(1).lower()
@@ -123,22 +135,27 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         return False
 
     if word == "turn" and (
-        _TURN_COMMAND.search(before)
-        or _TURN_END.match(after)
+        _TURN_END.match(after)
         or (re.search(r"\bin $", before, re.I) and _TURN_NUMBER.match(after))
     ):
         return False
+    if word == "turn" and (command := _TURN_COMMAND.search(before)):
+        # "Finish the turn to starboard" describes a maneuver. A quoted
+        # button label or an accompanying game action still takes priority.
+        return bool(
+            command.group("maneuver")
+            and _NAVIGATION.match(after)
+            and not _UI_COMMAND.search(before[:command.start()])
+            and not _game_action_in_sentence(before, after)
+        )
     if word == "turn" and (fraction := _FRACTION.search(before)):
         return not _UI_COMMAND.search(before[:fraction.start()])
     if word == "turn" and (ordinal := _ORDINAL.search(before)):
         # The route might be in adjacent dialogue, but a game action in
         # the same sentence wins even if the previous sentence named stairs.
-        left = re.split(r"[.!?\n]", before)[-1]
-        right = re.split(r"[.!?\n]", after, maxsplit=1)[0]
         return bool(
             (_ROUTE.search(before) or _ROUTE.search(after))
-            and not _GAME_ACTION.search(left)
-            and not _GAME_ACTION.search(right)
+            and not _game_action_in_sentence(before, after)
             and not _UI_COMMAND.search(before[:ordinal.start()])
             and not _TURN_COMMAND.search(before[:ordinal.start()])
         )

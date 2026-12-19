@@ -62,15 +62,22 @@ _EN_DIALOGUE = re.compile(
     r"|‘(?:[^‘’]|(?<=\w)’(?=\w))*’(?!\w)"
 )
 _DOCUMENT_CUE = re.compile(
-    r"\b(?:handwriting|handwritten|faded ink|read on"
+    r"\b(?:handwriting|handwritten\s+(?:letter|note)"
+    r"|(?:letter|note)\s+(?:was\s+)?(?:handwritten|in faded ink)"
     r"|(?:read|reread|opened|unfolded|studied)\s+(?:the|a|her|his)\s+(?:letter|note)"
     r"|(?:letter|note)\s+(?:read|said|began))\b",
     re.I,
 )
-_PAPER_CUE = re.compile(r"\b(?:edge of the paper|pressed the paper flat)\b", re.I)
+# "She read on." can resume an excerpt. "She read on the train." cannot.
+_RESUME_DOCUMENT = re.compile(
+    r"\b(?:read on[.!?:]?$|edge of the paper\b|pressed the paper flat\b)", re.I
+)
 _ITALIC = re.compile(r"\*[^*]+\*|_[^_]+_")
 _SALUTATION = re.compile(r"""^(['"‘“])(?:to whoever|to whom|(?:my )?dear)\b""", re.I)
-_SIGNATURE = re.compile(r"[—–-]\s*(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}")
+_SIGNATURE = re.compile(
+    r"(?:[—–-]|Yours(?: sincerely)?[, ]|Sincerely[, ])\s*"
+    r"(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}"
+)
 _CLOSING = {"‘": "’", "“": "”", "'": "'", '"': '"'}
 
 
@@ -105,6 +112,8 @@ def has_english_first_person_narration(text: str) -> bool:
             reading = False
             continue
         if reading and _ITALIC.fullmatch(line):
+            if _SIGNATURE.fullmatch(line[1:-1].strip()):
+                reading = False
             continue
         narration = _EN_DIALOGUE.sub(" ", line)
         if re.search(r"\bI\b", narration.replace("_", " ")):
@@ -112,6 +121,6 @@ def has_english_first_person_narration(text: str) -> bool:
         # An intervening narrative paragraph breaks the excerpt unless it
         # explicitly returns to the document.
         reading = bool(
-            _DOCUMENT_CUE.search(narration) or (reading and _PAPER_CUE.search(narration))
+            _DOCUMENT_CUE.search(narration) or (reading and _RESUME_DOCUMENT.search(narration))
         )
     return False
