@@ -579,3 +579,42 @@ def test_a_specific_unit_disambiguates_a_turn_after_a_move(prior, motion):
         assert len(hits(scene + " End your turn.")) == 1
         assert hits(f"{lead} of {part} to earn five points.")
     assert hits(f"{prior} Click {motion} of the key.")
+
+
+@pytest.mark.parametrize(
+    "physical",
+    [
+        "Give the key a turn to open the control panel.",
+        "Give the key one full turn to unlock the control panel.",
+        "The control panel creaked as she gave the key a turn.",
+        '"Turn what?" "The key beside the control panel."',
+        '"Turn what?" "The wheel at the top of the screen door."',
+        '"Turn what?" "The wheel by the corner of the window."',
+        '"Turn what?" "The wheel at the bottom of the page in the manual."',
+    ],
+)
+def test_a_physical_panel_and_its_surroundings_do_not_imply_an_interface(physical):
+    assert not hits(physical)
+    assert quick_validate_story(physical, language="en").passed
+    assert len(hits(physical + " Tap Next to end your turn.")) == 1
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "in the app",
+        "inside the app",
+        "at the top of the screen",
+        "in the top right corner of the screen",
+        "at the bottom of the display",
+        "in the middle of the touchscreen",
+        "within the left pane of the app",
+        "on the control panel",
+        "in the sidebar",
+        "on the toolbar",
+    ],
+)
+def test_virtual_location_is_evidence_in_and_out_of_dialogue(location):
+    for text in (f'"Turn what?" "The wheel {location}."', f"Give the key a turn {location}."):
+        assert hits(text)
+        assert not quick_validate_story(text, language="en").passed

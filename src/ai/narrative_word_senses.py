@@ -752,10 +752,10 @@ _HARDWARE_LINK = re.compile(
 )
 # Proximity to a screen does not make a control virtual. Its modifier
 # or location must put the control itself on the interface.
-_DISPLAY_PART = (
-    r"(?:screen|monitor|touchscreen|display|keyboard|toolbar|menu|dialog|pop-?up"
-    r"|window|settings|app|interface|page|sidebar)"
+_DISPLAY_SURFACE = (
+    r"(?:screen|monitor|touchscreen|display|toolbar|menu|dialog|pop-?up|settings|app|interface|sidebar)"
 )
+_DISPLAY_PART = rf"(?:{_DISPLAY_SURFACE}|keyboard|window|page)"
 _PLAY_OR_DISPLAY = re.compile(
     rf"\b(?:{_INTERFACE_NAME}|{_CONTROL_NOUN}|system|match(?:es)?|stages?|rewards?|levels?|turns?)\b", re.I,
 )
@@ -785,14 +785,10 @@ _ROTATION_UNIT = _after(rf"{_ROTATION}|back|to[ \t]+(?:the[ \t]+)?(?:left|right)
 # a display location, an actual operation or a caption for such nouns.
 _CONTROL_CAPTION = r"(?:start|continue|next|back|save|load|restart|play|end|quit|pause|resume)"
 _INTERACTION = re.compile(
-    r"\b(?:menu|dialog[ \t]+box|pop-?up|interface|tooltip|on-?screen|control[ \t]+panel"
+    r"\b(?:menu|dialog[ \t]+box|pop-?up|interface|tooltip|on-?screen"
     rf"|games?|bonuses|bonus|scores?|dice|rewards?|to[ \t]+win{_OBJECT_BOUNDARY}"
     rf"""|["'“‘]?{_CONTROL_CAPTION}["'”’]?[ \t]+{_CONTROL_NOUN}"""
-    rf"|{_CONTROL_NOUN}[ \t]+(?:labelled|labeled|marked|named|called|reading|saying)"
-    r"|(?:on|in|within|inside)[ \t]+(?:[\w-]+[ \t]+){0,4}(?:screen|display|monitor|touchscreen)"
-    # Here "screen" is the location itself, not a modifier in a noun phrase.
-    rf"(?:{_OBJECT_BOUNDARY}|(?=[ \t]+(?:and|or|then|to|for|with|of|on|in|at|above|below|before|after)\b)))\b",
-    re.I,
+    rf"|{_CONTROL_NOUN}[ \t]+(?:labelled|labeled|marked|named|called|reading|saying))\b", re.I,
 )
 _RESOURCE_ACTION = re.compile(
     # A token of respect and a card from home are not game actions.
@@ -830,7 +826,7 @@ _LEVEL_INTERFACE = re.compile(
     r"bonuses|bonus|skill|upgrade|unlocked|progress|level|stage)\b", re.I,
 )
 _DISPLAY_MODIFIER = re.compile(rf"\b(?:on-?screen|virtual|{_DISPLAY_PART})\b", re.I)
-_DISPLAY_LOCATION = re.compile(
+_DISPLAY_POSITION = (
     # The control may be in a named region of the display. Do not
     # extend the match to an unrelated object beside the display.
     rf"(?:on|in|at|within|inside)[ \t]+"
@@ -841,7 +837,15 @@ _DISPLAY_LOCATION = re.compile(
     r"(?:top|bottom|left|right|middle|cent(?:er|re)|corner|side|edge|half|region|area|section|pane|quadrant)"
     r"[ \t]+of[ \t]+)?"
     rf"(?:{_TURN_DETERMINER}[ \t]+)?"
-    rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}{_DISPLAY_PART}\b", re.I
+    rf"(?:{_ACTOR_WORD}[ \t]+){{0,3}}"
+)
+_DISPLAY_LOCATION = re.compile(rf"{_DISPLAY_POSITION}{_DISPLAY_PART}\b", re.I)
+# In an ordinary scene the panel itself can be opened with a key. The
+# action must be located on the panel or inside a display. A window
+# or page alone is ambiguous, and "screen" may modify "door".
+_INTERFACE_POSITION = re.compile(
+    rf"\b{_DISPLAY_POSITION}(?:{_DISPLAY_SURFACE}(?:[ \t]+(?:window|page))?|control[ \t]+panel)\b"
+    rf"(?:{_OBJECT_BOUNDARY}|(?=[ \t]+(?:{_NOUN_BOUNDARY}|where|that|which|above|below)\b))", re.I,
 )
 # "Click the icon to save ..." identifies the action. In "he clicked
 # the icon while she tried to save ...", the rescue has its own subject.
@@ -1558,7 +1562,10 @@ def _reply_end(text: str, answer: re.Match[str]) -> Optional[int]:
 
 def _has_interaction(fragment: str) -> bool:
     """Use the same move, reward and control evidence inside and outside a reply."""
-    cues = (_GAME_ACTION, _TABLETOP_ACTION, _BUBBLE_REWARD, _RESOURCE_ACTION, _DIRECT_REPORT, _INTERACTION)
+    cues = (
+        _GAME_ACTION, _TABLETOP_ACTION, _BUBBLE_REWARD, _RESOURCE_ACTION,
+        _DIRECT_REPORT, _INTERACTION, _INTERFACE_POSITION,
+    )
     if any(cue.search(fragment) for cue in cues):
         return True
     if any(command["target"] for command in _COMMAND_START.finditer(fragment)):
