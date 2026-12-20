@@ -6,7 +6,9 @@ GameDatabase without any changes to their import paths.
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
+
+from sqlalchemy.orm import Session
 
 from src.database.character_preset_repository import CharacterPresetRepository
 from src.database.decision_repository import DecisionRepository
@@ -101,9 +103,18 @@ class GameDatabase:
         """Load the latest game state."""
         return self._state_repo.load_game_state(game_id)  # type: ignore[no-any-return]
 
-    def save_game_progress(self, game_id: int, player_state: "PlayerState") -> bool:
+    def save_game_progress(
+        self,
+        game_id: int,
+        player_state: "PlayerState",
+        *,
+        expected_state_id: Optional[int] = None,
+        snapshot_guard: Optional[Callable[[Session], bool]] = None,
+    ) -> bool:
         """保存游戏进度（更新最新状态）。"""
-        return self._state_repo.save_game_progress(game_id, player_state)  # type: ignore[no-any-return]
+        return self._state_repo.save_game_progress(
+            game_id, player_state, expected_state_id=expected_state_id, snapshot_guard=snapshot_guard
+        )
 
     def save_story_origin_progress(
         self,

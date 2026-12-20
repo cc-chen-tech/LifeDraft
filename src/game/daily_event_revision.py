@@ -11,7 +11,7 @@ from src.ai.models import GameEvent
 
 
 def _require_current(loop: Any) -> GameEvent:
-    current = getattr(loop, "current_event", None)
+    current: Optional[GameEvent] = getattr(loop, "current_event", None)
     if current is None:
         raise ValueError("No current daily event")
     return current
@@ -33,6 +33,20 @@ def _restore_state(loop: Any, original_state: Any, original: GameEvent) -> None:
             deepcopy(getattr(original_state, field_name)),
         )
     loop.current_event = original.model_copy(deep=True)
+
+
+def _invalidate_replaced_prefetch(loop: Any, original: GameEvent) -> None:
+    # Fence only the version we actually replaced. Failed replacements leave
+    # both the reader's event and its speculative job available for retry.
+    game_id = getattr(loop, "game_id", None)
+    if game_id is not None:
+        from src.services.daily_recommended_prefetch import (
+            invalidate_daily_recommended_prefetch_for_event,
+        )
+
+        invalidate_daily_recommended_prefetch_for_event(
+            game_id=game_id, event_id=original.event_id, revision=original.revision,
+        )
 
 
 def _commit_candidate(
@@ -57,6 +71,7 @@ def _commit_candidate(
     loop.player_state.current_event_data = committed.model_dump()
     if persist_callback is not None and not persist_callback(loop.player_state):
         raise RuntimeError("daily_event_persistence_failed")
+    _invalidate_replaced_prefetch(loop, original)
     return committed
 
 
@@ -74,7 +89,7 @@ def regenerate_daily_event_atomically(
         replacement_operation_id = operation_id or uuid.uuid4().hex
         loop._active_daily_replacement_operation_id = replacement_operation_id
         try:
-            candidate = loop.generate_round_event(
+            candidate: Optional[GameEvent] = loop.generate_round_event(
                 force_regenerate=True,
                 operation_id=replacement_operation_id,
                 **generation_kwargs,
@@ -106,6 +121,7 @@ def regenerate_daily_event_atomically(
             loop.player_state.resume_view = None
             if persist_callback is not None and not persist_callback(loop.player_state):
                 raise RuntimeError("daily_event_persistence_failed")
+            _invalidate_replaced_prefetch(loop, original)
             return committed
         except Exception:
             _restore_state(loop, original_state, original)

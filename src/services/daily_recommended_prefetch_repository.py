@@ -20,6 +20,24 @@ TERMINAL_STATUSES = {"failed", "invalidated", "consumed"}
 _enqueue_lock = threading.Lock()
 
 
+def prefetch_source_hash(fingerprint: str) -> Optional[str]:
+    """New fingerprints consist of the source and full-state SHA-256 digests."""
+    return fingerprint[:64] if len(fingerprint) == 128 else None
+
+
+def same_prefetch_source(task: DailyRecommendedPrefetch, fingerprint: str) -> bool:
+    source = prefetch_source_hash(fingerprint)
+    if source is None:
+        # Callers using the legacy opaque key only provide branch identity.
+        return True
+    stored = str(task.state_fingerprint)
+    if prefetch_source_hash(stored) == source:
+        return True
+    # With an old row we can only prove compatibility before settlement,
+    # while the entire pre-choice state is still available for comparison.
+    return task.status in {"story_ready", "ready"} and stored == fingerprint[64:]
+
+
 class DailyRecommendedPrefetchRepository:
     def __init__(self, db: Session) -> None:
         self.db = db
@@ -79,7 +97,9 @@ class DailyRecommendedPrefetchRepository:
             option_index=option_index,
         )
         if existing is not None:
-            return existing
+            if same_prefetch_source(existing, state_fingerprint):
+                return existing
+            self.invalidate_task(int(existing.prefetch_id), error_code="source_mismatch")
         terminal = self.find_valid(
             game_id=game_id,
             event_id=event_id,
@@ -118,7 +138,7 @@ class DailyRecommendedPrefetchRepository:
                 day_index=day_index,
                 option_index=option_index,
             )
-            if existing is not None:
+            if existing is not None and same_prefetch_source(existing, state_fingerprint):
                 return existing
             terminal = self.find_valid(
                 game_id=game_id,
@@ -225,12 +245,7 @@ class DailyRecommendedPrefetchRepository:
         day_index: int,
         option_index: int,
     ) -> Optional[DailyRecommendedPrefetch]:
-        """Find the reusable task for one versioned daily choice.
-
-        The source state fingerprint is retained as provenance, but derived
-        background state can change after a task is queued. Event identity is
-        the durable compatibility boundary for a speculative branch.
-        """
+        """Find a candidate by branch. Callers also check its story and options."""
 
         status_priority = case(
             (DailyRecommendedPrefetch.status == "ready", 0),

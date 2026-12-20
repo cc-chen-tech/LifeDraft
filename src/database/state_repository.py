@@ -4,9 +4,10 @@ import logging
 import os
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from sqlalchemy import or_, text
+from sqlalchemy.orm import Session
 
 from src.database.models import (
     DailyWorldProjection,
@@ -29,6 +30,10 @@ if TYPE_CHECKING:
 from src.observability.diagnostics import emit_diagnostic
 
 logger = logging.getLogger(__name__)
+
+
+class StaleGameState(ValueError):
+    """Another transaction replaced the source or fenced the candidate."""
 
 
 class StateRepository:
@@ -89,13 +94,21 @@ class StateRepository:
 
             return None
 
-    def save_game_progress(self, game_id: int, player_state: "PlayerState") -> bool:
+    def save_game_progress(
+        self,
+        game_id: int,
+        player_state: "PlayerState",
+        *,
+        expected_state_id: Optional[int] = None,
+        snapshot_guard: Optional[Callable[[Session], bool]] = None,
+    ) -> bool:
         """
         保存游戏进度（更新最新状态）。
 
         Args:
             game_id: 游戏ID
             player_state: 当前玩家状态
+            expected_state_id: 若指定，仅当最新存档版本仍一致时保存。
 
         Returns:
             是否成功
@@ -122,8 +135,24 @@ class StateRepository:
         db = SessionLocal()
         try:
             game = None
-            if self._projection_merge_enabled(player_state):
+            merge_projection = self._projection_merge_enabled(player_state)
+            if merge_projection or expected_state_id is not None or snapshot_guard is not None:
                 game = self._lock_game_for_projection_merge(db, game_id)
+            if expected_state_id is not None:
+                # Check inside the write transaction so a detached worker
+                # cannot publish after a different loop has saved a new day.
+                latest_id = (
+                    db.query(GameState.state_id)
+                    .filter(GameState.game_id == game_id)
+                    .order_by(GameState.state_id.desc())
+                    .limit(1)
+                    .scalar()
+                )
+                if game is None or latest_id != expected_state_id:
+                    raise StaleGameState("stale_event_revision")
+            if snapshot_guard is not None and (game is None or not snapshot_guard(db)):
+                raise StaleGameState("stale_event_prefetch")
+            if merge_projection:
                 self._merge_authoritative_projection_state(
                     db, game_id, player_state, game
                 )
@@ -158,18 +187,18 @@ class StateRepository:
                     logger.info(
                         f"save_game_progress: pruned {pruned} old auto snapshots for game_id={game_id}"
                     )
-            except Exception:
-                logger.warning(
-                    f"save_game_progress: failed to prune old snapshots for game_id={game_id}",
-                    exc_info=True,
-                )
+            except Exception as error:
+                logger.warning("Prune failed game_id=%s error_type=%s", game_id, type(error).__name__)
 
             return True
+        except StaleGameState:
+            db.rollback()
+            raise
         except Exception as e:
             emit_diagnostic("game_state_persistence", phase="save", outcome="failed", error=e,
                             game_id=game_id, persisted=False, error_code="PERSISTENCE_FAILED")
             logger.error(
-                f"save_game_progress: Failed to save game_id={game_id}, error={e}"
+                "save_game_progress: failed game_id=%s error_type=%s", game_id, type(e).__name__
             )
             db.rollback()
             return False

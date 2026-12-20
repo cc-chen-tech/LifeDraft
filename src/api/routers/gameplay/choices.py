@@ -191,7 +191,9 @@ async def make_choice(
     if not daily_mode or game_loop.current_event is not None:
         _restore_current_event_if_needed(game_loop, game_id, user_id)
 
-    if game_loop.current_event is not None and req.option_index >= len(game_loop.current_event.options):
+    if (game_loop.current_event is not None
+            and (not daily_mode or game_loop.current_event.event_id == req.event_id)
+            and req.option_index >= len(game_loop.current_event.options)):
         raise HTTPException(status_code=400, detail="Invalid option index")
 
     # Clear cache before starting new choice processing (unless reconnecting)
@@ -298,7 +300,9 @@ async def make_choice_sync(
             raise HTTPException(status_code=422, detail=exc.detail)
         raise
 
-    if game_loop.current_event is not None and req.option_index >= len(game_loop.current_event.options):
+    if (game_loop.current_event is not None
+            and (not daily_mode or game_loop.current_event.event_id == req.event_id)
+            and req.option_index >= len(game_loop.current_event.options)):
         raise HTTPException(status_code=400, detail="Invalid option index")
 
     # Run in thread pool to avoid blocking
@@ -311,53 +315,16 @@ async def make_choice_sync(
             return _run_unlocked()
 
     def _run_unlocked():
-        from src.api.routers.gameplay.sse_helpers import _persist_choice_state
+        from src.api.routers.gameplay.sse_helpers import _persist_choice_state, _settle_daily_choice
 
+        if daily_mode:
+            return _settle_daily_choice(
+                game_loop, game_id, event_id=req.event_id, revision=req.revision,
+                option_index=req.option_index,
+            )
         game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(
             game_loop, game_id
         )
-        if daily_mode:
-            from config.feature_flags import get_feature
-            from src.services.daily_recommended_prefetch import (
-                finalize_choice_prefetch,
-                resolve_choice_prefetch_for_game,
-            )
-
-            prefetch_resolution = None
-            if get_feature("daily_recommended_prefetch"):
-                try:
-                    prefetch_resolution = resolve_choice_prefetch_for_game(
-                        game_id=game_id,
-                        game_loop=game_loop,
-                        option_index=req.option_index,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Recommended prefetch resolution failed; using canonical sync choice"
-                    )
-            db = get_db()
-
-            def persist_callback(candidate):
-                return db.save_game_progress(game_id, candidate)
-            result = game_loop.make_round_choice(
-                option_index=req.option_index,
-                event_id=req.event_id,
-                revision=req.revision,
-                persist_callback=persist_callback,
-                prefetched_event=(
-                    prefetch_resolution.next_event
-                    if prefetch_resolution is not None
-                    else None
-                ),
-            )
-            if prefetch_resolution is not None:
-                try:
-                    finalize_choice_prefetch(prefetch_resolution)
-                except Exception:
-                    logger.exception(
-                        "Recommended prefetch finalization failed after sync choice"
-                    )
-            return result
         return game_loop.make_round_choice(option_index=req.option_index)
 
     try:
