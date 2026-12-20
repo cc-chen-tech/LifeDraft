@@ -11,7 +11,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 class TestQuickValidatorCurlyQuotesContract:
     """中文弯引号对话契约测试"""
 
@@ -335,3 +334,26 @@ def test_signed_letter_does_not_disable_other_story_checks():
         f.code for f in result.hard_findings
     }
     assert not any("第一人称" in issue for issue in result.issues)
+
+
+@pytest.mark.parametrize(
+    "signature,valid",
+    [
+        ("—Elias Vane, Keeper, 1983", True),
+        ("—E. Vane, 1921.", True),
+        ("Yours, Leon, 2004", True),
+        ("—Elias Vane, Keeper, 198", False),
+        ("—Elias Vane, 1983 I Left", False),
+        ("—I, 1983", False),
+        ("—1983", False),
+        ("—Leon, 1983. I ran.", False),
+    ],
+)
+def test_letter_signature_year_preserves_narration_boundary(signature, valid):
+    letter = f"She opened the letter.\n\n“To whoever finds this key—\n\nI was the last keeper.\n\n{signature}”"
+    check = QuickValidator()._check_perspective_consistency
+    assert bool(check(letter, "en")) is not valid
+    assert check(letter + "\n\nI walked home.", "en")
+    assert check(letter.replace("To whoever", "Whoever"), "en")
+    assert check(letter[:-1], "en")
+    assert QuickValidator()._check_forbidden_words(letter.replace("I was", "End your turn. I was"), "en")

@@ -1831,3 +1831,24 @@ def test_closing_a_nearly_full_opening_states_only_the_remaining_space(language,
     else:
         assert ("已达上限" if language == "zh" else "at the limit") in prompt
     assert "-2" not in prompt
+
+
+def test_short_topic_retry_includes_a_sentence_budget(smoke_text):
+    wrong = smoke_text[0].replace("sealed observatory", "sealed iron gate")
+    with provider(*[(s, "stop") for s in (wrong, *smoke_text)]) as (gen, requests, _):
+        result = _run_text_checks(gen)
+    retry = requests[1][0]["messages"][-1]["content"]
+    assert result["quality_retries"] == ["opening_topic"]
+    assert "five" in retry.lower() and "15 words" in retry
+    assert "sealed observatory" in retry and wrong not in retry
+    assert len(requests) == 5
+
+
+def test_second_short_opening_still_fails_closed(smoke_text):
+    opening = smoke_text[0]
+    wrong = opening.replace("sealed observatory", "sealed iron gate")
+    short = " ".join(opening.split()[:53]) + "."
+    with provider((wrong, "stop"), (short, "stop")) as (gen, requests, _):
+        with pytest.raises(ValueError, match="opening_length"):
+            _run_text_checks(gen)
+    assert len(requests) == 2

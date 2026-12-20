@@ -131,7 +131,8 @@ _ITALIC = re.compile(r"\*[^*]+\*|_[^_]+_")
 _SALUTATION = re.compile(r"""^(['"‘“*_])(?:to whoever|to whom|(?:my )?dear)\b""", re.I)
 _SIGN_OFF = r"(?:[—–-]|(?i:Yours(?: sincerely| truly)?|Sincerely|Regards|With love)\b[ ,]*)"
 _SIGNATURE = re.compile(
-    _SIGN_OFF + r"\s*(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}[.!?…]?"
+    _SIGN_OFF + r"\s*(?!I\b(?!\.))(?:[A-Z]\.\s*)?[A-Z][\w-]*(?:[ ,]+[A-Z][\w-]*){0,4}"
+    r"(?:,[ \t]*[0-9]{4})?[.!?…]?"
 )
 _CLOSING = {"‘": "’", "“": "”", "'": "'", '"': '"'}
 _LOWERED = re.compile(r"\blowered (?:the|her|his) (?:letter|note|paper)\b", re.I)

@@ -765,3 +765,84 @@ def test_rotation_and_music_do_not_grant_another_move(expected, text):
 def test_adverbs_preserve_the_purpose_of_a_turn(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "The old man climbed the stair slowly, pausing on each turn to catch his breath."),
+        (0, "She climbed the spiral staircase, stopping at every turn."),
+        (0, "As he descended the stairs he paused on each turn to listen."),
+        (0, "They walked up the steps and rested at each turn."),
+        (1, "She paused on each turn to catch her breath."),
+        (1, "They played chess by the stairs, pausing on each turn."),
+        (1, "He climbed the stairs on screen, pausing on each turn."),
+        (1, "She climbed the stairs, pausing on each turn to draw a card."),
+        (1, "He climbed the stairs. On each turn he earned a point."),
+        (1, "She climbed the stairs and spent each turn watching the door."),
+        (1, "He climbed the stairs, pausing on his turn."),
+        (0, "Three days to turn a notebook full of measurements into something a room full of people would believe."),
+        (0, "They wanted to turn a pile of stones into a shelter."),
+        (0, "She hoped to turn those notes into something useful."),
+        (0, "They could turn their old house into a library."),
+        (1, "She signed in to turn the bonus into a reward."),
+        (1, "Try to turn a stack of cards into something useful."),
+        (1, "He tried to turn a pile of stones into a bonus."),
+        (1, "He tried to turn the points into something useful."),
+        (1, "Your turn. A pile of stones fell into the water."),
+        (1, "Click to turn a notebook full of measurements into something useful."),
+        (0, "She looked up at the building she had come here to save."),
+        (0, "This was the observatory they had returned to save."),
+        (0, "He saw the old warehouse that he came to save."),
+        (1, "She looked up at the building she had come here to save and quit."),
+        (1, "He saw the building he had come to save to slot 3."),
+        (1, "This was the file they had returned to save."),
+        (1, "She saw the building and the document she had come here to save."),
+        (0, "She needed to see the foundation level before she decided. The cellar, if it was safe."),
+        (0, "The cracks reached down to the basement level."),
+        (0, "Water had risen above the foundation level."),
+        (1, "She completed the foundation level."),
+        (1, "Select the basement level."),
+        (1, "She unlocked the foundation level."),
+        (1, "Tap the foundation level to start."),
+        (1, "She replayed the basement level."),
+        (1, "The foundation level grants a bonus."),
+        (0, "Mara turned back to the doorframe, set her level against it once more, and began to measure."),
+        (0, "She checked the beam, then placed the level against it."),
+        (1, "She checked the score, then set the level against it."),
+        (1, "She set the level against it."),
+        (1, "The screen showed a beam. She set the level to hard."),
+        (0, "The level was an old spirit level, its bubble sluggish and yellow."),
+        (0, "Her level was a carpenter's level."),
+        (0, "The level is a laser level."),
+        (1, "She completed the level. It was a spirit level."),
+        (1, "The level was a bonus."),
+        (0, "She fetched the level again and laid it along the sill. The bubble crept left."),
+        (0, "He fetched his level and placed it on the frame."),
+        (1, "He fetched the level again and played it."),
+        (1, "She fetched the level again and laid it along the score bar."),
+        (0, "She held a spirit level. She turned back to the level and made a note in the notebook."),
+        (1, "She turned back to the level and made a note in the notebook."),
+        (1, "She held a spirit level. She turned back to the level and played it."),
+        (1, "She held a spirit level. She opened a menu. She turned back to the level and made a note."),
+        (0, "She left the level in the shed. Neither man spoke as the level settled, true and steady, between them."),
+        (0, "He held a brass level. The level settled."),
+        (1, "The level settled, true and steady, between them."),
+        (1, "She left the level in the shed. Her score rose. The level settled."),
+        (1, "He held a brass level. The level settled after he beat it."),
+    ],
+)
+def test_story_phrases_keep_physical_meanings_local(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize("interruption", ["", "She opened the menu. ", "The score rose. "])
+def test_instrument_reference_between_paragraphs(interruption):
+    text = (
+        "The level was an old spirit level, its bubble sluggish and yellow.\n\n"
+        + "The wind pressed against the window. " * 44
+        + interruption
+        + "She turned back to the level and made a note in the notebook."
+    )
+    assert len(hits(text)) == int(bool(interruption))

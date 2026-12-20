@@ -239,7 +239,8 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
     # Retry just this stage once, keeping the accepted opening for a continuation.
     retries.append(issue)
     correction = (
-        'Start with the traveler discovering a "sealed observatory". Write 70 to 80 words.'
+        'Start with the traveler discovering a "sealed observatory". '
+        'Write five sentences of about 15 words each (70 to 80 words total).'
         if opening else "Write exactly two short sentences of about 12 words each."
     )
     text = sample(f"Try again. {correction} Finish each sentence with punctuation.\n\n{prompt}")
