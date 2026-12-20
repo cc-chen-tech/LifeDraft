@@ -468,3 +468,46 @@ def test_directives_and_rewards_cannot_borrow_a_physical_object(text):
 )
 def test_inferred_references_keep_virtual_scenes_separate(expected, text):
     assert len(hits(text)) == expected
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "At the second turn, the railing along the path broke beneath her hand."),
+        (1, "Click At the next turn, the handrail along the path broke."),
+        (1, "At the next turn, the railing along the virtual road broke."),
+        (1, "She rolled the dice. At the next turn, the railing gave way."),
+        (0, "At the next turn, the handrail along the road gave way."),
+        (0, "At the third turn the banister along the trail shook."),
+        (0, "The path climbed through the woods. At the third turn, the railing gave way."),
+        (0, "The coastal road curved above the bay. At the ninth turn, the railing broke."),
+        (0, "She followed the path. She tried to catch her breath, then she stopped to rest for a moment. At the third turn, the railing cracked."),
+        (1, "At the second turn, the railing along the virtual path broke beneath her hand."),
+        (1, "The road appeared on screen. At the second turn, the railing broke."),
+        (1, "She rolled dice on the path. At the third turn, the railing broke."),
+        (1, "At the third turn, the railing along the trail earned ten points."),
+        (1, "Click “At the second turn, the railing along the path broke.”"),
+        (0, "The level's bubble trembled as her phone rang."),
+        (0, "She used her phone as a torch and watched the level's bubble drift slowly left."),
+        (0, "The level’s bubble trembled beside a tablet."),
+        (0, "She set the level a hand's width left of the frame and watched the bubble tremble."),
+        (0, "She checked the level a hand's width left of the doorframe, its bubble trembling."),
+        (0, "She set the level a hand’s width right of the frame and watched the bubble tremble."),
+        (0, "He used his phone as a light and heard something turn inside."),
+        (0, "She put down the phone to turn the lamp back on."),
+        (0, "She held a spirit level. Her phone rang. She looked at the level."),
+        (1, "She watched the level's bubble tremble on her phone."),
+        (1, "Her tablet showed the level’s bubble trembling."),
+        (1, "She watched the level's bubble tremble on the screen."),
+        (1, "She checked the level a hand's width left on the screen, its bubble trembling."),
+        (1, "He slid the level a hand’s width left on his tablet."),
+        (1, "She checked the level a hand's width left of the console to earn ten points."),
+        (1, "She heard something turn inside on her phone."),
+        (1, "She tapped to turn the lamp back on."),
+        (1, "He watched the level's bubble tremble in a virtual vial while his phone rang."),
+        (1, "She held a spirit level on her tablet. She looked at the level."),
+    ],
+)
+def test_route_and_tool_descriptions_keep_physical_evidence(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2

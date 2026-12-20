@@ -1221,12 +1221,16 @@ _NEW_ROUTE = re.compile(
     rf"\b(?:another|a[ \t]+(?:different|new|separate))[ \t]+(?:[a-z-]+[ \t]+){{0,2}}"
     rf"(?:{_STAIR_NOUN}|road|path|trail)\b", re.I,
 )
+# A phone can light the actual instrument. Require a display relation
+# ("on her phone" or "the tablet showed ...") for a device alone.
+_DISPLAY_DEVICE = r"(?:computer|tablet|phone)"
 _VIRTUAL_SCENE = re.compile(
-    rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|computer|tablet|phone|"
+    rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|"
+    rf"{_DISPLAY_POSITION}{_DISPLAY_DEVICE}|{_DISPLAY_DEVICE}[ \t]+(?:show(?:s|ed|ing)?|display(?:s|ed|ing)?)|"
     r"leaderboards?|rankings?|tournaments?)\b", re.I,
 )
-_STAIR_RAIL = re.compile(r"^,?[ \t]+(?:the|a)[ \t]+(?:railing|handrail|banister)\b", re.I)
-_STAIR_POSITION = _before(rf"at[ \t]+the[ \t]+{_ORDINAL_NUMBER}")
+_ROUTE_RAIL = re.compile(r"^,?[ \t]+(?:the|a)[ \t]+(?:railing|handrail|banister)\b", re.I)
+_RAIL_POSITION = _before(rf"at[ \t]+the[ \t]+(?:next|{_ORDINAL_NUMBER})")
 _ONE_BEND = re.compile(r"""(?:^|(?<=\s))(["'“‘])one[ \t]+\Z""", re.I)
 _RESUME_CLIMB = re.compile(
     rf"""^[ \t]+at[ \t]+a[ \t]+time,([”’"'])[ \t]+{_SPEECH_TAG},?[ \t]+and[ \t]+"""
@@ -1811,8 +1815,11 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
         return _INSPECT_TOOL.search(before)
     if not _instrument_context(before, after):
         return None
-    if _SLIDE_DISTANCE.match(after) and not _virtual_action(before, after):
-        return _POSITION_TOOL.search(before)
+    if _SLIDE_DISTANCE.match(after):
+        if _virtual_action(before, after):
+            return None
+        if slide := _POSITION_TOOL.search(before):
+            return slide
     if _BUBBLE_MOVED.match(after) and (bubble := _BUBBLE_OF.search(before)):
         return bubble
     if _TOOL_BUBBLE.match(after) and not _virtual_action(before, after):
@@ -2209,13 +2216,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 return False
             if not route and _tabletop_turn(before, after, position):
                 return False
-            if _STAIR_POSITION.search(before) and _STAIR_RAIL.match(after):
-                # Consult the source of the stairs even when it is also
-                # close enough to satisfy the generic route check below.
-                _, right = _sentence_sides(before, after)
-                return not cost and _physical_antecedent(
-                    text, start, after, direct=bool(_STEPS.search(right))
-                )
+        if (rail := _RAIL_POSITION.search(before)) and _ROUTE_RAIL.match(after):
+            # Consult the source of the route even when it is also
+            # close enough to satisfy the generic route check below.
+            _, right = _sentence_sides(before, after)
+            return not cost and not command_at(rail.start()) and _physical_antecedent(
+                text, start, after, cue=_ROUTE, direct=bool(_ROUTE.search(right))
+            )
         if not cost and (position or motion) and _earlier_motion(text, start, before, after, position):
             return True
         if position:
