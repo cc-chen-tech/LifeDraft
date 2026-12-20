@@ -310,6 +310,12 @@ _HANDLE_INSTRUMENT = _before(
     rf"(?:(?:lower|lift|check)(?:s|ed|ing)?|rais(?:e[ds]?|ing)|mov(?:e[sd]?|ing)|reads?|carried|took|takes?|taking"
     rf"|(?:start(?:s|ed|ing)?|begin(?:s|ning)?|began)[ \t]+with)[ \t]+(?:the|{_POSSESSIVE})"
 )
+# A subsequent predicate can identify the object as a playable stage
+# even when its name has been replaced by a pronoun.
+_PLAY_LEVEL = re.compile(
+    r"\b(?:(?:re)?play(?:s|ed|ing)?(?:[ \t]+through)?[ \t]+it\b(?![ \t]+(?:safe|by[ \t]+ear)\b)"
+    r"|beat(?:s|en|ing)?[ \t]+it\b(?![ \t]+with[ \t]+(?:an?|the)[ \t]+(?:hammer|mallet|stick)\b))", re.I,
+)
 _CARRYING_TOOL = _before(rf"carr(?:y|ies|ying)[ \t]+(?:the|{_POSSESSIVE})")
 _HANDLED = re.compile(
     rf"^{_OBJECT_BOUNDARY}|^[ \t]+(?:and|before|after|while|as|until|towards?|back|gently|carefully)\b", re.I,
@@ -390,6 +396,19 @@ _MEASURED_TWIST = _before(
 _LOCK_LOCATION = r"(?:in|inside)[ \t]+(?:a|the|its)[ \t]+(?:(?:old|rusty|brass|iron)[ \t]+)?lock"
 _KEY_IN_LOCK = _after(rf"it[ \t]+{_LOCK_LOCATION}")
 _LOCK_POSITION = _after(_LOCK_LOCATION)
+_LOCK_ANGLE = _before(r"(?:use[sd]?|using)[ \t]+(?:one|a)[ \t]+(?:quarter|half|full|complete)")
+# In “the wheel gave one full turn to the winner”, the recipient
+# follows the unit. A direction or a mechanical purpose is independent.
+_AWARD_RECIPIENT = _after(
+    rf"(?:to|for)[ \t]+(?!{_TURN_DETERMINER}[ \t]+(?:left|right)\b)"
+    rf"(?:one[ \t]+of[ \t]+)?(?:him|her|me|you|us|them|each|everyone|anyone|both|(?-i:[A-Z][a-z]+)"
+    rf"|(?:{_TURN_DETERMINER}[ \t]+)?(?:[a-z-]+[ \t]+){{0,2}}"
+    r"(?:winners?|participants?|contestants?|teams?|opponents?|champions?|players?))"
+)
+_EXTRA_PLAY = re.compile(
+    rf"^[ \t]+to[ \t]+play{_OBJECT_BOUNDARY}|\b(?:replay|play[ \t]+(?:again|another|once[ \t]+more))\b",
+    re.I,
+)
 _LOCK_OPENED = _before(
     rf"(?:the|a)[ \t]+(?:door|lock|latch|bolt|key)[ \t]+(?:gave|yielded|clicked|released)"
     rf"[ \t]+on[ \t]+the[ \t]+{_ORDINAL_NUMBER}"
@@ -1735,6 +1754,8 @@ def _recent_instrument(text: str, start: int, after: str, *, indirect: bool = Fa
     if not tools:
         return False
     right = _sentence_sides("", after)[1]
+    if _PLAY_LEVEL.search(right):
+        return False
     for later in _LEVEL_INTERFACE.finditer(right):
         # Consecutive actions can refer to the same object in one sentence.
         if not indirect or later[0].lower() != "level" or not _tool_handling(
@@ -1747,7 +1768,7 @@ def _recent_instrument(text: str, start: int, after: str, *, indirect: bool = Fa
         context = recent[begin:] + " " + right
         if _VIRTUAL_SCENE.search(context) or _TABLETOP.search(context) or _has_interaction(context):
             return False
-        if _LEVEL_INTERFACE.search(recent, begin, last.start()):
+        if _LEVEL_INTERFACE.search(recent, begin, last.start()) or _PLAY_LEVEL.search(recent, last.end()):
             return False
     # The same instrument may be read and then moved. A different,
     # unqualified level or the controls for one ends the reference.
@@ -2139,7 +2160,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             after = route[0].replace("\n", " ") + after[route.end():]
         cost = _SPENT_TURN.search(before)
         if cost and _LOCK_POSITION.match(after) and not cost["wait"]:
-            return False
+            # A measured rotation is not a portion of a move. Keep the
+            # whole verb phrase so a button caption remains a command.
+            return bool(
+                cost["use"] and _LOCK_ANGLE.search(before)
+                and not command_at(cost.start()) and not _virtual_action(before, after)
+                and _physical_context(before, after)
+            )
         if cost and cost["passing"] and (
             route or _NAVIGATION.match(after)
             or (_ROUTE_POSITION.search(before) and (_ROUTE.search(before) or _ROUTE.search(after)))
@@ -2172,7 +2199,12 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             if movement := _MECHANICAL_TWIST.search(before):
                 return not command_at(movement.start()) and _physical_context(before, after)
             if twist := _MEASURED_TWIST.search(before):
-                return not command_at(twist.start()) and _physical_context(before, after) and not _virtual_action(before, after)
+                _, right = _sentence_sides(before, after)
+                return (
+                    not command_at(twist.start()) and _physical_context(before, after)
+                    and not _virtual_action(before, after)
+                    and not _AWARD_RECIPIENT.match(after) and not _EXTRA_PLAY.search(right)
+                )
             if _KEY_IN_LOCK.match(after):
                 # “On your turn it ...” begins another clause. A key in a
                 # lock needs an action, not just the pronoun and location.
