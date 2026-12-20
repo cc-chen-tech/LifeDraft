@@ -1099,6 +1099,8 @@ def test_prefetch_worker_persists_story_without_mutating_unselected_live_state(
     state = _state()
     event = _event()
     event.options[1].likely_choice = True
+    state.current_event_data = event.model_dump()
+    _persist_settlement(setup, 71, state)
     repository = DailyRecommendedPrefetchRepository(setup)
     task = repository.enqueue(
         game_id=71,
@@ -1246,6 +1248,8 @@ def test_prefetch_worker_rejects_story_for_wrong_date(db_engine, monkeypatch) ->
     state = _state()
     event = _event()
     event.options[1].likely_choice = True
+    state.current_event_data = event.model_dump()
+    _persist_settlement(setup, 711, state)
     task = DailyRecommendedPrefetchRepository(setup).enqueue(
         game_id=711,
         user_id=None,
@@ -1468,74 +1472,6 @@ def test_promoted_prefetch_enqueues_only_after_successful_save(
 
     with Session() as observer:
         assert observer.query(DailyWorldProjection).count() == expected_projection_rows
-
-
-def test_promoted_prefetch_stays_promoted_when_task_bookkeeping_commit_fails(
-    db_engine, monkeypatch
-) -> None:
-    """A post-save task failure must not report a second-generation retry path."""
-    from sqlalchemy.orm import Session, sessionmaker
-
-    from src.services.daily_recommended_prefetch import _promote_demanded_prefetch
-
-    SessionFactory = sessionmaker(bind=db_engine)
-    state, fingerprint = _settled_source()
-    with SessionFactory() as setup:
-        _persist_settlement(setup, 163, state)
-        setup.add(Game(game_id=163, initial_state={}))
-        task = DailyRecommendedPrefetchRepository(setup).enqueue(
-            game_id=163,
-            user_id=None,
-            event_id="day-0-event",
-            revision=1,
-            day_index=0,
-            option_index=1,
-            state_fingerprint=fingerprint,
-        )
-        task.demanded = True
-        task.status = "story_ready"
-        task.next_event_json = GameEvent(
-            event_id="day-1-event",
-            revision=1,
-            story_date="2026-08-14",
-            event_description="清晨，林默打开书店的门。",
-            options=[
-                EventOption(text="整理新书", effects={}),
-                EventOption(text="招呼邻居", effects={}),
-            ],
-        ).model_dump()
-        task_id = task.prefetch_id
-        setup.commit()
-
-    class CommitFailsSession(Session):
-        def commit(self) -> None:
-            raise RuntimeError("task bookkeeping commit failed")
-
-    failing_sessions = sessionmaker(bind=db_engine, class_=CommitFailsSession)
-    source_loop = SimpleNamespace(
-        language="zh",
-        player_state=state,
-        current_event=None,
-        _daily_mutation_lock=RLock(),
-    )
-    service = DailyWorldProjectionService(session_factory=SessionFactory)
-    monkeypatch.setattr("src.database.models.SessionLocal", failing_sessions)
-    monkeypatch.setattr("src.database.state_repository.SessionLocal", SessionFactory)
-    monkeypatch.setattr(
-        "src.services.daily_world_projection.get_daily_world_projection_service",
-        lambda: service,
-    )
-
-    assert (
-        _promote_demanded_prefetch(task_id=task_id, game_id=163, game_loop=source_loop)
-        is True
-    )
-    assert source_loop.current_event is not None
-    assert source_loop.current_event.event_id == "day-1-event"
-
-    with SessionFactory() as observer:
-        assert observer.get(DailyRecommendedPrefetch, task_id).status == "story_ready"
-        assert observer.query(DailyWorldProjection).count() == 1
 
 
 @pytest.fixture

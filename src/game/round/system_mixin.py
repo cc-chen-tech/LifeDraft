@@ -239,6 +239,7 @@ class RoundSystemMixin:
         revision: Optional[int] = None,
         persist_callback: Optional[Callable[[Any], bool]] = None,
         prefetched_event: Optional[Any] = None,
+        settlement_source: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Process round choice. Delegates to RoundChoiceProcessor."""
         if not hasattr(self, "_choice_processor"):
@@ -252,6 +253,7 @@ class RoundSystemMixin:
                 option_index=option_index,
                 persist_callback=persist_callback,
                 prefetched_event=prefetched_event,
+                settlement_source=settlement_source,
             )
         return self._choice_processor.make_round_choice(
             option_index=option_index,

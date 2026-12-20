@@ -12,6 +12,7 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import partial
 from threading import RLock
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
@@ -909,6 +910,30 @@ async def stream_round_event(
         await asyncio.sleep(0.1)
 
 
+def _daily_choice_snapshot(game_loop: Any, game_id: int, event: Any) -> tuple[int, Any]:
+    from src.database.models import GameState, SessionLocal
+    from src.game.round.daily_choice_processor import matches_daily_source
+    from src.game.state import PlayerState
+
+    with SessionLocal() as session:
+        latest = (
+            session.query(GameState.state_id, GameState.state_json)
+            .filter(GameState.game_id == game_id)
+            .order_by(GameState.state_id.desc())
+            .first()
+        )
+    if latest is None or not isinstance(latest.state_json, dict) or game_loop.game_id != game_id:
+        raise ValueError("stale_event_revision")
+    saved = latest.state_json
+    day = game_loop.player_state.timeline["day_index"]
+    if not matches_daily_source(saved, event, day):
+        # The other session may have already committed this exact choice.
+        # The processor returns its durable receipt or rejects a different index.
+        if not any(record.get("event_id") == event.event_id for record in saved.get("day_history") or []):
+            raise ValueError("stale_event_revision")
+    return int(latest.state_id), PlayerState.from_dict(saved)
+
+
 def _settle_daily_choice(
     game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
     option_index: int,
@@ -916,6 +941,7 @@ def _settle_daily_choice(
     """Use the same choice commit boundary for synchronous and SSE requests."""
     from config.feature_flags import get_feature
     from src.services.daily_recommended_prefetch import (
+        consume_ready_prefetch,
         finalize_choice_prefetch,
         resolve_choice_prefetch_for_game,
     )
@@ -923,10 +949,20 @@ def _settle_daily_choice(
     db = get_db()
     game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
     persisted = False
+    source_id = None
+    source = None
 
     def persist(candidate: Any) -> bool:
         nonlocal persisted
-        persisted = db.save_game_progress(game_id, candidate)
+        if source_id is None:
+            persisted = db.save_game_progress(game_id, candidate)
+        else:
+            guard = None
+            if resolution is not None and resolution.next_event is not None:
+                guard = partial(consume_ready_prefetch, resolution=resolution)
+            persisted = db.save_game_progress(
+                game_id, candidate, expected_state_id=source_id, snapshot_guard=guard,
+            )
         return persisted
 
     # Rewrites and late workers also use the loop's re-entrant settlement lock.
@@ -934,8 +970,10 @@ def _settle_daily_choice(
     with getattr(game_loop, "_daily_mutation_lock", None) or RLock():
         resolution = None
         event = getattr(game_loop, "current_event", None)
-        if (get_feature("daily_recommended_prefetch") and event is not None
-                and (event.event_id, event.revision) == (event_id, revision)):
+        settling = event is not None and (event.event_id, event.revision) == (event_id, revision)
+        if settling:
+            source_id, source = _daily_choice_snapshot(game_loop, game_id, event)
+        if settling and get_feature("daily_recommended_prefetch"):
             try:
                 resolution = resolve_choice_prefetch_for_game(
                     game_id=game_id, game_loop=game_loop, option_index=option_index,
@@ -945,9 +983,10 @@ def _settle_daily_choice(
         result: Dict[str, Any] = game_loop.make_round_choice(
             option_index=option_index, event_id=event_id, revision=revision,
             persist_callback=persist, prefetched_event=resolution.next_event if resolution else None,
+            settlement_source=source,
         )
         # A duplicate returns the historical result without calling persist.
-        if persisted and resolution is not None:
+        if persisted and resolution is not None and resolution.next_event is None:
             try:
                 finalize_choice_prefetch(resolution)
             except Exception:

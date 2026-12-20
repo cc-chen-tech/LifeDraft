@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, cast
 
+from sqlalchemy.orm import Session
+
 from src.ai.budgets import NarrativeKind, measure_narrative_length, resolve_scene_budget
 from src.ai.models import GameEvent
 from src.ai.professional_risk import find_unsafe_professional_claims
@@ -232,6 +234,30 @@ def resolve_choice_prefetch_for_game(
             language=getattr(game_loop, "language", "zh"),
             quality_level=getattr(game_loop, "quality_level", "expert"),
         )
+
+
+def consume_ready_prefetch(
+    db: Session, resolution: ChoicePrefetchResolution, *, demanded: bool = False,
+) -> bool:
+    """Consume exactly the validated candidate in the canonical write transaction."""
+    from src.database.models import DailyRecommendedPrefetch
+
+    if resolution.task_id is None or resolution.next_event is None:
+        return False
+    row = db.get(DailyRecommendedPrefetch, resolution.task_id, with_for_update=True)
+    if (
+        row is None or row.status not in {"story_ready", "ready"}
+        or (demanded and not row.demanded)
+        or (int(row.game_id), str(row.event_id), int(row.revision), str(row.state_fingerprint))
+        != (resolution.game_id, resolution.event_id, resolution.revision, resolution.fingerprint)
+    ):
+        return False
+    try:
+        if GameEvent.model_validate(row.next_event_json, strict=True) != resolution.next_event:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return DailyRecommendedPrefetchRepository(db).consume_task(resolution.task_id)
 
 
 def finalize_choice_prefetch(resolution: ChoicePrefetchResolution) -> None:
@@ -656,6 +682,27 @@ def _run_demanded_prefetch_worker(**kwargs: Any) -> None:
     _run_prefetch_task(_run_demanded_prefetch_worker_impl, **kwargs)
 
 
+def _worker_has_source(db: Session, task_id: int, game_id: int, event: GameEvent) -> bool:
+    from src.database.models import DailyRecommendedPrefetch, GameState
+    from src.game.round.daily_choice_processor import matches_daily_source
+
+    task = db.get(DailyRecommendedPrefetch, task_id)
+    if task is None or task.game_id != game_id:
+        return False
+    saved = (
+        db.query(GameState.state_json)
+        .filter(GameState.game_id == game_id)
+        .order_by(GameState.state_id.desc())
+        .limit(1).scalar()
+    )
+    if not isinstance(saved, dict):
+        return False
+    # The choice may have committed while this job was waiting for a worker.
+    if saved.get("current_event_data") is None:
+        return _matches_committed_source(task, saved.get("day_history"), saved.get("timeline"))
+    return matches_daily_source(saved, event, int(task.day_index))
+
+
 def _run_prefetch_worker_impl(
     *,
     task_id: int,
@@ -673,7 +720,11 @@ def _run_prefetch_worker_impl(
 
     claim_db = SessionLocal()
     try:
-        token = DailyRecommendedPrefetchRepository(claim_db).claim(task_id)
+        repository = DailyRecommendedPrefetchRepository(claim_db)
+        token = repository.claim(task_id)
+        if token and not _worker_has_source(claim_db, task_id, game_id, snapshot_event):
+            repository.invalidate_task(task_id, error_code="source_mismatch")
+            token = None
         claim_db.commit()
     except Exception as error:
         emit_diagnostic("prefetch_operation", phase="claim", outcome="failed", error=error)
@@ -1109,6 +1160,8 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
 
     from src.database.models import DailyRecommendedPrefetch, GameState, SessionLocal
     from src.database.singletons import get_game_db
+    from src.database.state_repository import StaleGameState
+    from src.game.state import PlayerState
     from src.services.daily_world_projection import enqueue_accepted_daily_world_projection
 
     db = SessionLocal()
@@ -1150,29 +1203,31 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
             ):
                 return False
             user_id = int(task.user_id) if task.user_id is not None else None
-            staged = state.model_copy(deep=True)
+            staged = PlayerState.from_dict(saved)
+            resolution = ChoicePrefetchResolution(
+                task_id, str(task.state_fingerprint), True, next_event, game_id,
+                str(task.event_id), int(task.revision),
+            )
+            # Release the read transaction before taking the write lock.
+            db.rollback()
             staged.current_event_data = next_event.model_dump()
-            if not get_game_db().save_game_progress(game_id, staged, expected_state_id=state_id):
+            if not get_game_db().save_game_progress(
+                game_id, staged, expected_state_id=state_id,
+                snapshot_guard=lambda session: consume_ready_prefetch(session, resolution, demanded=True),
+            ):
                 return False
             for field_name in type(state).model_fields:
                 setattr(state, field_name, getattr(staged, field_name))
             game_loop.current_event = next_event
             try:
-                DailyRecommendedPrefetchRepository(db).consume_task(task_id)
-                db.commit()
-            except Exception:
-                db.rollback()
-                logger.exception(
-                    "Promoted recommended prefetch bookkeeping failed after save: task=%s",
-                    task_id,
-                )
-            try:
                 enqueue_accepted_daily_world_projection(game_id, next_event, state)
             except Exception:
                 logger.exception("Failed to enqueue projection after prefetch save: task=%s", task_id)
-    except Exception:
+    except StaleGameState:
+        return False
+    except Exception as error:
         db.rollback()
-        logger.exception("Failed to promote demanded recommended prefetch")
+        logger.warning("Prefetch promotion failed task=%s error_type=%s", task_id, type(error).__name__)
         return False
     finally:
         db.close()

@@ -4,9 +4,10 @@ import logging
 import os
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from sqlalchemy import or_, text
+from sqlalchemy.orm import Session
 
 from src.database.models import (
     DailyWorldProjection,
@@ -29,6 +30,10 @@ if TYPE_CHECKING:
 from src.observability.diagnostics import emit_diagnostic
 
 logger = logging.getLogger(__name__)
+
+
+class StaleGameState(ValueError):
+    """Another transaction replaced the source or fenced the candidate."""
 
 
 class StateRepository:
@@ -95,6 +100,7 @@ class StateRepository:
         player_state: "PlayerState",
         *,
         expected_state_id: Optional[int] = None,
+        snapshot_guard: Optional[Callable[[Session], bool]] = None,
     ) -> bool:
         """
         保存游戏进度（更新最新状态）。
@@ -130,7 +136,7 @@ class StateRepository:
         try:
             game = None
             merge_projection = self._projection_merge_enabled(player_state)
-            if merge_projection or expected_state_id is not None:
+            if merge_projection or expected_state_id is not None or snapshot_guard is not None:
                 game = self._lock_game_for_projection_merge(db, game_id)
             if expected_state_id is not None:
                 # Check inside the write transaction so a detached worker
@@ -143,8 +149,9 @@ class StateRepository:
                     .scalar()
                 )
                 if game is None or latest_id != expected_state_id:
-                    db.rollback()
-                    return False
+                    raise StaleGameState("stale_event_revision")
+            if snapshot_guard is not None and (game is None or not snapshot_guard(db)):
+                raise StaleGameState("stale_event_prefetch")
             if merge_projection:
                 self._merge_authoritative_projection_state(
                     db, game_id, player_state, game
@@ -180,18 +187,18 @@ class StateRepository:
                     logger.info(
                         f"save_game_progress: pruned {pruned} old auto snapshots for game_id={game_id}"
                     )
-            except Exception:
-                logger.warning(
-                    f"save_game_progress: failed to prune old snapshots for game_id={game_id}",
-                    exc_info=True,
-                )
+            except Exception as error:
+                logger.warning("Prune failed game_id=%s error_type=%s", game_id, type(error).__name__)
 
             return True
+        except StaleGameState:
+            db.rollback()
+            raise
         except Exception as e:
             emit_diagnostic("game_state_persistence", phase="save", outcome="failed", error=e,
                             game_id=game_id, persisted=False, error_code="PERSISTENCE_FAILED")
             logger.error(
-                f"save_game_progress: Failed to save game_id={game_id}, error={e}"
+                "save_game_progress: failed game_id=%s error_type=%s", game_id, type(e).__name__
             )
             db.rollback()
             return False

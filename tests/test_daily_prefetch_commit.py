@@ -602,3 +602,169 @@ def test_second_loop_can_win_between_prefetch_read_and_write(game, projection_en
         row = db.get(DailyRecommendedPrefetch, task_id)
         assert row.status == "story_ready" and row.demanded
     assert requests == []
+
+
+def _settle(loop, index=0):
+    from src.api.routers.gameplay.sse_helpers import _settle_daily_choice
+
+    return _settle_daily_choice(loop, loop.game_id, event_id="source", revision=1, option_index=index)
+
+
+def test_late_promotion_preserves_durable_enrichment_on_same_branch(game):
+    loop, user_id, requests = game
+    task_id, token = _claim(loop, user_id)
+    _choose(loop)
+    newer = loop.player_state.model_copy(deep=True)
+    newer.established_facts.append({"fact": "守卫沿城楼巡逻。"})
+    newer.day_history[-1]["postprocessing_status"] = "complete"
+    assert get_game_db().save_game_progress(loop.game_id, newer)
+    assert _ready(task_id, token, _next_event())
+    assert _promote_demanded_prefetch(task_id=task_id, game_id=loop.game_id, game_loop=loop)
+    saved = get_game_db().load_saved_game(loop.game_id, user_id)
+    assert saved["current_event_data"]["event_id"] == "next"
+    assert saved["established_facts"] == loop.player_state.established_facts == newer.established_facts
+    assert saved["day_history"][-1]["postprocessing_status"] == "complete"
+    assert not requests
+
+
+@contextmanager
+def _before_snapshot(change):
+    engine = SessionLocal.kw["bind"]
+    changes = []
+
+    def interleave(conn, cursor, statement, parameters, context, executemany):
+        if not changes and statement.startswith(("UPDATE games ", "INSERT INTO game_states ")):
+            changes.append(None)
+            changes[0] = change()
+
+    event.listen(engine, "before_cursor_execute", interleave)
+    try:
+        yield
+    finally:
+        event.remove(engine, "before_cursor_execute", interleave)
+    assert changes == [True]
+
+
+@pytest.mark.parametrize("timing", ["before_read", "before_commit", "same_version"])
+def test_detached_choice_refuses_a_newer_saved_source(game, timing):
+    loop, user_id, requests = game
+    task_id, token = _claim(loop, user_id)
+    assert _ready(task_id, token, _next_event())
+    newer = loop.player_state.model_copy(deep=True)
+    newer.current_event_data.update(event_description=REVISED, revision=1 if timing == "same_version" else 2)
+    db = get_game_db()
+
+    def replace():
+        return db.save_game_progress(loop.game_id, newer)
+
+    if timing == "before_commit":
+        with _before_snapshot(replace), pytest.raises(ValueError, match="stale_event"):
+            _settle(loop)
+    else:
+        assert replace()
+        with pytest.raises(ValueError, match="stale_event"):
+            _settle(loop)
+    saved = db.load_saved_game(loop.game_id, user_id)
+    assert saved["current_event_data"] == newer.current_event_data
+    assert saved["day_history"] == [] and loop.current_event.event_id == "source"
+    assert not requests
+
+
+@pytest.mark.parametrize("late", [True, False])
+@pytest.mark.parametrize("change", ["invalidate", "payload"])
+def test_changed_task_cannot_enter_the_choice_or_promotion_transaction(game, late, change):
+    loop, user_id, requests = game
+    task_id, token = _claim(loop, user_id)
+    if late:
+        _choose(loop)
+    assert _ready(task_id, token, _next_event())
+
+    def replace():
+        with SessionLocal.begin() as db:
+            if change == "invalidate":
+                return DailyRecommendedPrefetchRepository(db).invalidate_task(task_id)
+            db.get(DailyRecommendedPrefetch, task_id).next_event_json = _next_event("另一版正文。")
+            return True
+
+    with _before_snapshot(replace):
+        if late:
+            assert not _promote_demanded_prefetch(task_id=task_id, game_id=loop.game_id, game_loop=loop)
+        else:
+            with pytest.raises(ValueError, match="stale_event"):
+                _settle(loop)
+    saved = get_game_db().load_saved_game(loop.game_id, user_id)
+    assert len(saved["day_history"]) == int(late)
+    assert saved["current_event_data"] == loop.player_state.current_event_data
+    assert saved["current_event_data"] is None if late else loop.current_event.event_id == "source"
+    assert not requests
+
+
+def test_claimed_worker_skips_superseded_story_before_first_request(game):
+    loop, user_id, requests = game
+    callbacks = []
+    task_id = ensure_daily_recommended_prefetch(
+        game_id=loop.game_id, game_loop=loop, user_id=user_id, submitter=callbacks.append,
+    )
+    assert task_id and len(callbacks) == 1
+    newer = loop.player_state.model_copy(deep=True)
+    newer.current_event_data.update(event_description=REVISED, revision=2)
+    assert get_game_db().save_game_progress(loop.game_id, newer)
+    callbacks[0]()
+    assert not requests
+    with SessionLocal() as db:
+        assert db.get(DailyRecommendedPrefetch, task_id).status == "invalidated"
+
+
+def test_refused_save_cannot_log_sql_parameters(game, caplog):
+    loop, _, requests = game
+    loop.player_state.characters = [{"name": "SecretChapterCharacter"}]
+    with _refuse_saves():
+        assert not get_game_db().save_game_progress(loop.game_id, loop.player_state)
+    assert "SecretChapterCharacter" not in caplog.text
+    assert "parameters:" not in caplog.text
+    assert not requests
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_cannot_publish_without_consuming_the_exact_task(game, late):
+    loop, user_id, requests = game
+    task_id, token = _claim(loop, user_id)
+    if late:
+        _choose(loop)
+    assert _ready(task_id, token, _next_event())
+    with SessionLocal.begin() as db:
+        db.connection().exec_driver_sql(f"""
+            CREATE TRIGGER refuse_consumption BEFORE UPDATE ON {DailyRecommendedPrefetch.__tablename__}
+            WHEN NEW.status = 'consumed'
+            BEGIN SELECT RAISE(ABORT, 'controlled SQLite refusal'); END;
+        """)
+    if late:
+        assert not _promote_demanded_prefetch(task_id=task_id, game_id=loop.game_id, game_loop=loop)
+    else:
+        with pytest.raises(RuntimeError, match="daily_choice_persistence_failed"):
+            _settle(loop)
+    saved = get_game_db().load_saved_game(loop.game_id, user_id)
+    assert saved["current_event_data"] == loop.player_state.current_event_data
+    assert len(saved["day_history"]) == int(late)
+    with SessionLocal() as db:
+        row = db.get(DailyRecommendedPrefetch, task_id)
+        assert row.status == "story_ready" and row.demanded is late
+    assert not requests
+
+
+def test_detached_duplicate_returns_durable_receipt_before_any_new_effect(game):
+    loop, user_id, requests = game
+    other = GameLoop(language="zh", ai_generator=loop.ai_generator)
+    db = get_game_db()
+    other.load_game(db.load_saved_game(loop.game_id, user_id))
+    try:
+        receipt = _choose(other)
+        assert _settle(loop) == receipt
+        with pytest.raises(ValueError, match="event_already_settled"):
+            _settle(loop, index=1)
+        saved = db.load_saved_game(loop.game_id, user_id)
+        assert len(saved["day_history"]) == 1 and saved["mood"] == other.player_state.mood
+        assert not requests
+    finally:
+        other._daily_postprocessor.shutdown(wait=True)
+        other.shutdown()
