@@ -1440,3 +1440,28 @@ def test_ordinary_measurements_and_turns_stream_the_first_draft(scene):
         )
     assert len(requests) == 1
     assert chunks == [result] == [draft]
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She still hadn't found the nerve to turn it in a lock.",
+        "Then a groan, a shriek of old metal, and the wheel gave—one full turn.",
+        "She set the level on the rail, crouched, and watched the bubble shiver. He looked at her level, then at her.",
+        "She looked at her notebook, at the shivering bubble of the level, at the green dome overhead.",
+        "\"Who left the level in the shed?\" \"The level was my father’s.\" She lifted the level, sighted along the worn frame, and laid it flat. A bubble drifted. She was carrying the level toward the workshop.",
+    ],
+)
+@pytest.mark.parametrize("add_command", [False, True])
+def test_physical_story_fragments_reach_options_on_first_prose_request(scene, add_command):
+    story = scene + " Mara inspected the wooden door." * 110
+    replies = [(story + " End your turn.", "stop")] if add_command else []
+    replies.extend([(story, "stop"), (json.dumps(_OPTIONS), "stop")])
+    chunks = []
+    with provider(*replies) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert chunks == [event.event_description] == [story]
+    assert len(requests) == (3 if add_command else 2)
+    prompt = requests[-1][0]["messages"][-1]["content"]
+    assert story in prompt and "End your turn." not in prompt
+    assert event.delivery_notice is None and len(event.options) == 3
