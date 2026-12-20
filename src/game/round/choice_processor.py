@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from config.settings import settings
 from src.ai.budgets import resolve_information_budget
 from src.ai.models import GameEvent
-from src.observability.story_delivery import bind_joined_usage, observe_story_delivery
 from src.ai.summary_generator import compact_display_summary
 from src.game.narrative_manager import NarrativeManager
 from src.game.continuity_ledger import ContinuityLedger
@@ -75,7 +74,6 @@ class RoundChoiceProcessor:
     def current_event(self) -> Optional[GameEvent]:
         return self._get_current_event()
 
-    @observe_story_delivery("choice")
     def make_round_choice(
         self,
         option_index: int,
@@ -156,7 +154,6 @@ class RoundChoiceProcessor:
             finalize_week_callback=finalize_week_callback,
         )
 
-    @observe_story_delivery("custom")
     def make_custom_choice(
         self,
         custom_text: str,
@@ -272,24 +269,22 @@ class RoundChoiceProcessor:
         character_habits = player_state.character_habits
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            # Both futures end before this choice returns. Charge their calls
-            # to this delivery without attaching unrelated background tasks.
-            combined_future = executor.submit(bind_joined_usage(
+            combined_future = executor.submit(
                 self.story_service.compress_and_extract,
                 full_story,
                 choice_text,
                 pending_storylines,
                 established_facts,
                 character_habits,
-            ))
-            analyzer_future = executor.submit(bind_joined_usage(
+            )
+            analyzer_future = executor.submit(
                 WorldModelUpdater.run_story_analyzer,
                 player_state,
                 full_story,
                 choice_text,
                 self.ai_generator.ai_client,
                 self.language,
-            ))
+            )
             try:
                 compression_result = combined_future.result()
             except Exception as exc:

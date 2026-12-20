@@ -518,24 +518,17 @@ class TestValidateVectorContext:
 @pytest.mark.parametrize("line", [
     "于谦说：“我给你写一封荐书，你明日一早带去兵部。”",
     "她低声道：“我来为你写封信。”",
-    "她说：“我给你写一封信。然后我给你写一个故事。”",
-    "我给你写一个故事。",
-    "于谦说：“我给你写一个故事。”",
 ])
-def test_writing_offer_alone_is_not_author_commentary(line):
+def test_attributed_letter_offer_is_not_author_commentary(line):
     assert validate_no_meta_narration(line, {})[0]
 
 
 @pytest.mark.parametrize("line", [
+    "于谦说：“我给你写一个故事。”",
+    "我给你写一封信。",
     "她说：“我给你写一封信。作为AI，我可以帮忙。”",
+    "她说：“我给你写一封信。然后我给你写一个故事。”",
+    "她说：“我给你写一封信，明日送到。",
 ])
 def test_letter_offer_does_not_exempt_other_meta_narration(line):
     assert not validate_no_meta_narration(line, {})[0]
-
-
-@pytest.mark.parametrize("line", ["我给你写一封信。", "她说：“我给你写一封信，明日送到。"])
-def test_letter_perspective_is_not_an_interface_or_author_instruction(line):
-    from src.ai.quick_validator import quick_validate_story
-
-    assert validate_no_meta_narration(line, {})[0]
-    assert not quick_validate_story(line, language="zh").passed

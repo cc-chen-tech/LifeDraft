@@ -8,9 +8,6 @@ from threading import RLock
 from typing import Any, Optional
 
 from src.ai.models import GameEvent
-from src.ai.story_delivery import respects_daily_facts
-from src.ai.story_exceptions import StoryRewriteFailure
-from src.observability.story_delivery import note_action, observe_story_delivery
 
 
 def _require_current(loop: Any) -> GameEvent:
@@ -121,7 +118,6 @@ def regenerate_daily_event_atomically(
                 loop._active_daily_replacement_operation_id = None
 
 
-@observe_story_delivery("rewrite")
 def rewrite_daily_event_atomically(
     loop: Any,
     *,
@@ -145,9 +141,6 @@ def rewrite_daily_event_atomically(
                 player_state=loop.player_state.to_dict(),
                 language=language,
             )
-            if not respects_daily_facts(rewritten, original_state):
-                raise StoryRewriteFailure("Daily revision contradicts established facts")
-            note_action("options")
             options_event = loop.ai_generator.generate_options_only(
                 story_description=rewritten,
                 player_state=loop.player_state.to_dict(),

@@ -2,9 +2,7 @@
 
 import pytest
 
-from src.ai.quick_validator import quick_validate_story
-
-from tests.compare_story_signals import advisory_words, assert_disposition, check_prior_count, control_words, signal_words
+from src.ai.quick_validator import QuickValidator, quick_validate_story
 
 pytestmark = pytest.mark.unit
 
@@ -68,12 +66,13 @@ pytestmark = pytest.mark.unit
     ],
 )
 def test_ordinary_expressions_do_not_hide_an_adjacent_command(sentence):
+    validator = QuickValidator()
     assert quick_validate_story(sentence, language="en").passed
     for command in ("End your turn.", "Click Save.", "Open the system menu."):
-        expected = control_words(command)
+        expected = validator._check_forbidden_words(command, "en")
         assert len(expected) == 1
-        assert control_words(f"{sentence} {command}") == expected
-        assert control_words(f"{command} {sentence}") == expected
+        assert validator._check_forbidden_words(f"{sentence} {command}", "en") == expected
+        assert validator._check_forbidden_words(f"{command} {sentence}", "en") == expected
 
 
 @pytest.mark.parametrize(
@@ -116,7 +115,7 @@ def test_ordinary_expressions_do_not_hide_an_adjacent_command(sentence):
     ],
 )
 def test_nearby_real_objects_cannot_license_game_text(text):
-    assert len(signal_words(text)) >= 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize("prefix", ["Click ", "Select the button marked ", "Tap the icon labeled “"])
@@ -146,7 +145,7 @@ def test_nearby_real_objects_cannot_license_game_text(text):
 )
 def test_explicit_ui_labels_win_over_the_same_expression(prefix, label):
     text = prefix + label + ("”" if "“" in prefix else "") + "."
-    assert len(signal_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -183,7 +182,7 @@ def test_independently_identified_idioms_can_be_used_in_prose(sentence):
     ],
 )
 def test_modifier_or_use_verb_in_a_label_does_not_hide_a_command(prefix, label):
-    assert signal_words(prefix + label + ".")
+    assert QuickValidator()._check_forbidden_words(prefix + label + ".", "en")
 
 
 @pytest.mark.parametrize(
@@ -200,7 +199,7 @@ def test_modifier_or_use_verb_in_a_label_does_not_hide_a_command(prefix, label):
     ],
 )
 def test_use_can_still_govern_a_game_turn(text):
-    assert advisory_words(text)
+    assert QuickValidator()._check_forbidden_words(text, "en")
 
 
 @pytest.mark.parametrize("prefix", ["Click ", "Select ", "Tap the button marked ", "Press Next "])
@@ -225,7 +224,7 @@ def test_use_can_still_govern_a_game_turn(text):
     ],
 )
 def test_unquoted_control_includes_the_action_before_a_physical_object(prefix, label):
-    assert len(signal_words(prefix + label + ".")) == 1
+    assert len(QuickValidator()._check_forbidden_words(prefix + label + ".", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -262,7 +261,7 @@ def test_explicit_bend_and_independent_tabletop_action(place, text):
     scene = text.format(place=place)
     assert quick_validate_story(scene, language="en").passed
     for control in ("End the turn.", "Click At the First Turn of the Stairs."):
-        assert len(control_words(scene + " " + control)) == 1
+        assert len(QuickValidator()._check_forbidden_words(scene + " " + control, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -278,7 +277,7 @@ def test_explicit_bend_and_independent_tabletop_action(place, text):
     ],
 )
 def test_bends_cannot_negate_turn_costs_controls_or_gameplay(text):
-    assert signal_words(text)
+    assert QuickValidator()._check_forbidden_words(text, "en")
 
 
 @pytest.mark.parametrize("prefix", ["Click ", "Select ", "Tap the button marked ", "Press Next "])
@@ -300,7 +299,7 @@ def test_bends_cannot_negate_turn_costs_controls_or_gameplay(text):
     ],
 )
 def test_a_route_label_includes_its_location_and_action(prefix, label):
-    assert len(signal_words(prefix + label + ".")) == 1
+    assert len(QuickValidator()._check_forbidden_words(prefix + label + ".", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -368,7 +367,7 @@ def test_physical_actions_can_appear_beside_a_gesture_or_a_new_clause(text):
     ],
 )
 def test_a_device_in_the_next_clause_cannot_turn_a_move_into_a_switch(text):
-    assert len(signal_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 def test_switching_off_a_radio_does_not_exempt_narration_from_perspective_checks():
@@ -402,8 +401,9 @@ def test_switching_off_a_radio_does_not_exempt_narration_from_perspective_checks
     ],
 )
 def test_a_board_game_in_the_scene_is_independent_of_the_route(text):
+    validator = QuickValidator()
     assert quick_validate_story(text, language="en").passed
-    assert len(advisory_words(text + " On your turn, move a pawn.")) >= 1
+    assert len(validator._check_forbidden_words(text + " On your turn, move a pawn.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -426,7 +426,7 @@ def test_a_board_game_in_the_scene_is_independent_of_the_route(text):
     ],
 )
 def test_only_a_board_action_linked_to_this_turn_counts_as_play(text):
-    assert len(signal_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -453,8 +453,9 @@ def test_only_a_board_action_linked_to_this_turn_counts_as_play(text):
     ],
 )
 def test_a_physical_gesture_can_govern_a_bare_verb(text):
+    validator = QuickValidator()
     assert quick_validate_story(text, language="en").passed
-    assert len(control_words(text + " Tap Lower the Water Level.")) == 1
+    assert len(validator._check_forbidden_words(text + " Tap Lower the Water Level.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -484,7 +485,7 @@ def test_a_physical_gesture_can_govern_a_bare_verb(text):
     ],
 )
 def test_verb_phrases_are_still_part_of_a_control(prefix, action):
-    assert len(signal_words(prefix + action + ".")) == 1
+    assert len(QuickValidator()._check_forbidden_words(prefix + action + ".", "en")) == 1
 
 
 @pytest.mark.parametrize("mechanism", ["the dial", "the knob", "the brass key", "the wheel"])
@@ -494,8 +495,9 @@ def test_physical_rotation_can_be_located_on_a_device(mechanism, amount, device)
     action = f"give {mechanism} {amount} turn on the {device}"
     text = f"She gave {mechanism} {amount} turn on the {device}."
     assert quick_validate_story(text, language="en").passed
-    assert len(advisory_words(f"Click {action}.")) == 1
-    assert len(advisory_words(text + " Spend one turn on the radio.")) >= 1
+    validator = QuickValidator()
+    assert len(validator._check_forbidden_words(f"Click {action}.", "en")) == 1
+    assert len(validator._check_forbidden_words(text + " Spend one turn on the radio.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -510,7 +512,7 @@ def test_physical_rotation_can_be_located_on_a_device(mechanism, amount, device)
     ],
 )
 def test_a_nearby_device_does_not_override_a_cost_or_action(text):
-    assert len(signal_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -534,8 +536,9 @@ def test_a_nearby_device_does_not_override_a_cost_or_action(text):
     ],
 )
 def test_an_adjective_in_a_control_does_not_hide_an_ordinary_noun(label):
+    validator = QuickValidator()
     for start in ("Click", "Select", "Tap the button marked", "Press Next", "Choose", "Click Inspect"):
-        assert len(signal_words(f"{start} {label}.")) == 1, start
+        assert len(validator._check_forbidden_words(f"{start} {label}.", "en")) == 1, start
 
 
 @pytest.mark.parametrize(
@@ -556,8 +559,9 @@ def test_an_adjective_in_a_control_does_not_hide_an_ordinary_noun(label):
     ],
 )
 def test_adjectives_and_physical_gestures_can_describe_ordinary_nouns(sentence):
+    validator = QuickValidator()
     assert quick_validate_story(sentence, language="en").passed
-    assert len(advisory_words(sentence + " Click the Old System of Gears.")) >= 1
+    assert len(validator._check_forbidden_words(sentence + " Click the Old System of Gears.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -568,11 +572,12 @@ def test_adjectives_and_physical_gestures_can_describe_ordinary_nouns(sentence):
     ],
 )
 def test_the_operator_of_a_device_can_be_an_object_pronoun(governor):
+    validator = QuickValidator()
     for pronoun in ("him", "her", "them"):
         for action in ("turn off the light", "turn on the radio", "turn the radio down"):
             sentence = f"He {governor} {pronoun} {action}."
-            assert not control_words(sentence), sentence
-            assert len(control_words("Click " + sentence)) == 1, sentence
+            assert not validator._check_forbidden_words(sentence, "en"), sentence
+            assert len(validator._check_forbidden_words("Click " + sentence, "en")) == 1, sentence
 
 
 @pytest.mark.parametrize(
@@ -587,7 +592,7 @@ def test_the_operator_of_a_device_can_be_an_object_pronoun(governor):
     ],
 )
 def test_device_operator_cues_do_not_suppress_independent_game_turns(sentence):
-    assert len(advisory_words(sentence)) == 1
+    assert len(QuickValidator()._check_forbidden_words(sentence, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -598,13 +603,14 @@ def test_device_operator_cues_do_not_suppress_independent_game_turns(sentence):
     ["the first turn of the road", "the second turn of the stairs", "the south turn of the path"],
 )
 def test_a_sound_near_a_named_bend_is_not_a_click_instruction(location, bend):
+    validator = QuickValidator()
     phrase = f"{location} {bend}."
     for prefix in ("She heard a click", "She heard a tap", "He felt a firm push", "There was a soft click"):
         text = f"{prefix} {phrase}"
         assert quick_validate_story(text, language="en").passed, text
-        assert len(advisory_words(text + " Click " + phrase)) >= 1
+        assert len(validator._check_forbidden_words(text + " Click " + phrase, "en")) == 1
     for prompt in ("Click", "Tap", "The sign read Click", "Press the button marked", "On the panel click"):
-        assert len(signal_words(f"{prompt} {phrase}")) == 1, prompt
+        assert len(validator._check_forbidden_words(f"{prompt} {phrase}", "en")) == 1, prompt
 
 
 @pytest.mark.parametrize(
@@ -618,8 +624,9 @@ def test_a_sound_near_a_named_bend_is_not_a_click_instruction(location, bend):
     ],
 )
 def test_a_sound_can_mark_a_bend_identified_by_a_nearby_route(scene):
-    assert not control_words(scene)
-    assert len(advisory_words(scene + " She spent the first turn.")) >= 1
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(scene, "en")
+    assert len(validator._check_forbidden_words(scene + " She spent the first turn.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -636,7 +643,7 @@ def test_a_sound_can_mark_a_bend_identified_by_a_nearby_route(scene):
     ],
 )
 def test_route_sounds_do_not_exempt_actual_prompts_or_moves(scene):
-    assert len(signal_words(scene)) == 1
+    assert len(QuickValidator()._check_forbidden_words(scene, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -660,9 +667,10 @@ def test_route_sounds_do_not_exempt_actual_prompts_or_moves(scene):
 )
 def test_a_transitive_gesture_with_a_physical_actor_is_not_an_instruction(actor, action):
     sentence = f"{actor} {action}."
-    assert not control_words(sentence), sentence
-    assert len(advisory_words(sentence + " Push the heavy load.")) >= 1
-    assert len(signal_words("Click " + sentence)) == 1
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(sentence, "en"), sentence
+    assert len(validator._check_forbidden_words(sentence + " Push the heavy load.", "en")) == 1
+    assert len(validator._check_forbidden_words("Click " + sentence, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -685,7 +693,7 @@ def test_a_transitive_gesture_with_a_physical_actor_is_not_an_instruction(actor,
 )
 def test_a_visible_control_or_reported_instruction_still_takes_priority(scene):
     expected = 2 if "option" in scene else 1
-    check_prior_count(scene, expected)
+    assert len(QuickValidator()._check_forbidden_words(scene, "en")) == expected
 
 
 @pytest.mark.parametrize(
@@ -697,12 +705,13 @@ def test_a_visible_control_or_reported_instruction_still_takes_priority(scene):
     ["the children", "the guards", "the two young mechanics", "her brother", "a stranger", "them", "Mira"],
 )
 def test_a_device_label_can_include_an_operator_noun_phrase(verb, operator):
+    validator = QuickValidator()
     for action in ("turn on the pump", "turn the radio down", "turn the lights off"):
         phrase = f"{verb} {operator} {action}."
-        assert not control_words(phrase), phrase
+        assert not validator._check_forbidden_words(phrase, "en"), phrase
         for command in ("Click", "Press Next", "Select the button marked", "The sign read Tap"):
             label = f"{command} {phrase}"
-            assert len(signal_words(label)) == 1, label
+            assert len(validator._check_forbidden_words(label, "en")) == 1, label
 
 
 @pytest.mark.parametrize(
@@ -718,7 +727,7 @@ def test_a_device_label_can_include_an_operator_noun_phrase(verb, operator):
     ],
 )
 def test_an_earlier_verb_does_not_override_a_possessive_turn_or_another_command(sentence):
-    assert len(signal_words(sentence)) == 1
+    assert len(QuickValidator()._check_forbidden_words(sentence, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -726,10 +735,11 @@ def test_an_earlier_verb_does_not_override_a_possessive_turn_or_another_command(
     ["the first guard", "the new mechanic", "the children", "the tall man", "her brother", "him"],
 )
 def test_the_operator_can_be_the_object_of_a_request(operator):
+    validator = QuickValidator()
     for verb in ("Ask", "Tell", "She asked", "He told", "They will remind"):
         action = f"{verb} {operator} to turn on the lights."
-        assert not control_words(action), action
-        assert len(advisory_words("Click " + action)) == 1, action
+        assert not validator._check_forbidden_words(action, "en"), action
+        assert len(validator._check_forbidden_words("Click " + action, "en")) == 1, action
 
 
 @pytest.mark.parametrize(
@@ -746,7 +756,7 @@ def test_the_operator_can_be_the_object_of_a_request(operator):
     ],
 )
 def test_an_operator_is_not_a_turn_modifier_or_an_instruction(text):
-    assert len(advisory_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -760,8 +770,9 @@ def test_an_operator_is_not_a_turn_modifier_or_an_instruction(text):
     ],
 )
 def test_a_motion_can_introduce_a_physical_gesture(text):
-    assert not control_words(text)
-    assert len(control_words(text + " Click Move the Heavy Load.")) == 1
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    assert len(validator._check_forbidden_words(text + " Click Move the Heavy Load.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -784,9 +795,10 @@ def test_a_motion_can_introduce_a_physical_gesture(text):
     ],
 )
 def test_a_physical_infinitive_depends_on_its_clause(lead, action):
+    validator = QuickValidator()
     text = f"{lead} {action}."
-    assert not control_words(text), text
-    assert len(advisory_words(text + f" Click {action}.")) >= 1
+    assert not validator._check_forbidden_words(text, "en"), text
+    assert len(validator._check_forbidden_words(text + f" Click {action}.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -802,7 +814,7 @@ def test_a_physical_infinitive_depends_on_its_clause(lead, action):
 def test_an_infinitive_inside_an_explicit_instruction_stays_in_the_label(prefix):
     for action in ("push the unusually heavy load", "touch the old record player", "tap the cooling system"):
         text = f"{prefix} {action}."
-        assert len(signal_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -819,22 +831,23 @@ def test_an_infinitive_inside_an_explicit_instruction_stays_in_the_label(prefix)
     ],
 )
 def test_the_physical_object_still_needs_its_own_evidence_after_an_infinitive(text):
-    assert len(control_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
     "control", ["keyboard", "mouse", "pointer", "cursor", "trackpad", "controller", "touchscreen"]
 )
 def test_an_input_device_or_a_label_clause_is_not_a_physical_infinitive(control):
+    validator = QuickValidator()
     for action in ("Press the Heavy Load", "Tap the Old Heating System", "Touch You can load the cart"):
-        assert len(advisory_words(f"Use the {control} to {action}.")) == 1
+        assert len(validator._check_forbidden_words(f"Use the {control} to {action}.", "en")) == 1
 
 
 @pytest.mark.parametrize(
     "clause", ["You can load the cart", "Can we load the cart", "Keep the Camera Level", "Check the Power System"]
 )
 def test_an_infinitive_does_not_make_a_complete_label_a_physical_object(clause):
-    assert len(advisory_words(f"He was asked to tap {clause}.")) == 1
+    assert len(QuickValidator()._check_forbidden_words(f"He was asked to tap {clause}.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -852,14 +865,15 @@ def test_an_infinitive_does_not_make_a_complete_label_a_physical_object(clause):
     ],
 )
 def test_subjects_and_auxiliaries_can_govern_transitive_gestures(lead):
+    validator = QuickValidator()
     for action in (
         "touch the old record player", "push the unusually heavy load", "press the spirit level against the wall",
         "tap the old heating system", "push the heavy load", "touch the system of gears",
     ):
         text = f"{lead} {action}."
-        assert not control_words(text), text
+        assert not validator._check_forbidden_words(text, "en"), text
         for prompt in ("Click", "Press the button marked", "Tap Next"):
-            assert len(signal_words(f"{prompt} {text}")) == 1, text
+            assert len(validator._check_forbidden_words(f"{prompt} {text}", "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -867,7 +881,7 @@ def test_subjects_and_auxiliaries_can_govern_transitive_gestures(lead):
 )
 def test_an_auxiliary_or_adverb_alone_does_not_prove_there_is_an_actor(lead):
     for action in ("touch the old record player", "push the heavy load", "press the spirit level"):
-        assert len(advisory_words(lead + action + ".")) == 1
+        assert len(QuickValidator()._check_forbidden_words(lead + action + ".", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -883,7 +897,7 @@ def test_an_auxiliary_or_adverb_alone_does_not_prove_there_is_an_actor(lead):
     ],
 )
 def test_an_actor_does_not_excuse_a_control_or_an_independent_command(text):
-    assert len(control_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -895,7 +909,7 @@ def test_an_actor_does_not_excuse_a_control_or_an_independent_command(text):
     ],
 )
 def test_visible_instructions_keep_their_auxiliary(lead):
-    assert len(advisory_words(f"{lead} touch the old record player.")) == 1
+    assert len(QuickValidator()._check_forbidden_words(f"{lead} touch the old record player.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -906,9 +920,10 @@ def test_visible_instructions_keep_their_auxiliary(lead):
     ],
 )
 def test_a_plural_subject_can_govern_a_gesture_without_an_auxiliary(lead):
+    validator = QuickValidator()
     text = f"{lead} push the heavy load."
-    assert not control_words(text), text
-    assert len(control_words("Click " + text)) == 1
+    assert not validator._check_forbidden_words(text, "en"), text
+    assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -924,8 +939,9 @@ def test_a_plural_subject_can_govern_a_gesture_without_an_auxiliary(lead):
     ],
 )
 def test_coordinated_physical_actions_can_share_an_actor(text):
-    assert not control_words(text)
-    assert signal_words("Click " + text)
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    assert validator._check_forbidden_words("Click " + text, "en")
 
 
 @pytest.mark.parametrize(
@@ -939,7 +955,7 @@ def test_coordinated_physical_actions_can_share_an_actor(text):
     ],
 )
 def test_coordination_must_not_drop_an_explicit_instruction(text):
-    assert len(signal_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -950,11 +966,12 @@ def test_coordination_must_not_drop_an_explicit_instruction(text):
     ],
 )
 def test_gesture_subjects_are_recognized_inside_a_sentence(subject):
+    validator = QuickValidator()
     for action in ("would never touch the old record player", "did not push the unusually heavy load"):
         clause = f"{subject} {action}."
-        assert not control_words("She knew " + clause), clause
-        assert not control_words("She knew " + clause.capitalize()), clause
-        assert len(signal_words("Click " + clause)) == 1
+        assert not validator._check_forbidden_words("She knew " + clause, "en"), clause
+        assert not validator._check_forbidden_words("She knew " + clause.capitalize(), "en"), clause
+        assert len(validator._check_forbidden_words("Click " + clause, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -973,8 +990,9 @@ def test_gesture_subjects_are_recognized_inside_a_sentence(subject):
     ],
 )
 def test_second_person_physical_actions_in_dialogue_and_reported_speech(text):
-    assert not control_words(text)
-    assert len(control_words(text + " End your turn.")) == 1
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(text, "en")
+    assert len(validator._check_forbidden_words(text + " End your turn.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -987,7 +1005,7 @@ def test_second_person_physical_actions_in_dialogue_and_reported_speech(text):
 )
 def test_you_cannot_hide_a_label_or_screen_prompt(prefix):
     text = f"{prefix} touch the old record player."
-    assert len(signal_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1003,11 +1021,12 @@ def test_you_cannot_hide_a_label_or_screen_prompt(prefix):
     ],
 )
 def test_a_quantified_subject_does_not_make_physical_actions_into_commands(lead):
+    validator = QuickValidator()
     for action in ("touch the old record player", "push the unusually heavy load", "tap the alarm system"):
         text = f"{lead} {action}."
-        assert not control_words(text), text
+        assert not validator._check_forbidden_words(text, "en"), text
         for command in ("Click", "Select the icon labeled", "The screen said Tap"):
-            assert len(signal_words(f"{command} {text}")) == 1, text
+            assert len(validator._check_forbidden_words(f"{command} {text}", "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1024,7 +1043,7 @@ def test_a_quantified_subject_does_not_make_physical_actions_into_commands(lead)
 )
 def test_an_order_keeps_its_own_context_even_next_to_a_physical_object(order):
     text = f"{order} the unusually heavy load."
-    assert len(advisory_words(text)) == 1, text
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1040,7 +1059,7 @@ def test_an_order_keeps_its_own_context_even_next_to_a_physical_object(order):
     ],
 )
 def test_a_quantifier_never_overrides_controls_or_turns(text):
-    assert len(signal_words(text)) >= 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1053,7 +1072,7 @@ def test_a_quantifier_never_overrides_controls_or_turns(text):
 )
 def test_explicit_interface_locations_and_lists_introduce_instructions(lead):
     text = f"{lead} Push the heavy load."
-    assert len(advisory_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1069,10 +1088,11 @@ def test_explicit_interface_locations_and_lists_introduce_instructions(lead):
     ],
 )
 def test_parenthetical_breaks_do_not_make_an_action_imperative(lead):
+    validator = QuickValidator()
     for action in ("touch the old record player", "push the heavy load", "tap the old alarm system"):
         text = f"{lead} {action}."
-        assert not control_words(text), text
-        assert len(signal_words("Click " + text)) == 1
+        assert not validator._check_forbidden_words(text, "en"), text
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1083,10 +1103,11 @@ def test_parenthetical_breaks_do_not_make_an_action_imperative(lead):
     ],
 )
 def test_a_location_can_modify_the_person_who_performs_an_action(place):
+    validator = QuickValidator()
     for lead in ("She watched the man", "He saw two people", "They heard the old woman"):
         text = f"{lead} {place} touch the old record player."
-        assert not control_words(text), text
-        assert len(control_words("Tap the button marked " + text)) == 1
+        assert not validator._check_forbidden_words(text, "en"), text
+        assert len(validator._check_forbidden_words("Tap the button marked " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1103,7 +1124,7 @@ def test_a_location_can_modify_the_person_who_performs_an_action(place):
 )
 def test_an_order_can_contain_an_aside_or_begin_with_an_interface_location(lead):
     text = f"{lead} touch the old record player."
-    assert len(advisory_words(text)) == 1, text
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1125,8 +1146,9 @@ def test_an_order_can_contain_an_aside_or_begin_with_an_interface_location(lead)
     ],
 )
 def test_narrative_choice_and_activation_verbs_do_not_introduce_a_label(scene):
-    assert not control_words(scene), scene
-    assert len(advisory_words(scene + " Select the Old Record Player.")) >= 1
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(scene, "en"), scene
+    assert len(validator._check_forbidden_words(scene + " Select the Old Record Player.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1140,7 +1162,7 @@ def test_narrative_choice_and_activation_verbs_do_not_introduce_a_label(scene):
 def test_an_actual_selection_instruction_still_controls_the_action(action):
     for lead in ("", "Please ", "Click ", "The prompt said ", "On the panel ", "Use the mouse to "):
         text = lead + action + "."
-        assert len(signal_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1155,9 +1177,10 @@ def test_an_actual_selection_instruction_still_controls_the_action(action):
     ],
 )
 def test_a_nested_predicate_does_not_hide_an_unquoted_ui_label(label):
+    validator = QuickValidator()
     for command in ("Click", "Tap", "Choose", "Press the button marked", "The sign read Select", "Click Next"):
         text = f"{command} {label}."
-        assert len(signal_words(text)) == 1, text
+        assert len(validator._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1177,7 +1200,7 @@ def test_a_nested_predicate_does_not_hide_an_unquoted_ui_label(label):
     ],
 )
 def test_an_earlier_narrative_choice_or_closed_label_does_not_control_a_birthday(scene):
-    assert not control_words(scene), scene
+    assert not QuickValidator()._check_forbidden_words(scene, "en"), scene
 
 
 @pytest.mark.parametrize(
@@ -1198,8 +1221,9 @@ def test_an_earlier_narrative_choice_or_closed_label_does_not_control_a_birthday
     ],
 )
 def test_a_physical_switch_is_distinct_from_an_instruction_label(scene):
-    assert not control_words(scene)
-    assert len(control_words(scene + " Click Make Sure You Turn 18 Tomorrow.")) == 1
+    validator = QuickValidator()
+    assert not validator._check_forbidden_words(scene, "en")
+    assert len(validator._check_forbidden_words(scene + " Click Make Sure You Turn 18 Tomorrow.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1217,7 +1241,7 @@ def test_a_physical_switch_is_distinct_from_an_instruction_label(scene):
     ],
 )
 def test_nested_control_cues_still_apply_to_physical_actions(command):
-    assert len(signal_words(command)) == 1
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1248,7 +1272,7 @@ def test_nested_control_cues_still_apply_to_physical_actions(command):
 )
 def test_a_narrated_button_press_does_not_name_the_following_action(scene):
     assert quick_validate_story(scene, language="en").passed
-    assert len(advisory_words(scene + " Click Tell Her to Keep the Camera Level.")) >= 1
+    assert len(QuickValidator()._check_forbidden_words(scene + " Click Tell Her to Keep the Camera Level.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1271,10 +1295,8 @@ def test_nested_requests_do_not_hide_otherwise_ordinary_words(label):
         "Use the mouse to click", "She saw him push the button reading",
     ):
         text = f"{lead} {label}."
-        named = "button" in lead or "icon" in lead
-        direct = lead in {"Click", "Tap"} and " to " not in label
-        assert_disposition(text, edit=named or direct)
-        assert len(signal_words(text)) == 1, text
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1293,7 +1315,7 @@ def test_nested_requests_do_not_hide_otherwise_ordinary_words(label):
     ],
 )
 def test_explicit_control_or_caption_keeps_priority_over_narrated_action(command):
-    assert len(signal_words(command)) == 1
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1310,7 +1332,7 @@ def test_explicit_control_or_caption_keeps_priority_over_narrated_action(command
 def test_a_separate_physical_step_is_distinct_from_a_multi_step_label(scene):
     assert quick_validate_story(scene, language="en").passed
     for prefix in ("Click ", "Press the button labeled "):
-        assert len(signal_words(prefix + scene)) == 1
+        assert len(QuickValidator()._check_forbidden_words(prefix + scene, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1337,8 +1359,8 @@ def test_a_separate_physical_step_is_distinct_from_a_multi_step_label(scene):
 def test_a_gesture_can_describe_the_result_of_a_physical_action(scene):
     assert quick_validate_story(scene, language="en").passed
     for prefix in ("Click ", "Press the button labeled ", "Tap the icon marked "):
-        assert len(signal_words(prefix + scene)) == 1
-    assert len(control_words(scene + " End your turn.")) == 1
+        assert len(QuickValidator()._check_forbidden_words(prefix + scene, "en")) == 1
+    assert len(QuickValidator()._check_forbidden_words(scene + " End your turn.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1353,7 +1375,7 @@ def test_a_gesture_can_describe_the_result_of_a_physical_action(scene):
 def test_action_complements_keep_an_explicit_instruction(lead):
     for action in ("Open the Door to Save the Child", "Open the Gate and Turn the Crank", "Open the Load-bearing Door"):
         text = f"{lead} {action}."
-        assert len(signal_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1371,7 +1393,7 @@ def test_action_complements_keep_an_explicit_instruction(lead):
     ],
 )
 def test_a_caption_is_not_a_physical_result_just_because_an_actor_is_present(text):
-    assert len(signal_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1387,7 +1409,7 @@ def test_a_link_or_control_can_be_part_of_a_physical_object(part):
         story = f"She watched him touch {part} and {action}."
         assert quick_validate_story(story, language="en").passed, story
         for prefix in ("Click ", "Tap the icon marked ", "The sign read Press "):
-            assert len(signal_words(prefix + story)) == 1
+            assert len(QuickValidator()._check_forbidden_words(prefix + story, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1400,7 +1422,7 @@ def test_a_link_or_control_can_be_part_of_a_physical_object(part):
 )
 def test_an_interface_link_has_no_physical_chain(part):
     text = f"She watched him touch {part} and turn the key."
-    assert len(signal_words(text)) == 1, text
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1412,11 +1434,12 @@ def test_an_interface_link_has_no_physical_chain(part):
     ],
 )
 def test_a_distributive_subject_can_operate_a_device(subject):
+    validator = QuickValidator()
     for action in ("turn off the light", "turn on the radio", "turn the radio down", "turn the lights on"):
         sentence = f"{subject} {action} before leaving."
-        assert not control_words(sentence), sentence
+        assert not validator._check_forbidden_words(sentence, "en"), sentence
         for prompt in ("Click ", "Press the button marked ", "Tap Next "):
-            assert len(control_words(prompt + sentence)) == 1
+            assert len(validator._check_forbidden_words(prompt + sentence, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1434,7 +1457,7 @@ def test_a_distributive_subject_can_operate_a_device(subject):
     ],
 )
 def test_each_modifying_a_move_or_its_cost_keeps_the_noun_reading(text):
-    assert len(advisory_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1451,8 +1474,8 @@ def test_titles_and_initials_do_not_end_an_unquoted_instruction(person):
         assert quick_validate_story(label + ".", language="en").passed
         for prefix in ("Click", "Tap", "Choose", "Press the button marked", "The screen said Click"):
             text = f"{prefix} {label}."
-            assert_disposition(text, edit=False)
-            assert len(advisory_words(text)) == 1
+            assert not quick_validate_story(text, language="en").passed, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1469,10 +1492,7 @@ def test_titles_and_initials_do_not_end_an_unquoted_instruction(person):
     ],
 )
 def test_a_complete_sentence_or_closed_label_still_stops_the_command(scene):
-    result = quick_validate_story(scene, language="en")
-    assert [scene[a:b] for a, b, _ in result.repair_spans] == (
-        ["Continue"] if scene.startswith("Tap Continue.") else []
-    )
+    assert quick_validate_story(scene, language="en").passed, scene
 
 
 @pytest.mark.parametrize(
@@ -1489,12 +1509,8 @@ def test_a_control_can_govern_an_action_beyond_the_local_noun_phrase(action):
     )
     assert quick_validate_story(story, language="en").passed
     for lead in ("Click ", "Tap the icon marked ", "The prompt said Select "):
-        assert len(advisory_words(lead + story)) == 1
-        combined = lead + "Continue. " + story
-        result = quick_validate_story(combined, language="en")
-        assert [combined[a:b] for a, b, _ in result.repair_spans] == (
-            ["Continue"] if lead == "Click " else []
-        )
+        assert len(QuickValidator()._check_forbidden_words(lead + story, "en")) == 1
+        assert quick_validate_story(lead + "Continue. " + story, language="en").passed
 
 
 @pytest.mark.parametrize(
@@ -1506,7 +1522,7 @@ def test_a_control_can_govern_an_action_beyond_the_local_noun_phrase(action):
     ],
 )
 def test_a_title_inside_a_sentence_does_not_hide_an_explicit_game_action(text):
-    assert len(advisory_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1518,17 +1534,18 @@ def test_a_title_inside_a_sentence_does_not_hide_an_explicit_game_action(text):
 )
 def test_physical_parts_keep_their_role_in_the_plural(part):
     plural = part + ("es" if part.endswith(("ch", "x")) else "s")
+    validator = QuickValidator()
     for noun in (part, plural):
         for detail in ("", " on the radio", " of the machine", " beside the gate"):
             scene = f"She watched him touch the control {noun}{detail} and turn the key."
             assert quick_validate_story(scene, language="en").passed, scene
-            assert len(advisory_words("Click " + scene)) == 1
+            assert len(validator._check_forbidden_words("Click " + scene, "en")) == 1
         for label in (
             f"She watched him touch the control {noun} labeled Turn the Key.",
             f"She saw him touch the icon marked Control {noun} and Turn the Key.",
             f"Touch the control {noun} and turn the key.",
         ):
-            assert len(signal_words(label)) == 1, label
+            assert len(validator._check_forbidden_words(label, "en")) == 1, label
 
 
 @pytest.mark.parametrize(
@@ -1547,7 +1564,7 @@ def test_physical_parts_keep_their_role_in_the_plural(part):
 )
 def test_more_than_one_control_can_be_touched_in_the_same_action(text):
     assert quick_validate_story(text, language="en").passed
-    assert len(control_words("Press the button marked " + text)) == 1
+    assert len(QuickValidator()._check_forbidden_words("Press the button marked " + text, "en")) == 1
 
 
 @pytest.mark.parametrize("apostrophe", ["'", "’"])
@@ -1567,7 +1584,7 @@ def test_an_apostrophe_in_a_label_is_not_a_closing_quote(label, apostrophe):
     story = label.format(a=apostrophe) + "."
     assert quick_validate_story(story, language="en").passed
     for prefix in ("Click", "Choose", "Tap the icon labeled", "The screen said Press"):
-        assert len(signal_words(prefix + " " + story)) == 1
+        assert len(QuickValidator()._check_forbidden_words(prefix + " " + story, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1596,6 +1613,7 @@ def test_a_closed_single_quoted_command_does_not_own_a_later_action(scene):
     ],
 )
 def test_a_reported_action_can_have_a_named_or_described_speaker(speaker):
+    validator = QuickValidator()
     for report in (
         "said she would touch the old record player", "said he would touch the old record player",
         "said he'd never push the heavy load", "says you should tap the old heating system",
@@ -1604,8 +1622,8 @@ def test_a_reported_action_can_have_a_named_or_described_speaker(speaker):
     ):
         text = f"{speaker} {report}."
         assert quick_validate_story(text, language="en").passed, text
-        assert len(signal_words("Click " + text)) == 1
-        assert len(control_words(text + " Click Save.")) == 1
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
+        assert len(validator._check_forbidden_words(text + " Click Save.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1620,7 +1638,7 @@ def test_an_interface_speaking_in_a_sentence_still_introduces_an_instruction(sou
         "told him he must push the heavy load", "said you touch the old record player",
     ):
         text = f"{source} {report}."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1631,12 +1649,13 @@ def test_an_interface_speaking_in_a_sentence_still_introduces_an_instruction(sou
     ],
 )
 def test_an_adverb_and_comma_can_follow_a_narrated_button_press(modifier):
+    validator = QuickValidator()
     for step in ("and", ", then", ", and then"):
         suffix = step if step.startswith(",") else " " + step
         phrase = f"press the button {modifier}{suffix} turn the key."
         assert quick_validate_story("She watched him " + phrase, language="en").passed
-        assert len(advisory_words("Click " + phrase)) == 1
-        assert len(control_words("Press the button marked " + phrase)) == 1
+        assert len(validator._check_forbidden_words("Click " + phrase, "en")) == 1
+        assert len(validator._check_forbidden_words("Press the button marked " + phrase, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1659,7 +1678,7 @@ def test_an_adverb_and_comma_can_follow_a_narrated_button_press(modifier):
 def test_an_independent_clause_is_not_part_of_a_narrated_interface_action(scene):
     assert quick_validate_story(scene, language="en").passed, scene
     for lead in ("Click ", "Tap the button marked "):
-        assert len(signal_words(lead + scene)) == 1
+        assert len(QuickValidator()._check_forbidden_words(lead + scene, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1679,7 +1698,7 @@ def test_an_independent_clause_is_not_part_of_a_narrated_interface_action(scene)
     ],
 )
 def test_an_action_belonging_to_a_control_or_a_second_command_is_still_checked(command):
-    assert len(signal_words(command)) >= 1, command
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
 
 
 @pytest.mark.parametrize(
@@ -1696,7 +1715,7 @@ def test_explicit_interface_location_wins_over_a_possible_hardware_interpretatio
     for action in ("turn on the pump", "turn the radio down", "save the child", "lift the heavy load"):
         for gesture in ("press", "touch"):
             text = f"She watched him {gesture} {control} to {action}."
-            assert len(advisory_words(text)) == 1, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1717,15 +1736,16 @@ def test_a_physical_button_can_be_near_a_screen_or_on_a_machine(part):
     ["gently", "twice", "once", "three times", "again", "once more", "very carefully", "twice quickly"],
 )
 def test_hardware_location_follows_the_last_modifier(modifier):
+    validator = QuickValidator()
     for location in ("on the screen", "on the display", "in the menu", "on the touch screen", "on her phone screen"):
         for part in ("button", "control panel"):
             text = f"She watched him press the {part} {modifier} {location} to turn on the pump."
-            assert_disposition(text, edit=False)
-            assert len(advisory_words(text)) == 1
+            assert not quick_validate_story(text, language="en").passed, text
+            assert len(validator._check_forbidden_words(text, "en")) == 1
     for location in ("on the pump", "on the machine", "by the screen", "beside the monitor"):
         text = f"She watched him press the button {modifier} {location} and turn the key."
         assert quick_validate_story(text, language="en").passed, text
-        assert len(advisory_words("Click " + text)) == 1
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1739,11 +1759,12 @@ def test_hardware_location_follows_the_last_modifier(modifier):
     ],
 )
 def test_a_second_actor_is_independent_in_present_and_past_tense(clause):
+    validator = QuickValidator()
     for action in ("save the child", "turn on the pump", "keep the tray level"):
         text = f"She watches him click the icon {clause} to {action}."
         assert quick_validate_story(text, language="en").passed, text
-        assert len(advisory_words("Click " + text)) == 1
-        assert len(signal_words("Select the button marked " + text)) == 1
+        assert len(validator._check_forbidden_words("Click " + text, "en")) == 1
+        assert len(validator._check_forbidden_words("Select the button marked " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1755,7 +1776,7 @@ def test_a_second_actor_is_independent_in_present_and_past_tense(clause):
 )
 def test_a_linked_action_is_not_a_new_subject(clause):
     text = f"She watches him click the icon {clause} to save the child."
-    assert len(advisory_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1770,8 +1791,8 @@ def test_a_linked_action_is_not_a_new_subject(clause):
 def test_a_modified_turn_interval_does_not_operate_a_device(interval):
     for suffix in ("the lights on the board flashed", "the radio on the shelf went silent"):
         text = f"{interval} turn {suffix}."
-        assert_disposition(text, edit=False)
-        assert len(advisory_words(text)) == 1
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1801,10 +1822,10 @@ def test_reporting_verb_alone_does_not_determine_the_source_of_an_instruction(re
         for person in ("She", "Her father", "Dr. Chen"):
             text = f"{person} {report} {clause}."
             assert quick_validate_story(text, language="en").passed, text
-            assert len(signal_words("Click " + text)) == 1
+            assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
         for control in ("The screen", "The prompt", "A warning", "The label"):
             text = f"{control} {report} {clause}."
-            assert len(advisory_words(text)) == 1, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1815,14 +1836,14 @@ def test_an_independent_action_does_not_depend_on_the_verb_ending(predicate):
     for actor in ("Mara", "the guard", "her younger brother", "the other men", "Dr. Chen"):
         text = f"She watched him click the icon while {actor} {predicate} to save the child."
         assert quick_validate_story(text, language="en").passed, text
-        assert len(advisory_words("Click " + text)) == 1
+        assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
 
 
 @pytest.mark.parametrize("name", ["Lily", "Billy", "Holly", "Emily", "Kelly", "King", "Sally"])
 def test_a_name_ending_in_ly_or_ing_can_be_an_independent_actor(name):
     text = f"She watched him click the icon while {name} ran to save the child."
     assert quick_validate_story(text, language="en").passed
-    assert len(advisory_words("Click " + text)) == 1
+    assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1834,7 +1855,7 @@ def test_a_name_ending_in_ly_or_ing_can_be_an_independent_actor(name):
 )
 def test_another_gesture_and_its_object_are_not_a_second_actor(next_action):
     text = f"She watched him click the icon and {next_action} to save the child."
-    assert len(advisory_words(text)) == 1
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1852,9 +1873,9 @@ def test_a_cause_or_independent_consequence_is_not_an_interface_label(clause):
         text = f"She watched him click the icon{clause} {action}."
         assert quick_validate_story(text, language="en").passed, text
         for lead in ("Click ", "Press the button marked "):
-            assert len(signal_words(lead + text)) == 1
+            assert len(QuickValidator()._check_forbidden_words(lead + text, "en")) == 1
         caption = f"She watched him click the icon marked Stay{clause} {action}."
-        assert len(signal_words(caption)) == 1
+        assert len(QuickValidator()._check_forbidden_words(caption, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1868,7 +1889,7 @@ def test_a_cause_or_independent_consequence_is_not_an_interface_label(clause):
 def test_a_control_purpose_does_not_supply_an_independent_actor(purpose):
     for action in ("save the child", "turn on the pump", "keep the camera level"):
         text = f"She watched him click the icon {purpose} {action}."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1884,7 +1905,7 @@ def test_an_accompanying_narrative_action_can_omit_a_repeated_subject(action):
     story = f"She watched him click the icon {action}."
     assert quick_validate_story(story, language="en").passed
     for prefix in ("Click ", "Press the button marked ", "Tap the icon labeled "):
-        assert len(signal_words(prefix + story)) == 1
+        assert len(QuickValidator()._check_forbidden_words(prefix + story, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1899,7 +1920,7 @@ def test_an_accompanying_narrative_action_can_omit_a_repeated_subject(action):
 )
 def test_recipients_joined_by_and_belong_to_the_control_purpose(purpose):
     text = f"She watched him click the icon {purpose}."
-    assert len(advisory_words(text)) == 1, text
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1912,7 +1933,7 @@ def test_recipients_joined_by_and_belong_to_the_control_purpose(purpose):
 def test_a_control_in_a_region_of_the_screen_is_still_an_interface_control(location):
     for target in ("the screen", "his phone screen", "the display", "the settings window"):
         text = f"She watched him press the button {location} {target} to turn on the pump."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
     for part in ("the machine", "the radio", "the pump beside the screen"):
         story = f"She watched him press the button {location} {part} to turn on the pump."
         assert quick_validate_story(story, language="en").passed, story
@@ -1924,7 +1945,7 @@ def test_a_caption_on_more_than_one_control_is_also_a_label(controls):
         for label in ("labeled Turn On the Pump", "marked Keep the Camera Level", "that say Start the Cooling System"):
             text = f"She watched him {action} the {controls} {label}."
             assert not quick_validate_story(text, language="en").passed, text
-            assert len(control_words(text)) == 1, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -1962,8 +1983,8 @@ def test_a_plural_object_can_still_be_physical(scene):
     ],
 )
 def test_explicit_interface_text_does_not_require_a_gesture(prompt):
-    assert_disposition(prompt, edit=False)
-    assert len(advisory_words(prompt)) == 1
+    assert not quick_validate_story(prompt, language="en").passed, prompt
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -1989,7 +2010,7 @@ def test_only_the_content_of_an_interface_report_is_an_instruction(scene):
 def test_per_turn_describes_frequency_even_without_a_determiner(frequency):
     for suffix in ("the lights on the board flash", "the radio on the screen flashes", "the fan on the tile spins"):
         text = f"{frequency} per turn {suffix}."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
     assert quick_validate_story(f"{frequency} per day they turn on the pump.", language="en").passed
 
 
@@ -2008,9 +2029,10 @@ def test_per_turn_describes_frequency_even_without_a_determiner(frequency):
     ],
 )
 def test_readings_and_personal_messages_are_not_automatically_interface_commands(scene):
+    validator = QuickValidator()
     assert quick_validate_story(scene, language="en").passed, scene
     for command in ("The screen said Turn On the Pump.", "The prompt said Keep the Camera Level."):
-        assert len(advisory_words(scene + " " + command)) >= 1
+        assert len(validator._check_forbidden_words(scene + " " + command, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2025,7 +2047,7 @@ def test_readings_and_personal_messages_are_not_automatically_interface_commands
     ],
 )
 def test_an_explicit_instruction_is_not_a_measurement_or_personal_report(command):
-    assert len(signal_words(command)) == 1
+    assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2044,7 +2066,7 @@ def test_an_action_with_its_own_subject_can_follow_the_purpose_of_a_control(clau
         story = f"She watched him click the icon {clause} to {action}."
         assert quick_validate_story(story, language="en").passed, story
         label = f"She watched him click the icon marked Wait {clause} to {action}."
-        assert len(signal_words(label)) == 1
+        assert len(QuickValidator()._check_forbidden_words(label, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2059,7 +2081,7 @@ def test_a_display_can_depict_a_physical_object_or_event(object_phrase):
     for verb in ("showed", "shows", "displayed", "was showing"):
         scene = f"The screen {verb} {object_phrase}."
         assert quick_validate_story(scene, language="en").passed, scene
-        assert len(control_words(scene + " Click Save.")) == 1
+        assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2076,7 +2098,7 @@ def test_displayed_text_or_instructions_retain_their_source(label):
     for verb in ("showed", "displayed"):
         text = f"The screen {verb} {label}."
         expected = 2 if "option" in label else 1  # Both the option and its restart action.
-        check_prior_count(text, expected)
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == expected, text
 
 
 @pytest.mark.parametrize(
@@ -2091,8 +2113,8 @@ def test_displayed_text_or_instructions_retain_their_source(label):
 def test_a_dependent_action_still_belongs_to_a_reported_instruction(action):
     for report in ("The screen instructed her to wait", "The prompt said Wait", "The menu displayed Wait"):
         text = f"{report} {action}."
-        assert_disposition(text, edit=False)
-        assert len(advisory_words(text)) == 1
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
     scene = f"She watched him click the icon {action}."
     assert quick_validate_story(scene, language="en").passed, scene
 
@@ -2107,7 +2129,7 @@ def test_a_button_on_the_monitor_housing_can_be_a_physical_object(part):
             action = f"press the button {preposition} the {part} of {device} and turn the key."
             story = "She watched him " + action
             assert quick_validate_story(story, language="en").passed, story
-            assert len(advisory_words("Please " + action)) == 1
+            assert len(QuickValidator()._check_forbidden_words("Please " + action, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2138,12 +2160,12 @@ def test_people_in_a_picture_and_a_new_subject_are_not_command_text(scene):
     ],
 )
 def test_caps_and_hyphens_do_not_change_the_ownership_of_an_instruction(prompt):
-    assert len(advisory_words(prompt)) == 1, prompt
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt
 
 
 @pytest.mark.parametrize("action", ["Start Cooling System", "Test Heating System", "Inspect Ventilation System"])
 def test_equipment_labels_are_not_people_depicted_performing_an_action(action):
-    assert len(advisory_words(f"The screen displayed {action}.")) == 1
+    assert len(QuickValidator()._check_forbidden_words(f"The screen displayed {action}.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2161,7 +2183,7 @@ def test_a_picture_does_not_require_an_article_or_count(picture):
     for verb in ("showed", "displayed", "was showing"):
         text = f"The screen {verb} {picture}."
         assert quick_validate_story(text, language="en").passed, text
-        assert len(control_words(text + " Click Save.")) == 1
+        assert len(QuickValidator()._check_forbidden_words(text + " Click Save.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2176,7 +2198,7 @@ def test_finite_predicates_start_a_new_action_in_other_tenses_too(clause):
     for action in ("save the child", "turn the key", "lift the heavy load"):
         text = f"She watches him click the icon to help Mara and {clause} {action}."
         assert quick_validate_story(text, language="en").passed, text
-        assert len(advisory_words("Click " + text)) == 1
+        assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2190,7 +2212,7 @@ def test_finite_predicates_start_a_new_action_in_other_tenses_too(clause):
 )
 def test_a_shared_modal_or_plural_recipient_is_not_an_independent_action(action):
     text = f"She watched him click the icon {action}."
-    assert len(advisory_words(text)) == 1, text
+    assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -2205,8 +2227,8 @@ def test_a_shared_modal_or_plural_recipient_is_not_an_independent_action(action)
 def test_reported_requests_still_govern_actions_inside_displayed_text(instructions):
     for action in ("keep the camera level", "save the child", "turn the key"):
         text = f"The screen showed {instructions} {action}."
-        assert_disposition(text, edit=False)
-        assert len(advisory_words(text)) == 1
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2225,8 +2247,8 @@ def test_reported_requests_still_govern_actions_inside_displayed_text(instructio
     ],
 )
 def test_a_condition_in_an_instruction_can_have_an_explicit_subject(instruction):
-    assert_disposition(instruction, edit=False)
-    assert len(advisory_words(instruction)) == 1
+    assert not quick_validate_story(instruction, language="en").passed, instruction
+    assert len(QuickValidator()._check_forbidden_words(instruction, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2237,7 +2259,7 @@ def test_the_caption_can_follow_the_complete_hardware_name(part):
     for marker in ("with the label", "with the text", "with the words", "that says", "which reads", "labeled"):
         for caption in ("Start the Cooling System", "Keep the Camera Level", "Turn the Key"):
             text = f"She watched him touch the {part} {marker} {caption}."
-            assert len(signal_words(text)) == 1, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
     for tool in ("with his hand", "with two fingers", "with a cloth"):
         story = f"She watched him touch the {part} {tool} and turn the key."
         assert quick_validate_story(story, language="en").passed, story
@@ -2276,7 +2298,7 @@ def test_someone_reading_in_a_scene_is_not_a_label(scene):
     ],
 )
 def test_a_caption_or_a_condition_is_not_a_new_scene(prompt):
-    assert_disposition(prompt, edit=False)
+    assert not quick_validate_story(prompt, language="en").passed, prompt
 
 
 @pytest.mark.parametrize(
@@ -2291,7 +2313,7 @@ def test_the_whole_subject_list_belongs_to_a_reported_condition(subject):
     for start in ("The prompt said Wait Until", "The screen instructed her to wait until", "The display said Wait While"):
         for action in ("Can Keep the Camera Level", "could turn the key", "can save the child"):
             story = f"{start} {subject} {action}."
-            assert len(advisory_words(story)) == 1, story
+            assert len(QuickValidator()._check_forbidden_words(story, "en")) == 1, story
 
 
 @pytest.mark.parametrize(
@@ -2303,7 +2325,7 @@ def test_action_modifiers_preserve_caption_and_instrument_distinctions(modifier)
         lead = f"She watched him touch the {part} {modifier} with "
         for label in ("the label Start the Cooling System", "the text Keep the Camera Level", "the words Turn the Key"):
             text = lead + label + "."
-            assert len(advisory_words(text)) == 1, text
+            assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
         for tool in ("a cloth", "two fingers", "his hand"):
             story = lead + tool + " and turn the key."
             assert quick_validate_story(story, language="en").passed, story
@@ -2319,7 +2341,7 @@ def test_displaying_an_object_is_distinct_from_reporting_its_words(item):
         assert quick_validate_story(story, language="en").passed, story
     for label in ("reading Turn the Key", "that said Keep the Camera Level", 'marked "Start the Cooling System"'):
         text = f"The screen showed {item} {label}."
-        assert len(signal_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -2335,7 +2357,7 @@ def test_direction_or_manner_follows_a_new_finite_predicate(action):
     for act in ("save the child", "turn the key", "lift the heavy load"):
         story = f"She watches him click the icon to help Mara and John {action} to {act}."
         assert quick_validate_story(story, language="en").passed, story
-        assert len(advisory_words("Click " + story)) == 1
+        assert len(QuickValidator()._check_forbidden_words("Click " + story, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2353,7 +2375,7 @@ def test_direction_or_manner_follows_a_new_finite_predicate(action):
 )
 def test_a_location_or_new_sentence_does_not_report_text(scene):
     assert quick_validate_story(scene, language="en").passed, scene
-    assert len(control_words(scene + " Click Save.")) == 1
+    assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2373,7 +2395,7 @@ def test_a_location_or_new_sentence_does_not_report_text(scene):
     ],
 )
 def test_a_modified_label_or_a_subject_list_still_belongs_to_the_instruction(prompt):
-    assert len(advisory_words(prompt)) == 1, prompt
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt
 
 
 @pytest.mark.parametrize(
@@ -2391,8 +2413,8 @@ def test_a_modified_label_or_a_subject_list_still_belongs_to_the_instruction(pro
 def test_explicit_displayed_instruction_owns_its_coordinated_actions(content):
     for verb in ("showed", "displayed"):
         text = f"The screen {verb} {content}."
-        assert_disposition(text, edit=False)
-        assert len(advisory_words(text)) == 1
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
     scene = 'The screen showed the words "Please Wait" and she ran to save the child.'
     assert quick_validate_story(scene, language="en").passed
 
@@ -2404,7 +2426,7 @@ def test_an_s_ending_possessive_marks_a_turn_not_a_light_switch(owner, apostroph
         for modifier in ("", " previous", " unusually long"):
             for target in ("the lights on the board flashed", "the radio on the screen flashed"):
                 text = f"{preposition} {owner}{apostrophe}{modifier} turn {target}."
-                issues = advisory_words(text)
+                issues = QuickValidator()._check_forbidden_words(text, "en")
                 assert any("'turn'" in issue.lower() for issue in issues), text
     for noun in ("guards", "friends", "brothers"):
         story = f"She watched the {noun} turn the lights on."
@@ -2423,7 +2445,7 @@ def test_a_relative_clause_describing_a_note_is_not_its_contents(description):
     for item in ("note", "book", "sign", "letter"):
         scene = f"The screen showed a {item} {description} beside the old record player."
         assert quick_validate_story(scene, language="en").passed, scene
-        assert len(control_words(scene + " Click Save.")) == 1
+        assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2441,7 +2463,7 @@ def test_a_concession_or_accompanying_action_is_not_the_label_of_a_control(accom
     assert quick_validate_story(scene, language="en").passed, scene
     for prefix in ("Click the icon", "She saw him tap the button labeled Wait", "The screen instructed him to wait"):
         text = f"{prefix} {accompanying}."
-        assert len(signal_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -2461,7 +2483,7 @@ def test_a_person_described_by_an_interface_object_can_report_speech(speaker):
         assert quick_validate_story(text, language="en").passed, text
         for source in ("The sign", "The prompt on the screen", "The message on the sign"):
             message = f"{source} said she would {action}."
-            assert len(advisory_words(message)) == 1, message
+            assert len(QuickValidator()._check_forbidden_words(message, "en")) == 1, message
 
 
 @pytest.mark.parametrize(
@@ -2480,7 +2502,7 @@ def test_a_person_described_by_an_interface_object_can_report_speech(speaker):
     ],
 )
 def test_an_explicit_request_or_interface_subject_cannot_be_lost_in_another_clause(line):
-    assert len(advisory_words(line)) == 1, line
+    assert len(QuickValidator()._check_forbidden_words(line, "en")) == 1, line
 
 
 @pytest.mark.parametrize(
@@ -2511,8 +2533,8 @@ def test_a_physical_sign_or_its_description_is_not_the_source_of_a_command(scene
 def test_frequency_is_a_complete_turn_reference_even_without_an_introductory_preposition(lead):
     for description in ("the lights on the board flash", "the radio on the screen flashes", "the fan on the desk stops"):
         text = f"{lead} turn {description}."
-        assert_disposition(text, edit=False)
-        assert len(advisory_words(text)) == 1
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2544,7 +2566,7 @@ def test_the_person_in_the_picture_can_have_an_obligation(content):
     for verb in ("showed", "displayed"):
         scene = f"The screen {verb} {content}."
         assert quick_validate_story(scene, language="en").passed, scene
-        assert len(control_words(scene + " Click Save.")) == 1
+        assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2559,7 +2581,7 @@ def test_the_person_in_the_picture_can_have_an_obligation(content):
 def test_a_causative_imperative_inside_an_instruction_is_not_an_independent_subject(command):
     for action in ("Keep the Camera Level", "Turn the Key", "Lift the Heavy Load"):
         text = f"The prompt said Wait {command} {action}."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -2575,7 +2597,7 @@ def test_a_comma_can_introduce_a_narrated_accompanying_action(companion):
     assert quick_validate_story(scene, language="en").passed, scene
     for prefix in ("Click the icon", "The prompt said Wait", "He saw her tap the icon labeled Start"):
         command = f"{prefix}, {companion}."
-        assert len(signal_words(command)) == 1, command
+        assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
 
 
 @pytest.mark.parametrize(
@@ -2594,7 +2616,7 @@ def test_a_separate_event_can_locate_a_physical_switching_action_in_time(separat
             f"She began to {switch} {separate_event}.",
         ):
             assert quick_validate_story(story, language="en").passed, story
-            assert len(control_words(story + " End your turn.")) == 1
+            assert len(QuickValidator()._check_forbidden_words(story + " End your turn.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2611,7 +2633,7 @@ def test_a_position_after_a_screen_does_not_remove_its_instruction(location):
         "showed the words Keep the Camera Level", "said Start the Cooling System",
     ):
         text = f"The screen {location} {action}."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
         person = f"The woman standing {location} asked her to keep the camera level."
         assert quick_validate_story(person, language="en").passed, person
 
@@ -2621,8 +2643,8 @@ def test_devices_can_also_switch_on_by_themselves(device):
     for state in ("on", "off"):
         text = f"The {device} turn {state} at dusk."
         assert quick_validate_story(text, language="en").passed, text
-        assert len(control_words("Click " + text)) == 1
-        assert len(control_words(text + " End your turn.")) == 1
+        assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
+        assert len(QuickValidator()._check_forbidden_words(text + " End your turn.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2660,7 +2682,7 @@ def test_a_separate_event_or_frequency_does_not_remove_an_actual_operator(scene)
     ],
 )
 def test_a_direct_request_is_not_a_pictured_operator(prompt):
-    assert len(advisory_words(prompt)) == 1, prompt
+    assert len(QuickValidator()._check_forbidden_words(prompt, "en")) == 1, prompt
 
 
 @pytest.mark.parametrize(
@@ -2679,7 +2701,7 @@ def test_a_direct_request_is_not_a_pictured_operator(prompt):
 )
 def test_dialogue_and_obligations_of_people_in_the_picture_belong_to_them(scene):
     assert quick_validate_story(scene, language="en").passed, scene
-    assert len(control_words(scene + " Click Save.")) == 1
+    assert len(QuickValidator()._check_forbidden_words(scene + " Click Save.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2692,7 +2714,7 @@ def test_dialogue_and_obligations_of_people_in_the_picture_belong_to_them(scene)
 def test_a_turn_frequency_does_not_depend_on_the_location_of_the_lights(location):
     for lead in ("Every single", "Each successive", "With each new", "Per additional", "Every newly granted"):
         text = f"{lead} turn the lights on {location} flash."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -2708,8 +2730,8 @@ def test_a_turn_frequency_does_not_depend_on_the_location_of_the_lights(location
 def test_sequential_requests_inside_a_report_need_a_real_boundary_to_end_the_instruction(directive):
     for connector in ("and", "and Then", ", then", ", and then"):
         text = f"The prompt said Wait {connector} {directive}."
-        assert_disposition(text, edit=False)
-        assert len(advisory_words(text)) == 1
+        assert not quick_validate_story(text, language="en").passed, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2725,7 +2747,7 @@ def test_sequential_requests_inside_a_report_need_a_real_boundary_to_end_the_ins
 def test_a_modifier_of_the_installation_does_not_change_the_subject(position):
     for tail in ("said Keep the Camera Level", "instructed her to turn the key", "showed the words Save the Child"):
         instruction = f"The screen {position} {tail}."
-        assert len(advisory_words(instruction)) == 1, instruction
+        assert len(QuickValidator()._check_forbidden_words(instruction, "en")) == 1, instruction
     story = f"The man behind the screen {position} said she would turn the key."
     assert quick_validate_story(story, language="en").passed, story
 
@@ -2744,7 +2766,7 @@ def test_a_narrated_gesture_can_have_an_absolute_phrase(intro, state):
     action = f"click the icon, {intro}{state}."
     assert quick_validate_story("She watched him " + action, language="en").passed, action
     for command in ("Please ", "The prompt said ", "Tap the button marked "):
-        assert len(signal_words(command + action)) == 1
+        assert len(QuickValidator()._check_forbidden_words(command + action, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2755,7 +2777,7 @@ def test_a_completed_background_event_can_precede_or_follow_switching(event):
     for device in ("turn off the lamp", "turn on the radio", "turn the lights off"):
         for scene in (f"{event}, she could {device}.", f"She could {device}, {event.lower()}."):
             assert quick_validate_story(scene, language="en").passed, scene
-            assert len(control_words(scene + " End your turn.")) == 1
+            assert len(QuickValidator()._check_forbidden_words(scene + " End your turn.", "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2773,11 +2795,11 @@ def test_a_completed_background_event_can_precede_or_follow_switching(event):
     ],
 )
 def test_a_move_or_reward_is_not_a_spirit_level_reading(game):
-    assert_disposition(game, edit=False)
-    assert len(advisory_words(game)) == 1
+    assert not quick_validate_story(game, language="en").passed, game
+    assert len(QuickValidator()._check_forbidden_words(game, "en")) == 1
     reading = "The bubble in the level stayed in the center."
     assert quick_validate_story(reading, language="en").passed
-    assert len(advisory_words(reading + " " + game)) >= 1
+    assert len(QuickValidator()._check_forbidden_words(reading + " " + game, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2793,7 +2815,7 @@ def test_a_move_or_reward_is_not_a_spirit_level_reading(game):
 def test_a_participle_after_an_imperative_is_not_a_new_person_and_predicate(command):
     for connector in ("and", "and Then", ", then", ", and then"):
         text = f"The prompt said Wait{connector if connector.startswith(',') else ' ' + connector} {command}."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -2811,7 +2833,7 @@ def test_a_style_or_a_position_before_displayed_text_is_not_a_speaker(caption):
         text = f"The screen {verb} {caption}"
         if not text.endswith('."'):
             text += "."
-        assert len(advisory_words(text)) == 1, text
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -2826,7 +2848,7 @@ def test_the_end_of_a_time_phrase_can_precede_an_operator_with_any_plural_form(o
         for action in ("turn off the lamp", "turn off the radio", "turn the lights on"):
             text = f"{time} {operator} {action}."
             assert quick_validate_story(text, language="en").passed, text
-            assert len(control_words("Click " + text)) == 1
+            assert len(QuickValidator()._check_forbidden_words("Click " + text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2844,7 +2866,7 @@ def test_a_screen_in_a_relative_clause_describes_the_speaker(relation):
             story = f"{source} said she would {action}."
             assert quick_validate_story(story, language="en").passed, story
             command = f"The {device} said she would {action}."
-            assert len(advisory_words(command)) == 1, command
+            assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
 
 
 @pytest.mark.parametrize(
@@ -2861,7 +2883,7 @@ def test_local_noun_checks_do_not_drop_the_speaker_at_the_short_window_boundary(
     assert len(story) > 96
     assert quick_validate_story(story, language="en").passed, story
     for command in ("Click " + story, f"{device} said she would {action}."):
-        assert len(advisory_words(command)) == 1, command
+        assert len(QuickValidator()._check_forbidden_words(command, "en")) == 1, command
 
 
 @pytest.mark.parametrize(
@@ -2878,10 +2900,10 @@ def test_named_listeners_do_not_turn_a_pictured_conversation_into_a_prompt(speec
     for quote in ('"I will repair the old record player."', '“I must turn the key.”'):
         story = f"The screen showed a woman {speech} {quote}"
         assert quick_validate_story(story, language="en").passed, story
-        assert len(control_words(story + " Click Save.")) == 1
+        assert len(QuickValidator()._check_forbidden_words(story + " Click Save.", "en")) == 1
     for label in ("in bold", "in the corner", "in large letters", "in bright yellow"):
         text = f'The screen displayed {label} "Turn the Key."'
-        assert len(advisory_words(text)) == 1
+        assert len(QuickValidator()._check_forbidden_words(text, "en")) == 1
 
 
 @pytest.mark.parametrize(
@@ -2898,8 +2920,10 @@ def test_a_multi_unit_time_phrase_can_precede_a_device_operator(interval):
         for action in ("turn off the lamp", "turn the radio down", "turn the lights on"):
             story = f"{interval} {actor} {action}."
             assert quick_validate_story(story, language="en").passed, story
-            assert len(control_words("Click " + story)) == 1
-    assert len(advisory_words("Every single turn the lights on John's board flash.")) == 1
+            assert len(QuickValidator()._check_forbidden_words("Click " + story, "en")) == 1
+    assert len(QuickValidator()._check_forbidden_words(
+        "Every single turn the lights on John's board flash.", "en"
+    )) == 1
 
 
 @pytest.mark.parametrize(
@@ -2914,8 +2938,8 @@ def test_the_long_speaker_window_cannot_supply_route_evidence(place):
     assert place in lead[-256:] and place not in lead[-96:]
     for action in ("she drew two cards", "she drew a card", "she moved her pawn", "he played a card"):
         game = f"{lead}turn {action}."
-        assert_disposition(game, edit=False)
-        assert len(advisory_words(game)) == 1
+        assert not quick_validate_story(game, language="en").passed, game
+        assert len(QuickValidator()._check_forbidden_words(game, "en")) == 1
     # Keep a genuine mention in the local story.
     scene = f"She climbed the {place}. Halfway up the first turn she found a tread."
     assert quick_validate_story(scene, language="en").passed, scene
@@ -2927,6 +2951,6 @@ def test_the_long_speaker_window_cannot_supply_route_evidence(place):
 )
 def test_drawing_cards_on_a_turn_is_a_move_even_with_nearby_stairs(draw):
     game = f"She sat by the stairs. On the first turn {draw}."
-    assert len(advisory_words(game)) == 1, game
+    assert len(QuickValidator()._check_forbidden_words(game, "en")) == 1, game
     scene = f"At the first turn of the stairs {draw} from an old envelope."
     assert quick_validate_story(scene, language="en").passed, scene

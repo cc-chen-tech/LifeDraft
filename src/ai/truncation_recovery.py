@@ -19,7 +19,6 @@ from src.ai.budgets import (
     NarrativeKind,
     measure_narrative_length,
 )
-from src.observability.story_delivery import note_action
 
 logger = logging.getLogger(__name__)
 
@@ -510,7 +509,6 @@ class TruncationRecovery:
                     and _english_prefixes(full_text, language)
                 ):
                     join_hint = _ENGLISH_SCENE_ECHO
-                note_action("continuation")
                 part = client_call(
                     system_prompt=system_prompt + _prose_progress(full_text, budget) + join_hint,
                     user_prompt=self.build_continuation_prompt(

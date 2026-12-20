@@ -334,8 +334,7 @@ def get_consistency_validation_prompt(
 }}
 
 【重试判断规则】
-- 只有明确的事实矛盾可建议重试，须指出原文证据及冲突的既有事实。孤立的多义词不能证明矛盾。
-- 文风、节奏和文学质量属于语义建议。使用 style 维度、WARNING 等级，不因此要求重写。
+- `should_retry` 由你综合判断：考虑问题的数量、严重程度、和对读者体验的影响
 - 一般来说，如果存在明显的因果断裂或编造事实，应该重试
 - 也要考虑重试成本：如果问题不严重且可以通过小修改解决，可以不重试
 
@@ -409,9 +408,7 @@ Provide your judgment directly in the `severity` field, and briefly explain your
 }}
 
 [Retry Judgment Rules]
-- Request a retry only for a definite contradiction. Cite the passage and the fact it contradicts.
-- An ambiguous keyword alone proves no contradiction. Assess tone, pace and literary quality
-  as style suggestions with dimension style and severity WARNING. Never retry on taste alone.
+- `should_retry` is your comprehensive judgment: consider issue count, severity, and impact on reader experience
 - Generally, clear causality breaks or fabricated facts should trigger retry
 - Also consider retry cost: if issues are minor and fixable with small edits, may not need retry
 

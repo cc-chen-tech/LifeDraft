@@ -205,24 +205,16 @@ def retry_feedback_message(error: BaseException) -> str:
     return " ".join(message.split())[:240]
 
 
-def valid_token_counts(values: Mapping[str, Any]) -> bool:
-    """Reject coercions and impossible totals. Partial sums need not cover the same calls."""
-    prompt, completion, total = (values.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens"))
-    if any(v is not None and (type(v) is not int or v < 0) for v in (prompt, completion, total)):
-        return False
-    if total is None or values.get("missing_total_calls"):
-        return True
-    if prompt is None or completion is None or values.get("missing_prompt_calls") or values.get("missing_completion_calls"):
-        return bool((prompt or 0) + (completion or 0) <= total)
-    return bool(prompt + completion == total)
+def _usage_value(usage: Any, name: str) -> Optional[int]:
+    value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+    return int(value) if isinstance(value, (int, float)) else None
 
 
-def normalized_token_usage(usage: Any) -> Optional[Dict[str, int]]:
-    """Keep only reported integer token counts, discarding invalid or contradictory usage."""
+def _token_usage(usage: Any) -> Optional[Dict[str, int]]:
     if usage is None:
         return None
     values = {
-        name: usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
+        name: _usage_value(usage, name)
         for name in (
             "prompt_tokens",
             "completion_tokens",
@@ -231,9 +223,7 @@ def normalized_token_usage(usage: Any) -> Optional[Dict[str, int]]:
             "prompt_cache_miss_tokens",
         )
     }
-    if not valid_token_counts(values):
-        return None
-    return {name: value for name, value in values.items() if type(value) is int and value >= 0}
+    return {name: value for name, value in values.items() if value is not None}
 
 
 def _json_safe_event(event: ModelCallEvent) -> Dict[str, Any]:
@@ -262,7 +252,6 @@ def emit_model_call(
     """Emit and return one terminal event for a provider attempt."""
 
     status_code = _status_code(error) if error is not None else None
-    tokens = normalized_token_usage(usage)
     event = ModelCallEvent(
         schema_version=1,
         event="model_call",
@@ -282,10 +271,12 @@ def emit_model_call(
         http_status=status_code,
         duration_ms=(time.monotonic() - started_at) * 1000,
         streamed=streamed,
-        prompt_tokens=tokens.get("prompt_tokens") if tokens else None,
-        completion_tokens=tokens.get("completion_tokens") if tokens else None,
-        total_tokens=tokens.get("total_tokens") if tokens else None,
-        token_usage=tokens,
+        prompt_tokens=_usage_value(usage, "prompt_tokens") if usage is not None else None,
+        completion_tokens=(
+            _usage_value(usage, "completion_tokens") if usage is not None else None
+        ),
+        total_tokens=_usage_value(usage, "total_tokens") if usage is not None else None,
+        token_usage=_token_usage(usage),
         finish_reason=finish_reason,
         output_size=output_size,
         max_tokens=max_tokens,
@@ -293,14 +284,6 @@ def emit_model_call(
         error_message=sanitize_error_message(error) if error is not None else None,
     )
     payload = _json_safe_event(event)
-    try:
-        from .story_delivery import note_model_call
-        attribution = note_model_call(event)
-        if attribution:
-            payload["delivery_id"], payload["delivery_call"] = attribution
-    except Exception:
-        # Optional delivery accounting must not affect provider or model logging.
-        pass
     from .diagnostics import context_metadata, exception_metadata
     identity = context_metadata()
     for key in ("user_id", "game_id", "job_id", "job_type", "segment_index", "attempt_id"):

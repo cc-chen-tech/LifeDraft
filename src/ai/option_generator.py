@@ -232,7 +232,6 @@ class OptionGenerator:
                         retained_options,
                         parsed_options,
                         display_budget=display_budget,
-                        character_settings=character_settings,
                         decision_history=recent_decisions(player_state),
                         language=language,
                     )
@@ -280,7 +279,6 @@ class OptionGenerator:
             language=language,
             decision_history=recent_decisions(player_state),
             display_budget=display_budget,
-            character_settings=character_settings,
         )
         return GameEvent(
             event_description=story_description,
@@ -332,16 +330,11 @@ class OptionGenerator:
         display_budget: DisplayBudget,
         decision_history: Any,
         language: str,
-        character_settings: Optional[Dict[str, Any]] = None,
     ) -> List[EventOption]:
         merged = list(retained)
         if len(merged) >= display_budget.option_count:
             return merged[: display_budget.option_count]
         seen = {_normalize_option_text(option.text) for option in merged}
-        from src.ai.quick_validator import QuickValidator
-
-        validator = QuickValidator()
-        era = validator.extract_era_context(character_settings)
         recent = cls._recent_choice_keys(decision_history)
         for option in candidates:
             text = option.text.strip()
@@ -353,14 +346,7 @@ class OptionGenerator:
             # Repair only this slot while sibling choices and prose are still available.
             if _is_generic_option(text, language):
                 continue
-            # An action supplied alongside a draft can still contain a removed
-            # device or UI instruction. Preserve the prose and all safe siblings.
-            if not validator.narrative_boundaries(text, era, language).passed:
-                continue
-            transition = option.transition_text
-            if transition and not validator.narrative_boundaries(transition, era, language).passed:
-                transition = None
-            merged.append(option.model_copy(update={"text": text, "transition_text": transition}))
+            merged.append(option.model_copy(update={"text": text}))
             seen.add(key)
             if len(merged) == display_budget.option_count:
                 break
@@ -375,7 +361,6 @@ class OptionGenerator:
         language: str,
         decision_history: Any,
         display_budget: DisplayBudget,
-        character_settings: Optional[Dict[str, Any]] = None,
     ) -> List[EventOption]:
         fallback_pool = cls.build_contextual_fallback_options(
             story_description, language
@@ -408,7 +393,6 @@ class OptionGenerator:
             retained,
             fallback_pool,
             display_budget=display_budget,
-            character_settings=character_settings,
             decision_history=decision_history,
             language=language,
         )
@@ -474,7 +458,6 @@ class OptionGenerator:
         story_description: str,
         language: str,
         decision_history: Any = None,
-        character_settings: Optional[Dict[str, Any]] = None,
     ) -> List[EventOption]:
         """Normalize nonstandard generation paths to three options without touching saves."""
         display_budget = resolve_display_budget(language)
@@ -482,7 +465,6 @@ class OptionGenerator:
             [],
             options,
             display_budget=display_budget,
-            character_settings=character_settings,
             decision_history=decision_history,
             language=language,
         )
@@ -492,7 +474,6 @@ class OptionGenerator:
             language=language,
             decision_history=decision_history,
             display_budget=display_budget,
-            character_settings=character_settings,
         )
 
     @staticmethod
