@@ -217,10 +217,11 @@ _BUBBLE_DESCRIPTION = re.compile(
 )
 # The bubble can be the subject of the next clause ("The level's
 # bubble drifted") or a separate observation immediately after a look.
-_BUBBLE_VERB = r"drift(?:s|ed)?|mov(?:es?|ed)|settle[sd]?|held|wobble[sd]?|slid|trembled"
+_BUBBLE_VERB = r"drift(?:s|ed)?|mov(?:es?|ed)|settle[sd]?|held|wobble[sd]?|slid|trembl(?:e[sd]?|ing)"
 _BUBBLE_MOTION = rf"bubble[ \t]+(?:{_BUBBLE_VERB})"
 _BUBBLE_OF = _before(rf"bubble[ \t]+of[ \t]+{_TOOL_OWNER}")
 _BUBBLE_MOVED = _after(_BUBBLE_VERB)
+_SLIDE_DISTANCE = _after(r"a[ \t]+hand['’]s[ \t]+width[ \t]+(?:left|right)")
 _TOOL_BUBBLE = re.compile(rf"^['’]s[ \t]+{_BUBBLE_MOTION}\b", re.I)
 _INSPECT_TOOL = _before(
     rf"(?:(?:look(?:s|ed|ing)?|glanc(?:e[sd]?|ing))[ \t]+at|check(?:s|ed|ing)?)[ \t]+{_TOOL_OWNER}"
@@ -233,6 +234,11 @@ _STORAGE_LOCATION = _after(r"in[ \t]+(?:the|a|his|her)[ \t]+(?:shed|workshop|too
 _OWNERSHIP_REPLY = re.compile(r"""^[.?!]["'”’]?\s+["'“‘]?the[ \t]+$""", re.I)
 _TOOL_ORIGIN = _after(
     rf"(?:was|is)[ \t]+{_POSSESSIVE}[ \t]+(?:father|mother|grandfather|grandmother)['’]s{_OBJECT_BOUNDARY}"
+)
+_DELIVER_TOOL = _before(rf"(?:bring|bringing|brought)[ \t]+{_TOOL_OWNER}")
+_BORROWER = _before(r"(?:had|has|have)[ \t]+a")
+_DUE_BACK = _after(
+    r"(?:she|he|they|we|I)[ \t]+(?:had|has|have)[ \t]+to[ \t]+return[ \t]+(?:by|before)"
 )
 _BRING_TOOL = _before(rf"(?:brought|brings?)[ \t]+{_TOOL_OWNER}")
 _TOOL_PURPOSE = _after(r"to[ \t]+prove[ \t]+it|because")
@@ -295,6 +301,7 @@ _INSTRUMENT = re.compile(
     rf"|{_TOOL_OWNER}[ \t]+(?:borrowed[ \t]+)?level(?=[ \t]+{_OTHER_TOOLS}\b)"
     r"|tool[ -]?(?:roll|box|belt|kit))\b", re.I,
 )
+_INSTRUMENT_BUBBLE = re.compile(rf"\blevel(?=['’]s[ \t]+{_BUBBLE_MOTION}\b)", re.I)
 _HANDLE_INSTRUMENT = _before(
     rf"(?:(?:lower|lift|check)(?:s|ed|ing)?|rais(?:e[ds]?|ing)|mov(?:e[sd]?|ing)|reads?|carried|took|takes?|taking"
     rf"|(?:start(?:s|ed|ing)?|begin(?:s|ning)?|began)[ \t]+with)[ \t]+(?:the|{_POSSESSIVE})"
@@ -401,7 +408,8 @@ _IDIOM_MODIFIERS = re.compile(
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
 _DIALOGUE_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _HANDOFF = re.compile(rf"""(?:^|[\s,])(["'“‘]){_POSSESSIVE}[ \t]+$""", re.I)
-_HANDOFF_GAME = re.compile(r"\b(?:rounds?|bonus|points?|dice|roll|moves?|timer|scores?)\b", re.I)
+_PLAY_CUE = r"(?:rounds?|bonus|points?|dice|moves?|timer|scores?)"
+_HANDOFF_GAME = re.compile(rf"\b(?:{_PLAY_CUE}|roll)\b", re.I)
 # A quoted "one more turn" can count a bend when the speaker is on
 # stairs. Neither distant scenery nor quotation marks alone suffice.
 _MORE_TURN = re.compile(r"""(?:^|(?<=\s))(["'“‘])one[ \t]+more[ \t]+\Z""", re.I)
@@ -412,7 +420,12 @@ _DIALOGUE_TAG = re.compile(
 _STAIR_NOUN = r"(?:stairs?|stairwell|staircase|stairway|steps?|treads?)"
 _STEPS = re.compile(rf"\b{_STAIR_NOUN}\b", re.I)
 _AT_STAIRS = _after(r"(?:on|in|by|at)[ \t]+the[ \t]+(?:stairs?|staircase|stairway|stairwell)")
-_TABLETOP = re.compile(r"\b(?:chess|pawns?|tokens?|cards?|games?|boards?|roll(?:ed|ing|s)?)\b", re.I)
+# Planks under a climber's feet are not playing boards.
+_TABLETOP_CUE = (
+    rf"(?:chess|pawns?|tokens?|cards?|games?|board|boards"
+    rf"(?![ \t]+(?:under|beneath)[ \t]+{_POSSESSIVE}[ \t]+(?:bare[ \t]+)?feet\b))"
+)
+_TABLETOP = re.compile(rf"\b(?:{_TABLETOP_CUE}|roll(?:ed|ing|s)?)\b", re.I)
 # A speech tag can separate two parts of a single utterance. Keep both
 # quote pairs and a single speaker, not arbitrary intervening dialogue.
 _SPEECH_TAG = (
@@ -520,8 +533,9 @@ _DIRECTED_VERB = _before(
 
 _DEVICE = r"(?:lights?|lamps?|radio|tap|motor|engine|pump|generator|heater|fan|stove)"
 _SETTING = r"(?:radio|volume|heat|music|lights?)"
+_CLICK_TO = _before(r"(?:click(?:s|ed|ing)?|tap(?:s|ped|ping)?)[ \t]+to")
 _SWITCH = _after(
-    rf"(?:off|on)[ \t]+the[ \t]+{_DEVICE}|the[ \t]+{_DEVICE}[ \t]+(?:off|on)"
+    rf"(?:off|on)[ \t]+the[ \t]+{_DEVICE}|the[ \t]+{_DEVICE}[ \t]+(?P<back>back[ \t]+)?(?:off|on)"
     rf"|(?:up|down)[ \t]+the[ \t]+{_SETTING}|the[ \t]+{_SETTING}[ \t]+(?:up|down)"
 )
 # The person doing the action can be a pronoun ("heard her turn")
@@ -1209,9 +1223,26 @@ _NEW_ROUTE = re.compile(
     rf"\b(?:another|a[ \t]+(?:different|new|separate))[ \t]+(?:[a-z-]+[ \t]+){{0,2}}"
     rf"(?:{_STAIR_NOUN}|road|path|trail)\b", re.I,
 )
+# A phone can light the actual instrument. Require a display relation
+# ("on her phone" or "the tablet showed ...") for a device alone.
+_DISPLAY_DEVICE = r"(?:computer|tablet|phone)"
+_DEVICE_PREDICATE = (
+    rf"{_DISPLAY_DEVICE}(?:['’](?:s|d|ll))?[ \t]+"
+    rf"(?:(?:{_LABEL_AUXILIARY}|is|are|was|were|be|been|has|have|had|being|"
+    r"still|now|also|already|just|always|[a-z-]+ly)[ \t]+){0,5}"
+    r"(?:show(?:s|ed|n|ing)?|display(?:s|ed|ing)?)"
+)
 _VIRTUAL_SCENE = re.compile(
-    rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|computer|tablet|phone|"
+    rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|"
+    rf"{_DISPLAY_POSITION}{_DISPLAY_DEVICE}|{_DEVICE_PREDICATE}|"
     r"leaderboards?|rankings?|tournaments?)\b", re.I,
+)
+_ROUTE_RAIL = re.compile(r"^,?[ \t]+(?:the|a)[ \t]+(?:railing|handrail|banister)\b", re.I)
+_RAIL_POSITION = _before(rf"at[ \t]+the[ \t]+(?:next|{_ORDINAL_NUMBER})")
+_ONE_BEND = re.compile(r"""(?:^|(?<=\s))(["'“‘])one[ \t]+\Z""", re.I)
+_RESUME_CLIMB = re.compile(
+    rf"""^[ \t]+at[ \t]+a[ \t]+time,([”’"'])[ \t]+{_SPEECH_TAG},?[ \t]+and[ \t]+"""
+    rf"started[ \t]+(?:up|down){_OBJECT_BOUNDARY}", re.I,
 )
 _SUCCESSIVE_BENDS = _before(r"with[ \t]+(?:each|every)")
 _COUNT_BENDS = _before(r"count(?:s|ed|ing)?[ \t]+(?:each|every|the[ \t]+next)")
@@ -1225,6 +1256,15 @@ _STEER = _after(
     r"(?:its|her|his|their)[ \t]+(?:nose|bow|stern|head|face|wheels?)"
     r"[ \t]+(?:towards?|away|back|around|into|to|from|north|south|west|east)"
 )
+# “Heard something turn inside” and “felt her fear turn into something
+# else” need both the perception verb and the corresponding complement.
+_HEARD_MOVEMENT = _before(r"(?:heard|hears?|felt|feels?)[ \t]+something")
+_INSIDE = _after(r"inside")
+_PERCEIVED_CHANGE = _before(
+    rf"(?:feel(?:s|ing)?|felt|saw|watch(?:ed|es|ing)?)[ \t]+(?:the[ \t]+)?"
+    rf"(?:{_POSSESSIVE}|[a-z]+['’]s)[ \t]+(?:{_ACTOR_WORD}[ \t]+){{0,2}}(?!{_TURN_MODIFIER}\b){_ACTOR_WORD}"
+)
+_CHANGE_RESULT = _after(r"into[ \t]+something")
 _OBSERVED_ROTATION = _before(
     r"(?:watch(?:es|ed|ing)?|saw|seen?|hear|heard|feel|felt)[ \t]+(?:this|that|the)[ \t]+"
     r"(?:(?:old|new|brass|heavy|rusty|iron)[ \t]+)?(?:thing|machine|mechanism|device|engine|motor|ring)"
@@ -1527,6 +1567,18 @@ _SCORE_AMOUNT = (
     rf"(?:\d+|a|an|{_CARDINAL}|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
     rf"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]{_CARDINAL})?)"
 )
+# A roll can describe fog, sleeves or rope on a path. A number
+# followed by a physical noun ("two barrels") isn't a dice result.
+_ROLL_RESULT = (
+    rf"roll(?:ed|ing|s)?[ \t]+(?:(?:a|an|the|{_POSSESSIVE})[ \t]+)?"
+    rf"(?:(?:[a-z-]+[ \t]+){{0,2}}(?:dice|die|\d*d\d+)|doubles?|snake[ \t]+eyes"
+    rf"|{_SCORE_AMOUNT}(?:[ \t]+(?:ones|twos|threes|fours|fives|sixes))?"
+    rf"(?={_OBJECT_BOUNDARY}|[ \t]+{_NOUN_BOUNDARY}\b))"
+)
+_ROUTE_PLAY = re.compile(
+    rf"\b(?:{_TABLETOP_CUE}|{_PLAY_CUE}|{_ROLL_RESULT}|"
+    rf"""(?:{_UI_VERB}|{_NARRATED_OPERATION})[ \t]+(?:on[ \t]+)?["'“‘]?roll)\b""", re.I,
+)
 _POINT_VALUE = rf"(?:{_SCORE_AMOUNT}[ \t]+)?(?:(?:extra|bonus|additional|victory|action|skill)[ \t]+)?points?\b"
 _REWARD = re.compile(
     r"\b(?:extra|bonus|additional|free)[ \t]+moves?\b"
@@ -1626,18 +1678,38 @@ def _tabletop_turn(before: str, after: str, position: re.Match[str]) -> bool:
     return bool(games and not _ROUTE.search(lead, games[-1].end()))
 
 
-def _recent_instrument(text: str, start: int, after: str) -> bool:
+def _source_window(text: str, start: int, limit: int) -> tuple[str, int]:
+    """Bound the reference distance but retain the lead-in to its sentence."""
+    first = max(0, start - limit)
+    begin = max(0, first - 256)
+    return text[begin:start], first - begin
+
+
+def _recent_instrument(text: str, start: int, after: str, *, indirect: bool = False) -> bool:
     """Resolve the last tool reference only up to a change of context."""
-    recent = text[max(0, start - 1024):start]
-    tools = list(_INSTRUMENT.finditer(recent))
+    recent, offset = _source_window(text, start, 1536 if indirect else 1024)
+    tools = list(_INSTRUMENT.finditer(recent, offset))
+    if indirect:
+        tools.extend(_INSTRUMENT_BUBBLE.finditer(recent, offset))
     if not tools:
         return False
     right = _sentence_sides("", after)[1]
     if _LEVEL_INTERFACE.search(right):
         return False
+    last = max(tools, key=lambda match: match.end())
+    if indirect:
+        begin = max(recent.rfind(mark, 0, last.start()) for mark in ".!?") + 1
+        context = recent[begin:] + " " + right
+        if _VIRTUAL_SCENE.search(context) or _TABLETOP.search(context) or _has_interaction(context):
+            return False
+        if _LEVEL_INTERFACE.search(recent, begin, last.start()):
+            return False
     # The same instrument may be read and then moved. A different,
     # unqualified level or the controls for one ends the reference.
-    for cue in _LEVEL_INTERFACE.finditer(recent, tools[-1].end()):
+    for cue in _LEVEL_INTERFACE.finditer(recent, last.end()):
+        if indirect and cue[0].lower() == "level" and _DUE_BACK.match(recent[cue.end():]):
+            if _BORROWER.search(recent[:cue.start()]):
+                continue
         if cue[0].lower() != "level" or not _READING.match(recent[cue.end():]):
             return False
     return True
@@ -1718,6 +1790,10 @@ def _physical_context(before: str, after: str, *, follows_move: bool = False) ->
     return True
 
 
+def _virtual_action(before: str, after: str) -> bool:
+    return any(_VIRTUAL_SCENE.search(side) for side in _sentence_sides(before, after))
+
+
 def _instrument_context(before: str, after: str) -> bool:
     return _physical_context(before, after) and not any(
         _LEVEL_INTERFACE.search(side) for side in _sentence_sides(before, after)
@@ -1759,9 +1835,14 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
         return _INSPECT_TOOL.search(before)
     if not _instrument_context(before, after):
         return None
+    if _SLIDE_DISTANCE.match(after):
+        if _virtual_action(before, after):
+            return None
+        if slide := _POSITION_TOOL.search(before):
+            return slide
     if _BUBBLE_MOVED.match(after) and (bubble := _BUBBLE_OF.search(before)):
         return bubble
-    if _TOOL_BUBBLE.match(after):
+    if _TOOL_BUBBLE.match(after) and not _virtual_action(before, after):
         return _LEVEL_DESCRIPTION.search(before)
     if _IN_HAND.match(after):
         return _CARRY_BY_HAND.search(before) or _INSPECT_TOOL.search(before) or _SECOND_LOOK.search(before)
@@ -1787,6 +1868,15 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
         return _POSITION_TOOL.search(before) or _PLACE_TOOL.search(before) or _INSPECT_TOOL.search(before)
     if _TOOL_ROTATION.match(after) and _previous_placement(text, start, ownership=False):
         return _HANDLE_INSTRUMENT.search(before)
+    # Delivering, returning or looking at an unnamed level requires a
+    # preceding instrument. A physical action alone is ambiguous here.
+    reference = None
+    if _DUE_BACK.match(after):
+        reference = _BORROWER.search(before)
+    elif re.match(_OBJECT_BOUNDARY, after):
+        reference = _DELIVER_TOOL.search(before) or _INSPECT_TOOL.search(before)
+    if reference and _recent_instrument(text, start, after, indirect=True):
+        return reference
     if _TOOL_ORIGIN.match(after) and _previous_placement(text, start, ownership=True):
         return _LEVEL_DESCRIPTION.search(before)
     if _TOOL_PURPOSE.match(after) and (carried := _BRING_TOOL.search(before)):
@@ -1812,11 +1902,12 @@ def _physical_antecedent(
 ) -> bool:
     """Follow the latest physical cue, including the sentence that supplied it."""
     chess = cue is _CHESS_TABLE
-    recent = text[max(0, start - (1536 if chess else 512)):start]
+    railing = cue is _ROUTE
+    recent, offset = _source_window(text, start, 1536 if chess else 512)
     right = _sentence_sides("", after)[1]
     if direct and not _STEPS.search(right):
         cue = _ROAD
-    references = list(cue.finditer(recent))
+    references = list(cue.finditer(recent, offset))
     if not references and not direct:
         return False
     # Repeating the location after the action does not reset its context.
@@ -1837,7 +1928,11 @@ def _physical_antecedent(
         return False
     if chess:
         return True
-    return not (_TABLETOP.search(context) or _HANDOFF_GAME.search(context) or _has_interaction(context))
+    if _has_interaction(context):
+        return False
+    if railing:
+        return not _ROUTE_PLAY.search(context)
+    return not (_TABLETOP.search(context) or _HANDOFF_GAME.search(context))
 
 
 def _earlier_motion(
@@ -2056,7 +2151,11 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # Only infer a switching action after establishing whether an
         # explicit rotation is located on the device ("give the dial
         # one turn on the radio").
-        if _SWITCH.match(after):
+        if switch := _SWITCH.match(after):
+            if switch["back"] and (
+                _CLICK_TO.search(before) or _virtual_action(before, after) or not _physical_context(before, after)
+            ):
+                return False
             # In "on your turn the lights on the board flash", the lights
             # start a new clause. A verb cue can independently license
             # "her" as an object ("saw her turn the lights on").
@@ -2142,6 +2241,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 return False
             if not route and _tabletop_turn(before, after, position):
                 return False
+        if (rail := _RAIL_POSITION.search(before)) and _ROUTE_RAIL.match(after):
+            # Consult the source of the route even when it is also
+            # close enough to satisfy the generic route check below.
+            _, right = _sentence_sides(before, after)
+            return not cost and not command_at(rail.start()) and _physical_antecedent(
+                text, start, after, cue=_ROUTE, direct=bool(_ROUTE.search(right))
+            )
         if not cost and (position or motion) and _earlier_motion(text, start, before, after, position):
             return True
         if position:
@@ -2189,6 +2295,21 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     # Inference is a last resort. A direction, object or idiom can
     # establish the sense without a staircase or a physical mechanism.
     if word == "turn" and not _SPENT_TURN.search(before):
+        perception = None
+        if _INSIDE.match(after):
+            perception = _HEARD_MOVEMENT.search(before)
+        elif _CHANGE_RESULT.match(after):
+            perception = _PERCEIVED_CHANGE.search(before)
+        if perception:
+            return (
+                not command_at(perception.start()) and not _virtual_action(before, after)
+                and _physical_context(before, after)
+            )
+        if (one := _ONE_BEND.search(before)) and (resume := _RESUME_CLIMB.match(after)):
+            return (
+                _DIALOGUE_QUOTES[one[1]] == resume[1] and not command_at(one.start())
+                and _physical_antecedent(text, start, after)
+            )
         if movement := _RESTORE_MOTION.search(before):
             return (
                 not command_at(movement.start()) and _physical_context(before, after, follows_move=True)
