@@ -190,6 +190,13 @@ _CARRIED_LEVEL = _before(
     rf"|(?:saw|see|seen|found|find)[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
 )
 _LEVEL_BUBBLE = _before(rf"(?:the[ \t]+)?bubble[ \t]+(?:in|inside|on)[ \t]+{_TOOL_OWNER}")
+# Keep the carrying verb and equipment together, including when the
+# instrument comes last in the list instead of first.
+_CARRIED_WITH_TOOLS = _before(
+    rf"carr(?:y|ies|ied|ying)[ \t]+(?:{_TOOL_OWNER}[ \t]+"
+    r"(?:notebook|ruler|pencil|tape(?:[ \t]+measure)?|hammer|chisel)"
+    rf"(?:,?[ \t]+and[ \t]+|,[ \t]+)){{1,3}}{_TOOL_OWNER}"
+)
 _OTHER_TOOLS = (
     r"and[ \t]+(?:a|the|two|some)[ \t]+"
     r"(?:notebooks?|rulers?|pencils?|tape[ \t]+measures?|measuring[ \t]+tape|hammers?|chisels?)"
@@ -210,7 +217,10 @@ _BUBBLE_DESCRIPTION = re.compile(
 )
 # The bubble can be the subject of the next clause ("The level's
 # bubble drifted") or a separate observation immediately after a look.
-_BUBBLE_MOTION = r"bubble[ \t]+(?:drift(?:s|ed)?|mov(?:es?|ed)|settle[sd]?|held|wobble[sd]?|slid|trembled)"
+_BUBBLE_VERB = r"drift(?:s|ed)?|mov(?:es?|ed)|settle[sd]?|held|wobble[sd]?|slid|trembled"
+_BUBBLE_MOTION = rf"bubble[ \t]+(?:{_BUBBLE_VERB})"
+_BUBBLE_OF = _before(rf"bubble[ \t]+of[ \t]+{_TOOL_OWNER}")
+_BUBBLE_MOVED = _after(_BUBBLE_VERB)
 _TOOL_BUBBLE = re.compile(rf"^['’]s[ \t]+{_BUBBLE_MOTION}\b", re.I)
 _INSPECT_TOOL = _before(
     rf"(?:(?:look(?:s|ed|ing)?|glanc(?:e[sd]?|ing))[ \t]+at|check(?:s|ed|ing)?)[ \t]+{_TOOL_OWNER}"
@@ -260,6 +270,13 @@ _CARRY_BY_HAND = _before(
     rf"(?:{_CARRY_TOOL}|took|takes?|taking|has|have|had)[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
 )
 _IN_HAND = _after(rf"in[ \t]+{_POSSESSIVE}[ \t]+hands?")
+_SECOND_LOOK = _before(rf"then[ \t]+at[ \t]+{_TOOL_OWNER}")
+_UNDER_ARM = _after(rf"under[ \t]+{_POSSESSIVE}[ \t]+arm")
+_TUCKED_TOOL = _before(rf"tuck(?:s|ed|ing)?[ \t]+{_TOOL_OWNER}")
+_RAISED_TOOL = _before(rf"(?:hold(?:s|ing)?|held)[ \t]+up[ \t]+{_TOOL_OWNER}")
+_READING_AFTER_PLACEMENT = _after(
+    r"down[ \t]+and[ \t]+(?:[a-z]+[ \t]+){1,6}(?:reading|measurement|bubble)"
+)
 _RESTING_TOOL = _after(r"lay|lies|sat|sits|rest(?:ed|s)")
 _MOVING_BUBBLE = re.compile(
     r"\b(?:the|its|a)[ \t]+(?:[a-z-]+[ \t]+){0,2}bubble[ \t]+(?:still[ \t]+)?"
@@ -270,6 +287,7 @@ _POSITION_TOOL = _before(
     rf"[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
 )
 _LAID_DOWN = _after(r"(?:and[ \t]+)?(?:laid|lay|placed|set)[ \t]+it[ \t]+(?:on|across|against|over)")
+_SLIDE_DIRECTION = re.compile(r"^[ \t]+(?:sideways|slowly|carefully)\b", re.I)
 _TOOL_ROTATION = _after(r"(?:a|one)[ \t]+(?:quarter|half|full)[ -]turn")
 _INSTRUMENT = re.compile(
     rf"\b(?:(?:spirit|laser|bubble|{_LEVEL_MATERIAL}|(?:builder|carpenter|surveyor)['’]s)"
@@ -299,6 +317,10 @@ _DESIGNED_TO_TURN = _before(
     rf"(?:{_MECHANISM}|it|they)[ \t]+(?:is|are|was|were)[ \t]+(?:(?:not|never)[ \t]+)?"
     r"(?:supposed|meant|designed|built|intended)[ \t]+to"
 )
+_RESTORE_MOTION = _before(rf"(?:{_MECHANISM}|it|they)[ \t]+{_MODAL}[ \t]+be[ \t]+made[ \t]+to")
+_ROTATING_MACHINE = re.compile(rf"\b{_MECHANISM}\b", re.I)
+_STRUCTURAL_LOAD = _before(r"(?:chang(?:es?|ed|ing)|increas(?:es?|ed|ing)|reduc(?:es?|ed|ing))[ \t]+the")
+_LOADED_PART = _after(r"on[ \t]+the[ \t]+(?:ring|frame|track|mount|shaft|bearing)")
 _BY_HAND = _after(
     r"(?:(?:it|them)[ \t]+)?(?:back[ \t]+)?(?:by[ \t]+hand|manually|with[ \t]+both[ \t]+hands)"
 )
@@ -1191,6 +1213,7 @@ _VIRTUAL_SCENE = re.compile(
     rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|computer|tablet|phone|"
     r"leaderboards?|rankings?|tournaments?)\b", re.I,
 )
+_SUCCESSIVE_BENDS = _before(r"with[ \t]+(?:each|every)")
 _COUNT_BENDS = _before(r"count(?:s|ed|ing)?[ \t]+(?:each|every|the[ \t]+next)")
 _ORDINAL_BEND = _before(rf"(?:tak(?:e[sn]?|ing)|took)[ \t]+the[ \t]+{_ORDINAL_NUMBER}")
 _LIMITED_SIGHT = _after(r"in[ \t]+(?:the[ \t]+)?(?:dark|darkness|fog|mist)")
@@ -1736,10 +1759,22 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
         return _INSPECT_TOOL.search(before)
     if not _instrument_context(before, after):
         return None
+    if _BUBBLE_MOVED.match(after) and (bubble := _BUBBLE_OF.search(before)):
+        return bubble
     if _TOOL_BUBBLE.match(after):
         return _LEVEL_DESCRIPTION.search(before)
     if _IN_HAND.match(after):
-        return _CARRY_BY_HAND.search(before)
+        return _CARRY_BY_HAND.search(before) or _INSPECT_TOOL.search(before) or _SECOND_LOOK.search(before)
+    if _UNDER_ARM.match(after):
+        return _TUCKED_TOOL.search(before)
+    if _READING_AFTER_PLACEMENT.match(after):
+        return _PLACE_TOOL.search(before)
+    if re.match(_OBJECT_BOUNDARY, after) and (raised := _RAISED_TOOL.search(before)):
+        return raised
+    if packed := _CARRIED_WITH_TOOLS.search(before):
+        return packed
+    if _WORK_SURFACE.match(_SLIDE_DIRECTION.sub("", after)) and (placed := _POSITION_TOOL.search(before)):
+        return placed
     if _WORK_SURFACE.match(after):
         return _LEFT_TOOL.search(before) or _INSPECT_TOOL.search(before)
     if _STORAGE_LOCATION.match(after):
@@ -1773,12 +1808,12 @@ def _rescuing_structure(context: str) -> bool:
 
 
 def _physical_antecedent(
-    text: str, start: int, after: str, *, chess: bool = False, direct: bool = False,
+    text: str, start: int, after: str, *, cue: re.Pattern[str] = _STEPS, direct: bool = False,
 ) -> bool:
     """Follow the latest physical cue, including the sentence that supplied it."""
+    chess = cue is _CHESS_TABLE
     recent = text[max(0, start - (1536 if chess else 512)):start]
     right = _sentence_sides("", after)[1]
-    cue = _CHESS_TABLE if chess else _STEPS
     if direct and not _STEPS.search(right):
         cue = _ROAD
     references = list(cue.finditer(recent))
@@ -1915,12 +1950,15 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "game":
         match_end = _CHESS_RESIGNATION.search(before)
         if not match_end and (finished := _MATCH_END.search(before)):
-            if _physical_antecedent(text, start, after, chess=True):
+            if _physical_antecedent(text, start, after, cue=_CHESS_TABLE):
                 match_end = finished
         if match_end:
             return not command_at(match_end.start()) and _physical_context(before, after)
-    if word == "load" and _LOAD_COMPOUND.match(after):
-        return True
+    if word == "load":
+        if _LOAD_COMPOUND.match(after):
+            return True
+        if _LOADED_PART.match(after) and (change := _STRUCTURAL_LOAD.search(before)):
+            return not command_at(change.start()) and _physical_context(before, after)
     if word == "turn":
         if _TURN_END.match(after) or _MATCH_INTERVAL.match(after):
             return False
@@ -2146,4 +2184,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if word == "turn" and any(_REWARD.search(side) for side in _sentence_sides(before, after)):
             return False
         return not command_at(phrase.start(), allow_modifiers=allow_modifiers)
-    return word in _RIGHT and bool(_RIGHT[word].match(after))
+    if word in _RIGHT and _RIGHT[word].match(after):
+        return True
+    # Inference is a last resort. A direction, object or idiom can
+    # establish the sense without a staircase or a physical mechanism.
+    if word == "turn" and not _SPENT_TURN.search(before):
+        if movement := _RESTORE_MOTION.search(before):
+            return (
+                not command_at(movement.start()) and _physical_context(before, after, follows_move=True)
+                and _physical_antecedent(text, start, after, cue=_ROTATING_MACHINE)
+            )
+        if sequence := _SUCCESSIVE_BENDS.search(before):
+            return not command_at(sequence.start()) and _physical_antecedent(text, start, after)
+    return False

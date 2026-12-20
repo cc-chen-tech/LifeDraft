@@ -83,11 +83,17 @@ def _revision_instructions(
         # Count the immutable prefix in the target, including the ending.
         remaining = budget.length.revision_target - measure_narrative_length(preview, budget.language)
         if remaining > 0:
+            # A long last paragraph can use up the whole allowance even
+            # when the model follows the four-paragraph structure.
+            paragraph_limit = budget.length.revision_target // 4
             edit += (
                 f"\n保留已展示的开头，后面再写约{remaining}字，含标点和结尾。"
+                f"开头之后新写的段落，包括结尾段，每段最多{paragraph_limit}字，最多四句。"
                 "聚焦一个场景、一个决定和直接后果。只保留一句关键对白，其余对话用旁白概述。"
                 if budget.language == "zh" else
                 f"\nAfter the visible opening, write about {remaining} more words including the ending. "
+                "After the opening, keep each new paragraph, including the last paragraph, to "
+                f"{paragraph_limit} words at most and no more than four sentences. "
                 "Focus on one scene, one decision and its consequence. "
                 "Keep one key line of dialogue and summarize the rest."
             )
