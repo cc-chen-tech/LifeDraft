@@ -290,7 +290,6 @@ _GIVE_ROTATION = r"(?:give[sn]?|gave|giving)"
 _GIVE_RECIPIENT = rf"{_GIVE_ROTATION}[ \t]+(?:him|her|us|them|you|me)"
 _TURN_ALLOCATION = _before(rf"{_GIVE_RECIPIENT}[ \t]+(?:one|a|1)")
 _RECIPIENT = _before(_GIVE_RECIPIENT)
-_TO_WIN = _after(r"to[ \t]+win")
 _TWIST = _before(
     rf"(?:with|{_GIVE_ROTATION}[ \t]+{_MECHANISM})[ \t]+"
     r"(?:a|one)(?:[ \t]+single)?[ \t]+(?:stiff|firm|slow|hard|quick|careful|deliberate|slight)"
@@ -782,24 +781,39 @@ _ROTATION_ACT = _before(
 )
 _ROTATION_STEP = re.compile(r"(?:^|[.,;!?]|\b(?:and|then|needs?|requires?))[ \t]*\Z", re.I)
 _ROTATION_UNIT = _after(rf"{_ROTATION}|back|to[ \t]+(?:the[ \t]+)?(?:left|right)|of[ \t]+{_MECHANISM}")
-# A second turn in an answer can itself be literal ("Give it a
-# quarter turn"). Check for a game instruction, not another bare verb.
-_REPLY_GAME = re.compile(
-    # A panel or a sign may simply locate the wheel. Check reports
-    # from those sources separately, alongside explicit interface nouns.
-    rf"\b(?:screen|prompt|app|menu|dialog|pop-?up|interface|tooltip|{_CONTROL_NOUN}"
-    r"|games?|bonuses|bonus|scores?|dice|rewards?"
+# A screen can be a door and a button can belong to a coat. Require
+# a display location, an actual operation or a caption for such nouns.
+_CONTROL_CAPTION = r"(?:start|continue|next|back|save|load|restart|play|end|quit|pause|resume)"
+_INTERACTION = re.compile(
+    r"\b(?:menu|dialog[ \t]+box|pop-?up|interface|tooltip|on-?screen|control[ \t]+panel"
+    rf"|games?|bonuses|bonus|scores?|dice|rewards?|to[ \t]+win{_OBJECT_BOUNDARY}"
+    rf"""|["'“‘]?{_CONTROL_CAPTION}["'”’]?[ \t]+{_CONTROL_NOUN}"""
+    rf"|{_CONTROL_NOUN}[ \t]+(?:labelled|labeled|marked|named|called|reading|saying)"
+    r"|(?:on|in|within|inside)[ \t]+(?:[\w-]+[ \t]+){0,4}(?:screen|display|monitor|touchscreen)"
+    # Here "screen" is the location itself, not a modifier in a noun phrase.
+    rf"(?:{_OBJECT_BOUNDARY}|(?=[ \t]+(?:and|or|then|to|for|with|of|on|in|at|above|below|before|after)\b)))\b",
+    re.I,
+)
+_RESOURCE_ACTION = re.compile(
     # A token of respect and a card from home are not game actions.
-    r"|(?:spend(?:s|ing)?|spent|(?:us|mov|receiv|choos)(?:es?|ed|ing)|chose|won|wins?"
+    r"\b(?:(?:spend(?:s|ing)?|spent|(?:us|mov|receiv|choos)(?:es?|ed|ing)|chose|won|wins?"
     r"|(?:collect|gain|claim|earn|award|play|pick|discard)(?:s|ed|ing)?|deals?|dealt|draws?|drew)"
     rf"[ \t]+(?:{_TURN_DETERMINER}[ \t]+)?(?:(?:{_CARDINAL}|\d+)[ \t]+)?"
     r"(?:(?:extra|more|next|remaining|playing)[ \t]+)?(?:tokens?|cards?)(?![ \t]+of\b)"
-    rf"|(?:{_CARDINAL}|\d+)[ \t]+(?:points?|rounds?)"
-    rf"|(?P<count>(?:{_CARDINAL}|\d+)[ \t]+(?:(?:more|whole|full|complete)[ \t]+)?turns?)"
+    rf"|(?:{_CARDINAL}|\d+)[ \t]+rounds?"
+    r")\b", re.I,
+)
+_CONTROL_OPERATION = re.compile(
+    rf"\b(?:{_UI_VERB}|{_NARRATED_OPERATION})[ \t]+(?:on[ \t]+)?(?:the[ \t]+)?"
+    rf"""["'“‘]?{_CONTROL_CAPTION}\b""", re.I,
+)
+# A second turn in an answer can itself be literal ("Give it a
+# quarter turn"). Check for a game instruction, not another bare verb.
+_REPLY_TURN = re.compile(
+    rf"\b(?:(?P<count>(?:{_CARDINAL}|\d+)[ \t]+(?:(?:more|whole|full|complete)[ \t]+)?turns?)"
     r"|(?:extra|bonus|free|remaining|unused|available)[ \t]+turns?"
     rf"|(?:your|this|next|extra|last|final)[ \t]+turn|the[ \t]+turn(?![ \t]+of[ \t]+{_MECHANISM}\b)"
-    rf"|(?P<operation>{_UI_VERB}|{_NARRATED_OPERATION})[ \t]+(?:on[ \t]+)?(?:the[ \t]+)?"
-    r"""["'“‘]?(?:start|continue|next|back|save|load|restart|play|end|quit|pause|resume))\b""", re.I,
+    r")\b", re.I,
 )
 # Read the complement of a physical gesture. An explicit label or a
 # control noun elsewhere in the same answer is still checked on its own.
@@ -1542,6 +1556,18 @@ def _reply_end(text: str, answer: re.Match[str]) -> Optional[int]:
     return possible_end
 
 
+def _has_interaction(fragment: str) -> bool:
+    """Use the same move, reward and control evidence inside and outside a reply."""
+    cues = (_GAME_ACTION, _TABLETOP_ACTION, _BUBBLE_REWARD, _RESOURCE_ACTION, _DIRECT_REPORT, _INTERACTION)
+    if any(cue.search(fragment) for cue in cues):
+        return True
+    if any(command["target"] for command in _COMMAND_START.finditer(fragment)):
+        return True
+    return any(
+        not _GESTURE_PART.match(fragment, operation.start()) for operation in _CONTROL_OPERATION.finditer(fragment)
+    )
+
+
 def _physical_reply(text: str, start: int, end: int) -> bool:
     """Read the answer from the original text, not the short word-sense window."""
     question = text[start - 1:start]
@@ -1552,12 +1578,10 @@ def _physical_reply(text: str, start: int, end: int) -> bool:
     if close is None:
         return False
     reply = " ".join(text[answer.end():close].split())
-    if _GAME_ACTION.search(reply) or _TABLETOP_ACTION.search(reply) or _DIRECT_REPORT.search(reply):
+    if _has_interaction(reply):
         return False
-    for cue in _REPLY_GAME.finditer(reply):
-        if cue["operation"] and _GESTURE_PART.match(reply, cue.start()):
-            continue
-        if not cue["count"] or _TO_WIN.match(reply[cue.end():]):
+    for cue in _REPLY_TURN.finditer(reply):
+        if not cue["count"]:
             return False
         if _ROTATION_ACT.search(reply, 0, cue.start()):
             continue
@@ -1572,7 +1596,7 @@ def _physical_context(before: str, after: str, *, follows_move: bool = False) ->
     """Exclude explicit controls or a move governing an otherwise physical phrase."""
     left, right = _sentence_sides(before, after)
     for side in (left, right):
-        if any(p.search(side) for p in (_GAME_ACTION, _TABLETOP_ACTION, _BUBBLE_REWARD, _LEVEL_INTERFACE)):
+        if _has_interaction(side):
             return False
     if follows_move:
         # An ordinal can be the move just made: "He rolled the dice. The
@@ -1582,6 +1606,12 @@ def _physical_context(before: str, after: str, *, follows_move: bool = False) ->
         if _GAME_ACTION.search(previous) or _TABLETOP_ACTION.search(previous):
             return False
     return True
+
+
+def _instrument_context(before: str, after: str) -> bool:
+    return _physical_context(before, after) and not any(
+        _LEVEL_INTERFACE.search(side) for side in _sentence_sides(before, after)
+    )
 
 
 def _previous_placement(text: str, start: int, *, ownership: bool) -> bool:
@@ -1607,7 +1637,7 @@ def _previous_placement(text: str, start: int, *, ownership: bool) -> bool:
         else:
             place = _PLACE_TOOL.search(left) if _WORK_SURFACE.match(right) else None
         return bool(
-            place and _physical_context(left, right)
+            place and _instrument_context(left, right)
             and not _is_ui_command(left, place.start(), allow_modifiers=True)
         )
     return False
@@ -1615,9 +1645,9 @@ def _previous_placement(text: str, start: int, *, ownership: bool) -> bool:
 
 def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[re.Match[str]]:
     """Resolve the word from the bubble, physical storage or a prior placement."""
-    if _NEXT_BUBBLE.match(after) and _physical_context(before, after.split(".", 1)[1]):
+    if _NEXT_BUBBLE.match(after) and _instrument_context(before, after.split(".", 1)[1]):
         return _INSPECT_TOOL.search(before)
-    if not _physical_context(before, after):
+    if not _instrument_context(before, after):
         return None
     if _TOOL_BUBBLE.match(after):
         return _LEVEL_DESCRIPTION.search(before)
@@ -1794,10 +1824,19 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not command_at(fraction.start())
         if _INSTRUCTION_START.search(before) and _physical_reply(text, start, end):
             return True
+        # An explicit unit identifies the rotation even just after a
+        # tabletop move. Only consult the prior sentence for a bare ordinal.
+        allocation = _TURN_ALLOCATION.search(before)
+        if _ROTATING_OBJECT.match(after) and (reference := allocation or _BEND_REFERENCE.search(before)):
+            return not (
+                cost or _GAME_TURN_QUALIFIER.search(reference[0]) or command_at(reference.start())
+                or not _physical_context(before, after)
+            )
         if not cost and not _game_action_in_sentence(before, after):
-            movement = _MECHANICAL_TWIST.search(before) or _LOCK_OPENED.search(before)
-            if movement:
-                return not command_at(movement.start()) and _physical_context(before, after, follows_move=True)
+            if movement := _MECHANICAL_TWIST.search(before):
+                return not command_at(movement.start()) and _physical_context(before, after)
+            if unlock := _LOCK_OPENED.search(before):
+                return not command_at(unlock.start()) and _physical_context(before, after, follows_move=True)
             if _DESTINATION.match(after) and (bend := _ROUTE_POSITION.search(before)):
                 return (
                     not command_at(bend.start()) and not _tabletop_turn(before, after, bend)
@@ -1822,18 +1861,12 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                     return not command_at(climb.start())
         expression = _TURN_EXPRESSION.search(before)
         if not expression and (after.startswith("?") or _ROTATION_PREDICATE.match(after)):
-            expression = _ROTATION_QUESTION.search(before)
+            if rotation := _ROTATION_QUESTION.search(before):
+                return not command_at(rotation.start()) and _physical_context(before, after)
         if expression or _TURN_IDIOM.match(after):
             return _ordinary_turn_expression(before, after, expression, cost)
         if twist := _TWIST.search(before):
-            return not (_TO_WIN.match(after) or command_at(twist.start()) or _game_action_in_sentence(before, after))
-        # A beneficiary can request a measured turn of the key.
-        allocation = _TURN_ALLOCATION.search(before)
-        if _ROTATING_OBJECT.match(after) and (reference := allocation or _BEND_REFERENCE.search(before)):
-            return not (
-                cost or _GAME_TURN_QUALIFIER.search(reference[0]) or command_at(reference.start())
-                or _game_action_in_sentence(before, after)
-            )
+            return not command_at(twist.start()) and _physical_context(before, after)
         if motion := _ROUNDING_BEND.search(before):
             return not command_at(motion.start()) and not _game_action_in_sentence(before, after)
         if subject := _DESIGNED_TO_TURN.search(before):
@@ -1859,12 +1892,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not _switch_in_game_action(before, after)
         if _POWER_STATE.match(after) and _AUTOMATIC_DEVICE.search(before):
             return not (cost or _switch_in_game_action(before, after))
-        if _BY_HAND.match(after) or _COUNTED_ROTATION.match(after):
+        counted = _COUNTED_ROTATION.match(after)
+        if _BY_HAND.match(after) or counted:
             verb = _DIRECTED_VERB.search(before) or _MANUAL_SUBJECT.search(before)
             if verb or _INSTRUCTION_START.search(before):
-                return not (
-                    command_at(verb.start() if verb else None) or _game_action_in_sentence(before, after)
-                )
+                if command_at(verb.start() if verb else None):
+                    return False
+                return _physical_context(before, after) if counted else not _game_action_in_sentence(before, after)
         if directed := _DIRECTED_OBJECT.match(after):
             return _directed_turn(before, after, directed)
         if route and cost:

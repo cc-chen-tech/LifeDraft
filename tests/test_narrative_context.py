@@ -490,3 +490,92 @@ def test_explicit_mechanical_unit_beats_recipient_but_does_not_hide_an_allocatio
 @pytest.mark.parametrize("ending", ["at the wheel", "of phrase", "in the road"])
 def test_allocation_check_preserves_an_already_identified_sense(ending):
     assert not hits(f"Give me a turn {ending}.")
+
+
+@pytest.mark.parametrize(
+    "physical",
+    [
+        "The wheel beside the screen door.",
+        "The wheel. The button on your coat is caught in it.",
+        "The wheel beside the old window screen.",
+        "The wheel. The brass button on her sleeve caught in a spoke.",
+        "The crank on the screen door.",
+        "The key beside the last link in the chain.",
+        "The wheel. Her shirt button fell into the gap.",
+    ],
+)
+def test_a_location_or_an_article_of_clothing_is_not_in_itself_a_control(physical):
+    exchange = f'"Turn what?" "{physical}"'
+    assert not hits(exchange)
+    assert quick_validate_story(exchange, language="en").passed
+    assert hits(exchange[:-1] + ' Press Next to continue."')
+    assert hits(exchange[:-1] + ' Click the button."')
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "The wheel on the screen.",
+        "The wheel. The screen says to continue.",
+        "The wheel. Use the Next button.",
+        "The wheel. Click the button.",
+        "The wheel. Tap the button labeled Continue.",
+        "The wheel. Select the linked icon.",
+        "The wheel. The button marked Next is on the right.",
+        "The wheel. Activate the control.",
+    ],
+)
+def test_an_actual_interface_in_a_reply_still_qualifies_the_question(label):
+    exchange = f'"Turn what?" "{label}"'
+    assert hits(exchange)
+    assert not quick_validate_story(exchange, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "movement",
+    [
+        "Give the wheel one full turn",
+        "Give the brass crank one complete turn",
+        "Give us one turn of the key",
+        "Turn it twice to the left",
+        "The lock clicked on the second turn of the key",
+        "The mechanism answered with a grinding turn",
+        "Can the crank turn freely",
+        "He made the rotor turn slowly",
+        "The light made the dust turn gold",
+    ],
+)
+@pytest.mark.parametrize(
+    "effect",
+    [
+        "to earn five points",
+        "to receive a bonus",
+        "on the screen",
+        "to draw a card",
+        "and click the Next button",
+        "to earn 15 points",
+        "to collect two tokens",
+        "and press Next",
+        "to win",
+        "and tap Continue",
+    ],
+)
+def test_a_physical_action_with_a_local_reward_move_or_control_is_not_exempt(movement, effect):
+    assert not hits(movement + ".")
+    text = f"{movement} {effect}."
+    assert hits(text)
+    assert not quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize("prior", ["He rolled the dice.", "She played a card.", "He moved a pawn."])
+@pytest.mark.parametrize("motion", ["The lock clicked on the second turn", "The door gave on the third turn"])
+def test_a_specific_unit_disambiguates_a_turn_after_a_move(prior, motion):
+    lead = f"{prior} {motion}"
+    assert hits(lead + ".")
+    for part in ("the key", "the brass crank"):
+        scene = f"{lead} of {part}."
+        assert not hits(scene)
+        assert quick_validate_story(scene, language="en").passed
+        assert len(hits(scene + " End your turn.")) == 1
+        assert hits(f"{lead} of {part} to earn five points.")
+    assert hits(f"{prior} Click {motion} of the key.")
