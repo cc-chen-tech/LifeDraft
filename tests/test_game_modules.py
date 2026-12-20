@@ -1,10 +1,9 @@
 """Tests for game modules: achievements, endings, player_service, story_service, summaries."""
 
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
-
-from src.ai.quick_validator import QuickValidationResult
 
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.game.achievements import AchievementEngine
@@ -364,7 +363,7 @@ class TestStoryService:
         mock_gen = Mock()
         mock_gen.generate_completion.side_effect = ["initial story", "retry story"]
         service = StoryService(ai_generator=mock_gen, language="zh")
-        invalid = QuickValidationResult(passed=False, issues=["故事中使用了第一人称「我」，应使用第三人称"])
+        invalid = SimpleNamespace(passed=False, issues=["故事中使用了第一人称「我」，应使用第三人称"])
 
         with patch("src.ai.quick_validator.quick_validate_story", side_effect=[invalid, invalid]):
             result = service.generate_story_continuation(

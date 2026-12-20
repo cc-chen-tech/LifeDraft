@@ -33,6 +33,7 @@ from src.ai.budgets import (
     GenerationCallTracker,
     GenerationOperation,
     NarrativeKind,
+    length_correction,
     resolve_narrative_budget,
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
@@ -40,15 +41,9 @@ from src.ai.budgets import (
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
 from src.ai.option_generator import OptionGenerator
-from src.ai.prose_length import draft_correction, generate_bounded_prose
-from src.ai.quick_validator import QuickValidationResult, QuickValidator
-from src.ai.story_delivery import (
-    check_round_draft, daily_fact_conflicts, editor_instructions, respects_daily_facts, review_prose,
-)
 from src.ai.story_exceptions import StoryGenerationFailure
-from src.observability.story_delivery import note_action, note_draft, observe_story_delivery
 from src.ai.story_validation import ValidationFinding
-from src.game.daily_timeline import is_daily_timeline, narrative_week
+from src.game.daily_timeline import narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
     build_required_cast_constraints,
@@ -62,6 +57,7 @@ def apply_daily_event_metadata(
     event: GameEvent, player_state: Any, *, language: str = "zh"
 ) -> GameEvent:
     """Stamp every daily event path, including scheduled-event fast paths."""
+    from src.game.daily_timeline import is_daily_timeline
     from src.game.daily_transition import prepare_daily_option_transitions
 
     if is_daily_timeline(player_state):
@@ -193,6 +189,7 @@ class RoundEventGenerator:
     ) -> Optional[GameEvent]:
         """Generate one event, isolating all daily candidate side effects."""
         live_state = self.player_state
+        from src.game.daily_timeline import is_daily_timeline
 
         def discard_candidate_chunk(_chunk: str) -> None:
             """Keep generator output private until the returned event is accepted."""
@@ -388,18 +385,6 @@ class RoundEventGenerator:
             if self._current_event and not self._current_event.options:
                 existing_story = self._current_event.event_description
                 resume_source = "partial_current_event"
-                # A pending event is still a draft. Never send an oversized or
-                # contaminated draft to the option prompt, cache or callback.
-                if existing_story and is_daily_timeline(player_state):
-                    tracker = self._round_tracker()
-                    validator = QuickValidator()
-                    era = validator.extract_era_context(player_state.character_settings)
-                    if draft_correction(existing_story, tracker.budget) or validator.narrative_boundaries(
-                        existing_story, era, self.language
-                    ).repair_spans:
-                        return self._repair_pending_event(
-                            existing_story, player_state, tracker, operation_id=operation_id,
-                        )
                 logger.info(
                     "[Resume Check] Found partial current_event story without options"
                 )
@@ -576,6 +561,7 @@ class RoundEventGenerator:
         logger.info(f"Generating round event: {week_display}, round={current_round}")
 
         # ★ 步骤0: 检查是否有预定事件需要触发
+        from src.game.daily_timeline import is_daily_timeline
 
         scheduled_events = (
             player_state.get_pending_scheduled_events()
@@ -827,64 +813,6 @@ class RoundEventGenerator:
             self._clear_generating_flag()
             raise StoryGenerationFailure(f"Round event generation failed: {e}") from e
 
-    def _round_tracker(self) -> GenerationCallTracker:
-        quality = getattr(self.ai_generator, "quality_level", None) or "expert"
-        return GenerationCallTracker(resolve_narrative_budget(
-            NarrativeKind.ROUND, GenerationOperation.GENERATE,
-            str(getattr(quality, "value", quality)), self.language,
-        ))
-
-    def _edit_sentence(
-        self, instruction: str, settings: Dict[str, Any], tracker: GenerationCallTracker,
-    ) -> str:
-        tracker.consume("prose")
-        return cast(str, self.ai_generator.ai_client.call(
-            language=self.language, system_prompt=editor_instructions(self.language, settings),
-            user_prompt=instruction, temperature=0.3, thinking=False, max_tokens=512,
-            request_timeout=tracker.cap_timeout(), generation_tracker=tracker,
-        ))
-
-    @observe_story_delivery("resume")
-    def _repair_pending_event(
-        self, story: str, state: Any, tracker: GenerationCallTracker, *, operation_id: Optional[str],
-    ) -> GameEvent:
-        """A new option set may be attached only to a checked, in-range draft."""
-        settings = state.character_settings
-        context = self._prompt_context(state)
-        people = [p["name"] for p in _collect_available_people(settings) if p.get("name")]
-
-        def shorten(prompt: str) -> str:
-            return cast(str, self.ai_generator.generate_completion(
-                prompt=prompt, language=self.language, thinking=False,
-                max_tokens=tracker.budget.max_output_tokens, generation_tracker=tracker,
-                request_timeout=tracker.cap_timeout(), retry_count=1,
-            ))
-
-        text = generate_bounded_prose(
-            "保留人物与事实，只返回完整正文。" if self.language == "zh"
-            else "Preserve the characters and facts. Return only the complete story.",
-            tracker, shorten, initial_draft=story,
-        )
-        text, result = review_prose(
-            text, language=self.language, tracker=tracker,
-            check=lambda draft: check_round_draft(
-                draft, player_state=context, character_settings=settings, language=self.language,
-                available_people=people,
-            ),
-            replace=lambda request: self._edit_sentence(request, settings, tracker),
-        )
-        if not result.passed or not respects_daily_facts(text, state):
-            raise StoryGenerationFailure("Invalid pending event revision", findings=result.hard_findings)
-        note_action("options")
-        event = cast(GameEvent, self.ai_generator.generate_options_only(
-            story_description=text, player_state=context, character_settings=settings,
-            language=self.language, generation_tracker=tracker,
-        ))
-        apply_daily_event_metadata(event, state, language=self.language)
-        self._current_event = event
-        state.current_event_data = event.model_dump()
-        return event
-
     def _generate_options_only_with_timeout(
         self,
         *,
@@ -937,15 +865,35 @@ class RoundEventGenerator:
         if not existing_story:
             return True
 
+        from src.ai.quick_validator import quick_validate_story
+
         available_people_names = [
             p.get("name", "")
             for p in _collect_available_people(character_settings)
             if p.get("name")
         ]
-        quick_result = check_round_draft(
-            existing_story, player_state=player_state, character_settings=character_settings,
-            available_people=available_people_names, language=language,
+        quick_result = quick_validate_story(
+            story_text=existing_story,
+            character_settings=character_settings,
+            available_people=available_people_names,
+            language=language,
         )
+        from src.ai.daily_opening import (
+            split_daily_opening_issues,
+            validate_daily_first_opening,
+        )
+
+        daily_issues = validate_daily_first_opening(
+            existing_story,
+            player_state,
+            character_settings,
+            language,
+        )
+        daily_hard, daily_warnings = split_daily_opening_issues(daily_issues)
+        quick_result.issues.extend(daily_hard)
+        quick_result.warnings.extend(daily_warnings)
+        if daily_hard:
+            quick_result.passed = False
         if quick_result.passed:
             if quick_result.warnings:
                 logger.info(
@@ -1107,7 +1055,6 @@ class RoundEventGenerator:
 
         return walk(character_settings)
 
-    @observe_story_delivery("round")
     def _generate_scheduled_event(
         self,
         scheduled_events: list[Dict[str, Any]],
@@ -1132,12 +1079,14 @@ class RoundEventGenerator:
         if status_callback:
             status_callback("generating_scheduled_event")
 
+        from src.game.daily_timeline import is_daily_timeline
+
         daily_mode = is_daily_timeline(player_state)
         attempts_used = 0
 
         # 合并多个预定事件的信息（如果有多个）
         descriptions = []
-        all_parties: set[str] = set()
+        all_parties = set()
         event_hints = []
         max_importance = "normal"
         from src.game.constants import IMPORTANCE_ORDER
@@ -1182,6 +1131,7 @@ class RoundEventGenerator:
 
             sys_prompt = get_system_prompt("story_novelist", self.language)
 
+            from src.ai.quick_validator import quick_validate_story
             from src.ai.utils import extract_json
 
             available_people_names = [
@@ -1192,47 +1142,47 @@ class RoundEventGenerator:
             last_validation_error = ""
             last_rejected_story = ""
             last_validation_findings: list[ValidationFinding] = []
-            raw_quality = getattr(self.ai_generator, "quality_level", None) or "expert"
-            quality_level = str(getattr(raw_quality, "value", raw_quality))
-            generation_tracker = self._round_tracker() if daily_mode or get_feature("unified_narrative_budgets") else None
-            narrative_budget = generation_tracker.budget if generation_tracker else None
+            raw_quality_level = (
+                getattr(self.ai_generator, "quality_level", None) or "expert"
+            )
+            quality_level = str(getattr(raw_quality_level, "value", raw_quality_level))
+            narrative_budget = (
+                resolve_narrative_budget(
+                    NarrativeKind.ROUND,
+                    GenerationOperation.GENERATE,
+                    quality_level,
+                    self.language,
+                )
+                if is_daily_timeline(player_state)
+                or get_feature("unified_narrative_budgets")
+                else None
+            )
+            generation_tracker = (
+                GenerationCallTracker(narrative_budget)
+                if narrative_budget is not None
+                else None
+            )
             max_attempts = (
                 narrative_budget.prose_call_limit if narrative_budget is not None else 2
             )
 
-            def check(candidate: str) -> QuickValidationResult:
-                return check_round_draft(
-                    candidate, player_state=state_dict, character_settings=character_settings,
-                    available_people=available_people_names, required_people=sorted(all_parties),
-                    language=self.language,
-                )
-
-            def edit_sentence(instruction: str) -> str:
-                assert generation_tracker is not None
-                return self._edit_sentence(instruction, character_settings, generation_tracker)
-
-            over_limit = False
             for attempt in range(max_attempts):
-                # A local edit consumes a prose call too. Preserve the specific
-                # failure if that edit used the last available call.
-                if generation_tracker and generation_tracker.prose_calls >= max_attempts:
-                    break
                 attempts_used = attempt + 1
                 prompt_for_attempt = prompt
                 if attempt > 0 and last_validation_error:
                     if self.language == "zh":
                         prompt_for_attempt += (
-                            "\n\n【预定事件修订】\n"
+                            "\n\n【快速一致性修正 - 必须重写】\n"
                             f"{last_validation_error}\n"
                             f"【上一稿全文】\n{last_rejected_story}\n【上一稿结束】\n"
-                            "保留既有情节及可用人物，按要求修订并返回完整事件 JSON。"
+                            "请重新生成这个预定事件，严格使用可用人物列表、预设关键人物和既有人设。"
                         )
                     else:
                         prompt_for_attempt += (
-                            "\n\n[Scheduled event revision]\n"
+                            "\n\n[Quick Consistency Fix - Regenerate Required]\n"
                             f"{last_validation_error}\n"
                             f"[Previous draft]\n{last_rejected_story}\n[End draft]\n"
-                            "Revise the draft, preserving the plot, approved characters and setting. Return complete event JSON."
+                            "Regenerate this scheduled event using the available people, preset cast, and existing setting."
                         )
                     if status_callback:
                         status_callback(
@@ -1246,9 +1196,6 @@ class RoundEventGenerator:
 
                 if generation_tracker is not None:
                     generation_tracker.consume("prose")
-                if attempt:
-                    note_action("condense" if over_limit else "full_rewrite")
-                over_limit = False
                 response = self.ai_generator.ai_client.call(
                     language=self.language,
                     system_prompt=sys_prompt,
@@ -1259,7 +1206,7 @@ class RoundEventGenerator:
                         if narrative_budget is not None
                         else get_generation_budget(quality_level).max_tokens
                     ),
-                    stream_callback=None,
+                    stream_callback=None if narrative_budget else stream_callback,
                     thinking=False,
                     request_timeout=(
                         generation_tracker.cap_timeout()
@@ -1278,12 +1225,9 @@ class RoundEventGenerator:
                         if isinstance(raw_event_desc, str)
                         else ""
                     )
-                    note_draft(event_desc)
                     if narrative_budget is not None:
-                        correction = draft_correction(event_desc, narrative_budget)
+                        correction = length_correction(event_desc, narrative_budget)
                         if correction:
-                            note_action("rejected")
-                            over_limit = True
                             last_validation_error = correction
                             last_rejected_story = event_desc
                             last_validation_findings = []
@@ -1295,33 +1239,8 @@ class RoundEventGenerator:
                     )
 
                     if event_desc:
-                        event_desc, quick_result = review_prose(
-                            event_desc, language=self.language, tracker=generation_tracker,
-                            check=check, replace=edit_sentence if generation_tracker else None,
-                        )
-                        if not quick_result.passed:
-                            last_validation_error = "; ".join(quick_result.issues)
-                            last_rejected_story = event_desc
-                            last_validation_findings = list(quick_result.hard_findings)
-                            logger.warning(
-                                "Scheduled event quick validation failed: %s",
-                                quick_result.issues,
-                            )
-                            continue
-
-                        # Recheck the complete draft, including replacement sentences,
-                        # before committing choices or streaming anything to the reader.
-                        if daily_mode:
-                            conflicts = daily_fact_conflicts(event_desc, player_state)
-                            if conflicts:
-                                last_validation_error = "; ".join(c.message for c in conflicts)
-                                last_rejected_story = event_desc
-                                last_validation_findings = conflicts
-                                continue
-
                         options = OptionGenerator.complete_new_event_options(
                             options,
-                            character_settings=character_settings,
                             story_description=event_desc,
                             language=self.language,
                             decision_history=state_dict.get("decision_history", []),
@@ -1335,11 +1254,46 @@ class RoundEventGenerator:
                             state_dict,
                             language=self.language,
                         )
+                        quick_result = quick_validate_story(
+                            story_text=event_desc,
+                            character_settings=character_settings,
+                            available_people=available_people_names,
+                            required_people=sorted(all_parties),
+                            language=self.language,
+                        )
+                        from src.ai.daily_opening import (
+                            split_daily_opening_issues,
+                            validate_daily_first_opening,
+                        )
+
+                        daily_issues = validate_daily_first_opening(
+                            event_desc,
+                            state_dict,
+                            character_settings,
+                            self.language,
+                        )
+                        daily_hard, daily_warnings = split_daily_opening_issues(
+                            daily_issues
+                        )
+                        quick_result.issues.extend(daily_hard)
+                        quick_result.warnings.extend(daily_warnings)
+                        if daily_hard:
+                            quick_result.passed = False
+                        if not quick_result.passed:
+                            last_validation_error = "; ".join(quick_result.issues)
+                            last_rejected_story = event_desc
+                            last_validation_findings = list(quick_result.hard_findings)
+                            logger.warning(
+                                "Scheduled event quick validation failed: %s",
+                                quick_result.issues,
+                            )
+                            continue
+
                         event = GameEvent(
                             event_description=event_desc,
                             options=options,
                         )
-                        if stream_callback:
+                        if narrative_budget is not None and stream_callback:
                             stream_callback(event_desc)
                         logger.info(f"成功生成预定事件: {event_desc[:60]}...")
                         return event
@@ -1353,7 +1307,6 @@ class RoundEventGenerator:
 
             # Legacy weekly rounds keep their deterministic compatibility fallback.
             logger.warning("解析预定事件响应失败，使用简化版本")
-            note_action("fallback")
             return self._generate_simple_scheduled_event(scheduled_events, player_state)
 
         except StoryGenerationFailure:
@@ -1365,7 +1318,6 @@ class RoundEventGenerator:
                     f"scheduled event generation failed: {type(e).__name__}",
                     attempts_used=attempts_used,
                 ) from e
-            note_action("fallback")
             return self._generate_simple_scheduled_event(scheduled_events, player_state)
 
     def _build_scheduled_event_prompt(
@@ -1379,7 +1331,7 @@ class RoundEventGenerator:
 
         # 合并预定事件信息
         descriptions = []
-        all_parties: set[str] = set()
+        all_parties = set()
         event_hints = []
 
         for se in scheduled_events:

@@ -1082,8 +1082,7 @@ async def test_opening_sse_never_appends_fallback_or_exposes_errors_after_partia
         result = await opening_sse(gen, "en")
         replay = await opening_sse(gen, "en")
     assert result[-1][0] == "error"
-    # No complete sentence was safe to preview before the provider stopped.
-    assert [text for kind, text in result if kind == "story"] == []
+    assert [text for kind, text in result if kind == "story"] == ["The door "]
     assert "private provider data" not in str(result)
     assert replay[-1] == ("complete", {"full_story": "A complete opening."})
     assert len(requests) == 3
@@ -1853,19 +1852,3 @@ def test_second_short_opening_still_fails_closed(smoke_text):
         with pytest.raises(ValueError, match="opening_length"):
             _run_text_checks(gen)
     assert len(requests) == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("language,pieces,expected", [
-    ("en", ["Click End", " Turn. ", "Mara waited."], "Mara waited."),
-    ("zh", ["她抬头。点", "击继", "续。月亮出来了。"], "她抬头。月亮出来了。"),
-])
-async def test_opening_joins_control_before_publishing_or_caching(opening_sse, language, pieces, expected):
-    with provider(_opening_response(*pieces)) as (gen, requests, _):
-        first = await opening_sse(gen, language)
-        replay = await opening_sse(gen, language)
-    assert replay[0] == ("status", {"phase": "cached"})
-    assert len(requests) == 1
-    for frames in (first, replay):
-        assert frames[-1] == ("complete", {"full_story": expected})
-        assert "".join(text for kind, text in frames if kind == "story") == expected

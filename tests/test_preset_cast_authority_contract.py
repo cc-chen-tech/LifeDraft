@@ -500,7 +500,7 @@ def test_quick_validator_deduplicates_one_actor_across_consumed_actions() -> Non
 
     assert result.passed
     assert result.issues == []
-    assert result.warnings == ["ambiguous_meta_word"]  # 任务 is advisory, no additional actor.
+    assert result.warnings == []
 
 
 def test_quick_validator_rejects_plot_drivers_after_discourse_markers() -> None:

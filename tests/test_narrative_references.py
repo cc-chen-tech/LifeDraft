@@ -2,11 +2,13 @@
 
 import pytest
 
-from src.ai.quick_validator import quick_validate_story
-
-from tests.compare_story_signals import advisory_words, assert_disposition, control_words, signal_words
+from src.ai.quick_validator import QuickValidator, quick_validate_story
 
 pytestmark = pytest.mark.unit
+
+
+def _hits(text):
+    return QuickValidator()._check_forbidden_words(text, "en")
 
 
 @pytest.mark.parametrize(
@@ -53,11 +55,11 @@ pytestmark = pytest.mark.unit
     ],
 )
 def test_physical_meaning_does_not_spill_into_adjacent_controls(scene):
-    assert not control_words(scene)
+    assert not _hits(scene)
     assert quick_validate_story(scene, language="en").passed
     for label in ("Click Save.", "End the turn.", "Select Level."):
-        assert len(control_words(f"{scene} {label}")) == 1
-        assert len(control_words(f"{label} {scene}")) == 1
+        assert len(_hits(f"{scene} {label}")) == 1
+        assert len(_hits(f"{label} {scene}")) == 1
 
 
 @pytest.mark.parametrize(
@@ -104,9 +106,8 @@ def test_physical_meaning_does_not_spill_into_adjacent_controls(scene):
 )
 def test_owning_a_tool_is_not_enough_to_silence_another_word(control):
     prefix = "She held a spirit level. They watched the wheel turn. "
-    assert signal_words(control)
-    assert signal_words(prefix + control) == signal_words(prefix) + signal_words(control)
-    assert control_words(prefix + control) == control_words(control)
+    assert _hits(control)
+    assert _hits(prefix + control) == _hits(control)
 
 
 @pytest.mark.parametrize(
@@ -127,7 +128,7 @@ def test_owning_a_tool_is_not_enough_to_silence_another_word(control):
 @pytest.mark.parametrize("lead", ["Click ", "Select the button marked “", "Tap "])
 def test_explicit_controls_beat_physical_predicates(lead, label):
     text = lead + label + ("”" if lead.endswith("“") else "") + "."
-    assert len(signal_words(text)) == 1, text
+    assert len(_hits(text)) == 1, text
 
 
 @pytest.mark.parametrize(
@@ -142,10 +143,10 @@ def test_explicit_controls_beat_physical_predicates(lead, label):
     ],
 )
 def test_dialogue_can_put_a_speaker_between_an_offer_and_its_physical_reason(speech):
-    assert not control_words(speech)
+    assert not _hits(speech)
     for prefix in ("Click ", "Press the button labeled ", "Choose "):
-        assert len(control_words(prefix + speech)) == 1
-    assert len(control_words(speech + " End your turn.")) == 1
+        assert len(_hits(prefix + speech)) == 1
+    assert len(_hits(speech + " End your turn.")) == 1
 
 
 @pytest.mark.parametrize(
@@ -166,19 +167,19 @@ def test_dialogue_can_put_a_speaker_between_an_offer_and_its_physical_reason(spe
     ],
 )
 def test_unrelated_or_playable_dialogue_still_mentions_a_turn(line):
-    assert advisory_words(line)
+    assert _hits(line)
 
 
 @pytest.mark.parametrize("text", ["She began with the level.", "He lowered the level.", "The level tells me."])
 def test_unqualified_level_reference_stays_ambiguous(text):
-    assert len(advisory_words(text)) == 1
+    assert len(_hits(text)) == 1
 
 
 @pytest.mark.parametrize("object_name", ["photo", "map", "spreadsheet", "file", "drawing", "bookmark", "email", "note"])
 @pytest.mark.parametrize("verb", ["tried", "was trying"])
 def test_a_more_recent_object_supersedes_the_building(object_name, verb):
     text = f"The building needed repairs. She opened the {object_name}. She {verb} to save it."
-    assert len(advisory_words(text)) == 1
+    assert len(_hits(text)) == 1
 
 
 @pytest.mark.parametrize(
@@ -192,7 +193,7 @@ def test_a_more_recent_object_supersedes_the_building(object_name, verb):
     ],
 )
 def test_control_or_play_evidence_in_the_same_utterance_wins(text):
-    assert any("'turn'" in issue for issue in advisory_words(text))
+    assert any("'turn'" in issue for issue in _hits(text))
 
 
 @pytest.mark.parametrize(
@@ -207,7 +208,7 @@ def test_control_or_play_evidence_in_the_same_utterance_wins(text):
 )
 def test_a_relative_verb_or_later_unrelated_move_does_not_make_a_game(speech):
     assert quick_validate_story(speech, language="en").passed
-    assert not control_words(speech)
+    assert not _hits(speech)
 
 
 @pytest.mark.parametrize(
@@ -226,8 +227,8 @@ def test_a_relative_verb_or_later_unrelated_move_does_not_make_a_game(speech):
 def test_next_action_can_identify_game_dialogue_despite_a_subject_or_step(action):
     phrase = '"Your turn," she said. "Because you have the key." '
     text = phrase + action
-    assert_disposition(text, edit=False)
-    assert len(advisory_words(text)) == 1
+    assert not quick_validate_story(text, language="en").passed
+    assert len(_hits(text)) == 1
 
 
 @pytest.mark.parametrize(
@@ -237,7 +238,7 @@ def test_next_action_can_identify_game_dialogue_despite_a_subject_or_step(action
     ],
 )
 def test_turn_as_a_noun_in_the_handoff_reason_still_counts(reason):
-    assert advisory_words(f'"Your turn," she said. "Since you hold the key that {reason}."')
+    assert _hits(f'"Your turn," she said. "Since you hold the key that {reason}."')
 
 
 @pytest.mark.parametrize(
@@ -255,8 +256,8 @@ def test_turn_as_a_noun_in_the_handoff_reason_still_counts(reason):
     ],
 )
 def test_closest_tool_must_precede_the_word_and_remain_relevant(scene):
-    assert len(advisory_words(scene)) >= (2 if "In the game" in scene else 1)
-    assert_disposition(scene, edit=False)
+    assert len(_hits(scene)) == (2 if "In the game" in scene else 1)
+    assert not quick_validate_story(scene, language="en").passed
 
 
 @pytest.mark.parametrize(
@@ -265,8 +266,8 @@ def test_closest_tool_must_precede_the_word_and_remain_relevant(scene):
 )
 def test_an_object_without_an_article_can_still_be_saved(object_name):
     text = f"The building needed repairs. She opened {object_name}. She tried to save it."
-    assert len(advisory_words(text)) == 1
-    assert_disposition(text, edit=False)
+    assert len(_hits(text)) == 1
+    assert not quick_validate_story(text, language="en").passed
 
 
 @pytest.mark.parametrize(
@@ -288,8 +289,8 @@ def test_an_object_without_an_article_can_still_be_saved(object_name):
     ],
 )
 def test_inflected_operations_keep_their_control_labels(text):
-    assert len(signal_words(text)) == 1
-    assert_disposition(text, edit=not text.startswith("He clicked Watch"))
+    assert len(_hits(text)) == 1
+    assert not quick_validate_story(text, language="en").passed
 
 
 @pytest.mark.parametrize(
@@ -309,7 +310,7 @@ def test_inflected_operations_keep_their_control_labels(text):
     ],
 )
 def test_narrated_operation_ends_with_the_labeled_or_physical_object(text):
-    assert not control_words(text)
+    assert not _hits(text)
 
 
 @pytest.mark.parametrize(
@@ -320,11 +321,11 @@ def test_narrated_operation_ends_with_the_labeled_or_physical_object(text):
     "label", ["Turn The Wheel", "Watch This Thing Turn", "Save Them A Trip", "Level The Tripod", "Set The Level On The Workbench"]
 )
 def test_inflected_operations_can_introduce_a_title_without_quotes(operation, label):
-    assert len(advisory_words(f"He {operation} {label}.")) == 1
-    assert not control_words(f"He {operation} the red button and watched this thing turn.")
+    assert len(_hits(f"He {operation} {label}.")) == 1
+    assert not _hits(f"He {operation} the red button and watched this thing turn.")
 
 
 def test_intervening_measurement_does_not_reset_the_tool_reference():
     scene = "She held a spirit level. The level showed a slight tilt. She lowered the level and looked around."
-    assert not control_words(scene)
-    assert len(advisory_words(scene + " She started the next level.")) >= 1
+    assert not _hits(scene)
+    assert len(_hits(scene + " She started the next level.")) == 1

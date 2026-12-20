@@ -8,20 +8,8 @@ from src.ai.budgets import GenerationCallTracker
 from src.ai.generation_budget import get_generation_budget
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
-from src.observability.story_delivery import note_action
-
-# A semantic reviewer may suggest stylistic improvements but cannot turn a
-# literary preference into a contradiction with the continuity ledger.
-_ADVISORY_DIMENSIONS = frozenset({
-    "style", "literary_quality", "style_quality", "pacing", "tone", "prose", "literary_style",
-    "文风", "文学质量", "节奏", "语气", "文笔", "写作风格",
-})
 
 logger = logging.getLogger(__name__)
-
-
-def _editorial(dimension: str) -> bool:
-    return str(dimension).strip().casefold().replace(" ", "_") in _ADVISORY_DIMENSIONS
 
 
 @dataclass
@@ -190,7 +178,6 @@ class ConsistencyValidator:
 
             if generation_tracker is not None:
                 generation_tracker.consume("validation")
-            note_action("semantic")
             response = self.client.call(
                 system_prompt=system_prompt,
                 user_prompt=prompt,
@@ -265,7 +252,7 @@ class ConsistencyValidator:
                 dimension = raw.get("dimension", "unknown")
                 # ★ 直接使用 AI 返回的 severity，不做硬性升级
                 severity = raw.get("severity", "WARNING").upper()
-                if severity not in ("CRITICAL", "WARNING") or _editorial(dimension):
+                if severity not in ("CRITICAL", "WARNING"):
                     severity = "WARNING"
 
                 description = raw.get("description", "")
@@ -305,8 +292,6 @@ class ConsistencyValidator:
                 if should_retry:
                     retry_reason = "存在严重问题" if language == "zh" else "Critical issues found"
 
-            if issues and all(_editorial(i.dimension) for i in issues):
-                should_retry = False
             passed = not should_retry
 
             # Build fix instructions for retry
@@ -564,7 +549,6 @@ class ConsistencyValidator:
 
             if generation_tracker is not None:
                 generation_tracker.consume("validation")
-            note_action("semantic")
             response = self.client.call(
                 system_prompt=system_prompt,
                 user_prompt=prompt,
