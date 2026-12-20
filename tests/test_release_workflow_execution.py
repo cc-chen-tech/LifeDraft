@@ -58,16 +58,17 @@ const github = {rest: {git: {
     "event,trigger,bypass,smoke,push_e2e,scheduled_e2e,allowed",
     [
         ("workflow_run", "E2E Tests", False, None, "success", None, True),
-        ("workflow_run", "Model Smoke", False, "success", "success", None, True),
-        ("workflow_run", "Model Smoke", False, "failure", "success", None, False),
+        ("workflow_dispatch", "", False, "success", "success", None, True),
+        ("workflow_dispatch", "", False, "failure", "success", None, False),
+        ("workflow_dispatch", "", False, None, "success", None, False),
         ("workflow_dispatch", "", True, "failure", "success", None, False),
         ("workflow_dispatch", "", True, "success", "success", None, True),
         ("workflow_dispatch", "", True, None, "success", None, False),
         ("workflow_run", "E2E Tests", False, None, "success", "in_progress", True),
-        ("workflow_run", "Model Smoke", False, "success", "success", "failure", True),
-        ("workflow_run", "Model Smoke", False, "success", "failure", "success", False),
-        ("workflow_run", "Model Smoke", False, "success", None, "success", False),
-        ("workflow_run", "Model Smoke", False, "success", "in_progress", "success", False),
+        ("workflow_dispatch", "", False, "success", "success", "failure", True),
+        ("workflow_dispatch", "", False, "success", "failure", "success", False),
+        ("workflow_dispatch", "", False, "success", None, "success", False),
+        ("workflow_dispatch", "", False, "success", "in_progress", "success", False),
     ],
 )
 def test_release_gate_requires_smoke_for_every_deployment(
@@ -115,3 +116,84 @@ const github = {rest: {actions: {
         harness = harness.replace(token, value)
     result = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10)
     assert (result.returncode == 0) is allowed, result.stderr
+
+
+def _release_workflow(name):
+    # BaseLoader keeps YAML's "on" key, which safe_load interprets as True.
+    return yaml.load(
+        (ROOT / ".github" / "workflows" / name).read_text(),
+        Loader=yaml.BaseLoader,
+    )
+
+
+@pytest.mark.parametrize("requested", [False, True], ids=["smoke-only", "publish"])
+def test_one_explicit_path_from_model_smoke_to_production(requested):
+    """Successful main smoke with deployment disabled previously still reached ECS."""
+    smoke = _release_workflow("model-smoke.yml")
+    production = _release_workflow("deploy-production.yml")
+    trigger = production["on"]["workflow_run"]
+    assert trigger["branches"] == ["main"]
+    assert trigger["types"] == ["completed"]
+    assert smoke["on"]["workflow_dispatch"]["inputs"]["deploy_after_success"]["default"] == "false"
+    job = smoke["jobs"]["request-deploy"]
+    assert job["needs"] == "model-smoke"
+    assert production["jobs"]["deploy"]["needs"] == "verify-ci"
+    assert "workflow_dispatch" in production["on"]
+    code = """
+const inputs = { deploy_after_success: REQUESTED };
+const github = { event_name: 'workflow_dispatch', event: {} };
+const dispatch = Boolean(SMOKE_IF);
+github.event_name = 'workflow_run';
+github.event = {workflow_run: {name: "Model Smoke", event: "workflow_dispatch", conclusion: "success"}};
+const listener = LISTENS && Boolean(VERIFY_IF) && Boolean(DEPLOY_IF);
+github.event_name = 'workflow_dispatch';
+github.event = {};
+const explicit = dispatch && Boolean(VERIFY_IF) && Boolean(DEPLOY_IF);
+console.log(JSON.stringify({listener, explicit}));
+"""
+    jobs = production["jobs"]
+    for token, value in (
+        ("REQUESTED", json.dumps(requested)),
+        ("LISTENS", json.dumps(smoke["name"] in trigger["workflows"])),
+        ("SMOKE_IF", job["if"]),
+        ("VERIFY_IF", jobs["verify-ci"]["if"]),
+        ("DEPLOY_IF", jobs["deploy"]["if"]),
+    ):
+        code = code.replace(token, value)
+    output = subprocess.run(
+        ["node", "-e", code], capture_output=True, text=True, check=True, timeout=10
+    )
+    assert json.loads(output.stdout) == {"listener": False, "explicit": requested}
+    assert trigger["workflows"] == ["E2E Tests"]
+    assert jobs["deploy"]["if"] == "github.event_name == 'workflow_dispatch'"
+
+
+@pytest.mark.parametrize(
+    "source,conclusion,expect_smoke",
+    [
+        ("push", "success", True),
+        ("push", "failure", False),
+        ("push", "cancelled", False),
+        ("schedule", "success", False),
+        ("pull_request", "success", False),
+        ("workflow_dispatch", "success", False),
+    ],
+)
+def test_main_e2e_can_only_prepare_protected_smoke(source, conclusion, expect_smoke):
+    jobs = _release_workflow("deploy-production.yml")["jobs"]
+    assert jobs["request-smoke"]["needs"] == "verify-ci"
+    script = jobs["request-smoke"]["steps"][0]["with"]["script"]
+    assert "workflow_id: 'model-smoke.yml'" in script
+    assert "deploy_after_success: 'true'" in script
+    event = {"name": "E2E Tests", "event": source, "conclusion": conclusion}
+    code = f"""
+const github = {{ event_name: "workflow_run", event: {{ workflow_run: {json.dumps(event)} }} }};
+const verify = Boolean({jobs['verify-ci']['if']});
+const prepare = verify && Boolean({jobs['request-smoke']['if']});
+const deploy = verify && Boolean({jobs['deploy']['if']});
+console.log(JSON.stringify({{prepare, deploy}}));
+"""
+    output = subprocess.run(
+        ["node", "-e", code], capture_output=True, text=True, check=True, timeout=10
+    )
+    assert json.loads(output.stdout) == {"prepare": expect_smoke, "deploy": False}
