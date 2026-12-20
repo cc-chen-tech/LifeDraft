@@ -131,3 +131,50 @@ def test_locations_and_physical_antecedents(text):
 def test_match_and_display_signals_override_weak_references(text):
     assert hits(text)
     assert not quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She watched the wheel turn, its rim cracked at two points.",
+        "She let it turn, checking the alignment at two points.",
+        "She made the wheel turn, checking the rim at three points.",
+        "She watched the wheel turn, tracing a line between two points.",
+        "He watched the wheel turn, noting the two points where the rim bent.",
+        "She watched the wheel turn, looking for two reference points.",
+        "She watched the wheel turn, looking for the marked points.",
+        "She watched the wheel turn, looking for its balance point.",
+        "She took the first turn in the dark stairwell.",
+        "He took the second turn in the fog along the mountain road.",
+        "She took the first turn in the dark, then stepped onto the stairs.",
+        "He took the third turn in the mist on the forest trail.",
+    ],
+)
+def test_geometry_and_paths_with_a_location_after_the_action(scene):
+    assert not hits(scene)
+    assert len(hits(scene + " End your turn.")) == 1
+    assert hits("Click " + scene)
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She let it turn to earn two points.",
+        "She let it turn, earning fifteen points.",
+        "She watched the wheel turn and received 20 points.",
+        "She let it turn, which gave her three points.",
+        "She let it turn, scoring two points.",
+        "She let it turn for two points.",
+        "She let it turn for 20 extra points.",
+        "She let it turn, earning 15 bonus points.",
+        "She watched the wheel turn and collected thirty points.",
+        "She let it turn and earned two extra moves.",
+        "She took the first turn in the dark stairwell on the screen.",
+        "He took the second turn in the fog along the mountain road and rolled the dice.",
+        "He took the second turn in the fog along the mountain road to earn five points.",
+        "She took the second turn in the mist. She saw the stairs.",
+        "Click Take the First Turn in the Dark Stairwell.",
+    ],
+)
+def test_scoring_and_control_signals_beat_locations(scene):
+    assert hits(scene)

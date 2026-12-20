@@ -1491,13 +1491,24 @@ _SEPARATE_EVENT = _before(
 )
 
 
-_BUBBLE_REWARD = re.compile(
-    rf"\b(?:(?:extra|bonus|additional|free)[ \t]+moves?|(?:\d+|{_CARDINAL})[ \t]+points?)\b", re.I,
+# Points can also be locations on a surface. Require scoring or an
+# explicit reward rather than treating a count as a score by itself.
+_SCORE_AMOUNT = (
+    rf"(?:\d+|a|an|{_CARDINAL}|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
+    rf"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]{_CARDINAL})?)"
+)
+_REWARD = re.compile(
+    r"\b(?:extra|bonus|additional|free)[ \t]+moves?\b"
+    r"|\b(?:worth|for|costs?|gave|giv(?:es?|ing)|won|lost|wins?|winning|"
+    r"(?:earn|gain|award|collect|grant)(?:s|ed|ing)?|(?:receiv|scor|los)(?:e[sd]?|ing))"
+    rf"(?:[ \t]+(?:me|us|them|you|him|her))?[ \t]+(?:{_SCORE_AMOUNT}[ \t]+)?"
+    r"(?:(?:extra|bonus|additional|victory|action|skill)[ \t]+)?points?\b"
+    r"|[+][ \t]*\d+[ \t]+points?\b", re.I,
 )
 
 
 def _bubble_game(before: str, after: str) -> bool:
-    return any(_GAME_ACTION.search(side) or _BUBBLE_REWARD.search(side) for side in _sentence_sides(before, after))
+    return any(_GAME_ACTION.search(side) or _REWARD.search(side) for side in _sentence_sides(before, after))
 
 
 def _switch_in_game_action(before: str, after: str) -> bool:
@@ -1614,7 +1625,7 @@ def _reply_end(text: str, answer: re.Match[str]) -> Optional[int]:
 def _has_interaction(fragment: str) -> bool:
     """Use the same move, reward and control evidence inside and outside a reply."""
     cues = (
-        _GAME_ACTION, _TABLETOP_ACTION, _BUBBLE_REWARD, _RESOURCE_ACTION,
+        _GAME_ACTION, _TABLETOP_ACTION, _REWARD, _RESOURCE_ACTION,
         _DIRECT_REPORT, _INTERACTION, _INTERFACE_POSITION,
     )
     if any(cue.search(fragment) for cue in cues):
@@ -2051,7 +2062,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 text, start, after, direct=bool(climb["route"])
             )
         if not cost and _LIMITED_SIGHT.match(after) and (bend := _ORDINAL_BEND.search(before)):
-            return not command_at(bend.start()) and _physical_antecedent(text, start, after)
+            _, right = _sentence_sides(before, after)
+            return not command_at(bend.start()) and _physical_antecedent(
+                text, start, after, direct=bool(_ROUTE.search(right))
+            )
         position = _ROUTE_POSITION.search(before)
         motion = _APPROACH_TURN.search(before)
         if position:
@@ -2101,7 +2115,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             prefix = _ONLY_OPTION.search(before)
         return bool(prefix and not command_at(prefix.start()))
     if word in _LEFT and (phrase := _LEFT[word].search(before)):
-        if word == "turn" and _BUBBLE_REWARD.search(_sentence_sides(before, after)[1]):
+        if word == "turn" and _REWARD.search(_sentence_sides(before, after)[1]):
             return False
         return not command_at(phrase.start(), allow_modifiers=allow_modifiers)
     return word in _RIGHT and bool(_RIGHT[word].match(after))
