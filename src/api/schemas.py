@@ -466,12 +466,15 @@ class StoryVoiceErrorResponse(BaseModel):
 
 
 class RewriteStoryRequest(BaseModel):
+    event_id: Optional[str] = Field(None, min_length=1, max_length=256)
+    revision: Optional[int] = Field(None, ge=1, strict=True)
+    request_id: Optional[str] = Field(None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
     full_story: str = Field(..., max_length=FULL_STORY_MAX_CHARS)
     segment_to_replace: Optional[str] = Field(
         None, max_length=REPLACEMENT_SEGMENT_MAX_CHARS
     )
     user_instruction: str = Field(..., max_length=STORY_REWRITE_INSTRUCTION_MAX_CHARS)
-    language: str = "zh"
+    language: Literal["zh", "en"] = "zh"
 
 
 class RegenerateStoryRequest(BaseModel):

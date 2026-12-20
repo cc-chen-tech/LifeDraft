@@ -656,8 +656,8 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    rewrite: (gameId: number, data: { story_text: string; adjustment: string }) =>
-      fetchJson<{ data: { new_story: string } }>(`/games/${gameId}/rewrite`, {
+    rewrite: (gameId: number, data: components["schemas"]["RewriteStoryRequest"]) =>
+      fetchJson<{ new_story: string; rewritten_story: string; event: CurrentEventData | null; request_id?: string | null }>(`/games/${gameId}/rewrite`, {
         method: 'POST',
         body: JSON.stringify(data),
       }),

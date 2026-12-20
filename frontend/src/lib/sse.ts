@@ -3,6 +3,7 @@
  */
 
 import { reportDiagnostic } from './remote-log';
+import type { components } from '@/types/api-generated';
 
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "error" | null;
 export type StreamActivityKind = "status" | "story" | "complete" | "error";
@@ -184,7 +185,6 @@ function parseSSEStream(reader: ReadableStreamDefaultReader<Uint8Array>, callbac
                 const rawError = parsedRecord?.summary ?? parsedRecord?.error ?? parsedRecord?.message;
                 const errorMsg = typeof rawError === 'string' ? rawError : 'Unknown server error';
                 reportDiagnostic(typeof parsedRecord?.code === 'string' ? parsedRecord.code : 'sse_generation_failed', { ...diagnostic, phase: 'generation', operationId: typeof parsedRecord?.operation_id === 'string' ? parsedRecord.operation_id : diagnostic.operationId });
-                console.error('[SSE] Error event received:', errorMsg);
                 isErrorReceived = true;
                 emitErrorActivity();
                 callbacks.onError?.(
@@ -450,122 +450,55 @@ export async function streamRewrite(
   storyContext: string,
   instruction: string,
   segmentToReplace: string,
-  language: string,
+  language: "zh" | "en",
   callbacks: RewriteCallbacks,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; eventId?: string; revision?: number; requestId?: string }
 ): Promise<{ completed: boolean; error?: Error }> {
+  const request: components["schemas"]["RewriteStoryRequest"] = {
+    full_story: storyContext,
+    segment_to_replace: segmentToReplace,
+    user_instruction: instruction,
+    language,
+    event_id: options?.eventId,
+    revision: options?.revision,
+    request_id: options?.requestId,
+  };
   const response = await fetchSSEWithRetry(`/api/games/${gameId}/rewrite-stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
-    body: JSON.stringify({
-      full_story: storyContext,
-      segment_to_replace: segmentToReplace,
-      user_instruction: instruction,
-      language: language,
-    }),
+    body: JSON.stringify(request),
     signal: options?.signal,
   }, {
     onConnectionStatus: callbacks.onConnectionStatus,
     onReconnecting: callbacks.onReconnecting,
   });
 
-  if (!response.ok) {
-    throw new Error(`HTTP error! status: ${response.status}`);
-  }
-
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
   const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error('No response body');
-  }
-
-  // Parse SSE stream with rewrite-specific handling
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let currentEventType: string | null = null;
+  if (!reader) throw new Error('No response body');
 
   let completed = false;
-
-  return new Promise((resolve) => {
-    function pump(): Promise<void> {
-      return reader!.read().then(({ done, value }) => {
-        if (done) {
-          completed = true;
-          callbacks.onComplete?.({});
-          resolve({ completed: true, error: undefined });
-          return;
-        }
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-
-        for (const line of lines) {
-          const trimmed = line.trim();
-          // Parse event type from event: line
-          if (trimmed.startsWith('event: ')) {
-            currentEventType = trimmed.slice(7);
-            continue;
-          }
-          if (trimmed.startsWith('data: ')) {
-            const data = trimmed.slice(6);
-            if (data === '[DONE]') {
-              completed = true;
-              callbacks.onComplete?.({});
-              resolve({ completed: true, error: undefined });
-              return;
-            }
-            try {
-              const parsed = JSON.parse(data);
-              // Handle complete event
-              if (currentEventType === 'complete' || parsed.type === 'complete') {
-                completed = true;
-                callbacks.onComplete?.(parsed.data || parsed);
-                continue;
-              }
-              // Handle status updates
-              if (currentEventType === 'status' || parsed.type === 'status') {
-                const statusData = parsed.status || parsed;
-                if (statusData) {
-                  callbacks.onStatus?.(statusData);
-                }
-                continue;
-              }
-              // Handle story chunks - check both event type and parsed content
-              if (currentEventType === 'story') {
-                // If it's a string, use it directly; if object, extract content
-                const chunk = typeof parsed === 'string'
-                  ? parsed
-                  : (parsed.content || parsed.text || parsed.chunk || parsed.story);
-                if (chunk) {
-                  callbacks.onStory?.(chunk);
-                }
-                continue;
-              }
-              // Fallback: check for story_chunk type for backwards compatibility
-              if (parsed.type === 'story_chunk' && parsed.content) {
-                callbacks.onStory?.(parsed.content);
-              }
-            } catch {
-              // If not JSON, treat as plain text chunk (for story)
-              if (data && currentEventType === 'story') {
-                callbacks.onStory?.(data);
-              }
-            }
-            // Reset event type after processing data line
-            currentEventType = null;
-          }
-        }
-
-        return pump();
-      }).catch((error) => {
-        callbacks.onError?.(error);
-        resolve({ completed, error });
-      });
-    }
-
-    pump();
-  });
+  let error: Error | undefined;
+  try {
+    await parseSSEStream(reader, {
+      ...callbacks,
+      onComplete: data => {
+        // [DONE] or an empty body only closes the transport.
+        const story = data.new_story || data.rewritten_story;
+        if (typeof story !== "string" || !story.trim()) return;
+        callbacks.onComplete(data);
+        completed = true;
+      },
+      onError: failure => {
+        error = failure instanceof Error ? failure : new Error(failure.message);
+      },
+    }, { gameId });
+  } catch (cause) {
+    error ??= cause instanceof Error ? cause : new Error("改写未完成，请重试");
+  }
+  if (error) callbacks.onError?.(error);
+  return { completed, error };
 }
 
 /**

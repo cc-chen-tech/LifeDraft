@@ -210,6 +210,8 @@ class PlayerDataMixin:
     # This allows resuming exactly where the player left off
     # Structure: {"event_description": "...", "options": [{"text": "...", "effects": {...}}], "story_text": "..."}
     current_event_data: Optional[Dict[str, Any]] = Field(default=None)
+    # Only digests of the most recent successful edit and its result survive a reload.
+    last_story_rewrite: Optional[Dict[str, str]] = Field(default=None)
 
     # Exact user-visible phase for states that are not represented by an
     # unchosen current_event_data object. This prevents save/load from treating

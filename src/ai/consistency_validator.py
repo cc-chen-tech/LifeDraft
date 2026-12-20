@@ -194,7 +194,7 @@ class ConsistencyValidator:
             return self._parse_validation_response(response, language)
 
         except Exception as e:
-            logger.error(f"Consistency validation failed: {e}")
+            logger.error("Consistency validation failed error_type=%s", type(e).__name__)
             # Expert/master validation is part of candidate acceptance. A
             # budget, deadline, provider, or parser failure cannot be converted
             # into a successful judgement for an unverified candidate.
@@ -424,20 +424,15 @@ class ConsistencyValidator:
                 warning_count = len([i for i in issues if i.severity == "WARNING"])
                 logger.info(
                     f"一致性校验结果: {'通过' if passed else '不通过(AI判断)'} "
-                    f"(CRITICAL: {critical_count}, WARNING: {warning_count}, should_retry: {should_retry})"
+                    f"(CRITICAL: {critical_count}, WARNING: {warning_count}, should_retry: {bool(should_retry)})"
                 )
-                if retry_reason:
-                    logger.info(f"  AI判断理由: {retry_reason}")
-                for issue in issues:
-                    # ★ 输出完整的问题描述，不再截断
-                    logger.info(f"  [{issue.severity}][{issue.dimension}] {issue.description}")
             else:
                 logger.info("一致性校验结果: 通过（无问题）")
 
             return result
 
         except Exception as e:
-            logger.error(f"Failed to parse validation response: {e}")
+            logger.error("Failed to parse validation response error_type=%s", type(e).__name__)
             return self._invalid_response_result(language)
 
     def validate_with_history(

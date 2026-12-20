@@ -235,10 +235,7 @@ class OptionGenerator:
                         decision_history=recent_decisions(player_state),
                         language=language,
                     )
-                    logger.info(f"Retained {len(retained_options)} valid options:")
-                    for i, opt in enumerate(retained_options):
-                        logger.info(f"  Option {i+1}: {opt.text}")
-                        logger.info(f"    Effects: {opt.effects}")
+                    logger.info("Retained %d valid options", len(retained_options))
 
                     if len(retained_options) == display_budget.option_count:
                         # The contract applies to the merged set. A supplement
@@ -266,7 +263,7 @@ class OptionGenerator:
 
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1} failed: {e}")
+                logger.warning("Option attempt=%d failed error_type=%s", attempt + 1, type(e).__name__)
                 break
 
         # Fallback fills only missing slots; a complete story is never discarded.
@@ -308,7 +305,7 @@ class OptionGenerator:
             try:
                 parsed.append(EventOption(**raw_option))
             except Exception as exc:
-                logger.warning("Ignoring malformed option candidate: %s", exc)
+                logger.warning("Ignoring malformed option candidate error_type=%s", type(exc).__name__)
         return parsed
 
     @staticmethod

@@ -11,10 +11,8 @@ from src.api.routers.gameplay.sse_helpers import (
 from src.database.models import Game, SessionLocal, init_db
 from src.database.singletons import get_game_db
 from src.game.state import PlayerState
-import pytest
 
 pytestmark = [pytest.mark.integration]
-
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -77,7 +75,10 @@ def test_rewritten_current_event_survives_real_database_reload() -> None:
                 "retryable": True,
                 "attempts_used": 3,
             },
-            "options": [{"text": "继续调查", "effects": {"knowledge": 3}}],
+            "options": [
+                {"text": "继续调查", "effects": {"knowledge": 3}},
+                {"text": "暂时离开", "effects": {"mood": 1}},
+            ],
         },
     )
     game_id = _create_game(state)

@@ -19,7 +19,9 @@ import { isWithinInputLimit } from "@/lib/inputLimits";
 import { api } from "@/lib/api";
 import { streamRewrite } from "@/lib/sse";
 import { useGameStore } from "@/stores/useGameStore";
-import type { EventOption, StoryDeliveryNotice } from "@/lib/types";
+import type { CurrentEventData, EventOption, StoryDeliveryNotice } from "@/lib/types";
+import { resolveDailyTransitionLanguage } from "@/lib/dailyTransition";
+import { StoryEditRange, selectionError } from "./StoryEditRange";
 import { LifeSummaryPanel, type LifeSummaryData } from "./LifeSummaryPanel";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -133,6 +135,7 @@ export function ChatBar({
   const [isExpanded, setIsExpanded] = useState(false);
   const [isRewriteOpen, setIsRewriteOpen] = useState(false);
   const [rewriteInstruction, setRewriteInstruction] = useState("");
+  const [rewriteSelection, setRewriteSelection] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
@@ -149,7 +152,16 @@ export function ChatBar({
   const inputRef = useRef<HTMLInputElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const rewriteAbortRef = useRef<AbortController | null>(null);
-  const accumulatedStoryRef = useRef("");
+  const rewriteRequestRef = useRef<{ key: string; id: string } | null>(null);
+  const rewriteSourceRef = useRef<{
+    gameId: number | null;
+    storyText: string;
+    eventId?: string;
+    revision?: number;
+    storyDate?: string;
+    language: "zh" | "en";
+    hasEvent: boolean;
+  } | null>(null);
   const handledCommandIdRef = useRef<number | null>(null);
   const surfaceReturnFocusRef = useRef<HTMLElement | null>(null);
   const reportedSurfaceOpenRef = useRef(false);
@@ -163,6 +175,24 @@ export function ChatBar({
     isStoryBusy ||
     !storyText.trim() ||
     fullStoryOverLimit;
+
+  const openRewrite = useCallback(() => {
+    const { currentEvent, playerState } = useGameStore.getState();
+    const source = {
+      gameId, storyText, eventId: currentEvent?.event_id, revision: currentEvent?.revision,
+      storyDate: currentEvent?.story_date,
+      language: resolveDailyTransitionLanguage(playerState),
+      hasEvent: Boolean(currentEvent),
+    };
+    if (JSON.stringify(source) !== JSON.stringify(rewriteSourceRef.current)) {
+      setRewriteInstruction("");
+      setRewriteSelection(null);
+      setRewriteToast(null);
+      rewriteRequestRef.current = null;
+    }
+    rewriteSourceRef.current = source;
+    setIsRewriteOpen(true);
+  }, [gameId, storyText]);
 
   const captureSurfaceReturnFocus = useCallback(() => {
     const activeElement = document.activeElement;
@@ -305,7 +335,7 @@ export function ChatBar({
     setIsExpanded(false);
     if (command.action === "rewrite") {
       setIsSummaryOpen(false);
-      setIsRewriteOpen(true);
+      openRewrite();
       return;
     }
 
@@ -316,6 +346,7 @@ export function ChatBar({
     closeAssistantSurfaces,
     command,
     handleGenerateSummary,
+    openRewrite,
     isStoryBusy,
     isViewingHistory,
     reportUnifiedSurfaceOpen,
@@ -384,132 +415,132 @@ export function ChatBar({
     }
   }, []);
 
+  useEffect(() => {
+    return () => { rewriteAbortRef.current?.abort(); };
+  }, [gameId, storyText, isViewingHistory, isStoryBusy]);
+
   const handleRewrite = useCallback(async (): Promise<void> => {
     const instruction = rewriteInstruction.trim();
-    const fullStory = storyText.trim();
     if (
-      !instruction ||
-      !gameId ||
-      !fullStory ||
-      isRewriting ||
-      isStoryBusy ||
+      !instruction || !gameId || rewriteDisabled || isRewriting || rewriteAbortRef.current ||
       !isWithinInputLimit(instruction, INPUT_LIMITS.rewriteInstruction) ||
-      !isWithinInputLimit(fullStory, INPUT_LIMITS.fullStory)
+      selectionError(storyText, rewriteSelection)
     ) return;
 
+    const source = rewriteSourceRef.current;
+    const isCurrent = () => {
+      const state = useGameStore.getState();
+      return source && source.gameId === gameId && source.storyText === storyText &&
+        (state.gameId === null || state.gameId === gameId) &&
+        Boolean(state.currentEvent) === source.hasEvent &&
+        state.currentEvent?.story_date === source.storyDate &&
+        state.currentEvent?.event_id === source.eventId &&
+        state.currentEvent?.revision === source.revision &&
+        (!source.eventId || state.storyText === storyText);
+    };
+    const stale = "故事版本已更新，请刷新后重新选择要改写的内容。";
+    if (!source || !isCurrent()) {
+      showRewriteToast("error", stale);
+      return;
+    }
+
+    const controller = new AbortController();
+    rewriteAbortRef.current = controller;
+    const key = JSON.stringify([source, instruction, rewriteSelection]);
+    if (rewriteRequestRef.current?.key !== key) {
+      const id = globalThis.crypto?.randomUUID?.() ?? `edit-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      rewriteRequestRef.current = { key, id };
+    }
+    const requestId = rewriteRequestRef.current.id;
     setIsRewriting(true);
-    accumulatedStoryRef.current = "";
-    rewriteAbortRef.current = new AbortController();
     setRewriteProgressMessage("正在准备改写...");
     showRewriteToast("loading", "正在准备改写...");
 
     const submitRewrite = () => streamRewrite(
-        gameId,
-        fullStory,
-        instruction,
-        "",
-        "zh",
-        {
-          onStory: (text) => {
-            accumulatedStoryRef.current += text;
-            queueMicrotask(() => {
-              onRewriteComplete?.(accumulatedStoryRef.current);
-            });
-          },
-          onStatus: (status) => {
-            if (status.phase === "retry") {
-              // The server discards the prior attempt before streaming a replacement.
-              accumulatedStoryRef.current = "";
-            }
-            const message = getRewriteProgressMessage(status);
-            setRewriteProgressMessage(message);
-            showRewriteToast("loading", message);
-          },
-          onComplete: (data) => {
-            const payload = data as {
-              new_story?: string;
-              rewritten_story?: string;
-              event?: {
-                event_id?: string;
-                revision?: number;
-                story_date?: string;
-                options?: EventOption[];
-                delivery_notice?: StoryDeliveryNotice | null;
-              };
-            };
-            const newStory = payload.new_story || payload.rewritten_story;
-            if (newStory) {
-              setTimeout(() => onRewriteComplete?.(newStory, payload.event || {}), 0);
-            }
-            setRewriteInstruction("");
-            setIsRewriting(false);
-            showRewriteToast("success", "故事已改写");
-            if (showLauncher) {
-              setTimeout(() => setIsRewriteOpen(false), 500);
-            }
-          },
-          onError: (error) => {
-            setRewriteProgressMessage("");
-            showRewriteToast("error", error.message || "改写失败，请重试");
-          },
-          onReconnecting: (attempt, maxRetries) => {
-            const message = `连接中断，正在重试 ${attempt}/${maxRetries}`;
-            setRewriteProgressMessage(message);
-            showRewriteToast("loading", message);
-          },
+      gameId, storyText, instruction, rewriteSelection ?? "", source.language,
+      {
+        // Draft chunks may still fail validation or persistence.
+        onStory: () => {},
+        onStatus: status => {
+          if (controller.signal.aborted) return;
+          const message = getRewriteProgressMessage(status);
+          setRewriteProgressMessage(message);
+          showRewriteToast("loading", message);
         },
-        { signal: rewriteAbortRef.current?.signal }
-      );
+        onComplete: data => {
+          if (controller.signal.aborted) return;
+          const payload = data as {
+            request_id?: string;
+            persisted?: boolean;
+            new_story?: string;
+            rewritten_story?: string;
+            event?: CurrentEventData;
+          };
+          const story = payload.new_story || payload.rewritten_story;
+          const event = payload.event;
+          if (
+            !isCurrent() || !story || !event || payload.persisted === false ||
+            (payload.request_id && payload.request_id !== requestId) ||
+            event.event_description !== story ||
+            !Array.isArray(event.options) || event.options.length < 2 ||
+            (source.storyDate && event.story_date !== source.storyDate) ||
+            (source.eventId && (event.event_id !== source.eventId ||
+              event.revision !== (source.revision ?? 1) + 1))
+          ) {
+            showRewriteToast("error", stale);
+            return;
+          }
+          onRewriteComplete?.(story, event);
+          rewriteSourceRef.current = {
+            ...source, storyText: story, eventId: event?.event_id, revision: event?.revision,
+            storyDate: event?.story_date, hasEvent: Boolean(event),
+          };
+          rewriteRequestRef.current = null;
+          setRewriteInstruction("");
+          setRewriteSelection(null);
+          showRewriteToast("success", "故事已改写");
+          if (showLauncher) setIsRewriteOpen(false);
+        },
+        onReconnecting: (attempt, maxRetries) => {
+          if (controller.signal.aborted) return;
+          const message = `连接中断，正在重试 ${attempt}/${maxRetries}`;
+          setRewriteProgressMessage(message);
+          showRewriteToast("loading", message);
+        },
+      },
+      {
+        signal: controller.signal,
+        eventId: source.eventId,
+        revision: source.eventId ? source.revision ?? 1 : undefined,
+        requestId: source.hasEvent ? requestId : undefined,
+      },
+    );
 
     try {
-      const result = await submitRewrite();
-      if (!result.completed && !result.error) {
-        setRewriteProgressMessage("");
-        showRewriteToast("error", "改写未完成，请重试");
-      }
-    } catch (err) {
-      const error = err as { status?: number; message?: string };
-      const errorMsg = String(error.message || "");
-
-      if (errorMsg.includes("abort") || errorMsg.includes("cancel")) {
-        return;
-      }
-
-      const isSessionExpired =
-        error.status === 404 ||
-        errorMsg.includes("404") ||
-        errorMsg.includes("No active game session");
-
-      if (isSessionExpired) {
+      const result = await submitRewrite().catch(async (err: Error) => {
+        if (controller.signal.aborted || !/(404|No active game session)/.test(err.message)) throw err;
         showRewriteToast("loading", "恢复会话中...");
-        try {
-          await useGameStore.getState().syncState();
-          const result = await submitRewrite();
-          if (!result.completed && !result.error) {
-            setRewriteProgressMessage("");
-            showRewriteToast("error", "改写未完成，请重试");
-          }
-          return;
-        } catch (restoreErr) {
-          console.error("[ChatBar] Failed to restore session:", restoreErr);
-        }
+        await useGameStore.getState().syncState();
+        if (!isCurrent() || controller.signal.aborted) throw new Error(stale);
+        return submitRewrite();
+      });
+      if (!controller.signal.aborted && !result.completed) {
+        showRewriteToast("error", result.error?.message || "改写未完成，请重试");
       }
-
-      setRewriteProgressMessage("");
-      showRewriteToast("error", "改写失败，请重试");
+    } catch {
+      if (!controller.signal.aborted) {
+        showRewriteToast("error", isCurrent() ? "改写失败，请重试" : stale);
+      }
     } finally {
-      setIsRewriting(false);
-      rewriteAbortRef.current = null;
+      if (rewriteAbortRef.current === controller) {
+        rewriteAbortRef.current = null;
+        setIsRewriting(false);
+        setRewriteProgressMessage("");
+      }
     }
   }, [
-    gameId,
-    isRewriting,
-    isStoryBusy,
-    onRewriteComplete,
-    rewriteInstruction,
-    showLauncher,
-    showRewriteToast,
-    storyText,
+    gameId, isRewriting, onRewriteComplete, rewriteDisabled, rewriteInstruction,
+    rewriteSelection, showLauncher, showRewriteToast, storyText,
   ]);
 
   if (!gameId || isStoryBusy || isViewingHistory) return null;
@@ -559,6 +590,12 @@ export function ChatBar({
         </Button>
 
         <div className="space-y-4 px-5 pb-[max(1.25rem,var(--safe-area-inset-bottom))] pt-5">
+          <StoryEditRange
+            story={storyText}
+            selection={rewriteSelection}
+            onChange={setRewriteSelection}
+            disabled={isRewriting}
+          />
           <FormField
             id="story-rewrite-instruction"
             label="改写要求"
@@ -604,6 +641,7 @@ export function ChatBar({
               !rewriteInstruction.trim() ||
               isRewriting ||
               rewriteDisabled ||
+              Boolean(selectionError(storyText, rewriteSelection)) ||
               !isWithinInputLimit(rewriteInstruction, INPUT_LIMITS.rewriteInstruction)
             }
             className="w-full"
@@ -732,7 +770,7 @@ export function ChatBar({
             variant="outline"
             data-testid="rewrite-button"
             className="h-10 px-3 text-xs shadow-lg bg-card/95 backdrop-blur-sm pointer-events-auto"
-            onClick={() => setIsRewriteOpen(true)}
+            onClick={() => openRewrite()}
             disabled={rewriteDisabled}
             title={
               isStoryBusy
@@ -820,7 +858,7 @@ export function ChatBar({
           variant="outline"
           data-testid="rewrite-button"
           className="text-xs touch-target"
-          onClick={() => setIsRewriteOpen(true)}
+          onClick={() => openRewrite()}
           disabled={rewriteDisabled}
           title={
             isStoryBusy

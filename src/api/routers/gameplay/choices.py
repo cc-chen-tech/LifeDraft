@@ -325,7 +325,9 @@ async def make_choice_sync(
         game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(
             game_loop, game_id
         )
-        return game_loop.make_round_choice(option_index=req.option_index)
+        return game_loop.make_round_choice(
+            option_index=req.option_index, event_id=req.event_id, revision=req.revision,
+        )
 
     try:
         result = await loop.run_in_executor(None, run)

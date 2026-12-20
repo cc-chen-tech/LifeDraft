@@ -255,8 +255,8 @@ class GameLoop(RoundSystemMixin):
                         **self.player_state.current_event_data
                     )
                     logger.info(
-                        f"[LoadGame] Restored current event from saved state: "
-                        f"{self.current_event.event_description[:50]}..."
+                        "[LoadGame] Restored current event length=%d",
+                        len(self.current_event.event_description),
                     )
                 except Exception as e:
                     event_description = self.player_state.current_event_data.get(
@@ -273,20 +273,20 @@ class GameLoop(RoundSystemMixin):
                             )
                         except Exception as recoverable_error:
                             logger.warning(
-                                "[LoadGame] Dropping malformed partial event options: "
-                                f"{recoverable_error}"
+                                "[LoadGame] Dropping malformed partial event options error_type=%s",
+                                type(recoverable_error).__name__,
                             )
                             self.current_event = RecoverableGameEvent(
                                 event_description=event_description,
                                 options=[],
                             )
                         logger.info(
-                            "[LoadGame] Restored partial current event without options: "
-                            f"{event_description[:50]}..."
+                            "[LoadGame] Restored partial current event length=%d",
+                            len(event_description),
                         )
                     else:
                         logger.warning(
-                            f"[LoadGame] Failed to restore current event: {e}"
+                            "[LoadGame] Failed to restore current event error_type=%s", type(e).__name__
                         )
                         self.current_event = None
         else:

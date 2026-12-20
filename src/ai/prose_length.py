@@ -59,12 +59,17 @@ def _revision_instructions(
             f"\n\n[Draft to revise]\n{story}\n[End draft]\nThe visible opening changed. Preserve the plot and ending."
         )
     elif budget.language == "zh":
-        edit = f"\n\n【待精简的草稿】\n{story}\n【草稿结束】\n{correction}仅返回修订后的完整正文。"
-    else:
-        edit = (
-            f"\n\n[Draft to shorten]\n{story}\n[End draft]\n{correction}"
-            " Return only the complete revised story."
+        output = (
+            "保持原要求的改写范围与输出格式。"
+            if budget.operation == GenerationOperation.REWRITE else "仅返回修订后的完整正文。"
         )
+        edit = f"\n\n【待精简的草稿】\n{story}\n【草稿结束】\n{correction}{output}"
+    else:
+        output = (
+            "Keep the requested edit scope and output format."
+            if budget.operation == GenerationOperation.REWRITE else "Return only the complete revised story."
+        )
+        edit = f"\n\n[Draft to shorten]\n{story}\n[End draft]\n{correction} {output}"
     if edit_index and correction:
         # Repeat requests can otherwise copy the same long dialogue
         # into fewer paragraphs without reducing the measured length.

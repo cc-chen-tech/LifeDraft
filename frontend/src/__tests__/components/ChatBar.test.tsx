@@ -324,7 +324,7 @@ describe('ChatBar', () => {
       expect((await screen.findAllByText('正在生成改写文本')).length).toBeGreaterThan(0);
     });
 
-    it('replaces streamed rewrite text when the server retries the rewrite', async () => {
+    it('only applies the committed story when the server retries the rewrite', async () => {
       const rewriteStream = createControlledSSEStream();
       const onRewriteComplete = jest.fn();
       (global.fetch as jest.Mock).mockResolvedValue({
@@ -354,12 +354,13 @@ describe('ChatBar', () => {
         rewriteStream.enqueue('data: {"type":"story_chunk","content":"首稿"}\n\n');
         rewriteStream.enqueue('data: {"type":"status","status":{"phase":"retry"}}\n\n');
         rewriteStream.enqueue('data: {"type":"story_chunk","content":"重写稿"}\n\n');
+        rewriteStream.enqueue('data: {"type":"complete","data":{"new_story":"通过检查的终稿","event":{"event_description":"通过检查的终稿","options":[{"text":"等待"},{"text":"行动"}]}}}\n\n');
       });
 
       await waitFor(() => {
-        expect(onRewriteComplete).toHaveBeenLastCalledWith('重写稿');
+        expect(onRewriteComplete).toHaveBeenCalledWith('通过检查的终稿', expect.objectContaining({ event_description: '通过检查的终稿' }));
       });
-      expect(onRewriteComplete).not.toHaveBeenCalledWith('首稿重写稿');
+      expect(onRewriteComplete).toHaveBeenCalledTimes(1);
     });
 
     it('opens dedicated summary panel and calls summary API from collapsed quick action', async () => {
@@ -1121,7 +1122,7 @@ describe('ChatBar', () => {
       const timeoutSpy = jest.spyOn(global, 'setTimeout');
       await act(async () => {
         rewriteStream.enqueue(
-          'data: {"type":"complete","data":{"new_story":"改写后的故事。"}}\n\n'
+          'data: {"type":"complete","data":{"new_story":"改写后的故事。","event":{"event_description":"改写后的故事。","options":[{"text":"等待"},{"text":"行动"}]}}}\n\n'
         );
         await Promise.resolve();
         await Promise.resolve();

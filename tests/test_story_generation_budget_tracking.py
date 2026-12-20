@@ -783,7 +783,7 @@ def test_full_output_rewrite_uses_original_length_band_and_request_tokens(
 
     result = rewriter.rewrite_story_segment(
         full_story=original,
-        segment_to_replace=original[10:20],
+        segment_to_replace=original,
         user_instruction="改写语气",
         character_settings={},
         story_context="",
