@@ -406,3 +406,87 @@ def test_a_physical_rotation_cannot_hide_another_count_or_action(resource):
 )
 def test_an_unresolved_pronoun_or_a_control_does_not_establish_rotation(text):
     assert hits(text)
+
+
+@pytest.mark.parametrize("marks", ["''", "‘’"])
+@pytest.mark.parametrize(
+    "attribution",
+    ["she replied.", "he explained.", "Mara answered.", "the keeper insisted.", "she told the boy."],
+)
+def test_plural_answer_can_end_before_free_narration(marks, attribution):
+    for noun in ("gears", "brass gears", "handles beside the stairs"):
+        text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The {noun}{marks[1]} {attribution}"
+        assert quick_validate_story(text, language="en").passed
+        assert not hits(text + f" {marks[0]}Which ones?{marks[1]}")
+        assert len(hits(text + " End your turn.")) == 1
+
+
+@pytest.mark.parametrize("marks", ["''", "‘’"])
+@pytest.mark.parametrize("item", ["the guards", "the workers", "the engineers"])
+def test_possessive_in_a_single_quoted_answer_needs_its_own_closing_mark(marks, item):
+    text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel by {item}{marks[1]} platform."
+    assert not hits(text + marks[1])
+    assert hits(text + " Press Next." + marks[1])
+    assert hits(text + " Press Next.")
+    assert hits(text + " Press Next.\n" + marks[0] + "Which one?" + marks[1])
+
+
+@pytest.mark.parametrize(
+    "motion",
+    [
+        "Push back until it clicks.",
+        "Press back against the wall.",
+        "She pushed back against it.",
+        "He pressed back until it moved.",
+        "Push back with both hands.",
+        "Push back on the handle.",
+        "Push back the bolt.",
+        "Push back slowly.",
+        "Press the end firmly into the lock.",
+        "It clicked back into place.",
+        "The one beside the warning sign.",
+        "The one under the panel.",
+        "The one with the brass label.",
+    ],
+)
+def test_a_directional_complement_is_not_a_back_control(motion):
+    line = f'"Turn what?" "The wheel. {motion}"'
+    assert not hits(line)
+    assert quick_validate_story(line, language="en").passed
+    assert hits(line[:-1] + ' Press Next."')
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "Click Back.",
+        "Press Back to return.",
+        "Tap back.",
+        "Push the Back button.",
+        "Press ‘Back’ until it clicks.",
+        "Tap Back on the screen.",
+        "The menu tells you to press Back.",
+        "Push back to return to the previous page.",
+    ],
+)
+def test_back_labels_and_adjacent_commands_still_count(command):
+    line = f'"Turn what?" "The wheel. Push back until it clicks. {command}"'
+    assert any("'Turn'" in item for item in hits(line))
+
+
+@pytest.mark.parametrize("who", ["us", "me", "him", "her", "them", "you"])
+@pytest.mark.parametrize("amount", ["a", "one", "1"])
+def test_explicit_mechanical_unit_beats_recipient_but_does_not_hide_an_allocation(who, amount):
+    plain = f"Give {who} {amount} turn"
+    assert hits(plain + ".")
+    for obj in ("the wheel", "the key", "the brass crank"):
+        request = f"{plain} of {obj}."
+        assert quick_validate_story(request, language="en").passed
+        assert not hits(f'"Turn what?" "The wheel. {request}"')
+        assert hits("Click " + request)
+        assert hits(request + " End your turn.")
+
+
+@pytest.mark.parametrize("ending", ["at the wheel", "of phrase", "in the road"])
+def test_allocation_check_preserves_an_already_identified_sense(ending):
+    assert not hits(f"Give me a turn {ending}.")
