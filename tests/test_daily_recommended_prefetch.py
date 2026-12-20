@@ -17,6 +17,7 @@ from src.database.models import (
     DailyWorldProjection,
     GeneratedVoiceAsset,
     Game,
+    GameState,
     VoiceReadingJob,
     VoiceReadingSegment,
 )
@@ -50,7 +51,6 @@ from src.services.story_voice_repository import StoryVoiceReadingRepository
 pytestmark = [pytest.mark.unit]
 
 
-
 def _state() -> PlayerState:
     return PlayerState(
         player_name="林默",
@@ -80,6 +80,28 @@ def _event() -> GameEvent:
             EventOption(text="暂时搁置租约", effects={"knowledge": 1}),
         ],
     )
+
+
+def _next_event() -> GameEvent:
+    return _event().model_copy(update={
+        "event_id": "day-1-event",
+        "story_date": "2026-08-14",
+        "event_description": "清晨，林默打开书店的门。",
+    })
+
+
+def _settled_source() -> tuple[PlayerState, str]:
+    state = _state()
+    event = _event()
+    event.options[1].likely_choice = True
+    return (
+        project_daily_choice(state, event, option_index=1).state,
+        canonical_prefetch_fingerprint(state, event),
+    )
+
+
+def _persist_settlement(db, game_id: int, state: PlayerState) -> None:
+    db.add(GameState(game_id=game_id, week=state.week, age=state.age, state_json=state.to_dict()))
 
 
 def test_daily_recommendation_keeps_exactly_one_model_choice() -> None:
@@ -474,7 +496,7 @@ def test_speculative_generation_uses_projected_next_day_without_live_mutation() 
     assert next_event.event_id == "day-1-prefetched"
 
 
-def test_ready_recommended_choice_resolves_event_while_other_choice_invalidates(
+def test_choice_lookup_cannot_cancel_the_other_choice_before_settlement(
     db_session,
 ) -> None:
     state = _state()
@@ -493,7 +515,7 @@ def test_ready_recommended_choice_resolves_event_while_other_choice_invalidates(
     )
     token = repository.claim(task.prefetch_id)
     assert token
-    repository.mark_story_ready(task.prefetch_id, token, _event().model_dump())
+    repository.mark_story_ready(task.prefetch_id, token, _next_event().model_dump())
 
     hit = resolve_choice_prefetch(
         repository,
@@ -519,7 +541,7 @@ def test_ready_recommended_choice_resolves_event_while_other_choice_invalidates(
     assert miss.recommended_selected is False
     assert (
         db_session.get(DailyRecommendedPrefetch, task.prefetch_id).status
-        == "invalidated"
+        == "story_ready"
     )
 
 
@@ -541,7 +563,7 @@ def test_ready_recommended_choice_hits_after_background_state_drift(
     )
     token = repository.claim(task.prefetch_id)
     assert token
-    assert repository.mark_story_ready(task.prefetch_id, token, event.model_dump())
+    assert repository.mark_story_ready(task.prefetch_id, token, _next_event().model_dump())
 
     state.characters["杨戬立"] = {"name": "杨戬立", "description": "新识别人物"}
     state.relationships["杨戬立"] = 1
@@ -604,17 +626,7 @@ def test_demanded_invalid_payload_is_invalidated_before_recovery(
     from sqlalchemy.orm import sessionmaker
 
     Session = sessionmaker(bind=db_engine)
-    state = _state()
-    state.timeline = build_daily_timeline(start_date="2026-08-13", day_index=1)
-    state.day_history.append(
-        {
-            "event_id": "day-0-event",
-            "revision": 1,
-            "day_index": 0,
-            "choice_option_index": 1,
-            "recommendation_selected": True,
-        }
-    )
+    state, fingerprint = _settled_source()
     with Session() as setup:
         task = DailyRecommendedPrefetchRepository(setup).enqueue(
             game_id=571,
@@ -623,7 +635,7 @@ def test_demanded_invalid_payload_is_invalidated_before_recovery(
             revision=1,
             day_index=0,
             option_index=1,
-            state_fingerprint="state-v1",
+            state_fingerprint=fingerprint,
         )
         task.status = "story_ready"
         task.demanded = True
@@ -650,17 +662,7 @@ def test_demanded_prefetch_does_not_return_event_when_promotion_fails(
     from sqlalchemy.orm import sessionmaker
 
     Session = sessionmaker(bind=db_engine)
-    state = _state()
-    state.timeline = build_daily_timeline(start_date="2026-08-13", day_index=1)
-    state.day_history.append(
-        {
-            "event_id": "day-0-event",
-            "revision": 1,
-            "day_index": 0,
-            "choice_option_index": 1,
-            "recommendation_selected": True,
-        }
-    )
+    state, fingerprint = _settled_source()
     recovered = GameEvent(
         event_id="day-1-event",
         revision=1,
@@ -679,7 +681,7 @@ def test_demanded_prefetch_does_not_return_event_when_promotion_fails(
             revision=1,
             day_index=0,
             option_index=1,
-            state_fingerprint="state-v1",
+            state_fingerprint=fingerprint,
         )
         task.status = "story_ready"
         task.demanded = True
@@ -704,17 +706,7 @@ def test_demanded_prefetch_rejects_wrong_story_date(db_engine, monkeypatch) -> N
     from sqlalchemy.orm import sessionmaker
 
     Session = sessionmaker(bind=db_engine)
-    state = _state()
-    state.timeline = build_daily_timeline(start_date="2026-08-13", day_index=1)
-    state.day_history.append(
-        {
-            "event_id": "day-0-event",
-            "revision": 1,
-            "day_index": 0,
-            "choice_option_index": 1,
-            "recommendation_selected": True,
-        }
-    )
+    state, fingerprint = _settled_source()
     recovered = GameEvent(
         event_id="day-1-event",
         revision=1,
@@ -733,7 +725,7 @@ def test_demanded_prefetch_rejects_wrong_story_date(db_engine, monkeypatch) -> N
             revision=1,
             day_index=0,
             option_index=1,
-            state_fingerprint="state-v1",
+            state_fingerprint=fingerprint,
         )
         task.status = "ready"
         task.demanded = True
@@ -843,7 +835,7 @@ def test_refresh_prefetch_requeues_after_semantic_setting_change(
     assert requeued.state_fingerprint != "state-before-setting-change"
 
 
-def test_inflight_recommended_choice_marks_task_demanded_without_duplicate(
+def test_inflight_recommended_choice_waits_for_commit_before_marking_demanded(
     db_session,
 ) -> None:
     state = _state()
@@ -870,7 +862,7 @@ def test_inflight_recommended_choice_marks_task_demanded_without_duplicate(
 
     assert resolution.next_event is None
     assert resolution.task_id == task.prefetch_id
-    assert db_session.get(DailyRecommendedPrefetch, task.prefetch_id).demanded is True
+    assert db_session.get(DailyRecommendedPrefetch, task.prefetch_id).demanded is False
 
 
 def test_repository_finds_only_the_demanded_task_for_committed_choice(
@@ -1318,6 +1310,8 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
         original, event, option_index=1, language="zh"
     ).state
     setup = Session()
+    _persist_settlement(setup, 73, projected)
+    setup.add(Game(game_id=73, initial_state={}))
     task = DailyRecommendedPrefetchRepository(setup).enqueue(
         game_id=73,
         user_id=9,
@@ -1348,21 +1342,12 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
         ],
     )
     callbacks = []
-    saves = []
     monkeypatch.setattr("src.database.models.SessionLocal", Session)
     monkeypatch.setattr(
         "src.services.daily_recommended_prefetch._generate_with_isolated_game_loop",
         lambda _loop, state: next_event,
     )
-    monkeypatch.setattr(
-        "src.database.singletons.get_game_db",
-        lambda: SimpleNamespace(
-            save_game_progress=lambda game_id, state: saves.append(
-                (game_id, state.current_event_data["event_id"])
-            )
-            or True
-        ),
-    )
+    monkeypatch.setattr("src.database.state_repository.SessionLocal", Session)
 
     pending = probe_demanded_prefetch(
         game_id=73,
@@ -1396,7 +1381,9 @@ def test_demanded_prefetch_recovers_from_committed_state_without_second_pipeline
         assert stored.status == "consumed"
         assert stored.next_event_json["event_id"] == "day-1-recovered"
         assert source_loop.current_event.event_id == "day-1-recovered"
-        assert saves == [(73, "day-1-recovered")]
+        saves = observer.query(GameState).filter_by(game_id=73).order_by(GameState.state_id).all()
+        assert len(saves) == 2
+        assert saves[-1].state_json["current_event_data"]["event_id"] == "day-1-recovered"
         # No new event request is needed to start the following day's media.
         assert len(following) == 1
         pending_next = observer.query(DailyRecommendedPrefetch).filter_by(
@@ -1426,7 +1413,9 @@ def test_promoted_prefetch_enqueues_only_after_successful_save(
     from src.services.daily_recommended_prefetch import _promote_demanded_prefetch
 
     Session = sessionmaker(bind=db_engine)
+    state, fingerprint = _settled_source()
     with Session() as setup:
+        _persist_settlement(setup, 158, state)
         setup.add(Game(game_id=158, initial_state={}))
         task = DailyRecommendedPrefetchRepository(setup).enqueue(
             game_id=158,
@@ -1435,7 +1424,7 @@ def test_promoted_prefetch_enqueues_only_after_successful_save(
             revision=1,
             day_index=0,
             option_index=1,
-            state_fingerprint="accepted-choice",
+            state_fingerprint=fingerprint,
         )
         task.demanded = True
         task.status = "story_ready"
@@ -1452,9 +1441,6 @@ def test_promoted_prefetch_enqueues_only_after_successful_save(
         task_id = task.prefetch_id
         setup.commit()
 
-    state = project_daily_choice(
-        _state(), _event(), option_index=1, language="zh"
-    ).state
     source_loop = SimpleNamespace(
         language="zh",
         player_state=state,
@@ -1463,10 +1449,13 @@ def test_promoted_prefetch_enqueues_only_after_successful_save(
     )
     service = DailyWorldProjectionService(session_factory=Session)
     monkeypatch.setattr("src.database.models.SessionLocal", Session)
-    monkeypatch.setattr(
-        "src.database.singletons.get_game_db",
-        lambda: SimpleNamespace(save_game_progress=lambda *_args: save_result),
-    )
+    monkeypatch.setattr("src.database.state_repository.SessionLocal", Session)
+    if not save_result:
+        with db_engine.begin() as conn:
+            conn.exec_driver_sql("""
+                CREATE TRIGGER refuse_save BEFORE INSERT ON game_states
+                BEGIN SELECT RAISE(ABORT, 'controlled SQLite refusal'); END;
+            """)
     monkeypatch.setattr(
         "src.services.daily_world_projection.get_daily_world_projection_service",
         lambda: service,
@@ -1490,7 +1479,9 @@ def test_promoted_prefetch_stays_promoted_when_task_bookkeeping_commit_fails(
     from src.services.daily_recommended_prefetch import _promote_demanded_prefetch
 
     SessionFactory = sessionmaker(bind=db_engine)
+    state, fingerprint = _settled_source()
     with SessionFactory() as setup:
+        _persist_settlement(setup, 163, state)
         setup.add(Game(game_id=163, initial_state={}))
         task = DailyRecommendedPrefetchRepository(setup).enqueue(
             game_id=163,
@@ -1499,7 +1490,7 @@ def test_promoted_prefetch_stays_promoted_when_task_bookkeeping_commit_fails(
             revision=1,
             day_index=0,
             option_index=1,
-            state_fingerprint="accepted-choice",
+            state_fingerprint=fingerprint,
         )
         task.demanded = True
         task.status = "story_ready"
@@ -1521,9 +1512,6 @@ def test_promoted_prefetch_stays_promoted_when_task_bookkeeping_commit_fails(
             raise RuntimeError("task bookkeeping commit failed")
 
     failing_sessions = sessionmaker(bind=db_engine, class_=CommitFailsSession)
-    state = project_daily_choice(
-        _state(), _event(), option_index=1, language="zh"
-    ).state
     source_loop = SimpleNamespace(
         language="zh",
         player_state=state,
@@ -1532,10 +1520,7 @@ def test_promoted_prefetch_stays_promoted_when_task_bookkeeping_commit_fails(
     )
     service = DailyWorldProjectionService(session_factory=SessionFactory)
     monkeypatch.setattr("src.database.models.SessionLocal", failing_sessions)
-    monkeypatch.setattr(
-        "src.database.singletons.get_game_db",
-        lambda: SimpleNamespace(save_game_progress=lambda *_args: True),
-    )
+    monkeypatch.setattr("src.database.state_repository.SessionLocal", SessionFactory)
     monkeypatch.setattr(
         "src.services.daily_world_projection.get_daily_world_projection_service",
         lambda: service,

@@ -909,6 +909,52 @@ async def stream_round_event(
         await asyncio.sleep(0.1)
 
 
+def _settle_daily_choice(
+    game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
+    option_index: int,
+) -> Dict[str, Any]:
+    """Use the same choice commit boundary for synchronous and SSE requests."""
+    from config.feature_flags import get_feature
+    from src.services.daily_recommended_prefetch import (
+        finalize_choice_prefetch,
+        resolve_choice_prefetch_for_game,
+    )
+
+    db = get_db()
+    game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
+    persisted = False
+
+    def persist(candidate: Any) -> bool:
+        nonlocal persisted
+        persisted = db.save_game_progress(game_id, candidate)
+        return persisted
+
+    # Rewrites and late workers also use the loop's re-entrant settlement lock.
+    # Keep the candidate tied to the exact version validated by make_round_choice.
+    with getattr(game_loop, "_daily_mutation_lock", None) or RLock():
+        resolution = None
+        event = getattr(game_loop, "current_event", None)
+        if (get_feature("daily_recommended_prefetch") and event is not None
+                and (event.event_id, event.revision) == (event_id, revision)):
+            try:
+                resolution = resolve_choice_prefetch_for_game(
+                    game_id=game_id, game_loop=game_loop, option_index=option_index,
+                )
+            except Exception:
+                logger.exception("Recommended prefetch unavailable during daily choice")
+        result: Dict[str, Any] = game_loop.make_round_choice(
+            option_index=option_index, event_id=event_id, revision=revision,
+            persist_callback=persist, prefetched_event=resolution.next_event if resolution else None,
+        )
+        # A duplicate returns the historical result without calling persist.
+        if persisted and resolution is not None:
+            try:
+                finalize_choice_prefetch(resolution)
+            except Exception:
+                logger.exception("Recommended prefetch bookkeeping failed after daily choice")
+        return result
+
+
 async def stream_choice(
     game_loop,
     option_index: int,
@@ -955,8 +1001,8 @@ async def stream_choice(
         except RuntimeError:
             closed[0] = True
 
-    result_holder = [None]
-    error_holder = [None]
+    result_holder: List[Optional[Dict[str, Any]]] = [None]
+    error_holder: List[Optional[Exception]] = [None]
 
     def _run_locked():
         try:
@@ -976,54 +1022,9 @@ async def stream_choice(
                 )
             else:
                 if daily_mode:
-                    from config.feature_flags import get_feature
-                    from src.services.daily_recommended_prefetch import (
-                        finalize_choice_prefetch,
-                        resolve_choice_prefetch_for_game,
+                    result_holder[0] = _settle_daily_choice(
+                        game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
                     )
-
-                    prefetch_resolution = None
-                    if get_feature("daily_recommended_prefetch"):
-                        try:
-                            prefetch_resolution = resolve_choice_prefetch_for_game(
-                                game_id=game_id,
-                                game_loop=game_loop,
-                                option_index=option_index,
-                            )
-                        except Exception:
-                            logger.exception(
-                                "Recommended prefetch resolution failed; using canonical choice"
-                            )
-                    db = get_db()
-
-                    def persist_postprocess():
-                        return _persist_choice_state(game_loop, game_id)
-
-                    game_loop._daily_postprocess_persist_callback = persist_postprocess
-
-                    def persist_callback(candidate):
-                        return db.save_game_progress(game_id, candidate)
-
-                    result_holder[0] = game_loop.make_round_choice(
-                        option_index=option_index,
-                        stream_callback=stream_cb,
-                        status_callback=status_cb,
-                        event_id=event_id,
-                        revision=revision,
-                        persist_callback=persist_callback,
-                        prefetched_event=(
-                            prefetch_resolution.next_event
-                            if prefetch_resolution is not None
-                            else None
-                        ),
-                    )
-                    if prefetch_resolution is not None:
-                        try:
-                            finalize_choice_prefetch(prefetch_resolution)
-                        except Exception:
-                            logger.exception(
-                                "Recommended prefetch finalization failed after choice"
-                            )
                 else:
                     result_holder[0] = game_loop.make_round_choice(
                         option_index=option_index,
@@ -1051,8 +1052,9 @@ async def stream_choice(
         with _get_game_state_lock(game_id):
             _run_locked()
 
-    # ---- Reconnection: replay cached chunks if last_event_id provided ----
-    if last_event_id is not None and session is not None:
+    # Daily choices return a saved result, never prose. Cached chunks belong
+    # to a different operation and their cursors are not story event IDs.
+    if not daily_mode and last_event_id is not None and session is not None:
         cached_chunks = session.get_cached_chunks_after(last_event_id)
         if cached_chunks:
             logger.info(
@@ -1061,8 +1063,8 @@ async def stream_choice(
             yield make_sse_event(
                 "status", {"phase": "replaying", "cached_count": len(cached_chunks)}
             )
-            for event_id, chunk in cached_chunks:
-                yield make_sse_event("story", chunk, event_id=event_id)
+            for cursor, chunk in cached_chunks:
+                yield make_sse_event("story", chunk, event_id=cursor)
 
     # Immediately tell the client we're alive and processing
     yield make_sse_event("status", {"phase": "preparing"})
@@ -1097,8 +1099,8 @@ async def stream_choice(
 
         # Cache story chunks for reconnection support
         if event_type == "story" and session is not None:
-            event_id = session.cache_sse_chunk(data)
-            yield make_sse_event(event_type, data, event_id=event_id)
+            cursor = session.cache_sse_chunk(data)
+            yield make_sse_event(event_type, data, event_id=cursor)
         else:
             yield make_sse_event(event_type, data)
 
@@ -1172,13 +1174,9 @@ def _run_daily_regeneration_operation_impl(
         from src.game.daily_event_revision import regenerate_daily_event_atomically
         from src.services.daily_recommended_prefetch import (
             ensure_daily_recommended_prefetch,
-            invalidate_daily_recommended_prefetch_for_current_event,
         )
 
         with _get_game_state_lock(game_id):
-            invalidate_daily_recommended_prefetch_for_current_event(
-                game_id=game_id, game_loop=game_loop
-            )
             db = get_db()
             event = regenerate_daily_event_atomically(
                 game_loop,
@@ -1605,8 +1603,10 @@ async def stream_regenerate(
 
             if new_event and new_event.options:
                 if not _persist_generated_event_state(game_loop, game_id):
-                    raise StoryGenerationFailure("Generated story could not be persisted",
-                        failure_code=GenerationFailureCode.PERSISTENCE_FAILED)
+                    raise StoryGenerationFailure(
+                        "Generated story could not be persisted",
+                        failure_code=GenerationFailureCode.PERSISTENCE_FAILED,
+                    )
                 persisted = True
                 for chunk in buffered:
                     stream_cb(chunk)
@@ -1750,14 +1750,10 @@ async def stream_rewrite(
         from src.game.daily_event_revision import rewrite_daily_event_atomically
         from src.services.daily_recommended_prefetch import (
             ensure_daily_recommended_prefetch,
-            invalidate_daily_recommended_prefetch_for_current_event,
         )
 
         try:
             yield make_sse_event("status", {"phase": "rewriting"})
-            invalidate_daily_recommended_prefetch_for_current_event(
-                game_id=game_id, game_loop=game_loop
-            )
             db = get_db()
             event = await asyncio.to_thread(
                 rewrite_daily_event_atomically,

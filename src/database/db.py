@@ -101,9 +101,17 @@ class GameDatabase:
         """Load the latest game state."""
         return self._state_repo.load_game_state(game_id)  # type: ignore[no-any-return]
 
-    def save_game_progress(self, game_id: int, player_state: "PlayerState") -> bool:
+    def save_game_progress(
+        self,
+        game_id: int,
+        player_state: "PlayerState",
+        *,
+        expected_state_id: Optional[int] = None,
+    ) -> bool:
         """保存游戏进度（更新最新状态）。"""
-        return self._state_repo.save_game_progress(game_id, player_state)  # type: ignore[no-any-return]
+        return self._state_repo.save_game_progress(
+            game_id, player_state, expected_state_id=expected_state_id
+        )
 
     def save_story_origin_progress(
         self,

@@ -89,13 +89,20 @@ class StateRepository:
 
             return None
 
-    def save_game_progress(self, game_id: int, player_state: "PlayerState") -> bool:
+    def save_game_progress(
+        self,
+        game_id: int,
+        player_state: "PlayerState",
+        *,
+        expected_state_id: Optional[int] = None,
+    ) -> bool:
         """
         保存游戏进度（更新最新状态）。
 
         Args:
             game_id: 游戏ID
             player_state: 当前玩家状态
+            expected_state_id: 若指定，仅当最新存档版本仍一致时保存。
 
         Returns:
             是否成功
@@ -122,8 +129,23 @@ class StateRepository:
         db = SessionLocal()
         try:
             game = None
-            if self._projection_merge_enabled(player_state):
+            merge_projection = self._projection_merge_enabled(player_state)
+            if merge_projection or expected_state_id is not None:
                 game = self._lock_game_for_projection_merge(db, game_id)
+            if expected_state_id is not None:
+                # Check inside the write transaction so a detached worker
+                # cannot publish after a different loop has saved a new day.
+                latest_id = (
+                    db.query(GameState.state_id)
+                    .filter(GameState.game_id == game_id)
+                    .order_by(GameState.state_id.desc())
+                    .limit(1)
+                    .scalar()
+                )
+                if game is None or latest_id != expected_state_id:
+                    db.rollback()
+                    return False
+            if merge_projection:
                 self._merge_authoritative_projection_state(
                     db, game_id, player_state, game
                 )

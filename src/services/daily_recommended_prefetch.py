@@ -15,11 +15,19 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, cast
 
+from src.ai.budgets import NarrativeKind, measure_narrative_length, resolve_scene_budget
 from src.ai.models import GameEvent
+from src.ai.professional_risk import find_unsafe_professional_claims
+from src.ai.story_cache import contains_interface_instruction
 from src.database.query_types import as_sql_condition
+from src.game.daily_generation_intent import is_complete_daily_event
+from src.game.daily_timeline import build_daily_timeline, normalize_daily_timeline
 from src.game.round.daily_choice_processor import project_daily_choice
+from src.game.world_projection_schema import compute_projection_source_hash
 from src.services.daily_recommended_prefetch_repository import (
     DailyRecommendedPrefetchRepository,
+    prefetch_source_hash,
+    same_prefetch_source,
 )
 from src.observability.request_context import bind_current_context
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
@@ -35,6 +43,10 @@ class ChoicePrefetchResolution:
     fingerprint: str
     recommended_selected: bool
     next_event: Optional[GameEvent]
+    game_id: int = 0
+    event_id: str = ""
+    revision: int = 0
+    invalid_reason: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +67,7 @@ def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
     else:
         raise TypeError("unsupported_player_state")
     state_data.pop("resume_view", None)
+    state_data.pop("scene_versions", None)
     payload = {
         "state": state_data,
         "event": event.model_dump(mode="json"),
@@ -65,7 +78,11 @@ def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    # The existing 128-character column holds two SHA-256 digests. Only the
+    # first must survive background updates. The second retains the legacy
+    # whole-state digest for drift diagnostics and exact legacy ready hits.
+    source = compute_projection_source_hash(event.event_description, event.options)
+    return source + hashlib.sha256(encoded).hexdigest()
 
 
 def generate_speculative_next_event(
@@ -90,6 +107,43 @@ def generate_speculative_next_event(
     return next_event
 
 
+def _read_cached_event(
+    task: Any, *, expected_date: str, language: str, quality_level: str, history: Any,
+) -> tuple[Optional[GameEvent], Optional[str]]:
+    """Recheck the deliverable without running any generation or editorial pass."""
+    payload = task.next_event_json
+    # GameEvent supplies defaults for newly generated events. A cached event
+    # must already have its own identity before it can enter a saved game.
+    if not isinstance(payload, dict) or not {"event_id", "revision"} <= payload.keys():
+        return None, "invalid_payload"
+    try:
+        event = GameEvent.model_validate(payload, strict=True)
+    except (TypeError, ValueError):
+        return None, "invalid_payload"
+    if (
+        not event.event_id.strip()
+        or event.event_id == task.event_id
+        or event.revision != 1
+        or any(isinstance(day, dict) and day.get("event_id") == event.event_id for day in history or ())
+        or not is_complete_daily_event(event)
+    ):
+        return None, "invalid_payload"
+    if event.story_date != expected_date:
+        return None, "stale_story_date"
+    story = event.event_description
+    grade = getattr(quality_level, "value", quality_level)
+    band = resolve_scene_budget(NarrativeKind.ROUND, grade, language).length
+    if len(story) > band.absolute_max_chars or measure_narrative_length(story, language) > band.target_max:
+        return None, "story_too_long"
+    fields = [story, *(option.text for option in event.options)]
+    if not all(any(ch.isalnum() for ch in text) for text in fields):
+        return None, "invalid_payload"
+    fields.extend(option.transition_text for option in event.options if option.transition_text)
+    if any(contains_interface_instruction(text) or find_unsafe_professional_claims(text) for text in fields):
+        return None, "unsafe_content"
+    return event, None
+
+
 def resolve_choice_prefetch(
     repository: DailyRecommendedPrefetchRepository,
     *,
@@ -97,83 +151,49 @@ def resolve_choice_prefetch(
     state: Any,
     event: GameEvent,
     option_index: int,
+    language: str = "zh",
+    quality_level: str = "expert",
 ) -> ChoicePrefetchResolution:
-    """Resolve a ready hit or mark the matching in-flight task as demanded.
-
-    Task identity is the versioned daily branch. The full state fingerprint is
-    retained only to report source drift caused by harmless background updates.
-    """
-
+    """Read a speculative candidate without acting on an uncommitted choice."""
     fingerprint = canonical_prefetch_fingerprint(state, event)
-    timeline = (
-        state.get("timeline")
-        if isinstance(state, dict)
-        else getattr(state, "timeline", None)
-    )
-    raw_day_index = timeline.get("day_index") if isinstance(timeline, dict) else 0
-    day_index = int(raw_day_index or 0)
-    recommended = [
-        index for index, option in enumerate(event.options) if option.likely_choice
-    ]
-    recommended_selected = recommended == [option_index]
-    if not recommended_selected:
-        repository.invalidate_event(
-            game_id=game_id,
-            event_id=event.event_id,
-            revision=event.revision,
-            selected_option_index=option_index,
-        )
-        logger.info(
-            "daily_recommended_prefetch_metric action=choice selected=false "
-            "identity_hit=false state_drift=false status=invalidated "
-            "fallback_reason=non_recommended_selection game_id=%s event_id=%s "
-            "option_index=%s",
-            game_id,
-            event.event_id,
-            option_index,
-        )
+    timeline = normalize_daily_timeline(state["timeline"] if isinstance(state, dict) else state.timeline)
+    recommended = [i for i, option in enumerate(event.options) if option.likely_choice]
+    if recommended != [option_index]:
         return ChoicePrefetchResolution(
-            task_id=None,
-            fingerprint=fingerprint,
-            recommended_selected=False,
-            next_event=None,
+            None, fingerprint, False, None, game_id, event.event_id, event.revision,
         )
 
-    task = repository.mark_demanded(
+    task = repository.find_active_by_identity(
         game_id=game_id,
         event_id=event.event_id,
         revision=event.revision,
-        day_index=day_index,
+        day_index=timeline["day_index"],
         option_index=option_index,
-        state_fingerprint=fingerprint,
     )
     next_event = None
-    fallback_reason = "none"
-    if task is not None and task.status in {"story_ready", "ready"}:
-        payload = task.next_event_json
-        if isinstance(payload, dict):
-            try:
-                next_event = GameEvent.model_validate(payload)
-            except (TypeError, ValueError):
-                fallback_reason = "invalid_payload"
-        else:
-            fallback_reason = "missing_payload"
-    elif task is None:
-        fallback_reason = "identity_miss"
-    else:
-        fallback_reason = "prefetch_pending"
-    identity_hit = task is not None
-    state_drift = bool(
-        task is not None
-        and getattr(task, "state_fingerprint", None) != fingerprint
+    invalid_reason = None
+    if task is not None:
+        ready = task.status in {"story_ready", "ready"}
+        if not same_prefetch_source(task, fingerprint):
+            invalid_reason = "source_mismatch"
+        elif ready:
+            following = build_daily_timeline(
+                start_date=timeline["start_date"], day_index=timeline["day_index"] + 1,
+            )
+            next_event, invalid_reason = _read_cached_event(
+                task, expected_date=following["current_date"], language=language, quality_level=quality_level,
+                history=state.get("day_history") if isinstance(state, dict) else state.day_history,
+            )
+    fallback_reason = invalid_reason or (
+        "identity_miss" if task is None else "prefetch_pending" if next_event is None else "none"
     )
     logger.info(
         "daily_recommended_prefetch_metric action=choice selected=true "
         "hit=%s identity_hit=%s state_drift=%s status=%s "
         "fallback_reason=%s game_id=%s event_id=%s option_index=%s",
         str(next_event is not None).lower(),
-        str(identity_hit).lower(),
-        str(state_drift).lower(),
+        str(task is not None).lower(),
+        str(task is not None and task.state_fingerprint != fingerprint).lower(),
         getattr(task, "status", "absent"),
         fallback_reason,
         game_id,
@@ -182,57 +202,64 @@ def resolve_choice_prefetch(
     )
     return ChoicePrefetchResolution(
         task_id=int(task.prefetch_id) if task is not None else None,
-        fingerprint=fingerprint,
+        fingerprint=str(task.state_fingerprint) if task is not None else fingerprint,
         recommended_selected=True,
         next_event=next_event,
+        game_id=game_id,
+        event_id=event.event_id,
+        revision=event.revision,
+        invalid_reason=invalid_reason,
     )
 
 
 def resolve_choice_prefetch_for_game(
     *, game_id: int, game_loop: Any, option_index: int
 ) -> ChoicePrefetchResolution:
-    """Resolve and durably record one live choice against its speculative job."""
-
+    """Read the candidate for this live game's current source version."""
     from src.database.models import SessionLocal
 
     event = game_loop.current_event
     state = game_loop.player_state
-    if event is None or state is None:
+    if event is None or state is None or getattr(game_loop, "game_id", game_id) != game_id:
         return ChoicePrefetchResolution(None, "", False, None)
-    db = SessionLocal()
-    try:
-        resolution = resolve_choice_prefetch(
+    with SessionLocal() as db:
+        return resolve_choice_prefetch(
             DailyRecommendedPrefetchRepository(db),
             game_id=game_id,
             state=state,
             event=event,
             option_index=option_index,
+            language=getattr(game_loop, "language", "zh"),
+            quality_level=getattr(game_loop, "quality_level", "expert"),
         )
-        db.commit()
-        return resolution
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
 
 
 def finalize_choice_prefetch(resolution: ChoicePrefetchResolution) -> None:
-    """Consume a ready hit only after canonical choice persistence succeeds."""
+    """Only a committed selection can consume, demand or cancel its job."""
+    from src.database.models import DailyRecommendedPrefetch, SessionLocal
 
-    if resolution.task_id is None or resolution.next_event is None:
+    if not resolution.recommended_selected:
+        if resolution.event_id:
+            invalidate_daily_recommended_prefetch_for_event(
+                game_id=resolution.game_id, event_id=resolution.event_id, revision=resolution.revision,
+            )
         return
-    from src.database.models import SessionLocal
-
-    db = SessionLocal()
-    try:
-        DailyRecommendedPrefetchRepository(db).consume_task(resolution.task_id)
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
+    if resolution.task_id is None:
+        return
+    with SessionLocal.begin() as db:
+        task = db.get(DailyRecommendedPrefetch, resolution.task_id, with_for_update=True)
+        if (task is None or task.state_fingerprint != resolution.fingerprint
+                or task.status not in {"queued", "processing", "story_ready", "ready"}):
+            return
+        repository = DailyRecommendedPrefetchRepository(db)
+        if resolution.invalid_reason:
+            repository.invalidate_task(resolution.task_id, error_code=resolution.invalid_reason)
+        elif resolution.next_event is not None:
+            repository.consume_task(resolution.task_id)
+        else:
+            # This job may have become ready while the canonical save ran.
+            # The worker or the next /event request can now promote it.
+            setattr(task, "demanded", True)
 
 
 def invalidate_daily_recommended_prefetch_for_event(
@@ -247,21 +274,14 @@ def invalidate_daily_recommended_prefetch_for_event(
         return 0
     if not event_id or revision < 1:
         return 0
-    db = SessionLocal()
     try:
-        count = DailyRecommendedPrefetchRepository(db).invalidate_event(
-            game_id=game_id,
-            event_id=event_id,
-            revision=revision,
-        )
-        db.commit()
-        return count
+        with SessionLocal.begin() as db:
+            return DailyRecommendedPrefetchRepository(db).invalidate_event(
+                game_id=game_id, event_id=event_id, revision=revision,
+            )
     except Exception:
-        db.rollback()
         logger.exception("Failed to invalidate daily recommended prefetch")
         return 0
-    finally:
-        db.close()
 
 
 def invalidate_daily_recommended_prefetch_for_current_event(
@@ -444,15 +464,26 @@ def ensure_daily_recommended_prefetch(
 
     from config.feature_flags import get_feature
     from src.database.models import SessionLocal
-    from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
+    from src.game.daily_timeline import is_daily_timeline
 
     if not get_feature("daily_recommended_prefetch"):
         return None
     cleanup_expired_daily_recommended_prefetch()
-    state = getattr(game_loop, "player_state", None)
-    event = getattr(game_loop, "current_event", None)
-    if state is None or event is None or not is_daily_timeline(state):
-        return None
+    with getattr(game_loop, "_daily_mutation_lock", None) or threading.RLock():
+        state = getattr(game_loop, "player_state", None)
+        event = getattr(game_loop, "current_event", None)
+        if (
+            getattr(game_loop, "game_id", game_id) != game_id
+            or state is None or not is_daily_timeline(state)
+            or event is None or not event.event_id.strip() or not is_complete_daily_event(event)
+        ):
+            return None
+        timeline = normalize_daily_timeline(state.timeline)
+        if event.story_date != timeline["current_date"]:
+            return None
+        state = state.model_copy(deep=True)
+        event = event.model_copy(deep=True)
+        language = str(getattr(game_loop, "language", "zh") or "zh")
     recommended = [
         index for index, option in enumerate(event.options) if option.likely_choice
     ]
@@ -464,10 +495,7 @@ def ensure_daily_recommended_prefetch(
             event.event_id,
         )
         return None
-    timeline = normalize_daily_timeline(state.timeline)
     fingerprint = canonical_prefetch_fingerprint(state, event)
-    snapshot_state = state.model_copy(deep=True)
-    snapshot_event = event.model_copy(deep=True)
 
     db = SessionLocal()
     try:
@@ -538,10 +566,10 @@ def ensure_daily_recommended_prefetch(
         _run_prefetch_worker(
             task_id=task_id,
             source_loop=game_loop,
-            snapshot_state=snapshot_state,
-            snapshot_event=snapshot_event,
+            snapshot_state=state,
+            snapshot_event=event,
             option_index=recommended[0],
-            language=str(getattr(game_loop, "language", "zh") or "zh"),
+            language=language,
             user_id=user_id,
             game_id=game_id,
             voice_id=saved_voice_id,
@@ -578,8 +606,6 @@ def _generate_with_isolated_game_loop(
 
 def _validate_prefetch_event_date(state: Any, event: GameEvent) -> None:
     """Reject generated events that are not for the projected next day."""
-
-    from src.game.daily_timeline import normalize_daily_timeline
 
     expected_story_date = normalize_daily_timeline(state.timeline)["current_date"]
     if event.story_date != expected_story_date:
@@ -819,6 +845,51 @@ def _run_demanded_prefetch_worker_impl(
                 _persist_prefetch_failure(task_id, token, error, phase)
 
 
+def _matches_committed_source(task: Any, history: Any, timeline: Any) -> bool:
+    """Check the settled branch, including the body behind the selected index."""
+    if not history or not isinstance(history[-1], dict) or not isinstance(timeline, dict):
+        return False
+    latest = history[-1]
+    options = latest.get("options")
+    index = task.option_index
+    if (
+        latest.get("event_id") != task.event_id
+        or latest.get("revision") != task.revision
+        or latest.get("day_index") != task.day_index
+        or latest.get("choice_option_index") != index
+        or not latest.get("recommendation_selected")
+        or not isinstance(options, list)
+        or not 0 <= index < len(options)
+        or not isinstance(options[index], dict)
+        or not options[index].get("likely_choice")
+        or latest.get("choice") != options[index].get("text")
+        or timeline.get("day_index") != task.day_index + 1
+    ):
+        return False
+    source = build_daily_timeline(start_date=timeline["start_date"], day_index=task.day_index)
+    return (
+        latest.get("story_date") == source["current_date"]
+        and prefetch_source_hash(str(task.state_fingerprint))
+        == compute_projection_source_hash(str(latest.get("event_description") or ""), options)
+    )
+
+
+def _candidate_after_choice(
+    task: Any, game_loop: Any,
+) -> tuple[Optional[GameEvent], Optional[str]]:
+    state = game_loop.player_state
+    if not _matches_committed_source(task, state.day_history, state.timeline):
+        return None, "source_mismatch"
+    if task.status not in {"story_ready", "ready"}:
+        return None, None
+    return _read_cached_event(
+        task, expected_date=normalize_daily_timeline(state.timeline)["current_date"],
+        history=state.day_history,
+        language=getattr(game_loop, "language", "zh"),
+        quality_level=getattr(game_loop, "quality_level", "expert"),
+    )
+
+
 def probe_demanded_prefetch(
     *,
     game_id: int,
@@ -828,11 +899,13 @@ def probe_demanded_prefetch(
     """Join the speculative job selected by the latest committed daily choice."""
 
     from src.database.models import SessionLocal
-    from src.game.daily_timeline import normalize_daily_timeline
-
     state = getattr(game_loop, "player_state", None)
     history = getattr(state, "day_history", None) or []
     latest = history[-1] if history else None
+    if (getattr(game_loop, "game_id", game_id) != game_id
+            or getattr(game_loop, "current_event", None) is not None
+            or getattr(state, "current_event_data", None) is not None):
+        return DemandedPrefetchProbe(None, "absent", False, None)
     if not isinstance(latest, dict) or not latest.get("recommendation_selected"):
         return DemandedPrefetchProbe(None, "absent", False, None)
     event_id = str(latest.get("event_id") or "")
@@ -855,7 +928,7 @@ def probe_demanded_prefetch(
             option_index=option_index,
             day_index=day_index,
         )
-        if task is None or task.status in {"failed", "invalidated"}:
+        if task is None or task.status in {"failed", "invalidated", "consumed"}:
             return DemandedPrefetchProbe(
                 int(task.prefetch_id) if task is not None else None,
                 str(task.status) if task is not None else "absent",
@@ -864,9 +937,15 @@ def probe_demanded_prefetch(
             )
         task_id = int(task.prefetch_id)
         status = str(task.status)
-        payload = (
-            task.next_event_json if isinstance(task.next_event_json, dict) else None
-        )
+        candidate, reason = _candidate_after_choice(task, game_loop)
+        if reason:
+            try:
+                DailyRecommendedPrefetchRepository(db).invalidate_task(task_id, error_code=reason)
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception("Failed to invalidate rejected prefetch: task=%s", task_id)
+            return DemandedPrefetchProbe(task_id, "invalidated", False, None)
         should_recover = status == "queued" or (
             status == "processing"
             and (
@@ -877,66 +956,12 @@ def probe_demanded_prefetch(
     finally:
         db.close()
 
-    if payload is not None and status in {"story_ready", "ready", "consumed"}:
-        try:
-            event = GameEvent.model_validate(payload)
-        except (TypeError, ValueError) as exc:
-            invalid_db = SessionLocal()
-            try:
-                DailyRecommendedPrefetchRepository(invalid_db).invalidate_task(
-                    task_id,
-                    error_code="invalid_payload",
-                    error_message=str(exc),
-                )
-                invalid_db.commit()
-            except Exception:
-                invalid_db.rollback()
-                logger.exception(
-                    "Failed to invalidate malformed demanded prefetch: task=%s",
-                    task_id,
-                )
-            finally:
-                invalid_db.close()
-            return DemandedPrefetchProbe(task_id, "invalidated", False, None)
-
-        expected_story_date = normalize_daily_timeline(state.timeline)["current_date"]
-        if event.story_date != expected_story_date:
-            invalid_db = SessionLocal()
-            try:
-                DailyRecommendedPrefetchRepository(invalid_db).invalidate_task(
-                    task_id,
-                    error_code="stale_story_date",
-                    error_message=(
-                        f"expected {expected_story_date}, got {event.story_date}"
-                    ),
-                )
-                invalid_db.commit()
-            except Exception:
-                invalid_db.rollback()
-                logger.exception(
-                    "Failed to invalidate wrong-date demanded prefetch: task=%s",
-                    task_id,
-                )
-            finally:
-                invalid_db.close()
-            return DemandedPrefetchProbe(task_id, "invalidated", False, None)
-
+    if candidate is not None:
         promoted = _promote_demanded_prefetch(
-            task_id=task_id,
-            game_id=game_id,
-            game_loop=game_loop,
+            task_id=task_id, game_id=game_id, game_loop=game_loop,
         )
-        if not promoted:
-            return DemandedPrefetchProbe(task_id, status, False, None)
-        return DemandedPrefetchProbe(task_id, status, False, event)
-    if status in {"story_ready", "ready", "consumed"}:
-        logger.warning(
-            "Ignoring recommended prefetch terminal row without event payload: "
-            "task=%s status=%s",
-            task_id,
-            status,
-        )
-        return DemandedPrefetchProbe(task_id, status, False, None)
+        # Only the event installed under the mutation lock may be replayed.
+        return DemandedPrefetchProbe(task_id, status, False, game_loop.current_event if promoted else None)
 
     if should_recover and state is not None:
         projected_state = state.model_copy(deep=True)
@@ -1082,64 +1107,58 @@ def _prefetch_story_voice(
 def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) -> bool:
     """Promote an in-flight hit after its canonical choice has already committed."""
 
-    from src.database.models import DailyRecommendedPrefetch, SessionLocal
+    from src.database.models import DailyRecommendedPrefetch, GameState, SessionLocal
     from src.database.singletons import get_game_db
-    from src.game.daily_timeline import normalize_daily_timeline
+    from src.services.daily_world_projection import enqueue_accepted_daily_world_projection
 
     db = SessionLocal()
     try:
-        task = db.get(DailyRecommendedPrefetch, task_id)
-        if (
-            task is None
-            or not task.demanded
-            or task.status not in {"story_ready", "ready", "consumed"}
-            or not isinstance(task.next_event_json, dict)
-        ):
-            return False
-        next_event = GameEvent.model_validate(task.next_event_json)
-        lock = getattr(game_loop, "_daily_mutation_lock", threading.RLock())
-        with lock:
-            # Invalidation and promotion share the live game lock. Re-read the
-            # row after acquiring it so a waiting promotion cannot resurrect a
-            # task that a semantic setting edit just fenced.
-            task = db.get(DailyRecommendedPrefetch, task_id, populate_existing=True)
+        with getattr(game_loop, "_daily_mutation_lock", None) or threading.RLock():
+            # Start the read transaction only after acquiring the lock. A worker
+            # waiting on a failed choice or replacement must see its outcome.
+            task = db.get(DailyRecommendedPrefetch, task_id)
+            state = getattr(game_loop, "player_state", None)
             if (
-                task is None
-                or not task.demanded
-                or task.status not in {"story_ready", "ready", "consumed"}
-                or not isinstance(task.next_event_json, dict)
+                task is None or task.game_id != game_id
+                or getattr(game_loop, "game_id", game_id) != game_id
+                or not task.demanded or task.status not in {"story_ready", "ready"}
+                or state is None or game_loop.current_event is not None
+                or state.current_event_data is not None
             ):
                 return False
-            next_event = GameEvent.model_validate(task.next_event_json)
-            state = getattr(game_loop, "player_state", None)
-            if state is None or game_loop.current_event is not None:
+            next_event, reason = _candidate_after_choice(task, game_loop)
+            if next_event is None:
+                DailyRecommendedPrefetchRepository(db).invalidate_task(task_id, error_code=reason)
+                db.commit()
                 return False
-            history = state.day_history or []
-            latest = history[-1] if history else {}
-            timeline = state.timeline or {}
+
+            # A worker can outlive its original loop after a reload or rewind.
+            # Its private lock cannot make that detached loop authoritative.
+            latest = (
+                db.query(GameState.state_id, GameState.state_json)
+                .filter(GameState.game_id == game_id)
+                .order_by(GameState.state_id.desc())
+                .first()
+            )
+            if latest is None:
+                return False
+            state_id, saved = latest
             if (
-                latest.get("event_id") != task.event_id
-                or latest.get("choice_option_index") != task.option_index
-                or int(timeline.get("day_index") or -1) != task.day_index + 1
-                or next_event.story_date
-                != normalize_daily_timeline(timeline)["current_date"]
+                not isinstance(saved, dict)
+                or saved.get("current_event_data") is not None
+                or not _matches_committed_source(task, saved.get("day_history"), saved.get("timeline"))
             ):
                 return False
             user_id = int(task.user_id) if task.user_id is not None else None
-            state.current_event_data = next_event.model_dump()
-            game_loop.current_event = next_event
-            if not get_game_db().save_game_progress(game_id, state):
-                state.current_event_data = None
-                game_loop.current_event = None
+            staged = state.model_copy(deep=True)
+            staged.current_event_data = next_event.model_dump()
+            if not get_game_db().save_game_progress(game_id, staged, expected_state_id=state_id):
                 return False
-            from src.services.daily_world_projection import (
-                enqueue_accepted_daily_world_projection,
-            )
-
-            enqueue_accepted_daily_world_projection(game_id, next_event, state)
+            for field_name in type(state).model_fields:
+                setattr(state, field_name, getattr(staged, field_name))
+            game_loop.current_event = next_event
             try:
-                if task.status != "consumed":
-                    DailyRecommendedPrefetchRepository(db).consume_task(task_id)
+                DailyRecommendedPrefetchRepository(db).consume_task(task_id)
                 db.commit()
             except Exception:
                 db.rollback()
@@ -1147,6 +1166,10 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
                     "Promoted recommended prefetch bookkeeping failed after save: task=%s",
                     task_id,
                 )
+            try:
+                enqueue_accepted_daily_world_projection(game_id, next_event, state)
+            except Exception:
+                logger.exception("Failed to enqueue projection after prefetch save: task=%s", task_id)
     except Exception:
         db.rollback()
         logger.exception("Failed to promote demanded recommended prefetch")
