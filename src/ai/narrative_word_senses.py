@@ -286,10 +286,17 @@ _BY_HAND = _after(
     r"(?:(?:it|them)[ \t]+)?(?:by[ \t]+hand|manually|with[ \t]+both[ \t]+hands)"
 )
 _MANUAL_SUBJECT = _before(rf"{_MECHANISM}|{_MODAL}[ \t]+{_RESCUER}")
+_GIVE_ROTATION = r"(?:give[sn]?|gave|giving)"
+_TURN_ALLOCATION = _before(rf"{_GIVE_ROTATION}[ \t]+(?:him|her|us|them|you|me)[ \t]+(?:one|a|1)")
+_TO_WIN = _after(r"to[ \t]+win")
 _TWIST = _before(
-    rf"(?:with|(?:give[sn]?|gave|giving)[ \t]+{_MECHANISM})[ \t]+"
+    rf"(?:with|{_GIVE_ROTATION}[ \t]+{_MECHANISM})[ \t]+"
     r"(?:a|one)(?:[ \t]+single)?[ \t]+(?:stiff|firm|slow|hard|quick|careful|deliberate|slight)"
-    rf"|(?:give[sn]?|gave|giving)[ \t]+{_MECHANISM}[ \t]+(?:a|one)(?:[ \t]+more)?"
+    rf"|{_GIVE_ROTATION}[ \t]+{_MECHANISM}[ \t]+(?:a|one|1)(?:[ \t]+(?:more|full|complete|single))?"
+    # "Give it one turn" needs an antecedent. Neither "it" on its own
+    # nor a group of recipients identifies a physical mechanism.
+    rf"|{_MECHANISM}[.,!:][ \t]+(?:then[ \t]+)?{_GIVE_ROTATION}[ \t]+it[ \t]+(?:a|one|1)"
+    r"(?:[ \t]+(?:single|slow|full|complete))?"
 )
 _ROTATING_OBJECT = _after(rf"of[ \t]+{_MECHANISM}")
 
@@ -761,6 +768,13 @@ _REPLY_MARK = re.compile(r"""["'“”‘’]""")
 _REPLY_APOSTROPHE = re.compile(
     rf"(?<=\w)['’](?=\w)|(?<=s)['’](?=\s+(?!{_SPEECH_TAG}\b)\w)", re.I,
 )
+# A count can measure a physical movement or a game resource. Check
+# the object being rotated or the direction of this specific count.
+_ROTATION_ACT = _before(
+    rf"(?:{_GIVE_ROTATION}|turn(?:s|ed|ing)?|rotat(?:es?|ed|ing))[ \t]+(?:it|{_MECHANISM})"
+)
+_ROTATION_STEP = re.compile(r"(?:^|[.,;!?]|\b(?:and|then|needs?|requires?))[ \t]*\Z", re.I)
+_ROTATION_UNIT = _after(rf"{_ROTATION}|back|to[ \t]+(?:the[ \t]+)?(?:left|right)|of[ \t]+{_MECHANISM}")
 # A second turn in an answer can itself be literal ("Give it a
 # quarter turn"). Check for a game instruction, not another bare verb.
 _REPLY_GAME = re.compile(
@@ -770,8 +784,10 @@ _REPLY_GAME = re.compile(
     r"|(?:collect|gain|claim|earn|award|play|pick|discard)(?:s|ed|ing)?|deals?|dealt|draws?|drew)"
     rf"[ \t]+(?:{_TURN_DETERMINER}[ \t]+)?(?:(?:{_CARDINAL}|\d+)[ \t]+)?"
     r"(?:(?:extra|more|next|remaining|playing)[ \t]+)?(?:tokens?|cards?)(?![ \t]+of\b)"
-    rf"|(?:{_CARDINAL}|\d+)[ \t]+(?:points?|rounds?|turns?)"
-    rf"|(?:your|this|next|extra|last|final|the)[ \t]+turn"
+    rf"|(?:{_CARDINAL}|\d+)[ \t]+(?:points?|rounds?)"
+    rf"|(?P<count>(?:{_CARDINAL}|\d+)[ \t]+(?:(?:more|whole|full|complete)[ \t]+)?turns?)"
+    r"|(?:extra|bonus|free|remaining|unused|available)[ \t]+turns?"
+    rf"|(?:your|this|next|extra|last|final)[ \t]+turn|the[ \t]+turn(?![ \t]+of[ \t]+{_MECHANISM}\b)"
     # "Push the end into the lock" describes the part being moved.
     # Quoted labels and explicit controls still count as instructions.
     r"|(?!(?:(?:push|press|touch)(?:es|ed|ing)?|tap(?:s|ped|ping)?|hit(?:s|ting)?)[ \t]+the[ \t]+"
@@ -1083,7 +1099,8 @@ _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|r
 # Require a governing action for pronouns. "On her turn it ..." and
 # "during the next turn its ..." introduce clauses, not moving objects.
 _COUNTED_ROTATION = _after(
-    rf"(?:it|them)[ \t]+(?:once|twice|{_CARDINAL}[ \t]+times)[ \t]+(?:{_DIRECTION}|{_ROTATION})"
+    rf"(?:it|them)[ \t]+(?:once|twice|{_CARDINAL}[ \t]+times)(?:[ \t]+(?:{_DIRECTION}|{_ROTATION})|{_OBJECT_BOUNDARY})"
+    rf"|(?:it|them)[ \t]+(?:slowly|carefully|gently){_OBJECT_BOUNDARY}"
 )
 _ROTATE_IT = _after(r"(?:it|them)[ \t]+(?:again|slowly|carefully|gently|before|until|while|once|twice|further)")
 _INTENDED_MOTION = _before(
@@ -1505,7 +1522,16 @@ def _physical_reply(text: str, start: int, end: int) -> bool:
         if mark[0] != answer["close"] or text[mark.end():mark.end() + 1].isalnum():
             return False
         reply = " ".join(text[answer.end():mark.start()].split())
-        return not any(p.search(reply) for p in (_GAME_ACTION, _TABLETOP_ACTION, _REPLY_GAME))
+        if _GAME_ACTION.search(reply) or _TABLETOP_ACTION.search(reply):
+            return False
+        for cue in _REPLY_GAME.finditer(reply):
+            if not cue["count"] or _TO_WIN.match(reply[cue.end():]):
+                return False
+            if _ROTATION_ACT.search(reply, 0, cue.start()):
+                continue
+            if not (_ROTATION_STEP.search(reply, 0, cue.start()) and _ROTATION_UNIT.match(reply[cue.end():])):
+                return False
+        return True
     return False
 
 
@@ -1693,7 +1719,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
-        if _TURN_END.match(after):
+        if _TURN_END.match(after) or _TURN_ALLOCATION.search(before):
             return False
         # "Turn two:" is a label, but a written quantity can modify the
         # following noun ("turn one of the keys", "turn three times").
@@ -1767,7 +1793,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if expression or _TURN_IDIOM.match(after):
             return _ordinary_turn_expression(before, after, expression, cost)
         if twist := _TWIST.search(before):
-            return not command_at(twist.start()) and not _game_action_in_sentence(before, after)
+            return not (_TO_WIN.match(after) or command_at(twist.start()) or _game_action_in_sentence(before, after))
         if _ROTATING_OBJECT.match(after) and (reference := _BEND_REFERENCE.search(before)):
             return not (
                 cost or _GAME_TURN_QUALIFIER.search(reference[0]) or command_at(reference.start())

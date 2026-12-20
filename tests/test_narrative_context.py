@@ -332,3 +332,77 @@ def test_line_break_cannot_borrow_the_next_speakers_quote(marks):
 def test_s_before_a_speech_tag_is_not_a_possessive(marks):
     text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The brass gears{marks[1]} she said."
     assert not hits(text)
+
+
+@pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
+@pytest.mark.parametrize(
+    "action",
+    [
+        "Give it two turns clockwise.",
+        "Give it one turn clockwise.",
+        "Give it one full turn.",
+        "Give it one turn.",
+        "The turn of the key was audible.",
+        "Turn it once.",
+        "Turn it slowly.",
+        "It needs two turns clockwise.",
+        "Give it two turns clockwise and one turn back.",
+        "Give the brass crank 3 turns counter-clockwise.",
+        "Give the key one full turn.",
+        "Give it three turns to the right.",
+        "Two turns clockwise, then one turn to the left.",
+        "Two turns of the wheel should do it.",
+        "She gave it two turns.",
+        "Rotate it 2 turns.",
+        "Give it two\nturns clockwise.",
+    ],
+)
+def test_a_number_can_measure_physical_rotations_in_a_reply(marks, action):
+    text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel. {action}{marks[1]}"
+    assert quick_validate_story(text, language="en").passed
+    assert not hits(text)
+    assert len(hits(text + " End your turn.")) == 1
+    assert hits("Click " + text)
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "It costs two turns.",
+        "You have 2 turns left.",
+        "It earns two extra turns.",
+        "She won two more turns.",
+        "It will cost two whole turns.",
+        "Click Give the Wheel One Full Turn.",
+        "Tap Turn It Once.",
+        "Spend two turns.",
+        "Give her two turns.",
+        "Give them two turns.",
+        "Give it two turns to win.",
+        "The next two turns are free.",
+        "You gain two turns clockwise.",
+        "Click Next.",
+        "Roll the dice.",
+        "Move the pawn.",
+    ],
+)
+def test_a_physical_rotation_cannot_hide_another_count_or_action(resource):
+    for detail in (resource, "Give it two turns clockwise. " + resource, resource + " Give it two turns clockwise."):
+        text = f'"Turn what?" "The wheel. {detail}"'
+        assert any("'Turn'" in item for item in hits(text))
+        assert not quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Give them one turn.",
+        "Give it one turn to win.",
+        "Give him one turn clockwise on the board.",
+        "The wheel. Give it one turn to win.",
+        "Tap Give the Brass Crank One Full Turn.",
+        "On your turn it slowly sank.",
+    ],
+)
+def test_an_unresolved_pronoun_or_a_control_does_not_establish_rotation(text):
+    assert hits(text)
