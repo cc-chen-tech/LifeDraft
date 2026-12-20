@@ -18,7 +18,12 @@ from src.ai.budgets import (GenerationCallTracker,
                             measure_narrative_length, resolve_narrative_budget)
 from src.ai.client import AIClient
 from src.ai.professional_risk import apply_professional_risk_guardrail
-from src.ai.prose_length import check_prose_limit, generate_bounded_prose
+from src.ai.prose_length import (
+    StoryTooLongError,
+    check_prose_limit,
+    generate_bounded_prose,
+    replacement_length_hint,
+)
 from src.ai.story_exceptions import StoryGenerationFailure, StoryRewriteFailure
 from src.ai.system_prompts import get_system_prompt
 from src.game.story_edit import selection_bounds
@@ -119,7 +124,7 @@ class StoryRewriter:
             return _merge_selection(story, selection)
 
         return generate_bounded_prose(
-            prompt, generation_tracker, generate, status_callback=status_callback
+            prompt, generation_tracker, generate, status_callback=status_callback, selection=selection
         )
 
     @staticmethod
@@ -250,11 +255,17 @@ class StoryRewriter:
             language,
         )
 
+        length_hint = format_length_requirement(narrative_budget) if narrative_budget else ""
         if selection:
             title_constraint = ""
+            if narrative_budget:
+                try:
+                    length_hint = replacement_length_hint(selection, segment_to_replace, narrative_budget)
+                except StoryTooLongError as exc:
+                    raise StoryRewriteFailure("no_space_for_replacement") from exc
         if language == "zh":
             output_rule = (
-                "5. 仅返回 <replacement>改写后的选区</replacement>。不重复前后文，篇幅要求适用于合并后的全文。"
+                "5. 仅返回 <replacement>改写后的选区</replacement>。不重复前后文。"
                 if selection else
                 "5. 保持或修正整篇故事的开头标题，使其符合上方标题/时间线约束\n"
                 "6. 只返回改写后的完整故事，不要任何解释或JSON格式"
@@ -284,12 +295,12 @@ class StoryRewriter:
 3. 保持与角色设定的一致性
 4. 保持故事的文学性和流畅性
 {output_rule}
-{format_length_requirement(narrative_budget) if narrative_budget else ''}
+{length_hint}
 """
         else:
             output_rule = (
                 "5. Return ONLY <replacement>new selected passage</replacement>. Omit all "
-                "surrounding text. Length requirements apply to the assembled full story."
+                "surrounding text."
                 if selection else
                 "5. Return ONLY the complete rewritten story, no explanations or JSON format"
             )
@@ -316,7 +327,7 @@ Please rewrite the specified segment according to the user's request:
 3. Maintain consistency with character settings
 4. Keep the story's literary quality and flow
 {output_rule}
-{format_length_requirement(narrative_budget) if narrative_budget else ''}
+{length_hint}
 """
 
         sys_prompt = get_system_prompt("story_rewriter", language)

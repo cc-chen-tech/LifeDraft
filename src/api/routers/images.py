@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.params import Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -1251,12 +1252,24 @@ async def get_image_file(
             # A browser may retain the URL after an edit or rewind. Check the
             # current row even if cleanup could not remove the old local file.
             relative = str(requested_path.relative_to(base_path))
-            scene = db.query(SceneImage).filter(
+            # Old installations kept absolute paths under a previous data/images
+            # root. Treat the suffix only as a candidate; require the same URL
+            # that the gallery would publish and never open a stored path here.
+            candidates = db.query(SceneImage).filter(
                 SceneImage.game_id == game_id,
                 SceneImage.storage_type == "local",
-                SceneImage.storage_path.in_((relative, storage_path)),
-            ).populate_existing().first()
-            if scene is None or not _SceneReadView(db, game_id, user).includes(scene):
+                or_(
+                    SceneImage.storage_path.in_((relative, storage_path)),
+                    SceneImage.storage_path.endswith("/data/images/" + relative, autoescape=True),
+                ),
+            ).populate_existing().all()
+            expected_url = storage_service.get_image_url(relative, "local")
+            view = _SceneReadView(db, game_id, user)
+            if not any(
+                storage_service.get_image_url(str(scene.storage_path), "local") == expected_url
+                and view.includes(scene)
+                for scene in candidates
+            ):
                 raise HTTPException(status_code=404, detail="该版本暂无场景插画")
 
         # 检查文件是否存在

@@ -444,7 +444,7 @@ async def test_weekly_result_accepts_complete_sse_and_history_layouts_only(pictu
 
 
 @pytest.mark.usefixtures("local_delivery")
-@pytest.mark.parametrize("absolute", [True, False])
+@pytest.mark.parametrize("absolute", [True, False, "moved", "different-root", "different-game"])
 async def test_file_response_checks_owner_story_after_rewind(tmp_path, absolute):
     from src.api.routers.games import load_save_point
     from src.api.session_store import session_store
@@ -454,10 +454,25 @@ async def test_file_response_checks_owner_story_after_rewind(tmp_path, absolute)
         point = get_game_db().create_save_point(game_id, user_id, loop.player_state)
         await media.rewrite_current(game_id, user_id)
         row = media.render_saved_scene(db, ImageStorageService(), game_id, REWRITE)
+        relative = str(row.storage_path)
         if absolute:
-            row.storage_path = str(tmp_path / row.storage_path)
+            if absolute is True:
+                row.storage_path = str(tmp_path / relative)
+            elif absolute == "different-root":
+                row.storage_path = f"/previous/location/other/images/{relative}"
+            elif absolute == "different-game":
+                row.storage_path = f"/previous/location/data/images/0/{relative.split('/', 1)[1]}"
+            else:
+                row.storage_path = f"/previous/location/data/images/{relative}"
             db.commit()
         filename = Path(row.storage_path).name
+        if absolute in {"different-root", "different-game"}:
+            with pytest.raises(HTTPException) as unavailable:
+                await images.get_image_file(game_id, "round_scene", filename, db=db, user=user_id)
+            assert unavailable.value.status_code == 404
+            return
+        service = ImageStorageService()
+        assert service.get_image_url(str(row.storage_path), "local") == service.get_image_url(relative, "local")
         response = await images.get_image_file(game_id, "round_scene", filename, db=db, user=user_id)
         assert response.body
         await load_save_point(point, user_id=user_id)
@@ -516,7 +531,7 @@ def test_session_replaced_while_image_is_rendered_cannot_publish(redraw, tmp_pat
 
 @pytest.mark.usefixtures("local_delivery")
 @pytest.mark.parametrize("saved", [False, True])
-@pytest.mark.parametrize("invalid", [None, "story_date", "day_index"])
+@pytest.mark.parametrize("invalid", [None, "story_date", "day_index", "whitespace"])
 async def test_pending_migration_posts_use_display_date_and_original_image_slot(
     saved, invalid, monkeypatch, picture_server
 ):
@@ -524,6 +539,9 @@ async def test_pending_migration_posts_use_display_date_and_original_image_slot(
 
     with saved_story(daily=False) as (game_id, user_id, loop, _), SessionLocal() as db:
         game = get_game_db()
+        body = "  \n" + ORIGINAL + "\r\n " if invalid == "whitespace" else ORIGINAL
+        loop.player_state.current_event_data["event_description"] = body
+        loop.current_event.event_description = body
         loop.player_state.week, loop.player_state.current_round = 2, 1
         assert game.save_game_progress(game_id, loop.player_state)
         monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
@@ -532,7 +550,7 @@ async def test_pending_migration_posts_use_display_date_and_original_image_slot(
             assert game.save_game_progress(game_id, loop.player_state)
             loop.load_game(game.load_saved_game(game_id, user_id))
         date = loop.player_state.timeline["current_date"]
-        params = dict(game_id=game_id, round_number=16, story_text=ORIGINAL, player_name="于谦")
+        params = dict(game_id=game_id, round_number=16, story_text=body, player_name="于谦")
 
         async def generate(story_date):
             req = GenerateRoundSceneRequest(**params, week=2, stage="event", story_date=story_date, day_index=16)
@@ -552,7 +570,7 @@ async def test_pending_migration_posts_use_display_date_and_original_image_slot(
         with pytest.raises(HTTPException) as wrong:
             await redraw(original.scene_id, 17)
         assert wrong.value.status_code == 409 and len(picture_server.requests_seen) == 1
-        if invalid:
+        if invalid in {"story_date", "day_index"}:
             bad_value = "1900-01-01" if invalid == "story_date" else 17
             db.query(SceneImage).filter_by(scene_id=original.scene_id).update({invalid: bad_value})
             db.commit()

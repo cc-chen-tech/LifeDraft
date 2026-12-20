@@ -70,15 +70,13 @@ class SceneSource:
 
     def migrated_from(self, saved: "SceneSource") -> bool:
         # Loading can convert a weekly save before the owner writes the new
-        # calendar. The converter trims the two parts independently.
+        # calendar. Only settled history trims both parts. A pending event
+        # preserves its original leading and trailing whitespace.
         if not self.weekly or not self.key or self.day_index is None or saved.day_index is not None:
             return False
-        return self == replace(
-            saved,
-            day_index=self.day_index,
-            story_date=self.story_date,
-            story_text=saved.story_text.strip(),
-            continuation=saved.continuation.strip(),
+        projected = replace(saved, day_index=self.day_index, story_date=self.story_date)
+        return self == projected or self == replace(
+            projected, story_text=saved.story_text.strip(), continuation=saved.continuation.strip()
         )
 
     def accepts_text(self, text: str, stage: str, *, redraw: bool = False) -> bool:
