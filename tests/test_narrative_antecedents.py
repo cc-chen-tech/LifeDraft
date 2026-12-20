@@ -712,3 +712,28 @@ def test_lock_turns_and_following_a_measurement_tool(expected, text):
 def test_gameplay_is_distinct_from_tool_use_and_rotation_units(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "The wheel gave one full turn to the right, and the music box began to play again."),
+        (0, "The wheel gave one full turn and the musicians began to play again."),
+        (0, "The wheel gave one full turn so the music box could play again."),
+        (0, "The wheel gave one full turn to release the latch, and she heard the radio play again."),
+        (0, "The wheel gave one full turn to play a tune."),
+        (0, "The wheel gave one full turn so he could play the violin again."),
+        (0, "The wheel gave one full turn so she could play another tune."),
+        (0, "The wheel gave one full turn, and the organ began to play once more."),
+        (1, "The wheel gave one full turn so he could play again."),
+        (1, "The wheel gave one full turn so that Mara could play again."),
+        (1, "The wheel gave one full turn to replay."),
+        (1, "The wheel gave a complete turn to play once more."),
+        (1, "The wheel gave one full turn, so the winner could play again."),
+        (1, "The wheel gave one full turn to play another round."),
+        (1, "The wheel gave one full turn to the winner, and the music box began to play again."),
+    ],
+)
+def test_rotation_and_music_do_not_grant_another_move(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2

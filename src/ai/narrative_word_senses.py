@@ -399,14 +399,22 @@ _LOCK_POSITION = _after(_LOCK_LOCATION)
 _LOCK_ANGLE = _before(r"(?:use[sd]?|using)[ \t]+(?:one|a)[ \t]+(?:quarter|half|full|complete)")
 # In “the wheel gave one full turn to the winner”, the recipient
 # follows the unit. A direction or a mechanical purpose is independent.
+_COMPETITOR = (
+    rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:[a-z-]+[ \t]+){{0,2}}"
+    r"(?:winners?|participants?|contestants?|teams?|opponents?|champions?|players?)"
+)
 _AWARD_RECIPIENT = _after(
     rf"(?:to|for)[ \t]+(?!{_TURN_DETERMINER}[ \t]+(?:left|right)\b)"
-    rf"(?:one[ \t]+of[ \t]+)?(?:him|her|me|you|us|them|each|everyone|anyone|both|(?-i:[A-Z][a-z]+)"
-    rf"|(?:{_TURN_DETERMINER}[ \t]+)?(?:[a-z-]+[ \t]+){{0,2}}"
-    r"(?:winners?|participants?|contestants?|teams?|opponents?|champions?|players?))"
+    rf"(?:one[ \t]+of[ \t]+)?(?:him|her|me|you|us|them|each|everyone|anyone|both"
+    rf"|(?-i:[A-Z][a-z]+)|{_COMPETITOR})"
 )
+# Only the purpose of the turn can imply an extra move. A music box
+# starting to play again after the wheel turns is a separate event.
 _EXTRA_PLAY = re.compile(
-    rf"^[ \t]+to[ \t]+play{_OBJECT_BOUNDARY}|\b(?:replay|play[ \t]+(?:again|another|once[ \t]+more))\b",
+    rf"^(?:[ \t]+to|,?[ \t]+so(?:[ \t]+that)?[ \t]+"
+    rf"(?:{_RESCUER}|(?-i:[A-Z][a-z]+)|{_COMPETITOR})[ \t]+{_MODAL})[ \t]+"
+    rf"(?:replay\b|play(?:{_OBJECT_BOUNDARY}|[ \t]+(?:again\b|once[ \t]+more\b"
+    rf"|another(?:{_OBJECT_BOUNDARY}|[ \t]+(?:round|game|match|hand|move)\b))))",
     re.I,
 )
 _LOCK_OPENED = _before(
@@ -2199,11 +2207,10 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             if movement := _MECHANICAL_TWIST.search(before):
                 return not command_at(movement.start()) and _physical_context(before, after)
             if twist := _MEASURED_TWIST.search(before):
-                _, right = _sentence_sides(before, after)
                 return (
                     not command_at(twist.start()) and _physical_context(before, after)
                     and not _virtual_action(before, after)
-                    and not _AWARD_RECIPIENT.match(after) and not _EXTRA_PLAY.search(right)
+                    and not _AWARD_RECIPIENT.match(after) and not _EXTRA_PLAY.match(after)
                 )
             if _KEY_IN_LOCK.match(after):
                 # “On your turn it ...” begins another clause. A key in a
