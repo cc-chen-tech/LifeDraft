@@ -926,3 +926,40 @@ def test_conversion_distinguishes_game_resources_from_ordinary_objects(expected,
 def test_conversion_ends_at_the_result_not_the_next_clause(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (1, "She wanted to turn the stone into a pile of the tokens."),
+        (1, "She wanted to turn the stone into a bag of her tokens."),
+        (1, "He wanted to turn a pebble into a stack of his bonus cards."),
+        (1, "They tried to turn the stone into a portion of their remaining points."),
+        (1, "She wanted to turn a stone into a pile of these new tokens."),
+        (1, "The mayor wanted to turn a rock into one of those free rewards."),
+        (1, "She planned to turn the stone into two of her five extra tokens."),
+        (1, "She wanted to turn it into a bag of 25 tokens."),
+        (1, "She tried to turn the stone into a collection of all the tokens."),
+        (1, "We can turn a stone into one of our opponent's tokens."),
+        (1, "You can turn an old map into a pile of the new gold tokens if you wait."),
+        (1, "He planned to turn a rock into a small pile of her remaining bonus tokens."),
+        (1, "He wanted to turn a rock into a pile of the tokens that she collected."),
+        (1, "She hoped to turn a stone into one of the 25 tokens."),
+        (1, "He tried to turn a bag of 25 tokens into a map."),
+        (1, "She wanted to turn the barn into a copy of her old studio where she earned five points."),
+        (0, "He could turn his field notes into a map of the survey points."),
+        (0, "She planned to turn the barn into a copy of her studio where she taught dance moves."),
+        (0, "She decided to turn the barn into one of the studios which taught the new moves."),
+        (0, "He hoped to turn a sketch into a map of her reference points."),
+        (0, "They wanted to turn the stones into a pair of the garden ornaments."),
+        (0, "She wanted to turn the cloth into a bag of her own for carrying cards."),
+        (0, "She tried to turn a gift into a token of her gratitude."),
+        (0, "He tried to turn a notebook into a list of the names of those who visited."),
+        (0, "She tried to turn her diary into a record of the winter when she collected postcards."),
+        (0, "She wanted to turn the barn into a studio where one of the boys demonstrated dance moves."),
+        (1, "She wanted to turn the barn into a studio where one of the boys demonstrated dance moves. End your turn."),
+    ],
+)
+def test_conversion_keeps_the_complete_of_phrase(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2

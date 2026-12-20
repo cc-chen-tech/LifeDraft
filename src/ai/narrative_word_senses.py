@@ -1642,9 +1642,13 @@ _RESULT_BOUNDARY = (
     rf"(?:{_NOUN_BOUNDARY}|{_SUBJECT_PRONOUN}|who(?:m|se)?|where(?:ver)?|which|how"
     r"|because|if|unless|so|although|though|since|once|without|beside|within|under|over)"
 )
-_RESULT_WORD = rf"(?:of\b|(?!{_RESULT_BOUNDARY}\b)[a-z-]+)"
+# A determiner after "of" belongs to the same phrase. Do not let the
+# exception extend to "where she used the ..." or to a new sentence.
+_PARTITIVE = rf"of(?:[ \t]+(?:all|both))?(?:[ \t]+(?:{_TURN_DETERMINER}|its|these|those))?\b"
+_CONVERSION_WORD = rf"(?:{_NAMED_OWNER}|[a-z-]+|\d+)"
+_RESULT_WORD = rf"(?:{_PARTITIVE}|(?!{_RESULT_BOUNDARY}\b){_CONVERSION_WORD})"
 _CONVERSION = _after(
-    rf"(?P<source>(?:{_TURN_DETERMINER}|these|those|{_SCORE_AMOUNT})(?:[ \t]+[a-z-]+){{1,6}}"
+    rf"(?P<source>(?:{_TURN_DETERMINER}|these|those|{_SCORE_AMOUNT})(?:[ \t]+{_CONVERSION_WORD}){{1,6}}"
     rf"|it|this|that|them|{_RESOURCE_NOUN})[ \t]+into[ \t]+"
     rf"(?P<result>something|(?:the|{_SCORE_AMOUNT})(?:[ \t]+{_RESULT_WORD}){{1,6}}|{_RESOURCE_NOUN})"
 )
@@ -1653,7 +1657,7 @@ _ORDINARY_RESOURCE = re.compile(
     r"\b(?:(?:survey|reference|compass|vantage|turning|meeting)[ \t]+points?"
     r"|points?[ \t]+of[ \t]+(?:light|interest|reference)"
     r"|(?:greeting|birthday|christmas|post|index|business|visiting|library)[ \t]+cards?"
-    r"|tokens?[ \t]+of[ \t]+(?:affection|respect|gratitude|thanks|appreciation)"
+    rf"|tokens?[ \t]+of[ \t]+(?:{_POSSESSIVE}[ \t]+)?(?:affection|respect|gratitude|thanks|appreciation)"
     r"|(?:musical|orchestral|film)[ \t]+scores?)\b", re.I,
 )
 _CRAFT_MATERIAL = re.compile(r"(?:the|those|these|an?|their|his|her)(?:[ \t]+old)?[ \t]+cards?", re.I)
