@@ -755,13 +755,28 @@ _PLAY_OR_DISPLAY = re.compile(
 _RELATIVE_ROTATION = re.compile(
     r"\b(?:that|which)[ \t]+(?:(?:can|could|will|still|actually)[ \t]+){0,2}turns?\b", re.I,
 )
+# A reported answer can span lines. Apostrophes within words and
+# plural possessives ("the guards' platform") do not close the answer.
+_REPLY_MARK = re.compile(r"""["'“”‘’]""")
+_REPLY_APOSTROPHE = re.compile(
+    rf"(?<=\w)['’](?=\w)|(?<=s)['’](?=\s+(?!{_SPEECH_TAG}\b)\w)", re.I,
+)
 # A second turn in an answer can itself be literal ("Give it a
 # quarter turn"). Check for a game instruction, not another bare verb.
 _REPLY_GAME = re.compile(
-    rf"\b(?:{_INTERFACE_NAME}|{_CONTROL_NOUN}|games?|bonuses|bonus|scores?|dice|tokens?|cards?|rewards?"
+    rf"\b(?:{_INTERFACE_NAME}|{_CONTROL_NOUN}|games?|bonuses|bonus|scores?|dice|rewards?"
+    # A token of respect and a card from home are not game actions.
+    r"|(?:spend(?:s|ing)?|spent|(?:us|mov|receiv|choos)(?:es?|ed|ing)|chose|won|wins?"
+    r"|(?:collect|gain|claim|earn|award|play|pick|discard)(?:s|ed|ing)?|deals?|dealt|draws?|drew)"
+    rf"[ \t]+(?:{_TURN_DETERMINER}[ \t]+)?(?:(?:{_CARDINAL}|\d+)[ \t]+)?"
+    r"(?:(?:extra|more|next|remaining|playing)[ \t]+)?(?:tokens?|cards?)(?![ \t]+of\b)"
     rf"|(?:{_CARDINAL}|\d+)[ \t]+(?:points?|rounds?|turns?)"
     rf"|(?:your|this|next|extra|last|final|the)[ \t]+turn"
-    rf"|(?:{_UI_VERB}|{_NARRATED_OPERATION})[ \t]+(?:on[ \t]+)?(?:the[ \t]+)?"
+    # "Push the end into the lock" describes the part being moved.
+    # Quoted labels and explicit controls still count as instructions.
+    r"|(?!(?:(?:push|press|touch)(?:es|ed|ing)?|tap(?:s|ped|ping)?|hit(?:s|ting)?)[ \t]+the[ \t]+"
+    r"(?:end|back)[ \t]+(?:of|into|against|under|onto|through|towards?|in|down|up)\b)"
+    rf"(?:{_UI_VERB}|{_NARRATED_OPERATION})[ \t]+(?:on[ \t]+)?(?:the[ \t]+)?"
     r"""["'“‘]?(?:start|continue|next|back|save|load|restart|play|end|quit|pause|resume))\b""", re.I,
 )
 _LEVEL_INTERFACE = re.compile(
@@ -1480,16 +1495,18 @@ def _physical_reply(text: str, start: int, end: int) -> bool:
     answer = _ROTATION_ANSWER.match(text, end)
     if not answer or question != answer["open"] or _DIALOGUE_QUOTES[question] != answer["close"]:
         return False
-    quote = _CLOSED_QUOTE.match(text, answer.start("open"))
-    if not quote or quote.end() <= answer.end():
-        return False
-    # The mechanism may be qualified ("the wheel beside the door").
-    # Do not accept a second speaker's closing quote or overlook a game
-    # instruction later in this same answer.
-    reply = text[answer.end():quote.end() - 1]
-    if question in ("“", "‘") and question in reply:
-        return False
-    return not any(p.search(reply) for p in (_GAME_ACTION, _TABLETOP_ACTION, _REPLY_GAME))
+    # Only the current speaker can supply the answer. A fresh opening
+    # mark (including a straight quote before a new word) is not a close.
+    for mark in _REPLY_MARK.finditer(text, answer.end()):
+        if mark[0] not in (question, answer["close"]):
+            continue
+        if _REPLY_APOSTROPHE.match(text, mark.start()):
+            continue
+        if mark[0] != answer["close"] or text[mark.end():mark.end() + 1].isalnum():
+            return False
+        reply = " ".join(text[answer.end():mark.start()].split())
+        return not any(p.search(reply) for p in (_GAME_ACTION, _TABLETOP_ACTION, _REPLY_GAME))
+    return False
 
 
 def _physical_context(before: str, after: str, *, follows_move: bool = False) -> bool:

@@ -271,3 +271,64 @@ def test_another_physical_action_in_the_answer_is_not_a_game_instruction(detail)
 def test_a_command_in_the_reply_does_not_qualify_the_question(detail):
     text = f'"Turn what?" she asked. "The wheel beside the door. {detail}"'
     assert any("'Turn'" in item for item in hits(text))
+
+
+@pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The wheel.\nUse both hands.",
+        "The wheel.\r\nIt was a token of respect from my father.",
+        "The key. Push the end into the lock.",
+        "The key. Press the end of the pin against the catch.",
+        "The lever. Push the back of the chair against it.",
+        "The key. She tapped the end of it.",
+        "The wheel. The card from home is under it.",
+        "The wheel beside the guards' platform. It's stiff.",
+        "The wheel beside the guards’ platform.\nIt's stiff.",
+    ],
+)
+def test_physical_replies_allow_line_breaks_and_ordinary_objects(marks, reply):
+    exchange = f"{marks[0]}Turn what?{marks[1]} {marks[0]}{reply}{marks[1]}"
+    assert quick_validate_story(exchange, language="en").passed
+    assert len(hits(exchange + " Press Next to end your turn.")) == 1
+
+
+@pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Press Next to continue.",
+        "Press\nNext to continue.",
+        "Push the End button.",
+        "Tap 'End'.",
+        "Click the End.",
+        "Spend your tokens.",
+        "He spent his token.",
+        "Choose the next card.",
+        "She moved her token.",
+        "Collect two more tokens.",
+        "Gain a token.",
+        "Move the token to the next space.",
+        "Then draw a card.",
+    ],
+)
+def test_check_commands_after_possessives_through_the_end_of_the_answer(marks, instruction):
+    apostrophe = "’" if marks[0] == "‘" else "'"
+    start = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel beside the guards{apostrophe} platform."
+    for separator in (" ", "\n"):
+        exchange = start + separator + instruction + marks[1]
+        assert any("'Turn'" in item for item in hits(exchange))
+        assert not quick_validate_story(exchange, language="en").passed
+
+
+@pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
+def test_line_break_cannot_borrow_the_next_speakers_quote(marks):
+    text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel.\n{marks[0]}Which one?{marks[1]}"
+    assert hits(text)
+
+
+@pytest.mark.parametrize("marks", ["''", "‘’"])
+def test_s_before_a_speech_tag_is_not_a_possessive(marks):
+    text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The brass gears{marks[1]} she said."
+    assert not hits(text)
