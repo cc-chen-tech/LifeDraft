@@ -23,7 +23,10 @@ from src.ai.budgets import (
     measure_narrative_length,
     resolve_scene_budget,
 )
-from src.ai.prose_length import generate_bounded_prose
+from src.ai.prose_length import check_prose_limit, generate_bounded_prose
+from src.ai.quick_validator import QuickValidationResult, QuickValidator
+from src.ai.story_delivery import editor_instructions, review_prose
+from src.observability.story_delivery import note_action, observe_story_delivery
 from src.ai.generator import EventGenerator
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
@@ -1262,29 +1265,54 @@ class CharacterCreator:
             "thinking": False,
             "generation_tracker": tracker,
         }
+
+        def fallback() -> str:
+            if self.language == "zh":
+                return f"在{era.get('year', '某个')}年的{era.get('era_description', '某个时代')}，{player_name}站在人生的十字路口。{age_info.get('age', '年轻')}岁的{gender.get('gender', 'TA')}，心中怀揣着{life_vision}的梦想，即将开启一段全新的人生旅程..."
+            return f"In the year {era.get('year', 'of a certain era')}, {player_name} stands at a crossroads. At {age_info.get('age', 'young')} years old, with a dream of {life_vision}, {gender.get('gender', 'they')} are about to embark on a new life journey..."
+
+        if stream_callback is None:
+            # The low-level iterator has no completion boundary here. Its consumer
+            # validates the finish reason and commits the assembled story.
+            try:
+                return self.ai_generator.generate_stream(  # type: ignore[no-any-return]
+                    **request, prompt=prompt, request_timeout=tracker.cap_timeout()
+                )
+            except Exception as exc:
+                logger.warning("Opening stream unavailable (%s)", type(exc).__name__)
+                return iter([fallback()])
+
+        validator = QuickValidator()
+        era_context = validator.extract_era_context(character_settings)
         preview = ""
+        pending = ""
         hold = False
         started = False
 
+        def check(text: str) -> QuickValidationResult:
+            return validator.narrative_boundaries(text, era_context, self.language)
+
         def forward(text: str) -> None:
-            nonlocal preview, hold, started
+            nonlocal preview, pending, hold, started
             if not text or stream_callback is None:
                 return
             started = True
             if hold:
                 return
-            # Preview a short introduction immediately. Keep the rest private
-            # until the whole opening (including recovered prose) fits.
-            fragment = text if preview else text.lstrip()
-            if measure_narrative_length(preview + fragment, self.language) > budget.length.target_min // 4:
+            # A control or era conflict can straddle two transport chunks.
+            # Commit only a checked, short introduction ending at a sentence boundary.
+            pending = (pending + text).lstrip()
+            if measure_narrative_length(pending, self.language) > budget.length.target_min // 4:
                 hold = True
                 return
-            hold = bool(re.search(r"[.!?。！？\n]", fragment))
-            if hold:
-                fragment = fragment.rstrip()
-            preview += fragment
-            if fragment:
-                stream_callback(fragment)
+            end = re.search(r"[.!?。！？]", pending)
+            if not end:
+                return
+            hold = True
+            intro = pending[:end.end()]
+            if check(intro).passed:
+                preview = intro
+                stream_callback(intro)
 
         def generate(user_prompt: str) -> str:
             nonlocal hold
@@ -1295,37 +1323,57 @@ class CharacterCreator:
             hold = True
             return story
 
-        try:
-            if stream_callback is None:
-                return self.ai_generator.generate_stream(  # type: ignore[no-any-return]
-                    **request, prompt=prompt, request_timeout=tracker.cap_timeout()
-                )
-            story = generate_bounded_prose(prompt, tracker, generate, opening_preview=lambda: preview)
-            if len(story) > len(preview):
-                stream_callback(story[len(preview):])
-            return story
-        except Exception as exc:
-            # Preserve the local fallback for an initial provider outage. Never
-            # replace a streamed prefix, filtered text or failed recovery with it.
-            if stream_callback is not None and (
-                started or not isinstance(exc, openai.APIError)
-            ):
-                raise
-            logger.warning("Opening story unavailable (%s), using fallback", type(exc).__name__)
+        def edit_sentence(instruction: str) -> str:
+            return self.ai_generator.generate_completion(
+                prompt=instruction, system_prompt=editor_instructions(self.language, character_settings),
+                temperature=0.3, thinking=False, language=self.language,
+                max_tokens=min(512, budget.max_output_tokens), generation_tracker=tracker,
+                request_timeout=tracker.cap_timeout(),
+            )
 
-        # Return a fallback story
-        if self.language == "zh":
-            return iter(
-                [
-                    f"在{era.get('year', '某个')}年的{era.get('era_description', '某个时代')}，{player_name}站在人生的十字路口。{age_info.get('age', '年轻')}岁的{gender.get('gender', 'TA')}，心中怀揣着{life_vision}的梦想，即将开启一段全新的人生旅程..."
-                ]
-            )
-        else:
-            return iter(
-                [
-                    f"In the year {era.get('year', 'of a certain era')}, {player_name} stands at a crossroads. At {age_info.get('age', 'young')} years old, with a dream of {life_vision}, {gender.get('gender', 'they')} are about to embark on a new life journey..."
-                ]
-            )
+        @observe_story_delivery("opening")
+        def deliver(publish: Callable[[str], None]) -> str:
+            def bounded(instructions: str) -> str:
+                return generate_bounded_prose(
+                    instructions, tracker, generate, opening_preview=lambda: preview
+                )
+
+            try:
+                story = bounded(prompt)
+            except openai.APIError as exc:
+                if started or hold:
+                    raise
+                logger.warning("Opening unavailable (%s), using fallback", type(exc).__name__)
+                local = fallback()
+                check_prose_limit(local, budget)
+                note_action("fallback")
+                publish(local)
+                return local
+
+            for attempt in range(2):
+                story, review = review_prose(
+                    story, language=self.language, check=check, tracker=tracker,
+                    replace=edit_sentence, protected_prefix=preview,
+                )
+                if review.passed:
+                    if len(story) > len(preview):
+                        publish(story[len(preview):])
+                    return story
+                if attempt or tracker.prose_calls >= budget.prose_call_limit:
+                    break
+                # One whole-opening repair only after local editing proved unsafe.
+                problems = ", ".join(sorted({item.code for item in review.hard_findings}))
+                note_action("full_rewrite")
+                instruction = (
+                    f"仅修正以下问题并返回全文。保留情节和已展示开头。\n{problems}\n草稿\n{story}\n已展示开头\n{preview}"
+                    if self.language == "zh" else
+                    f"Correct these issues only. Keep the plot and return the complete text.\n{problems}"
+                    f"\nDraft\n{story}\nKeep this visible opening verbatim\n{preview}"
+                )
+                story = bounded(f"{prompt}\n\n{instruction}")
+            raise ValueError("Opening failed local validation")
+
+        return deliver(stream_callback)
 
     def generate_family_members_details(
         self, old_format_members: list, character_settings: dict, player_name: str

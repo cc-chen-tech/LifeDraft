@@ -3,6 +3,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from src.ai.quick_validator import QuickValidationResult
+
 from src.ai.consistency_validator import (
     ConsistencyIssue,
     ValidationResult as ConsistencyValidationResult,
@@ -18,7 +20,6 @@ from src.game.round.event_generator import RoundEventGenerator
 from src.game.story_service import StoryService
 
 pytestmark = [pytest.mark.unit]
-
 
 
 class FailingClient:
@@ -214,6 +215,7 @@ def test_rewrite_rejects_output_without_a_player_visible_change(provider_story: 
             "",
             language="zh",
         )
+
 
 def test_round_generation_retries_when_provider_repeats_committed_story(
     monkeypatch,
@@ -638,12 +640,12 @@ def test_round_generation_combines_quick_and_shape_repairs_in_one_provider_call(
     option_generator = RecordingOptionGenerator()
     quick_results = iter(
         [
-            SimpleNamespace(
+            QuickValidationResult(
                 passed=False,
                 warnings=[],
                 issues=["现代背景检测到古代/前现代漂移: 长安"],
             ),
-            SimpleNamespace(passed=True, warnings=[], issues=[]),
+            QuickValidationResult(passed=True, warnings=[], issues=[]),
         ]
     )
 

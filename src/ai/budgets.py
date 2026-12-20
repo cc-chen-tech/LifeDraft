@@ -529,6 +529,7 @@ class GenerationCallTracker:
         self._clock = clock
         self._started_at = clock()
         self.prose_calls = 0
+        self.local_edit_attempted = False
         self.validation_calls = 0
         self.option_calls = 0
         self._recovery_active = False

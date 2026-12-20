@@ -80,49 +80,15 @@ def validate_third_person(story_text: str, context: dict) -> Tuple[bool, str, di
 
 
 def validate_no_meta_narration(story_text: str, context: dict) -> Tuple[bool, str, dict]:
-    """检查是否存在跳脱叙事（打破第四面墙）。
+    """Only explicit instructions or intrusions are critical at the final gate."""
+    from src.ai.narrative_evidence import meta_evidence
 
-    检测关键词：提及 AI/系统/游戏机制/作者旁白等元叙述内容。
-    """
-    meta_patterns = [
-        r"作为(?:一个)?AI",
-        r"作为(?:一个)?人工智能",
-        r"这个故事",
-        r"这段故事",
-        r"本故事",
-        r"根据(?:你的|用户|玩家)(?:要求|指令|设定)",
-        r"在(?:这个|我们的)(?:游戏|模拟|系统)",
-        r"(?:游戏|系统)(?:设定|规则|机制)",
-        r"(?:我|让我)(?:来)?(?:为你|给你)(?:写|生成|创作)",
-        r"接下来(?:的故事|我会)",
-        r"(?:精力值|情绪值|学识值|属性值)",
-    ]
-
-    violations: list = []
-    for pattern in meta_patterns:
-        matches = re.finditer(pattern, story_text)
-        for match in matches:
-            # A character can offer to write a letter. Exempt only that verb
-            # at the start of a closed line of dialogue, never the whole quote.
-            if (
-                match.group().endswith("写")
-                and re.search(r"[\u3400-\u9fff](?:说|道)[：:]“$", story_text[max(0, match.start() - 4):match.start()])
-                and re.match(r"(?:一?封)?(?:信|家书|荐书|推荐信)(?=[，。！？、])[^“”\n]*”",
-                             story_text[match.end():match.end() + 256])
-            ):
-                continue
-            start = max(0, match.start() - 20)
-            end = min(len(story_text), match.end() + 20)
-            violations.append(story_text[start:end])
-
-    if violations:
-        return (
-            False,
-            f"检测到跳脱叙事：{violations[0]}",
-            {"violations": violations[:5]},
-        )
-
-    return True, "", {}
+    signals = meta_evidence(story_text)
+    spans = signals.controls + signals.commentary
+    if not spans:
+        return True, "", {"ambiguous": True} if signals.ambiguous else {}
+    excerpts = [story_text[max(0, a - 20):b + 20] for a, b in spans[:5]]
+    return False, f"检测到跳脱叙事：{excerpts[0]}", {"violations": excerpts, "spans": spans}
 
 
 def validate_decision_point_ending(story_text: str, context: dict) -> Tuple[bool, str, dict]:

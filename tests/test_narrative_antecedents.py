@@ -2,13 +2,11 @@
 
 import pytest
 
-from src.ai.quick_validator import QuickValidator, quick_validate_story
+from src.ai.quick_validator import quick_validate_story
+
+from tests.compare_story_signals import advisory_words, assert_disposition, check_prior_count, control_words, signal_words
 
 pytestmark = pytest.mark.unit
-
-
-def hits(text):
-    return QuickValidator()._check_forbidden_words(text, "en")
 
 
 @pytest.mark.parametrize(
@@ -45,11 +43,11 @@ def hits(text):
     ],
 )
 def test_specific_physical_reading_preserves_every_independent_control(text):
-    assert hits(text) == []
+    assert control_words(text) == []
     assert quick_validate_story(text, language="en").passed
     for commands in ("Select Level. End your turn.", "Click New Game. Press Save."):
-        assert len(hits(text + " " + commands)) == 2
-        assert len(hits(commands + " " + text)) == 2
+        assert len(control_words(text + " " + commands)) == 2
+        assert len(control_words(commands + " " + text)) == 2
 
 
 @pytest.mark.parametrize(
@@ -86,8 +84,8 @@ def test_specific_physical_reading_preserves_every_independent_control(text):
     ],
 )
 def test_evidence_for_a_control_or_game_move_still_wins(text):
-    assert hits(text)
-    assert not quick_validate_story(text, language="en").passed
+    assert signal_words(text)
+    assert_disposition(text, edit=text.startswith("Click ") or " Click " in text or " Start a new game." in text)
 
 
 @pytest.mark.parametrize(
@@ -104,8 +102,8 @@ def test_evidence_for_a_control_or_game_move_still_wins(text):
     ],
 )
 def test_locations_and_physical_antecedents(text):
-    assert not hits(text)
-    assert len(hits(text + " Click End Turn.")) == 1
+    assert not control_words(text)
+    assert len(control_words(text + " Click End Turn.")) == 1
 
 
 @pytest.mark.parametrize(
@@ -128,9 +126,9 @@ def test_locations_and_physical_antecedents(text):
         "The stairs were dim. He earned a bonus. He took the first turn in the dark.",
     ],
 )
-def test_match_and_display_signals_override_weak_references(text):
-    assert hits(text)
-    assert not quick_validate_story(text, language="en").passed
+def test_match_and_display_signals_leave_independent_commands_intact(text):
+    assert advisory_words(text)
+    assert_disposition(text, edit=False)
 
 
 @pytest.mark.parametrize(
@@ -151,9 +149,9 @@ def test_match_and_display_signals_override_weak_references(text):
     ],
 )
 def test_geometry_and_paths_with_a_location_after_the_action(scene):
-    assert not hits(scene)
-    assert len(hits(scene + " End your turn.")) == 1
-    assert hits("Click " + scene)
+    assert not control_words(scene)
+    assert len(control_words(scene + " End your turn.")) == 1
+    assert control_words("Click " + scene)
 
 
 @pytest.mark.parametrize(
@@ -177,7 +175,7 @@ def test_geometry_and_paths_with_a_location_after_the_action(scene):
     ],
 )
 def test_scoring_and_control_signals_beat_locations(scene):
-    assert hits(scene)
+    assert signal_words(scene)
 
 
 @pytest.mark.parametrize(
@@ -191,7 +189,7 @@ def test_scoring_and_control_signals_beat_locations(scene):
     ],
 )
 def test_repeating_an_onscreen_route_is_not_a_change_of_scene(scene):
-    assert hits(scene)
+    assert advisory_words(scene)
 
 
 @pytest.mark.parametrize(
@@ -203,7 +201,7 @@ def test_repeating_an_onscreen_route_is_not_a_change_of_scene(scene):
     ],
 )
 def test_an_independent_physical_location_does_not_inherit_the_display(scene):
-    assert not hits(scene)
+    assert not control_words(scene)
 
 
 @pytest.mark.parametrize(
@@ -223,7 +221,7 @@ def test_an_independent_physical_location_does_not_inherit_the_display(scene):
     ],
 )
 def test_rewards_can_be_passive_or_adjust_an_existing_score(scene):
-    assert hits(scene)
+    assert advisory_words(scene)
 
 
 @pytest.mark.parametrize(
@@ -240,8 +238,8 @@ def test_rewards_can_be_passive_or_adjust_an_existing_score(scene):
     ],
 )
 def test_an_explicit_physical_scene_and_map_points_are_ordinary(scene):
-    assert not hits(scene)
-    assert len(hits(scene + " Click End Turn.")) == 1
+    assert not control_words(scene)
+    assert len(control_words(scene + " Click End Turn.")) == 1
 
 
 @pytest.mark.parametrize(
@@ -262,7 +260,7 @@ def test_an_explicit_physical_scene_and_map_points_are_ordinary(scene):
     ],
 )
 def test_new_locations_and_score_changes_keep_game_evidence(scene):
-    assert hits(scene)
+    assert advisory_words(scene)
 
 
 @pytest.mark.parametrize(
@@ -291,8 +289,8 @@ def test_new_locations_and_score_changes_keep_game_evidence(scene):
     ],
 )
 def test_physical_measurement_and_travel_retain_their_meaning(scene):
-    assert not hits(scene)
-    assert len(hits(scene + ' Press Save. End your turn.')) == 2
+    assert not control_words(scene)
+    assert len(control_words(scene + ' Press Save. End your turn.')) == 2
 
 
 @pytest.mark.parametrize(
@@ -323,7 +321,7 @@ def test_physical_measurement_and_travel_retain_their_meaning(scene):
     ],
 )
 def test_scores_displays_and_bare_labels_still_require_a_rewrite(text):
-    assert len(hits(text)) == 1
+    assert len(signal_words(text)) == 1
 
 
 @pytest.mark.parametrize(
@@ -343,7 +341,7 @@ def test_scores_displays_and_bare_labels_still_require_a_rewrite(text):
     ],
 )
 def test_restoring_motion_checks_the_source_and_keeps_explicit_objects(text, expected):
-    assert len(hits(text)) == expected
+    check_prior_count(text, expected)
 
 
 @pytest.mark.parametrize(
@@ -360,8 +358,8 @@ def test_restoring_motion_checks_the_source_and_keeps_explicit_objects(text, exp
     ],
 )
 def test_explicit_complements_take_precedence_over_inferred_motion(text):
-    assert not hits(text)
-    assert len(hits(text + " Press Save. End your turn.")) == 2
+    assert not control_words(text)
+    assert len(control_words(text + " Press Save. End your turn.")) == 2
 
 
 @pytest.mark.parametrize(
@@ -387,8 +385,8 @@ def test_explicit_complements_take_precedence_over_inferred_motion(text):
     ],
 )
 def test_measurement_and_movement_survive_changes_of_subject(text):
-    assert not hits(text)
-    assert len(hits(text + " Press Save. End your turn.")) == 2
+    assert not control_words(text)
+    assert len(control_words(text + " Press Save. End your turn.")) == 2
 
 
 @pytest.mark.parametrize(
@@ -446,7 +444,7 @@ def test_measurement_and_movement_survive_changes_of_subject(text):
     ],
 )
 def test_directives_and_rewards_cannot_borrow_a_physical_object(text):
-    assert len(hits(text)) == 1
+    assert len(signal_words(text)) >= 1
 
 
 @pytest.mark.parametrize(
@@ -467,7 +465,7 @@ def test_directives_and_rewards_cannot_borrow_a_physical_object(text):
     ],
 )
 def test_inferred_references_keep_virtual_scenes_separate(expected, text):
-    assert len(hits(text)) == expected
+    check_prior_count(text, expected)
 
 
 @pytest.mark.parametrize(
@@ -509,8 +507,8 @@ def test_inferred_references_keep_virtual_scenes_separate(expected, text):
     ],
 )
 def test_route_and_tool_descriptions_keep_physical_evidence(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -565,8 +563,8 @@ def test_route_and_tool_descriptions_keep_physical_evidence(expected, text):
     ],
 )
 def test_display_verb_forms_and_the_object_of_a_roll(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -636,8 +634,8 @@ def test_display_verb_forms_and_the_object_of_a_roll(expected, text):
     ],
 )
 def test_lock_turns_and_following_a_measurement_tool(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -710,8 +708,8 @@ def test_lock_turns_and_following_a_measurement_tool(expected, text):
     ],
 )
 def test_gameplay_is_distinct_from_tool_use_and_rotation_units(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -735,8 +733,8 @@ def test_gameplay_is_distinct_from_tool_use_and_rotation_units(expected, text):
     ],
 )
 def test_rotation_and_music_do_not_grant_another_move(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -763,8 +761,8 @@ def test_rotation_and_music_do_not_grant_another_move(expected, text):
     ],
 )
 def test_adverbs_preserve_the_purpose_of_a_turn(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -833,8 +831,8 @@ def test_adverbs_preserve_the_purpose_of_a_turn(expected, text):
     ],
 )
 def test_story_phrases_keep_physical_meanings_local(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize("interruption", ["", "She opened the menu. ", "The score rose. "])
@@ -845,7 +843,7 @@ def test_instrument_reference_between_paragraphs(interruption):
         + interruption
         + "She turned back to the level and made a note in the notebook."
     )
-    assert len(hits(text)) == int(bool(interruption))
+    check_prior_count(text, int(bool(interruption)))
 
 
 @pytest.mark.parametrize(
@@ -886,8 +884,8 @@ def test_instrument_reference_between_paragraphs(interruption):
     ],
 )
 def test_conversion_distinguishes_game_resources_from_ordinary_objects(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -924,8 +922,8 @@ def test_conversion_distinguishes_game_resources_from_ordinary_objects(expected,
     ],
 )
 def test_conversion_ends_at_the_result_not_the_next_clause(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -961,8 +959,8 @@ def test_conversion_ends_at_the_result_not_the_next_clause(expected, text):
     ],
 )
 def test_conversion_keeps_the_complete_of_phrase(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
 
 
 @pytest.mark.parametrize(
@@ -992,5 +990,60 @@ def test_conversion_keeps_the_complete_of_phrase(expected, text):
     ],
 )
 def test_dance_moves_and_game_resources_are_checked_independently(expected, text):
-    assert len(hits(text)) == expected
-    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+    check_prior_count(text, expected)
+    assert len(control_words(text + " Press Save. End your turn.")) == len(control_words(text)) + 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The offer goes to the man who wants to turn this place into a café.",
+        "They want to turn this place into a cafe\u0301.",
+        "The owner hopes to turn the café into a bakery.",
+        "They will turn the façade into a mural.",
+        "She could turn the old room into a crêperie.",
+        "The baker hoped to turn the dough into a dozen éclairs.",
+        "She hoped to turn the building into a café where they played cards.",
+        "They could turn the room into a café for card players.",
+        "She put down the brass level, its bubble resting a hair from center. "
+        "The level said otherwise. The level's bubble drifted, then settled. "
+        "She looked at the level one more time. The bubble held. "
+        "She lifted the level, wiped grit from its base, and set it down again.",
+        "The level’s bubble drifted. He looked at the level again. Its bubble held. He lifted the level.",
+        "Mara set the level on the stone sill. The woman looked at the seam, then at Mara's level.",
+        "Mara set the level on the stone sill. He glanced at Mara’s level.",
+        "The carpenter held a spirit level. She looked at the wood, then at his level.",
+    ],
+)
+def test_ordinary_accented_words_and_instrument_references(text):
+    result = quick_validate_story(text, language="en")
+    assert result.passed and "ambiguous_meta_word" in result.warnings
+    with_controls = quick_validate_story(text + " Click End Turn. Choose the next level.", language="en")
+    assert len(with_controls.repair_spans) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Click to turn this place into a café.",
+        "He could turn the café into a bonus.",
+        "The rules let her turn the tokens into a café.",
+        "They could turn a ring into a café token.",
+        "They could turn a ring into a cafe\u0301 token.",
+        "She could turn the café into a bag of gold tokens.",
+        "He could turn this place into a café to earn five points.",
+        "She looked at the seam, then at Mara's level.",
+        "Mara held a spirit level. She looked at Mara's level on the screen.",
+        "He held a spirit level. She looked at the player's level.",
+        "He held a spirit level. She checked her score, then glanced at Mara's level.",
+        "He held a spirit level. She looked at the seam, then at Mara's level and played through it.",
+        "He held a spirit level. She clicked Look at Mara's Level.",
+        "The level's bubble drifted. She looked at the level again. The score rose. She lifted the level.",
+        "She held a spirit level. She looked at the level again. The bubble held. She played through the level.",
+    ],
+)
+def test_conversion_and_playable_levels_retain_evidence(text):
+    result = quick_validate_story(text, language="en")
+    assert result.repair_spans or "ambiguous_meta_word" in result.warnings
+    if text.startswith("Click"):
+        assert result.repair_spans

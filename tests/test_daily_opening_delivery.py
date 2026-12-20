@@ -444,8 +444,10 @@ def test_full_sentence_vision_survives_actual_retry_exhaustion(monkeypatch, lang
     client = MagicMock()
     client.call.return_value = draft
     generator = StoryGenerator(client, quality_level=QualityLevel.MASTER)
-    event = generator.generate_round_event(player_state=state, character_settings={'name': name},
-        language=language, round_number=0, round_context='', option_generator=MagicMock())
+    event = generator.generate_round_event(
+        player_state=state, character_settings={'name': name},
+        language=language, round_number=0, round_context='', option_generator=MagicMock(),
+    )
     assert event.delivery_notice.code == 'SAFE_FIRST_DAY_FALLBACK'
     assert len(event.options) == 3
     assert len(event.event_description.split('\n\n')) == 2
@@ -522,8 +524,10 @@ def test_consistency_circuit_cannot_enable_fallback_outside_first_day_policy(mon
     state = _first_day_state()
     state['timeline']['day_index'] = day_index
     with pytest.raises(StoryGenerationFailure, match='repeated consistency'):
-        generator.generate_round_event(player_state=state, character_settings={'name': '林岚'}, language='zh',
-            round_number=0, round_context='', option_generator=MagicMock(), world_model=MagicMock(continuity_ledger=None))
+        generator.generate_round_event(
+            player_state=state, character_settings={'name': '林岚'}, language='zh',
+            round_number=0, round_context='', option_generator=MagicMock(), world_model=MagicMock(continuity_ledger=None),
+        )
 
 
 @pytest.mark.parametrize('day', [0, 1])
@@ -556,7 +560,7 @@ def test_scheduled_story_uses_same_acceptance_on_first_and_later_days(day, story
 @pytest.mark.parametrize(
     ("bad_line", "code"),
     [
-        ("这个故事才刚刚开始。", "no_meta_narration"),
+        ("“作为AI，我会为你生成故事。”", "no_meta_narration"),
         ("我站在书店门前。", "FIRST_PERSON_NARRATION"),
         ("# 序章\n\n", "daily_story_heading_forbidden"),
     ],
@@ -618,11 +622,18 @@ def test_first_day_restarts_once_after_failed_local_repair(
     assert "丢弃稿的独有标记" not in str(diagnostics)
 
 
+def test_first_day_ambiguous_story_reference_preserves_the_initial_draft():
+    story = "这个故事才刚刚开始。" + STYLE_VARIANT_STORY
+    event, client, _ = _generate_first_day(story)
+    assert event.event_description == story and event.delivery_notice is None
+    assert client.call.call_count == 1
+
+
 def test_first_day_fast_never_exceeds_two_prose_calls_on_meta(monkeypatch):
     monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
     monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
     client = MagicMock()
-    client.call.return_value = "这个故事才刚刚开始。" + STYLE_VARIANT_STORY
+    client.call.return_value = "“作为AI，我会为你生成故事。”" + STYLE_VARIANT_STORY
     event = StoryGenerator(client, quality_level=QualityLevel.FAST).generate_round_event(
         player_state=_first_day_state(), character_settings={"name": "林岚"},
         language="zh", round_number=0, round_context="", option_generator=MagicMock(),
@@ -637,14 +648,14 @@ def test_safe_opening_can_quote_a_players_writing_goal(monkeypatch):
     monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
     state = {**_first_day_state(), "life_vision": "我想把这个故事写成一本书"}
     client = MagicMock()
-    client.call.return_value = "这个故事才刚刚开始。" + STYLE_VARIANT_STORY
+    client.call.return_value = "“作为AI，我会为你生成故事。”" + STYLE_VARIANT_STORY
     event = StoryGenerator(client, quality_level=QualityLevel.EXPERT).generate_round_event(
         player_state=state, character_settings={"name": "林岚"}, language="zh",
         round_number=0, round_context="", option_generator=MagicMock(),
     )
     assert event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
     assert "我想把这个故事写成一本书" in event.event_description
-    assert "才刚刚开始" not in event.event_description
+    assert "作为AI" not in event.event_description
     assert len(event.options) == 3
 
 

@@ -9,7 +9,8 @@ import openai
 import pytest
 
 from src.ai.client import AIClient
-from src.observability.request_context import RequestContext, request_context
+from src.observability.request_context import RequestContext, current_request_context, request_context
+from src.observability.story_delivery import observe_story_delivery
 pytestmark = [pytest.mark.unit]
 
 
@@ -92,7 +93,8 @@ def test_streaming_v4_request_includes_usage_and_reports_terminal_usage():
     assert usage[0].prompt_cache_hit_tokens == 45
 
 
-def test_raw_stream_emits_one_terminal_success_event(caplog):
+@pytest.fixture
+def raw_stream_client():
     chunks = [
         SimpleNamespace(
             choices=[SimpleNamespace(delta=SimpleNamespace(content="hello"), finish_reason=None)],
@@ -108,6 +110,11 @@ def test_raw_stream_emits_one_terminal_success_event(caplog):
         chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **_kwargs: iter(chunks)))
     )
 
+    return client
+
+
+def test_raw_stream_emits_one_terminal_success_event(caplog, raw_stream_client):
+    client = raw_stream_client
     with _capture_model_events(caplog), request_context(
         RequestContext(request_id="req-stream-1", operation_id="op-stream-1")
     ), caplog.at_level(logging.INFO, logger="model"):
@@ -236,3 +243,63 @@ def test_call_json_emits_validation_failure_without_model_payload(caplog, monkey
     assert events[-1]["error_kind"] == "invalid_output"
     assert events[-1]["request_id"] == "req-json-1"
     assert "private story" not in str(events)
+
+
+@pytest.mark.parametrize("usage", [
+    {"prompt_tokens": False, "completion_tokens": 0, "total_tokens": 0},
+    {"prompt_tokens": 3.9, "completion_tokens": 0, "total_tokens": 3},
+    SimpleNamespace(prompt_tokens=12, completion_tokens=4, total_tokens=0),
+])
+def test_callback_does_not_turn_invalid_usage_into_billable_counts(usage):
+    captured = []
+    AIClient._emit_usage(usage, "test", True, captured.append)
+    assert len(captured) == 1
+    assert captured[0].total_tokens is None
+    assert captured[0].prompt_tokens is None
+    assert captured[0].completion_tokens is None
+
+
+@pytest.mark.parametrize("consumer, close", [
+    (RequestContext("req-b", "op-b", user_id=26, game_id=34), False),
+    (RequestContext("req-b", "op-b", user_id=26, game_id=34), True),
+    (RequestContext("req-a", "op-a", user_id=20, game_id=11), False),
+])
+def test_deferred_stream_keeps_origin_and_never_charges_a_different_delivery(
+    caplog, raw_stream_client, consumer, close
+):
+    origin = RequestContext("req-a", "op-a", user_id=20, game_id=11)
+    with request_context(origin):
+        stream = raw_stream_client.stream("system", "story")
+
+    @observe_story_delivery("choice")
+    def consume():
+        if close:
+            next(stream)
+            next(stream)
+            stream.close()
+        else:
+            assert len(list(stream)) == 2
+        assert current_request_context() == consumer
+        return "另一篇故事"
+
+    with _capture_model_events(caplog), request_context(consumer), caplog.at_level(logging.INFO):
+        consume()
+    event, = [r.model_event for r in caplog.records if hasattr(r, "model_event")]
+    story, = [r.event_data for r in caplog.records if getattr(r, "event", "") == "story_delivery"]
+    assert (event["operation_id"], event["user_id"], event["game_id"]) == ("op-a", 20, 11)
+    assert event["total_tokens"] == 5 and event["outcome"] == ("failure" if close else "success")
+    assert "delivery_id" not in event and story["model_calls"] == 0 and story.get("total_tokens") is None
+
+
+def test_raw_stream_consumed_in_its_original_delivery_is_counted_once(caplog, raw_stream_client):
+    @observe_story_delivery("round")
+    def generate():
+        assert len(list(raw_stream_client.stream("system", "story"))) == 2
+        return "正文"
+
+    with _capture_model_events(caplog), request_context(RequestContext("req", "op")), caplog.at_level(logging.INFO):
+        generate()
+    event, = [r.model_event for r in caplog.records if hasattr(r, "model_event")]
+    story, = [r.event_data for r in caplog.records if getattr(r, "event", "") == "story_delivery"]
+    assert event["delivery_id"] == story["delivery_id"]
+    assert story["model_calls"] == 1 and story["total_tokens"] == 5

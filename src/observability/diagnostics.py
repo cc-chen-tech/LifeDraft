@@ -18,6 +18,13 @@ SAFE_FIELDS = IDENTITY_FIELDS | frozenset({
     "recovery_count", "selected_image_id", "http_status", "status", "provider", "model",
     "evidence_key_id",
 })
+_STORY_COUNTERS = frozenset({
+    "drafts", "first_draft_direct", "rejection_coverage",
+    "full_rewrites", "advisories", "local_edits", "condensations", "semantic_reviews",
+    "reused_candidates", "options", "continuations", "model_calls", "failed_calls", "retry_calls", "continuation_calls",
+    "prompt_tokens", "completion_tokens", "total_tokens",
+    "missing_prompt_calls", "missing_completion_calls", "missing_total_calls",
+})
 _TOKEN = re.compile(r"^[A-Za-z0-9_.:/-]{1,160}$")
 
 
@@ -82,6 +89,16 @@ def exception_metadata(error: Optional[BaseException]) -> Dict[str, Any]:
 def emit_diagnostic(event: str, *, phase: str, outcome: str, error: Optional[BaseException] = None, **fields: Any) -> Dict[str, Any]:
     payload = {"event": _safe(event) or "diagnostic", "phase": _safe(phase), "outcome": _safe(outcome), **context_metadata()}
     payload.update({k: _safe(v) for k, v in fields.items() if k in SAFE_FIELDS and _safe(v) is not None})
+    if event == "story_delivery":
+        # Keep common names like "options" strictly numeric and local to this event.
+        payload.update({k: v for k, v in fields.items() if k in _STORY_COUNTERS and isinstance(v, int)})
+        delivery_id = fields.get("delivery_id")
+        if isinstance(delivery_id, str) and re.fullmatch(r"[a-f0-9]{32}", delivery_id):
+            payload["delivery_id"] = delivery_id
+        for key in ("rejected_drafts", "rewrite_sources"):
+            indices = fields.get(key)
+            if isinstance(indices, (list, tuple)):
+                payload[key] = [v for v in indices[:64] if type(v) is int]
     # Only authenticated ciphertext may cross this explicit evidence boundary.
     encrypted = fields.get("encrypted_evidence")
     if event == "story_validation_evidence" and isinstance(encrypted, str) and re.fullmatch(r"[A-Za-z0-9_=-]{80,32768}", encrypted):

@@ -9,6 +9,14 @@ from enum import Enum
 from typing import Iterable
 
 
+class DeliveryAction(str, Enum):
+    WARN = "warn"
+    RECOVER = "recover"
+    CONDENSE = "condense"
+    LOCAL_EDIT = "local_edit"
+    BLOCK = "block"
+
+
 class FindingSeverity(str, Enum):
     HARD = "hard"
     WARNING = "warning"
@@ -24,6 +32,18 @@ class ValidationFinding:
     evidence: str = ""
     repair_instruction: str = ""
     fingerprint: str = field(init=False)
+
+    @property
+    def action(self) -> DeliveryAction:
+        if self.severity is FindingSeverity.WARNING:
+            return DeliveryAction.WARN
+        if self.code in {"EMPTY_OUTPUT", "TRUNCATED_OUTPUT"}:
+            return DeliveryAction.RECOVER
+        if self.message == "story_too_long":
+            return DeliveryAction.CONDENSE
+        if self.code in {"FORBIDDEN_META_WORD", "ERA_MISMATCH", "no_meta_narration"}:
+            return DeliveryAction.LOCAL_EDIT
+        return DeliveryAction.BLOCK
 
     def __post_init__(self) -> None:
         normalized_message = re.sub(r"\s+", " ", self.message).strip()
@@ -46,6 +66,8 @@ class ValidationFinding:
 def _legacy_code(message: str, severity: FindingSeverity) -> tuple[str, float]:
     from src.ai.daily_opening import FIRST_DAY_ADVISORY_CODES
 
+    if message in {"ambiguous_meta_word", "ambiguous_era_term"}:
+        return message.upper(), 0.25
     if message in FIRST_DAY_ADVISORY_CODES:
         # Preserve bounded advisory codes without logging raw story text.
         return message, 0.35
