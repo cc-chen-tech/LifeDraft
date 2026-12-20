@@ -408,7 +408,8 @@ _IDIOM_MODIFIERS = re.compile(
 # Neither a bare "Your turn" nor a command in a quoted label qualifies.
 _DIALOGUE_QUOTES = {'"': '"', "'": "'", "“": "”", "‘": "’"}
 _HANDOFF = re.compile(rf"""(?:^|[\s,])(["'“‘]){_POSSESSIVE}[ \t]+$""", re.I)
-_HANDOFF_GAME = re.compile(r"\b(?:rounds?|bonus|points?|dice|roll|moves?|timer|scores?)\b", re.I)
+_PLAY_CUE = r"(?:rounds?|bonus|points?|dice|moves?|timer|scores?)"
+_HANDOFF_GAME = re.compile(rf"\b(?:{_PLAY_CUE}|roll)\b", re.I)
 # A quoted "one more turn" can count a bend when the speaker is on
 # stairs. Neither distant scenery nor quotation marks alone suffice.
 _MORE_TURN = re.compile(r"""(?:^|(?<=\s))(["'“‘])one[ \t]+more[ \t]+\Z""", re.I)
@@ -420,10 +421,11 @@ _STAIR_NOUN = r"(?:stairs?|stairwell|staircase|stairway|steps?|treads?)"
 _STEPS = re.compile(rf"\b{_STAIR_NOUN}\b", re.I)
 _AT_STAIRS = _after(r"(?:on|in|by|at)[ \t]+the[ \t]+(?:stairs?|staircase|stairway|stairwell)")
 # Planks under a climber's feet are not playing boards.
-_TABLETOP = re.compile(
-    rf"\b(?:chess|pawns?|tokens?|cards?|games?|board|boards"
-    rf"(?![ \t]+(?:under|beneath)[ \t]+{_POSSESSIVE}[ \t]+(?:bare[ \t]+)?feet\b)|roll(?:ed|ing|s)?)\b", re.I,
+_TABLETOP_CUE = (
+    rf"(?:chess|pawns?|tokens?|cards?|games?|board|boards"
+    rf"(?![ \t]+(?:under|beneath)[ \t]+{_POSSESSIVE}[ \t]+(?:bare[ \t]+)?feet\b))"
 )
+_TABLETOP = re.compile(rf"\b(?:{_TABLETOP_CUE}|roll(?:ed|ing|s)?)\b", re.I)
 # A speech tag can separate two parts of a single utterance. Keep both
 # quote pairs and a single speaker, not arbitrary intervening dialogue.
 _SPEECH_TAG = (
@@ -1224,9 +1226,15 @@ _NEW_ROUTE = re.compile(
 # A phone can light the actual instrument. Require a display relation
 # ("on her phone" or "the tablet showed ...") for a device alone.
 _DISPLAY_DEVICE = r"(?:computer|tablet|phone)"
+_DEVICE_PREDICATE = (
+    rf"{_DISPLAY_DEVICE}(?:['’](?:s|d|ll))?[ \t]+"
+    rf"(?:(?:{_LABEL_AUXILIARY}|is|are|was|were|be|been|has|have|had|being|"
+    r"still|now|also|already|just|always|[a-z-]+ly)[ \t]+){0,5}"
+    r"(?:show(?:s|ed|n|ing)?|display(?:s|ed|ing)?)"
+)
 _VIRTUAL_SCENE = re.compile(
     rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|"
-    rf"{_DISPLAY_POSITION}{_DISPLAY_DEVICE}|{_DISPLAY_DEVICE}[ \t]+(?:show(?:s|ed|ing)?|display(?:s|ed|ing)?)|"
+    rf"{_DISPLAY_POSITION}{_DISPLAY_DEVICE}|{_DEVICE_PREDICATE}|"
     r"leaderboards?|rankings?|tournaments?)\b", re.I,
 )
 _ROUTE_RAIL = re.compile(r"^,?[ \t]+(?:the|a)[ \t]+(?:railing|handrail|banister)\b", re.I)
@@ -1559,6 +1567,18 @@ _SCORE_AMOUNT = (
     rf"(?:\d+|a|an|{_CARDINAL}|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
     rf"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]{_CARDINAL})?)"
 )
+# A roll can describe fog, sleeves or rope on a path. A number
+# followed by a physical noun ("two barrels") isn't a dice result.
+_ROLL_RESULT = (
+    rf"roll(?:ed|ing|s)?[ \t]+(?:(?:a|an|the|{_POSSESSIVE})[ \t]+)?"
+    rf"(?:(?:[a-z-]+[ \t]+){{0,2}}(?:dice|die|\d*d\d+)|doubles?|snake[ \t]+eyes"
+    rf"|{_SCORE_AMOUNT}(?:[ \t]+(?:ones|twos|threes|fours|fives|sixes))?"
+    rf"(?={_OBJECT_BOUNDARY}|[ \t]+{_NOUN_BOUNDARY}\b))"
+)
+_ROUTE_PLAY = re.compile(
+    rf"\b(?:{_TABLETOP_CUE}|{_PLAY_CUE}|{_ROLL_RESULT}|"
+    rf"""(?:{_UI_VERB}|{_NARRATED_OPERATION})[ \t]+(?:on[ \t]+)?["'“‘]?roll)\b""", re.I,
+)
 _POINT_VALUE = rf"(?:{_SCORE_AMOUNT}[ \t]+)?(?:(?:extra|bonus|additional|victory|action|skill)[ \t]+)?points?\b"
 _REWARD = re.compile(
     r"\b(?:extra|bonus|additional|free)[ \t]+moves?\b"
@@ -1882,6 +1902,7 @@ def _physical_antecedent(
 ) -> bool:
     """Follow the latest physical cue, including the sentence that supplied it."""
     chess = cue is _CHESS_TABLE
+    railing = cue is _ROUTE
     recent, offset = _source_window(text, start, 1536 if chess else 512)
     right = _sentence_sides("", after)[1]
     if direct and not _STEPS.search(right):
@@ -1907,7 +1928,11 @@ def _physical_antecedent(
         return False
     if chess:
         return True
-    return not (_TABLETOP.search(context) or _HANDOFF_GAME.search(context) or _has_interaction(context))
+    if _has_interaction(context):
+        return False
+    if railing:
+        return not _ROUTE_PLAY.search(context)
+    return not (_TABLETOP.search(context) or _HANDOFF_GAME.search(context))
 
 
 def _earlier_motion(

@@ -511,3 +511,59 @@ def test_inferred_references_keep_virtual_scenes_separate(expected, text):
 def test_route_and_tool_descriptions_keep_physical_evidence(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (1, "Her tablet was displaying the level’s bubble trembling."),
+        (1, "Her phone was showing the staircase. At the second turn, the railing broke."),
+        (1, "Her computer is displaying the level's bubble trembling."),
+        (1, "The tablet had been displaying the level’s bubble trembling."),
+        (1, "The phone has shown the stairs. At the second turn, the railing broke."),
+        (1, "The computer will be showing the staircase. At the second turn, the railing broke."),
+        (1, "The phone could have been showing the stairs. At the second turn, the railing broke."),
+        (1, "The phone is still showing the staircase. At the second turn, the handrail broke."),
+        (1, "Her phone’s showing the staircase. At the second turn, the railing broke."),
+        (1, "Her tablet had already been displaying the level's bubble trembling."),
+        (1, "The phone now shows the stairwell. At the ninth turn the railing broke."),
+        (1, "Her phone was showing the stairs. “One turn at a time,” he said, and started up."),
+        (1, "He had to turn the lamp back on as the tablet was displaying the switch."),
+        (0, "She used her phone as a torch and watched the level's bubble drift slowly left."),
+        (0, "The phone was ringing as she climbed the staircase. At the second turn, the railing broke."),
+        (0, "Her phone lit the stairway. At the second turn, the railing broke."),
+        (0, "The level's bubble trembled as her phone was ringing."),
+        (0, "She rolled up her sleeves on the stairs. At the second turn, the handrail broke."),
+        (0, "She rolled her shoulders as she climbed the stairs. At the second turn, the handrail broke."),
+        (0, "He rolled a barrel down the path. At the third turn, the railing broke."),
+        (0, "Rolling fog hid the stairs. At the third turn, the handrail broke."),
+        (0, "Thunder rolled over the road. At the third turn, the handrail broke."),
+        (0, "He can roll up his sleeves on the stairs. At the second turn, the handrail broke."),
+        (0, "A roll of rope lay on the staircase. At the second turn, the handrail broke."),
+        (0, "The loose nut rolls along the stairs. At the second turn, the railing broke."),
+        (0, "She laid a tool roll beside the path. At the second turn, the handrail broke."),
+        (1, "Press Roll on the stairs. At the second turn, the handrail broke."),
+        (1, "She clicked Roll on the stairs. At the second turn, the handrail broke."),
+        (1, "She clicked the button labeled “Roll” on the stairs. At the second turn, the handrail broke."),
+        (1, "She rolled a red die on the stairs. At the second turn, the handrail broke."),
+        (1, "He rolled an eleven on the stairs. At the third turn, the handrail broke."),
+        (1, "He rolled 2d6 on the stairs. At the third turn, the handrail broke."),
+        (0, "She rolled two barrels on the stairs. At the second turn, the handrail broke."),
+        (0, "She rolled a heavy barrel down the stairs. At the second turn, the handrail broke."),
+        (0, "They rolled a cart down the path. At the next turn the railing collapsed."),
+        (0, "She rolled up both sleeves on the staircase. At the next turn, the banister broke."),
+        (1, "She rolled the die on the stairs. At the second turn, the handrail broke."),
+        (1, "He rolled a six on the stairs. At the second turn, the handrail broke."),
+        (1, "He rolled two sixes on the stairs. At the second turn, the handrail broke."),
+        (1, "He rolled doubles on the stairs. At the second turn, the handrail broke."),
+        (1, "She rolled her die on the stairs. At the second turn, the railing broke."),
+        (1, "He rolled a d20 on the stairs. At the second turn, the railing broke."),
+        (1, "She rolled her shoulders and rolled the dice on the stairs. At the second turn, the railing broke."),
+        (1, "She rolled the dice on the stairs. At the second turn, the handrail gave way."),
+        (1, "He rolled up his sleeves on screen and climbed the stairs. At the third turn, the handrail broke."),
+        (1, "He rolled up his sleeves on the stairs. At the third turn, the handrail earned ten points."),
+    ],
+)
+def test_display_verb_forms_and_the_object_of_a_roll(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
