@@ -19,7 +19,16 @@ from typing import Any, Callable, Dict, List, Optional
 from weakref import WeakValueDictionary
 
 from config.settings import settings
-from src.ai.story_exceptions import (build_generation_failure, GenerationFailureCode, StoryGenerationFailure)
+from src.ai.story_exceptions import (
+    build_generation_failure, GenerationFailureCode, StoryGenerationFailure, StoryRewriteFailure,
+)
+from src.game.story_edit import (
+    InvalidStoryEdit,
+    StoryEdit,
+    StoryEditConflict,
+    require_source_event,
+    require_source_snapshot,
+)
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 from src.api.deps import get_db
 from src.api.services.event_generation_operation import (
@@ -144,53 +153,39 @@ def submit_background_job(job_name: str, callback: Callable[[], None]) -> bool:
 
 
 def persist_rewritten_current_event(
-    game_loop, game_id: int, rewritten_story: str
+    game_loop, game_id: int, rewritten_story: str, *, rewrite_receipt: Optional[Dict[str, str]] = None
 ) -> None:
-    """Persist a rewritten current story so refresh/save/load use the new text."""
-    if not rewritten_story or not getattr(game_loop, "current_event", None):
+    """Only expose weekly prose after its matching snapshot has been committed."""
+    original = game_loop.current_event
+    if not rewritten_story or original is None:
         return
-
-    game_loop.current_event.event_description = rewritten_story
-    # A successful rewrite is a new clean delivery. Never retain the fallback
-    # warning from the story it replaced.
-    game_loop.current_event.delivery_notice = None
-
-    player_state = getattr(game_loop, "player_state", None)
-    if player_state is not None:
-        current_event_data = getattr(player_state, "current_event_data", None)
-        if isinstance(current_event_data, dict):
-            # Rewrites preserve the persisted event identity and legacy JSON
-            # shape; Pydantic defaults from a reconstructed in-memory event
-            # must not invent a new event_id or empty story_date on refresh.
-            event_data = dict(current_event_data)
-            event_data["options"] = [
-                option.model_dump(exclude_none=True)
-                for option in game_loop.current_event.options
-            ]
-        else:
-            event_data = game_loop.current_event.model_dump(exclude_none=True)
-            if not isinstance(event_data, dict):
-                event_data = {}
+    state = game_loop.player_state
+    staged = state.model_copy(deep=True)
+    event = original.model_copy(deep=True)
+    event.event_description = rewritten_story
+    event.delivery_notice = None
+    event.revision += 1
+    event_data = staged.current_event_data
+    if isinstance(event_data, dict):
+        # An accepted edit must keep the same identity on the next reload,
+        # even when its source predates versioned saves.
+        event_data["options"] = [option.model_dump(exclude_none=True) for option in event.options]
+        if rewrite_receipt is not None:
+            event_data["event_id"] = event.event_id
+        if rewrite_receipt is not None or "revision" in event_data:
+            event_data["revision"] = event.revision
+        if "story_text" in event_data:
+            event_data["story_text"] = rewritten_story
         event_data["event_description"] = rewritten_story
         event_data.pop("delivery_notice", None)
-        if isinstance(current_event_data, dict) and "story_text" in current_event_data:
-            event_data["story_text"] = rewritten_story
-        elif "story_text" in event_data:
-            event_data["story_text"] = rewritten_story
-        player_state.current_event_data = event_data
-
-    try:
-        db = get_db()
-        state = player_state
-        if state is None and hasattr(game_loop, "get_state"):
-            state = game_loop.get_state()
-        if state is not None:
-            db.save_game_progress(game_id, state)
-            logger.info(f"Auto-saved game state after rewrite: game_id={game_id}")
-    except (OSError, IOError) as e:
-        logger.warning(f"Auto-save IO error after rewrite: {e}")
-    except Exception as e:
-        logger.exception(f"Auto-save unexpected error after rewrite: {e}")
+    else:
+        staged.current_event_data = event.model_dump(exclude_none=True)
+    staged.last_story_rewrite = rewrite_receipt
+    if not get_db().save_game_progress(game_id, staged, expected_event=original):
+        raise StoryGenerationFailure("story_edit_persistence_failed")
+    for field_name in type(staged).model_fields:
+        setattr(state, field_name, getattr(staged, field_name))
+    game_loop.current_event = event
 
 
 def shutdown_sse_thread_pool(
@@ -1767,219 +1762,145 @@ async def stream_regenerate(
         yield make_sse_event("complete", {"event_description": "", "options": []})
 
 
+def rewrite_current_story(
+    game_loop,
+    game_id: int,
+    *,
+    session=None,
+    validate_world: bool = False,
+    **fields: Any,
+) -> Dict[str, Any]:
+    """Run both transports under the same lock, from source check through publication."""
+    from src.game.daily_event_revision import _mutation_lock, rewrite_daily_event_atomically
+
+    edit = StoryEdit(**fields)
+    with _get_game_state_lock(game_id), _mutation_lock(game_loop):
+        state = game_loop.player_state
+        original = game_loop.current_event
+        daily = is_daily_timeline(state)
+        if original is not None:
+            original = original.model_copy(deep=True)
+            db = get_db()
+            saved = db.load_game_state(game_id)
+            require_source_snapshot(original, saved)
+        elif daily:
+            raise StoryEditConflict("stale_story_edit")
+
+        if daily:
+            event = rewrite_daily_event_atomically(
+                game_loop,
+                **fields,
+                persist_callback=lambda candidate: db.save_game_progress(
+                    game_id, candidate, expected_event=original
+                ),
+            )
+            if event.revision != original.revision:
+                _after_daily_edit(game_id, game_loop, event, session)
+            story = event.event_description
+        elif edit.is_replay(original, state):
+            event = original
+            story = event.event_description
+        else:
+            from src.game.world_model import WorldModel
+
+            # Old unversioned clients may preview a story with no current event.
+            # Building the validation view populates the continuity ledger. A failed
+            # draft must not leave even those changes in the live session.
+            context = state.model_copy(deep=True) if state else None
+            world_model = WorldModel.from_player_state(context) if validate_world and context else None
+            story = game_loop.ai_generator.rewrite_story_segment(
+                full_story=edit.full_story,
+                segment_to_replace=edit.target,
+                user_instruction=edit.user_instruction,
+                character_settings=context.character_settings if context else {},
+                story_context="\n".join(
+                    record.get("summary", "") for record in context.round_history[-5:]
+                ) if context else "",
+                language=edit.language,
+                world_model=world_model,
+                player_state=context.to_dict() if context else None,
+            )
+            if not story:
+                raise StoryRewriteFailure("empty_rewrite")
+            if original is not None:
+                if game_loop.current_event != original:
+                    raise StoryEditConflict("stale_story_edit")
+                require_source_event(original, state.current_event_data)
+                persist_rewritten_current_event(
+                    game_loop, game_id, story, rewrite_receipt=edit.receipt(original, story)
+                )
+            event = game_loop.current_event
+        return {
+            "new_story": story,
+            "rewritten_story": story,
+            "event": event.model_dump() if event else None,
+            "request_id": edit.request_id,
+        }
+
+
+def _after_daily_edit(game_id: int, game_loop, event, session) -> None:
+    """An optional handoff cannot turn a committed edit into a failed request."""
+    from src.services.daily_recommended_prefetch import ensure_daily_recommended_prefetch
+
+    try:
+        invalidate_daily_media_after_event_replacement(game_loop, game_id)
+    except Exception as exc:
+        logger.warning("Edit media invalidation failed error_type=%s", type(exc).__name__)
+    _enqueue_accepted_daily_projection(game_id, event, game_loop.player_state, replacement=True)
+    try:
+        ensure_daily_recommended_prefetch(
+            game_id=game_id, user_id=getattr(session, "user_id", None), game_loop=game_loop,
+        )
+    except Exception as exc:
+        logger.warning("Edit prefetch failed error_type=%s", type(exc).__name__)
+
+
+def rewrite_error(exc: Exception) -> tuple[int, str]:
+    if isinstance(exc, StoryEditConflict):
+        return 409, "故事版本已更新，请刷新后重新选择要改写的内容。"
+    if isinstance(exc, InvalidStoryEdit):
+        return 422, "请输入改写要求，并选择唯一的原文片段。"
+    if isinstance(exc, StoryRewriteFailure):
+        return 503, "Story rewrite is temporarily unavailable. Your original story was not changed."
+    logger.warning("Story edit failed error_type=%s", type(exc).__name__)
+    return 500, "改写未能保存，请稍后重试。"
+
+
 async def stream_rewrite(
     game_loop,
     game_id: int,
     full_story: str,
-    segment_to_replace: str,
+    segment_to_replace: Optional[str],
     user_instruction: str,
     language: str = "zh",
     session=None,
+    *,
+    event_id: Optional[str] = None,
+    revision: Optional[int] = None,
+    request_id: Optional[str] = None,
 ):
-    """
-    Async generator that streams story rewriting via SSE.
-
-    流式改写故事段落，支持实时输出。
-
-    Yields SSE events: status, story (chunks), complete (final result).
-    """
-    from src.game.daily_timeline import is_daily_timeline
-
-    if is_daily_timeline(game_loop.player_state):
-        from src.game.daily_event_revision import rewrite_daily_event_atomically
-        from src.services.daily_recommended_prefetch import (
-            ensure_daily_recommended_prefetch,
-        )
-
-        try:
-            yield make_sse_event("status", {"phase": "rewriting"})
-            db = get_db()
-            event = await asyncio.to_thread(
-                rewrite_daily_event_atomically,
-                game_loop,
-                full_story=full_story,
-                segment_to_replace=segment_to_replace,
-                user_instruction=user_instruction,
-                language=language,
-                persist_callback=lambda candidate: db.save_game_progress(
-                    game_id, candidate
-                ),
-            )
-            invalidate_daily_media_after_event_replacement(game_loop, game_id)
-            _enqueue_accepted_daily_projection(
-                game_id, event, game_loop.player_state, replacement=True
-            )
-            ensure_daily_recommended_prefetch(
-                game_id=game_id,
-                user_id=getattr(session, "user_id", None),
-                game_loop=game_loop,
-            )
-            yield make_sse_event(
-                "complete",
-                {"new_story": event.event_description, "event": event.model_dump()},
-            )
-        except Exception as exc:
-            yield make_sse_event("error", {"error": str(exc)})
-        return
-    loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
-
-    # ★ 标记连接是否已关闭
-    closed = [False]
-
-    def stream_cb(text):
-        if closed[0] or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(q.put_nowait, ("story", text))
-        except RuntimeError:
-            closed[0] = True
-
-    result_holder = [None]
-    error_holder = [None]
-
-    def status_cb(status):
-        if closed[0] or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(q.put_nowait, ("status", {"phase": status}))
-        except RuntimeError:
-            closed[0] = True
-
-    def _run_locked():
-        try:
-            # Get story context from recent rounds
-            story_context = ""
-            if game_loop.player_state and game_loop.player_state.round_history:
-                recent_rounds = game_loop.player_state.round_history[-5:]
-                story_context = "\n".join([r.get("summary", "") for r in recent_rounds])
-
-            # Get character settings
-            character_settings = {}
-            if game_loop.player_state:
-                character_settings = game_loop.player_state.character_settings or {}
-
-            # ★ 获取 world_model 用于一致性校验
-            world_model = None
-            player_state_dict = None
-            if game_loop.player_state:
-                try:
-                    from src.game.world_model import WorldModel
-
-                    world_model = WorldModel.from_player_state(game_loop.player_state)
-                    player_state_dict = (
-                        game_loop.player_state.to_dict()
-                        if hasattr(game_loop.player_state, "to_dict")
-                        else dict(game_loop.player_state.__dict__)
-                    )
-                except (ValueError, TypeError, KeyError) as e:
-                    logger.warning(f"[Rewrite] Data error building WorldModel: {e}")
-                except Exception as e:
-                    logger.exception(
-                        f"[Rewrite] Unexpected error building WorldModel: {e}"
-                    )
-
-            rewritten_story = game_loop.ai_generator.rewrite_story_segment(
-                full_story=full_story,
-                segment_to_replace=segment_to_replace or full_story,
-                user_instruction=user_instruction,
-                character_settings=character_settings,
-                story_context=story_context,
-                language=language,
-                stream_callback=stream_cb,
-                status_callback=status_cb,
-                world_model=world_model,
-                player_state=player_state_dict,
-            )
-
-            if rewritten_story:
-                result_holder[0] = rewritten_story
-                logger.info(f"Rewrite complete: {len(rewritten_story)} chars")
-            else:
-                error_holder[0] = ValueError("Failed to rewrite story")
-
-        except (ValueError, TypeError, KeyError) as e:
-            logger.warning(f"[stream_rewrite] Data error: {e}")
-            error_holder[0] = e
-        except Exception as e:
-            logger.exception(f"[stream_rewrite] Unexpected error: {e}")
-            error_holder[0] = e
-        finally:
-            if not closed[0] and not loop.is_closed():
-                try:
-                    loop.call_soon_threadsafe(q.put_nowait, ("__done__", None))
-                except RuntimeError:
-                    pass
-
-    def run():
-        # P0-并发修复：与同 game 的事件生成/选择/重生成串行化。
-        with _get_game_state_lock(game_id):
-            _run_locked()
-
-    # Tell client we're starting
+    """Only a committed result can update the reader, including after reconnect."""
     yield make_sse_event("status", {"phase": "rewriting"})
-
-    _get_sse_thread_pool().submit(bind_current_context(run))
-
-    # Heartbeat + timeout: use module-level constants
-    last_event_time = asyncio.get_event_loop().time()
-
-    while True:
-        try:
-            event_type, data = await asyncio.wait_for(
-                q.get(), timeout=HEARTBEAT_INTERVAL
-            )
-            last_event_time = asyncio.get_event_loop().time()
-        except asyncio.TimeoutError:
-            elapsed = asyncio.get_event_loop().time() - last_event_time
-            if elapsed > SSE_STREAM_TIMEOUT:
-                yield make_sse_event("error", {"error": "Timeout during rewrite"})
-                break
-            yield make_sse_event("status", {"phase": "processing", "heartbeat": True})
-            continue
-
-        if event_type == "__done__":
-            break
-
-        # ★ Handle retry status: clear cache before sending
-        if event_type == "status" and isinstance(data, dict):
-            clear_sse_cache_if_retry(data, session)
-
-        # Cache story chunks for reconnection support
-        if event_type == "story" and session is not None:
-            event_id = session.cache_sse_chunk(data)
-            yield make_sse_event(event_type, data, event_id=event_id)
-        else:
-            yield make_sse_event(event_type, data)
-
-    if error_holder[0] is not None:
-        yield make_sse_event("error", {"error": str(error_holder[0])})
-        if session is not None:
-            session.clear_sse_cache()
+    work = asyncio.create_task(asyncio.to_thread(
+        rewrite_current_story, game_loop, game_id,
+        session=session, validate_world=True,
+        full_story=full_story, segment_to_replace=segment_to_replace,
+        user_instruction=user_instruction, language=language,
+        event_id=event_id, revision=revision, request_id=request_id,
+    ))
+    try:
+        while not work.done():
+            done, _ = await asyncio.wait({work}, timeout=HEARTBEAT_INTERVAL)
+            if not done:
+                yield make_sse_event("status", {"phase": "processing", "heartbeat": True})
+        result = work.result()
+    except Exception as exc:
+        status, message = rewrite_error(exc)
+        yield make_sse_event("error", {"error": message, "status": status})
         return
-
-    # Send complete event with rewritten story
-    rewritten_story = result_holder[0]
-    if rewritten_story is not None:
-        persist_rewritten_current_event(game_loop, game_id, rewritten_story)
-
-        yield make_sse_event(
-            "complete",
-            {
-                "new_story": rewritten_story,
-                "rewritten_story": rewritten_story,
-                "event": (
-                    game_loop.current_event.model_dump()
-                    if game_loop.current_event
-                    else None
-                ),
-            },
-        )
-
-        # Clear SSE cache after successful completion
-        if session is not None:
-            session.clear_sse_cache()
-    else:
-        yield make_sse_event(
-            "complete", {"new_story": "", "rewritten_story": "", "event": None}
-        )
+    finally:
+        # A disconnected listener must not leave an unobserved asyncio task.
+        # A worker already running still finishes under the same game lock.
+        if not work.done():
+            work.cancel()
+    yield make_sse_event("complete", result)

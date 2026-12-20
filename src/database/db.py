@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
+from src.ai.models import GameEvent
 from src.database.character_preset_repository import CharacterPresetRepository
 from src.database.decision_repository import DecisionRepository
 from src.database.game_repository import GameRepository
@@ -108,12 +109,14 @@ class GameDatabase:
         game_id: int,
         player_state: "PlayerState",
         *,
+        expected_event: Optional[GameEvent] = None,
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
     ) -> bool:
         """保存游戏进度（更新最新状态）。"""
         return self._state_repo.save_game_progress(
-            game_id, player_state, expected_state_id=expected_state_id, snapshot_guard=snapshot_guard
+            game_id, player_state, expected_event=expected_event,
+            expected_state_id=expected_state_id, snapshot_guard=snapshot_guard,
         )
 
     def save_story_origin_progress(

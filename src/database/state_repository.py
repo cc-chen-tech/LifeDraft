@@ -18,6 +18,7 @@ from src.database.models import (
     SessionLocal,
     get_db,
 )
+from src.game.story_edit import StoryEditConflict, require_source_snapshot
 from src.game.story_origin import (
     StoryOriginLocked,
     StoryOriginRevisionConflict,
@@ -25,6 +26,7 @@ from src.game.story_origin import (
 )
 
 if TYPE_CHECKING:
+    from src.ai.models import GameEvent
     from src.game.state import PlayerState
 
 from src.observability.diagnostics import emit_diagnostic
@@ -99,6 +101,7 @@ class StateRepository:
         game_id: int,
         player_state: "PlayerState",
         *,
+        expected_event: Optional["GameEvent"] = None,
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
     ) -> bool:
@@ -136,7 +139,7 @@ class StateRepository:
         try:
             game = None
             merge_projection = self._projection_merge_enabled(player_state)
-            if merge_projection or expected_state_id is not None or snapshot_guard is not None:
+            if merge_projection or expected_event is not None or expected_state_id is not None or snapshot_guard is not None:
                 game = self._lock_game_for_projection_merge(db, game_id)
             if expected_state_id is not None:
                 # Check inside the write transaction so a detached worker
@@ -150,6 +153,22 @@ class StateRepository:
                 )
                 if game is None or latest_id != expected_state_id:
                     raise StaleGameState("stale_event_revision")
+            if expected_event is not None:
+                latest = (
+                    db.query(GameState).filter(GameState.game_id == game_id)
+                    .order_by(GameState.state_id.desc()).first()
+                )
+                if game is None:
+                    raise StoryEditConflict("stale_story_edit")
+                snapshot = latest.state_json if latest else game.initial_state
+                require_source_snapshot(expected_event, snapshot)
+                # A manual edit owns only the event and its receipt. Another
+                # session may have finished enrichment during model inference.
+                if isinstance(snapshot, dict):
+                    latest_player = type(player_state).from_dict(snapshot)
+                    for field in type(player_state).model_fields:
+                        if field not in {"current_event_data", "last_story_rewrite", "resume_view"}:
+                            setattr(player_state, field, getattr(latest_player, field))
             if snapshot_guard is not None and (game is None or not snapshot_guard(db)):
                 raise StaleGameState("stale_event_prefetch")
             if merge_projection:
@@ -191,7 +210,7 @@ class StateRepository:
                 logger.warning("Prune failed game_id=%s error_type=%s", game_id, type(error).__name__)
 
             return True
-        except StaleGameState:
+        except (StaleGameState, StoryEditConflict):
             db.rollback()
             raise
         except Exception as e:
@@ -629,6 +648,8 @@ class StateRepository:
 
             if state_data:
                 state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
+                if game.language in ("en", "zh"):
+                    state_data["language"] = game.language
                 # 注入 constraint_level，优先从 game 记录获取
                 state_data["constraint_level"] = (
                     getattr(game, "constraint_level", "expert") or "expert"

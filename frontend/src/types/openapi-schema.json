@@ -2242,7 +2242,7 @@
           "Story"
         ],
         "summary": "Rewrite Story",
-        "description": "Partially rewrite a segment of the current story.\n\n★ 使用前端传来的 full_story，不强制依赖 current_event",
+        "description": "Rewrite only the requested part of the current story.",
         "operationId": "rewrite_story_api_games__game_id__rewrite_post",
         "security": [
           {
@@ -2354,7 +2354,7 @@
           "Story"
         ],
         "summary": "Rewrite Story Stream",
-        "description": "Rewrite story segment via SSE streaming.\n\n流式改写故事段落，实时输出改写结果。\n\nYields:\n    - status: rewrite progress\n    - story: streamed story chunks\n    - complete: final rewritten story",
+        "description": "Send progress and one complete, durably saved edit over SSE.",
         "operationId": "rewrite_story_stream_api_games__game_id__rewrite_stream_post",
         "security": [
           {
@@ -8057,6 +8057,43 @@
       },
       "RewriteStoryRequest": {
         "properties": {
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
           "full_story": {
             "type": "string",
             "maxLength": 32000,
@@ -8081,6 +8118,10 @@
           },
           "language": {
             "type": "string",
+            "enum": [
+              "zh",
+              "en"
+            ],
             "title": "Language",
             "default": "zh"
           }

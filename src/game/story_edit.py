@@ -1,0 +1,123 @@
+"""Identity and range checks shared by current-story edits."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from src.ai.models import EventOption, GameEvent
+
+
+class StoryEditConflict(ValueError):
+    """An edit no longer belongs to the current story."""
+
+
+class InvalidStoryEdit(ValueError):
+    """An edit did not identify a single non-empty range."""
+
+
+def selection_bounds(full_story: str, segment: str) -> tuple[str, str]:
+    """Return the exact immutable prefix and suffix, counting overlapping matches."""
+    start = full_story.find(segment)
+    if not segment.strip() or start < 0 or full_story.find(segment, start + 1) >= 0:
+        raise InvalidStoryEdit("invalid_story_selection")
+    return full_story[:start], full_story[start + len(segment) :]
+
+
+def require_source_event(event: GameEvent, saved: Any) -> None:
+    """Old weekly snapshots may predate event ids, dates and revisions."""
+    if (
+        not isinstance(saved, dict)
+        or saved.get("event_description", saved.get("story_text")) != event.event_description
+        or saved.get("event_id", event.event_id) != event.event_id
+        or saved.get("revision", event.revision) != event.revision
+        or saved.get("story_date", event.story_date) != event.story_date
+    ):
+        raise StoryEditConflict("stale_story_edit")
+    if "options" in saved or event.story_date:
+        try:
+            choices = [EventOption.model_validate(option) for option in saved["options"]]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise StoryEditConflict("stale_story_edit") from exc
+        if choices != event.options:
+            raise StoryEditConflict("stale_story_edit")
+
+
+def require_source_snapshot(event: GameEvent, snapshot: Any) -> None:
+    if not isinstance(snapshot, dict):
+        raise StoryEditConflict("stale_story_edit")
+    require_source_event(event, snapshot.get("current_event_data"))
+    timeline = snapshot.get("timeline")
+    if (
+        event.story_date
+        and isinstance(timeline, dict)
+        and timeline.get("version") == 2
+        and timeline.get("current_date") != event.story_date
+    ):
+        raise StoryEditConflict("stale_story_edit")
+
+
+def _digest(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class StoryEdit:
+    full_story: str
+    segment_to_replace: Optional[str]
+    user_instruction: str
+    language: str
+    event_id: Optional[str] = None
+    revision: Optional[int] = None
+    request_id: Optional[str] = None
+
+    @property
+    def target(self) -> str:
+        # Old clients send "" when the entire chapter is selected.
+        return self.segment_to_replace or self.full_story
+
+    def _identity(self) -> dict[str, str]:
+        payload = _digest(
+            self.event_id,
+            self.revision,
+            self.full_story,
+            self.target,
+            self.user_instruction,
+            self.language,
+        )
+        return {
+            "request": _digest("id", self.request_id) if self.request_id else payload,
+            "payload": payload,
+        }
+
+    def receipt(self, original: GameEvent, rewritten_story: str) -> dict[str, str]:
+        return {
+            **self._identity(),
+            "result": _digest(original.event_id, original.revision + 1, rewritten_story),
+        }
+
+    def is_replay(self, current: Optional[GameEvent], state: Any) -> bool:
+        if (self.event_id is None) != (self.revision is None) or not self.user_instruction.strip():
+            raise InvalidStoryEdit("invalid_story_edit")
+        if current is None:
+            if self.event_id is not None or self.request_id is not None:
+                raise StoryEditConflict("stale_story_edit")
+        else:
+            require_source_event(current, state.current_event_data)
+            previous = state.last_story_rewrite
+            identity = self._identity()
+            if previous and identity["request"] == previous.get("request"):
+                if previous.get("payload") != identity["payload"] or previous.get(
+                    "result"
+                ) != _digest(current.event_id, current.revision, current.event_description):
+                    raise StoryEditConflict("conflicting_story_edit")
+                return True
+            if self.full_story != current.event_description or (
+                self.event_id is not None
+                and (self.event_id != current.event_id or self.revision != current.revision)
+            ):
+                raise StoryEditConflict("stale_story_edit")
+        selection_bounds(self.full_story, self.target)
+        return False

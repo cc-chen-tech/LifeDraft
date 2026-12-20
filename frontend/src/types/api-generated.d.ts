@@ -887,9 +887,7 @@ export interface paths {
         put?: never;
         /**
          * Rewrite Story
-         * @description Partially rewrite a segment of the current story.
-         *
-         *     ★ 使用前端传来的 full_story，不强制依赖 current_event
+         * @description Rewrite only the requested part of the current story.
          */
         post: operations["rewrite_story_api_games__game_id__rewrite_post"];
         delete?: never;
@@ -932,14 +930,7 @@ export interface paths {
         put?: never;
         /**
          * Rewrite Story Stream
-         * @description Rewrite story segment via SSE streaming.
-         *
-         *     流式改写故事段落，实时输出改写结果。
-         *
-         *     Yields:
-         *         - status: rewrite progress
-         *         - story: streamed story chunks
-         *         - complete: final rewritten story
+         * @description Send progress and one complete, durably saved edit over SSE.
          */
         post: operations["rewrite_story_stream_api_games__game_id__rewrite_stream_post"];
         delete?: never;
@@ -3218,6 +3209,12 @@ export interface components {
         };
         /** RewriteStoryRequest */
         RewriteStoryRequest: {
+            /** Event Id */
+            event_id?: string | null;
+            /** Revision */
+            revision?: number | null;
+            /** Request Id */
+            request_id?: string | null;
             /** Full Story */
             full_story: string;
             /** Segment To Replace */
@@ -3227,8 +3224,9 @@ export interface components {
             /**
              * Language
              * @default zh
+             * @enum {string}
              */
-            language: string;
+            language: "zh" | "en";
         };
         /**
          * RoundSceneResponse

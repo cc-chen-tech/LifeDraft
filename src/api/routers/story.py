@@ -3,13 +3,12 @@
 import asyncio
 import logging
 import os
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from src.ai.professional_risk import apply_professional_risk_guardrail
-from src.ai.story_exceptions import StoryRewriteFailure
 from src.api.deps import (
     get_current_user_optional,
     get_db,
@@ -18,7 +17,8 @@ from src.api.deps import (
 from src.api.routers.gameplay.sse_helpers import (
     _enqueue_accepted_daily_projection,
     invalidate_daily_media_after_event_replacement,
-    persist_rewritten_current_event,
+    rewrite_current_story,
+    rewrite_error,
     stream_regenerate,
     stream_rewrite,
 )
@@ -28,6 +28,7 @@ from src.api.schemas import (
     StoryChatRequest,
     StoryChatResponse,
 )
+from src.api.session_store import GameLoopSession
 from src.game.assistant_grounding import AssistantGroundingService
 
 logger = logging.getLogger(__name__)
@@ -41,84 +42,28 @@ def _is_api_contract_probe(request: Request) -> bool:
     return request.headers.get("x-e2e-contract-probe") == "1"
 
 
+def _rewrite_fields(req: RewriteStoryRequest, session: GameLoopSession) -> dict[str, Any]:
+    fields = req.model_dump()
+    if "language" not in req.model_fields_set and session.language in ("en", "zh"):
+        fields["language"] = session.language
+    return fields
+
+
 @router.post("/{game_id}/rewrite")
 async def rewrite_story(
     game_id: int,
     req: RewriteStoryRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
-    """Partially rewrite a segment of the current story.
-
-    ★ 使用前端传来的 full_story，不强制依赖 current_event
-    """
+    """Rewrite only the requested part of the current story."""
     session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
-
     try:
-        from src.game.daily_event_revision import rewrite_daily_event_atomically
-        from src.game.daily_timeline import is_daily_timeline
-
-        if is_daily_timeline(game_loop.player_state):
-            db = get_db()
-            event = rewrite_daily_event_atomically(
-                game_loop,
-                full_story=req.full_story,
-                segment_to_replace=req.segment_to_replace or req.full_story,
-                user_instruction=req.user_instruction,
-                language=req.language,
-                persist_callback=lambda candidate: db.save_game_progress(
-                    game_id, candidate
-                ),
-            )
-            invalidate_daily_media_after_event_replacement(game_loop, game_id)
-            _enqueue_accepted_daily_projection(
-                game_id, event, game_loop.player_state, replacement=True
-            )
-            return {
-                "new_story": event.event_description,
-                "rewritten_story": event.event_description,
-                "event": event.model_dump(),
-            }
-        # Get story context from recent rounds
-        story_context = ""
-        if game_loop.player_state and game_loop.player_state.round_history:
-            recent_rounds = game_loop.player_state.round_history[-5:]
-            story_context = "\n".join([r.get("summary", "") for r in recent_rounds])
-
-        rewritten_story = game_loop.ai_generator.rewrite_story_segment(
-            full_story=req.full_story,
-            segment_to_replace=req.segment_to_replace
-            or req.full_story,  # 未选择段落时改写整个故事
-            user_instruction=req.user_instruction,
-            character_settings=(
-                game_loop.player_state.character_settings
-                if game_loop.player_state
-                else {}
-            ),
-            story_context=story_context,
-            language=req.language,
+        return await asyncio.to_thread(
+            rewrite_current_story, session.game_loop, game_id, session=session, **_rewrite_fields(req, session)
         )
-
-        persist_rewritten_current_event(game_loop, game_id, rewritten_story)
-
-        return {
-            "new_story": rewritten_story,
-            "rewritten_story": rewritten_story,
-            "event": (
-                game_loop.current_event.model_dump()
-                if game_loop.current_event
-                else None
-            ),
-        }
-    except StoryRewriteFailure as e:
-        logger.warning(f"Story rewrite unavailable: {e}")
-        raise HTTPException(
-            status_code=503,
-            detail="Story rewrite is temporarily unavailable. Your original story was not changed.",
-        ) from e
-    except Exception as e:
-        logger.error(f"Story rewrite failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        status, message = rewrite_error(exc)
+        raise HTTPException(status_code=status, detail=message) from exc
 
 
 @router.post("/{game_id}/regenerate")
@@ -205,36 +150,10 @@ async def rewrite_story_stream(
     request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
-    """Rewrite story segment via SSE streaming.
-
-    流式改写故事段落，实时输出改写结果。
-
-    Yields:
-        - status: rewrite progress
-        - story: streamed story chunks
-        - complete: final rewritten story
-    """
+    """Send progress and one complete, durably saved edit over SSE."""
     session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
-
-    # Parse Last-Event-ID for reconnection support
-    last_event_id_str = request.headers.get("Last-Event-ID")
-    last_event_id = int(last_event_id_str) if last_event_id_str is not None else None
-
-    # Clear cache before starting rewrite
-    if last_event_id is None:
-        session.clear_sse_cache()
-
     return StreamingResponse(
-        stream_rewrite(
-            game_loop=game_loop,
-            game_id=game_id,
-            full_story=req.full_story,
-            segment_to_replace=req.segment_to_replace or req.full_story,
-            user_instruction=req.user_instruction,
-            language=req.language,
-            session=session,
-        ),
+        stream_rewrite(session.game_loop, game_id, session=session, **_rewrite_fields(req, session)),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

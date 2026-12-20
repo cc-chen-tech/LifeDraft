@@ -73,6 +73,18 @@ def _is_before_first_played_round(state_data: Dict[str, Any]) -> bool:
     return int(week or 0) <= 0 and int(current_round or 0) <= 0 and not round_history
 
 
+def _public_player_state(state: Any, game_loop: GameLoop) -> Dict[str, Any]:
+    """Expose the active story language, keeping deduplication data server-side."""
+    if state is None:
+        return {}
+    payload = dict(state.to_dict())
+    payload.pop("last_story_rewrite", None)
+    language = getattr(game_loop, "language", None)
+    if language in ("zh", "en"):
+        payload["language"] = language
+    return payload
+
+
 def _timeline_from_state(state: Any) -> Optional[Dict[str, Any]]:
     """Read timeline from serialized state without leaking mock/model sentinels."""
     if state is None:
@@ -145,7 +157,7 @@ async def create_game(
     state = game_loop.get_state()
     return GameStateResponse(
         game_id=game_id,
-        player_state=state.to_dict() if state else {},
+        player_state=_public_player_state(state, game_loop),
         progress=game_loop.get_progress(),
         round_info=game_loop.get_round_info(),
         current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
@@ -159,7 +171,7 @@ def _response_from_live_session(game_id: int, game_loop) -> GameStateResponse:
     quality_level = getattr(game_loop, "quality_level", "expert")
     return GameStateResponse(
         game_id=game_id,
-        player_state=state.to_dict() if state else {},
+        player_state=_public_player_state(state, game_loop),
         progress=game_loop.get_progress(),
         round_info=game_loop.get_round_info(),
         current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
@@ -265,7 +277,7 @@ async def get_active_game(
 
     try:
         state = game_loop.get_state()
-        player_state_dict = state.to_dict() if state else {}
+        player_state_dict = _public_player_state(state, game_loop)
         logger.info("[get_active_game] State converted to dict successfully")
     except Exception as e:
         logger.exception(f"[get_active_game] Failed to convert state to dict: {e}")
@@ -323,7 +335,7 @@ async def load_game(
     state = game_loop.get_state()
     return GameStateResponse(
         game_id=game_id,
-        player_state=state.to_dict() if state else {},
+        player_state=_public_player_state(state, game_loop),
         progress=game_loop.get_progress(),
         round_info=game_loop.get_round_info(),
         current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
@@ -541,7 +553,7 @@ async def load_save_point(
     state = game_loop.get_state()
     return GameStateResponse(
         game_id=game_id,  # type: ignore[arg-type]
-        player_state=state.to_dict() if state else {},
+        player_state=_public_player_state(state, game_loop),
         progress=game_loop.get_progress(),
         round_info=game_loop.get_round_info(),
         current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),

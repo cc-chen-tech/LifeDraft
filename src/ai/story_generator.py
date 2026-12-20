@@ -2609,6 +2609,7 @@ class StoryGenerator:
         generation_tracker: Optional[GenerationCallTracker] = None,
         story_call: Optional[Callable[..., str]] = None,
         validation_observer: Optional[Callable[[Any, str, str], None]] = None,
+        selection_only: bool = False,
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2671,11 +2672,6 @@ class StoryGenerator:
             logger.warning(
                 f"一致性校验不通过，{len(validation.critical_issues)} 个CRITICAL问题，触发重试"
             )
-            for issue in validation.critical_issues:
-                logger.warning(
-                    f"  CRITICAL [{issue.dimension}]: {issue.description[:80]}"
-                )
-
             issue_details: list[str] = []
             for issue in validation.critical_issues:
                 detail = f"- [{issue.dimension}] {issue.description}"
@@ -2694,7 +2690,14 @@ class StoryGenerator:
 
             # Regenerate with fix instructions appended
             # ★ 重要：重试时也需要流式输出，否则前端会显示不完整的旧内容
-            if language == "zh":
+            if selection_only:
+                output = (
+                    "只修正选中的原文，输出 <replacement>修正后的选区</replacement>。"
+                    if language == "zh" else
+                    "Revise only the selection. Return <replacement>corrected passage</replacement>."
+                )
+                retry_prompt = f"{original_prompt}\n{retry_instructions}\n{story_text}\n{output}"
+            elif language == "zh":
                 retry_prompt = (
                     original_prompt
                     + "\n\n【定点一致性修订 - 返回完整故事】\n"
@@ -2823,7 +2826,7 @@ class StoryGenerator:
         ):
             raise
         except Exception as e:
-            logger.error(f"Story validation/retry failed: {e}")
+            logger.error("Story validation/retry failed error_type=%s", type(e).__name__)
             raise StoryGenerationFailure(
                 "consistency validation service unavailable",
                 failure_code=GenerationFailureCode.VALIDATION_SERVICE_ERROR,

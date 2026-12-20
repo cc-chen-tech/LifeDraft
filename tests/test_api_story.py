@@ -12,6 +12,7 @@ pytestmark = pytest.mark.api
 from src.api.main import app
 from src.api.services.event_generation_operation import EventGenerationCoordinator
 from src.game.daily_timeline import build_daily_timeline
+from tests.story_edit_case import EDIT, ORIGINAL, UPDATED, editing, snapshots
 
 
 @pytest.fixture
@@ -62,180 +63,56 @@ def mock_session_service():
         yield mock
 
 
+@pytest.mark.usefixtures("story_edit_db")
 class TestRewriteStory:
-    """Tests for POST /api/story/{game_id}/rewrite."""
+    """Weekly compatibility contracts for POST /api/games/{game_id}/rewrite."""
 
-    def test_rewrite_story_success(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test rewriting a story segment."""
-        mock_session.game_loop.ai_generator.rewrite_story_segment.return_value = (
-            "Rewritten story content"
-        )
-        mock_session.game_loop.current_event.model_dump.return_value = {
-            "event_description": "Rewritten story content",
-            "options": [],
-        }
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_rewrite_story_success(self, client):
+        with editing(UPDATED, daily=False) as (loop, calls, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["rewritten_story"] == UPDATED
+            assert response.json()["event"]["event_description"] == UPDATED
+            assert len(calls) == 1
 
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "This is the original story. Some text here.",
-                "segment_to_replace": "Some text here",
-                "user_instruction": "Make it more exciting",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
+    def test_rewrite_story_updates_current_event_data(self, client):
+        with editing(UPDATED, daily=False, legacy=True) as (loop, _, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 200
+            saved = snapshots(loop.game_id)
+            assert len(saved) == 2
+            event = saved[-1]["current_event_data"]
+            assert event == loop.player_state.current_event_data
+            assert event["story_text"] == event["event_description"] == UPDATED
+            assert event["scene_id"] == "legacy-scene"
 
-        assert response.status_code == 200
-        data = response.json()
-        assert "rewritten_story" in data
-        assert "event" in data
+    def test_rewrite_story_no_event(self, client):
+        with editing(UPDATED, daily=False) as (loop, calls, headers):
+            loop.current_event = None
+            loop.player_state.current_event_data = None
+            url = f"/api/games/{loop.game_id}/rewrite"
+            assert client.post(url, json=EDIT, headers=headers).status_code == 409
+            assert not calls
+            preview = {"full_story": ORIGINAL, "user_instruction": "改写故事"}
+            response = client.post(url, json=preview, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["new_story"] == UPDATED
+            assert response.json()["event"] is None
+            assert len(snapshots(loop.game_id)) == 1
 
-    def test_rewrite_story_updates_current_event_data(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Non-streaming rewrite should update persisted current_event_data."""
-        mock_session.game_loop.player_state.current_event_data = {
-            "event_description": "Original story",
-            "story_text": "Original story",
-            "options": [{"text": "Continue"}],
-        }
-        mock_session.game_loop.ai_generator.rewrite_story_segment.return_value = (
-            "Rewritten story content"
-        )
-        mock_session.game_loop.current_event.model_dump.return_value = {
-            "event_description": "Rewritten story content",
-            "story_text": "Rewritten story content",
-            "options": [{"text": "Continue"}],
-        }
-        mock_session.game_loop.get_state.return_value = mock_session.game_loop.player_state
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_rewrite_story_no_session(self, client):
+        with editing() as (loop, calls, headers):
+            response = client.post(f"/api/games/{loop.game_id + 1}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 404
+            assert not calls
 
-        mock_db = MagicMock()
-        with patch("src.api.routers.gameplay.sse_helpers.get_db", return_value=mock_db):
-            response = client.post(
-                "/api/games/1/rewrite",
-                json={
-                    "full_story": "Original story",
-                    "segment_to_replace": "Original",
-                    "user_instruction": "Make it warmer",
-                    "language": "zh",
-                },
-                headers=auth_headers,
-            )
-
-        assert response.status_code == 200
-        assert (
-            mock_session.game_loop.player_state.current_event_data["event_description"]
-            == "Rewritten story content"
-        )
-        assert (
-            mock_session.game_loop.player_state.current_event_data["story_text"]
-            == "Rewritten story content"
-        )
-        mock_db.save_game_progress.assert_called_once_with(1, mock_session.game_loop.player_state)
-
-    def test_rewrite_story_no_event(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test rewriting when no current event - should still work using full_story param.
-
-        ★ 新行为：改写不再强制依赖 current_event，使用前端传来的 full_story
-        """
-        mock_session.game_loop.current_event = None
-        mock_session.game_loop.ai_generator.rewrite_story_segment.return_value = "Rewritten story"
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "Story",
-                "segment_to_replace": "Story",
-                "user_instruction": "Change it",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        # ★ 新行为：即使没有 current_event，也能成功改写
-        assert response.status_code == 200
-        assert response.json()["new_story"] == "Rewritten story"
-
-    def test_rewrite_story_no_session(self, client, auth_headers, mock_auth, mock_session_service):
-        """Test rewriting without active session."""
-        from fastapi import HTTPException
-
-        mock_session_service.get_or_restore.side_effect = HTTPException(
-            status_code=404, detail="Game not found"
-        )
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "Story",
-                "segment_to_replace": "Story",
-                "user_instruction": "Change it",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        assert response.status_code == 404
-
-    def test_rewrite_story_error(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test rewrite error handling."""
-        mock_session.game_loop.ai_generator.rewrite_story_segment.side_effect = Exception(
-            "AI error"
-        )
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "Story",
-                "segment_to_replace": "Story",
-                "user_instruction": "Change it",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        assert response.status_code == 500
-
-    def test_rewrite_story_provider_failure_preserves_original_story(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Provider failure must be visible and must not persist a fake rewrite."""
-        from src.ai.story_exceptions import StoryRewriteFailure
-
-        original_story = "原始故事"
-        mock_session.game_loop.player_state.current_event_data = {
-            "event_description": original_story,
-            "story_text": original_story,
-        }
-        mock_session.game_loop.ai_generator.rewrite_story_segment.side_effect = (
-            StoryRewriteFailure("provider unavailable")
-        )
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": original_story,
-                "segment_to_replace": original_story,
-                "user_instruction": "改写成八个自然段",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        assert response.status_code == 503
-        assert "original story was not changed" in response.json()["detail"]
-        assert mock_session.game_loop.player_state.current_event_data["story_text"] == original_story
+    def test_rewrite_story_provider_failure_preserves_original_story(self, client):
+        with editing(ORIGINAL, daily=False, legacy=True) as (loop, calls, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 503
+            assert "original story was not changed" in response.json()["detail"]
+            assert loop.player_state.current_event_data["story_text"] == ORIGINAL
+            assert len(calls) == len(snapshots(loop.game_id)) == 1
 
 
 class TestRegenerateStory:
