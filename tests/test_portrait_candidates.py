@@ -368,6 +368,110 @@ def batch_setup(temp_db_file):
     return Session, ids
 
 
+@pytest.mark.parametrize("mode", ["initial", "fresh", "legacy_retry"])
+def test_long_portrait_settings_reach_minimax_as_distinct_visual_prompts(
+    temp_db_file, monkeypatch, mode,
+):
+    """Exercise the real worker, prompt builder and final HTTP payload, including old snapshots."""
+    import json
+    from types import SimpleNamespace
+
+    from src.ai.image_client import ImageClient
+    from src.services.image_service import ImageService
+    from src.services.portrait_candidate_jobs import DIRECTIONS
+
+    monkeypatch.delenv("MINIMAX_E2E_LOCAL_IMAGE", raising=False)
+    prompts = []
+    rejected = mode != "legacy_retry"
+
+    def post(url, *, json, **kwargs):
+        prompt = json["prompt"]
+        prompts.append(prompt)
+        if rejected and DIRECTIONS[2] in prompt:
+            payload = {"base_resp": {"status_code": 1026, "status_msg": "private details"}}
+        else:
+            payload = {"data": {"image_urls": ["https://example.invalid/portrait"]}}
+        return SimpleNamespace(status_code=200, json=lambda: payload)
+
+    def service(db):
+        client = ImageClient(api_key="test", base_url="https://example.invalid/v1", model="image-01")
+        client.session.post = post
+        client.session.get = lambda *a, **kw: SimpleNamespace(status_code=200, content=b"portrait")
+        storage = SimpleNamespace(save_image=lambda **kw: (kw["entity_name"] + ".png", "local"))
+        return ImageService(db, image_client=client, storage_service=storage)
+
+    factory = sessionmaker(bind=temp_db_file[0])
+    settings = {
+        "story_origin": {"revision": 1, "starting_age": 28, "start_date": "1426-08-13",
+                         "era_description": "明朝宣德年间", "world_context": "无关故事" * 450},
+        "era": {"year": 1426, "era_description": "明朝宣德年间"},
+        "gender": {"gender": "女", "gender_description": "无关社会背景"},
+        "family": {"description": "无关家史"},
+        "appearance": {"eyes": "棕色眼睛", "clothing": "青色布衣", "hair": "长发" * 900,
+                       "notes": "无关备注"},
+    }
+    with factory() as db:
+        game = create_owned_game(db)
+        game.initial_state = {"player_name": "林见微", "character_settings": settings}
+        db.commit()
+        uid, gid = game.user_id, game.game_id
+        job = enqueue_candidate_batch(db, uid, gid, "fresh" if mode == "fresh" else "initial")
+        jid = job.job_id
+        if mode == "legacy_retry":
+            # An old job kept a JSON dump as its description. Only the missing slot may run.
+            job.request_json = {**job.request_json, "snapshot_version": 1,
+                                "description": json.dumps(settings, ensure_ascii=False)}
+            job.status = "partial_failed"
+            batch = db.query(PortraitCandidateBatch).filter_by(job_id=jid).one()
+            for i, image in enumerate(add_two_active_portraits(db, gid)):
+                slot = db.get(PortraitCandidateSlot, (batch.batch_id, i))
+                slot.status, slot.image_id = "ready", image.image_id
+            missing = db.get(PortraitCandidateSlot, (batch.batch_id, 2))
+            missing.status, missing.error_code = "failed", "image_content_rejected"
+            db.commit()
+            retry_candidate_batch(db, batch.batch_id, uid)
+
+    run_candidate_batch(jid, session_factory=factory, image_service_factory=service)
+    expected = DIRECTIONS[2:] if mode == "legacy_retry" else DIRECTIONS
+    assert len(prompts) == len(set(prompts)) == len(expected)
+    for direction in expected:
+        assert sum(direction in prompt for prompt in prompts) == 1
+    for prompt in prompts:
+        assert len(prompt) <= 1500
+        assert all(word in prompt for word in ("林见微", "明朝", "1426", "28岁", "女", "棕色眼睛", "青色布衣", "全身"))
+        assert "无关" not in prompt and "story_origin" not in prompt
+    with factory() as db:
+        state = candidate_batch_state(db, gid, uid)
+        if rejected:
+            assert state.status == "partial_failed" and state.completed_count == 2
+            assert state.slots[2].error_code == "image_content_rejected"
+            assert "private details" not in state.model_dump_json()
+        else:
+            assert state.status == "succeeded" and state.completed_count == 3
+
+
+def test_candidate_frozen_fields_support_old_workers_and_short_year_only_eras(temp_db_file, fake_provider):
+    factory = sessionmaker(bind=temp_db_file[0])
+    with factory() as db:
+        game = create_owned_game(db)
+        game.initial_state = {"player_name": "黎安", "character_settings": {
+            "era": {"year": 960}, "age": {"age": 0}, "gender": "女",
+            "appearance": {"hair_style": "黑色短发", "typical_outfit": "浅色襁褓"},
+            "relationships": {"summary": "无关往事"},
+        }}
+        db.commit()
+        job = enqueue_candidate_batch(db, game.user_id, game.game_id, "initial")
+        jid = job.job_id
+        frozen = job.request_json
+    run_candidate_batch(jid, session_factory=factory, image_service_factory=fake_provider)
+    assert len(fake_provider.calls) == 3
+    for call in fake_provider.calls:
+        assert call["era"] == "960年"
+        assert all(v in call["description"] for v in ("0岁", "女", "黑色短发", "浅色襁褓"))
+        assert "无关往事" not in call["description"]
+        assert (frozen["description"], frozen["era"]) == (call["description"], call["era"])
+
+
 @pytest.fixture
 def fake_provider():
     class Provider:
