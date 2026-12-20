@@ -224,3 +224,42 @@ def test_an_independent_physical_location_does_not_inherit_the_display(scene):
 )
 def test_rewards_can_be_passive_or_adjust_an_existing_score(scene):
     assert hits(scene)
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The screen showed a road. Outside, she took the first turn in the fog along a different mountain trail.",
+        "She studied a trail on the display. Back outside, she took the second turn in the mist along another path.",
+        "The screen showed a stairwell. In real life, she counted each turn as she climbed the stone staircase.",
+        "The app showed the road. In the real world he took the first turn in the fog on the road.",
+        "She watched the wheel turn, and the survey points were added to the map.",
+        "She let it turn after the calibration points were added.",
+        "She watched the wheel turn, and two points were added to the diagram.",
+        "She watched the wheel turn, and three reference points were added to the survey.",
+    ],
+)
+def test_an_explicit_physical_scene_and_map_points_are_ordinary(scene):
+    assert not hits(scene)
+    assert len(hits(scene + " Click End Turn.")) == 1
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The screen showed the road. He took the first turn in the fog on the road.",
+        "The screen showed the road. Outside the village he took the first turn in the fog on the same road.",
+        "The screen showed the road. Outside, he took the first turn in the fog on another path in the app.",
+        "The screen showed a stairwell. In real life, she counted each turn as she climbed the leaderboard.",
+        "The screen showed the road. Outside, he took the first turn in the fog on another trail and earned ten points.",
+        "She watched the wheel turn, which won her twenty points.",
+        "She let it turn, which cost her ten points.",
+        "The wheel began to turn, winning them three points.",
+        "She let it turn, which costs him two points.",
+        "She watched the wheel turn, and points were added to her score.",
+        "She watched the wheel turn, and 20 points were added to their total.",
+        "She let it turn, and five points were deducted from her score.",
+    ],
+)
+def test_new_locations_and_score_changes_keep_game_evidence(scene):
+    assert hits(scene)

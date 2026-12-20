@@ -1181,6 +1181,12 @@ _ASCENDING = _after(
     rf"as[ \t]+{_RESCUER}[ \t]+(?:climb|ascend|descend)(?:ed|s)?"
     rf"(?:(?P<route>[ \t]+(?:the|a|an)[ \t]+(?:[a-z-]+[ \t]+){{0,2}}{_STAIR_NOUN})|{_OBJECT_BOUNDARY})"
 )
+_REAL_WORLD = re.compile(r"^\s*in[ \t]+(?:real[ \t]+life|the[ \t]+real[ \t]+world)\b", re.I)
+_OUTSIDE = re.compile(r"^\s*(?:back[ \t]+)?(?:outside|outdoors),", re.I)
+_NEW_ROUTE = re.compile(
+    rf"\b(?:another|a[ \t]+(?:different|new|separate))[ \t]+(?:[a-z-]+[ \t]+){{0,2}}"
+    rf"(?:{_STAIR_NOUN}|road|path|trail)\b", re.I,
+)
 _VIRTUAL_SCENE = re.compile(
     rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|computer|tablet|phone|"
     r"leaderboards?|rankings?|tournaments?)\b", re.I,
@@ -1501,16 +1507,19 @@ _SCORE_AMOUNT = (
 _POINT_VALUE = rf"(?:{_SCORE_AMOUNT}[ \t]+)?(?:(?:extra|bonus|additional|victory|action|skill)[ \t]+)?points?\b"
 _REWARD = re.compile(
     r"\b(?:extra|bonus|additional|free)[ \t]+moves?\b"
-    rf"|\b(?:worth|for|costs?|won|lost|wins?|winning)[ \t]+{_POINT_VALUE}"
-    r"|\b(?:gave|giv(?:es?|ing)|(?:earn|gain|award|collect|grant|reward|credit)(?:s|ed|ing)?"
+    rf"|\b(?:worth|for)[ \t]+{_POINT_VALUE}"
+    r"|\b(?:costs?|won|lost|wins?|winning|gave|giv(?:es?|ing)|(?:earn|gain|award|collect|grant|reward|credit)(?:s|ed|ing)?"
     r"|(?:receiv|scor|los)(?:e[sd]?|ing))"
     r"(?:[ \t]+(?:me|us|them|you|him|her|the[ \t]+team|(?-i:[A-Z][a-z]+)))?"
     r"(?:[ \t]+(?:with|a[ \t]+total[ \t]+of|an?[ \t]+extra))?"
     rf"[ \t]+{_POINT_VALUE}|[+][ \t]*\d+[ \t]+points?\b"
     # The amount can be the subject ("points were awarded") or
     # the result of a change to a score, on either side of the turn.
-    r"|\bpoints?[ \t]+(?:(?:was|were|are|is)[ \t]+)?(?:awarded|granted|deducted|credited|added)\b"
-    rf"|\bpoints?[ \t]+(?:to|towards?|from|off)[ \t]+(?:the|{_POSSESSIVE})[ \t]+(?:score|total)\b"
+    # Adding survey points to a map is not an award. For "added",
+    # require an explicit scoring destination even when a count is present.
+    r"|\bpoints?[ \t]+(?:(?:was|were|are|is)[ \t]+)?(?:awarded|granted|deducted|credited)\b"
+    r"|\bpoints?[ \t]+(?:(?:(?:was|were|are|is)[ \t]+)?added[ \t]+)?"
+    rf"(?:to|towards?|from|off)[ \t]+(?:the|{_POSSESSIVE})[ \t]+(?:score|total)\b"
     rf"|\bscore[ \t]+(?:rose|fell|increased|dropped|went[ \t]+(?:up|down))[ \t]+(?:by[ \t]+)?{_POINT_VALUE}",
     re.I,
 )
@@ -1781,6 +1790,13 @@ def _physical_antecedent(
     # "A chessboard appeared on screen. They finished their game."
     # A new physical scene can reset earlier display or game evidence.
     begin = max(recent.rfind(mark, 0, anchor) for mark in ".!?") + 1
+    if direct:
+        # A stated return to real life, or a distinct route outdoors,
+        # supplies a new scene. Keep any evidence in that sentence.
+        current = max(recent.rfind(mark) for mark in ".!?") + 1
+        left = recent[current:]
+        if _REAL_WORLD.match(left) or (_OUTSIDE.match(left) and _NEW_ROUTE.search(right)):
+            begin = current
     context = recent[begin:] + " " + right
     if _VIRTUAL_SCENE.search(context):
         return False
