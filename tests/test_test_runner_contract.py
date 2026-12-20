@@ -43,7 +43,7 @@ def test_e2e_workflow_separates_pr_core_and_scheduled_full_runs():
 def test_scheduled_e2e_cannot_trigger_production_deploy():
     deploy_workflow = (PROJECT_ROOT / ".github/workflows/deploy-production.yml").read_text()
 
-    assert "github.event.workflow_run.event != 'schedule'" in deploy_workflow
+    assert "github.event.workflow_run.event == 'push'" in deploy_workflow
     assert "github.event.workflow_run.conclusion == 'success'" in deploy_workflow
 
 
