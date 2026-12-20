@@ -737,3 +737,31 @@ def test_gameplay_is_distinct_from_tool_use_and_rotation_units(expected, text):
 def test_rotation_and_music_do_not_grant_another_move(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (1, "The prize wheel gave one full turn so the winner could finally play again."),
+        (1, "The wheel gave one full turn, so that Mara could now play once more."),
+        (1, "The wheel gave one full turn so he could immediately replay."),
+        (1, "The wheel gave a complete turn so they could finally play another round."),
+        (1, "The wheel gave a full turn so the next contestant could still play."),
+        (1, "The wheel gave a full turn so they could now safely play again."),
+        (1, "The wheel gave one full turn so the winner could at last play again."),
+        (1, "The wheel gave one full turn to finally play again."),
+        (1, "The wheel gave one full turn so she could once again play."),
+        (1, "The wheel gave one full turn so that he too could finally play again."),
+        (0, "The wheel gave one full turn to the right, and the music box could finally play again."),
+        (0, "The wheel gave one full turn so the music box could finally play again."),
+        (0, "The wheel gave one full turn so that Mara could finally play the violin again."),
+        (0, "The wheel gave one full turn so the winner could finally play another tune."),
+        (0, "The wheel gave one full turn, so he could now hear the organ play again."),
+        (0, "The wheel gave one full turn to finally play a tune."),
+        (0, "The wheel gave one full turn so she could at last play another song."),
+        (0, "The wheel gave one full turn before the quartet could safely play again."),
+    ],
+)
+def test_adverbs_preserve_the_purpose_of_a_turn(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2

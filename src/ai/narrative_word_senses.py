@@ -410,9 +410,11 @@ _AWARD_RECIPIENT = _after(
 )
 # Only the purpose of the turn can imply an extra move. A music box
 # starting to play again after the wheel turns is a separate event.
+_PLAY_ADVERBS = rf"(?:[ \t]+(?:{_MODIFIER}|too|at[ \t]+last|[a-z-]+ly)){{0,2}}"
 _EXTRA_PLAY = re.compile(
     rf"^(?:[ \t]+to|,?[ \t]+so(?:[ \t]+that)?[ \t]+"
-    rf"(?:{_RESCUER}|(?-i:[A-Z][a-z]+)|{_COMPETITOR})[ \t]+{_MODAL})[ \t]+"
+    rf"(?:{_RESCUER}|(?-i:[A-Z][a-z]+)|{_COMPETITOR}){_PLAY_ADVERBS}[ \t]+{_MODAL})"
+    rf"{_PLAY_ADVERBS}[ \t]+"
     rf"(?:replay\b|play(?:{_OBJECT_BOUNDARY}|[ \t]+(?:again\b|once[ \t]+more\b"
     rf"|another(?:{_OBJECT_BOUNDARY}|[ \t]+(?:round|game|match|hand|move)\b))))",
     re.I,
