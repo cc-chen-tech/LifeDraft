@@ -963,3 +963,34 @@ def test_conversion_ends_at_the_result_not_the_next_clause(expected, text):
 def test_conversion_keeps_the_complete_of_phrase(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "She wanted to turn her notes into a record of the dance moves."),
+        (0, "She wanted to turn her notes into a record of her dance moves."),
+        (0, "He could turn the dance moves into a short film."),
+        (0, "They hoped to turn the list into a series of ballet moves."),
+        (0, "He planned to turn his sketch into a chart of their dance moves."),
+        (0, "They wanted to turn the old dance moves into something new."),
+        (0, "She tried to turn a passage into three dance moves."),
+        (0, "She decided to turn her notes into a list of the new dance moves."),
+        (0, "She wanted to turn the steps into a series of martial arts moves."),
+        (0, "She wanted to turn her notes into a record of the dance moves where they practiced."),
+        (1, "She wanted to turn her dance moves into five extra tokens."),
+        (1, "He tried to turn the dance moves into two bonus points."),
+        (1, "She wanted to turn the tokens into a list of the dance moves."),
+        (1, "She tried to turn the dance moves into a new reward."),
+        (1, "She wanted to turn her notes into a record of her dance moves for ten points."),
+        (1, "Click to turn the dance moves into a short film."),
+        (1, "He wanted to turn his notes into a record of the remaining moves."),
+        (1, "She wanted to turn her notes into a record of her extra moves."),
+        (1, "She wanted to turn the stone into a pile of her tokens."),
+        (1, "She wanted to turn the stone into a pile of the tokens."),
+        (1, "She hoped to turn the dance moves into a film. End your turn."),
+    ],
+)
+def test_dance_moves_and_game_resources_are_checked_independently(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2

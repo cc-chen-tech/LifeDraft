@@ -1658,6 +1658,7 @@ _ORDINARY_RESOURCE = re.compile(
     r"|points?[ \t]+of[ \t]+(?:light|interest|reference)"
     r"|(?:greeting|birthday|christmas|post|index|business|visiting|library)[ \t]+cards?"
     rf"|tokens?[ \t]+of[ \t]+(?:{_POSSESSIVE}[ \t]+)?(?:affection|respect|gratitude|thanks|appreciation)"
+    r"|(?:dance|ballet|martial[ \t]+arts)[ \t]+moves?"
     r"|(?:musical|orchestral|film)[ \t]+scores?)\b", re.I,
 )
 _CRAFT_MATERIAL = re.compile(r"(?:the|those|these|an?|their|his|her)(?:[ \t]+old)?[ \t]+cards?", re.I)
