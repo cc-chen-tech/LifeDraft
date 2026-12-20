@@ -1152,7 +1152,8 @@ _MOVE_AFTER_TURN = re.compile(
     re.I,
 )
 _TABLETOP_ACTION = re.compile(rf"\b{_TABLETOP_MOVE}\b", re.I)
-_ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
+_ROAD = re.compile(r"\b(?:road|path|trail)\b", re.I)
+_ROUTE = re.compile(rf"\b(?:{_STAIR_NOUN}|road|path|trail)\b", re.I)
 # Require a governing action for pronouns. "On her turn it ..." and
 # "during the next turn its ..." introduce clauses, not moving objects.
 _COUNTED_ROTATION = _after(
@@ -1497,13 +1498,21 @@ _SCORE_AMOUNT = (
     rf"(?:\d+|a|an|{_CARDINAL}|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
     rf"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]{_CARDINAL})?)"
 )
+_POINT_VALUE = rf"(?:{_SCORE_AMOUNT}[ \t]+)?(?:(?:extra|bonus|additional|victory|action|skill)[ \t]+)?points?\b"
 _REWARD = re.compile(
     r"\b(?:extra|bonus|additional|free)[ \t]+moves?\b"
-    r"|\b(?:worth|for|costs?|gave|giv(?:es?|ing)|won|lost|wins?|winning|"
-    r"(?:earn|gain|award|collect|grant)(?:s|ed|ing)?|(?:receiv|scor|los)(?:e[sd]?|ing))"
-    rf"(?:[ \t]+(?:me|us|them|you|him|her))?[ \t]+(?:{_SCORE_AMOUNT}[ \t]+)?"
-    r"(?:(?:extra|bonus|additional|victory|action|skill)[ \t]+)?points?\b"
-    r"|[+][ \t]*\d+[ \t]+points?\b", re.I,
+    rf"|\b(?:worth|for|costs?|won|lost|wins?|winning)[ \t]+{_POINT_VALUE}"
+    r"|\b(?:gave|giv(?:es?|ing)|(?:earn|gain|award|collect|grant|reward|credit)(?:s|ed|ing)?"
+    r"|(?:receiv|scor|los)(?:e[sd]?|ing))"
+    r"(?:[ \t]+(?:me|us|them|you|him|her|the[ \t]+team|(?-i:[A-Z][a-z]+)))?"
+    r"(?:[ \t]+(?:with|a[ \t]+total[ \t]+of|an?[ \t]+extra))?"
+    rf"[ \t]+{_POINT_VALUE}|[+][ \t]*\d+[ \t]+points?\b"
+    # The amount can be the subject ("points were awarded") or
+    # the result of a change to a score, on either side of the turn.
+    r"|\bpoints?[ \t]+(?:(?:was|were|are|is)[ \t]+)?(?:awarded|granted|deducted|credited|added)\b"
+    rf"|\bpoints?[ \t]+(?:to|towards?|from|off)[ \t]+(?:the|{_POSSESSIVE})[ \t]+(?:score|total)\b"
+    rf"|\bscore[ \t]+(?:rose|fell|increased|dropped|went[ \t]+(?:up|down))[ \t]+(?:by[ \t]+)?{_POINT_VALUE}",
+    re.I,
 )
 
 
@@ -1759,17 +1768,20 @@ def _physical_antecedent(
 ) -> bool:
     """Follow the latest physical cue, including the sentence that supplied it."""
     recent = text[max(0, start - (1536 if chess else 512)):start]
-    if direct:
-        anchor = len(recent)
-    else:
-        references = list((_CHESS_TABLE if chess else _STEPS).finditer(recent))
-        if not references:
-            return False
-        anchor = references[-1].start()
+    right = _sentence_sides("", after)[1]
+    cue = _CHESS_TABLE if chess else _STEPS
+    if direct and not _STEPS.search(right):
+        cue = _ROAD
+    references = list(cue.finditer(recent))
+    if not references and not direct:
+        return False
+    # Repeating the location after the action does not reset its context.
+    # A road and a stairwell, however, need not refer to the same place.
+    anchor = references[-1].start() if references else len(recent)
     # "A chessboard appeared on screen. They finished their game."
     # A new physical scene can reset earlier display or game evidence.
     begin = max(recent.rfind(mark, 0, anchor) for mark in ".!?") + 1
-    context = recent[begin:] + " " + _sentence_sides("", after)[1]
+    context = recent[begin:] + " " + right
     if _VIRTUAL_SCENE.search(context):
         return False
     if chess:
@@ -2115,7 +2127,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             prefix = _ONLY_OPTION.search(before)
         return bool(prefix and not command_at(prefix.start()))
     if word in _LEFT and (phrase := _LEFT[word].search(before)):
-        if word == "turn" and _REWARD.search(_sentence_sides(before, after)[1]):
+        if word == "turn" and any(_REWARD.search(side) for side in _sentence_sides(before, after)):
             return False
         return not command_at(phrase.start(), allow_modifiers=allow_modifiers)
     return word in _RIGHT and bool(_RIGHT[word].match(after))

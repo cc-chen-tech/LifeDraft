@@ -178,3 +178,49 @@ def test_geometry_and_paths_with_a_location_after_the_action(scene):
 )
 def test_scoring_and_control_signals_beat_locations(scene):
     assert hits(scene)
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "A stairwell appeared on screen. She took the first turn in the dark stairwell.",
+        "A mountain road appeared on screen. He took the second turn in the fog along the mountain road.",
+        "A virtual road appeared. The driver took the first turn in the mist along the road.",
+        "A staircase appeared in the app. She counted each turn as she climbed the stairs.",
+        "The screen showed the stairwell. It was dark. She took the first turn in the dark stairwell.",
+    ],
+)
+def test_repeating_an_onscreen_route_is_not_a_change_of_scene(scene):
+    assert hits(scene)
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She closed the app. Outside she climbed the stairs. She took the first turn in the dark stairwell.",
+        "The screen showed a road. Outside she counted each turn as she climbed the stairs.",
+        "The wheel began to turn. A ten-point score appeared on the screen.",
+    ],
+)
+def test_an_independent_physical_location_does_not_inherit_the_display(scene):
+    assert not hits(scene)
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She let it turn and was rewarded with 20 points.",
+        "She watched the wheel turn, adding 20 points to her score.",
+        "She watched the wheel turn, and 30 points were awarded.",
+        "Twenty points were awarded each time they turn.",
+        "She watched the wheel turn, and was awarded a total of twenty points.",
+        "Her score rose by five points as she watched the wheel turn.",
+        "She let it turn and was credited with 300 points.",
+        "She let it turn; the referee gave Mara an extra 5 points.",
+        "She let it turn, which added ten bonus points to her total.",
+        "She let it turn, losing 10 points from her score.",
+        "The wheel gave a slow turn, earning the team ten points.",
+    ],
+)
+def test_rewards_can_be_passive_or_adjust_an_existing_score(scene):
+    assert hits(scene)
