@@ -615,3 +615,86 @@ def test_migrated_weekly_edit_still_rejects_changed_durable_source(client, monke
         response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
         assert response.status_code == 409
         assert not calls and len(snapshots(loop.game_id)) == 2
+
+
+# Fixed synthetic passages from the observatory acceptance run. The provider
+# stopped normally twice but the assembled story measured 98 and 76 (limit 71).
+_CHART = "她在石阶上摊开星图。"
+_OBSERVATORY = (
+    "林岚来到海边的旧天文台。黄铜锁上多了一道新划痕。\n\n" + _CHART
+    + "\n\n风从海面吹来，钟声越过山岗。守门人正站在坡下等她。"
+)
+_EXPANDED = "她在石阶上摊开星图，俯身从脚边拾起一枚圆润的鹅卵石压住被风掀起的边角，指腹在石面上停了一瞬才松开。"
+_STILL_LONG = "她在石阶上摊开星图，拾起一枚鹅卵石压住被风掀起的边角。"
+_FITS = "她用鹅卵石压住被风掀起的星图。"
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize(
+    "language,story,segment,draft,revision,limit,measured",
+    [
+        ("zh", _OBSERVATORY, _CHART, _EXPANDED, _FITS, "最多22字", "上次选区49字"),
+        ("en", "Mara's wind-blown map lay still.\r\nShe waited.\r\nThe keeper looked on.",
+         "She waited.", "She paused to check the brass lock.", "She knelt by it.",
+         "at most 5 words", "previous replacement used 7 words"),
+    ],
+)
+def test_selected_prose_spends_only_remaining_space(
+    client, monkeypatch, daily, language, story, segment, draft, revision, limit, measured
+):
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false" if daily else "true")
+    request = dict(EDIT, full_story=story, segment_to_replace=segment, language=language)
+    replies = [f"<replacement>{text}</replacement>" for text in (draft, revision)]
+    with editing(*replies, OPTIONS_REPLY, original=story, language=language, daily=daily) as (
+        loop, calls, headers
+    ):
+        response = client.post(f"/api/games/{loop.game_id}/rewrite", json=request, headers=headers)
+        assert response.status_code == 200, response.text
+        expected = story.replace(segment, revision)
+        assert response.json()["new_story"] == expected
+        assert len(calls) == 3 and len(snapshots(loop.game_id)) == 2
+        first, retry, options = [call[0]["messages"][-1]["content"] for call in calls]
+        assert limit in first and limit in retry and measured in retry
+        assert draft in retry and retry.count(story.splitlines()[0]) == 1
+        assert expected in options and draft not in options
+
+
+def test_both_observatory_drafts_too_long_keep_the_saved_story_and_skip_options(client):
+    request = dict(EDIT, full_story=_OBSERVATORY, segment_to_replace=_CHART)
+    replies = [f"<replacement>{text}</replacement>" for text in (_EXPANDED, _STILL_LONG)]
+    with editing(*replies, original=_OBSERVATORY) as (loop, calls, headers):
+        before = snapshots(loop.game_id)
+        response = client.post(f"/api/games/{loop.game_id}/rewrite", json=request, headers=headers)
+        assert response.status_code == 503
+        assert len(calls) == 2 and snapshots(loop.game_id) == before
+        assert loop.current_event.event_description == _OBSERVATORY
+        assert "最多22字" in calls[1][0]["messages"][-1]["content"]
+
+
+def test_selected_prose_does_not_spend_on_an_impossible_overlong_legacy_chapter(client):
+    story = ("落叶铺满石阶。" * 330) + _CHART
+    request = dict(EDIT, full_story=story, segment_to_replace=_CHART)
+    with editing(f"<replacement>{_FITS}</replacement>", original=story) as (loop, calls, headers):
+        before = snapshots(loop.game_id)
+        response = client.post(f"/api/games/{loop.game_id}/rewrite", json=request, headers=headers)
+        assert response.status_code == 503
+        assert calls == [] and snapshots(loop.game_id) == before
+
+
+@pytest.mark.parametrize("route", ["rewrite", "rewrite-stream"])
+def test_short_selection_that_fits_on_first_draft_has_one_prose_request(client, route):
+    request = dict(EDIT, full_story=_OBSERVATORY, segment_to_replace=_CHART)
+    exact = "她弯腰拾起一枚小鹅卵石，压住风里翻卷的星图。"
+    assert len(exact) == 22
+    expected = _OBSERVATORY.replace(_CHART, exact)
+    with editing(f"<replacement>{exact}</replacement>", OPTIONS_REPLY, original=_OBSERVATORY) as (
+        loop, calls, headers
+    ):
+        url = f"/api/games/{loop.game_id}/{route}"
+        for _ in range(2):
+            response = client.post(url, json=request, headers=headers)
+            assert response.status_code == 200
+            assert loop.current_event.event_description == expected
+        assert len(calls) == 2
+        assert "最多22字" in calls[0][0]["messages"][-1]["content"]
+        assert len(snapshots(loop.game_id)) == 2

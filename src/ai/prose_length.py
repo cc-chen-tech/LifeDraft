@@ -48,6 +48,40 @@ def draft_correction(story: str, budget: NarrativeBudget) -> str:
     )
 
 
+def replacement_length_hint(
+    bounds: tuple[str, str], passage: str, budget: NarrativeBudget, *, retry: bool = False
+) -> str:
+    """Give the model the space it actually controls. The assembled text remains authoritative."""
+    remaining = budget.length.target_max - sum(
+        measure_narrative_length(edge, budget.language) for edge in bounds
+    )
+    length = measure_narrative_length(passage, budget.language)
+    # Leave room for counting error without encouraging a tiny selection to grow
+    # to fill a chapter's entire margin.
+    aim = max(1, min(remaining * 3 // 4, length + length // 2))
+    if budget.language == "zh":
+        if remaining < 1:
+            # Whitespace-only edits are invalid, so no possible replacement can fit.
+            raise StoryTooLongError("story_too_long: no space for a replacement")
+        if retry:
+            return f"上次选区{length}字，过长。替换文字最多{remaining}字，请只保留用户要求的关键细节。"
+        return f"替换文字建议{aim}字左右，最多{remaining}字，含标点，空白和标签不计。"
+    # Selections may split an English word or include punctuation only. Avoid
+    # deciding feasibility from the counts of disconnected pieces.
+    if remaining <= 0:
+        return f"Do not add words. The assembled text must fit in {budget.length.target_max} words."
+
+    def words(count: int) -> str:
+        return f"{count} word" if count == 1 else f"{count} words"
+
+    if retry:
+        return f"The previous replacement used {words(length)}. Condense it to at most {words(remaining)}."
+    return (
+        f"Aim for {words(aim)} in the replacement. Use at most {words(remaining)}, "
+        "excluding the tags."
+    )
+
+
 def _revision_instructions(
     story: str, correction: str, preview: str, budget: NarrativeBudget, edit_index: int, *, last_edit: bool
 ) -> str:
@@ -118,6 +152,7 @@ def generate_bounded_prose(
     *,
     status_callback: Optional[Callable[[str], None]] = None,
     opening_preview: Optional[Callable[[], str]] = None,
+    selection: Optional[tuple[str, str]] = None,
 ) -> str:
     """Keep edits, provider retries and continuations on the original tracker."""
     budget = tracker.budget
@@ -147,10 +182,20 @@ def generate_bounded_prose(
             break
         if status_callback:
             status_callback("retry")
-        edit = _revision_instructions(
-            story, correction, preview, budget, edit_index,
-            last_edit=tracker.prose_calls + 1 == budget.prose_call_limit,
-        )
+        if selection is not None:
+            prefix, suffix = selection
+            passage = story[len(prefix):len(story) - len(suffix)]
+            hint = replacement_length_hint(selection, passage, budget, retry=True)
+            edit = (
+                f"\n\n【上次替换文字】\n{passage}\n{correction}{hint}仅返回 <replacement>精简后的选区</replacement>。"
+                if budget.language == "zh" else
+                f"\n\n[Previous replacement]\n{passage}\n{correction} {hint} Return only <replacement>shorter passage</replacement>."
+            )
+        else:
+            edit = _revision_instructions(
+                story, correction, preview, budget, edit_index,
+                last_edit=tracker.prose_calls + 1 == budget.prose_call_limit,
+            )
         revised = generate(prompt + edit)
         # After a copied first edit the next opening prompt changes strategy.
         # Stop if that still yields the same invalid text.
