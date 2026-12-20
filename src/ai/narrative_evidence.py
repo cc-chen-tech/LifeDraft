@@ -9,6 +9,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from src.ai.text_quality import STATE_RECORD
+
 SIGNAL_WORDS_ZH = [
     "游戏",
     "模拟",
@@ -167,13 +169,27 @@ _CHINESE_CONTROL = re.compile(
     r"|(精力值|情绪值|经验值|技能点|属性值)\s*[:：+\-]\s*\d+"
 )
 _CHINESE_LABEL = re.compile(r'(?:点击|按下|点按|选择)[“「『"【]([^”」』"】。\n]{1,40})[”」』"】]')
+_MODEL_IDENTITY = r"作为(?:一[个名])?\s*(?:AI|人工智能)(?:\s*(?:语言模型|助手|模型))?\s*[，,]\s*"
 _AUTHOR_INTRUSION = re.compile(
-    r"作为(?:一个)?(?:AI|人工智能)[，,]|根据(?:你的|用户|玩家)(?:要求|指令|设定)[，,]我将"
+    rf"{_MODEL_IDENTITY}(?=我|以下|下面|接下来|这是|根据|无法|不能)"
+    r"|根据(?:你的|用户|玩家)(?:要求|指令|设定)[，,]我将"
     r"|在(?:这个|我们的)(?:游戏|模拟|系统)中[，,]你"
     r"|(?:我|让我)(?:来)?(?:为你|给你)生成(?:一个|这篇|这段)?(?:故事|剧情|小说)"
     r"|接下来我(?:会|将)(?:为你|给你)(?:写|生成|创作)"
     r"|\bas an? AI(?: language model)?[,，]", re.I,
 )
+
+
+# Only a complete, standalone introduction at the start may be dropped.
+# Other self-references need a sentence edit and another check.
+_MODEL_HEADER = re.compile(
+    rf"^\s*{_MODEL_IDENTITY}(?:以下|下面)是(?:根据你的(?:要求|设定)生成的)?(?:故事|续篇|正文)[。:：]\s*",
+    re.I,
+)
+
+
+def strip_delivery_artifacts(story: str) -> str:
+    return _MODEL_HEADER.sub("", STATE_RECORD.sub("", story))
 
 
 _TERMS_EN = re.compile(r"\b(" + "|".join(SIGNAL_WORDS_EN) + r")\b", re.I)
@@ -194,6 +210,7 @@ class MetaEvidence:
 def meta_evidence(text: str) -> MetaEvidence:
     """Every suspected word has a position and a separate disposition."""
     controls = {m.span(m.lastindex) for m in _CHINESE_CONTROL.finditer(text) if m.lastindex}
+    controls.update(m.span() for m in STATE_RECORD.finditer(text))
     controls.update(m.span(1) for m in _NAVIGATION.finditer(text))
     controls.update(m.span(m.lastindex) for m in _WIDGET_ACTION.finditer(text) if m.lastindex)
     for label in _CHINESE_LABEL.finditer(text):

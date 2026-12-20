@@ -7,13 +7,29 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from src.ai.budgets import GenerationCallTracker, length_correction
 from src.ai.local_prose_repair import local_repair
-from src.ai.story_validation import DeliveryAction, findings_from_legacy
+from src.ai.narrative_evidence import strip_delivery_artifacts
+from src.ai.story_validation import DeliveryAction, FindingSeverity, ValidationFinding, findings_from_legacy
+from src.ai.text_quality import INTERNAL_STATE_PATTERNS, normalize_generated_story
 from src.ai.truncation_recovery import AIResponseTruncatedError
 from src.observability.diagnostics import emit_diagnostic
 from src.observability.story_delivery import note_action, note_draft
 
 if TYPE_CHECKING:
     from src.ai.quick_validator import QuickValidationResult
+
+
+def normalize_provider_draft(text: str, *, language: str) -> str:
+    """Preserve the source of a state-record deletion before draft registration.
+
+    Callers register the normalized candidate as usual. Formatting punctuation
+    and paragraphs is not a local edit. A replacement fragment is not a draft.
+    """
+    normalized = normalize_generated_story(text, language=language)
+    if text != normalized and any(pattern.search(text) for pattern in INTERNAL_STATE_PATTERNS):
+        note_draft(text)
+        note_action("rejected")
+        note_action("local_edit")
+    return normalized
 
 
 def check_round_draft(
@@ -46,7 +62,7 @@ def check_round_draft(
     return result
 
 
-def respects_daily_facts(story: str, player_state: Any) -> bool:
+def daily_fact_conflicts(story: str, player_state: Any) -> list[ValidationFinding]:
     """Apply the same authoritative ledger to edited prose, without a model call."""
     from src.game.world_constraint_freshness import build_validation_world_model
 
@@ -62,7 +78,15 @@ def respects_daily_facts(story: str, player_state: Any) -> bool:
         note_action("rejected")
         emit_diagnostic("story_validation", phase="continuity", outcome="rejected",
                         finding_codes=[issue.code for issue in result.issues])
-    return bool(result.passed)
+    return [
+        ValidationFinding(code=issue.code, severity=FindingSeverity.HARD, confidence=1.0,
+                          source="continuity_ledger", message=issue.message)
+        for issue in result.issues
+    ]
+
+
+def respects_daily_facts(story: str, player_state: Any) -> bool:
+    return not daily_fact_conflicts(story, player_state)
 
 
 def review_prose(
@@ -78,6 +102,12 @@ def review_prose(
     The caller owns the call allowance, deadline and all subsequent checks.
     A failed edit must not become the input to the original recovery path.
     """
+    cleaned = strip_delivery_artifacts(story)
+    if cleaned != story and cleaned.startswith(protected_prefix):
+        note_action("rejected")
+        note_action("local_edit")
+        story = cleaned
+        note_draft(story)
     result = check(story)
     if result.warnings:
         note_action("advisory")

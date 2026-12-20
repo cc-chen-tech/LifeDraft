@@ -55,7 +55,7 @@ from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 from src.ai.prose_length import draft_correction
-from src.ai.story_delivery import check_round_draft, editor_instructions, review_prose
+from src.ai.story_delivery import check_round_draft, editor_instructions, normalize_provider_draft, review_prose
 from src.observability.story_delivery import note_action, note_draft, observe_story_delivery
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import (
@@ -323,6 +323,7 @@ class StoryGenerator:
         language: str,
         generation_tracker: Optional[GenerationCallTracker] = None,
         retry_action: Optional[str] = None,
+        fragment: bool = False,
         **call_kwargs: Any,
     ) -> str:
         """Generate required round prose in non-thinking mode and reject blanks."""
@@ -336,10 +337,10 @@ class StoryGenerator:
             generation_tracker=generation_tracker,
             **call_kwargs,
         )
-        story_text = normalize_generated_story(
-            provider_story or "",
-            language=language,
-        )
+        if fragment:
+            story_text = normalize_generated_story(provider_story or "", language=language)
+        else:
+            story_text = normalize_provider_draft(provider_story or "", language=language)
         if not has_prose(story_text):
             raise _EmptyStoryProviderOutput("Story provider returned empty text")
         return story_text
@@ -669,7 +670,7 @@ class StoryGenerator:
                     generation_tracker=generation_tracker,
                 )
 
-                story_text = normalize_generated_story(story_text, language=language)
+                story_text = normalize_provider_draft(story_text, language=language)
                 note_draft(story_text)
                 if narrative_budget is not None:
                     correction = draft_correction(story_text, narrative_budget)
@@ -693,7 +694,7 @@ class StoryGenerator:
 
                 def edit(request: str) -> str:
                     return self._call_required_round_story(
-                        language=language, generation_tracker=generation_tracker,
+                        fragment=True, language=language, generation_tracker=generation_tracker,
                         system_prompt=editor_instructions(language, character_settings),
                         user_prompt=request, temperature=0.3, max_tokens=512,
                         request_timeout=self._story_request_timeout_seconds(narrative_budget, generation_tracker),
@@ -1138,7 +1139,7 @@ class StoryGenerator:
                 emit_diagnostic("story_candidate", phase="provider", outcome="started",
                                 attempt=provider_requests_used, max_attempts=max_story_requests)
                 try:
-                    candidate = self._call_required_round_story(**kwargs)
+                    candidate = self._call_required_round_story(fragment=purpose == "fragment", **kwargs)
                 except Exception as exc:
                     emit_diagnostic("story_candidate", phase="provider", outcome="failed", error=exc,
                                     attempt=provider_requests_used, max_attempts=max_story_requests)

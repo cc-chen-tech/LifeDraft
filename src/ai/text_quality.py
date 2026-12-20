@@ -56,11 +56,23 @@ def normalize_chinese_punctuation(text: Optional[str]) -> Optional[str]:
 
 # Only strip verifiable state records. Substrings such as "供暖系统："
 # or a sentence discussing rules are ordinary prose, including in brackets.
-_STAT = r"(?:energy|mood|knowledge|wealth|精力值?|情绪值?|知识值?|财富值?)\s*[:：]?\s*[+-]\s*\d+"
+_STAT_NAME = r"(?:energy|mood|knowledge|wealth|精力值?|情绪值?|知识值?|财富值?)(?:\s*[:：])?\s*"
+_STAT = rf"{_STAT_NAME}[+-]\s*\d+"
+_VALUE = rf"{_STAT_NAME}(?:[+-]\s*)?\d+"
+_VALUES = rf"{_VALUE}(?:\s*[,，、;；]\s*{_VALUE})*"
+_LABEL = r"(?:状态栏?|系统|数值|判定)"
+# Absolute numbers require an explicit label and a complete record, never
+# just a word next to a number (e.g. a sign reading "Energy 80").
+STATE_RECORD = re.compile(
+    rf"【{_LABEL}[:：]\s*{_VALUES}\s*】"
+    rf"|(?:【{_LABEL}】|(?:^|(?<=[。！？\n]))(?:系统判定|状态栏?|系统|数值|判定)[:：])"
+    rf"\s*{_VALUES}(?=[ \t]*(?:[。！？\r\n]|$))",
+    re.I,
+)
 INTERNAL_STATE_PATTERNS = [
-    re.compile(rf"【(?:状态|系统|数值|判定|状态栏)[:：]\s*{_STAT}(?:\s*[,，、;；]\s*{_STAT})*】", re.I),
+    STATE_RECORD,
     re.compile(
-        rf"(?:【(?:状态|系统|数值|判定|状态栏)】\s*|(?:系统判定|状态栏|系统|数值|判定)[:：]\s*)?"
+        rf"(?:【{_LABEL}】\s*|(?:系统判定|状态栏|系统|数值|判定)[:：]\s*)?"
         rf"(?<![a-zA-Z]){_STAT}(?:\s*[,，、;；]\s*{_STAT})*",
         re.I,
     ),

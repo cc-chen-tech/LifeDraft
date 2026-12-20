@@ -17,7 +17,7 @@ from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
 from src.ai.quick_validator import QuickValidationResult
 from src.ai.story_exceptions import StoryContinuationFailure
-from src.ai.story_delivery import editor_instructions, review_prose
+from src.ai.story_delivery import editor_instructions, normalize_provider_draft, review_prose
 from src.observability.story_delivery import note_action, note_draft, observe_story_delivery
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
@@ -63,7 +63,7 @@ class StoryService:
                 request_timeout=tracker.cap_timeout(STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS),
                 generation_tracker=tracker,
             )
-            return normalize_generated_story(text, language=self.language)
+            return normalize_provider_draft(text, language=self.language)
 
         return generate_bounded_prose(
             prompt, tracker, generate, status_callback=status_callback

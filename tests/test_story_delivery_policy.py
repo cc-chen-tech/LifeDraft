@@ -339,6 +339,9 @@ def test_bad_options_are_repaired_without_regenerating_corrected_story(scheduled
     "她反复摸索那件木模型：上面还有父亲的刀痕。",
     "她在墙上写下【水循环系统】几个字。",
     "他记下这段判定：此事与他无关。",
+    "她写下【状态：精力充沛】，随后收起了本子。",
+    "能源计划名为 Energy 80，父亲曾参与其中。",
+    "她作为一个AI助手，负责替客人登记来意。",
 ])
 def test_normalization_cannot_silently_remove_prose(text, caplog):
     from src.game.story_service import StoryService
@@ -542,3 +545,141 @@ def test_unusable_local_model_reply_keeps_original_error_for_bounded_recovery(is
         check=lambda draft: quick_validate_story(draft, language="zh", character_settings=MING),
     )
     assert story == text and not result.passed and result.hard_findings[0].code == "ERA_MISMATCH"
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_scheduled_facts_checked_before_delivery_and_choice_repair(edited, caplog, monkeypatch):
+    from src.ai.option_generator import OptionGenerator
+    from src.game.round.event_generator import RoundEventGenerator
+
+    caplog.set_level("INFO", logger="diagnostic")
+    state = _ming_state()
+    snapshot = state.model_dump()
+    mistake = "于谦今年三十五岁。"
+    original = "于谦登上城楼。" + ("他拿出手机查看地图。" if edited else mistake) + "城外响起马蹄声。"
+    good = "于谦登上城楼。他展开一张旧舆图。城外响起马蹄声。"
+
+    def event(text):
+        return json.dumps({"event_description": text, "options": _ming_options()}), "stop"
+
+    prepared = []
+    complete = OptionGenerator.complete_new_event_options
+
+    def observe(*args, **kwargs):
+        prepared.append(kwargs["story_description"])
+        return complete(*args, **kwargs)
+
+    monkeypatch.setattr(OptionGenerator, "complete_new_event_options", staticmethod(observe))
+    replies = [event(original), event(good)]
+    if edited:
+        replies.insert(1, (mistake, "stop"))
+    published = []
+    with provider(*replies) as (gen, calls, _):
+        engine = RoundEventGenerator(lambda: state, gen, lambda: "zh", None, None, None)
+        received = engine._generate_scheduled_event(
+            [{"description": "登楼", "parties": ["于谦"]}], state, stream_callback=published.append,
+        )
+    assert prepared == published == [good] and received.event_description == good
+    assert len(calls) == len(replies) and state.model_dump() == snapshot
+    prompt = calls[-1][0]["messages"][-1]["content"]
+    assert mistake in prompt and "25" in prompt
+    record = _delivery(caplog)
+    assert record["rejected_drafts"] == ([1, 2] if edited else [1])
+    assert record["full_rewrites"] == 1 and record["local_edits"] == int(edited)
+
+
+@pytest.mark.parametrize("block", [
+    "【状态：精力80，情绪60，知识20】",
+    "【状态栏：精力值 80，情绪值 +5，财富值：30】",
+    "【状态】energy 80, mood 60, knowledge 20",
+])
+def test_explicit_state_records_are_removed_before_streaming_without_a_model_call(block, caplog):
+    from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
+    from src.game.story_service import StoryService
+
+    text = "船在风中摇晃。她撑开了伞。"
+    raw = text + block
+    caplog.set_level("INFO", logger="diagnostic")
+    assert "internal_state_leak" in validate_narrative_quality(raw)
+    assert normalize_generated_story(raw) == text
+    chunks = []
+    with provider((raw, "stop")) as (gen, calls, _):
+        result = StoryService(gen, language="zh").generate_story_continuation(
+            "等船靠岸。", "走上甲板。", {}, {}, stream_callback=chunks.append,
+        )
+    assert result == text and chunks == [text] and len(calls) == 1
+    record = _delivery(caplog)
+    assert record["rejected_drafts"] == [1] and record["drafts"] == 2
+    assert not record["first_draft_direct"] and record["local_edits"] == 1
+
+
+@pytest.mark.parametrize("intro", [
+    "作为一个AI语言模型，以下是根据你的设定生成的故事。",
+    "作为一名人工智能助手，我不能访问你的记录。",
+    "作为 AI 模型，下面是续篇。",
+])
+def test_model_self_identification_is_located_for_local_repair(intro):
+    text = intro + "于谦收起舆图，走下城楼。"
+    quick = quick_validate_story(text, language="zh")
+    assert not quick.passed and not validate_no_meta_narration(text, {})[0]
+    assert "no_meta_narration" in {f.code for f in quick.hard_findings}
+    assert quick.repair_spans and all(0 <= a < b <= len(intro) for a, b, _ in quick.repair_spans)
+
+
+@pytest.mark.parametrize("artifact", [
+    "【状态：精力80，情绪60，知识20】",
+    "作为一个AI语言模型，以下是根据你的设定生成的故事。",
+])
+def test_standalone_headers_never_enter_an_opening_preview(artifact, caplog):
+    from src.game.character_creation import CharacterCreator
+
+    caplog.set_level("INFO", logger="diagnostic")
+    story = "船在风中摇晃。她撑开了伞。"
+    chunks = []
+    with provider((artifact + story, "stop")) as (gen, calls, _):
+        result = CharacterCreator(gen, language="zh").generate_opening_story(
+            {}, "小雨", "游历山川", stream_callback=chunks.append,
+        )
+    assert "".join(chunks) == result == story and len(calls) == 1
+    assert _delivery(caplog)["local_edits"] == 1
+
+
+def test_scheduled_facts_survive_exhaustion_of_fast_budget(caplog):
+    from src.ai.story_exceptions import StoryGenerationFailure
+    from src.game.round.event_generator import RoundEventGenerator
+
+    caplog.set_level("INFO", logger="diagnostic")
+    state = _ming_state()
+    initial = json.dumps({"event_description": "于谦登上城楼。他拿出手机查看地图。", "options": _ming_options()})
+    chunks = []
+    with provider((initial, "stop"), ("于谦今年三十五岁。", "stop")) as (gen, calls, _):
+        gen.quality_level = "fast"
+        engine = RoundEventGenerator(lambda: state, gen, lambda: "zh", None, None, None)
+        with pytest.raises(StoryGenerationFailure) as exc:
+            engine._generate_scheduled_event(
+                [{"description": "登楼", "parties": ["于谦"]}], state, stream_callback=chunks.append,
+            )
+    assert len(calls) == 2 and not chunks
+    assert [item.code for item in exc.value.findings] == ["age_mismatch"]
+    assert _delivery(caplog)["full_rewrites"] == 0
+
+
+def test_daily_round_preserves_the_story_when_only_headers_are_extra(caplog, monkeypatch):
+    caplog.set_level("INFO", logger="diagnostic")
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
+    story = "于谦登上城楼。" + "城外又传来一阵马蹄声。" * 80 + "他站住了。"
+    raw = "作为一个AI语言模型，以下是根据你的设定生成的故事。\n" + story + "【状态：精力80，情绪60，知识20】"
+    state = _ming_state()
+    chunks = []
+    review = '{"issues":[],"should_retry":false}'
+    with provider((raw, "stop"), (review, "stop"), (json.dumps({"options": _ming_options()}), "stop")) as (gen, requests, _):
+        gen.story_gen = StoryGenerator(gen.ai_client, "expert")
+        event = gen.generate_round_event(
+            player_state=state.model_dump(), character_settings=state.character_settings,
+            language="zh", stream_callback=chunks.append, round_number=0, round_context="",
+        )
+    assert chunks == [event.event_description] == [story] and len(requests) == 3
+    assert story in requests[-1][0]["messages"][-1]["content"]
+    record = _delivery(caplog)
+    assert not record["first_draft_direct"] and not record["full_rewrites"]
+    assert record["model_calls"] == 3 and record["semantic_reviews"] == 1 and not record["used_fallback"]

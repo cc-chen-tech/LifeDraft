@@ -42,7 +42,9 @@ from src.ai.models import EventOption, GameEvent
 from src.ai.option_generator import OptionGenerator
 from src.ai.prose_length import draft_correction, generate_bounded_prose
 from src.ai.quick_validator import QuickValidationResult, QuickValidator
-from src.ai.story_delivery import check_round_draft, editor_instructions, respects_daily_facts, review_prose
+from src.ai.story_delivery import (
+    check_round_draft, daily_fact_conflicts, editor_instructions, respects_daily_facts, review_prose,
+)
 from src.ai.story_exceptions import StoryGenerationFailure
 from src.observability.story_delivery import note_action, note_draft, observe_story_delivery
 from src.ai.story_validation import ValidationFinding
@@ -1211,6 +1213,10 @@ class RoundEventGenerator:
 
             over_limit = False
             for attempt in range(max_attempts):
+                # A local edit consumes a prose call too. Preserve the specific
+                # failure if that edit used the last available call.
+                if generation_tracker and generation_tracker.prose_calls >= max_attempts:
+                    break
                 attempts_used = attempt + 1
                 prompt_for_attempt = prompt
                 if attempt > 0 and last_validation_error:
@@ -1302,6 +1308,16 @@ class RoundEventGenerator:
                                 quick_result.issues,
                             )
                             continue
+
+                        # Recheck the complete draft, including replacement sentences,
+                        # before committing choices or streaming anything to the reader.
+                        if daily_mode:
+                            conflicts = daily_fact_conflicts(event_desc, player_state)
+                            if conflicts:
+                                last_validation_error = "; ".join(c.message for c in conflicts)
+                                last_rejected_story = event_desc
+                                last_validation_findings = conflicts
+                                continue
 
                         options = OptionGenerator.complete_new_event_options(
                             options,
