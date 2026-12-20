@@ -344,3 +344,21 @@ def test_scores_displays_and_bare_labels_still_require_a_rewrite(text):
 )
 def test_restoring_motion_checks_the_source_and_keeps_explicit_objects(text, expected):
     assert len(hits(text)) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He rolled the dice. The wheel could be made to turn clockwise.",
+        "He moved a pawn. The wheel could be made to turn the key.",
+        "She rolled the dice. The wheel could be made to turn off the lights.",
+        "With each turn of the tide, the boats rose.",
+        "With each turn of events, she grew more nervous.",
+        "With every turn of the tide, the harbor filled.",
+        "He sat by the stairs. With every turn of events, she frowned.",
+        "The trail narrowed with every turn of the path.",
+    ],
+)
+def test_explicit_complements_take_precedence_over_inferred_motion(text):
+    assert not hits(text)
+    assert len(hits(text + " Press Save. End your turn.")) == 2

@@ -2051,13 +2051,6 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not command_at(twist.start()) and _physical_context(before, after)
         if motion := _ROUNDING_BEND.search(before):
             return not command_at(motion.start()) and not _game_action_in_sentence(before, after)
-        # An explicit direction or object can establish the verb on its
-        # own. Only infer a bare rotation from a physical antecedent.
-        if (
-            not cost and (movement := _RESTORE_MOTION.search(before))
-            and _physical_antecedent(text, start, after, cue=_ROTATING_MACHINE)
-        ):
-            return not command_at(movement.start()) and _physical_context(before, after, follows_move=True)
         if subject := _DESIGNED_TO_TURN.search(before):
             return not command_at(subject.start()) and not _game_action_in_sentence(before, after)
         # Only infer a switching action after establishing whether an
@@ -2130,8 +2123,6 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                     and not _PLAY_OR_DISPLAY.search(_RELATIVE_ROTATION.sub("", reason[0]))
                     and not _GAME_ACTION.search(following) and not _TABLETOP_ACTION.search(following)
                 )
-        if not route and not cost and (sequence := _SUCCESSIVE_BENDS.search(before)):
-            return not command_at(sequence.start()) and _physical_antecedent(text, start, after)
         if not cost and (climb := _ASCENDING.match(after)) and (count := _COUNT_BENDS.search(before)):
             return not command_at(count.start()) and _physical_antecedent(
                 text, start, after, direct=bool(climb["route"])
@@ -2193,4 +2184,16 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if word == "turn" and any(_REWARD.search(side) for side in _sentence_sides(before, after)):
             return False
         return not command_at(phrase.start(), allow_modifiers=allow_modifiers)
-    return word in _RIGHT and bool(_RIGHT[word].match(after))
+    if word in _RIGHT and _RIGHT[word].match(after):
+        return True
+    # Inference is a last resort. A direction, object or idiom can
+    # establish the sense without a staircase or a physical mechanism.
+    if word == "turn" and not _SPENT_TURN.search(before):
+        if movement := _RESTORE_MOTION.search(before):
+            return (
+                not command_at(movement.start()) and _physical_context(before, after, follows_move=True)
+                and _physical_antecedent(text, start, after, cue=_ROTATING_MACHINE)
+            )
+        if sequence := _SUCCESSIVE_BENDS.search(before):
+            return not command_at(sequence.start()) and _physical_antecedent(text, start, after)
+    return False
