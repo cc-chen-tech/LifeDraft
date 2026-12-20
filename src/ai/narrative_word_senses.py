@@ -208,6 +208,24 @@ _BUBBLE_DESCRIPTION = re.compile(
     rf"|[ \t]+(?:is|was)[ \t]+a[ \t]+{_LEVEL_MATERIAL}[ \t]+[a-z-]+[ \t]+with[ \t]+a)"
     r"[ \t]+bubble[ \t]+(?:in|resting|floating|sitting|drifting|sliding)\b", re.I,
 )
+# The bubble can be the subject of the next clause ("The level's
+# bubble drifted") or a separate observation immediately after a look.
+_BUBBLE_MOTION = r"bubble[ \t]+(?:drift(?:s|ed)?|mov(?:es?|ed)|settle[sd]?|held|wobble[sd]?|slid|trembled)"
+_TOOL_BUBBLE = re.compile(rf"^['’]s[ \t]+{_BUBBLE_MOTION}\b", re.I)
+_INSPECT_TOOL = _before(
+    rf"(?:(?:look(?:s|ed|ing)?|glanc(?:e[sd]?|ing))[ \t]+at|check(?:s|ed|ing)?)[ \t]+{_TOOL_OWNER}"
+)
+_NEXT_BUBBLE = re.compile(
+    rf"^(?:[ \t]+(?:again|one[ \t]+more[ \t]+time))?[.][ \t]+(?:The|Its)[ \t]+{_BUBBLE_MOTION}\b", re.I,
+)
+_LEFT_TOOL = _before(rf"(?:left|kept|leaves?|keeps?)[ \t]+{_TOOL_OWNER}")
+_STORAGE_LOCATION = _after(r"in[ \t]+(?:the|a|his|her)[ \t]+(?:shed|workshop|tool[ -]?(?:box|bag|chest))")
+_OWNERSHIP_REPLY = re.compile(r"""^[.?!]["'”’]?\s+["'“‘]?the[ \t]+$""", re.I)
+_TOOL_ORIGIN = _after(
+    rf"(?:was|is)[ \t]+{_POSSESSIVE}[ \t]+(?:father|mother|grandfather|grandmother)['’]s{_OBJECT_BOUNDARY}"
+)
+_BRING_TOOL = _before(rf"(?:brought|brings?)[ \t]+{_TOOL_OWNER}")
+_TOOL_PURPOSE = _after(r"to[ \t]+prove[ \t]+it|because")
 _LEVEL_LABEL = _before(r"(?:new|previous|next|current|last|bonus|starting|difficulty)")
 # A progression verb must govern the instrument phrase directly. In
 # "reached for her spirit level", the preposition prevents that reading.
@@ -250,7 +268,7 @@ _HANDLED = re.compile(
     rf"^{_OBJECT_BOUNDARY}|^[ \t]+(?:and|before|after|while|as|until|towards?|back|gently|carefully)\b", re.I,
 )
 _READING = _after(
-    rf"(?:tells?|told)[ \t]+(?:me|us|him|her|them|you){_OBJECT_BOUNDARY}"
+    rf"(?:says?|said)[ \t]+otherwise{_OBJECT_BOUNDARY}|(?:tells?|told)[ \t]+(?:me|us|him|her|them|you){_OBJECT_BOUNDARY}"
     r"|(?:show(?:s|ed|ing)?|indicat(?:es?|ed|ing)|reads?)[ \t]+(?:a[ \t]+(?:slight[ \t]+)?(?:tilt|slope)|zero)"
 )
 # Recognize the physical subject together with its predicate, so that
@@ -285,9 +303,41 @@ _TURN_EXPRESSION = _before(
 )
 _TURN_IDIOM = _after(r"of[ \t]+phrase|in[ \t]+the[ \t]+weather")
 _ROTATION_QUESTION = _before(rf"(?:{_MODAL}|do|does|did)[ \t]+(?:it|{_MECHANISM})(?:[ \t]+{_MODIFIER}){{0,2}}")
-_ROTATION_PREDICATE = _after(r"again|over|freely|slowly|smoothly")
-_ROTATION_ANSWER = re.compile(
-    rf"""^[ \t]+what\?["”’']\s+["“‘']{_MECHANISM}\b""", re.I
+_ROTATION_PREDICATE = _after(r"again|over|freely|slowly|smoothly|at[ \t]+all(?=[ \t]*\?)")
+_DRIVEN_PART = _before(
+    rf"(?:mak(?:e[sd]?|ing)|made|lets?|letting)[ \t]+(?:it|them|{_MECHANISM}|the[ \t]+mechanism)"
+)
+# The object changes colour. A player marker or a change to the board
+# on someone's turn does not supply the same subject and verb.
+_LIT_OBJECT = _before(
+    r"(?:mak(?:e[sd]?|ing)|made|saw|watched)[ \t]+the[ \t]+(?:sky|clouds?|dust|water|leaves|sea|snow)"
+    r"(?:[ \t]+(?:between|around|above|below)[ \t]+(?:them|us|him|her))?"
+)
+_CHANGE_OF_COLOUR = _after(
+    r"(?:(?:slow|bright|pale|dark|soft)[ \t]+(?:and[ \t]+)?)?"
+    r"(?:gold(?:en)?|silver|red|green|blue|pink|orange|yellow|white|black|grey|gray|brown|purple)"
+)
+# In these phrases the mechanism or the route is grammatical evidence
+# for this occurrence. The presence of a key elsewhere would not suffice.
+_MECHANICAL_TWIST = _before(
+    rf"(?:{_MECHANISM}|the[ \t]+mechanism)[ \t]+(?:gave|gives?|answered[ \t]+with)"
+    r"[ \t]+(?:a|one)[ \t]+(?:slow|quick|sharp|slight|stiff|grinding|jerky)(?:[ \t]+grinding)?"
+)
+_LOCK_OPENED = _before(
+    rf"(?:the|a)[ \t]+(?:door|lock|latch|bolt|key)[ \t]+(?:gave|yielded|clicked|released)"
+    rf"[ \t]+on[ \t]+the[ \t]+{_ORDINAL_NUMBER}"
+)
+_DESTINATION = _after(
+    r"(?:open(?:s|ed)?[ \t]+(?:on(?:to)?|into)|(?:led|leads?)[ \t]+to)[ \t]+(?:a|the|an)"
+    r"[ \t]+(?:(?:narrow|wide|long|upper|lower|small)[ \t]+)?"
+    r"(?:gallery|landing|corridor|hallway|passage|balcony|courtyard|alley|road|path)"
+)
+# Tipping over one's king links the concession to a specific chess
+# match. A nearby chessboard alone cannot explain "End the game".
+_CHESS_RESIGNATION = _before(
+    rf"(?:tipp(?:ed|ing)|knock(?:ed|ing)?)[ \t]+(?:over[ \t]+(?:the|{_POSSESSIVE})[ \t]+king"
+    rf"|(?:the|{_POSSESSIVE})[ \t]+king[ \t]+over)(?:[ \t]+with[ \t]+(?:one|a)[ \t]+finger)?"
+    r"(?:,|[ \t]+and)[ \t]+conced(?:e[sd]?|ing)[ \t]+the"
 )
 # A modifier can be part of an unquoted label ("Click Sharp Turn of Phrase").
 # Test the possible starts of the adjective phrase without crossing a clause.
@@ -312,11 +362,19 @@ _AT_STAIRS = _after(r"(?:on|in|by|at)[ \t]+the[ \t]+(?:stairs?|staircase|stairwa
 _TABLETOP = re.compile(r"\b(?:chess|pawns?|tokens?|cards?|games?|boards?|roll(?:ed|ing|s)?)\b", re.I)
 # A speech tag can separate two parts of a single utterance. Keep both
 # quote pairs and a single speaker, not arbitrary intervening dialogue.
-_HANDOFF_BRIDGE = (
-    r"""[,.](?P<close>["'”’])[ \t]+"""
+_SPEECH_TAG = (
     r"(?:she|he|they|I|the[ \t]+(?:(?:old|young)[ \t]+)?(?:woman|man|worker|girl|boy|guard|keeper)"
     r"|(?-i:[A-Z][a-z]+))[ \t]+(?:said|whispered|murmured|asked|called|muttered)"
-    r"""[,.][ \t]+(?P<reopen>["'“‘])"""
+)
+_HANDOFF_BRIDGE = (
+    rf"""[,.](?P<close>["'”’])[ \t]+{_SPEECH_TAG}[,.][ \t]+(?P<reopen>["'“‘])"""
+)
+# A question can be followed by its attribution before the answer.
+# Do not search past arbitrary narration for a mention of a mechanism.
+_ROTATION_ANSWER = re.compile(
+    rf"""^[ \t]+what\?(?P<close>["”’'])\s+(?:{_SPEECH_TAG}"""
+    rf"(?:,[ \t]+(?:following[ \t]+{_POSSESSIVE}[ \t]+gesture|pointing[ \t]+at[ \t]+the[ \t]+door))?\.\s+)?"
+    rf"""(?P<open>["“‘']){_MECHANISM}[.,!?]""", re.I,
 )
 _HANDOFF_REASON = re.compile(
     rf"^(?:[ \t]*,[ \t]+|{_HANDOFF_BRIDGE})(?:since|because)[ \t]+"
@@ -1000,6 +1058,9 @@ _TABLETOP_ACTION = re.compile(rf"\b{_TABLETOP_MOVE}\b", re.I)
 _ROUTE = re.compile(r"\b(?:stairs?|staircase|stairway|stairwell|treads?|steps?|road|path|trail)\b", re.I)
 # Require a governing action for pronouns. "On her turn it ..." and
 # "during the next turn its ..." introduce clauses, not moving objects.
+_COUNTED_ROTATION = _after(
+    rf"(?:it|them)[ \t]+(?:once|twice|{_CARDINAL}[ \t]+times)[ \t]+(?:{_DIRECTION}|{_ROTATION})"
+)
 _ROTATE_IT = _after(r"(?:it|them)[ \t]+(?:again|slowly|carefully|gently|before|until|while|once|twice|further)")
 _INTENDED_MOTION = _before(
     r"(?:(?:want|need)(?:s|ed|ing)?|tr(?:y|ied|ies|ying)|intend(?:s|ed|ing)?|meant)[ \t]+to"
@@ -1404,6 +1465,69 @@ def _recent_instrument(text: str, start: int, after: str) -> bool:
     return True
 
 
+def _physical_context(before: str, after: str, *, follows_move: bool = False) -> bool:
+    """Exclude explicit controls or a move governing an otherwise physical phrase."""
+    left, right = _sentence_sides(before, after)
+    for side in (left, right):
+        if any(p.search(side) for p in (_GAME_ACTION, _TABLETOP_ACTION, _BUBBLE_REWARD, _LEVEL_INTERFACE)):
+            return False
+    if follows_move:
+        # An ordinal can be the move just made: "He rolled the dice. The
+        # lock clicked on the second turn." Stop at the preceding sentence.
+        sentences = re.split(r"[.!?\n]+\s*", _join_titles(before))
+        previous = sentences[-2] if len(sentences) > 1 else ""
+        if _GAME_ACTION.search(previous) or _TABLETOP_ACTION.search(previous):
+            return False
+    return True
+
+
+def _previous_placement(text: str, start: int, *, ownership: bool) -> bool:
+    """Resolve a tool from its latest placement, never from a menu or label."""
+    recent = text[max(0, start - 1536):start]
+    for cue in reversed(list(_LEVEL_INTERFACE.finditer(recent))):
+        if cue[0].lower() != "level":
+            return False
+        left = recent[max(0, cue.start() - 256):cue.start()]
+        right = recent[cue.end():cue.end() + 96]
+        if _enclosing_command(left, "level") or _LEVEL_PROGRESS.search(left):
+            return False
+        if ownership:
+            # Ownership answers the immediately preceding storage question.
+            place = _LEFT_TOOL.search(left)
+            loc = _STORAGE_LOCATION.match(right)
+            if not loc or not _OWNERSHIP_REPLY.match(right[loc.end():]):
+                return False
+        elif _TOOL_PURPOSE.match(right) and (bring := _BRING_TOOL.search(left)):
+            if _is_ui_command(left, bring.start(), allow_modifiers=True):
+                return False
+            continue
+        else:
+            place = _PLACE_TOOL.search(left) if _WORK_SURFACE.match(right) else None
+        return bool(
+            place and _physical_context(left, right)
+            and not _is_ui_command(left, place.start(), allow_modifiers=True)
+        )
+    return False
+
+
+def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[re.Match[str]]:
+    """Resolve the word from the bubble, physical storage or a prior placement."""
+    if _NEXT_BUBBLE.match(after) and _physical_context(before, after.split(".", 1)[1]):
+        return _INSPECT_TOOL.search(before)
+    if not _physical_context(before, after):
+        return None
+    if _TOOL_BUBBLE.match(after):
+        return _LEVEL_DESCRIPTION.search(before)
+    if _STORAGE_LOCATION.match(after):
+        return _LEFT_TOOL.search(before)
+    if _TOOL_ORIGIN.match(after) and _previous_placement(text, start, ownership=True):
+        return _LEVEL_DESCRIPTION.search(before)
+    if _TOOL_PURPOSE.match(after) and (carried := _BRING_TOOL.search(before)):
+        if _previous_placement(text, start, ownership=False):
+            return carried
+    return None
+
+
 def _rescuing_structure(context: str) -> bool:
     objects = list(_OBJECT_START.finditer(context))
     if not objects:
@@ -1498,6 +1622,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             tool = _TOOL_SURFACE.search(before)
         if not tool and _BUBBLE_DESCRIPTION.match(after) and not _bubble_game(before, after):
             tool = _LEVEL_DESCRIPTION.search(before)
+        if not tool:
+            tool = _tool_reference(text, start, before, after)
         if not tool and _TOOL_LIST.match(after):
             tool = _CARRIED_LEVEL.search(before)
         if not tool and _SUPPLIES.match(after):
@@ -1518,6 +1644,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 return not (
                     command_at(action.start() if action else None) or _game_action_in_sentence(before, after)
                 )
+    if word == "game" and (resignation := _CHESS_RESIGNATION.search(before)):
+        return not command_at(resignation.start()) and _physical_context(before, after)
     if word == "load" and _LOAD_COMPOUND.match(after):
         return True
     if word == "turn":
@@ -1561,11 +1689,28 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
             return not command_at(fraction.start())
-        if _ROTATION_ANSWER.match(after) and _INSTRUCTION_START.search(before):
-            return True
+        if (answer := _ROTATION_ANSWER.match(after)) and _INSTRUCTION_START.search(before):
+            reply, close, _ = after[answer.end() - 1:].partition(answer["close"])
+            return bool(
+                close and before.endswith(answer["open"])
+                and _DIALOGUE_QUOTES[answer["open"]] == answer["close"]
+                and not any(p.search(reply) for p in (_GAME_ACTION, _TABLETOP_ACTION, _PLAY_OR_DISPLAY))
+            )
         if not cost and not _game_action_in_sentence(before, after):
+            movement = _MECHANICAL_TWIST.search(before) or _LOCK_OPENED.search(before)
+            if movement:
+                return not command_at(movement.start()) and _physical_context(before, after, follows_move=True)
+            if _DESTINATION.match(after) and (bend := _ROUTE_POSITION.search(before)):
+                return (
+                    not command_at(bend.start()) and not _tabletop_turn(before, after, bend)
+                    and _physical_context(before, after, follows_move=True)
+                )
             motion = None
-            if _ROTATE_IT.match(after):
+            if _ROTATION_PREDICATE.match(after) and _physical_context(before, after):
+                motion = _DRIVEN_PART.search(before)
+            elif _CHANGE_OF_COLOUR.match(after) and _physical_context(before, after):
+                motion = _LIT_OBJECT.search(before)
+            elif _ROTATE_IT.match(after):
                 motion = _INTENDED_MOTION.search(before)
             elif _STEER.match(after):
                 motion = _ACTION_OPERATOR.search(before) or _DIRECTED_VERB.search(before)
@@ -1614,7 +1759,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not _switch_in_game_action(before, after)
         if _POWER_STATE.match(after) and _AUTOMATIC_DEVICE.search(before):
             return not (cost or _switch_in_game_action(before, after))
-        if _BY_HAND.match(after):
+        if _BY_HAND.match(after) or _COUNTED_ROTATION.match(after):
             verb = _DIRECTED_VERB.search(before) or _MANUAL_SUBJECT.search(before)
             if verb or _INSTRUCTION_START.search(before):
                 return not (

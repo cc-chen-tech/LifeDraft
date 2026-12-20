@@ -1263,3 +1263,43 @@ def test_instrument_references_reach_the_option_prompt_without_a_rewrite(control
     prompt = requests[-1][0]["messages"][-1]["content"]
     assert story in prompt and (not control or control not in prompt)
     assert len(event.options) == 3 and event.delivery_notice is None
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        '"Turn what?" she asked, following his gesture.\n\n"The wheel."',
+        "She climbed faster, and the fifth turn opened onto a narrow gallery.",
+        "He tipped his king over with one finger, conceding the game, and stood.",
+        "The light made the dust between them turn slow and gold.",
+        "He set the level on the sill. " + "The harbor was quiet. " * 58
+        + '“So you brought a level to prove it.” “I brought a level because I wanted to be sure.”',
+        "She tried the lock. The door gave on the second turn.",
+        "She looked at the level again. The bubble held.",
+    ],
+)
+def test_literal_references_after_compression_reach_the_reader_and_options(scene):
+    oversized = "The fog rolled in. " * 230 + "Mara opened the door."
+    accepted = "The fog rolled in. " * 130 + "Mara opened the door. " + scene
+    chunks = []
+    with provider((oversized, "stop"), (accepted, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+        event = _daily(gen, "en", chunks)
+    assert len(requests) == 3
+    assert chunks == [event.event_description] == [accepted]
+    assert accepted in requests[-1][0]["messages"][-1]["content"]
+    assert len(event.options) == 3 and event.delivery_notice is None
+
+
+def test_instruction_in_a_letter_keeps_custom_choice_text_and_effects():
+    from src.game.story_service import StoryService
+
+    text = 'Mara unfolded the letter. “Turn it twice to the left, then once to the right, and wait.”'
+    effects = {"energy": -1, "knowledge": 3}
+    output = {"story_continuation": text, "effects": effects}
+    with provider((json.dumps(output), "stop")) as (gen, requests, _):
+        result = StoryService(gen, language="en").generate_custom_choice_result(
+            "A locked door.", "Read the letter.", {},
+        )
+    assert len(requests) == 1
+    assert result["story_continuation"] == text
+    assert result["effects"] == effects
