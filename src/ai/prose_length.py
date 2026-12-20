@@ -10,7 +10,9 @@ from src.ai.budgets import (
     length_correction,
     measure_narrative_length,
 )
+from src.ai.text_quality import has_prose
 from src.observability.diagnostics import emit_diagnostic
+from src.observability.story_delivery import note_action, note_draft
 
 
 class StoryTooLongError(ValueError):
@@ -24,27 +26,25 @@ def check_prose_limit(story: str, budget: NarrativeBudget) -> None:
 
 
 def draft_correction(story: str, budget: NarrativeBudget) -> str:
-    """Rebuild overlong scenes from their plot, never restructure a selected edit."""
+    """Shorten the current draft. Preserve unaffected sentences and the ending."""
     correction = length_correction(story, budget)
     if not correction or budget.operation == GenerationOperation.REWRITE:
         return correction
-    # A per-paragraph goal discourages copying the entire draft a line at a time.
     per_paragraph = budget.length.revision_target // 4
     if budget.language == "zh":
         return (
             correction
-            + f"\n【短版重写】把草稿当作情节提纲，重写成四个自然段，每段约{per_paragraph}字，含对白。"
-            "首段直接写行动，中间两段写关键变化，末段写原定结尾。"
-            "除必须原样保留的内容外，首句换一种写法，整段删去支线，合并次要对白。"
-            "保留必要事实、选择及其后果。无标题、编号或说明。"
+            + "\n精简这份原稿。优先删去重复叙述、次要支线和重复对白。"
+            "保留原有开头、关键句、选择及其后果，沿用原定结尾。"
+            f"若需合并段落，可按四个自然段、每段约{per_paragraph}字分配篇幅。"
+            "不另起故事，不加标题或说明。"
         )
     return (
         correction
-        + "\nUse the draft only as plot notes. Write a shorter version in four compact paragraphs "
-        f"of about {per_paragraph} words each, including any fixed opening. "
-        "Keep required facts, actions, choices and the ending. Omit entire minor incidents and "
-        "condense the dialogue. Write fresh sentences except where exact wording is required. "
-        "No heading or labels."
+        + "\nShorten this draft by deleting repetition, minor incidents and redundant dialogue. "
+        "Keep the opening, key sentences, choices, consequences and ending. "
+        f"If needed, merge into four compact paragraphs of about {per_paragraph} words each. "
+        "Do not invent a new story or add headings or commentary."
     )
 
 
@@ -69,7 +69,7 @@ def _revision_instructions(
         # Repeat requests can otherwise copy the same long dialogue
         # into fewer paragraphs without reducing the measured length.
         edit += (
-            "\n[MUST] 上次按原文删改仍然超长。请写一版新故事，禁止依次复述原文。"
+            "\n[MUST] 上次按原文删改仍然超长。请继续压缩原稿，保留关键句。"
             "只写一个现场，保留关键行动与原定结尾。对话至多三轮，每人每次只说一句短话，"
             "其余用旁白一笔带过。直接从关键行动开篇，删掉铺垫和支线，每段最多六句。"
             if budget.language == "zh" else
@@ -113,15 +113,25 @@ def generate_bounded_prose(
     *,
     status_callback: Optional[Callable[[str], None]] = None,
     opening_preview: Optional[Callable[[], str]] = None,
+    initial_draft: Optional[str] = None,
 ) -> str:
     """Keep edits, provider retries and continuations on the original tracker."""
     budget = tracker.budget
-    story = generate(prompt)
+    first_request = tracker.prose_calls == 0 and initial_draft is None
+    story = generate(prompt) if initial_draft is None else initial_draft
+    if not has_prose(story) and first_request and tracker.prose_calls < budget.prose_call_limit:
+        # There is no draft to rewrite. Keep the original task and deadline.
+        if status_callback:
+            status_callback("retry")
+        story = generate(prompt)
+    if not has_prose(story):
+        raise ValueError("Empty story output")
+    note_draft(story)
     # The first stream establishes the immutable prefix. No revision may
     # publish a replacement prefix, even if the new draft fits exactly.
     opening = budget.kind == NarrativeKind.OPENING
     preview = opening_preview() if opening and opening_preview else ""
-    whole_chapter = budget.operation == GenerationOperation.REGENERATE
+    whole_chapter = initial_draft is not None or budget.operation == GenerationOperation.REGENERATE
     # Keep selected passages and choices on their single-edit policy.
     edits = budget.prose_call_limit - tracker.prose_calls if opening or whole_chapter else 1
     for edit_index in range(edits + 1):
@@ -129,6 +139,7 @@ def generate_bounded_prose(
         changed = not story.startswith(preview)
         if not correction and not changed:
             return story
+        note_action("rejected")
         if opening:
             codes = ["story_too_long"] if correction else []
             if changed:
@@ -146,7 +157,11 @@ def generate_bounded_prose(
             story, correction, preview, budget, edit_index,
             last_edit=tracker.prose_calls + 1 == budget.prose_call_limit,
         )
+        note_action("condense" if correction else "full_rewrite")
         revised = generate(prompt + edit)
+        if not has_prose(revised):
+            raise ValueError("Empty story revision")
+        note_draft(revised)
         # After a copied first edit the next opening prompt changes strategy.
         # Stop if that still yields the same invalid text.
         if revised == story and (not opening or edit_index > 0):

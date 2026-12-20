@@ -8,6 +8,8 @@ Layer 3: 契约测试 — 弯引号处理行为约定。
 from src.ai.quick_validator import QuickValidator, quick_validate_story
 import pytest
 
+from tests.compare_story_signals import control_words
+
 pytestmark = [pytest.mark.unit]
 
 
@@ -330,8 +332,11 @@ def test_ambiguous_multiline_quote_cannot_mask_first_person_narration(intro, let
 def test_signed_letter_does_not_disable_other_story_checks():
     story = "她展开信纸。\n" + _LETTER.replace("当年的值班员", "当年的值班员。玩家，周师傅拿来了钥匙。周师傅等在门口")
     result = quick_validate_story(story, language="zh", available_people=["林岚"])
+    assert {f.code for f in result.hard_findings} == {"HIGH_CONFIDENCE_UNKNOWN_PERSON"}
+    assert "ambiguous_meta_word" in result.warnings
+    explicit = quick_validate_story(story.replace("玩家，", "玩家，请点击存档。"), language="zh", available_people=["林岚"])
     assert {"FORBIDDEN_META_WORD", "HIGH_CONFIDENCE_UNKNOWN_PERSON"} <= {
-        f.code for f in result.hard_findings
+        f.code for f in explicit.hard_findings
     }
     assert not any("第一人称" in issue for issue in result.issues)
 
@@ -356,4 +361,4 @@ def test_letter_signature_year_preserves_narration_boundary(signature, valid):
     assert check(letter + "\n\nI walked home.", "en")
     assert check(letter.replace("To whoever", "Whoever"), "en")
     assert check(letter[:-1], "en")
-    assert QuickValidator()._check_forbidden_words(letter.replace("I was", "End your turn. I was"), "en")
+    assert control_words(letter.replace("I was", "End your turn. I was"))

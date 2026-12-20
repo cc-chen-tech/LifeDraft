@@ -2,13 +2,11 @@
 
 import pytest
 
-from src.ai.quick_validator import QuickValidator, quick_validate_story
+from src.ai.quick_validator import quick_validate_story
+
+from tests.compare_story_signals import advisory_words, assert_disposition, control_words, signal_words
 
 pytestmark = pytest.mark.unit
-
-
-def hits(text):
-    return QuickValidator()._check_forbidden_words(text, "en")
 
 
 @pytest.mark.parametrize(
@@ -47,11 +45,11 @@ def hits(text):
     ],
 )
 def test_narrative_context_is_specific_to_one_occurrence(story):
-    assert not hits(story)
+    assert not control_words(story)
     assert quick_validate_story(story, language="en").passed
     for action in ("Click End Turn.", "Select Level.", "Pause the game.", "Press Save."):
-        assert len(hits(story + " " + action)) == 1
-        assert len(hits(action + " " + story)) == 1
+        assert len(control_words(story + " " + action)) == 1
+        assert len(control_words(action + " " + story)) == 1
 
 
 @pytest.mark.parametrize(
@@ -95,8 +93,8 @@ def test_narrative_context_is_specific_to_one_occurrence(story):
     ],
 )
 def test_an_ambiguous_mention_or_different_action_does_not_clear_a_warning(action):
-    assert hits(action)
-    assert not quick_validate_story(action, language="en").passed
+    assert advisory_words(action)
+    assert_disposition(action, edit=False)
 
 
 @pytest.mark.parametrize("prefix", ["Click", "Tap the button marked", "She clicked the button labeled"])
@@ -119,16 +117,16 @@ def test_an_ambiguous_mention_or_different_action_does_not_clear_a_warning(actio
 )
 def test_new_physical_predicates_inside_control_labels_are_still_checked(prefix, label):
     text = f"She held a spirit level. {prefix} {label}."
-    assert len(hits(text)) == 1
+    assert len(control_words(text)) == 1
 
 
 @pytest.mark.parametrize("direction", ["twice to the left", "once to the right", "three times to port", "twice clockwise"])
 def test_counted_rotations_still_require_a_verb(direction):
     sentence = f"Turn it {direction}."
-    assert not hits(sentence)
-    assert hits(f"On your turn it {direction} lit up.")
-    assert hits("Click " + sentence)
-    assert hits("It began to turn on its axis. Click " + sentence)
+    assert not control_words(sentence)
+    assert advisory_words(f"On your turn it {direction} lit up.")
+    assert control_words("Click " + sentence)
+    assert control_words("It began to turn on its axis. Click " + sentence)
 
 
 @pytest.mark.parametrize(
@@ -151,7 +149,7 @@ def test_counted_rotations_still_require_a_verb(direction):
     ],
 )
 def test_a_physical_predicate_still_needs_local_non_game_context(label):
-    assert hits(label)
+    assert signal_words(label)
 
 
 @pytest.mark.parametrize(
@@ -167,14 +165,14 @@ def test_a_physical_predicate_still_needs_local_non_game_context(label):
     ],
 )
 def test_a_control_cannot_establish_a_tool_for_a_later_reference(scene):
-    assert len(hits(scene)) == 2
+    assert len(signal_words(scene)) == 2
 
 
 @pytest.mark.parametrize("context", ["He rolled the dice.", "She moved a pawn.", "She played a card."])
 def test_prior_game_does_not_make_every_later_action_a_turn(context):
-    assert not hits(context + " She walked out to the shed. The lock clicked on the second turn.")
-    assert not hits(context + " He tried the lock. The door gave on the second turn.")
-    assert not hits(context + " She climbed the stairs. The fifth turn opened onto a landing.")
+    assert not control_words(context + " She walked out to the shed. The lock clicked on the second turn.")
+    assert not control_words(context + " He tried the lock. The door gave on the second turn.")
+    assert not control_words(context + " She climbed the stairs. The fifth turn opened onto a landing.")
 
 
 @pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
@@ -192,10 +190,10 @@ def test_prior_game_does_not_make_every_later_action_a_turn(context):
 )
 def test_the_complete_physical_reply_supplies_location_and_balanced_quotes(marks, speaker, reply):
     exchange = f"{marks[0]}Turn what?{marks[1]} {speaker}{marks[0]}{reply}{marks[1]}"
-    assert not hits(exchange)
+    assert not control_words(exchange)
     assert quick_validate_story(exchange, language="en").passed
-    assert len(hits(exchange + " End the turn.")) == 1
-    assert hits("Click " + exchange)
+    assert len(control_words(exchange + " End the turn.")) == 1
+    assert control_words("Click " + exchange)
 
 
 @pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
@@ -216,7 +214,8 @@ def test_the_complete_physical_reply_supplies_location_and_balanced_quotes(marks
 def test_closing_quote_must_not_hide_gameplay_beyond_the_clue_window(marks, ending):
     lead = f"{marks[0]}Turn what?{marks[1]} she asked. {marks[0]}The wheel beside the door. "
     exchange = lead + "It is stiff from the rain. " * 7 + ending + marks[1]
-    assert any("'Turn'" in item for item in hits(exchange))
+    assert control_words(exchange) == (["'icon'"] if ending == "Select the icon." else [])
+    assert "'Turn'" in signal_words(exchange)
 
 
 @pytest.mark.parametrize(
@@ -233,7 +232,9 @@ def test_closing_quote_must_not_hide_gameplay_beyond_the_clue_window(marks, endi
     ],
 )
 def test_quoted_answer_cannot_cross_a_speaker_change_or_label(answer):
-    assert hits("“Turn what?” she asked. " + answer)
+    text = "“Turn what?” she asked. " + answer
+    assert control_words(text) == (["'button'"] if "Click the button." in answer else [])
+    assert "'Turn'" in signal_words(text)
 
 
 @pytest.mark.parametrize(
@@ -250,8 +251,8 @@ def test_quoted_answer_cannot_cross_a_speaker_change_or_label(answer):
 )
 def test_another_physical_action_in_the_answer_is_not_a_game_instruction(detail):
     speech = f'"Turn what?" she asked. "The wheel by the door. {detail}"'
-    assert not hits(speech)
-    assert len(hits(speech + " End your turn.")) == 1
+    assert not control_words(speech)
+    assert len(control_words(speech + " End your turn.")) == 1
 
 
 @pytest.mark.parametrize(
@@ -270,7 +271,7 @@ def test_another_physical_action_in_the_answer_is_not_a_game_instruction(detail)
 )
 def test_a_command_in_the_reply_does_not_qualify_the_question(detail):
     text = f'"Turn what?" she asked. "The wheel beside the door. {detail}"'
-    assert any("'Turn'" in item for item in hits(text))
+    assert any("'Turn'" in item for item in signal_words(text))
 
 
 @pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
@@ -291,7 +292,7 @@ def test_a_command_in_the_reply_does_not_qualify_the_question(detail):
 def test_physical_replies_allow_line_breaks_and_ordinary_objects(marks, reply):
     exchange = f"{marks[0]}Turn what?{marks[1]} {marks[0]}{reply}{marks[1]}"
     assert quick_validate_story(exchange, language="en").passed
-    assert len(hits(exchange + " Press Next to end your turn.")) == 1
+    assert len(signal_words(exchange + " Press Next to end your turn.")) >= 1
 
 
 @pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
@@ -318,20 +319,20 @@ def test_check_commands_after_possessives_through_the_end_of_the_answer(marks, i
     start = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel beside the guards{apostrophe} platform."
     for separator in (" ", "\n"):
         exchange = start + separator + instruction + marks[1]
-        assert any("'Turn'" in item for item in hits(exchange))
-        assert not quick_validate_story(exchange, language="en").passed
+        assert any("'Turn'" in item for item in signal_words(exchange))
+        assert_disposition(exchange, edit=instruction.startswith(("Press", "Push", "Tap", "Click")))
 
 
 @pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
 def test_line_break_cannot_borrow_the_next_speakers_quote(marks):
     text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel.\n{marks[0]}Which one?{marks[1]}"
-    assert hits(text)
+    assert advisory_words(text)
 
 
 @pytest.mark.parametrize("marks", ["''", "‘’"])
 def test_s_before_a_speech_tag_is_not_a_possessive(marks):
     text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The brass gears{marks[1]} she said."
-    assert not hits(text)
+    assert not control_words(text)
 
 
 @pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
@@ -360,9 +361,9 @@ def test_s_before_a_speech_tag_is_not_a_possessive(marks):
 def test_a_number_can_measure_physical_rotations_in_a_reply(marks, action):
     text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel. {action}{marks[1]}"
     assert quick_validate_story(text, language="en").passed
-    assert not hits(text)
-    assert len(hits(text + " End your turn.")) == 1
-    assert hits("Click " + text)
+    assert not control_words(text)
+    assert len(control_words(text + " End your turn.")) == 1
+    assert control_words("Click " + text)
 
 
 @pytest.mark.parametrize(
@@ -389,8 +390,8 @@ def test_a_number_can_measure_physical_rotations_in_a_reply(marks, action):
 def test_a_physical_rotation_cannot_hide_another_count_or_action(resource):
     for detail in (resource, "Give it two turns clockwise. " + resource, resource + " Give it two turns clockwise."):
         text = f'"Turn what?" "The wheel. {detail}"'
-        assert any("'Turn'" in item for item in hits(text))
-        assert not quick_validate_story(text, language="en").passed
+        assert any("'Turn'" in item for item in signal_words(text))
+        assert_disposition(text, edit=resource.startswith(("Click", "Tap")))
 
 
 @pytest.mark.parametrize(
@@ -405,7 +406,7 @@ def test_a_physical_rotation_cannot_hide_another_count_or_action(resource):
     ],
 )
 def test_an_unresolved_pronoun_or_a_control_does_not_establish_rotation(text):
-    assert hits(text)
+    assert signal_words(text)
 
 
 @pytest.mark.parametrize("marks", ["''", "‘’"])
@@ -417,18 +418,18 @@ def test_plural_answer_can_end_before_free_narration(marks, attribution):
     for noun in ("gears", "brass gears", "handles beside the stairs"):
         text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The {noun}{marks[1]} {attribution}"
         assert quick_validate_story(text, language="en").passed
-        assert not hits(text + f" {marks[0]}Which ones?{marks[1]}")
-        assert len(hits(text + " End your turn.")) == 1
+        assert not control_words(text + f" {marks[0]}Which ones?{marks[1]}")
+        assert len(control_words(text + " End your turn.")) == 1
 
 
 @pytest.mark.parametrize("marks", ["''", "‘’"])
 @pytest.mark.parametrize("item", ["the guards", "the workers", "the engineers"])
 def test_possessive_in_a_single_quoted_answer_needs_its_own_closing_mark(marks, item):
     text = f"{marks[0]}Turn what?{marks[1]} {marks[0]}The wheel by {item}{marks[1]} platform."
-    assert not hits(text + marks[1])
-    assert hits(text + " Press Next." + marks[1])
-    assert hits(text + " Press Next.")
-    assert hits(text + " Press Next.\n" + marks[0] + "Which one?" + marks[1])
+    assert not control_words(text + marks[1])
+    assert control_words(text + " Press Next." + marks[1])
+    assert control_words(text + " Press Next.")
+    assert control_words(text + " Press Next.\n" + marks[0] + "Which one?" + marks[1])
 
 
 @pytest.mark.parametrize(
@@ -451,9 +452,9 @@ def test_possessive_in_a_single_quoted_answer_needs_its_own_closing_mark(marks, 
 )
 def test_a_directional_complement_is_not_a_back_control(motion):
     line = f'"Turn what?" "The wheel. {motion}"'
-    assert not hits(line)
+    assert not control_words(line)
     assert quick_validate_story(line, language="en").passed
-    assert hits(line[:-1] + ' Press Next."')
+    assert control_words(line[:-1] + ' Press Next."')
 
 
 @pytest.mark.parametrize(
@@ -471,25 +472,26 @@ def test_a_directional_complement_is_not_a_back_control(motion):
 )
 def test_back_labels_and_adjacent_commands_still_count(command):
     line = f'"Turn what?" "The wheel. Push back until it clicks. {command}"'
-    assert any("'Turn'" in item for item in hits(line))
+    assert [term.lower() for term in control_words(line)] == ["'back'"]
+    assert control_words(line.split(command)[0]) == []
 
 
 @pytest.mark.parametrize("who", ["us", "me", "him", "her", "them", "you"])
 @pytest.mark.parametrize("amount", ["a", "one", "1"])
 def test_explicit_mechanical_unit_beats_recipient_but_does_not_hide_an_allocation(who, amount):
     plain = f"Give {who} {amount} turn"
-    assert hits(plain + ".")
+    assert advisory_words(plain + ".")
     for obj in ("the wheel", "the key", "the brass crank"):
         request = f"{plain} of {obj}."
         assert quick_validate_story(request, language="en").passed
-        assert not hits(f'"Turn what?" "The wheel. {request}"')
-        assert hits("Click " + request)
-        assert hits(request + " End your turn.")
+        assert not control_words(f'"Turn what?" "The wheel. {request}"')
+        assert control_words("Click " + request)
+        assert control_words(request + " End your turn.")
 
 
 @pytest.mark.parametrize("ending", ["at the wheel", "of phrase", "in the road"])
 def test_allocation_check_preserves_an_already_identified_sense(ending):
-    assert not hits(f"Give me a turn {ending}.")
+    assert not control_words(f"Give me a turn {ending}.")
 
 
 @pytest.mark.parametrize(
@@ -506,10 +508,10 @@ def test_allocation_check_preserves_an_already_identified_sense(ending):
 )
 def test_a_location_or_an_article_of_clothing_is_not_in_itself_a_control(physical):
     exchange = f'"Turn what?" "{physical}"'
-    assert not hits(exchange)
+    assert not control_words(exchange)
     assert quick_validate_story(exchange, language="en").passed
-    assert hits(exchange[:-1] + ' Press Next to continue."')
-    assert hits(exchange[:-1] + ' Click the button."')
+    assert control_words(exchange[:-1] + ' Press Next to continue."')
+    assert control_words(exchange[:-1] + ' Click the button."') == ["'button'"]
 
 
 @pytest.mark.parametrize(
@@ -525,10 +527,13 @@ def test_a_location_or_an_article_of_clothing_is_not_in_itself_a_control(physica
         "The wheel. Activate the control.",
     ],
 )
-def test_an_actual_interface_in_a_reply_still_qualifies_the_question(label):
+def test_an_interface_in_a_reply_cannot_change_the_question(label):
     exchange = f'"Turn what?" "{label}"'
-    assert hits(exchange)
-    assert not quick_validate_story(exchange, language="en").passed
+    instruction = label in {
+        "The wheel. Click the button.", "The wheel. Select the linked icon.", "The wheel. Activate the control.",
+    }
+    assert not any("'Turn'" in word for word in control_words(exchange))
+    assert_disposition(exchange, edit=instruction)
 
 
 @pytest.mark.parametrize(
@@ -561,24 +566,24 @@ def test_an_actual_interface_in_a_reply_still_qualifies_the_question(label):
     ],
 )
 def test_a_physical_action_with_a_local_reward_move_or_control_is_not_exempt(movement, effect):
-    assert not hits(movement + ".")
+    assert not control_words(movement + ".")
     text = f"{movement} {effect}."
-    assert hits(text)
-    assert not quick_validate_story(text, language="en").passed
+    assert signal_words(text)
+    assert_disposition(text, edit=effect.startswith(("and click", "and press", "and tap")))
 
 
 @pytest.mark.parametrize("prior", ["He rolled the dice.", "She played a card.", "He moved a pawn."])
 @pytest.mark.parametrize("motion", ["The lock clicked on the second turn", "The door gave on the third turn"])
 def test_a_specific_unit_disambiguates_a_turn_after_a_move(prior, motion):
     lead = f"{prior} {motion}"
-    assert hits(lead + ".")
+    assert advisory_words(lead + ".")
     for part in ("the key", "the brass crank"):
         scene = f"{lead} of {part}."
-        assert not hits(scene)
+        assert not control_words(scene)
         assert quick_validate_story(scene, language="en").passed
-        assert len(hits(scene + " End your turn.")) == 1
-        assert hits(f"{lead} of {part} to earn five points.")
-    assert hits(f"{prior} Click {motion} of the key.")
+        assert len(control_words(scene + " End your turn.")) == 1
+        assert advisory_words(f"{lead} of {part} to earn five points.")
+    assert control_words(f"{prior} Click {motion} of the key.")
 
 
 @pytest.mark.parametrize(
@@ -594,9 +599,9 @@ def test_a_specific_unit_disambiguates_a_turn_after_a_move(prior, motion):
     ],
 )
 def test_a_physical_panel_and_its_surroundings_do_not_imply_an_interface(physical):
-    assert not hits(physical)
+    assert not control_words(physical)
     assert quick_validate_story(physical, language="en").passed
-    assert len(hits(physical + " Tap Next to end your turn.")) == 1
+    assert len(signal_words(physical + " Tap Next to end your turn.")) >= 1
 
 
 @pytest.mark.parametrize(
@@ -616,5 +621,5 @@ def test_a_physical_panel_and_its_surroundings_do_not_imply_an_interface(physica
 )
 def test_virtual_location_is_evidence_in_and_out_of_dialogue(location):
     for text in (f'"Turn what?" "The wheel {location}."', f"Give the key a turn {location}."):
-        assert hits(text)
-        assert not quick_validate_story(text, language="en").passed
+        assert advisory_words(text)
+        assert_disposition(text, edit=False)

@@ -26,7 +26,6 @@ from src.game.world_model import WorldModel
 pytestmark = [pytest.mark.unit]
 
 
-
 def _modern_product_manager_settings() -> dict[str, Any]:
     return {
         "era": {
@@ -501,7 +500,7 @@ def test_quick_validator_deduplicates_one_actor_across_consumed_actions() -> Non
 
     assert result.passed
     assert result.issues == []
-    assert result.warnings == []
+    assert result.warnings == ["ambiguous_meta_word"]  # 任务 is advisory, no additional actor.
 
 
 def test_quick_validator_rejects_plot_drivers_after_discourse_markers() -> None:

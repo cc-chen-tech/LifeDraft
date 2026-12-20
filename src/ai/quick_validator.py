@@ -14,8 +14,9 @@ from src.ai.narrative_perspective import (
     has_english_first_person_narration,
     without_attributed_speech,
 )
-from src.ai.narrative_word_senses import is_ordinary_english_use
+from src.ai.narrative_evidence import SIGNAL_WORDS_EN, meta_evidence
 from src.ai.professional_risk import find_unsafe_professional_claims
+from src.ai.text_quality import has_prose
 from src.ai.story_validation import (
     FindingSeverity,
     ValidationFinding,
@@ -35,6 +36,7 @@ class QuickValidationResult:
     issues: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     findings: List[ValidationFinding] = field(default_factory=list)
+    repair_spans: List[tuple[int, int, str]] = field(default_factory=list)
 
     @property
     def has_issues(self) -> bool:
@@ -55,51 +57,9 @@ class QuickValidator:
 
     Performs checks without AI calls:
     1. Character name validation
-    2. Forbidden word detection (meta-references)
+    2. Narrative boundary evidence and advisory terms
     3. Basic temporal/logical checks
     """
-
-    # 违禁词列表：打破第四面墙的词汇
-    FORBIDDEN_WORDS_ZH = [
-        "游戏",
-        "模拟",
-        "系统",
-        "属性值",
-        "精力值",
-        "情绪值",
-        "玩家",
-        "NPC",
-        "任务",
-        "等级",
-        "经验值",
-        "技能点",
-        "存档",
-        "读档",
-        "重启",
-        "回合",
-        "选项",
-        "剧情线",
-    ]
-
-    FORBIDDEN_WORDS_EN = [
-        "game",
-        "simulation",
-        "system",
-        "stats",
-        "energy points",
-        "mood value",
-        "player",
-        "NPC",
-        "quest",
-        "level",
-        "XP",
-        "save",
-        "load",
-        "restart",
-        "turn",
-        "option",
-        "storyline",
-    ]
 
     COMMON_CHINESE_SURNAMES = (
         "赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤许何吕施张孔曹严华金魏陶姜谢"
@@ -249,19 +209,43 @@ class QuickValidator:
     )
     CHINESE_GOVERNANCE_ACTION_LOOKAHEAD = 32
 
-    def __init__(self) -> None:
-        self._forbidden_pattern_zh = self._build_forbidden_pattern("zh")
-        self._forbidden_pattern_en = self._build_forbidden_pattern("en")
+    def narrative_boundaries(
+        self, story_text: str, era_context: Dict[str, Any], language: str
+    ) -> QuickValidationResult:
+        """Shared by opening previews and rounds, independent of cast and viewpoint."""
+        issues: List[str] = []
+        warnings: List[str] = []
+        if not has_prose(story_text):
+            issues.append("empty_story_output")
 
-    def _build_forbidden_pattern(self, language: str) -> re.Pattern[str]:
-        """Build regex pattern for forbidden words."""
-        words = self.FORBIDDEN_WORDS_ZH if language == "zh" else self.FORBIDDEN_WORDS_EN
-        # 匹配独立词汇，避免部分匹配
-        terms = "|".join(re.escape(w) for w in words)
-        # Matches consume no separator, so adjacent commands are checked
-        # independently. Chinese compounds such as 玩游戏 are not standalone.
-        pattern = rf"(?<!\w)({terms})(?!\w)"
-        return re.compile(pattern, re.IGNORECASE)
+        signals = meta_evidence(story_text)
+        spans = []
+        for start, end in signals.controls:
+            token = story_text[start:end]
+            # Only dictionary tokens can enter plain diagnostics.
+            if token.isascii() and token.lower() in SIGNAL_WORDS_EN:
+                issues.append(f"Forbidden word '{token}' detected in a game instruction")
+            else:
+                issues.append("检测到违禁词语构成的游戏操作指令")
+            spans.append((start, end, "FORBIDDEN_META_WORD"))
+        if signals.commentary:
+            issues.append("no_meta_narration")
+            spans.extend((a, b, "no_meta_narration") for a, b in signals.commentary)
+        if signals.ambiguous:
+            warnings.append("ambiguous_meta_word")
+
+        if era_context.get("era") or era_context.get("era_type"):
+            era_passed, era_evidence, details = validate_era_consistency(story_text, era_context)
+            if details.get("ambiguous"):
+                warnings.append("ambiguous_era_term")
+            if not era_passed and era_evidence:
+                issues.append(era_evidence)
+                spans.extend((a, b, "ERA_MISMATCH") for a, b in details.get("spans", []))
+
+        return QuickValidationResult(
+            passed=not issues, issues=issues, warnings=warnings, repair_spans=spans,
+            findings=findings_from_legacy(issues=issues, warnings=warnings, source="quick_validator"),
+        )
 
     def validate(
         self,
@@ -286,7 +270,7 @@ class QuickValidator:
         issues: List[str] = []
         warnings: List[str] = []
 
-        if not story_text:
+        if not story_text or not has_prose(story_text):
             issues.append("empty_story_output")
             return QuickValidationResult(
                 passed=False,
@@ -309,9 +293,11 @@ class QuickValidator:
                 "缺少当天明确要求登场人物：" + "、".join(missing_required_people)
             )
 
-        # 1. 检查违禁词
-        forbidden_issues = self._check_forbidden_words(story_text, language)
-        issues.extend(forbidden_issues)
+        era_context = self.extract_era_context(character_settings)
+        boundaries = self.narrative_boundaries(story_text, era_context, language)
+        issues.extend(boundaries.issues)
+        warnings.extend(boundaries.warnings)
+        spans = boundaries.repair_spans
 
         if find_unsafe_professional_claims(story_text, language=language):
             issues.append("unsafe_professional_guarantee")
@@ -340,13 +326,6 @@ class QuickValidator:
         )
         issues.extend(perspective_issues)
 
-        # 4. 检查时代一致性，包括现代设定被漂移成古代叙事的反向错误。
-        era_context = self.extract_era_context(character_settings)
-        if era_context.get("era") or era_context.get("era_type"):
-            era_passed, era_evidence, _ = validate_era_consistency(story_text, era_context)
-            if not era_passed and era_evidence:
-                issues.append(era_evidence)
-
         # 5. 检查现代故事标题是否回退到章回体。
         title_issues = self._check_modern_chapter_title(story_text, era_context, language)
         issues.extend(title_issues)
@@ -362,6 +341,7 @@ class QuickValidator:
         passed = len(issues) == 0
         result = QuickValidationResult(
             passed=passed,
+            repair_spans=spans,
             issues=issues,
             warnings=warnings,
             findings=findings_from_legacy(
@@ -543,19 +523,6 @@ class QuickValidator:
         if any(keyword in text for keyword in modern_keywords):
             return "modern"
         return ""
-
-    def _check_forbidden_words(self, text: str, language: str) -> List[str]:
-        """Check for forbidden meta-reference words."""
-        issues = []
-        pattern = self._forbidden_pattern_zh if language == "zh" else self._forbidden_pattern_en
-
-        for occurrence in pattern.finditer(text):
-            match = occurrence.group(1)
-            if language == "zh":
-                issues.append(f"检测到违禁词「{match}」，可能打破第四面墙")
-            elif not is_ordinary_english_use(text, occurrence):
-                issues.append(f"Forbidden word '{match}' detected, may break fourth wall")
-        return issues
 
     def _check_character_names(
         self, text: str, available_people: List[str], language: str

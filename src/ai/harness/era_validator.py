@@ -6,7 +6,7 @@
 
 import logging
 import re
-from typing import List, Tuple
+from typing import Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -164,16 +164,6 @@ _HISTORICAL_ERA = re.compile(
     re.IGNORECASE,
 )
 
-# 现代背景中完全允许的关键词（用于避免误报）
-_MODERN_ALLOWED = [
-    "现代",
-    "当代",
-    "今天",
-    "现在",
-    "如今",
-    "当下",
-]
-
 _MODERN_FORBIDDEN_HISTORICAL = [
     "长安",
     "洛阳",
@@ -205,30 +195,66 @@ _MODERN_FORBIDDEN_HISTORICAL = [
     "东市",
 ]
 
-# Only remove a local match when checking that specific keyword. A simile
-# about coins must not hide real payment, even in the same sentence.
-_NON_ERA_USES = {
-    "铜钱": re.compile(
-        r"铜钱(?=草(?![草率])|大小的|大的)"
-        r"|(?:(?<!好)像|犹如|宛如|如同|形如)(?:[一两几][枚把串撮])?"
-        r"(?:(?:碾碎|压扁|磨平|生锈|锈蚀)的)?[旧古小]?铜钱"
-        r"(?=$|[，。！？、；…”’]|般的|一样圆)"
-    ),
-    "长安": re.compile(r"(?<=[校班队店船厂院家组站馆])长安(?=排|慰|抚|静|心|全|顿|然)|北京长安街"),
-    "东市": re.compile(r"(?<=[广山浦])东市(?=场)"),
-    "西市": re.compile(r"(?<=[陕广山江])西市(?=场)"),
-    "娘子": re.compile(r"新娘子"),
-    "滴滴": re.compile(r"滴滴答答|(?<=[雨水汗血一])滴滴(?=落|淌|流|滑|滚|水|汗|血)"),
-    "拿铁": re.compile(r"拿铁(?=锤|锹|钳|斧|铲|锥|剑)"),
-    "手机": re.compile(r"身手机(?=敏|灵)"),
-}
+# The vocabulary only raises advisories. Confirm a contradiction independently
+# with a distinct invention, a device in use or a concrete transaction.
+_DEVICE_USE = re.compile(
+    r"(?:小米|苹果|智能|照|数码|胶片|单反|[一两三几这那]台|[一两这那]部|拿出|掏出|举起|放下|打开|关掉|开启|把)"
+    r"(?:了)?(相机|手机|电脑|空调)"
+    r"|(?:苹果|小米|智能|[一两三几这那]台)(平板)(?=[，。！？，、\s]|$)"
+    r"|(?:用|通过)(手机)(?=[^，。！？\n]{0,12}(?:电话|短信|视频|拍照|消息))"
+    r"|(相机)(?=拍|镜头|快门|旁|[^。！？，\n]{0,5}(?:变焦|保修|退货|托运))"
+    r"|(手机|平板|电脑)(?=屏幕|铃声|响|拍照|亮起|刷|电脑|发消息)"
+    r"|(?:调低|调高|开|关)(?:了)?(空调)(?=[，。！？]|$)"
+)
+_ONLINE = re.compile(
+    r"(?:打开|登录|浏览|下载|刷)(?:了)?(京东|滴滴|快手|知乎|微信|微博|淘宝|美团|抖音)"
+    r"|(京东|滴滴|快手|知乎|微信|微博|淘宝|美团|抖音)(?=上写|下单|购物|路由器|提问|打车|叫(?:了辆)?车|的包裹|支付)"
+    r"|(百事)(?=可乐|的瓶盖)|(?:杯|喝了|喝完了)(拿铁)"
+)
+_PRODUCTS = re.compile(
+    r"(互联网|计算机|洗衣机|微波炉|电暖器|摩托车|出租车|自行车|高铁列车|"
+    r"星巴克|麦当劳|肯德基|必胜客|汉堡王|可口可乐|阿迪达斯|优衣库|苹果公司|小米公司|拼多多|支付宝|"
+    r"二维码|扫码支付|刷卡|移动支付|数字货币|比特币|人工智能|机器人|无人机|元宇宙|"
+    r"牛仔裤|羽绒服|运动鞋|摩天大楼|霓虹灯|高速公路|立交桥|加油站|咖啡|巧克力|塑料瓶|塑料袋)"
+    r"|(?:乘坐|登上|开着|搭乘|坐上|坐|乘|开|进了|驶来)(?:了)?(?:一辆|一架|一列)?"
+    r"(汽车|飞机|火车|地铁|公交|高铁|电梯)"
+    r"|(?<![A-Za-z])(?:(?:mini|micro|AMO|O|Q)(LED)s?|(LED)s?(?=灯|屏|显示|[ -](?i:lamp|screen|light|panel)|[.,!;]|$)|(GPS)|((?i:latte|cappuccino|espresso))s?)(?![A-Za-z])"
+    r"|\b((?i:smartphone|mobile phone|laptop|digital camera|credit card|smartwatch))\b"
+)
+_HISTORICAL_ACTION = re.compile(
+    r"(?:付|给|收下|掏出|花|值|用|找回|换了|价钱是)(?:了|出|给)?(?:那|这)?"
+    r"(?:[一二两三四五六七八九十百千万几\d]+[枚串文锭两贯]?)?(铜钱|银两|贯钱|文钱)"
+    r"|(铜钱|银两|文钱)(?=便能买|就能买|买了|买下|结账|付账)"
+    r"|(?:官拜|入职|奉旨前往)(将作监)|(?:参加|赴京应|进京赶)(科举)"
+    r"|(?:策马|骑马|奉旨)(?:进了|赶往|奔赴|抵达)(长安|洛阳|汴京|临安)"
+)
+_IMPLANT = re.compile(r"(?:植入|接入|装上|更换)(?:了)?(?:新的)?(神经接口|义体|黑客义体)")
+# A generic name or an isolated device such as 电子眼 is weak evidence.
+_FRANCHISE = re.compile(
+    r"(荒坂集团|Cyberpunk 2077|Arasaka|维克多·威克托|强尼·银手|Johnny Silverhand)"
+    r"|(?:走进|进入|前往|抵达)(夜之城|Night City)", re.I
+)
 
 
-def _has_era_term(text: str, term: str) -> bool:
-    if term not in text:
-        return False
-    ordinary = _NON_ERA_USES.get(term)
-    return ordinary is None or term in ordinary.sub(" ", text)
+def _evidence(
+    text: str, terms: list[str], *patterns: re.Pattern[str]
+) -> tuple[list[str], list[tuple[int, int]], bool]:
+    """Keep exact positions so an earlier ambiguous occurrence stays intact."""
+    spans = {}
+    for pattern in patterns:
+        for match in pattern.finditer(text):
+            group = match.lastindex
+            if group:
+                token = match[group]
+                if token.lower() in {"latte", "espresso", "cappuccino"}:
+                    token = token.lower()
+                spans[match.span(group)] = token
+    ambiguous = any(
+        match.span() not in spans
+        for term in terms if term.isascii() or term in text
+        for match in re.finditer(re.escape(term), text, re.I)
+    )
+    return list(dict.fromkeys(spans.values())), sorted(spans), ambiguous
 
 
 _EXTERNAL_CYBERPUNK_IP_TERMS = [
@@ -257,15 +283,6 @@ _MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK = [
 ]
 
 
-def _find_terms(text: str, terms: List[str]) -> List[str]:
-    lowered = text.lower()
-    found: List[str] = []
-    for term in terms:
-        if term in text or term.lower() in lowered:
-            found.append(term)
-    return found
-
-
 def _is_explicit_cyberpunk_context(era: str, era_type: str) -> bool:
     text = f"{era} {era_type}".lower()
     return (
@@ -288,59 +305,33 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
     era = context.get("era", "")
     era_type = context.get("era_type", "")
 
-    if _is_explicit_cyberpunk_context(era, era_type):
-        found_ip = _find_terms(story_text, _EXTERNAL_CYBERPUNK_IP_TERMS)
-
-        if found_ip:
-            evidence = f"检测到外部赛博朋克IP漂移: {', '.join(found_ip[:5])}"
-            return (
-                False,
-                evidence,
-                {
-                    "found_cyberpunk_ip": found_ip,
-                    "era": era,
-                    "era_type": "cyberpunk",
-                },
-            )
-
-        return True, "", {"era": era, "era_type": "cyberpunk", "checked_keywords": len(_EXTERNAL_CYBERPUNK_IP_TERMS)}
-
-    # 现代/当代背景也需要反向校验，防止故事漂移成古代朝代、古风称谓或前现代货币。
-    if era_type == "modern" or (
+    cyberpunk = _is_explicit_cyberpunk_context(era, era_type)
+    modern = era_type == "modern" or (
         era_type != "ancient" and any(word in era for word in ("现代", "当代", "未来"))
-    ):
-        found_historical: List[str] = []
-        for keyword in _MODERN_FORBIDDEN_HISTORICAL:
-            if _has_era_term(story_text, keyword):
-                found_historical.append(keyword)
-
-        found_cyberpunk_ip = _find_terms(story_text, _MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK)
-
-        if found_historical:
-            evidence = f"现代背景检测到古代/前现代漂移: {', '.join(found_historical[:5])}"
-            return (
-                False,
-                evidence,
-                {
-                    "found_historical": found_historical,
-                    "era": era,
-                    "era_type": "modern",
-                },
+    )
+    if cyberpunk or modern:
+        era_type = "cyberpunk" if cyberpunk else "modern"
+        terms = _EXTERNAL_CYBERPUNK_IP_TERMS if cyberpunk else _MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK
+        patterns = (_FRANCHISE,) if cyberpunk else (_FRANCHISE, _IMPLANT)
+        ip, spans, ambiguous = _evidence(story_text, terms, *patterns)
+        details = {"era": era, "era_type": era_type, "checked_keywords": len(terms)}
+        if not cyberpunk:
+            historical, old_spans, mention = _evidence(
+                story_text, _MODERN_FORBIDDEN_HISTORICAL, _HISTORICAL_ACTION
             )
-
-        if found_cyberpunk_ip:
-            evidence = f"现代现实主义背景检测到未请求的赛博朋克/外部IP漂移: {', '.join(found_cyberpunk_ip[:5])}"
-            return (
-                False,
-                evidence,
-                {
-                    "found_cyberpunk_ip": found_cyberpunk_ip,
-                    "era": era,
-                    "era_type": "modern",
-                },
-            )
-
-        return True, "", {"era": era, "era_type": "modern", "checked_keywords": len(_MODERN_FORBIDDEN_HISTORICAL) + len(_MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK)}
+            ambiguous |= mention
+            details["checked_keywords"] += len(_MODERN_FORBIDDEN_HISTORICAL)
+            if historical:
+                return False, f"现代背景检测到古代/前现代漂移: {', '.join(historical[:5])}", {
+                    **details, "found_historical": historical, "ambiguous": ambiguous,
+                    "spans": sorted(old_spans + spans),
+                }
+        if ip:
+            label = "检测到外部赛博朋克IP漂移" if cyberpunk else "现代现实主义背景检测到未请求的赛博朋克/外部IP漂移"
+            return False, f"{label}: {', '.join(ip[:5])}", {
+                **details, "found_cyberpunk_ip": ip, "ambiguous": ambiguous, "spans": spans,
+            }
+        return True, "", {**details, "ambiguous": ambiguous}
 
     # Bare dynasty characters also occur in names, prices and ordinary prose.
     # Keep standalone labels, dynasty terms and regnal dates such as 明永乐十九年.
@@ -353,22 +344,15 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
             {"skipped": True, "reason": f"era '{era}' not recognized as ancient"},
         )
 
-    # 检测故事中是否包含现代元素
-    found_modern: List[str] = []
-    for keyword in _ANCIENT_FORBIDDEN_MODERN:
-        if _has_era_term(story_text, keyword):
-            found_modern.append(keyword)
-
+    found_modern, spans, ambiguous = _evidence(
+        story_text, _ANCIENT_FORBIDDEN_MODERN, _DEVICE_USE, _ONLINE, _PRODUCTS,
+    )
     if found_modern:
         evidence = f"检测到现代元素: {', '.join(found_modern[:5])}"
-        return (
-            False,
-            evidence,
-            {
-                "found_modern": found_modern,
-                "era": era,
-                "era_type": era_type,
-            },
-        )
-
-    return True, "", {"era": era, "checked_keywords": len(_ANCIENT_FORBIDDEN_MODERN)}
+        return False, evidence, {
+            "found_modern": found_modern, "spans": spans, "ambiguous": ambiguous,
+            "era": era, "era_type": era_type,
+        }
+    return True, "", {
+        "era": era, "checked_keywords": len(_ANCIENT_FORBIDDEN_MODERN), "ambiguous": ambiguous,
+    }

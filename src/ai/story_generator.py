@@ -34,7 +34,6 @@ from src.ai.budgets import (
     GenerationOperation,
     NarrativeBudget,
     NarrativeKind,
-    length_correction,
     measure_narrative_length,
     resolve_narrative_budget,
 )
@@ -56,6 +55,8 @@ from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 from src.ai.prose_length import draft_correction
+from src.ai.story_delivery import check_round_draft, editor_instructions, review_prose
+from src.observability.story_delivery import note_action, note_draft, observe_story_delivery
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import (
     FindingSeverity,
@@ -63,7 +64,7 @@ from src.ai.story_validation import (
     findings_from_legacy,
 )
 from src.ai.system_prompts import get_system_prompt
-from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
+from src.ai.text_quality import has_prose, normalize_generated_story, validate_narrative_quality
 
 if TYPE_CHECKING:
     from src.ai.cache import EventCache
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     from src.game.world_model import WorldModel
 
 from src.observability.diagnostics import diagnostic_context as story_diagnostic_context, emit_diagnostic
+from src.observability.request_context import current_request_context
 
 logger = logging.getLogger(__name__)
 
@@ -320,11 +322,14 @@ class StoryGenerator:
         *,
         language: str,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        retry_action: Optional[str] = None,
         **call_kwargs: Any,
     ) -> str:
         """Generate required round prose in non-thinking mode and reject blanks."""
         if generation_tracker is not None:
             generation_tracker.consume("prose")
+        if retry_action:
+            note_action(retry_action)
         provider_story = self.client.call(
             language=language,
             thinking=False,
@@ -335,7 +340,7 @@ class StoryGenerator:
             provider_story or "",
             language=language,
         )
-        if not story_text.strip():
+        if not has_prose(story_text):
             raise _EmptyStoryProviderOutput("Story provider returned empty text")
         return story_text
 
@@ -455,6 +460,7 @@ class StoryGenerator:
 
     # -------------------- Public API --------------------
 
+    @observe_story_delivery("round")
     def generate_event(
         self,
         player_state: Dict[str, Any],
@@ -617,11 +623,14 @@ class StoryGenerator:
         base_temperature = 0.85
         temperature_decay = 0.15  # 每次重试降低 0.15
 
+        oversized = ""
         for attempt in range(retry_count):
             try:
                 # Step 1: Generate story text (pure narrative, no JSON)
                 prompt = story_prompt
-                if attempt > 0 and last_error:
+                if oversized:
+                    prompt += f"\n\n[Draft]\n{oversized}\n[End draft]\n{last_error}"
+                elif attempt > 0 and last_error:
                     if language == "zh":
                         prompt += f"\n\n【上次生成失败，原因：{last_error}。请避免同样的问题。】"
                     else:
@@ -636,9 +645,11 @@ class StoryGenerator:
                 )
 
                 # A rejected draft must never be appended to the selected story.
-                cb = stream_callback if attempt == 0 and narrative_budget is None else None
                 if generation_tracker is not None:
                     generation_tracker.consume("prose")
+                if attempt:
+                    note_action("condense" if oversized else "full_rewrite")
+                    oversized = ""
                 story_text = self.client.call(
                     language=language,
                     system_prompt=sys_prompt,
@@ -649,7 +660,7 @@ class StoryGenerator:
                         if narrative_budget is not None
                         else get_generation_budget(self.quality_level.value).max_tokens
                     ),
-                    stream_callback=cb,
+                    stream_callback=None,
                     frequency_penalty=0.3,  # ★ 惩罚重复词汇，减少车轲辘话
                     presence_penalty=0.3,  # ★ 鼓励使用新词汇/新主题
                     request_timeout=self._story_request_timeout_seconds(
@@ -659,24 +670,38 @@ class StoryGenerator:
                 )
 
                 story_text = normalize_generated_story(story_text, language=language)
+                note_draft(story_text)
                 if narrative_budget is not None:
-                    correction = length_correction(story_text, narrative_budget)
+                    correction = draft_correction(story_text, narrative_budget)
                     if correction:
+                        note_action("rejected")
+                        oversized = story_text
                         raise ValueError(f"story_too_long. {correction}")
                 logger.info(f"Generated story with {len(story_text)} characters")
                 logger.debug(f"Story preview (first 200 chars): {story_text[:200]}...")
                 logger.debug(f"Story preview (last 200 chars): ...{story_text[-200:]}")
 
-                from src.ai.quick_validator import quick_validate_story
-
                 available_people_names = self._validation_people_names(
                     player_state, character_settings
                 )
-                quick_result = quick_validate_story(
-                    story_text=story_text,
-                    character_settings=character_settings,
-                    available_people=available_people_names,
-                    language=language,
+
+                def check(candidate: str) -> QuickValidationResult:
+                    return check_round_draft(
+                        candidate, player_state=player_state, character_settings=character_settings,
+                        available_people=available_people_names, language=language,
+                    )
+
+                def edit(request: str) -> str:
+                    return self._call_required_round_story(
+                        language=language, generation_tracker=generation_tracker,
+                        system_prompt=editor_instructions(language, character_settings),
+                        user_prompt=request, temperature=0.3, max_tokens=512,
+                        request_timeout=self._story_request_timeout_seconds(narrative_budget, generation_tracker),
+                    )
+
+                story_text, quick_result = review_prose(
+                    story_text, check=check, language=language, tracker=generation_tracker,
+                    replace=edit if generation_tracker is not None else None,
                 )
                 if not quick_result.passed:
                     raise ValueError("; ".join(quick_result.issues))
@@ -689,6 +714,7 @@ class StoryGenerator:
                     status_callback("generating_options")
 
                 logger.info("Step 2: Generating options based on the story...")
+                note_action("options")
                 event = option_generator.generate_options_only(
                     story_description=story_text,
                     player_state=player_state,
@@ -716,7 +742,7 @@ class StoryGenerator:
                     language=language,
                 )
 
-                if narrative_budget is not None and stream_callback:
+                if stream_callback:
                     stream_callback(story_text)
                 # Cache the event
                 if cache:
@@ -745,6 +771,7 @@ class StoryGenerator:
 
         raise ValueError("Event generation failed after all retries")
 
+    @observe_story_delivery("round")
     def generate_round_event(
         self,
         player_state: Dict[str, Any],
@@ -991,12 +1018,6 @@ class StoryGenerator:
             temperature = 0.75  # 允许更多创意
             logger.info(f"Dynamic temperature: {temperature} (new event)")
 
-        from src.ai.daily_opening import (
-            split_daily_opening_issues,
-            validate_daily_first_opening,
-        )
-        from src.ai.quick_validator import quick_validate_story
-
         # 最多尝试次数：默认仅保留 QUICK 重试的一次回退；只有启用约束增强时才走 profile 次数重试。
         # - 无 harness：避免影响现有契约测试（一次主生成 + 一次 quick 重试）
         # - 有 harness：沿用 quality_profile 的重试预算，用于高风险修复。
@@ -1029,46 +1050,21 @@ class StoryGenerator:
             available_people_names, required_people_names, language
         )
 
-        def _quick_validate_round_story_impl(candidate: str, *, model_draft: bool) -> QuickValidationResult:
-            result = quick_validate_story(
-                story_text=candidate,
-                character_settings=character_settings,
-                available_people=available_people_names,
-                required_people=required_people_names,
+        def _quick_validate_round_story_impl(candidate: str) -> QuickValidationResult:
+            result = check_round_draft(
+                candidate, player_state=player_state, character_settings=character_settings,
+                available_people=available_people_names, required_people=required_people_names,
                 language=language,
-            )
-            opening_issues = validate_daily_first_opening(
-                candidate,
-                player_state,
-                character_settings,
-                language,
-            )
-            opening_hard, opening_warnings = split_daily_opening_issues(opening_issues)
-            # Reject meta narration before spending a scarce consistency judgment.
-            # Keep excerpts out of quick issues (they are logged) and retain the
-            # final Harness gate for the exact prose returned after any repairs.
-            if model_draft and daily_mode and self._harness_enabled:
-                meta_ok, _, _ = validate_no_meta_narration(candidate, {})
-                if not meta_ok:
-                    opening_hard.append("no_meta_narration")
-            result.issues.extend(opening_hard)
-            result.warnings.extend(opening_warnings)
-            if opening_hard:
-                result.passed = False
-            result.findings = findings_from_legacy(
-                issues=result.issues,
-                warnings=result.warnings,
-                source="quick_validator",
             )
             emit_diagnostic("story_validation", phase="quick", outcome="passed" if result.passed else "rejected",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, finding_codes=[f.code for f in result.findings])
             return result
 
-        def _quick_validate_round_story(candidate: str, *, model_draft: bool = True) -> QuickValidationResult:
+        def _quick_validate_round_story(candidate: str) -> QuickValidationResult:
             try:
                 with story_diagnostic_context(attempt_id=f"{generation_operation_id}:{provider_requests_used}"):
-                    return _quick_validate_round_story_impl(candidate, model_draft=model_draft)
+                    return _quick_validate_round_story_impl(candidate)
             except StoryGenerationFailure:
                 raise
             except Exception as error:
@@ -1099,10 +1095,15 @@ class StoryGenerator:
         story_text: Optional[str] = None
         final_shape_issues: list[str] = []
         provider_requests_used = 0
-        generation_operation_id = operation_id or uuid.uuid4().hex
+        parent_context = current_request_context()
+        generation_operation_id = (
+            operation_id or (parent_context.operation_id if parent_context else None) or uuid.uuid4().hex
+        )
 
-        def _call_candidate_story(**kwargs: Any) -> str:
-            nonlocal provider_requests_used
+        had_complete_draft = False
+
+        def _call_candidate_story(*, purpose: str = "full_rewrite", **kwargs: Any) -> str:
+            nonlocal provider_requests_used, had_complete_draft
             if provider_requests_used >= max_story_requests:
                 raise GenerationBudgetError(
                     f"prose call allowance exhausted ({provider_requests_used}/{max_story_requests})"
@@ -1123,7 +1124,9 @@ class StoryGenerator:
                 )
             # Keep the same hard cast constraints after the previous draft on
             # every repair path, without duplicating them in the history prefix.
-            if cast_reminder:
+            if provider_requests_used > 1 and purpose != "fragment" and had_complete_draft:
+                kwargs["retry_action"] = purpose
+            if cast_reminder and purpose != "fragment":
                 kwargs["user_prompt"] += cast_reminder
             # Candidate prose stays private until every hard gate and option
             # construction has succeeded. Suppress provider streaming so a
@@ -1142,6 +1145,9 @@ class StoryGenerator:
                     raise
                 emit_diagnostic("story_candidate", phase="provider", outcome="passed",
                                 attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
+            if purpose != "fragment":
+                had_complete_draft = True
+                note_draft(candidate)
             candidate_hash = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
             logger.info(
                 "story_candidate operation_id=%s game_id=%s quality=%s request=%d "
@@ -1154,6 +1160,25 @@ class StoryGenerator:
                 candidate_hash,
             )
             return candidate
+
+        fragment_attempted = False
+
+        def _review_draft(candidate: str) -> tuple[str, QuickValidationResult]:
+            def edit(request: str) -> str:
+                nonlocal fragment_attempted
+                fragment_attempted = True
+                return _call_candidate_story(
+                    purpose="fragment", language=language,
+                    system_prompt=editor_instructions(language, character_settings),
+                    user_prompt=request, generation_tracker=generation_tracker,
+                    temperature=0.3, max_tokens=min(512, active_max_tokens),
+                    request_timeout=self._story_request_timeout_seconds(narrative_budget, generation_tracker),
+                )
+
+            return review_prose(
+                candidate, language=language, tracker=generation_tracker, check=_quick_validate_round_story,
+                replace=edit if not fragment_attempted and provider_requests_used < max_story_requests else None,
+            )
 
         def _emit_selected_story(candidate: str) -> None:
             emit_diagnostic("story_generation", phase="accepted", outcome="passed",
@@ -1222,6 +1247,8 @@ class StoryGenerator:
                 rule = getattr(issue, "rule_code", "")
                 dimension = issue.dimension if issue.dimension in dimensions else "unknown"
                 codes.append(rule if rule in ledger_codes else f"consistency_{dimension}")
+            if result.has_critical_issues and not result.passed:
+                note_action("rejected")
             if result.issues:
                 from src.observability.validation_evidence import emit_validation_evidence
                 emit_validation_evidence(
@@ -1292,14 +1319,17 @@ class StoryGenerator:
                 and issue not in soft_length_issues
             ]
 
-        def _check_consistency_repair(candidate: str) -> None:
+        def _check_consistency_repair(
+            candidate: str, quick: Optional[QuickValidationResult] = None,
+        ) -> None:
             """Only spend a second judgment on a locally deliverable revision."""
             nonlocal story_text, last_findings, final_shape_issues
             if candidate == story_text:
                 return
             # Keep rejection diagnostics attached to the actual revised text.
             story_text = candidate
-            quick = _quick_validate_round_story(candidate)
+            if quick is None:
+                quick = _quick_validate_round_story(candidate)
             last_findings = list(quick.findings)
             if not quick.passed:
                 raise StoryGenerationFailure(
@@ -1348,7 +1378,8 @@ class StoryGenerator:
 
         def _call_consistency_repair(**kwargs: Any) -> str:
             candidate = _call_candidate_story(**kwargs)
-            _check_consistency_repair(candidate)
+            candidate, quick = _review_draft(candidate)
+            _check_consistency_repair(candidate, quick)
             return candidate
 
         def _build_shape_retry_instruction(
@@ -1570,7 +1601,7 @@ class StoryGenerator:
                 logger.info(f"Generated round story with {len(story_text)} characters")
 
                 # Step 1.4: Quick rule-based validation (before AI validation)
-                quick_result = _quick_validate_round_story(story_text)
+                story_text, quick_result = _review_draft(story_text)
                 last_findings = list(quick_result.findings)
                 _log_findings(
                     last_findings,
@@ -1638,6 +1669,7 @@ class StoryGenerator:
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,
                         user_prompt=retry_prompt,
+                        purpose="condense" if "story_too_long" in initial_shape_issues else "full_rewrite",
                         temperature=0.65,
                         max_tokens=active_max_tokens,
                         stream_callback=stream_callback,
@@ -1653,7 +1685,7 @@ class StoryGenerator:
                         len(story_text),
                     )
 
-                    retry_result = _quick_validate_round_story(story_text)
+                    story_text, retry_result = _review_draft(story_text)
                     last_findings = list(retry_result.findings)
                     _log_findings(
                         last_findings,
@@ -1743,15 +1775,17 @@ class StoryGenerator:
 
                 hard_shape_issues = _hard_shape_issues(story_text)
                 final_shape_issues = hard_shape_issues
-                requires_shape_retry = (
-                    not quick_retry_used or "story_too_long" in hard_shape_issues
-                )
-                if (
-                    hard_shape_issues
-                    and allow_quick_regeneration
-                    and requires_shape_retry
-                    and provider_requests_used < max_story_requests
-                ):
+                # Keep the latest complete draft across repeated overruns.
+                # Never stack prior drafts in the prompt or reset the allowance.
+                while hard_shape_issues and allow_quick_regeneration:
+                    note_action("rejected")
+                    if provider_requests_used >= max_story_requests or (
+                        generation_tracker is not None
+                        and generation_tracker.prose_calls >= generation_tracker.budget.prose_call_limit
+                    ):
+                        break
+                    if quick_retry_used and "story_too_long" not in hard_shape_issues:
+                        break
                     logger.warning(
                         "Story shape validation failed: %s", hard_shape_issues
                     )
@@ -1766,7 +1800,9 @@ class StoryGenerator:
                             ["篇幅超过上限。" if language == "zh" else "The story is over the word limit."],
                             shape_instruction=instruction,
                         )
+                    previous_draft = story_text
                     story_text = _call_candidate_story(
+                        purpose="condense" if "story_too_long" in hard_shape_issues else "full_rewrite",
                         language=language,
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,
@@ -1780,15 +1816,19 @@ class StoryGenerator:
                             narrative_budget, generation_tracker
                         ),
                     )
+                    story_text, retry_quick_result = _review_draft(story_text)
                     final_shape_issues = _hard_shape_issues(story_text)
-                    retry_quick_result = _quick_validate_round_story(story_text)
                     last_findings = list(retry_quick_result.findings)
                     if not retry_quick_result.passed:
                         raise ValueError(
                             "Story shape validation failed: "
                             + "; ".join(final_shape_issues + retry_quick_result.issues)
                         )
+                    if not narrative_budget or story_text == previous_draft or "story_too_long" not in final_shape_issues:
+                        break
+                    hard_shape_issues = final_shape_issues
                 if final_shape_issues:
+                    note_action("rejected")
                     retry_hint = _build_shape_retry_instruction(final_shape_issues, story_text)
                     raise ValueError(
                         "Story shape validation failed: " + "; ".join(final_shape_issues)
@@ -1859,7 +1899,7 @@ class StoryGenerator:
                             narrative_budget, generation_tracker
                         ),
                     )
-                    repeat_retry_validation = _quick_validate_round_story(story_text)
+                    story_text, repeat_retry_validation = _review_draft(story_text)
                     last_findings = list(repeat_retry_validation.findings)
                     repeat_retry_shape_issues = _hard_shape_issues(story_text)
                     final_shape_issues = repeat_retry_shape_issues
@@ -1916,6 +1956,7 @@ class StoryGenerator:
                 # Harness 检查（仅在开启时执行），支持在无效内容上继续 retry
                 if self._harness_enabled and self._validation_pipeline:
                     diagnostic_context = {
+                        **self._extract_validation_context(player_state, character_settings),
                         "diagnostic_attempt": provider_requests_used,
                         "daily_mode": daily_mode,
                         "character_settings": character_settings,
@@ -1983,6 +2024,7 @@ class StoryGenerator:
                     )
 
                     if terminal_validation_failed:
+                        note_action("rejected")
                         last_findings = [ValidationFinding(
                             code=str(failure.constraint_type), severity=FindingSeverity.HARD,
                             confidence=1.0, source="harness", message=str(failure.evidence),
@@ -2064,6 +2106,7 @@ class StoryGenerator:
                         1
                         for finding in last_findings
                         if finding.severity is FindingSeverity.WARNING
+                        and finding.code not in {"AMBIGUOUS_META_WORD", "AMBIGUOUS_ERA_TERM"}
                     )
                 )
                 if soft_warning_count:
@@ -2083,6 +2126,7 @@ class StoryGenerator:
                 if status_callback:
                     status_callback("generating_options")
 
+                note_action("options")
                 event = option_generator.generate_options_only(
                     story_description=story_text,
                     player_state=player_state,
@@ -2244,6 +2288,7 @@ class StoryGenerator:
             )
             fallback_options = OptionGenerator.complete_new_event_options(
                 [],
+                character_settings=character_settings,
                 story_description=best_soft_story_text,
                 language=language,
                 decision_history=player_state.get("decision_history", []),
@@ -2287,6 +2332,7 @@ class StoryGenerator:
             emit_diagnostic("story_fallback", phase="selection", outcome="accepted",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, used_fallback=True, reason="soft_warning")
+            note_action("reuse")
             _emit_selected_story(best_soft_story_text)
             return event
 
@@ -2297,6 +2343,7 @@ class StoryGenerator:
             )
             fallback_options = OptionGenerator.complete_new_event_options(
                 [],
+                character_settings=character_settings,
                 story_description=best_valid_story_text,
                 language=language,
                 decision_history=player_state.get("decision_history", []),
@@ -2323,6 +2370,7 @@ class StoryGenerator:
             emit_diagnostic("story_fallback", phase="selection", outcome="accepted",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, used_fallback=True, reason="historical")
+            note_action("reuse")
             _emit_selected_story(best_valid_story_text)
             return event
 
@@ -2337,7 +2385,7 @@ class StoryGenerator:
                 safe_opening = normalize_generated_story(safe_opening, language=language)
                 # The local template may quote a writing goal like “这个故事”.
                 # Keep its original cast, era, safety and structure checks.
-                safe_result = _quick_validate_round_story(safe_opening, model_draft=False)
+                safe_result = _quick_validate_round_story(safe_opening)
                 if (
                     safe_result.passed
                     and not _hard_shape_issues(safe_opening)
@@ -2345,6 +2393,7 @@ class StoryGenerator:
                 ):
                     fallback_options = OptionGenerator.complete_new_event_options(
                         opening_choices,
+                        character_settings=character_settings,
                         story_description=safe_opening,
                         language=language,
                         decision_history=player_state.get("decision_history", []),
@@ -2385,6 +2434,7 @@ class StoryGenerator:
                     emit_diagnostic("story_fallback", phase="selection", outcome="accepted",
                                     game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                     attempt=provider_requests_used, used_fallback=True, reason="safe_first_day")
+                    note_action("fallback")
                     _emit_selected_story(safe_opening)
                     return event
                 logger.warning(

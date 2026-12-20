@@ -8,6 +8,8 @@ from typing import Any
 
 import pytest
 
+from src.ai.quick_validator import QuickValidationResult
+
 from config.feature_flags import reset_features, set_feature
 from src.game.daily_timeline import build_daily_timeline
 from src.ai.budgets import (
@@ -33,7 +35,6 @@ from src.game.character_creation import CharacterCreator
 from src.game.story_service import StoryService
 
 pytestmark = [pytest.mark.unit]
-
 
 
 def test_daily_dict_world_model_downgrades_stale_projection_and_exposes_tail() -> None:
@@ -215,7 +216,7 @@ def test_legacy_event_entry_passes_active_quality_to_prompt_and_budget(
     monkeypatch.setattr("src.ai.story_generator.get_story_only_prompt", prompt_builder)
     monkeypatch.setattr(
         "src.ai.quick_validator.quick_validate_story",
-        lambda **_kwargs: SimpleNamespace(passed=True, issues=[]),
+        lambda **_kwargs: QuickValidationResult(passed=True),
     )
     client = RecordingClient("林岚按约定抵达车站，与伙伴确认下一步安排。")
     generator = StoryGenerator(client, quality_level=quality)
@@ -263,7 +264,7 @@ def test_daily_legacy_story_entry_injects_resolved_tail_and_only_projection_habi
     monkeypatch.setattr("src.ai.story_generator.get_story_only_prompt", prompt_builder)
     monkeypatch.setattr(
         "src.ai.quick_validator.quick_validate_story",
-        lambda **_kwargs: SimpleNamespace(passed=True, issues=[], warnings=[]),
+        lambda **_kwargs: QuickValidationResult(passed=True),
     )
     client = RecordingClient(
         "孙悟空回到花果山，沿着石阶走进水帘洞，与群猴确认山中近况。"
@@ -805,7 +806,7 @@ def test_regeneration_uses_active_master_budget(
     rewriter = StoryRewriter(client, quality_level="master")
     monkeypatch.setattr(
         "src.ai.quick_validator.quick_validate_story",
-        lambda **_kwargs: SimpleNamespace(passed=True, issues=[]),
+        lambda **_kwargs: QuickValidationResult(passed=True),
     )
 
     result = rewriter.regenerate_story(

@@ -15,7 +15,10 @@ from src.ai.budgets import (
 from src.ai.generator import EventGenerator
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
+from src.ai.quick_validator import QuickValidationResult
 from src.ai.story_exceptions import StoryContinuationFailure
+from src.ai.story_delivery import editor_instructions, review_prose
+from src.observability.story_delivery import note_action, note_draft, observe_story_delivery
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
 
@@ -66,6 +69,17 @@ class StoryService:
             prompt, tracker, generate, status_callback=status_callback
         )
 
+    def _edit_sentence(
+        self, prompt: str, settings: Dict[str, Any], tracker: GenerationCallTracker,
+    ) -> str:
+        return self.ai_generator.generate_completion(
+            prompt=prompt, system_prompt=editor_instructions(self.language, settings),
+            language=self.language, thinking=False, temperature=0.3, retry_count=1,
+            max_tokens=min(512, tracker.budget.max_output_tokens), generation_tracker=tracker,
+            request_timeout=tracker.cap_timeout(STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS),
+        )
+
+    @observe_story_delivery("choice")
     def generate_story_continuation(
         self,
         event_description: str,
@@ -191,12 +205,18 @@ class StoryService:
         ]
         if player_name and player_name not in available_people_names:
             available_people_names.append(player_name)
-        result = quick_validate_story(
-            story_text=continuation,
-            character_settings=character_settings,
-            available_people=available_people_names,
-            language=self.language,
-        )
+
+        def review(text: str) -> tuple[str, QuickValidationResult]:
+            return review_prose(
+                text, language=self.language, tracker=generation_tracker,
+                check=lambda draft: quick_validate_story(
+                    draft, character_settings=character_settings,
+                    available_people=available_people_names, language=self.language,
+                ),
+                replace=lambda prompt: self._edit_sentence(prompt, character_settings, generation_tracker),
+            )
+
+        continuation, result = review(continuation)
         if result.passed:
             return continuation
 
@@ -229,15 +249,11 @@ class StoryService:
 
         # The original has failed a required check. Budget exhaustion must
         # reach the caller before the staged choice is committed.
+        note_action("full_rewrite")
         retry_continuation = self._continuation_draft(
             retry_prompt, sys_prompt, generation_tracker, 0.65, status_callback
         )
-        retry_result = quick_validate_story(
-            story_text=retry_continuation,
-            character_settings=character_settings,
-            available_people=available_people_names,
-            language=self.language,
-        )
+        retry_continuation, retry_result = review(retry_continuation)
         if retry_result.passed:
             return retry_continuation
 
@@ -376,11 +392,13 @@ class StoryService:
 
         # A rejected choice cannot fall back to that rejected text. Check the
         # actual edited output locally before spending the final judgment.
+        note_action("rejected")
+        note_action("full_rewrite")
         revised = self._continuation_draft(
             original_prompt + validation.fix_instructions,
             sys_prompt, generation_tracker, 0.7, status_callback,
         )
-        self._quick_validate_and_retry_continuation(
+        revised = self._quick_validate_and_retry_continuation(
             revised, character_settings, state.player_name or "", original_prompt,
             sys_prompt, generation_tracker, allow_retry=False,
         )
@@ -561,6 +579,7 @@ class StoryService:
         logger.error("%s: %s", message, last_error)
         raise StoryContinuationFailure(f"{message}: {last_error}")
 
+    @observe_story_delivery("custom")
     def generate_custom_choice_result(
         self,
         event_description: str,
@@ -606,6 +625,7 @@ class StoryService:
         )
 
         last_error = None
+        previous_body = ""
         for attempt in range(2):
             try:
                 prompt = user_prompt
@@ -616,6 +636,10 @@ class StoryService:
                         else f"\n\nPrevious attempt failed. {last_error} Return corrected, complete JSON."
                     )
 
+                if attempt:
+                    if previous_body:
+                        prompt += "\n[Draft to shorten]\n" + previous_body + "\n[End draft]"
+                    note_action("condense" if previous_body else "full_rewrite")
                 result = self.ai_generator.generate_completion_json(
                     prompt=prompt,
                     system_prompt=system_prompt,
@@ -629,13 +653,16 @@ class StoryService:
                     ),
                 )
                 if result:
-                    correction = length_correction(str(result.get("story_continuation") or ""), budget)
+                    body = str(result.get("story_continuation") or "")
+                    note_draft(body)
+                    correction = length_correction(body, budget)
                     if correction:
+                        note_action("rejected")
+                        previous_body = body
                         last_error = f"story_too_long. {correction}"
                         continue
                     validation_error = self._validate_custom_choice_result_story(
-                        result,
-                        character_settings or {},
+                        result, character_settings or {}, generation_tracker,
                     )
                     if validation_error:
                         last_error = validation_error
@@ -663,8 +690,9 @@ class StoryService:
         self,
         result: Dict[str, Any],
         character_settings: Dict[str, Any],
+        tracker: GenerationCallTracker,
     ) -> str:
-        """Return a consistency error for generated custom-choice story JSON."""
+        """Repair only the prose. The selected outcome and effects stay intact."""
         story = str(result.get("story_continuation") or "").strip()
         if not story:
             return "story_continuation 为空"
@@ -677,12 +705,16 @@ class StoryService:
             for p in _collect_available_people(character_settings)
             if p.get("name")
         ]
-        validation = quick_validate_story(
-            story_text=story,
-            character_settings=character_settings,
-            available_people=available_people_names,
-            language=self.language,
+        edited, validation = review_prose(
+            story, language=self.language, tracker=tracker,
+            check=lambda draft: quick_validate_story(
+                draft, character_settings=character_settings,
+                available_people=available_people_names, language=self.language,
+            ),
+            replace=lambda prompt: self._edit_sentence(prompt, character_settings, tracker),
         )
         if validation.passed:
+            if edited != story:
+                result["story_continuation"] = edited
             return ""
         return "; ".join(validation.issues)

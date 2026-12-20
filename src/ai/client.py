@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional
@@ -32,6 +33,7 @@ from src.ai.utils import extract_json
 from src.observability.model_telemetry import (
     ModelCallContext,
     emit_model_call,
+    normalized_token_usage,
     retry_feedback_message,
 )
 from src.observability.request_context import current_request_context
@@ -75,11 +77,6 @@ class AIUsage:
     prompt_cache_hit_tokens: Optional[int]
     prompt_cache_miss_tokens: Optional[int]
     streamed: bool
-
-
-def _usage_value(usage: Any, name: str) -> Optional[int]:
-    value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
-    return int(value) if isinstance(value, (int, float)) else None
 
 
 def _is_deepseek_v4(model: str) -> bool:
@@ -189,6 +186,8 @@ class AIClient:
         use_model = model or self.model
         started_at = time.monotonic()
         telemetry_context = self._telemetry_context(model=use_model, attempt=0)
+        # The iterator may be consumed or closed under another user's request.
+        origin = copy_context()
         try:
             if generation_tracker is not None:
                 generation_tracker.assert_before_provider_call()
@@ -219,9 +218,8 @@ class AIClient:
                 **extra_params,
             )
         except BaseException as error:
-            emit_model_call(
-                telemetry_context,
-                "failure",
+            origin.run(
+                emit_model_call, telemetry_context, "failure",
                 started_at,
                 error=error,
                 streamed=True,
@@ -245,9 +243,8 @@ class AIClient:
                     if getattr(chunk, "usage", None) is not None:
                         terminal_usage = chunk.usage
                     yield chunk
-                emit_model_call(
-                    telemetry_context,
-                    "success",
+                origin.run(
+                    emit_model_call, telemetry_context, "success",
                     started_at,
                     usage=terminal_usage,
                     streamed=True,
@@ -255,9 +252,8 @@ class AIClient:
                     output_size=output_size,
                 )
             except BaseException as error:
-                emit_model_call(
-                    telemetry_context,
-                    "failure",
+                origin.run(
+                    emit_model_call, telemetry_context, "failure",
                     started_at,
                     error=error,
                     usage=terminal_usage,
@@ -671,13 +667,14 @@ class AIClient:
     ) -> None:
         if usage is None:
             return
+        counts = normalized_token_usage(usage) or {}
         telemetry = AIUsage(
             model=model,
-            prompt_tokens=_usage_value(usage, "prompt_tokens"),
-            completion_tokens=_usage_value(usage, "completion_tokens"),
-            total_tokens=_usage_value(usage, "total_tokens"),
-            prompt_cache_hit_tokens=_usage_value(usage, "prompt_cache_hit_tokens"),
-            prompt_cache_miss_tokens=_usage_value(usage, "prompt_cache_miss_tokens"),
+            prompt_tokens=counts.get("prompt_tokens"),
+            completion_tokens=counts.get("completion_tokens"),
+            total_tokens=counts.get("total_tokens"),
+            prompt_cache_hit_tokens=counts.get("prompt_cache_hit_tokens"),
+            prompt_cache_miss_tokens=counts.get("prompt_cache_miss_tokens"),
             streamed=streamed,
         )
         if callback is not None:

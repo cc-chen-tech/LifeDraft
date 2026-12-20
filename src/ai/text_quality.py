@@ -54,11 +54,22 @@ def normalize_chinese_punctuation(text: Optional[str]) -> Optional[str]:
     return normalized
 
 
+# Only strip verifiable state records. Substrings such as "供暖系统："
+# or a sentence discussing rules are ordinary prose, including in brackets.
+_STAT = r"(?:energy|mood|knowledge|wealth|精力值?|情绪值?|知识值?|财富值?)\s*[:：]?\s*[+-]\s*\d+"
 INTERNAL_STATE_PATTERNS = [
-    re.compile(r"【[^】]*(状态|系统|数值|判定)[^】]*】"),
-    re.compile(r"\b(energy|mood|knowledge)\s*[+-]?\s*\d+", re.IGNORECASE),
-    re.compile(r"(系统|AI|模型|规则|状态栏|数值|判定)[:：][^\n。！？]*"),
+    re.compile(rf"【(?:状态|系统|数值|判定|状态栏)[:：]\s*{_STAT}(?:\s*[,，、;；]\s*{_STAT})*】", re.I),
+    re.compile(
+        rf"(?:【(?:状态|系统|数值|判定|状态栏)】\s*|(?:系统判定|状态栏|系统|数值|判定)[:：]\s*)?"
+        rf"(?<![a-zA-Z]){_STAT}(?:\s*[,，、;；]\s*{_STAT})*",
+        re.I,
+    ),
 ]
+
+
+def has_prose(text: str) -> bool:
+    """An otherwise successful reply can contain just punctuation or whitespace."""
+    return any(char.isalnum() for char in text)
 
 
 def validate_narrative_quality(

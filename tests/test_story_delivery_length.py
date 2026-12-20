@@ -116,13 +116,12 @@ def test_ordinary_phrases_reach_the_daily_choices_without_a_spurious_retry(add_c
         + "Mara studied the harbor. " * 140
         + "The power system failed. She had to turn off the engine."
     )
-    replies = [(story + " End your turn.", "stop")] if add_command else []
-    replies.extend([(story, "stop"), (json.dumps(_OPTIONS), "stop")])
+    replies = [(story + (" End your turn." if add_command else ""), "stop"), (json.dumps(_OPTIONS), "stop")]
     chunks = []
     with provider(*replies) as (gen, requests, _):
         event = _daily(gen, "en", chunks)
     assert chunks == [event.event_description] == [story]
-    assert len(requests) == (3 if add_command else 2)
+    assert len(requests) == 2
     prompt = requests[-1][0]["messages"][-1]["content"]
     assert story in prompt and "End your turn." not in prompt
     assert event.delivery_notice is None and len(event.options) == 3
@@ -896,7 +895,7 @@ def test_repeated_unknown_person_in_shorter_draft_cannot_be_delivered(foreign):
 
 @pytest.mark.parametrize("language", ["en", "zh"])
 @pytest.mark.parametrize("operation", ["regenerate", "opening", "choice", "daily"])
-def test_whole_story_edits_rebuild_the_scene_from_plot_and_preserve_ending(language, operation):
+def test_whole_story_edits_shorten_the_actual_scene_and_preserve_key_sentences(language, operation):
     from src.game.character_creation import CharacterCreator
     from src.game.story_service import StoryService
 
@@ -905,11 +904,11 @@ def test_whole_story_edits_rebuild_the_scene_from_plot_and_preserve_ending(langu
         detail = "潮" * 75 + "。"
         end = "她收好钥匙。"
         final = scene + "海面映出微光。" * (140 if operation in {"regenerate", "daily"} else 47) + end
-        markers = ("情节提纲", "四个自然段", "结尾", "整段", "每段约")
+        markers = ("精简这份原稿", "四个自然段", "结尾", "关键句", "每段约")
     else:
         scene, detail, end = "Mara waited.", ("Rain. " * 49).strip(), "She kept the key."
         final = scene + " Light filled the room." * (155 if operation in {"regenerate", "daily"} else 80) + " " + end
-        markers = ("plot notes", "four compact paragraphs", "ending", "entire", "words each")
+        markers = ("Shorten this draft", "four compact paragraphs", "ending", "key sentences", "words each")
     gap = "" if language == "zh" else " "
     rejected = "\n\n".join([scene + gap + detail] + [detail] * 20 + [detail + gap + end])
     chunks = []
@@ -1233,9 +1232,9 @@ def test_manual_motion_does_not_hide_an_actual_command_or_stream_the_rejected_dr
     story = "Mara checked the brass fittings. " * 115 + '"Then turn it by hand and let me see."'
     with_ui = story + " Click End Turn."
     chunks = []
-    with provider((with_ui, "stop"), (story, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
+    with provider((with_ui, "stop"), (json.dumps(_OPTIONS), "stop")) as (gen, requests, _):
         event = _daily(gen, "en", chunks)
-    assert len(requests) == 3 and "Click End Turn" not in str(requests[-1][0]["messages"])
+    assert len(requests) == 2 and "Click End Turn" not in str(requests[-1][0]["messages"])
     assert chunks == [event.event_description] == [story]
     assert event.delivery_notice is None and len(event.options) == 3
 
@@ -1276,13 +1275,12 @@ def test_instrument_references_reach_the_option_prompt_without_a_rewrite(control
         + "A gull called. " * 125
         + '"It might save you a broken rib," she said.'
     )
-    replies = [(story + control, "stop")] if control else []
-    replies.extend([(story, "stop"), (json.dumps(_OPTIONS), "stop")])
+    replies = [(story + control, "stop"), (json.dumps(_OPTIONS), "stop")]
     chunks = []
     with provider(*replies) as (gen, requests, _):
         event = _daily(gen, "en", chunks)
     assert chunks == [story] == [event.event_description]
-    assert len(requests) == (3 if control else 2)
+    assert len(requests) == 2
     prompt = requests[-1][0]["messages"][-1]["content"]
     assert story in prompt and (not control or control not in prompt)
     assert len(event.options) == 3 and event.delivery_notice is None
@@ -1478,13 +1476,26 @@ def test_story_phrases_reach_options(scene, add_command):
 
 def _assert_story_reaches_options(scene, add_command):
     story = scene + " Mara inspected the wooden door." * 110
-    replies = [(story + " End your turn.", "stop")] if add_command else []
-    replies.extend([(story, "stop"), (json.dumps(_OPTIONS), "stop")])
+    replies = [(story + (" End your turn." if add_command else ""), "stop"), (json.dumps(_OPTIONS), "stop")]
     chunks = []
     with provider(*replies) as (gen, requests, _):
         event = _daily(gen, "en", chunks)
     assert chunks == [event.event_description] == [story]
-    assert len(requests) == (3 if add_command else 2)
+    assert len(requests) == 2
     prompt = requests[-1][0]["messages"][-1]["content"]
     assert story in prompt and "End your turn." not in prompt
     assert event.delivery_notice is None and len(event.options) == 3
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "They want to turn this place into a café.",
+        "Mara set the level on the stone sill. The woman looked at the seam, then at Mara’s level.",
+        "The level's bubble drifted. She looked at the level one more time. The bubble held. "
+        "She lifted the level, wiped grit from its base, and set it down again.",
+    ],
+)
+@pytest.mark.parametrize("add_command", [False, True])
+def test_accented_conversions_and_repeated_instruments_reach_options(scene, add_command):
+    _assert_story_reaches_options(scene, add_command)

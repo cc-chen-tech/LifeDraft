@@ -2,7 +2,9 @@
 
 import pytest
 
-from src.ai.quick_validator import QuickValidator, quick_validate_story
+from src.ai.quick_validator import quick_validate_story
+
+from tests.compare_story_signals import control_words, signal_words
 
 pytestmark = pytest.mark.unit
 
@@ -98,12 +100,11 @@ pytestmark = pytest.mark.unit
     ],
 )
 def test_physical_meaning_keeps_ordinary_words_local_to_the_occurrence(text):
-    validator = QuickValidator()
-    assert not validator._check_forbidden_words(text, "en")
+    assert not control_words(text)
     assert quick_validate_story(text, language="en").passed
     for label in ("Press Save.", "End your turn.", "Click Next Level."):
-        assert len(validator._check_forbidden_words(f"{text} {label}", "en")) == 1
-        assert len(validator._check_forbidden_words(f"{label} {text}", "en")) == 1
+        assert len(control_words(f"{text} {label}")) == 1
+        assert len(control_words(f"{label} {text}")) == 1
 
 
 @pytest.mark.parametrize(
@@ -223,8 +224,8 @@ def test_physical_meaning_keeps_ordinary_words_local_to_the_occurrence(text):
     ],
 )
 def test_tool_and_motion_exceptions_do_not_override_gameplay_or_controls(text):
-    hits = QuickValidator()._check_forbidden_words(text, "en")
-    assert len(hits) == 1, hits
+    hits = signal_words(text)
+    assert hits, text
 
 
 @pytest.mark.parametrize(
@@ -241,11 +242,10 @@ def test_tool_and_motion_exceptions_do_not_override_gameplay_or_controls(text):
 @pytest.mark.parametrize("prefix", ["Click First", "Press Next,", "Choose the button labeled Please"])
 @pytest.mark.parametrize("quotes", ['""', "“”", "''", "‘’"])
 def test_step_before_a_quoted_control_still_marks_the_action_as_ui(label, prefix, quotes):
-    validator = QuickValidator()
     control = f"{prefix} {quotes[0]}{label}{quotes[1]}."
     narrative = f"{prefix} {quotes[0]}Continue{quotes[1]}. {label}."
-    assert len(validator._check_forbidden_words(control, "en")) == 1
-    assert not validator._check_forbidden_words(narrative, "en")
+    assert len(signal_words(control)) == 1
+    assert not control_words(narrative)
 
 
 @pytest.mark.parametrize(
@@ -282,11 +282,10 @@ def test_step_before_a_quoted_control_still_marks_the_action_as_ui(label, prefix
     ],
 )
 def test_recognize_a_tool_or_a_motion_when_the_noun_is_not_repeated(text):
-    validator = QuickValidator()
     assert quick_validate_story(text, language="en").passed
     for signal in ("Click Level Up.", "End your turn."):
-        assert validator._check_forbidden_words(text + " " + signal, "en") == (
-            validator._check_forbidden_words(signal, "en")
+        assert control_words(text + " " + signal) == (
+            control_words(signal)
         )
 
 
@@ -347,4 +346,4 @@ def test_recognize_a_tool_or_a_motion_when_the_noun_is_not_repeated(text):
     ],
 )
 def test_a_physical_object_elsewhere_does_not_license_game_text(text):
-    assert QuickValidator()._check_forbidden_words(text, "en")
+    assert signal_words(text)
