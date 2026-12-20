@@ -190,10 +190,11 @@ _CARRIED_LEVEL = _before(
     rf"|(?:saw|see|seen|found|find)[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
 )
 _LEVEL_BUBBLE = _before(rf"(?:the[ \t]+)?bubble[ \t]+(?:in|inside|on)[ \t]+{_TOOL_OWNER}")
-_TOOL_LIST = _after(
+_OTHER_TOOLS = (
     r"and[ \t]+(?:a|the|two|some)[ \t]+"
     r"(?:notebooks?|rulers?|pencils?|tape[ \t]+measures?|measuring[ \t]+tape|hammers?|chisels?)"
 )
+_TOOL_LIST = _after(_OTHER_TOOLS)
 _MATERIAL_LEVEL = _before(rf"{_TOOL_OWNER}[ \t]+{_LEVEL_MATERIAL}")
 _SUPPLIES = re.compile(
     r"^,?[ \t]+(?:and[ \t]+)?(?:a|the)[ \t]+(?:tin|box|roll|coil|bag|jar)[ \t]+of\b", re.I
@@ -236,8 +237,10 @@ _LEVEL_ACTION = _after(
     r"(?:camera|tripod|head|platform|table|beam|floor|frame|shelf|ground)"
 )
 _INSTRUMENT = re.compile(
-    rf"\b(?:(?:spirit|laser|bubble|borrowed|{_LEVEL_MATERIAL}|(?:builder|carpenter|surveyor)['’]s)"
-    rf"[ \t]+level|{_HOLD_TOOL}[ \t]+{_TOOL_OWNER}[ \t]+level)\b", re.I,
+    rf"\b(?:(?:spirit|laser|bubble|{_LEVEL_MATERIAL}|(?:builder|carpenter|surveyor)['’]s)"
+    rf"[ \t]+level|{_HOLD_TOOL}[ \t]+{_TOOL_OWNER}[ \t]+level"
+    rf"|{_TOOL_OWNER}[ \t]+(?:borrowed[ \t]+)?level(?=[ \t]+{_OTHER_TOOLS}\b)"
+    r"|tool[ -]?(?:roll|box|belt|kit))\b", re.I,
 )
 _HANDLE_INSTRUMENT = _before(
     rf"(?:(?:lower|lift|check)(?:s|ed|ing)?|rais(?:e[ds]?|ing)|mov(?:e[sd]?|ing)|reads?|carried"
@@ -356,7 +359,16 @@ _OBJECT_START = re.compile(
 _ENDANGERED = re.compile(rf"{_STRUCTURE}\b", re.I)
 _STORAGE = re.compile(
     r"\b(?:files?|slots?|game|progress|document|software|menu|profile|data|settings|screen|checkpoint|disk|"
-    r"quick[- ]?save|backup|app|photos?|images?|drafts?|recordings?)\b", re.I,
+    r"quick[- ]?save|backup|app|photos?|images?|drafts?|recordings?|e-?mails?|notes?|videos?|spreadsheets?|"
+    r"databases?|downloads?|bookmarks?|screenshots?|attachments?|webpages?|passwords?|code)\b"
+    r"|\b[\w-]+\.[a-z][\w-]{0,11}\b", re.I,
+)
+# The nearer object need not have an article. "Opened Notes" and
+# "opened report.txt" both interrupt a reference to a physical structure.
+_OPENED_OBJECT = re.compile(
+    r"\b(?:(?:open|edit|download|import|export|upload|attach|view|record)(?:s|ed|ing)?"
+    r"|(?:creat|typ|chang|writ)(?:e[sd]?|ing)|cop(?:y|ies|ied|ying)|scan(?:s|ned|ning)?|wrote)"
+    r"[ \t]+(?!it\b|them\b|up\b|out\b|back\b|down\b)[\w-]+", re.I,
 )
 
 _PRESERVATION_COST = _before(
@@ -594,8 +606,14 @@ _HARDWARE_MODIFIER = (
     rf"(?:{_STEP_WORD}|{_GESTURE_ADVERB}|(?:once|twice|(?:{_CARDINAL}|\d+)[ \t]+times)"
     r"(?:[ \t]+(?:more|in[ \t]+succession))?)"
 )
-_UI_PREFIX = (
-    rf"\b{_UI_VERB}\s+"
+# Keep inflected operations out of the imperative grammar: she can
+# choose to do something or press a physical switch. An explicit label
+# or an actual name after a click still describes a control.
+_NARRATED_OPERATION = (
+    r"(?P<narrated>(?:click|push|press|touch|select)(?:s|es|ed|ing)|tap(?:s|ped|ping)"
+    r"|hit(?:s|ting)|chose[n]?|choos(?:es|ing)|activat(?:es|ed|ing))"
+)
+_UI_DETAILS = (
     # Prefer a location ("a click on the first turn") over treating
     # "on" as part of the command and "first" as an instruction step.
     r"(?P<on>on\s+)??(?:(?:the|an?)\s+)?"
@@ -627,9 +645,11 @@ _LABEL_PHRASE = (
 _LABEL_MODIFIERS = (
     rf"(?:{_TURN_DETERMINER}[ \t]+)?(?:(?!(?:{_NOUN_BOUNDARY}|without|despite)\b)[a-z-]+[ \t]+){{0,4}}"
 )
+_UI_PREFIX = rf"\b{_UI_VERB}\s+{_UI_DETAILS}"
 _UI_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE})$", re.I)
 _UI_NOUN_COMMAND = re.compile(_UI_PREFIX + rf"(?P<phrase>{_LABEL_PHRASE}{_LABEL_MODIFIERS})$", re.I)
-_COMMAND_START = re.compile(_UI_PREFIX, re.I)
+_COMMAND_START = re.compile(rf"\b(?:{_UI_VERB}|{_NARRATED_OPERATION})\s+{_UI_DETAILS}", re.I)
+_ACTION_TITLE = re.compile(r"(?:(?:[A-Z][a-z-]+|the|a|an|in|of|to|on|with|for)[ \t]+){0,6}\Z")
 # An unquoted request still introduces the label in "saw him click Tell
 # Her to ...". The subject of "click" is not the subject of "Tell".
 _EMBEDDED_REQUEST = re.compile(
@@ -671,6 +691,15 @@ _DISPLAY_PART = (
 )
 _PLAY_OR_DISPLAY = re.compile(
     rf"\b(?:{_INTERFACE_NAME}|{_CONTROL_NOUN}|system|match(?:es)?|stages?|rewards?|levels?|turns?)\b", re.I,
+)
+# In "the key that turns the lock", turns is the predicate, not a
+# reward or a count. Strip the relative verb only, not the whole reason.
+_RELATIVE_ROTATION = re.compile(
+    r"\b(?:that|which)[ \t]+(?:(?:can|could|will|still|actually)[ \t]+){0,2}turns?\b", re.I,
+)
+_LEVEL_INTERFACE = re.compile(
+    rf"\b(?:{_CONTROL_NOUN}|{_INTERFACE_NAME}|game|difficulty|selector|settings|score|ranking|rewards?|"
+    r"bonuses|bonus|skill|upgrade|unlocked|progress|level|stage)\b", re.I,
 )
 _DISPLAY_MODIFIER = re.compile(rf"\b(?:on-?screen|virtual|{_DISPLAY_PART})\b", re.I)
 _DISPLAY_LOCATION = re.compile(
@@ -1151,7 +1180,7 @@ def _depicts_scene(content: str) -> bool:
     )
 
 
-def _enclosing_command(lead: str, word: str = "") -> bool:
+def _enclosing_command(lead: str, word: str = "", *, titled: bool = False) -> bool:
     """Keep the governing instruction when a label embeds a second clause."""
     lead = _join_titles(lead)
     # A previous prompt in a closed quotation does not own the next verb.
@@ -1177,6 +1206,12 @@ def _enclosing_command(lead: str, word: str = "") -> bool:
         if not _narration_resumes(content):
             return True
     for start in _COMMAND_START.finditer(clause):
+        if start["narrated"]:
+            if start["quoted"] or start["caption"]:
+                return True
+            if titled and _ACTION_TITLE.match(clause, start.end()):
+                return True
+            continue
         prefix = clause[:start.start()]
         if _EMBEDDED_REQUEST.match(clause, start.end()):
             return True
@@ -1352,12 +1387,33 @@ def _tabletop_turn(before: str, after: str, position: re.Match[str]) -> bool:
     return bool(games and not _ROUTE.search(lead, games[-1].end()))
 
 
+def _recent_instrument(text: str, start: int, after: str) -> bool:
+    """Resolve the last tool reference only up to a change of context."""
+    recent = text[max(0, start - 1024):start]
+    tools = list(_INSTRUMENT.finditer(recent))
+    if not tools:
+        return False
+    right = _sentence_sides("", after)[1]
+    if _LEVEL_INTERFACE.search(right):
+        return False
+    # The same instrument may be read and then moved. A different,
+    # unqualified level or the controls for one ends the reference.
+    for cue in _LEVEL_INTERFACE.finditer(recent, tools[-1].end()):
+        if cue[0].lower() != "level" or not _READING.match(recent[cue.end():]):
+            return False
+    return True
+
+
 def _rescuing_structure(context: str) -> bool:
     objects = list(_OBJECT_START.finditer(context))
     if not objects:
         return False
     last = objects[-1].start()
-    return bool(_ENDANGERED.match(context, last) and not _STORAGE.search(context, last))
+    reference = _ENDANGERED.match(context, last)
+    return bool(
+        reference and not _STORAGE.search(context, reference.end())
+        and not _OPENED_OBJECT.search(context, reference.end())
+    )
 
 
 def _earlier_motion(
@@ -1405,7 +1461,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         return False
     # In "Click Turn it a quarter turn", only the first verb is the command.
     lead = re.split(r"\bturn\b", context, flags=re.I)[-1] if word == "turn" else context
-    if _enclosing_command(lead, word):
+    if _enclosing_command(lead, word, titled=occurrence[1][0].isupper()):
         return False
     if word == "turn" and (age := _AGE.match(after)) and (subject := _AGE_CONTEXT.search(before)):
         tail = after[age.end():]
@@ -1452,7 +1508,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             handle = _HANDLE_INSTRUMENT.search(before) if _HANDLED.match(after) else None
             if not handle and _READING.match(after):
                 handle = _LEVEL_DESCRIPTION.search(before)
-            if handle and _INSTRUMENT.search(text, max(0, start - 1024), end + 128):
+            if handle and _recent_instrument(text, start, after):
                 tool = handle
         if tool:
             return not (command_at(tool.start(), allow_modifiers=True) or _LEVEL_PROGRESS.search(before))
@@ -1598,12 +1654,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 if reason["close"] and (reason["close"] != closing or reason["reopen"] != opening):
                     return False
                 rest = text[end + reason.end():end + reason.end() + 96]
+                following = _sentence_sides("", rest.lstrip())[1]
                 return bool(
                     reason[0][-1] == closing
                     and not _HANDOFF_GAME.search(reason[0])
                     and not _TABLETOP.search(reason[0])
-                    and not _PLAY_OR_DISPLAY.search(reason[0])
-                    and not _GAME_ACTION.match(rest.lstrip())
+                    and not _PLAY_OR_DISPLAY.search(_RELATIVE_ROTATION.sub("", reason[0]))
+                    and not _GAME_ACTION.search(following) and not _TABLETOP_ACTION.search(following)
                 )
         position = _ROUTE_POSITION.search(before)
         motion = _APPROACH_TURN.search(before)

@@ -194,3 +194,138 @@ def test_a_more_recent_object_supersedes_the_building(object_name, verb):
 )
 def test_control_or_play_evidence_in_the_same_utterance_wins(text):
     assert any("'turn'" in issue for issue in _hits(text))
+
+
+@pytest.mark.parametrize(
+    "speech",
+    [
+        '"Your turn, since you hold the key that turns the lock."',
+        '"Your turn," she said. "Since you hold the key that turns the lock."',
+        '"Your turn, since it is the key which turns in the lock."',
+        '"Your turn," he said. "Because you hold the wheel that turns the gear."',
+        '"Your turn," he said. "Because you have the key." She opened the door. He rolled the dice.',
+    ],
+)
+def test_a_relative_verb_or_later_unrelated_move_does_not_make_a_game(speech):
+    assert quick_validate_story(speech, language="en").passed
+    assert not _hits(speech)
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        "Now roll the dice.",
+        "She rolled the dice.",
+        "Then, roll a die.",
+        "Please claim the bonus.",
+        "Next, draw three cards.",
+        "Mara moved a pawn.",
+        "He used a bonus.",
+        "She then rolled the dice and won the match.",
+    ],
+)
+def test_next_action_can_identify_game_dialogue_despite_a_subject_or_step(action):
+    phrase = '"Your turn," she said. "Because you have the key." '
+    text = phrase + action
+    assert not quick_validate_story(text, language="en").passed
+    assert len(_hits(text)) == 1
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "earns two extra turns", "awards free turns", "costs two turns", "loses a turn", "ends a match",
+    ],
+)
+def test_turn_as_a_noun_in_the_handoff_reason_still_counts(reason):
+    assert _hits(f'"Your turn," she said. "Since you hold the key that {reason}."')
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She held a spirit level. She opened the difficulty selector. She lowered the level and closed the menu.",
+        "She held a spirit level. She lowered the level and closed the difficulty menu.",
+        "She held a spirit level. In the game, he lowered the level.",
+        "She lowered the level. Later she held a spirit level.",
+        "She lowered the level. On the bench lay a brass level, its bubble resting in the center.",
+        "She held a spirit level. She lowered the level and earned a bonus.",
+        "She held a spirit level. She went to the settings. The level tells me.",
+        "She held a spirit level. In the difficulty selector she began with the level.",
+        "He opened the difficulty selector, then lowered the level. He took out a spirit level.",
+    ],
+)
+def test_closest_tool_must_precede_the_word_and_remain_relevant(scene):
+    assert len(_hits(scene)) == (2 if "In the game" in scene else 1)
+    assert not quick_validate_story(scene, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "object_name",
+    ["email", "notes", "report.txt", "sketch.png", "Word", "spreadsheet", "video", "mail", "code", "index.html"],
+)
+def test_an_object_without_an_article_can_still_be_saved(object_name):
+    text = f"The building needed repairs. She opened {object_name}. She tried to save it."
+    assert len(_hits(text)) == 1
+    assert not quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She clicked “Watch this thing turn”.",
+        "She selected the button named “Save them a trip”.",
+        "He tapped the “Save them a trip” button.",
+        "She clicked on 'Level the tripod'.",
+        "She chose the icon labeled 'Level the tripod'.",
+        "They activated the link named “Watch the engine turn”.",
+        "She presses the button called “Save them a trip”.",
+        "He was tapping on the “Level the tripod” control.",
+        "He pushed the button marked Level the Tripod.",
+        "She was selecting “Watch this thing turn”.",
+        "They touched the button labelled “Save them a trip”.",
+        "The man clicked the button labeled Level the Tripod.",
+        "He clicked Watch This Thing Turn.",
+    ],
+)
+def test_inflected_operations_keep_their_control_labels(text):
+    assert len(_hits(text)) == 1
+    assert not quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She clicked her tongue and watched this thing turn.",
+        "She tapped the brass button and watched this thing turn.",
+        "He pressed the switch to turn the wheel.",
+        "She chose to save them a trip.",
+        "He selected the lens and went to level the tripod.",
+        "She clicked “Close” and watched this thing turn.",
+        "He tapped the door, then started to level the tripod.",
+        "She clicked her tongue. “Save them a trip,” she said.",
+        "He pushed the heavy load through the door.",
+        "She touched the spirit level.",
+        "She pressed the button and began to level the platform.",
+    ],
+)
+def test_narrated_operation_ends_with_the_labeled_or_physical_object(text):
+    assert not _hits(text)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    ["clicked", "tapped", "selected", "chose", "activated", "pressed", "pushed", "touched", "clicks", "is selecting"],
+)
+@pytest.mark.parametrize(
+    "label", ["Turn The Wheel", "Watch This Thing Turn", "Save Them A Trip", "Level The Tripod", "Set The Level On The Workbench"]
+)
+def test_inflected_operations_can_introduce_a_title_without_quotes(operation, label):
+    assert len(_hits(f"He {operation} {label}.")) == 1
+    assert not _hits(f"He {operation} the red button and watched this thing turn.")
+
+
+def test_intervening_measurement_does_not_reset_the_tool_reference():
+    scene = "She held a spirit level. The level showed a slight tilt. She lowered the level and looked around."
+    assert not _hits(scene)
+    assert len(_hits(scene + " She started the next level.")) == 1
