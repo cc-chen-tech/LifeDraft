@@ -717,7 +717,7 @@ def test_claimed_worker_skips_superseded_story_before_first_request(game):
 
 def test_refused_save_cannot_log_sql_parameters(game, caplog):
     loop, _, requests = game
-    loop.player_state.characters = [{"name": "SecretChapterCharacter"}]
+    loop.player_state.characters = {"guard": {"name": "SecretChapterCharacter"}}
     with _refuse_saves():
         assert not get_game_db().save_game_progress(loop.game_id, loop.player_state)
     assert "SecretChapterCharacter" not in caplog.text
@@ -768,3 +768,37 @@ def test_detached_duplicate_returns_durable_receipt_before_any_new_effect(game):
     finally:
         other._daily_postprocessor.shutdown(wait=True)
         other.shutdown()
+
+
+def test_prefetch_double_database_failure_still_logs_terminal_identity(game, caplog):
+    from src.services.daily_recommended_prefetch import _run_prefetch_worker
+
+    loop, user_id, requests = game
+    callbacks = []
+    task_id = ensure_daily_recommended_prefetch(
+        game_id=loop.game_id, game_loop=loop, user_id=user_id, submitter=callbacks.append,
+    )
+    assert task_id and callbacks
+    with SessionLocal.begin() as db:
+        db.connection().exec_driver_sql(f"""
+            CREATE TRIGGER refuse_failure BEFORE UPDATE ON {DailyRecommendedPrefetch.__tablename__}
+            WHEN NEW.status = 'failed'
+            BEGIN SELECT RAISE(ABORT, 'private persistence detail'); END;
+        """)
+    # A bad choice cannot be projected, and the second write fails in SQLite.
+    with caplog.at_level("INFO", logger="diagnostic"):
+        _run_prefetch_worker(
+            task_id=task_id, game_id=loop.game_id, user_id=user_id, source_loop=loop,
+            snapshot_state=loop.player_state, snapshot_event=loop.current_event,
+            option_index=len(loop.current_event.options), language="zh",
+        )
+    records = [r.event_data for r in caplog.records if hasattr(r, "event_data")]
+    failures = {
+        (r["event"], r["phase"]) for r in records if r.get("outcome") == "failed"
+        and (r.get("job_id"), r.get("user_id"), r.get("game_id")) == (task_id, user_id, loop.game_id)
+    }
+    assert ("prefetch_operation", "generation") in failures
+    assert ("prefetch_failure_persistence", "save_failure") in failures
+    assert not requests and "private" not in str(records) and ORIGINAL not in str(records)
+    with SessionLocal() as db:
+        assert db.get(DailyRecommendedPrefetch, task_id).status == "processing"

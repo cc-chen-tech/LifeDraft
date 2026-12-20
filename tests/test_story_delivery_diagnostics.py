@@ -14,6 +14,7 @@ from src.game.state import PlayerState
 @pytest.mark.parametrize('priority', list(Priority))
 def test_validator_implementation_error_never_passes(priority):
     registry = ConstraintRegistry()
+
     def broken(_story, _context):
         raise RuntimeError('private draft and credential must never be emitted')
     registry.register(ConstraintDefinition(ConstraintType.ERA_CONSISTENCY, priority, 'era', broken))
@@ -29,11 +30,13 @@ def test_event_save_failure_never_completes_or_retains_uncommitted_event(monkeyp
     state.current_event_data = None
     old = state.model_dump()
     event = SimpleNamespace(event_description='candidate', options=[])
+
     def generate(**_kwargs):
         state.current_event_data = {'event_description': 'candidate'}
         return event
     loop = SimpleNamespace(player_state=state, current_event=None, quality_level='expert',
                            generate_round_event=generate, get_state=lambda: loop.player_state)
+
     def save(*args):
         if isinstance(save_outcome, Exception):
             raise save_outcome
@@ -50,6 +53,7 @@ def test_event_save_failure_never_completes_or_retains_uncommitted_event(monkeyp
 def test_failure_resume_save_exception_still_terminates_and_is_logged(monkeypatch, caplog):
     loop = SimpleNamespace(player_state=PlayerState(player_name='林岚'), current_event=None,
                            quality_level='expert', generate_round_event=lambda **kwargs: None)
+
     def broken(*args, **kwargs):
         raise OSError('private failing database')
     monkeypatch.setattr(sse_helpers, '_set_generation_resume_view', broken)
@@ -114,7 +118,9 @@ def test_safe_first_day_reloads_from_file_database_and_owned_api(file_story_data
     from src.ai.harness.quality_level import QualityLevel
     with SessionLocal() as db:
         user = User(private_id='durability-private', public_id='durable1', display_name='Tester')
-        db.add(user); db.commit(); user_id = int(user.user_id)
+        db.add(user)
+        db.commit()
+        user_id = int(user.user_id)
     state = PlayerState(player_name='于谦', life_vision='占领蒙古',
                         character_settings={'name': '于谦', 'era': {'era_description': '明永乐十九年'}, 'relationships': {'key_people': []}},
                         timeline=build_daily_timeline(start_date='1421-04-15', day_index=0), timeline_version=2)
@@ -176,13 +182,25 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
         prose = prose.replace('于谦重新理清案头文书', '卷宗上写着：“永乐十九年二月，北巡归途所见。”于谦重新理清案头文书')
     if rejection == 'attributed_speech':
         prose = prose.replace('于谦重新理清案头文书', '他心想，我得先查清粮道。于谦重新理清案头文书')
+
     def provider(**kwargs):
         calls.append(kwargs)
         if kwargs['system_prompt'].startswith(STORY_NOVELIST_ZH):
             return prose.replace('于谦想要', '四十岁的于谦想要') if rejection == 'ledger' else prose
         if kwargs['system_prompt'] == get_system_prompt('consistency_validator', 'zh') and rejection == 'judge':
-            return json.dumps({'should_retry': True, 'issues': [{'dimension': 'identity', 'severity': 'CRITICAL',
-                'description': 'private fixture conflict', 'fix_suggestion': 'remove conflicting identity'}]})
+            return json.dumps(
+                {
+                    "should_retry": True,
+                    "issues": [
+                        {
+                            "dimension": "identity",
+                            "severity": "CRITICAL",
+                            "description": "private fixture conflict",
+                            "fix_suggestion": "remove conflicting identity",
+                        }
+                    ],
+                }
+            )
         if kwargs['system_prompt'] != get_system_prompt('option_generator', 'zh'):
             return '{"issues":[],"should_retry":false}'
         return json.dumps({'event_description': prose, 'options': [
@@ -263,35 +281,6 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
         assert after.json()['player_state']['day_history'][-1]['event_id'] == event['event_id']
 
 
-
-def test_prefetch_double_database_failure_still_logs_terminal_identity(monkeypatch, caplog):
-    from src.services import daily_recommended_prefetch as prefetch
-    from src.database import models
-    from src.ai.models import GameEvent, EventOption
-    class ClaimSession:
-        def commit(self): pass
-        def close(self): pass
-        def rollback(self): pass
-    attempts = []
-    def sessions():
-        attempts.append(1)
-        if len(attempts) > 1:
-            raise OSError('private persistence detail')
-        return ClaimSession()
-    monkeypatch.setattr(models, 'SessionLocal', sessions)
-    monkeypatch.setattr(prefetch.DailyRecommendedPrefetchRepository, 'claim', lambda self, task_id: 'claim-token')
-    def fail(*args, **kwargs):
-        raise ValueError('private rejected story')
-    monkeypatch.setattr(prefetch, 'project_daily_choice', fail)
-    with caplog.at_level('INFO', logger='diagnostic'):
-        prefetch._run_prefetch_worker(task_id=871, game_id=81, user_id=19, source_loop=object(),
-            snapshot_state=object(), snapshot_event=GameEvent(event_description='private', options=[EventOption(text='go', effects={}), EventOption(text='stay', effects={})]), option_index=0, language='zh')
-    records = [r.event_data for r in caplog.records if hasattr(r, 'event_data')]
-    assert any(r['event'] == 'prefetch_operation' and r['outcome'] == 'failed' and r['job_id'] == 871 and r['user_id'] == 19 for r in records)
-    assert any(r['phase'] == 'save_failure' and r['outcome'] == 'failed' for r in records)
-    assert 'private' not in str(records)
-
-
 @pytest.mark.parametrize('stage', ['quick', 'harness', 'consistency'])
 def test_validator_crash_cannot_become_a_retry_or_safe_fallback(monkeypatch, caplog, stage):
     caplog.set_level("INFO", logger="diagnostic")
@@ -302,9 +291,12 @@ def test_validator_crash_cannot_become_a_retry_or_safe_fallback(monkeypatch, cap
     monkeypatch.setenv('ENABLE_SOFT_NARRATIVE_LENGTHS', 'true')
     monkeypatch.setenv('ENABLE_CONSTRAINT_HARNESS', 'true')
     client = MagicMock()
-    client.call.return_value = ('林岚想开一间社区书店，却还凑不齐租金。她决定先把账目理清。\n\n'
-                               '清晨林岚走进旧街店面，翻开租约。房东催她答复，她必须决定是争取宽限，还是先放弃店面。')
+    client.call.return_value = (
+        "林岚想开一间社区书店，却还凑不齐租金。她决定先把账目理清。\n\n"
+        "清晨林岚走进旧街店面，翻开租约。房东催她答复，她必须决定是争取宽限，还是先放弃店面。"
+    )
     generator = StoryGenerator(client, quality_level=QualityLevel.EXPERT)
+
     def broken(*args, **kwargs):
         raise RuntimeError('private validator context')
     if stage == 'quick':
@@ -314,10 +306,24 @@ def test_validator_crash_cannot_become_a_retry_or_safe_fallback(monkeypatch, cap
     else:
         generator._validation_pipeline = SimpleNamespace(validate=broken)
     with pytest.raises(StoryGenerationFailure) as caught:
-        generator.generate_round_event(player_state={'game_id': 99, 'player_name': '林岚', 'life_vision': '开一间社区书店',
-            'week': 0, 'current_round': 0, 'timeline': {'version': 2, 'day_index': 0, 'day_number': 1}},
-            character_settings={'name': '林岚'}, language='zh', round_number=0, round_context='', option_generator=MagicMock(),
-            world_model=MagicMock(continuity_ledger=None) if stage == 'consistency' else None)
+        generator.generate_round_event(
+            player_state={
+                "game_id": 99,
+                "player_name": "林岚",
+                "life_vision": "开一间社区书店",
+                "week": 0,
+                "current_round": 0,
+                "timeline": {"version": 2, "day_index": 0, "day_number": 1},
+            },
+            character_settings={"name": "林岚"},
+            language="zh",
+            round_number=0,
+            round_context="",
+            option_generator=MagicMock(),
+            world_model=(
+                MagicMock(continuity_ledger=None) if stage == "consistency" else None
+            ),
+        )
     assert caught.value.failure_code.value == 'VALIDATION_SERVICE_ERROR'
     assert client.call.call_count == 1
     failures = [record.event_data for record in caplog.records if hasattr(record, 'event_data')
@@ -331,12 +337,13 @@ def test_generation_facade_preserves_durable_identity(monkeypatch):
     from src.observability.request_context import RequestContext, request_context, current_request_context
     ai = EventGenerator(api_key='test-key', use_cache=False)
     observed = []
+
     def delegated(**kwargs):
         observed.append(current_request_context())
         return SimpleNamespace()
     monkeypatch.setattr(ai.story_gen, 'generate_round_event', delegated)
     parent = RequestContext(request_id='request-identity', operation_id='daily-prefetch:32',
-        user_id=13, game_id=42, job_id=32, job_type='daily_recommended_prefetch', attempt_id='attempt-2')
+                            user_id=13, game_id=42, job_id=32, job_type='daily_recommended_prefetch', attempt_id='attempt-2')
     with request_context(parent):
         ai.generate_round_event(player_state={}, language='zh', round_number=0, round_context='')
         assert current_request_context() is parent
@@ -356,6 +363,7 @@ def test_committed_daily_replacement_survives_optional_prefetch_failure(monkeypa
     monkeypatch.setattr(sse_helpers, 'invalidate_daily_media_after_event_replacement', lambda *args: None)
     monkeypatch.setattr(sse_helpers, '_enqueue_accepted_daily_projection', lambda *args, **kwargs: None)
     monkeypatch.setattr(sse_helpers, 'get_db', lambda: object())
+
     def broken(**kwargs):
         raise RuntimeError('optional queue unavailable')
     monkeypatch.setattr(prefetch, 'ensure_daily_recommended_prefetch', broken)
@@ -372,6 +380,7 @@ def test_real_sqlite_save_failure_retains_original_and_safe_root_cause(file_stor
     state = PlayerState(player_name='林岚')
     game_id = file_story_database.create_game(language='zh', initial_state=state.to_dict())
     engine = state_repository.SessionLocal.kw['bind']
+
     def fail_insert(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith('INSERT INTO game_states'):
             raise OSError('private story in database parameters')
@@ -399,6 +408,7 @@ async def test_legacy_regeneration_save_failure_never_emits_complete_and_restore
     new = old.model_copy(update={'event_description': 'uncommitted candidate'})
     state = PlayerState(player_name='林岚', current_event_data=old.model_dump())
     loop = SimpleNamespace(player_state=state, current_event=old, get_state=lambda: state)
+
     def generate(**kwargs):
         kwargs['stream_callback'](new.event_description)
         state.current_event_data = new.model_dump()
