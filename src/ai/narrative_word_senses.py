@@ -1341,13 +1341,6 @@ _PAUSE_ON_ROUTE = _before(
     r"(?:paus(?:e[ds]?|ing)|stop(?:s|ped|ping)?|rest(?:s|ed|ing)?)[ \t]+(?:at|on)[ \t]+(?:each|every)"
 )
 
-# A transitive change has both an object and a result. Limit it to
-# the local noun phrase, including resource exchanges on either side.
-_CONVERSION = _after(
-    rf"(?:(?:{_TURN_DETERMINER}|these|those)[ \t]+(?:[a-z-]+[ \t]+){{1,6}}|(?:it|this|that|them)[ \t]+)"
-    rf"into[ \t]+(?:something|(?:an?|the|{_CARDINAL}|\d+)[ \t]+[a-z-]+)"
-)
-_GAME_RESOURCE = re.compile(r"\b(?:points?|bonus(?:es)?|cards?|tokens?|rewards?|scores?|moves?|levels?|xp)\b", re.I)
 _ON_ROUTE = _before(
     r"(?:went|go(?:es|ing)?|start(?:s|ed|ing)?|walk(?:s|ed|ing)?|came|come|ran|run|climb(?:s|ed|ing)?)"
     r"(?:[ \t]+back)?[ \t]+(?:up|down|around)[ \t]+the"
@@ -1639,6 +1632,37 @@ _SCORE_AMOUNT = (
     rf"(?:\d+|a|an|{_CARDINAL}|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
     rf"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]{_CARDINAL})?)"
 )
+# Treat the source and result of "turn X into Y" separately. Include
+# modifiers in the result ("five extra tokens"), stopping before another
+# action or purpose ("a bag for cards").
+_RESOURCE_NOUN = r"(?:points?|bonus(?:es)?|cards?|tokens?|rewards?|scores?|moves?|levels?|xp)"
+_RESULT_WORD = r"(?!(?:and|or|but|for|with|to|from|when|while|before|after|then)\b)[a-z-]+"
+_CONVERSION = _after(
+    rf"(?P<source>(?:{_TURN_DETERMINER}|these|those|{_SCORE_AMOUNT})(?:[ \t]+[a-z-]+){{1,6}}"
+    rf"|it|this|that|them|{_RESOURCE_NOUN})[ \t]+into[ \t]+"
+    rf"(?P<result>something|(?:the|{_SCORE_AMOUNT})(?:[ \t]+{_RESULT_WORD}){{1,6}}|{_RESOURCE_NOUN})"
+)
+_GAME_RESOURCE = re.compile(rf"\b{_RESOURCE_NOUN}\b", re.I)
+_ORDINARY_RESOURCE = re.compile(
+    r"\b(?:(?:survey|reference|compass|vantage|turning|meeting)[ \t]+points?"
+    r"|points?[ \t]+of[ \t]+(?:light|interest|reference)"
+    r"|(?:greeting|birthday|christmas|post|index|business|visiting|library)[ \t]+cards?"
+    r"|tokens?[ \t]+of[ \t]+(?:affection|respect|gratitude|thanks|appreciation)"
+    r"|(?:musical|orchestral|film)[ \t]+scores?)\b", re.I,
+)
+_CRAFT_MATERIAL = re.compile(r"(?:the|those|these|an?|their|his|her)(?:[ \t]+old)?[ \t]+cards?", re.I)
+_CRAFT_RESULT = re.compile(r"\b(?:collage|scrapbook|bookmark|decoration|mosaic)\b", re.I)
+
+
+def _converts_resource(change: re.Match[str]) -> bool:
+    source, result = change["source"], change["result"]
+    if _GAME_RESOURCE.search(_ORDINARY_RESOURCE.sub("", result)):
+        return True
+    if _CRAFT_MATERIAL.fullmatch(source) and _CRAFT_RESULT.search(result):
+        return False
+    return bool(_GAME_RESOURCE.search(_ORDINARY_RESOURCE.sub("", source)))
+
+
 # A roll can describe fog, sleeves or rope on a path. A number
 # followed by a physical noun ("two barrels") isn't a dice result.
 _ROLL_RESULT = (
@@ -2213,12 +2237,18 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         ):
             return False
         if change := _CONVERSION.match(after):
-            if _GAME_RESOURCE.search(change[0]) or _game_action_in_sentence(before, after):
+            if (
+                _converts_resource(change) or _game_action_in_sentence(before, after)
+                or any(_REWARD.search(side) for side in _sentence_sides(before, after))
+            ):
                 return False
             if verb := _DIRECTED_VERB.search(before):
+                # "Musical score" is not a scoreboard. Keep all controls
+                # outside the identified noun phrases visible to the check.
+                context_after = _ORDINARY_RESOURCE.sub(" ", change[0]) + after[change.end():]
                 return (
                     not command_at(verb.start()) and not _CLICK_TO.search(before)
-                    and not _virtual_action(before, after) and _physical_context(before, after)
+                    and not _virtual_action(before, after) and _physical_context(before, context_after)
                 )
         if turn_quantity and turn_quantity.group("part") and _INSTRUCTION_START.search(before):
             return not _game_action_in_sentence(before, after)

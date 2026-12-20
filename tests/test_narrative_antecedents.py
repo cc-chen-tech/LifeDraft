@@ -846,3 +846,45 @@ def test_instrument_reference_between_paragraphs(interruption):
         + "She turned back to the level and made a note in the notebook."
     )
     assert len(hits(text)) == int(bool(interruption))
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (1, "She wanted to turn a stone into five extra tokens."),
+        (1, "They hoped to turn a stone into a new token."),
+        (1, "He tried to turn the stone into a free bonus."),
+        (1, "She hoped to turn her old cards into two new action points."),
+        (1, "She tried to turn the survey points into ten bonus tokens."),
+        (1, "He tried to turn it into a rare reward."),
+        (1, "She wanted to turn a pebble into three new gold tokens."),
+        (1, "She wanted to turn a stone into 25 bonus points."),
+        (1, "He tried to turn his accumulated points into a map."),
+        (1, "She tried to turn a stone into tokens."),
+        (1, "She wanted to turn the tokens into a reward."),
+        (1, "They wanted to turn her notes into two extra moves."),
+        (1, "Click to turn the survey points into a map."),
+        (1, "She wanted to turn an old card into a free move."),
+        (1, "She tried to turn a pile of stones into a bonus card."),
+        (1, "He tried to turn the cards into a collage for ten points."),
+        (0, "She tried to turn the survey points into a map."),
+        (0, "You can turn the old cards into a collage."),
+        (0, "She wanted to turn the reference points into a diagram."),
+        (0, "They planned to turn the cards into a paper collage."),
+        (0, "She hoped to turn her old Christmas cards into a scrapbook."),
+        (0, "She tried to turn the index cards into a catalogue."),
+        (0, "They could turn an old map into a set of postcards."),
+        (0, "He hoped to turn the list into a set of survey points."),
+        (0, "He wanted to turn the wood into a token of gratitude."),
+        (0, "She tried to turn those notes into a musical score."),
+        (0, "He wanted to turn a pile of stones into a shelter and mark survey points on a map."),
+        (0, "She tried to turn the cloth into a bag for cards."),
+        (0, "She tried to turn the survey points into a map. Her brother won five points."),
+        (0, "She tried to turn the cloth into a bag. The next chapter was about tokens."),
+        (1, "She tried to turn the survey points into a map. End your turn."),
+        (0, "She tried to turn a greeting card into a bookmark."),
+    ],
+)
+def test_conversion_distinguishes_game_resources_from_ordinary_objects(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
