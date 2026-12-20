@@ -1367,3 +1367,54 @@ def test_last_opening_edit_budgets_for_the_visible_preview(language, outcome):
     assert tracker.prose_calls == budget.prose_call_limit == 5
     assert prompts[-1].endswith(preview)
     assert ("317 more words" if language == "en" else "再写约316字") in prompts[-1]
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She carried her notebook and her tape and her level through the dim round room. "
+        "She tucked the level under her arm.",
+        "She climbed the spiral stairs, the smell of dust growing stronger with each turn. "
+        "She set the level down and knelt to take her first reading. She held up the level. "
+        "The bubble of the level trembled. She looked at the keys, then at the level in her hands. "
+        '"It changes the load on the ring."',
+    ],
+)
+def test_measurement_drafts_stream_without_spending_the_second_attempt(scene):
+    draft = scene + " Mara inspected the wooden door." * 111
+    chunks = []
+    with provider((draft, "stop"), (draft, "stop")) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert len(requests) == 1
+    assert chunks == [result] == [draft]
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_last_opening_revision_assigns_a_separate_budget_to_the_ending(language):
+    from src.ai.budgets import GenerationCallTracker, NarrativeKind, resolve_scene_budget
+    from src.ai.prose_length import generate_bounded_prose
+
+    budget = resolve_scene_budget(NarrativeKind.OPENING, "expert", language)
+    tracker = GenerationCallTracker(budget)
+    preview = "风" * 37 + "。" if language == "zh" else "The " + "old " * 36 + "door."
+    draft = preview + ("风" * 907 + "。" if language == "zh" else " Wind." * 908)
+    revised = preview + ("雨停。" * 94 if language == "zh" else " Rain stopped." * 141)
+    prompts = []
+
+    def generate(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            for _ in range(4):
+                tracker.consume("prose")
+            return draft
+        tracker.consume("prose")
+        return revised
+
+    assert generate_bounded_prose("opening", tracker, generate, opening_preview=lambda: preview) == revised
+    assert len(prompts) == 2 and tracker.prose_calls == 5
+    assert prompts[-1].endswith(preview)
+    assert ("282 more words" if language == "en" else "再写约282字") in prompts[-1]
+    assert ("including the last paragraph" if language == "en" else "包括结尾段") in prompts[-1]
+    assert ("80 words at most" if language == "en" else "每段最多80字") in prompts[-1]

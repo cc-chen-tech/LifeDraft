@@ -286,7 +286,10 @@ def _prose_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
         scene = "开场" if opening else "选择结果"
         saved = f"\n[MUST] {scene}已写{used}字。"
         if needed <= 0:
-            return saved + "篇幅已达标。只收完当前句就停，补齐标点。不加新段落、情节或对白。"
+            limit = ""
+            if opening:
+                limit = f"除回显外最多再写{remaining}字。" if remaining > 0 else "已达上限，不要扩写。"
+            return saved + "篇幅已达标。只收完当前句就停，补齐标点。" + limit + "不加新段落、情节或对白。"
         return (
             saved + f"篇幅和对话要求针对全文。再写约{needed}字，最多再写{remaining}字。"
             "完成原有场景并收尾，不另起一轮对话。"
@@ -294,9 +297,15 @@ def _prose_progress(text: str, budget: Optional[NarrativeBudget]) -> str:
     scene = "opening" if opening else "choice scene"
     saved = f"\n[MUST] The {scene} has {used} words already saved."
     if needed <= 0:
+        limit = ""
+        if opening:
+            limit = (
+                f" Beyond any repeated text, write at most {remaining} new word{'s' if remaining != 1 else ''}."
+                if remaining > 0 else " The opening is already at the limit. Do not expand it."
+            )
         return (
             saved + " Finish the current sentence and stop. Only its closing words and punctuation "
-            "are needed. Do not add another paragraph, event or exchange."
+            f"are needed.{limit} Do not add another paragraph, event or exchange."
         )
     return (
         saved + f" The length and dialogue goals cover the entire {scene}."

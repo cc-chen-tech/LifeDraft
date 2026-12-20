@@ -173,12 +173,19 @@ def _english_words(text: str) -> int:
     return measure_narrative_length(text, "en")
 
 
+# Evaluate the rendered sentence boundaries without changing the text
+# supplied to the follow-up request. An unmatched marker is not a closer.
+_EMPHASIS = re.compile(
+    r"(?<![\w*_\\])(?P<marker>\*{1,2}|_{1,2})(?![\s*_])"
+    r"(?P<content>[^*_\r\n]+?)(?<!\s)(?P=marker)(?![\w*_])"
+)
 _SENTENCE_END = re.compile(r"""[.!?]+["”’')\]]*(?=\s|$)""")
 
 
 def _english_fixture_issue(text: str, *, opening: bool) -> str:
     """Check the fixed release fixture only. Never put generated text in the report."""
     size = _english_words(text)
+    text = _EMPHASIS.sub(r"\g<content>", text)
     if opening:
         # A sealed letter beside an open observatory would miss the assignment.
         first = _SENTENCE_END.split(text, maxsplit=1)[0]

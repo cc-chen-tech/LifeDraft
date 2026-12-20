@@ -1784,3 +1784,50 @@ def test_punctuation_overlap_does_not_delete_an_unrelated_clause():
         result = gen.ai_client.call("写作", "故事", generation_tracker=tracker, language="zh")
     assert result == first + new
     assert tracker.prose_calls == len(requests) == 2
+
+
+@pytest.mark.parametrize("marker", ["*", "**", "_", "__"])
+def test_emphasis_after_punctuation_does_not_consume_a_story_retry(smoke_text, marker):
+    opening, _, options, structured = smoke_text
+    opening += f" {marker}Look up, and remember why you came.{marker}"
+    continuation = f"{marker}She looked up.{marker} A light appeared."
+    with provider(*[(s, "stop") for s in (opening, continuation, options, structured)]) as (gen, requests, events):
+        details = _run_text_checks(gen)
+    assert details["quality_retries"] == []
+    assert len(requests) == len(events) == 4
+    assert opening in requests[1][0]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize(
+    "fragment,issue",
+    [
+        ("*She turned.* Then *she waited*", "continuation_incomplete"),
+        ("It stopped. She waited.*", "continuation_incomplete"),
+        ("It stopped. **She waited.*", "continuation_incomplete"),
+        ("It stopped. *She waited.* Then she left.", "continuation_sentences"),
+        ("It stopped. *She waited!* *It moved?*", "continuation_sentences"),
+        ("*She looked up.*", "continuation_sentences"),
+        ("It stopped. She waited. **", "continuation_incomplete"),
+    ],
+)
+def test_emphasis_does_not_conceal_sentence_count_or_missing_endings(fragment, issue):
+    from scripts.model_smoke import _english_fixture_issue
+
+    assert _english_fixture_issue(fragment, opening=False) == issue
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize("saved", [371, 398, 400, 402])
+def test_closing_a_nearly_full_opening_states_only_the_remaining_space(language, saved):
+    from src.ai.budgets import resolve_scene_budget
+    from src.ai.truncation_recovery import _prose_progress
+
+    budget = resolve_scene_budget(NarrativeKind.OPENING, "expert", language)
+    partial = ("风" if language == "zh" else "wind ") * saved
+    prompt = _prose_progress(partial, budget)
+    if saved < 400:
+        remaining = 400 - saved
+        assert (f"最多再写{remaining}字" if language == "zh" else f"at most {remaining} new words") in prompt
+    else:
+        assert ("已达上限" if language == "zh" else "at the limit") in prompt
+    assert "-2" not in prompt

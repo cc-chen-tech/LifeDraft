@@ -263,3 +263,64 @@ def test_an_explicit_physical_scene_and_map_points_are_ordinary(scene):
 )
 def test_new_locations_and_score_changes_keep_game_evidence(scene):
     assert hits(scene)
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "She carried her notebook and her tape and her level through the dim round room.",
+        "He carried a ruler, a pencil and a level into the shed.",
+        "She closed her notebook and tucked the level under her arm.",
+        "He tucked his level under his arm.",
+        "She set the level down and knelt to take her first reading.",
+        "She put the level down and checked the bubble.",
+        "She held up the level.",
+        "He holds up his level.",
+        "The bubble of the level trembled slightly.",
+        "She looked at the keys, then at the level in her hands.",
+        "He looked at the level in his hand.",
+        "It changes the load on the ring.",
+        "Opening the shutter changed the load on the frame.",
+        "The bubble held. She slid the level sideways along the sill.",
+        "He slides the level across the board.",
+        "She climbed the spiral stairs slowly, one hand on the rail. "
+        "The smell of dust grew stronger with each turn.",
+        "He climbed the stairs. With every turn the light grew dimmer.",
+        "She felt for the gears and found them stiff. It could be cleaned. It could be made to turn again.",
+        "The old wheel can be made to turn again.",
+    ],
+)
+def test_physical_measurement_and_travel_retain_their_meaning(scene):
+    assert not hits(scene)
+    assert len(hits(scene + ' Press Save. End your turn.')) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "He carried his bonus into the level.",
+        "She completed the level in her hands.",
+        "The level in her hand was playable.",
+        "She set the level down to easy.",
+        "She put the level down and pressed Start.",
+        "She held up the level selector.",
+        "She held up the level 3 badge.",
+        "She held up the level and won ten points.",
+        "She tucked the level under her arm on screen.",
+        "The bubble of the level on the screen trembled.",
+        "Choose Slide the level along the sill.",
+        "He slid the level across the board for five points.",
+        "She slid the level sideways along the menu.",
+        "She climbed the stairs. She won a point with each turn.",
+        "On screen she climbed the stairs. The lights dimmed with each turn.",
+        "He took the stairs. With every turn a new reward appeared.",
+        "With each turn she closed another door.",
+        "The dice rolled. It could be made to turn again.",
+        "The wheel can be made to turn again for five points.",
+        "Press Load on the ring.",
+        "She changed the load on the ring on the screen.",
+        "Click the button labeled “It changes the load on the ring.”",
+    ],
+)
+def test_scores_displays_and_bare_labels_still_require_a_rewrite(text):
+    assert len(hits(text)) == 1
