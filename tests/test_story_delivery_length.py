@@ -1192,6 +1192,29 @@ def test_physical_action_keeps_the_first_regenerated_chapter(sentence):
     assert chunks == [result] == [draft]
 
 
+@pytest.mark.parametrize(
+    "observation",
+    [
+        '“Your mother left the level on the desk for a reason,” he said. '
+        "Mara stood alone with the level in her hand.",
+        "He gestured at the dome. “They’ll want to turn this into a café, I expect.”",
+        "She held the spirit level. She moved the level a quarter turn. "
+        "She set the level again and sighted along the track, the brass bubble trembling.",
+        "The stairway had rusted into a slow spiral. Mara counted each turn as she climbed.",
+    ],
+)
+def test_physical_references_do_not_exhaust_regeneration_attempts(observation):
+    # Either complete draft used to be rejected, even on the final attempt.
+    draft = "Mara stepped into the old observatory. " * 95 + observation
+    chunks = []
+    with provider((draft, "stop"), (draft, "stop")) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert len(requests) == 1
+    assert chunks == [result] == [draft]
+
+
 def test_stairwell_dialogue_keeps_the_first_daily_draft_and_three_choices():
     draft = (
         "Halfway up the first turn she found a tread. "
@@ -1303,3 +1326,44 @@ def test_instruction_in_a_letter_keeps_custom_choice_text_and_effects():
     assert len(requests) == 1
     assert result["story_continuation"] == text
     assert result["effects"] == effects
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+@pytest.mark.parametrize("outcome", ["fits", "still_long", "changed"])
+def test_last_opening_edit_budgets_for_the_visible_preview(language, outcome):
+    from src.ai.budgets import GenerationCallTracker, NarrativeKind, resolve_scene_budget
+    from src.ai.prose_length import StoryTooLongError, generate_bounded_prose
+
+    budget = resolve_scene_budget(NarrativeKind.OPENING, "expert", language)
+    tracker = GenerationCallTracker(budget)
+    preview, sentence = ("The fog lifted.", " Rain fell.") if language == "en" else ("雾散了。", "雨停。")
+    draft = preview + sentence * 470
+    target = 150 if language == "en" else 100
+    result = (preview if outcome != "changed" else "") + sentence * (220 if outcome == "still_long" else target)
+    prompts = []
+
+    def generate(prompt):
+        prompts.append(prompt)
+        tracker.consume("prose")
+        if len(prompts) == 1:
+            # The original and three length recoveries used four slots.
+            for _ in range(3):
+                tracker.consume("prose")
+            return draft
+        return result
+
+    def run():
+        return generate_bounded_prose("opening", tracker, generate, opening_preview=lambda: preview)
+
+    if outcome == "fits":
+        assert run() == result
+    elif outcome == "still_long":
+        with pytest.raises(StoryTooLongError):
+            run()
+    else:
+        with pytest.raises(ValueError, match="preview"):
+            run()
+    assert len(prompts) == 2
+    assert tracker.prose_calls == budget.prose_call_limit == 5
+    assert prompts[-1].endswith(preview)
+    assert ("317 more words" if language == "en" else "再写约316字") in prompts[-1]
