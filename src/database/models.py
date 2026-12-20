@@ -421,6 +421,7 @@ class SceneImage(Base):
     round_number = Column(Integer, nullable=False)  # 对应游戏轮次
     story_date = Column(String(10), nullable=True, index=True)
     day_index = Column(Integer, nullable=True, index=True)
+    source_key = Column(String(64), nullable=True)
     stage = Column(String(20), default="result")  # ★ event(事件故事) | result(结果故事)
 
     # 场景信息
@@ -967,6 +968,7 @@ def _ensure_legacy_columns() -> None:
         "scene_images": {
             "story_date": "VARCHAR(10)",
             "day_index": "INTEGER",
+            "source_key": "VARCHAR(64)",
         },
         "voice_reading_settings": {
             "selected_speed": "FLOAT DEFAULT 1.0 NOT NULL",

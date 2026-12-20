@@ -19,6 +19,7 @@ from src.api.routers.gameplay.sse_helpers import (
     invalidate_daily_media_after_event_replacement,
     rewrite_current_story,
     rewrite_error,
+    regenerate_weekly_event,
     stream_regenerate,
     stream_rewrite,
 )
@@ -112,28 +113,9 @@ async def regenerate_story(
                 "new_story": new_event.event_description,
                 "event": new_event.model_dump(),
             }
-        # ★ 重置生成标志位，防止并发检查失败
-        # （用户可能在之前生成未完成时点击重新生成）
-        if hasattr(game_loop, "_event_generator_service"):
-            game_loop._event_generator_service._generating = False
-            game_loop._event_generator_service._generating_start_time = None
-
-        # ★ 清空当前事件，让 generate_round_event 生成全新事件
-        # 这确保使用完整流程：人物引入、历史摘要、关系事件、世界模型等
-        game_loop.current_event = None
-        if game_loop.player_state:
-            game_loop.player_state.current_event_data = None
-
-        # ★ 使用完整的 generate_round_event 流程（P2-性能修复：移出事件循环）
         new_event = await asyncio.to_thread(
-            game_loop.generate_round_event,
-            stream_callback=None,
-            status_callback=None,
+            regenerate_weekly_event, game_loop, game_id, session
         )
-
-        if not new_event:
-            raise HTTPException(status_code=500, detail="Failed to generate new event")
-
         return {
             "new_story": new_event.event_description,
             "event": new_event.model_dump(),

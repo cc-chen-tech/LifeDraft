@@ -18,6 +18,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 from weakref import WeakValueDictionary
 
+from sqlalchemy import or_
+
 from config.settings import settings
 from src.ai.models import EventOption
 from src.ai.story_exceptions import (
@@ -37,6 +39,8 @@ from src.api.services.event_generation_operation import (
     EventGenerationKey,
 )
 from src.game.daily_timeline import is_daily_timeline
+from src.game.story_scene_version import mark_scene_replacement
+from src.services.image.scene_source import saved_scene_state, scene_source
 from src.observability.request_context import bind_current_context
 
 logger = logging.getLogger(__name__)
@@ -70,24 +74,30 @@ def _get_game_state_lock(game_id: int) -> threading.Lock:
         return lock
 
 
-def invalidate_daily_media_after_event_replacement(game_loop, game_id: int) -> None:
-    """Invalidate today's persisted scene after a daily event replacement."""
-    from src.game.daily_timeline import is_daily_timeline
-
-    player_state = getattr(game_loop, "player_state", None)
-    if not is_daily_timeline(player_state):
-        return
+def invalidate_daily_media_after_event_replacement(game_loop: Any, game_id: int) -> None:
+    """Best-effort cleanup only. The durable source key already hides the previous version."""
     from src.database.models import SceneImage, SessionLocal
 
-    db = SessionLocal()
+    state = game_loop.player_state
+    if not is_daily_timeline(state):
+        return
+    day = int(state.timeline["day_index"])
     try:
-        db.query(SceneImage).filter(
-            SceneImage.game_id == game_id,
-            SceneImage.day_index == int(player_state.timeline["day_index"]),
-        ).delete(synchronize_session=False)
-        db.commit()
-    finally:
-        db.close()
+        with SessionLocal() as db:
+            saved = saved_scene_state(db, game_id, lock=True)
+            source = scene_source(saved, day // 7, day)
+            if source.key is None or source.allow_legacy:
+                return
+            db.query(SceneImage).filter(
+                SceneImage.game_id == game_id,
+                SceneImage.week == day // 7,
+                SceneImage.round_number == day,
+                or_(SceneImage.source_key.is_(None), SceneImage.source_key != source.key),
+            ).delete(synchronize_session=False)
+            db.commit()
+    except Exception as exc:
+        emit_diagnostic("story_postprocess", phase="media_cleanup", game_id=game_id,
+                        outcome="failed", error=exc)
 
 
 @dataclass(frozen=True)
@@ -185,9 +195,12 @@ def persist_rewritten_current_event(
         event_data.pop("delivery_notice", None)
     else:
         staged.current_event_data = event.model_dump(exclude_none=True)
+    mark_scene_replacement(staged)
     staged.last_story_rewrite = rewrite_receipt
     if not get_db().save_game_progress(game_id, staged, expected_event=original):
-        raise StoryGenerationFailure("story_edit_persistence_failed")
+        raise StoryGenerationFailure(
+            "story_edit_persistence_failed", failure_code=GenerationFailureCode.PERSISTENCE_FAILED
+        )
     for field_name in type(staged).model_fields:
         setattr(state, field_name, getattr(staged, field_name))
     game_loop.current_event = event
@@ -306,7 +319,9 @@ def _generate_round_illustration(job: RoundIllustrationJob) -> None:
                 for image in images
             ]
 
-            if existing:
+            if existing and scene_source(
+                saved_scene_state(db, job.game_id), job.week, job.round_number
+            ).includes(existing):
                 if settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES:
                     snapshot_loop = SimpleNamespace(
                         player_state=SimpleNamespace(
@@ -600,6 +615,7 @@ def _set_generation_resume_view(
     player_state = getattr(game_loop, "player_state", None)
     if player_state is None:
         return False
+    original_view = getattr(player_state, "resume_view", None)
     previous_view = (
         player_state.resume_view
         if isinstance(getattr(player_state, "resume_view", None), dict)
@@ -624,7 +640,10 @@ def _set_generation_resume_view(
             player_state.resume_view["failure"] = failure
         elif phase == "generating" and previous_failure:
             player_state.resume_view["previous_failure"] = previous_failure
-    return _persist_generated_event_state(game_loop, game_id)
+    if _persist_generated_event_state(game_loop, game_id):
+        return True
+    player_state.resume_view = original_view
+    return False
 
 
 def _enqueue_accepted_daily_projection(
@@ -1225,10 +1244,11 @@ def _run_daily_regeneration_operation_impl(
                 persist_callback=lambda candidate: db.save_game_progress(
                     game_id, candidate
                 ),
-                stream_callback=operation.publish_story,
                 status_callback=operation.publish_phase,
                 session=session,
             )
+            # Subscribers, including reconnects, must never see provisional prose.
+            operation.publish_story(event.event_description)
             operation.complete(event)
             emit_diagnostic("story_operation", phase="delivery", outcome="completed", persisted=True)
             try:
@@ -1435,6 +1455,52 @@ async def _stream_daily_regeneration_operation(
         await asyncio.sleep(0.1)
 
 
+def regenerate_weekly_event(
+    game_loop: Any,
+    game_id: int,
+    session: Any,
+    *,
+    status_callback: Optional[Callable[[Any], None]] = None,
+) -> Any:
+    """Run the synchronous and streaming legacy routes under the same save boundary."""
+    with _get_game_state_lock(game_id):
+        state = game_loop.player_state
+        before = copy.deepcopy(state)
+        previous_event = copy.deepcopy(game_loop.current_event)
+        try:
+            game_loop.current_event = None
+            state.last_round_full_story = ""
+            state.current_event_data = None
+            state.round_history = [
+                entry for entry in state.round_history
+                if (entry.get("week"), entry.get("round")) != (state.week, state.current_round)
+            ]
+            # Bypass the options cache without disturbing the original on failure.
+            # Keep the streaming provider path, but withhold its candidate chunks until commit.
+            event = game_loop.generate_round_event(
+                stream_callback=(lambda _chunk: None) if status_callback is not None else None,
+                status_callback=status_callback,
+            )
+            if not event or not event.options:
+                raise ValueError("Failed to generate valid event with options")
+            state.resume_view = None
+            mark_scene_replacement(state)
+            if not _persist_generated_event_state(game_loop, game_id):
+                raise StoryGenerationFailure(
+                    "Generated story could not be persisted",
+                    failure_code=GenerationFailureCode.PERSISTENCE_FAILED,
+                )
+        except Exception:
+            for field in type(before).model_fields:
+                setattr(state, field, getattr(before, field))
+            game_loop.current_event = previous_event
+            raise
+        if session is not None:
+            session.clear_options_cache()
+            session.clear_sse_cache()
+        return event
+
+
 async def stream_regenerate(
     game_loop, game_id: int, session=None, last_event_id: Optional[int] = None
 ):
@@ -1482,217 +1548,56 @@ async def stream_regenerate(
         except RuntimeError:
             closed[0] = True
 
-    result_holder = [None]
-    error_holder = [None]
+    result_holder: list[Any] = [None]
+    error_holder: list[Optional[Exception]] = [None]
     operation_id = uuid.uuid4().hex
 
-    def _run_locked():
-        prior_state = None
-        prior_event = None
-        buffered: list[str] = []
-        persisted = False
+    def run() -> None:
         try:
-            prior_state = copy.deepcopy(game_loop.player_state)
-            prior_event = copy.deepcopy(game_loop.current_event)
             if daily_mode:
-                from src.game.daily_event_revision import (
-                    regenerate_daily_event_atomically,
-                )
+                from src.game.daily_event_revision import regenerate_daily_event_atomically
                 from src.services.daily_recommended_prefetch import (
                     ensure_daily_recommended_prefetch,
                     invalidate_daily_recommended_prefetch_for_current_event,
                 )
 
-                invalidate_daily_recommended_prefetch_for_current_event(
-                    game_id=game_id, game_loop=game_loop
-                )
-                db = get_db()
-                new_event = regenerate_daily_event_atomically(
-                    game_loop,
-                    persist_callback=lambda candidate: db.save_game_progress(
-                        game_id, candidate
-                    ),
-                    stream_callback=stream_cb,
-                    status_callback=status_cb,
-                    session=session,
-                )
-                invalidate_daily_media_after_event_replacement(game_loop, game_id)
-                _enqueue_accepted_daily_projection(
-                    game_id, new_event, game_loop.player_state, replacement=True
-                )
-                ensure_daily_recommended_prefetch(
-                    game_id=game_id,
-                    user_id=getattr(session, "user_id", None),
-                    game_loop=game_loop,
-                )
-                result_holder[0] = new_event
-                logger.info(
-                    "Daily regeneration complete: %d chars, %d options",
-                    len(new_event.event_description),
-                    len(new_event.options),
-                )
-                return
-
-            # ★ 使用完整的 generate_round_event 流程
-            # 这确保了一致性校验、关系事件、世界模型等都正常工作
-
-            # ★ 重置生成标志位，防止并发检查失败
-            # （用户可能在之前生成未完成时点击重新生成）
-            # P0-并发修复：真正的状态写入已由 per-game 锁串行化，
-            # 此重置只影响 RoundEventGenerator 内部的重入防护标志。
-            if hasattr(game_loop, "_event_generator_service"):
-                game_loop._event_generator_service._generating = False
-                game_loop._event_generator_service._generating_start_time = None
-
-            # 清空当前事件，让 generate_round_event 生成全新事件
-            game_loop.current_event = None
-
-            # ★ CRITICAL: 显式清除 event generator 内部缓存
-            # property setter 应该已经处理了，但多线程场景下增加防御性清除
-            if hasattr(game_loop, "_event_generator_service"):
-                game_loop._event_generator_service._current_event = None
-                logger.info(
-                    "[stream_regenerate] Explicitly cleared _event_generator_service._current_event"
-                )
-
-            # ★ CRITICAL: 清除 player_state 中的故事缓存，确保真正重新生成
-            # 否则 generate_round_event 会从 last_round_full_story 恢复旧故事
-            player_state = game_loop.player_state
-            current_week = None
-            current_round = None
-            if player_state:
-                current_week = player_state.week
-                current_round = player_state.current_round
-
-                # 清除 last_round_full_story 强制重新生成故事
-                if hasattr(player_state, "last_round_full_story"):
-                    player_state.last_round_full_story = (
-                        ""  # 使用空字符串而不是 None，避免 Pydantic 验证错误
+                with _get_game_state_lock(game_id):
+                    invalidate_daily_recommended_prefetch_for_current_event(
+                        game_id=game_id, game_loop=game_loop
                     )
-                # 清除当前轮次的 round_history 条目
-                if (
-                    hasattr(player_state, "round_history")
-                    and player_state.round_history
-                ):
-                    # 过滤掉当前轮次的历史记录
-                    original_count = len(player_state.round_history)
-                    player_state.round_history = [
-                        entry
-                        for entry in player_state.round_history
-                        if not (
-                            entry.get("week") == current_week
-                            and entry.get("round") == current_round
-                        )
-                    ]
-                    removed_count = original_count - len(player_state.round_history)
-                    logger.info(
-                        f"[stream_regenerate] Removed {removed_count} round_history entries for week={current_week}, round={current_round}"
+                    new_event = regenerate_daily_event_atomically(
+                        game_loop,
+                        persist_callback=lambda candidate: get_db().save_game_progress(
+                            game_id, candidate
+                        ),
+                        status_callback=status_cb,
                     )
-                # ★ CRITICAL: 清除 current_event_data，防止从保存的状态恢复
-                if hasattr(player_state, "current_event_data"):
-                    player_state.current_event_data = None
-                    logger.info("[stream_regenerate] Cleared current_event_data")
-                logger.info(
-                    "[stream_regenerate] Cleared story caches for true regeneration"
-                )
-
-                # ★ CRITICAL: 清除 session 缓存的选项，防止使用旧选项
-                if session is not None:
-                    session.clear_options_cache()
-                    session.clear_sse_cache()
-                    logger.info(
-                        "[stream_regenerate] Cleared session options and SSE cache"
+                    invalidate_daily_media_after_event_replacement(game_loop, game_id)
+                    _enqueue_accepted_daily_projection(
+                        game_id, new_event, game_loop.player_state, replacement=True
                     )
-
-            # ★ CRITICAL: 删除当前轮次的场景图片记录，确保重新生成图片
-            # 否则系统会认为图片已存在，不会生成新的图片
-            if current_week is not None and current_round is not None:
-                try:
-                    from src.database.models import SceneImage, SessionLocal
-
-                    db = SessionLocal()
                     try:
-                        # 删除当前周、当前轮次的所有场景图片记录
-                        deleted = (
-                            db.query(SceneImage)
-                            .filter(
-                                SceneImage.game_id == game_id,
-                                SceneImage.week == current_week,
-                                SceneImage.round_number == current_round,
-                            )
-                            .delete()
+                        ensure_daily_recommended_prefetch(
+                            game_id=game_id, user_id=None, game_loop=game_loop
                         )
-                        db.commit()
-                        if deleted > 0:
-                            logger.info(
-                                f"[stream_regenerate] Deleted {deleted} old scene image(s) for "
-                                f"week={current_week}, round={current_round}"
-                            )
-                    finally:
-                        db.close()
-                except Exception as e:
-                    logger.warning(
-                        f"[stream_regenerate] Failed to delete old scene images: {e}"
-                    )
-
-            # 调用 game_loop 的完整生成流程
-            new_event = game_loop.generate_round_event(
-                stream_callback=buffered.append,
-                status_callback=status_cb,
-                session=session,  # ★ 传递 session 以支持选项缓存
-            )
-
-            if new_event and new_event.options:
-                if not _persist_generated_event_state(game_loop, game_id):
-                    raise StoryGenerationFailure(
-                        "Generated story could not be persisted",
-                        failure_code=GenerationFailureCode.PERSISTENCE_FAILED,
-                    )
-                persisted = True
-                for chunk in buffered:
-                    stream_cb(chunk)
-                result_holder[0] = new_event
-                logger.info(
-                    f"Regeneration complete: {len(new_event.event_description)} chars, {len(new_event.options)} options"
-                )
+                    except Exception as error:
+                        emit_diagnostic(
+                            "story_postprocess", phase="prefetch", outcome="failed", error=error
+                        )
             else:
-                error_holder[0] = ValueError(
-                    "Failed to generate valid event with options"
+                new_event = regenerate_weekly_event(
+                    game_loop, game_id, session, status_callback=status_cb
                 )
-
-        except (ValueError, TypeError, KeyError) as e:
-            logger.warning(f"[stream_regenerate] Data error: {e}")
-            error_holder[0] = e
-        except Exception as e:
-            logger.exception(f"[stream_regenerate] Unexpected error: {e}")
-            error_holder[0] = e
+            result_holder[0] = new_event
+            stream_cb(new_event.event_description)
+        except Exception as error:
+            error_holder[0] = error
         finally:
-            if not daily_mode and not persisted and prior_state is not None:
-                fields = getattr(type(prior_state), "model_fields", None)
-                if fields:
-                    for field_name in fields:
-                        setattr(game_loop.player_state, field_name, copy.deepcopy(getattr(prior_state, field_name)))
-                else:
-                    game_loop.player_state = prior_state
-                game_loop.current_event = prior_event
-            logger.info(
-                f"[stream_regenerate] run() finally block, closed={closed[0]}, loop_closed={loop.is_closed()}"
-            )
             if not closed[0] and not loop.is_closed():
                 try:
                     loop.call_soon_threadsafe(q.put_nowait, ("__done__", None))
-                    logger.info("[stream_regenerate] Sent __done__ signal")
-                except RuntimeError as e:
-                    logger.warning(f"[stream_regenerate] Failed to send __done__: {e}")
-            else:
-                logger.warning(
-                    f"[stream_regenerate] Skipped sending __done__, closed={closed[0]}, loop_closed={loop.is_closed()}"
-                )
-
-    def run():
-        # P0-并发修复：与同 game 的事件生成/选择/改写串行化。
-        with _get_game_state_lock(game_id):
-            _run_locked()
+                except RuntimeError:
+                    closed[0] = True
 
     # Tell client we're starting
     yield make_sse_event("status", {"phase": "regenerating"})

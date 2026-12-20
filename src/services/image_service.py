@@ -23,6 +23,9 @@ from src.services.image import ImageServiceError as ImageServiceError
 from src.services.image.character_service import CharacterImageService
 from src.services.image.scene_service import SceneImageService
 from src.services.image.scene_prefetch import DailyScene, PreparedScene
+from src.services.image.scene_source import (
+    SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_source,
+)
 from src.services.image_storage import ImageStorageService
 from src.services.portrait_selection import selected_portrait
 from src.game.story_origin import canonical_story_settings
@@ -205,6 +208,8 @@ class ImageService:
         week: Optional[int] = None,
         story_date: Optional[str] = None,
         day_index: Optional[int] = None,
+        source_key: Optional[str] = None,
+        guard: Optional[SceneSourceGuard] = None,
     ):
         """自动生成每轮场景插画"""
         return self._scene_service.generate_round_scene_image(
@@ -218,7 +223,9 @@ class ImageService:
             week=week,
             story_date=story_date,
             day_index=day_index,
-            get_week_func=self._get_current_week_from_db,  # type: ignore[arg-type]
+            source_key=source_key,
+            guard=guard,
+            get_week_func=lambda: self._get_current_week_from_db(game_id),
             get_player_image_func=self._get_player_image_base64,
         )
 
@@ -273,6 +280,9 @@ class ImageService:
         user_prompt: str,
         current_scene_id: int,
         player_image_id: Optional[int] = None,
+        guard: Optional[SceneSourceGuard] = None,
+        day_index: Optional[int] = None,
+        story_date: Optional[str] = None,
     ) -> SceneImage:
         """基于用户输入重新生成每轮场景插画"""
         from datetime import datetime
@@ -286,13 +296,29 @@ class ImageService:
             SceneImage.game_id == game_id,
             SceneImage.round_number == round_number,
         )
-        current_scene = selected.first()
+        current_scene = selected.populate_existing().first()
         if current_scene is None:
             raise ValueError("场景插画已变更，请刷新后重试")
+        week = int(current_scene.week)
+        source = scene_source(saved_scene_state(self.db, game_id), week, round_number)
+        if guard is not None:
+            source = guard(week, round_number, source)
+        if source.day_index is not None and (
+            day_index not in (None, source.day_index)
+            or story_date not in (None, source.story_date)
+        ):
+            raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
+        # A failed deletion can leave the replacement with the same scene_id. An old
+        # client must not redraw that newer image using a request for the prior prose.
+        stage = str(current_scene.stage)
+        stale_text = not source.accepts_text(story_text, stage, redraw=True)
+        if not source.includes(current_scene) or stale_text:
+            raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
         # Each render gets a unique path. Capture the version before the provider call.
+        old_source_key = current_scene.source_key
         old_storage_path = current_scene.storage_path
         old_storage_type = current_scene.storage_type
-        story_date = self._scene_date(current_scene)
+        story_date = source.story_date or self._scene_date(current_scene)
 
         db_character_settings, db_player_name = self._get_character_settings_from_db(game_id)
         effective_player_name = db_player_name or player_name
@@ -303,7 +329,7 @@ class ImageService:
             if not scene_desc.strip():
                 # Legacy images may have no saved quote at all.
                 scene_desc, _ = self.image_client.analyze_story_for_illustration(
-                    story_text=story_text[:2000],
+                    story_text=(source.story_text or story_text)[:2000],
                     character_info=self._build_char_info(
                         db_character_settings or character_settings, effective_player_name
                     ),
@@ -376,12 +402,21 @@ class ImageService:
             )
 
             try:
+                latest = scene_source(
+                    saved_scene_state(self.db, game_id, lock=True), week, round_number
+                )
+                if guard is not None:
+                    latest = guard(week, round_number, latest)
+                if latest.key_for(stage) != source.key_for(stage) or not latest.includes(current_scene):
+                    raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
                 replaced = selected.filter(
+                    SceneImage.source_key == old_source_key,
                     SceneImage.storage_path == old_storage_path,
                     SceneImage.storage_type == old_storage_type,
                 ).update(
                     {
                         "scene_description": scene_desc,
+                        "source_key": source.key_for(stage),
                         "final_prompt": combined_prompt,
                         "storage_path": storage_path,
                         "storage_type": storage_type,
@@ -418,7 +453,7 @@ class ImageService:
                     logger.warning("Could not remove the previous scene file", exc_info=True)
             return current_scene
 
-        except SceneRedrawConflict:
+        except (SceneRedrawConflict, SceneVersionConflict):
             raise
         except ContentInspectionError as e:
             logger.warning(f"Content inspection failed for round scene: {e}")

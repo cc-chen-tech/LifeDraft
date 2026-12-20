@@ -206,6 +206,9 @@ class PlayerDataMixin:
     # Structure: [{"week": 0, "summary": "周总结文本", "bonus_effects": {...}}]
     weekly_summaries: list = Field(default_factory=list)
 
+    # Only edited chapters need to reject unversioned illustrations from older workers.
+    scene_versions: Dict[str, str] = Field(default_factory=dict)
+
     # Current event state - saves the event being displayed (not yet chosen)
     # This allows resuming exactly where the player left off
     # Structure: {"event_description": "...", "options": [{"text": "...", "effects": {...}}], "story_text": "..."}
@@ -426,6 +429,7 @@ class PlayerDataMixin:
             -recent_decisions:
         ]
         for key in (
+            "scene_versions",
             "story_history",
             "four_week_summaries",
             "yearly_summaries",

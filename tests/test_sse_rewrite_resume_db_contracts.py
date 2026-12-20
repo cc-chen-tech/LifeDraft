@@ -125,3 +125,24 @@ def test_failed_generation_resume_view_survives_real_database_reload() -> None:
         "completed_week": 6,
         "completed_round": 2,
     }
+
+
+def test_generating_and_options_views_only_advance_with_real_save() -> None:
+    state = PlayerState(player_name="周宁", age=31, week=8, current_round=3)
+    game_id = _create_game(state)
+    loop = _GameLoop(state, _event("等待生成的故事"))
+
+    assert _set_generation_resume_view(loop, game_id, "generating")
+    assert loop.player_state.resume_view == {
+        "phase": "generating",
+        "story_text": "",
+        "round_summary": "",
+        "summary_text": "",
+        "error": "",
+        "completed_week": 8,
+        "completed_round": 3,
+    }
+    assert get_game_db().load_game_state(game_id)["resume_view"] == state.resume_view
+    assert _set_generation_resume_view(loop, game_id, "options")
+    assert state.resume_view is None
+    assert get_game_db().load_game_state(game_id).get("resume_view") is None

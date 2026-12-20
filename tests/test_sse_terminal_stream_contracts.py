@@ -17,7 +17,6 @@ from src.api.services.event_generation_operation import (
 pytestmark = [pytest.mark.unit]
 
 
-
 class _Event:
     def __init__(self, payload):
         self.payload = payload
@@ -90,15 +89,6 @@ async def test_terminal_wait_and_resume_view_are_deterministic():
     assert snapshot.status == "completed"
     assert snapshot.result.model_dump() == {"event_id": 74}
 
-    _set_generation_resume_view(loop, 74, "generating")
-    assert loop.player_state.resume_view == {
-        "phase": "generating",
-        "story_text": "",
-        "round_summary": "",
-        "summary_text": "",
-        "error": "",
-        "completed_week": 8,
-        "completed_round": 3,
-    }
-    _set_generation_resume_view(loop, 74, "options")
+    # With no state to save, even the in-process view must stay unchanged.
+    assert not _set_generation_resume_view(loop, 74, "generating")
     assert loop.player_state.resume_view is None

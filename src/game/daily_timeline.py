@@ -206,6 +206,10 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
     )
     migrated["timeline_version"] = DAILY_TIMELINE_VERSION
     migrated["day_history"] = day_history
+    if isinstance(pending, dict):
+        from src.game.pending_weekly_scene import remember_pending_scene
+
+        remember_pending_scene(migrated)
     for event in migrated.get("scheduled_events") or []:
         if not isinstance(event, dict) or event.get("scheduled_date"):
             continue

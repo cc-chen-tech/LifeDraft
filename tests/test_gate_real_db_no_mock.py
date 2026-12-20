@@ -12,13 +12,13 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import SAWarning
 
 from src.api.deps import create_token
+from src.api.session_store import session_store
 from src.api.routers.images import get_round_scene_image
-from src.database.models import (Base, Game, GamePlaylist, GameState, SceneImage,
+from src.database.models import (Base, Game, GameState, SceneImage,
                                  SessionLocal, User, engine, init_db)
 from src.database.user_manager import UserManager
 
 pytestmark = [pytest.mark.integration]
-
 
 
 def _persist_completed_choice_state(
@@ -301,6 +301,9 @@ def test_saved_games_list_is_limited_to_authenticated_user_real_db(client: TestC
     finally:
         session.rollback()
         if created_game_ids:
+            # SQLite reuses deleted keys. A restored loop must not outlive its fixture.
+            for created_id in created_game_ids:
+                session_store.remove_game_sessions(created_id)
             session.query(GameState).filter(GameState.game_id.in_(created_game_ids)).delete(
                 synchronize_session=False
             )
@@ -367,6 +370,9 @@ def test_saved_game_load_rejects_other_users_game_real_db(client: TestClient) ->
     finally:
         session.rollback()
         if created_game_ids:
+            # SQLite reuses deleted keys. A restored loop must not outlive its fixture.
+            for created_id in created_game_ids:
+                session_store.remove_game_sessions(created_id)
             session.query(GameState).filter(GameState.game_id.in_(created_game_ids)).delete(
                 synchronize_session=False
             )
@@ -379,10 +385,6 @@ def test_saved_game_load_rejects_other_users_game_real_db(client: TestClient) ->
             )
         session.commit()
         session.close()
-
-
-
-
 
 
 def test_duplicate_choice_sync_returns_latest_saved_result_real_db(client: TestClient) -> None:
@@ -430,6 +432,9 @@ def test_duplicate_choice_sync_returns_latest_saved_result_real_db(client: TestC
     finally:
         session.rollback()
         if created_game_ids:
+            # SQLite reuses deleted keys. A restored loop must not outlive its fixture.
+            for created_id in created_game_ids:
+                session_store.remove_game_sessions(created_id)
             session.query(GameState).filter(GameState.game_id.in_(created_game_ids)).delete(
                 synchronize_session=False
             )
@@ -488,6 +493,9 @@ def test_duplicate_custom_choice_sync_returns_latest_saved_result_real_db(
     finally:
         session.rollback()
         if created_game_ids:
+            # SQLite reuses deleted keys. A restored loop must not outlive its fixture.
+            for created_id in created_game_ids:
+                session_store.remove_game_sessions(created_id)
             session.query(GameState).filter(GameState.game_id.in_(created_game_ids)).delete(
                 synchronize_session=False
             )
@@ -503,8 +511,9 @@ def test_duplicate_custom_choice_sync_returns_latest_saved_result_real_db(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("round_known", [True, False])
 async def test_missing_scene_image_uses_latest_game_state_without_game_player_state(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, round_known: bool,
 ) -> None:
     init_db()
     private_id = f"priv_{uuid4().hex[:16]}"
@@ -536,6 +545,8 @@ async def test_missing_scene_image_uses_latest_game_state_without_game_player_st
                 "era": {"era_name": "近代"},
             },
         }
+        if round_known:
+            state_json["current_round"] = 2
         game = Game(user_id=user.user_id, language="zh", initial_state={"player_name": "陆明"})
         session.add(game)
         session.flush()
@@ -553,6 +564,12 @@ async def test_missing_scene_image_uses_latest_game_state_without_game_player_st
                 user=int(user.user_id),
             )
 
+        if not round_known:
+            assert exc_info.value.status_code == 404
+            assert not triggered
+            return
+        from src.game.story_scene_version import scene_version_key
+
         assert exc_info.value.status_code == 202
         assert triggered == [
             {
@@ -561,6 +578,8 @@ async def test_missing_scene_image_uses_latest_game_state_without_game_player_st
                 "round_number": 2,
                 "stage": "event",
                 "story_text": "陆明站在雨后的码头，看见账册被塞进旧木箱。",
+                "source_key": scene_version_key(state_json["current_event_data"], None),
+                "owner_id": int(user.user_id),
                 "character_settings": state_json["character_settings"],
                 "player_name": "陆明",
             }

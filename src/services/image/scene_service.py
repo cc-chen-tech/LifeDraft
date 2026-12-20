@@ -4,7 +4,6 @@ import base64
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from config.prompts._helpers import (
@@ -29,6 +28,8 @@ from src.services.image_storage import ImageStorageService
 
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 from src.services.image.scene_prefetch import DailyScene, RenderedScene, scene_prefetch
+from src.services.image.scene_source import (SceneSourceGuard, SceneVersionConflict, commit_scene, saved_scene_state,
+                                             scene_source)
 from src.services.portrait_selection import selected_portrait
 
 logger = logging.getLogger(__name__)
@@ -357,6 +358,8 @@ class SceneImageService:
         get_player_image_func: Optional[Callable[[int, Optional[int]], tuple]] = None,
         story_date: Optional[str] = None,
         day_index: Optional[int] = None,
+        source_key: Optional[str] = None,
+        guard: Optional[SceneSourceGuard] = None,
     ) -> "SceneImage":
         """
         自动生成每轮场景插画
@@ -386,7 +389,7 @@ class SceneImageService:
         if week is None and get_week_func:
             week = get_week_func()
 
-        # 检查是否已存在
+        week = week or 0
         existing = (
             self.db.query(SceneImage)
             .filter(
@@ -395,27 +398,33 @@ class SceneImageService:
                 SceneImage.round_number == round_number,
                 SceneImage.stage == stage,
             )
+            .populate_existing()
             .first()
         )
-        if existing:
-            # ★ 验证文件是否真实存在，如果不存在则删除记录并重新生成
-            if existing.storage_path and self.storage_service.image_exists(
-                str(existing.storage_path),  # type: ignore[arg-type]
-                str(existing.storage_type) if existing.storage_type else None,  # type: ignore[arg-type]
-            ):
+        exists = bool(
+            existing and existing.storage_path and self.storage_service.image_exists(
+                str(existing.storage_path),
+                str(existing.storage_type) if existing.storage_type else None,
+            )
+        )
+        # Resolve the committed version after both the cache lookup and any remote storage
+        # check. Another process can replace the story while either operation is in flight.
+        source = scene_source(saved_scene_state(self.db, game_id), week, round_number)
+        if guard is not None:
+            source = guard(week, round_number, source)
+        source.validate(story_text, stage, story_date, day_index, source_key)
+        if source.day_index is not None:
+            story_date, day_index = source.story_date, source.day_index
+        missing_path = None
+        if existing and source.includes(existing):
+            if exists:
                 week_display = f"第{week + 1}周" if week is not None else "未知周"
                 logger.info(
                     f"场景插画已存在: {week_display}, round {round_number}, stage={stage}, 跳过"
                 )
                 return existing
-            else:
-                # 文件不存在，删除数据库记录并重新生成
-                week_display = f"第{week + 1}周" if week is not None else "未知周"
-                logger.warning(
-                    f"场景插画记录存在但文件丢失: {week_display}, round {round_number}, stage={stage}, 重新生成"
-                )
-                self.db.delete(existing)
-                self.db.commit()
+            # Replace only this path, after rendering. A concurrent redraw can repair it first.
+            missing_path = str(existing.storage_path)
 
         diagnostic_phase = "generation"
         try:
@@ -457,13 +466,12 @@ class SceneImageService:
             )
 
             diagnostic_phase = "persistence"
-            # Step 5: 创建 SceneImage 记录
-            # ★ 使用 try/except 处理 IntegrityError，防止并发请求重复写入
             new_scene = SceneImage(
                 game_id=game_id,
                 week=week,
                 round_number=round_number,
                 stage=stage,
+                source_key=source.key_for(stage),
                 scene_description=scene_desc,
                 final_prompt=used_prompt,
                 storage_path=storage_path,
@@ -473,43 +481,14 @@ class SceneImageService:
                 story_date=story_date,
                 day_index=day_index,
             )
-            self.db.add(new_scene)
-            try:
-                self.db.commit()
-                self.db.refresh(new_scene)
-                week_display = f"第{week + 1}周" if week is not None else "未知周"
-                logger.info(f"场景插画创建完成: scene_id={new_scene.scene_id}, {week_display}")
-                emit_diagnostic("image_delivery_finished", phase="persistence", outcome="succeeded",
-                                game_id=game_id, asset_id=new_scene.scene_id, persisted=True)
-                return new_scene
-            except IntegrityError as exc:
-                self.db.rollback()
-                # ★ 只处理唯一约束冲突，其他 IntegrityError（外键、NOT NULL等）应重新抛出
-                error_msg = str(exc.orig) if exc.orig else str(exc)
-                is_unique_violation = (
-                    "unique" in error_msg.lower() or "duplicate" in error_msg.lower()
-                )
-                if not is_unique_violation:
-                    logger.error(f"数据库完整性错误（非唯一约束）: {error_msg}")
-                    raise ImageServiceError(f"数据库完整性错误: {error_msg}") from exc
-                logger.warning(
-                    f"场景插画唯一约束冲突: game={game_id}, week={week}, "
-                    f"round={round_number}, stage={stage}，返回已有记录"
-                )
-                existing = (
-                    self.db.query(SceneImage)
-                    .filter(
-                        SceneImage.game_id == game_id,
-                        SceneImage.week == week,
-                        SceneImage.round_number == round_number,
-                        SceneImage.stage == stage,
-                    )
-                    .first()
-                )
-                if existing:
-                    return existing
-                raise ImageServiceError("场景插画创建失败：无法获取或创建记录")
-
+            saved = commit_scene(
+                self.db, self.storage_service, new_scene, missing_path=missing_path, guard=guard,
+            )
+            emit_diagnostic("image_delivery_finished", phase="persistence", outcome="succeeded",
+                            game_id=game_id, asset_id=saved.scene_id, persisted=True)
+            return saved
+        except SceneVersionConflict:
+            raise
         except ContentInspectionError as e:
             raise ImageProviderServiceError.from_provider(ImageProviderError(
                 code="image_content_rejected",

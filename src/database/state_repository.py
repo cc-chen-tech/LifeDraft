@@ -19,6 +19,7 @@ from src.database.models import (
     get_db,
 )
 from src.game.story_edit import StoryEditConflict, require_source_snapshot
+from src.game.story_scene_version import mark_scene_replacement
 from src.game.story_origin import (
     StoryOriginLocked,
     StoryOriginRevisionConflict,
@@ -169,18 +170,24 @@ class StateRepository:
                     for field in type(player_state).model_fields:
                         if field not in {"current_event_data", "last_story_rewrite", "resume_view"}:
                             setattr(player_state, field, getattr(latest_player, field))
+                    # Keep all other slots from the locked snapshot, then bind
+                    # only this slot to the edited prose in the same commit.
+                    mark_scene_replacement(player_state)
             if snapshot_guard is not None and (game is None or not snapshot_guard(db)):
                 raise StaleGameState("stale_event_prefetch")
             if merge_projection:
                 self._merge_authoritative_projection_state(
                     db, game_id, player_state, game
                 )
-            # 保存新的状态快照
+            # An alternative first draft after a rewind can reuse the same
+            # day without incrementing revision. Do not carry unkeyed art over.
+            payload = player_state.to_dict()
+            self._protect_reused_scene_slot(db, game_id, payload)
             state = GameState(
                 game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
-                state_json=player_state.to_dict(),
+                state_json=payload,
             )
             db.add(state)
 
@@ -196,6 +203,8 @@ class StateRepository:
                 )
 
             db.commit()
+            if "scene_versions" in payload:
+                player_state.scene_versions = payload["scene_versions"]
             logger.info(f"save_game_progress: Successfully saved game_id={game_id}")
 
             # P3-存储优化：清理超出保留上限的旧自动快照。
@@ -223,6 +232,39 @@ class StateRepository:
             return False
         finally:
             db.close()
+
+    @staticmethod
+    def _protect_reused_scene_slot(db: Session, game_id: int, payload: Dict[str, Any]) -> None:
+        """Retain legacy illustrations on an unchanged source, including plain re-saves."""
+        from src.database.models import SceneImage
+        from src.game.daily_timeline import is_daily_timeline
+
+        current = payload.get("current_event_data")
+        if not isinstance(current, dict) or not current:
+            return
+        if is_daily_timeline(payload):
+            number = payload["timeline"].get("day_index")
+            if type(number) is not int or number < 0:
+                return
+            week = number // 7
+        else:
+            week, number = payload.get("week", 0), payload.get("current_round", 0)
+        slot = f"{week}:{number}"
+        if slot in (payload.get("scene_versions") or {}):
+            return
+        legacy = db.query(SceneImage.scene_id).filter_by(
+            game_id=game_id, week=week, round_number=number, source_key=None
+        ).first()
+        if not legacy:
+            return
+
+        from src.services.image.scene_source import saved_scene_state, scene_source
+
+        saved = saved_scene_state(db, game_id, lock=True)
+        previous = scene_source(saved, week, number)
+        candidate = scene_source(payload, week, number)
+        if candidate.key and (previous.key != candidate.key or not previous.allow_legacy):
+            payload.setdefault("scene_versions", {})[slot] = candidate.key
 
     @staticmethod
     def _projection_merge_enabled(player_state: "PlayerState") -> bool:
