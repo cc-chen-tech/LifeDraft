@@ -1418,3 +1418,25 @@ def test_last_opening_revision_assigns_a_separate_budget_to_the_ending(language)
     assert ("282 more words" if language == "en" else "再写约282字") in prompts[-1]
     assert ("including the last paragraph" if language == "en" else "包括结尾段") in prompts[-1]
     assert ("80 words at most" if language == "en" else "每段最多80字") in prompts[-1]
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "Mara intended to find out what it would take to turn the lamp back on.",
+        "The stairway had rusted into a slow, groaning spiral, and Mara counted each turn as she climbed. At the ninth turn, the railing gave way beneath her grip.",
+        "Someone had pried up a tread in this stairwell. She took the keys from her belt and held them up to the flashlight. \"One turn at a time,\" she said, and started up.",
+        "She held the spirit level up against the doorframe. The bubble drifted a hair to the left. \"But you're the first to bring a level.\"",
+        "The level’s bubble trembled. She had a level she had to return by evening, and a notebook full of figures. She looked at the level, then at the door.",
+        "She looked at the level one more time. The bubble held. She slid the level a hand’s width left. The bubble shivered, then climbed.",
+    ],
+)
+def test_ordinary_measurements_and_turns_stream_the_first_draft(scene):
+    draft = scene + " Mara inspected the wooden door." * 111
+    chunks = []
+    with provider((draft, "stop"), (draft, "stop")) as (gen, requests, _):
+        result = gen.regenerate_story(
+            {"timeline": _TIMELINE}, {}, "", language="en", stream_callback=chunks.append
+        )
+    assert len(requests) == 1
+    assert chunks == [result] == [draft]

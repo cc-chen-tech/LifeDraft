@@ -362,3 +362,109 @@ def test_restoring_motion_checks_the_source_and_keeps_explicit_objects(text, exp
 def test_explicit_complements_take_precedence_over_inferred_motion(text):
     assert not hits(text)
     assert len(hits(text + " Press Save. End your turn.")) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She pressed her palm to the lock and heard something turn inside, slow as a planet.",
+        "He felt something turn inside the door.",
+        "She felt the morning's small victory turn into something larger and less certain.",
+        "He watched the child’s fear turn into something else.",
+        "My name is Mara, and I intend to find out what it would take to turn the lamp back on.",
+        "She asked him to turn the radio back off.",
+        "“Turn the pump back on,” she whispered.",
+        "The stairway had rusted into a slow, groaning spiral, and Mara counted each turn as she climbed. At the ninth turn, the railing gave way beneath her grip.",
+        "She climbed the wooden stairs. The wind came through the worn boards under her bare feet. The house shook. At the second turn, the handrail broke.",
+        "Someone had pried up a tread in this stairwell. She took the keys from her belt and held them up to the flashlight. \"One turn at a time,\" she said, and started up.",
+        "She was in the stairwell. “One turn at a time,” he said, and started down.",
+        "She held the spirit level up against the doorframe. The bubble drifted a hair to the left. \"But you're the first to bring a level.\"",
+        "She looked at the track again, the level's bubble trembling at the edge of its ring.",
+        "The level’s bubble trembled. She had a level she had to return by evening, and a notebook full of figures. She looked at the level, then at the door.",
+        "She looked at the level one more time. The bubble held. She slid the level a hand’s width left. The bubble shivered, then climbed.",
+        "She slid the level a hand's width right. The bubble shivered.",
+        "She held a spirit level. " + "Rain rattled at the window. " * 48 + "He was the first to bring a level.",
+    ],
+)
+def test_measurement_and_movement_survive_changes_of_subject(text):
+    assert not hits(text)
+    assert len(hits(text + " Press Save. End your turn.")) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Click Turn the Lamp Back On.",
+        "Press the button labeled “Turn the lamp back off.”",
+        "On your turn the lights back on the board flash.",
+        "Spend a turn to light the lamp.",
+        "Turn the lamp back on to earn ten points.",
+        "Click “She heard something turn inside.”",
+        "She heard something turn inside for five points.",
+        "On her turn inside the dungeon, she rolled the dice.",
+        "He saw his bonus turn into something else.",
+        "She felt the change turn into something worth ten points.",
+        "Click “She felt her fear turn into something larger.”",
+        "At the ninth turn, the railing gave way.",
+        "She climbed the stairs on the screen. The wind blew along the wall. She waited for a long moment at the landing. At the ninth turn, the railing gave way.",
+        "She climbed the staircase. Then he rolled the dice. She looked away for a long moment. The house creaked in the wind. At the ninth turn, the railing collapsed.",
+        "She climbed the staircase. She stopped to rest for a moment, then waited a little longer. She closed her eyes and counted out loud. On the ninth turn, the railing gave way.",
+        "\"One turn at a time,\" she said, and started up.",
+        "She found the stairs. \"One turn at a time,\" she said.",
+        "She saw the stairwell on screen. \"One turn at a time,\" she said, and started up.",
+        "He rolled the dice on the stairs. \"One turn at a time,\" she said, and started up.",
+        "She stood on the stairs. \"One turn at a time,\" she said, and started up for ten points.",
+        "She climbed the stairs on screen. At the ninth turn, the railing gave way.",
+        "She rolled the dice on the stairs. At the ninth turn, the railing gave way.",
+        "The stairs were on a board. At the ninth turn, the railing gave way.",
+        "At the ninth turn, the railing on the virtual stairs collapsed.",
+        "She climbed the stairs. At the ninth turn, the railing gave her a bonus.",
+        "She tapped to turn the lamp back on.",
+        "She clicks to turn the lamp back on.",
+        "The boards were on the stairs. At the second turn, the railing broke.",
+        "She reached the stairs. The boards were marked with points. At the second turn, the railing broke.",
+        "She saw a spirit level on screen. She had a level she had to return by evening.",
+        "She held a spirit level. She received five points. She looked at the level.",
+        "She slid the level a hand’s width left on screen.",
+        "She felt something turn inside for five points.",
+        "She saw her score turn into something larger.",
+        "Click Bring a Level.",
+        "She was the first to bring a level.",
+        "She looked at the level, then at the door.",
+        "She held a spirit level. She opened the menu. She was the first to bring a level.",
+        "The spirit level appeared on screen. He was first to bring a level.",
+        "She held the spirit level. She was the first to bring a level for five points.",
+        "She held a spirit level. Click Bring a Level.",
+        "She held a spirit level. She unlocked a level she had to return to.",
+        "She saw the level's bubble trembling on the screen.",
+        "She slid the level a hand's width left to score points.",
+        "She held a spirit level. Then she reached the next level.",
+        "She held a spirit level. She had a level she had to return to for another reward.",
+        "She held a spirit level. The menu appeared. She looked at the level.",
+        "She held a spirit level. Her score changed. She looked at the level, then at the door.",
+        "She held a spirit level. " + "Rain rattled at the window. " * 65 + "He was the first to bring a level.",
+    ],
+)
+def test_directives_and_rewards_cannot_borrow_a_physical_object(text):
+    assert len(hits(text)) == 1
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (2, "On screen the level’s bubble trembled. She checked the level."),
+        (2, "He unlocked the level’s bubble trembling at the edge. She checked the level."),
+        (1, "She heard something turn inside a virtual box."),
+        (1, "She saw her fear turn into something larger on a virtual board."),
+        (1, "On a virtual panel she had to turn the lamp back on."),
+        (1, "She watched the level's bubble trembling in a virtual vial."),
+        (1, "She slid the level a hand’s width left on the virtual panel."),
+        (1, "On screen the staircase was visible. At the ninth turn, the railing gave way."),
+        (1, "He was trying to bring a level. She took the stairs. At the second turn, the handrail was cold."),
+        (0, "She inspected a narrow staircase. At the second turn, the handrail was cold."),
+        (1, "On screen she saw the staircase. " + "It was cold. " * 38 + '"One turn at a time," she said, and started up.'),
+        (1, "On screen she held a spirit level. " + "It was cold. " * 117 + "She looked at the level."),
+    ],
+)
+def test_inferred_references_keep_virtual_scenes_separate(expected, text):
+    assert len(hits(text)) == expected
