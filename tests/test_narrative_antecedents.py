@@ -1,0 +1,90 @@
+"""Instrument and movement references from the drafts, plus counterexamples."""
+
+import pytest
+
+from src.ai.quick_validator import QuickValidator, quick_validate_story
+
+pytestmark = pytest.mark.unit
+
+
+def hits(text):
+    return QuickValidator()._check_forbidden_words(text, "en")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She slid the level into the gap and watched the bubble tremble.",
+        "The brass level lay between them on the workbench, its bubble still floating.",
+        "The brass level lay on the workbench, its bubble floating. Mara took the level gently.",
+        "She took out the brass level and laid it across the plate's worn edge.",
+        "She held a spirit level. He looked at the level on the plate, then at her.",
+        '"I can re-level the plate and re-observe a few reference stars."',
+        "She set the level on its tripod. Mara moved the level a quarter turn.",
+        "Mara glanced at the level, still resting on the plate, its bubble a hair off.",
+        "Your mother left the level on the desk for a reason.",
+        "She took the level in her hand.",
+        'They were playing chess. "After we finish our game."',
+        "They were playing chess. They finished their game.",
+        "She stood alone in the room with the level in her hand.",
+        "She held a spirit level. Mara wrote the reading down and moved the level a quarter turn.",
+        "She set the level again and sighted along the track, the brass bubble trembling.",
+        "The mill wheel caught the current and began, at last, to turn.",
+        "He is the only one left who knows how to turn it without breaking it.",
+        '"Turn what?" a voice said from the doorway.\n\n"The wheel."',
+        "He worked the gear loose. But if you want it to turn, we must fix it.",
+        "She touched the wheel. A weekend to make it turn. A season to make it honest.",
+        "“They'll want to turn this into a café, I expect.”",
+        "“Then you've got until Thursday to turn one into the other.”",
+        "You'll want to turn it back by hand, not let it slam.",
+        "The stairway spiraled upward. Mara counted each turn as she climbed.",
+        'The stairwell waited above her. "One more turn," she said. '
+        + "She had no lamp with her, only her bag of tools. " * 5
+        + "She could take the first turn in the dark.",
+        'Two men were playing chess. "Come back when we’ve finished our game," one said.',
+    ],
+)
+def test_specific_physical_reading_preserves_every_independent_control(text):
+    assert hits(text) == []
+    assert quick_validate_story(text, language="en").passed
+    for commands in ("Select Level. End your turn.", "Click New Game. Press Save."):
+        assert len(hits(text + " " + commands)) == 2
+        assert len(hits(commands + " " + text)) == 2
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She completed the brass level.",
+        "He played the level in her hand.",
+        "She finished the brass level, its bubble still floating.",
+        "They were playing chess. Finish our game.",
+        "They were playing chess. On the screen they finished our game.",
+        "They were playing chess. In the app we finished our game.",
+        "She lifted the spirit level. They unlocked the level on the screen.",
+        "He left the level on the desktop computer.",
+        "He left the level on the desk in the menu.",
+        "She picked up the spirit level. She took the level up to ten.",
+        "Press Re-Level the Plate.",
+        "Click Turn it back by hand.",
+        "Mara had a wheel. He gave her one extra turn.",
+        "The wheel caught the current and began to turn to earn five points.",
+        "Roll the dice to make it turn.",
+        "Click Turn One Into The Other.",
+        "Wait for your turn one step from the goal.",
+        "The stairwell was there. He rolled the dice. He took the first turn in the dark.",
+        "She set the level on the bench. In the settings, she moved the level a quarter turn.",
+        "She signed in to turn the bonus into a reward.",
+        '"Turn what?" a voice said from the doorway. "The wheel on the screen."',
+        "She climbed the stairs. Mara counted each turn as she rolled the dice.",
+        "The stairwell waited above her. She could take the first turn in the match.",
+        "They played chess. After the roll, he could take the first turn in the dark.",
+        "They played chess. Click Finish Our Game.",
+        "They played chess. They finished our game on the display.",
+        "They played chess. Start a new game.",
+        "They finished our game.",
+    ],
+)
+def test_evidence_for_a_control_or_game_move_still_wins(text):
+    assert hits(text)
+    assert not quick_validate_story(text, language="en").passed

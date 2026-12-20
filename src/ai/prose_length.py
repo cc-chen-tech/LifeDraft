@@ -49,7 +49,7 @@ def draft_correction(story: str, budget: NarrativeBudget) -> str:
 
 
 def _revision_instructions(
-    story: str, correction: str, preview: str, budget: NarrativeBudget, edit_index: int
+    story: str, correction: str, preview: str, budget: NarrativeBudget, edit_index: int, *, last_edit: bool
 ) -> str:
     """Send only the latest complete draft and any already displayed prefix."""
     if not correction:
@@ -78,6 +78,19 @@ def _revision_instructions(
             "sentence per speaker. Summarize the rest indirectly. Omit side scenes and "
             "preamble. Limit each paragraph to six sentences."
         )
+    if preview and correction and last_edit:
+        # Length recoveries may leave only one edit for an oversized opening.
+        # Count the immutable prefix in the target, including the ending.
+        remaining = budget.length.revision_target - measure_narrative_length(preview, budget.language)
+        if remaining > 0:
+            edit += (
+                f"\n保留已展示的开头，后面再写约{remaining}字，含标点和结尾。"
+                "聚焦一个场景、一个决定和直接后果。只保留一句关键对白，其余对话用旁白概述。"
+                if budget.language == "zh" else
+                f"\nAfter the visible opening, write about {remaining} more words including the ending. "
+                "Focus on one scene, one decision and its consequence. "
+                "Keep one key line of dialogue and summarize the rest."
+            )
     if preview:
         edit += (
             f"\n开头已展示，必须原样保留以下开头，只修订后文。返回含此开头的全文。\n{preview}"
@@ -123,7 +136,10 @@ def generate_bounded_prose(
             break
         if status_callback:
             status_callback("retry")
-        edit = _revision_instructions(story, correction, preview, budget, edit_index)
+        edit = _revision_instructions(
+            story, correction, preview, budget, edit_index,
+            last_edit=tracker.prose_calls + 1 == budget.prose_call_limit,
+        )
         revised = generate(prompt + edit)
         # After a copied first edit the next opening prompt changes strategy.
         # Stop if that still yields the same invalid text.
