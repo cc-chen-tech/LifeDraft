@@ -88,3 +88,46 @@ def test_specific_physical_reading_preserves_every_independent_control(text):
 def test_evidence_for_a_control_or_game_move_still_wins(text):
     assert hits(text)
     assert not quick_validate_story(text, language="en").passed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She made a sharp turn in the round tower.",
+        "She watched the wheel turn in the round chamber.",
+        "She took the first turn in the round stairway.",
+        "They sat at the chessboard. They finished their game.",
+        "They left the app. Outside, two men were playing chess. They finished their game.",
+        "She counted each turn as she climbed the stairs.",
+        "She counted every turn as she ascended the spiral staircase.",
+        "The stairway had rusted into a spiral. She counted each turn as she climbed, careful of the gaps.",
+    ],
+)
+def test_locations_and_physical_antecedents(text):
+    assert not hits(text)
+    assert len(hits(text + " Click End Turn.")) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She watched the wheel turn in the round.",
+        "The stairs were steep. She took the first turn of the match.",
+        "They were playing chess in the app. They finished their game.",
+        "The chessboard glowed on the screen. They finished their game.",
+        "On the screen the chessboard glowed. They finished their game.",
+        "A virtual chessboard appeared. They finished their game.",
+        "They were playing chess. They switched to the app. They finished their game.",
+        "They were playing chess. They opened an online chessboard. They finished their game.",
+        "In the online tournament, she counted each turn as she climbed the leaderboard.",
+        "She counted each turn as she climbed the chess rankings.",
+        "She counted each turn as she climbed.",
+        "The stairs were steep. She counted each turn as she climbed the leaderboard.",
+        "She saw the stairway. In the tournament she counted each turn as she climbed.",
+        "A stairwell appeared on screen. She took the first turn in the dark.",
+        "The stairs were dim. He earned a bonus. He took the first turn in the dark.",
+    ],
+)
+def test_match_and_display_signals_override_weak_references(text):
+    assert hits(text)
+    assert not quick_validate_story(text, language="en").passed

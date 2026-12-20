@@ -387,7 +387,8 @@ _DIALOGUE_TAG = re.compile(
     r"""^,["'”’][ \t]+(?:she|he|they|I)[ \t]+(?:said|whispered|muttered|asked|called|murmured)\b""",
     re.I,
 )
-_STEPS = re.compile(r"\b(?:stairs?|stairwell|staircase|stairway|treads?|steps?)\b", re.I)
+_STAIR_NOUN = r"(?:stairs?|stairwell|staircase|stairway|steps?|treads?)"
+_STEPS = re.compile(rf"\b{_STAIR_NOUN}\b", re.I)
 _AT_STAIRS = _after(r"(?:on|in|by|at)[ \t]+the[ \t]+(?:stairs?|staircase|stairway|stairwell)")
 _TABLETOP = re.compile(r"\b(?:chess|pawns?|tokens?|cards?|games?|boards?|roll(?:ed|ing|s)?)\b", re.I)
 # A speech tag can separate two parts of a single utterance. Keep both
@@ -1169,10 +1170,22 @@ _PHYSICAL_CHANGE = _after(
     r"|(?:it|this|that|them)[ \t]+into[ \t]+(?:a|an|the)[ \t]+(?!game|reward|bonus|token|point|level|move)\w+"
     r"|(?:it|them)[ \t]+without[ \t]+(?:break|damag|crack|bend|touch)ing[ \t]+(?:it|them)"
 )
-_MATCH_INTERVAL = _after(r"(?:in|of|during)[ \t]+(?:a|the|our|their)[ \t]+(?:match|round|game)")
-_ASCENDING = _after(rf"as[ \t]+{_RESCUER}[ \t]+(?:climb|ascend|descend)(?:ed|s)?")
+# A round can name a match or describe a room. A word boundary alone
+# cannot distinguish "in the round" from "in the round tower".
+_MATCH_INTERVAL = _after(
+    rf"(?:in|of|during)[ \t]+(?:a|the|our|their)[ \t]+(?:match|round|game)"
+    rf"(?:{_OBJECT_BOUNDARY}|(?=[ \t]+(?:and|but|before|after|when|against|of)\b))"
+)
+_ASCENDING = _after(
+    rf"as[ \t]+{_RESCUER}[ \t]+(?:climb|ascend|descend)(?:ed|s)?"
+    rf"(?:(?P<route>[ \t]+(?:the|a|an)[ \t]+(?:[a-z-]+[ \t]+){{0,2}}{_STAIR_NOUN})|{_OBJECT_BOUNDARY})"
+)
+_VIRTUAL_SCENE = re.compile(
+    rf"\b(?:{_DISPLAY_SURFACE}|virtual|on-?screen|on-?line|electronic|digital|computer|tablet|phone|"
+    r"leaderboards?|rankings?|tournaments?)\b", re.I,
+)
 _COUNT_BENDS = _before(r"count(?:s|ed|ing)?[ \t]+(?:each|every|the[ \t]+next)")
-_TAKE_BEND = _before(rf"(?:tak(?:e[sn]?|ing)|took)[ \t]+the[ \t]+{_ORDINAL_NUMBER}")
+_ORDINAL_BEND = _before(rf"(?:tak(?:e[sn]?|ing)|took)[ \t]+the[ \t]+{_ORDINAL_NUMBER}")
 _LIMITED_SIGHT = _after(r"in[ \t]+(?:the[ \t]+)?(?:dark|darkness|fog|mist)")
 _ROTATE_IT = _after(r"(?:it|them)[ \t]+(?:again|slowly|carefully|gently|before|until|while|once|twice|further)")
 _INTENDED_MOTION = _before(
@@ -1730,6 +1743,29 @@ def _rescuing_structure(context: str) -> bool:
     )
 
 
+def _physical_antecedent(
+    text: str, start: int, after: str, *, chess: bool = False, direct: bool = False,
+) -> bool:
+    """Follow the latest physical cue, including the sentence that supplied it."""
+    recent = text[max(0, start - (1536 if chess else 512)):start]
+    if direct:
+        anchor = len(recent)
+    else:
+        references = list((_CHESS_TABLE if chess else _STEPS).finditer(recent))
+        if not references:
+            return False
+        anchor = references[-1].start()
+    # "A chessboard appeared on screen. They finished their game."
+    # A new physical scene can reset earlier display or game evidence.
+    begin = max(recent.rfind(mark, 0, anchor) for mark in ".!?") + 1
+    context = recent[begin:] + " " + _sentence_sides("", after)[1]
+    if _VIRTUAL_SCENE.search(context):
+        return False
+    if chess:
+        return True
+    return not (_TABLETOP.search(context) or _HANDOFF_GAME.search(context) or _has_interaction(context))
+
+
 def _earlier_motion(
     text: str, start: int, before: str, after: str, position: Optional[re.Match[str]],
 ) -> bool:
@@ -1839,8 +1875,9 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 )
     if word == "game":
         match_end = _CHESS_RESIGNATION.search(before)
-        if not match_end and _CHESS_TABLE.search(text, max(0, start - 1536), start):
-            match_end = _MATCH_END.search(before)
+        if not match_end and (finished := _MATCH_END.search(before)):
+            if _physical_antecedent(text, start, after, chess=True):
+                match_end = finished
         if match_end:
             return not command_at(match_end.start()) and _physical_context(before, after)
     if word == "load" and _LOAD_COMPOUND.match(after):
@@ -2009,16 +2046,12 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                     and not _PLAY_OR_DISPLAY.search(_RELATIVE_ROTATION.sub("", reason[0]))
                     and not _GAME_ACTION.search(following) and not _TABLETOP_ACTION.search(following)
                 )
-        if not cost and _ASCENDING.match(after) and (count := _COUNT_BENDS.search(before)):
-            return not command_at(count.start()) and _physical_context(before, after, follows_move=True)
-        if not cost and _LIMITED_SIGHT.match(after) and (bend := _TAKE_BEND.search(before)):
-            recent = text[max(0, start - 512):start]
-            stairs = list(_STEPS.finditer(recent))
-            return bool(
-                stairs and not _TABLETOP.search(recent, stairs[-1].end())
-                and not _TABLETOP_ACTION.search(recent, stairs[-1].end())
-                and not command_at(bend.start()) and _physical_context(before, after)
+        if not cost and (climb := _ASCENDING.match(after)) and (count := _COUNT_BENDS.search(before)):
+            return not command_at(count.start()) and _physical_antecedent(
+                text, start, after, direct=bool(climb["route"])
             )
+        if not cost and _LIMITED_SIGHT.match(after) and (bend := _ORDINAL_BEND.search(before)):
+            return not command_at(bend.start()) and _physical_antecedent(text, start, after)
         position = _ROUTE_POSITION.search(before)
         motion = _APPROACH_TURN.search(before)
         if position:
