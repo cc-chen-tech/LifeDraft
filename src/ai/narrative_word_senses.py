@@ -1636,7 +1636,13 @@ _SCORE_AMOUNT = (
 # modifiers in the result ("five extra tokens"), stopping before another
 # action or purpose ("a bag for cards").
 _RESOURCE_NOUN = r"(?:points?|bonus(?:es)?|cards?|tokens?|rewards?|scores?|moves?|levels?|xp)"
-_RESULT_WORD = r"(?!(?:and|or|but|for|with|to|from|when|while|before|after|then)\b)[a-z-]+"
+# Keep "a pair of extra tokens" together. A relative clause, a new
+# subject or a separate purpose cannot change the result noun itself.
+_RESULT_BOUNDARY = (
+    rf"(?:{_NOUN_BOUNDARY}|{_SUBJECT_PRONOUN}|who(?:m|se)?|where(?:ver)?|which|how"
+    r"|because|if|unless|so|although|though|since|once|without|beside|within|under|over)"
+)
+_RESULT_WORD = rf"(?:of\b|(?!{_RESULT_BOUNDARY}\b)[a-z-]+)"
 _CONVERSION = _after(
     rf"(?P<source>(?:{_TURN_DETERMINER}|these|those|{_SCORE_AMOUNT})(?:[ \t]+[a-z-]+){{1,6}}"
     rf"|it|this|that|them|{_RESOURCE_NOUN})[ \t]+into[ \t]+"

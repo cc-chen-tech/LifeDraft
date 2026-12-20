@@ -888,3 +888,41 @@ def test_instrument_reference_between_paragraphs(interruption):
 def test_conversion_distinguishes_game_resources_from_ordinary_objects(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "She wanted to turn the barn into a studio where she taught dance moves."),
+        (0, "They could turn the barn into a studio that hosted dance classes and taught new moves."),
+        (0, "They wanted to turn the house into a museum that displayed old cards."),
+        (0, "She wanted to turn the barn into a studio which taught dance moves."),
+        (0, "He planned to turn a loft into a workshop in which he repaired cards."),
+        (0, "She wanted to turn a photo into a painting she titled Four Points."),
+        (0, "He planned to turn the hall into a studio so they could teach dance moves."),
+        (0, "She wanted to turn a room into a studio because dancers need space for their moves."),
+        (0, "They hoped to turn the hall into a club where neighbors exchanged cards."),
+        (0, "She tried to turn a book into a play whose title was Seven Points."),
+        (0, "She wanted to turn the barn into a studio where light moves."),
+        (0, "He wanted to turn the shed into a library with old cards."),
+        (0, "She wanted to turn the loft into a studio for rehearsing dance moves."),
+        (0, "He planned to turn an attic into an office after moving the index cards."),
+        (0, "He planned to turn an attic into an office after packing the cards."),
+        # An unqualified card move is still a separate gameplay cue.
+        (1, "He planned to turn an attic into an office after moving the cards."),
+        (0, "She tried to turn the barn into a studio where they put survey points on maps."),
+        (0, "She tried to turn her notes into a song. She knew the next moves."),
+        (1, "She planned to turn the barn into a studio where she earned ten points."),
+        (1, "She wanted to turn the barn into a studio where she drew a card."),
+        (1, "She planned to turn the barn into a studio where he rolled the dice."),
+        (1, "She wanted to turn the barn into a studio that granted five points."),
+        (1, "She tried to turn the pebble into a pair of extra tokens which he could use."),
+        (1, "The child wanted to turn the key into five extra moves before midnight."),
+        (1, "They tried to turn a stone into a new token that glowed."),
+        (1, "She hoped to turn a stone into five extra tokens where she trained."),
+        (1, "She tried to turn the barn into a studio where she taught dance moves. Press Save."),
+    ],
+)
+def test_conversion_ends_at_the_result_not_the_next_clause(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
