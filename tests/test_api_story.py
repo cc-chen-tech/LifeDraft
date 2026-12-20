@@ -12,7 +12,7 @@ pytestmark = pytest.mark.api
 from src.api.main import app
 from src.api.services.event_generation_operation import EventGenerationCoordinator
 from src.game.daily_timeline import build_daily_timeline
-from tests.story_edit_case import EDIT, ORIGINAL, UPDATED, editing, snapshots
+from tests.story_edit_case import EDIT, OPTIONS_REPLY, ORIGINAL, UPDATED, editing, snapshots
 
 
 @pytest.fixture
@@ -68,15 +68,16 @@ class TestRewriteStory:
     """Weekly compatibility contracts for POST /api/games/{game_id}/rewrite."""
 
     def test_rewrite_story_success(self, client):
-        with editing(UPDATED, daily=False) as (loop, calls, headers):
+        with editing(UPDATED, OPTIONS_REPLY, daily=False) as (loop, calls, headers):
             response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
             assert response.status_code == 200
             assert response.json()["rewritten_story"] == UPDATED
             assert response.json()["event"]["event_description"] == UPDATED
-            assert len(calls) == 1
+            assert len(calls) == 2
+            assert response.json()["persisted"] is True
 
     def test_rewrite_story_updates_current_event_data(self, client):
-        with editing(UPDATED, daily=False, legacy=True) as (loop, _, headers):
+        with editing(UPDATED, OPTIONS_REPLY, daily=False, legacy=True) as (loop, _, headers):
             response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
             assert response.status_code == 200
             saved = snapshots(loop.game_id)
@@ -98,6 +99,7 @@ class TestRewriteStory:
             assert response.status_code == 200
             assert response.json()["new_story"] == UPDATED
             assert response.json()["event"] is None
+            assert response.json()["persisted"] is False
             assert len(snapshots(loop.game_id)) == 1
 
     def test_rewrite_story_no_session(self, client):

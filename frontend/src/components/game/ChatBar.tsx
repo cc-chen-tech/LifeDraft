@@ -178,13 +178,19 @@ export function ChatBar({
 
   const openRewrite = useCallback(() => {
     const { currentEvent, playerState } = useGameStore.getState();
-    rewriteSourceRef.current = {
+    const source = {
       gameId, storyText, eventId: currentEvent?.event_id, revision: currentEvent?.revision,
       storyDate: currentEvent?.story_date,
       language: resolveDailyTransitionLanguage(playerState),
       hasEvent: Boolean(currentEvent),
     };
-    setRewriteSelection(null);
+    if (JSON.stringify(source) !== JSON.stringify(rewriteSourceRef.current)) {
+      setRewriteInstruction("");
+      setRewriteSelection(null);
+      setRewriteToast(null);
+      rewriteRequestRef.current = null;
+    }
+    rewriteSourceRef.current = source;
     setIsRewriteOpen(true);
   }, [gameId, storyText]);
 
@@ -465,6 +471,7 @@ export function ChatBar({
           if (controller.signal.aborted) return;
           const payload = data as {
             request_id?: string;
+            persisted?: boolean;
             new_story?: string;
             rewritten_story?: string;
             event?: CurrentEventData;
@@ -472,18 +479,18 @@ export function ChatBar({
           const story = payload.new_story || payload.rewritten_story;
           const event = payload.event;
           if (
-            !isCurrent() || !story ||
+            !isCurrent() || !story || !event || payload.persisted === false ||
             (payload.request_id && payload.request_id !== requestId) ||
-            (event?.event_description !== undefined && event.event_description !== story) ||
-            (source.storyDate && event?.story_date !== source.storyDate) ||
-            (source.eventId && (event?.event_id !== source.eventId ||
-              event?.revision !== (source.revision ?? 1) + 1 ||
-              !Array.isArray(event.options) || event.options.length < (isDailyTimeline ? 2 : 1)))
+            event.event_description !== story ||
+            !Array.isArray(event.options) || event.options.length < 2 ||
+            (source.storyDate && event.story_date !== source.storyDate) ||
+            (source.eventId && (event.event_id !== source.eventId ||
+              event.revision !== (source.revision ?? 1) + 1))
           ) {
             showRewriteToast("error", stale);
             return;
           }
-          onRewriteComplete?.(story, event || {});
+          onRewriteComplete?.(story, event);
           rewriteSourceRef.current = {
             ...source, storyText: story, eventId: event?.event_id, revision: event?.revision,
             storyDate: event?.story_date, hasEvent: Boolean(event),
@@ -532,7 +539,7 @@ export function ChatBar({
       }
     }
   }, [
-    gameId, isDailyTimeline, isRewriting, onRewriteComplete, rewriteDisabled, rewriteInstruction,
+    gameId, isRewriting, onRewriteComplete, rewriteDisabled, rewriteInstruction,
     rewriteSelection, showLauncher, showRewriteToast, storyText,
   ]);
 

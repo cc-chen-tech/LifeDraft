@@ -187,3 +187,36 @@ test("a second edit in the same open sheet targets the newly committed revision"
   expect(received[1]).toMatchObject({ revision: 4, full_story: updated });
   expect(received[1].request_id).not.toBe(received[0].request_id);
 });
+
+
+test("a different revision with identical prose cannot inherit a partial edit instruction", () => {
+  const sheet = (id: number, action: "rewrite" | "close") => (
+    <ChatBar gameId={99} storyText={original} command={{ action, id }} showLauncher={false} />
+  );
+  const ui = render(sheet(1, "rewrite"));
+  fireEvent.change(screen.getByRole("textbox", { name: "改写要求" }), {
+    target: { value: "Change only the selected sound." },
+  });
+  select("The bell rang.");
+  ui.rerender(sheet(2, "close"));
+  act(() => useGameStore.setState({ currentEvent: { ...event, revision: 4 } }));
+  ui.rerender(sheet(3, "rewrite"));
+  expect(screen.getByRole("textbox", { name: "改写要求" })).toHaveValue("");
+  expect(screen.getByRole("button", { name: "改写故事" })).toBeDisabled();
+});
+
+test("a weekly preview without a committed event must never replace the saved story", async () => {
+  useGameStore.setState({ currentEvent: null });
+  respond = response => response.end('event: complete\ndata: {"new_story":"Preview only","event":null}\n\n');
+  render(
+    <ChatBar gameId={99} storyText={original} command={{ id: 1, action: "rewrite" }}
+      showLauncher={false} onRewriteComplete={text => completed.push(text)} />
+  );
+  fireEvent.change(screen.getByRole("textbox", { name: "改写要求" }), {
+    target: { value: "Change the sound." },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "改写故事" }));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(completed).toEqual([]);
+  expect(screen.queryByText("故事已改写")).not.toBeInTheDocument();
+});

@@ -13,7 +13,7 @@ from src.api.routers.gameplay.sse_helpers import (
     _ensure_entity_images_exist, _trigger_round_illustration_generation,
     clear_sse_cache_if_retry, make_sse_event, return_sse_error, stream_choice,
     stream_regenerate, stream_rewrite, stream_round_event)
-from tests.story_edit_case import EDIT, ORIGINAL, UPDATED, editing, snapshots, sse
+from tests.story_edit_case import EDIT, OPTIONS_REPLY, ORIGINAL, UPDATED, editing, snapshots, sse
 
 # Integration tests - SSE stream handling
 pytestmark = pytest.mark.integration
@@ -494,7 +494,7 @@ class TestStreamRewrite:
 
     def test_stream_rewrite_persists_current_event_data(self, client):
         verdict = '{"issues":[],"should_retry":false}'
-        with editing(UPDATED, verdict, daily=False, legacy=True) as (loop, calls, headers):
+        with editing(UPDATED, verdict, OPTIONS_REPLY, daily=False, legacy=True) as (loop, calls, headers):
             response = client.post(f"/api/games/{loop.game_id}/rewrite-stream", json=EDIT, headers=headers)
             events = sse(response)
             assert [kind for kind, _ in events] == ["status", "complete"]
@@ -505,7 +505,8 @@ class TestStreamRewrite:
             assert len(saved) == 2
             assert saved[-1]["current_event_data"] == loop.player_state.current_event_data
             assert saved[-1]["current_event_data"]["story_text"] == UPDATED
-            assert len(calls) == 2
+            assert len(calls) == 3
+            assert UPDATED in calls[2][0]["messages"][-1]["content"]
             assert UPDATED in calls[1][0]["messages"][-1]["content"]
 
     @pytest.mark.parametrize("draft", [ORIGINAL, "", "超出选区的整篇故事。"])

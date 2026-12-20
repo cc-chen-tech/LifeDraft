@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional
 from weakref import WeakValueDictionary
 
 from config.settings import settings
+from src.ai.models import EventOption
 from src.ai.story_exceptions import (
     build_generation_failure, GenerationFailureCode, StoryGenerationFailure, StoryRewriteFailure,
 )
@@ -153,7 +154,9 @@ def submit_background_job(job_name: str, callback: Callable[[], None]) -> bool:
 
 
 def persist_rewritten_current_event(
-    game_loop, game_id: int, rewritten_story: str, *, rewrite_receipt: Optional[Dict[str, str]] = None
+    game_loop, game_id: int, rewritten_story: str, *,
+    rewrite_receipt: Optional[Dict[str, str]] = None,
+    options: Optional[List[EventOption]] = None,
 ) -> None:
     """Only expose weekly prose after its matching snapshot has been committed."""
     original = game_loop.current_event
@@ -163,6 +166,8 @@ def persist_rewritten_current_event(
     staged = state.model_copy(deep=True)
     event = original.model_copy(deep=True)
     event.event_description = rewritten_story
+    if options is not None:
+        event.options = [option.model_copy(deep=True) for option in options]
     event.delivery_notice = None
     event.revision += 1
     event_data = staged.current_event_data
@@ -1782,7 +1787,7 @@ def rewrite_current_story(
             original = original.model_copy(deep=True)
             db = get_db()
             saved = db.load_game_state(game_id)
-            require_source_snapshot(original, saved)
+            require_source_snapshot(original, saved, state)
         elif daily:
             raise StoryEditConflict("stale_story_edit")
 
@@ -1823,18 +1828,31 @@ def rewrite_current_story(
             if not story:
                 raise StoryRewriteFailure("empty_rewrite")
             if original is not None:
+                options_event = game_loop.ai_generator.generate_options_only(
+                    story_description=story,
+                    player_state=context.to_dict(),
+                    character_settings=context.character_settings,
+                    language=edit.language,
+                )
+                if len(options_event.options) < 2 or options_event.event_description != story:
+                    raise StoryRewriteFailure("incomplete_rewritten_options")
                 if game_loop.current_event != original:
                     raise StoryEditConflict("stale_story_edit")
                 require_source_event(original, state.current_event_data)
                 persist_rewritten_current_event(
-                    game_loop, game_id, story, rewrite_receipt=edit.receipt(original, story)
+                    game_loop, game_id, story, rewrite_receipt=edit.receipt(original, story),
+                    options=options_event.options,
                 )
+                if session is not None:
+                    session.clear_options_cache()
+                    session.clear_sse_cache()
             event = game_loop.current_event
         return {
             "new_story": story,
             "rewritten_story": story,
             "event": event.model_dump() if event else None,
             "request_id": edit.request_id,
+            "persisted": event is not None,
         }
 
 

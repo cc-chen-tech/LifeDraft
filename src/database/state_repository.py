@@ -161,7 +161,7 @@ class StateRepository:
                 if game is None:
                     raise StoryEditConflict("stale_story_edit")
                 snapshot = latest.state_json if latest else game.initial_state
-                require_source_snapshot(expected_event, snapshot)
+                require_source_snapshot(expected_event, snapshot, player_state)
                 # A manual edit owns only the event and its receipt. Another
                 # session may have finished enrichment during model inference.
                 if isinstance(snapshot, dict):

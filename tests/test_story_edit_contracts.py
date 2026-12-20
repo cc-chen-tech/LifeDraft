@@ -77,7 +77,7 @@ def test_retry_across_endpoints_and_reload_reuses_one_committed_edit(client, dai
         saved = snapshots(loop.game_id)[-1]
         loop.load_game(saved)
         replay = sse(client.post(url + "-stream", json=request, headers=headers))
-        assert len(calls) == (2 if daily else 1)
+        assert len(calls) == 2
         assert replay[-1][0] == "complete"
         assert first.json()["event"] == replay[-1][1]["event"]
         assert GameEvent(**saved["current_event_data"]).model_dump() == first.json()["event"]
@@ -99,7 +99,7 @@ def test_retry_across_endpoints_and_reload_reuses_one_committed_edit(client, dai
             headers=headers,
         )
         assert conflict.status_code == 409
-        assert len(calls) == (2 if daily else 1)
+        assert len(calls) == 2
         assert len(snapshots(loop.game_id)) == 2
 
 
@@ -229,7 +229,7 @@ def test_invalid_assembled_story_never_reaches_options(client):
 
 
 def test_pre_versioned_weekly_snapshot_acquires_stable_identity_on_first_edit(client):
-    with editing(UPDATED, daily=False, legacy=True) as (loop, calls, headers):
+    with editing(UPDATED, OPTIONS_REPLY, daily=False, legacy=True) as (loop, calls, headers):
         data = loop.player_state.current_event_data
         for field in ("event_id", "revision", "story_date"):
             data.pop(field)
@@ -243,7 +243,7 @@ def test_pre_versioned_weekly_snapshot_acquires_stable_identity_on_first_edit(cl
         second = client.post(url, json=request, headers=headers)
         assert second.status_code == 200
         assert first.json() == second.json()
-        assert len(calls) == 1
+        assert len(calls) == 2
 
 
 def test_concurrent_different_requests_cannot_edit_the_same_source_twice(client):
@@ -425,13 +425,13 @@ def test_weekly_judge_repair_respects_selection_and_never_logs_evidence(client, 
     repair = "<replacement>他指着舆图上走过的那条山路。</replacement>"
     expected = ORIGINAL.replace(SELECTION, "他指着舆图上走过的那条山路。")
     with caplog.at_level("INFO"), editing(
-        UPDATED, verdict, repair, '{"issues":[],"should_retry":false}', daily=False
+        UPDATED, verdict, repair, '{"issues":[],"should_retry":false}', OPTIONS_REPLY, daily=False
     ) as (loop, calls, headers):
         events = sse(
             client.post(f"/api/games/{loop.game_id}/rewrite-stream", json=EDIT, headers=headers)
         )
         assert [kind for kind, _ in events] == ["status", "complete"]
-        assert len(calls) == 4
+        assert len(calls) == 5
         assert events[-1][1]["new_story"] == expected
         assert expected in calls[-1][0]["messages"][-1]["content"]
         assert SELECTION not in caplog.text
@@ -463,4 +463,53 @@ def test_edit_preserves_changes_committed_by_another_background_worker(client, d
         saved = snapshots(loop.game_id)[-1]
         assert saved["current_event_data"]["revision"] == 2
         assert saved["established_facts"] == loop.player_state.established_facts == newer.established_facts
-        assert len(calls) == (2 if daily else 1)
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize("slot", ["week", "current_round", "daily_to_weekly", "weekly_to_daily", "day_index"])
+def test_equal_prose_in_another_slot_is_rejected_at_read_and_under_lock(client, slot):
+    from src.game.daily_timeline import build_daily_timeline
+    from src.game.story_edit import StoryEditConflict
+
+    with editing(UPDATED, OPTIONS_REPLY, daily=slot in {"daily_to_weekly", "day_index"}) as (loop, calls, headers):
+        source = loop.current_event.model_copy(deep=True)
+        old = loop.player_state.model_copy(deep=True)
+        other = old.model_copy(deep=True)
+        if slot in {"week", "current_round"}:
+            setattr(other, slot, getattr(other, slot) + 1)
+        elif slot == "daily_to_weekly":
+            other.timeline, other.timeline_version = {}, 1
+        elif slot == "day_index":
+            other.timeline = build_daily_timeline(start_date="1421-04-09", day_index=2)
+        else:
+            other.timeline = build_daily_timeline(start_date="1421-04-10", day_index=1)
+            other.timeline_version = 2
+        db = get_game_db()
+        assert db.save_game_progress(loop.game_id, other)
+        result = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+        assert result.status_code == 409
+        assert calls == []
+        old.current_event_data.update(event_description=UPDATED, revision=2)
+        with pytest.raises(StoryEditConflict):
+            db.save_game_progress(loop.game_id, old, expected_event=source)
+        assert snapshots(loop.game_id)[-1]["current_event_data"] == other.current_event_data
+        assert len(snapshots(loop.game_id)) == 2
+
+
+def test_weekly_edit_replaces_choices_from_the_new_story_and_replays_without_more_calls(client):
+    story = "于谦已辞官数月，回乡后独自在田间试着锄草。"
+    choices = ["向村民借一把锄头", "去水沟旁看看庄稼", "拾起田边的草把"]
+    reply = json.dumps({"options": [
+        {"text": text, "effects": {"energy": -1}} for text in choices
+    ]}, ensure_ascii=False)
+    with editing(story, reply, daily=False) as (loop, calls, headers):
+        request = {**EDIT, "segment_to_replace": "", "user_instruction": "改成于谦回乡种田。"}
+        url = f"/api/games/{loop.game_id}/rewrite"
+        response = client.post(url, json=request, headers=headers)
+        assert response.status_code == 200
+        assert len(calls) == 2 and story in calls[1][0]["messages"][-1]["content"]
+        saved = snapshots(loop.game_id)[-1]
+        assert [o["text"] for o in saved["current_event_data"]["options"]] == choices
+        loop.load_game(saved)
+        assert client.post(url, json=request, headers=headers).json() == response.json()
+        assert len(calls) == len(snapshots(loop.game_id)) == 2

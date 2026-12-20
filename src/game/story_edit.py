@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from src.ai.models import EventOption, GameEvent
+from src.game.daily_timeline import is_daily_timeline
 
 
 class StoryEditConflict(ValueError):
@@ -45,17 +46,22 @@ def require_source_event(event: GameEvent, saved: Any) -> None:
             raise StoryEditConflict("stale_story_edit")
 
 
-def require_source_snapshot(event: GameEvent, snapshot: Any) -> None:
-    if not isinstance(snapshot, dict):
+def require_source_snapshot(event: GameEvent, snapshot: Any, source: Any) -> None:
+    """Scope edits to one slot, including pre-versioned weekly saves."""
+    if not isinstance(snapshot, dict) or is_daily_timeline(snapshot) != is_daily_timeline(source):
         raise StoryEditConflict("stale_story_edit")
     require_source_event(event, snapshot.get("current_event_data"))
-    timeline = snapshot.get("timeline")
-    if (
-        event.story_date
-        and isinstance(timeline, dict)
-        and timeline.get("version") == 2
-        and timeline.get("current_date") != event.story_date
-    ):
+    if is_daily_timeline(snapshot):
+        timeline = snapshot["timeline"]
+        if (
+            timeline.get("current_date") != event.story_date
+            or any(
+                timeline.get(key) != source.timeline.get(key)
+                for key in ("current_date", "day_index", "start_date")
+            )
+        ):
+            raise StoryEditConflict("stale_story_edit")
+    elif snapshot.get("week", 0) != source.week or snapshot.get("current_round", 0) != source.current_round:
         raise StoryEditConflict("stale_story_edit")
 
 

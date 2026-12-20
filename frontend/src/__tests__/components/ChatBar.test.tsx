@@ -354,11 +354,11 @@ describe('ChatBar', () => {
         rewriteStream.enqueue('data: {"type":"story_chunk","content":"首稿"}\n\n');
         rewriteStream.enqueue('data: {"type":"status","status":{"phase":"retry"}}\n\n');
         rewriteStream.enqueue('data: {"type":"story_chunk","content":"重写稿"}\n\n');
-        rewriteStream.enqueue('data: {"type":"complete","data":{"new_story":"通过检查的终稿"}}\n\n');
+        rewriteStream.enqueue('data: {"type":"complete","data":{"new_story":"通过检查的终稿","event":{"event_description":"通过检查的终稿","options":[{"text":"等待"},{"text":"行动"}]}}}\n\n');
       });
 
       await waitFor(() => {
-        expect(onRewriteComplete).toHaveBeenCalledWith('通过检查的终稿', {});
+        expect(onRewriteComplete).toHaveBeenCalledWith('通过检查的终稿', expect.objectContaining({ event_description: '通过检查的终稿' }));
       });
       expect(onRewriteComplete).toHaveBeenCalledTimes(1);
     });
@@ -1122,7 +1122,7 @@ describe('ChatBar', () => {
       const timeoutSpy = jest.spyOn(global, 'setTimeout');
       await act(async () => {
         rewriteStream.enqueue(
-          'data: {"type":"complete","data":{"new_story":"改写后的故事。"}}\n\n'
+          'data: {"type":"complete","data":{"new_story":"改写后的故事。","event":{"event_description":"改写后的故事。","options":[{"text":"等待"},{"text":"行动"}]}}}\n\n'
         );
         await Promise.resolve();
         await Promise.resolve();

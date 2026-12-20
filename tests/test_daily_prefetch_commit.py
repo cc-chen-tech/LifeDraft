@@ -183,28 +183,59 @@ def test_failed_rewrite_keeps_original_task_until_new_revision_commits(game, cli
     assert _choose(loop)["prefetch_hit"] is True
 
 
+@contextmanager
+def _hold_next_prefetch():
+    """Keep the newly enqueued branch pending while the *old* worker finishes."""
+    from threading import Barrier, Event
+
+    from src.services.daily_recommended_prefetch import (
+        _get_prefetch_executor,
+        shutdown_daily_recommended_prefetch,
+    )
+
+    ready, release = Barrier(3, timeout=15), Event()
+
+    def occupy_slot():
+        ready.wait()
+        assert release.wait(30)
+
+    executor = _get_prefetch_executor()
+    workers = [executor.submit(occupy_slot) for _ in range(2)]
+    try:
+        ready.wait()
+        yield
+    finally:
+        # Cancel only the pending task created in this synthetic test. Neither
+        # a real provider request nor a worker may outlive the isolated DB.
+        shutdown_daily_recommended_prefetch(wait=False)
+        release.set()
+        for worker in workers:
+            worker.result(timeout=5)
+
+
 def test_late_worker_cannot_publish_after_refusal_rewrite_and_same_index_choice(game, client):
     loop, user_id, requests = game
     task_id, token = _claim(loop, user_id)
     with _refuse_saves(), pytest.raises(RuntimeError, match="daily_choice_persistence_failed"):
         _choose(loop)
-    response = client.post(
-        f"/api/games/{loop.game_id}/rewrite",
-        headers={"Authorization": f"Bearer {create_token(user_id)}"},
-        json={"full_story": ORIGINAL, "segment_to_replace": "他伫立着久久没有说话。",
-              "user_instruction": "看舆图。", "language": "zh"},
-    )
-    assert response.status_code == 200
-    assert loop.current_event.revision == 2
-    assert loop.current_event.options[0].text == "留在城楼研读舆图"
-    assert not _choose(loop, revision=2)["prefetch_hit"]
-    stored = _ready(task_id, token, _next_event())
-    promoted = _promote_demanded_prefetch(task_id=task_id, game_id=loop.game_id, game_loop=loop)
-    saved = get_game_db().load_saved_game(loop.game_id, user_id)
-    assert saved["current_event_data"] is None and loop.current_event is None
-    assert not stored and not promoted
-    assert [r["revision"] for r in saved["day_history"]] == [2]
-    assert len(requests) == 2
+    with _hold_next_prefetch():
+        response = client.post(
+            f"/api/games/{loop.game_id}/rewrite",
+            headers={"Authorization": f"Bearer {create_token(user_id)}"},
+            json={"full_story": ORIGINAL, "segment_to_replace": "他伫立着久久没有说话。",
+                  "user_instruction": "看舆图。", "language": "zh"},
+        )
+        assert response.status_code == 200
+        assert loop.current_event.revision == 2
+        assert loop.current_event.options[0].text == "留在城楼研读舆图"
+        assert not _choose(loop, revision=2)["prefetch_hit"]
+        stored = _ready(task_id, token, _next_event())
+        promoted = _promote_demanded_prefetch(task_id=task_id, game_id=loop.game_id, game_loop=loop)
+        saved = get_game_db().load_saved_game(loop.game_id, user_id)
+        assert saved["current_event_data"] is None and loop.current_event is None
+        assert not stored and not promoted
+        assert [r["revision"] for r in saved["day_history"]] == [2]
+        assert len(requests) == 2
 
 
 @pytest.mark.parametrize("late", [False, True, "worker"], ids=["ready", "probe", "worker"])

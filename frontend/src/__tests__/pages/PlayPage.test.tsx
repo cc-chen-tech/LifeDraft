@@ -571,7 +571,7 @@ describe('PlayPage', () => {
         }
         if (url.includes('/rewrite-stream')) {
           return Promise.resolve(createSSEMockResponse([
-            `event: complete\ndata: {"new_story":"${rewrittenStory}","rewritten_story":"${rewrittenStory}","event":{"options":[{"text":"继续","brief_result":"继续推进"}],"delivery_notice":null}}\n\n`,
+            `event: complete\ndata: {"new_story":"${rewrittenStory}","rewritten_story":"${rewrittenStory}","event":{"event_description":"${rewrittenStory}","options":[{"text":"抬头看看"},{"text":"轻声询问"}],"delivery_notice":null}}\n\n`,
           ]));
         }
         return Promise.resolve(jsonResponse({}));
@@ -593,6 +593,7 @@ describe('PlayPage', () => {
         expect(useGameStore.getState().currentEvent?.story).toBe(rewrittenStory);
       });
       expect(useGameStore.getState().currentEvent?.delivery_notice).toBeUndefined();
+      expect(useGameStore.getState().currentEvent?.options.map(o => o.text)).toEqual(['抬头看看', '轻声询问']);
     });
   });
 

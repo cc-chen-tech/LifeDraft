@@ -74,7 +74,7 @@ describe('ChatBar 内联改写测试', () => {
     const mockOnRewriteComplete = jest.fn();
     (global.fetch as jest.Mock).mockResolvedValue(createSSEMockResponse([
       'event: complete\n',
-      'data: {"new_story":"新正文","event":{"event_id":"daily-1","revision":2,"story_date":"2026-08-13","options":[{"text":"新选项A"},{"text":"新选项B"}]}}\n\n',
+      'data: {"new_story":"新正文","event":{"event_description":"新正文","event_id":"daily-1","revision":2,"story_date":"2026-08-13","options":[{"text":"新选项A"},{"text":"新选项B"}]}}\n\n',
       'data: [DONE]\n\n',
     ]));
 
