@@ -220,6 +220,10 @@ _BUBBLE_DESCRIPTION = re.compile(
 _BUBBLE_VERB = r"drift(?:s|ed)?|mov(?:es?|ed)|settle[sd]?|held|wobble[sd]?|slid|trembl(?:e[sd]?|ing)"
 _BUBBLE_MOTION = rf"bubble[ \t]+(?:{_BUBBLE_VERB})"
 _BUBBLE_OF = _before(rf"bubble[ \t]+of[ \t]+{_TOOL_OWNER}")
+_BUBBLE_IN_MOTION = _before(
+    rf"(?:still[ \t]+)?(?:shivering|trembling|drifting|floating|moving|wobbling)[ \t]+"
+    rf"bubble[ \t]+of[ \t]+{_TOOL_OWNER}"
+)
 _BUBBLE_MOVED = _after(_BUBBLE_VERB)
 _SLIDE_DISTANCE = _after(r"a[ \t]+hand['’]s[ \t]+width[ \t]+(?:left|right)")
 _TOOL_BUBBLE = re.compile(rf"^['’]s[ \t]+{_BUBBLE_MOTION}\b", re.I)
@@ -306,6 +310,7 @@ _HANDLE_INSTRUMENT = _before(
     rf"(?:(?:lower|lift|check)(?:s|ed|ing)?|rais(?:e[ds]?|ing)|mov(?:e[sd]?|ing)|reads?|carried|took|takes?|taking"
     rf"|(?:start(?:s|ed|ing)?|begin(?:s|ning)?|began)[ \t]+with)[ \t]+(?:the|{_POSSESSIVE})"
 )
+_CARRYING_TOOL = _before(rf"carr(?:y|ies|ying)[ \t]+(?:the|{_POSSESSIVE})")
 _HANDLED = re.compile(
     rf"^{_OBJECT_BOUNDARY}|^[ \t]+(?:and|before|after|while|as|until|towards?|back|gently|carefully)\b", re.I,
 )
@@ -378,6 +383,13 @@ _MECHANICAL_TWIST = _before(
     rf"(?:{_MECHANISM}|the[ \t]+mechanism)[ \t]+(?:gave|gives?|answered[ \t]+with)"
     r"[ \t]+(?:a|one)[ \t]+(?:slow|quick|sharp|slight|stiff|grinding|jerky)(?:[ \t]+grinding)?"
 )
+_MEASURED_TWIST = _before(
+    rf"{_MECHANISM}[ \t]+(?:gave|gives?)(?:[ \t]*[,—–:][ \t]*|[ \t]+)"
+    r"(?:a|one)[ \t]+(?:full|complete|grinding|slow|quick|sharp|slight|stiff|jerky)"
+)
+_LOCK_LOCATION = r"(?:in|inside)[ \t]+(?:a|the|its)[ \t]+(?:(?:old|rusty|brass|iron)[ \t]+)?lock"
+_KEY_IN_LOCK = _after(rf"it[ \t]+{_LOCK_LOCATION}")
+_LOCK_POSITION = _after(_LOCK_LOCATION)
 _LOCK_OPENED = _before(
     rf"(?:the|a)[ \t]+(?:door|lock|latch|bolt|key)[ \t]+(?:gave|yielded|clicked|released)"
     rf"[ \t]+on[ \t]+the[ \t]+{_ORDINAL_NUMBER}"
@@ -1685,17 +1697,50 @@ def _source_window(text: str, start: int, limit: int) -> tuple[str, int]:
     return text[begin:start], first - begin
 
 
+def _tool_handling(before: str, after: str) -> Optional[re.Match[str]]:
+    """Keep the verb with the tool when following a physical action."""
+    if not _HANDLED.match(after):
+        return None
+    return _HANDLE_INSTRUMENT.search(before) or _CARRYING_TOOL.search(before) or _INSPECT_TOOL.search(before)
+
+
+def _placed_instruments(recent: str, offset: int) -> list[re.Match[str]]:
+    """Concrete placement and storage can identify an unnamed instrument."""
+    placed = []
+    for word in _LEVEL_INTERFACE.finditer(recent, offset):
+        if word[0].lower() != "level":
+            continue
+        left = recent[max(0, word.start() - 256):word.start()]
+        right = recent[word.end():word.end() + 96]
+        verb = None
+        if _WORK_SURFACE.match(right):
+            verb = _PLACE_TOOL.search(left)
+        elif _STORAGE_LOCATION.match(right):
+            verb = _LEFT_TOOL.search(left)
+        if verb and not (
+            _LEVEL_PROGRESS.search(left) or _enclosing_command(left, "level")
+            or _is_ui_command(left, verb.start(), allow_modifiers=True)
+        ):
+            placed.append(word)
+    return placed
+
+
 def _recent_instrument(text: str, start: int, after: str, *, indirect: bool = False) -> bool:
     """Resolve the last tool reference only up to a change of context."""
     recent, offset = _source_window(text, start, 1536 if indirect else 1024)
     tools = list(_INSTRUMENT.finditer(recent, offset))
     if indirect:
         tools.extend(_INSTRUMENT_BUBBLE.finditer(recent, offset))
+        tools.extend(_placed_instruments(recent, offset))
     if not tools:
         return False
     right = _sentence_sides("", after)[1]
-    if _LEVEL_INTERFACE.search(right):
-        return False
+    for later in _LEVEL_INTERFACE.finditer(right):
+        # Consecutive actions can refer to the same object in one sentence.
+        if not indirect or later[0].lower() != "level" or not _tool_handling(
+            right[:later.start()], right[later.end():]
+        ):
+            return False
     last = max(tools, key=lambda match: match.end())
     if indirect:
         begin = max(recent.rfind(mark, 0, last.start()) for mark in ".!?") + 1
@@ -1707,8 +1752,18 @@ def _recent_instrument(text: str, start: int, after: str, *, indirect: bool = Fa
     # The same instrument may be read and then moved. A different,
     # unqualified level or the controls for one ends the reference.
     for cue in _LEVEL_INTERFACE.finditer(recent, last.end()):
-        if indirect and cue[0].lower() == "level" and _DUE_BACK.match(recent[cue.end():]):
-            if _BORROWER.search(recent[:cue.start()]):
+        if indirect and cue[0].lower() == "level":
+            left = recent[max(0, cue.start() - 256):cue.start()]
+            tail = recent[cue.end():cue.end() + 96]
+            if _DUE_BACK.match(tail) and _BORROWER.search(left):
+                continue
+            if _TOOL_ORIGIN.match(tail) and _previous_placement(recent, cue.start(), ownership=True):
+                continue
+            action = _tool_handling(left, tail)
+            if action and not (
+                _LEVEL_PROGRESS.search(left) or _enclosing_command(left, "level")
+                or _is_ui_command(left, action.start(), allow_modifiers=True)
+            ):
                 continue
         if cue[0].lower() != "level" or not _READING.match(recent[cue.end():]):
             return False
@@ -1833,6 +1888,9 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
     """Resolve the word from the bubble, physical storage or a prior placement."""
     if _NEXT_BUBBLE.match(after) and _instrument_context(before, after.split(".", 1)[1]):
         return _INSPECT_TOOL.search(before)
+    if handling := _tool_handling(before, after):
+        if _recent_instrument(text, start, after, indirect=True):
+            return handling
     if not _instrument_context(before, after):
         return None
     if _SLIDE_DISTANCE.match(after):
@@ -1840,6 +1898,9 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
             return None
         if slide := _POSITION_TOOL.search(before):
             return slide
+    if moving := _BUBBLE_IN_MOTION.search(before):
+        if not _virtual_action(before, after):
+            return moving
     if _BUBBLE_MOVED.match(after) and (bubble := _BUBBLE_OF.search(before)):
         return bubble
     if _TOOL_BUBBLE.match(after) and not _virtual_action(before, after):
@@ -1874,7 +1935,7 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
     if _DUE_BACK.match(after):
         reference = _BORROWER.search(before)
     elif re.match(_OBJECT_BOUNDARY, after):
-        reference = _DELIVER_TOOL.search(before) or _INSPECT_TOOL.search(before)
+        reference = _DELIVER_TOOL.search(before)
     if reference and _recent_instrument(text, start, after, indirect=True):
         return reference
     if _TOOL_ORIGIN.match(after) and _previous_placement(text, start, ownership=True):
@@ -2077,6 +2138,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if route and "\n" in route[0]:
             after = route[0].replace("\n", " ") + after[route.end():]
         cost = _SPENT_TURN.search(before)
+        if cost and _LOCK_POSITION.match(after) and not cost["wait"]:
+            return False
         if cost and cost["passing"] and (
             route or _NAVIGATION.match(after)
             or (_ROUTE_POSITION.search(before) and (_ROUTE.search(before) or _ROUTE.search(after)))
@@ -2108,6 +2171,19 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         if not cost and not _game_action_in_sentence(before, after):
             if movement := _MECHANICAL_TWIST.search(before):
                 return not command_at(movement.start()) and _physical_context(before, after)
+            if twist := _MEASURED_TWIST.search(before):
+                return not command_at(twist.start()) and _physical_context(before, after) and not _virtual_action(before, after)
+            if _KEY_IN_LOCK.match(after):
+                # “On your turn it ...” begins another clause. A key in a
+                # lock needs an action, not just the pronoun and location.
+                verb = _DIRECTED_VERB.search(before) or _ACTION_OPERATOR.search(before)
+                return bool(
+                    (verb or _INSTRUCTION_START.search(before))
+                    and not command_at(verb.start() if verb else None)
+                    and not _CLICK_TO.search(before)
+                    and not _virtual_action(before, after)
+                    and _physical_context(before, after)
+                )
             if unlock := _LOCK_OPENED.search(before):
                 return not command_at(unlock.start()) and _physical_context(before, after, follows_move=True)
             if _DESTINATION.match(after) and (bend := _ROUTE_POSITION.search(before)):
