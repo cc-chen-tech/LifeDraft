@@ -10,7 +10,6 @@
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from config.prompts._helpers import scene_era_label, scene_wardrobe_guidance
@@ -22,6 +21,8 @@ from src.database.models import Image as ImageModel
 from src.database.models import SceneImage
 from src.services.image_service import get_image_thread_pool  # C-05: 使用共享线程池
 from src.services.image_storage import ImageStorageService
+from src.services.image.scene_source import (SceneVersionConflict, commit_scene, saved_scene_state,
+                                             scene_source)
 from src.services.portrait_selection import selected_portrait
 
 from src.observability.diagnostics import emit_diagnostic
@@ -97,6 +98,7 @@ class RoundIllustrationService:
             day_index,
             validity_callback,
         ))
+
         def observe(completed):
             try:
                 completed.result()
@@ -162,9 +164,15 @@ class RoundIllustrationService:
         """
         diagnostic_phase = "generation"
         try:
+            if validity_callback is not None and not validity_callback():
+                raise SceneVersionConflict()
             # ★ 如果没有传入 week，尝试从数据库获取
             if week is None:
                 week = self._get_current_week_from_db(game_id)
+            source = scene_source(saved_scene_state(self.db, game_id), week, round_number)
+            source.validate(story_text, stage, story_date, day_index)
+            if source.day_index is not None:
+                story_date, day_index = source.story_date, source.day_index
             # Step 1: 使用 DeepSeek 分析故事选择场景
             char_info = {
                 "name": player_name,
@@ -281,15 +289,7 @@ class RoundIllustrationService:
             # generation was running. Never write media derived from a stale
             # revision back into the current day's cache.
             if validity_callback is not None and not validity_callback():
-                logger.info(
-                    "[RoundIllustration] Discarding stale daily illustration: "
-                    "game=%s day=%s",
-                    game_id,
-                    day_index,
-                )
-                emit_diagnostic("image_delivery_finished", phase="origin_fence", outcome="superseded",
-                                game_id=game_id, reason="event_revision_changed", persisted=False)
-                return
+                raise SceneVersionConflict()
 
             diagnostic_phase = "storage"
             # Step 4: 保存图片 - 包含完整层级信息
@@ -312,6 +312,7 @@ class RoundIllustrationService:
                 week=week,  # ★ 新增：周数
                 round_number=round_number,
                 stage=stage,  # ★ 设置 stage 字段
+                source_key=source.key_for(stage),
                 scene_description=scene_desc,
                 final_prompt=final_prompt,
                 storage_path=storage_path,
@@ -322,36 +323,7 @@ class RoundIllustrationService:
                 day_index=day_index,
             )
 
-            self.db.add(scene_image)
-            try:
-                self.db.commit()
-            except IntegrityError as exc:
-                self.db.rollback()
-                error_text = str(exc)
-                if "UNIQUE constraint failed" not in error_text or "scene_images" not in error_text:
-                    raise
-
-                existing_scene = (
-                    self.db.query(SceneImage)
-                    .filter(
-                        SceneImage.game_id == game_id,
-                        SceneImage.week == week,
-                        SceneImage.round_number == round_number,
-                        SceneImage.stage == stage,
-                    )
-                    .first()
-                )
-                if existing_scene is None:
-                    raise
-                logger.warning(
-                    "[RoundIllustration] 场景插画唯一约束冲突: "
-                    "game=%s, week=%s, round=%s, stage=%s，跳过重复记录",
-                    game_id,
-                    week,
-                    round_number,
-                    stage,
-                )
-                return
+            scene_image = commit_scene(self.db, self.image_storage, scene_image)
 
             week_display = f"第{week + 1}周" if week is not None else "未知周"
             logger.info(
@@ -360,6 +332,10 @@ class RoundIllustrationService:
             emit_diagnostic("image_delivery_finished", phase="persistence", outcome="succeeded",
                             game_id=game_id, asset_id=scene_image.scene_id, persisted=True)
 
+        except SceneVersionConflict:
+            emit_diagnostic("image_delivery_finished", phase="origin_fence", outcome="superseded",
+                            game_id=game_id, reason="event_revision_changed", persisted=False)
+            return
         except ContentInspectionError as e:
             logger.warning(f"[RoundIllustration] Content inspection failed: {e}")
             raise  # ★ 重新抛出，让调用方知悉失败

@@ -1184,11 +1184,25 @@ def test_prefetch_worker_persists_story_without_mutating_unselected_live_state(
         assert calls == [(next_event.event_description, "林默")]
         assert observer.query(SceneImage).count() == 0
         service = ImageService(observer, storage_service=ImageStorageService(local_path=tmp_path))
-        scene = service.generate_round_scene_image(
-            game_id=71, week=0, round_number=1, day_index=1, stage="event",
-            story_date=next_event.story_date, story_text=next_event.event_description,
-            character_settings=state.character_settings or {}, player_name="林默",
-        )
+        from src.services.image.scene_source import SceneVersionConflict
+
+        def publish_next_scene():
+            return service.generate_round_scene_image(
+                game_id=71, week=0, round_number=1, day_index=1, stage="event",
+                story_date=next_event.story_date, story_text=next_event.event_description,
+                character_settings=state.character_settings or {}, player_name="林默",
+            )
+
+        # Rendering may be speculative. Publishing must wait for the saved choice.
+        with pytest.raises(SceneVersionConflict):
+            publish_next_scene()
+        assert observer.query(SceneImage).count() == 0
+        projection = project_daily_choice(state, event, option_index=1, language="zh")
+        projection.state.current_event_data = next_event.model_dump()
+        _persist_settlement(observer, 71, projection.state)
+        observer.commit()
+        scene = publish_next_scene()
+        assert scene.source_key
         assert scene.scene_description == "书店"
         assert observer.query(SceneImage).count() == 1
         assert len(calls) == 1

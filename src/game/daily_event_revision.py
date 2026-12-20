@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from src.ai.models import GameEvent
 from src.game.story_edit import StoryEdit, StoryEditConflict, require_source_event
+from src.game.story_scene_version import mark_scene_replacement
 
 
 def _require_current(loop: Any) -> GameEvent:
@@ -70,6 +71,7 @@ def _commit_candidate(
     committed.story_date = original.story_date
     staged = loop.player_state.model_copy(deep=True)
     staged.current_event_data = committed.model_dump()
+    mark_scene_replacement(staged)
     staged.last_story_rewrite = edit.receipt(original, committed.event_description)
     staged.resume_view = None
     if persist_callback is not None and not persist_callback(staged):
@@ -124,6 +126,7 @@ def regenerate_daily_event_atomically(
             committed.story_date = original.story_date
             loop.current_event = committed
             loop.player_state.current_event_data = committed.model_dump()
+            mark_scene_replacement(loop.player_state)
             loop.player_state.resume_view = None
             if persist_callback is not None and not persist_callback(loop.player_state):
                 raise RuntimeError("daily_event_persistence_failed")

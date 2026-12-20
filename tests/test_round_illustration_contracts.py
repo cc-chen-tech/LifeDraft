@@ -10,7 +10,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 class _SceneClient:
     def __init__(self):
         self.analysis_inputs = []
@@ -39,26 +38,9 @@ class _SceneStorage:
         return "7/round_scene/week_4_round_1_result.jpg", "local"
 
 
-class _SceneDb:
-    def __init__(self):
-        self.records = []
-        self.commit_count = 0
-        self.rollback_count = 0
-
-    def add(self, record):
-        self.records.append(record)
-
-    def commit(self):
-        self.commit_count += 1
-
-    def rollback(self):
-        self.rollback_count += 1
-
-
-def _service():
+def _service(db=None):
     client = _SceneClient()
     storage = _SceneStorage()
-    db = _SceneDb()
     return RoundIllustrationService(client, storage, db), client, storage, db
 
 
@@ -99,8 +81,12 @@ def test_involved_entities_prioritize_people_then_repeated_item_then_location():
     ]
 
 
-def test_scene_persistence_records_week_round_stage_and_fallback_prompt_without_provider():
-    service, client, storage, db = _service()
+def test_scene_persistence_records_week_round_stage_and_fallback_prompt_without_provider(db_session):
+    from src.database.models import Game, SceneImage
+
+    db_session.add(Game(game_id=7, initial_state={}))
+    db_session.commit()
+    service, client, storage, db = _service(db_session)
 
     service._generate_round_illustration_sync(
         game_id=7,
@@ -117,8 +103,8 @@ def test_scene_persistence_records_week_round_stage_and_fallback_prompt_without_
     assert client.generated_prompts[0]["size"] == "1664*928"
     assert storage.saved[0]["entity_name"] == "林岚_week_4_round_1"
     assert storage.saved[0]["stage"] == "result"
-    assert db.commit_count == 1
-    scene = db.records[0]
+    db.expire_all()
+    scene = db.query(SceneImage).one()
     assert (scene.game_id, scene.week, scene.round_number, scene.stage) == (7, 3, 1, "result")
     assert scene.referenced_images == []
 

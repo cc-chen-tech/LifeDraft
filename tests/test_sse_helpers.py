@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from src.api.routers.gameplay.sse_helpers import (
     _ensure_entity_images_exist, _trigger_round_illustration_generation,
     clear_sse_cache_if_retry, make_sse_event, return_sse_error, stream_choice,
@@ -737,63 +738,26 @@ class TestStreamRegenerateRegression:
     """Regression tests for stream_regenerate to prevent breaking fixes."""
 
     @pytest.mark.asyncio
-    async def test_last_round_full_story_cleared_to_empty_string_not_none(self, monkeypatch):
-        """
-        Regression test: Ensure last_round_full_story is cleared to empty string, not None.
+    @pytest.mark.usefixtures("isolated_story_settings")
+    async def test_last_round_full_story_cleared_to_empty_string_not_none(self):
+        """A weekly regeneration can be restored from a real database after commit."""
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import GENERATION, PROSE, saved_story
 
-        Bug: Setting last_round_full_story to None caused Pydantic validation error
-        when session was auto-restored: "Input should be a valid string".
-        Fix: Set to empty string "" instead of None.
-        """
-        # Use a real PlayerState object to properly test the behavior
-        from src.game.state.player_state import PlayerState
-
-        # Create a real PlayerState with initial content
-        player_state = PlayerState(
-            character_settings={},
-            week=5,
-            current_round=2,
-            last_round_full_story="Previous story content",
-        )
-        player_state.round_history = [
-            {"week": 5, "round": 2, "summary": "Current round"},
-            {"week": 5, "round": 1, "summary": "Previous round"},
-        ]
-
-        # Mock game_loop with real player_state
-        mock_game_loop = MagicMock()
-        mock_game_loop.player_state = player_state
-        monkeypatch.setattr(
-            'src.api.routers.gameplay.sse_helpers._persist_generated_event_state',
-            lambda *args: True,
-        )
-
-        # Mock generate_round_event to return a valid event
-        from src.ai.models import GameEvent, EventOption
-        mock_event = GameEvent(event_description="Regenerated story", options=[
-            EventOption(text="Continue", effects={}),
-            EventOption(text="Wait", effects={}),
-        ])
-        mock_game_loop.generate_round_event = MagicMock(return_value=mock_event)
-
-        # Verify initial state
-        assert player_state.last_round_full_story == "Previous story content"
-
-        # Call stream_regenerate
-        generator = stream_regenerate(mock_game_loop, game_id=296)
-
-        # This is the successful persistence path; save failures deliberately
-        # restore the old state and have separate failure-injection coverage.
-        async for _ in generator:
-            pass
-
-        # Verify the fix: last_round_full_story should be "" (empty string), not None
-        assert (
-            player_state.last_round_full_story == ""
-        ), f"last_round_full_story should be empty string, got {player_state.last_round_full_story!r}"
-        assert isinstance(
-            player_state.last_round_full_story, str
-        ), f"last_round_full_story should be string type, got {type(player_state.last_round_full_story)}"
+        with saved_story(*GENERATION, daily=False) as (game_id, user_id, loop, requests):
+            state = loop.player_state
+            state.last_round_full_story = "Previous story content"
+            db = get_game_db()
+            assert db.save_game_progress(game_id, state)
+            chunks = [part async for part in stream_regenerate(loop, game_id)]
+            assert len(requests) == 3
+            assert any("event: complete" in part for part in chunks)
+            saved = db.load_saved_game(game_id, user_id)
+            assert state.last_round_full_story == saved["last_round_full_story"] == ""
+            assert saved["current_event_data"]["event_description"] == PROSE
+            loop.load_game(saved)
+            assert loop.current_event.event_description == PROSE
+            assert loop.player_state.last_round_full_story == ""
 
     @pytest.mark.asyncio
     async def test_session_can_restore_after_regenerate(self):
