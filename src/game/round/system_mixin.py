@@ -255,6 +255,13 @@ class RoundSystemMixin:
                 prefetched_event=prefetched_event,
                 settlement_source=settlement_source,
             )
+        # Both HTTP transports hold the game lock here. Legacy clients may
+        # omit both fields only while no replacement has changed the options.
+        current = self.current_event
+        if current is not None and (
+            event_id is not None or revision is not None or current.revision > 1
+        ) and (event_id, revision) != (current.event_id, current.revision):
+            raise ValueError("stale_event_revision")
         return self._choice_processor.make_round_choice(
             option_index=option_index,
             stream_callback=stream_callback,

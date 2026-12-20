@@ -190,9 +190,9 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
         current_event = deepcopy(pending)
         current_event.setdefault("event_id", f"day:{current_index}")
         current_event.setdefault("revision", 1)
-        current_event.setdefault(
-            "story_date", (start + timedelta(days=current_index)).isoformat()
-        )
+        # A weekly GameEvent serialized its optional date as an empty string.
+        if not current_event.get("story_date"):
+            current_event["story_date"] = (start + timedelta(days=current_index)).isoformat()
         migrated["current_event_data"] = current_event
     elif latest_completed_index >= 0:
         current_index = latest_completed_index + 1

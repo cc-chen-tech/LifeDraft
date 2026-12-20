@@ -1067,6 +1067,8 @@ async def stream_choice(
                 else:
                     result_holder[0] = game_loop.make_round_choice(
                         option_index=option_index,
+                        event_id=event_id,
+                        revision=revision,
                         stream_callback=stream_cb,
                         status_callback=status_cb,
                     )

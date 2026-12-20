@@ -513,3 +513,105 @@ def test_weekly_edit_replaces_choices_from_the_new_story_and_replays_without_mor
         loop.load_game(saved)
         assert client.post(url, json=request, headers=headers).json() == response.json()
         assert len(calls) == len(snapshots(loop.game_id)) == 2
+
+
+@pytest.mark.parametrize("route", ["choice-sync", "choice"])
+@pytest.mark.parametrize("source", [
+    {"event_id": "chapter-1", "revision": 1},
+    {"event_id": "different", "revision": 2},
+    {"event_id": "chapter-1"},
+    {"revision": 2},
+    {},
+])
+def test_weekly_choice_cannot_settle_replaced_options_by_index(client, route, source):
+    with editing(UPDATED, OPTIONS_REPLY, daily=False) as (loop, calls, headers):
+        root = f"/api/games/{loop.game_id}"
+        result = client.post(f"{root}/rewrite", json=EDIT, headers=headers)
+        assert result.status_code == 200
+        loop.load_game(snapshots(loop.game_id)[-1])
+        response = client.post(f"{root}/{route}", json={"option_index": 0, **source}, headers=headers)
+        if route == "choice":
+            frames = sse(response)
+            assert frames[-1] == ("error", {"error": "stale_event_revision"})
+            assert not any(kind in ("story", "complete") for kind, _ in frames)
+        else:
+            assert response.status_code == 409 and response.json()["detail"] == "stale_event_revision"
+        assert len(calls) == len(snapshots(loop.game_id)) == 2
+        assert loop.current_event.revision == 2 and not loop.player_state.round_history
+
+
+@pytest.mark.parametrize("route", ["rewrite", "rewrite-stream"])
+@pytest.mark.parametrize("pre_versioned", [True, False])
+def test_edit_after_automatic_weekly_load_upgrade_uses_the_same_source(
+    client, monkeypatch, route, pre_versioned
+):
+    with editing(UPDATED, OPTIONS_REPLY, daily=False) as (loop, calls, headers):
+        if pre_versioned:
+            for key in ("event_id", "revision", "story_date"):
+                loop.player_state.current_event_data.pop(key)
+            assert get_game_db().save_game_progress(loop.game_id, loop.player_state)
+        original = snapshots(loop.game_id)
+        assert not original[-1].get("timeline")
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        loop.load_game(original[-1])
+        assert loop.player_state.timeline["version"] == 2
+        request = {**EDIT, "event_id": loop.current_event.event_id}
+        response = client.post(f"/api/games/{loop.game_id}/{route}", json=request, headers=headers)
+        if route == "rewrite-stream":
+            assert sse(response)[-1][0] == "complete"
+        else:
+            assert response.status_code == 200
+        after = snapshots(loop.game_id)
+        assert len(calls) == 2 and len(after) == len(original) + 1
+        assert after[:-1] == original
+        assert after[-1]["current_event_data"]["story_date"] == after[-1]["timeline"]["current_date"]
+        assert after[-1]["current_event_data"]["event_description"] == UPDATED
+        assert after[-1]["current_event_data"]["revision"] == 2
+        loop.load_game(after[-1])
+        assert client.post(f"/api/games/{loop.game_id}/rewrite", json=request, headers=headers).status_code == 200
+        assert len(calls) == 2 and snapshots(loop.game_id) == after
+
+
+@pytest.mark.parametrize("route", ["choice-sync", "choice"])
+@pytest.mark.parametrize("edited", [True, False])
+def test_weekly_choice_accepts_exact_edit_and_unversioned_first_draft(client, route, edited):
+    story = "于谦推开城门，望着远处随风起伏的旌旗。河边的马蹄声渐渐远去。"
+    judge = '{"issues":[],"should_retry":false}'
+    replies = [story, judge, "{}", "{}", "{}", "{}"]
+    if edited:
+        replies = [UPDATED, OPTIONS_REPLY, *replies]
+    with editing(*replies, daily=False) as (loop, calls, headers):
+        root = f"/api/games/{loop.game_id}"
+        source = {}
+        if edited:
+            result = client.post(f"{root}/rewrite", json=EDIT, headers=headers)
+            assert result.status_code == 200
+            source = {"event_id": "chapter-1", "revision": 2}
+        response = client.post(f"{root}/{route}", json={"option_index": 0, **source}, headers=headers)
+        if route == "choice":
+            assert sse(response)[-1][0] == "complete"
+        else:
+            assert response.status_code == 200
+        latest = snapshots(loop.game_id)[-1]
+        assert len(latest["round_history"]) == 1
+        assert latest["round_history"][0]["event_description"] == (UPDATED if edited else ORIGINAL)
+        assert latest["round_history"][0]["story_continuation"] == story
+        assert len(calls) <= len(replies)
+
+
+@pytest.mark.parametrize("change", ["round", "options", "timeline"])
+def test_migrated_weekly_edit_still_rejects_changed_durable_source(client, monkeypatch, change):
+    with editing(UPDATED, OPTIONS_REPLY, daily=False) as (loop, calls, headers):
+        old = loop.player_state.model_copy(deep=True)
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        loop.load_game(snapshots(loop.game_id)[-1])
+        if change == "round":
+            old.current_round += 1
+        elif change == "options":
+            old.current_event_data["options"][0]["text"] = "立即下楼"
+        else:
+            old.character_settings["era"] = {"year": 1421}
+        assert get_game_db().save_game_progress(loop.game_id, old)
+        response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+        assert response.status_code == 409
+        assert not calls and len(snapshots(loop.game_id)) == 2
