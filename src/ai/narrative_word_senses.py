@@ -45,6 +45,10 @@ _STRUCTURE = (
     r"(?:building|dome|observatory|lighthouse|house|roof|tower|warehouse|mill|barn|church|library|bridge)"
 )
 _RESCUER = r"(?:I|she|he|we|they|you|anyone|(?:one|a)[ \t]+person(?:[ \t]+with[ \t]+(?:a|an|the)[ \t]+[a-z-]+)?)"
+_RESCUE_PURPOSE = _before(
+    rf"{_STRUCTURE}[ \t]+(?:(?:that|which)[ \t]+)?{_RESCUER}[ \t]+"
+    r"(?:(?:had|have|has)[ \t]+)?(?:come|came|returned)(?:[ \t]+(?:here|back))?[ \t]+to"
+)
 # In "how much of the dome ... could actually save", the object precedes
 # the verb. Do not extend the exception to "save to slot 1" or "save and quit".
 _FRONTED_STRUCTURE = _before(
@@ -171,12 +175,13 @@ _CARRY_TOOL = r"(?:with|us(?:e[sd]?|ing)|pack(?:s|ed|ing)?|carr(?:y|ies|ied|ying
 _TOOL_ACTION = (
     rf"(?:{_HOLD_TOOL}|{_CARRY_TOOL}|lift(?:s|ed|ing)?|reach(?:es|ed|ing)?[ \t]+for)"
 )
+_INSTRUMENT_KIND = r"(?:spirit|bubble|laser|(?:carpenter|builder|surveyor)['’]s)"
 _LEVEL_TOOL = _before(
     r"(?:measur(?:e[sd]?|ing)|(?:check|inspect)(?:s|ed|ing)?)(?:[ \t]+[a-z-]+){1,4}"
     rf"[ \t]+(?:with|using)[ \t]+{_TOOL_OWNER}(?:[ \t]+borrowed)?"
     rf"|{_TOOL_ACTION}[ \t]+{_TOOL_OWNER}[ \t]+borrowed"
     rf"|(?:{_TOOL_ACTION}[ \t]+)?(?:{_TOOL_OWNER}[ \t]+)?"
-    r"(?:borrowed[ \t]+)?(?:spirit|bubble|laser|(?:carpenter|builder|surveyor)['’]s)"
+    rf"(?:borrowed[ \t]+)?{_INSTRUMENT_KIND}"
 )
 # A later mention of the instrument often drops its full name. Require
 # handling the tool or listing it alongside another piece of equipment.
@@ -265,10 +270,19 @@ _PLACE_TOOL = _before(
     rf"(?:set(?:s|ting)?|plac(?:e[ds]?|ing)|rest(?:s|ed|ing)?|put(?:s|ting)?|lay(?:s|ing)?|laid)"
     rf"[ \t]+{_TOOL_OWNER}(?:[ \t]+{_LEVEL_MATERIAL})?"
 )
+_SURFACE_NOUN = r"(?:rail(?:ing)?|sill|windowsill|beam|table|(?:work)?bench|ledge|frame|doorframe|floor|board|wall|shelf|tripod|desk|plate)"
 _WORK_SURFACE = _after(
     r"(?:down[ \t]+)?(?:on(?:to)?|along|across|against|over|under|beside|atop)"
-    r"[ \t]+(?:the|a|an|its|his|her)[ \t]+(?:(?:iron|steel|wooden|stone|brass|old)[ \t]+)?"
-    r"(?:rail(?:ing)?|sill|windowsill|beam|table|(?:work)?bench|ledge|frame|doorframe|floor|board|wall|shelf|tripod|desk|plate)"
+    rf"[ \t]+(?:the|a|an|its|his|her)[ \t]+(?:(?:iron|steel|wooden|stone|brass|old)[ \t]+)?{_SURFACE_NOUN}"
+)
+_WORKPIECE = re.compile(rf"\b{_SURFACE_NOUN}\b", re.I)
+_AGAINST_IT = _after(r"(?:against|along|across|on)[ \t]+it")
+_FETCH_TOOL = _before(rf"fetch(?:es|ed|ing)?[ \t]+{_TOOL_OWNER}")
+_FETCHED_PLACEMENT = re.compile(
+    r"^(?:[ \t]+again)?[ \t]+and[ \t]+(?:laid|set|put|placed)[ \t]+it\b", re.I,
+)
+_BUILDING_STOREY = _before(
+    r"(?:see|inspect(?:s|ed|ing)?|above|below|beneath|down[ \t]+to)[ \t]+the[ \t]+(?:foundation|basement|cellar)"
 )
 _LEVEL_ACTION = _after(
     r"(?:the|a|his|her|their)[ \t]+(?:(?:tripod|camera)[ \t]+)?"
@@ -299,8 +313,12 @@ _POSITION_TOOL = _before(
 _LAID_DOWN = _after(r"(?:and[ \t]+)?(?:laid|lay|placed|set)[ \t]+it[ \t]+(?:on|across|against|over)")
 _SLIDE_DIRECTION = re.compile(r"^[ \t]+(?:sideways|slowly|carefully)\b", re.I)
 _TOOL_ROTATION = _after(r"(?:a|one)[ \t]+(?:quarter|half|full)[ -]turn")
+_IS_TOOL = r"(?:was|is)[ \t]+an?[ \t]+(?:old[ \t]+)?"
+_TOOL_DEFINITION = _after(rf"{_IS_TOOL}{_INSTRUMENT_KIND}[ \t]+level")
+_RETURN_TO_TOOL = _before(rf"turn(?:s|ed|ing)?[ \t]+back[ \t]+to[ \t]+{_TOOL_OWNER}")
+_SETTLED_TOOL = _after(r"settl(?:e[ds]?|ing)")
 _INSTRUMENT = re.compile(
-    rf"\b(?:(?:spirit|laser|bubble|{_LEVEL_MATERIAL}|(?:builder|carpenter|surveyor)['’]s)"
+    rf"\b(?:(?:{_TOOL_OWNER}[ \t]+level[ \t]+{_IS_TOOL})?(?:{_INSTRUMENT_KIND}|{_LEVEL_MATERIAL})"
     rf"[ \t]+level|{_HOLD_TOOL}[ \t]+{_TOOL_OWNER}[ \t]+level"
     rf"|{_TOOL_OWNER}[ \t]+(?:borrowed[ \t]+)?level(?=[ \t]+{_OTHER_TOOLS}\b)"
     r"|tool[ -]?(?:roll|box|belt|kit))\b", re.I,
@@ -1317,6 +1335,12 @@ _TRIGGERED_MOTION = _before(
     r"[ \t]+(?:made|makes?)[ \t]+(?:him|her|us|them|me|you)"
 )
 _TOWARD = _after(r"towards?|around|back|away|to[ \t]+(?:see|look|face)")
+# A pause while climbing is tied to the route; "on each turn" alone
+# remains a possible game instruction.
+_PAUSE_ON_ROUTE = _before(
+    r"(?:paus(?:e[ds]?|ing)|stop(?:s|ped|ping)?|rest(?:s|ed|ing)?)[ \t]+(?:at|on)[ \t]+(?:each|every)"
+)
+
 _ON_ROUTE = _before(
     r"(?:went|go(?:es|ing)?|start(?:s|ed|ing)?|walk(?:s|ed|ing)?|came|come|ran|run|climb(?:s|ed|ing)?)"
     r"(?:[ \t]+back)?[ \t]+(?:up|down|around)[ \t]+the"
@@ -1329,7 +1353,7 @@ _APPROACH_TURN = _before(
 _ROUTE_MOTION = re.compile(
     r"\b(?:towards?|up|down|along|(?:climb|ascend|descend)(?:s|ed|ing)?)"
     r"[ \t]+(?:a|the)(?:[ \t]+(?:steep|narrow|spiral|winding))?[ \t]+"
-    r"(?:stairs?|stairwell|staircase|stairway|trail|road|path)\b", re.I
+    rf"(?:{_STAIR_NOUN}|trail|road|path)\b", re.I
 )
 _HAND_ON_MECHANISM = re.compile(
     rf"\b(?:hands?|palms?|fingers?)(?:[ \t]+(?:was|were|still|rested|resting)){{0,2}}"
@@ -1608,6 +1632,48 @@ _SCORE_AMOUNT = (
     rf"(?:\d+|a|an|{_CARDINAL}|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen"
     rf"|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[ -]{_CARDINAL})?)"
 )
+# Treat the source and result of "turn X into Y" separately. Include
+# modifiers in the result ("five extra tokens"), stopping before another
+# action or purpose ("a bag for cards").
+_RESOURCE_NOUN = r"(?:points?|bonus(?:es)?|cards?|tokens?|rewards?|scores?|moves?|levels?|xp)"
+# Keep "a pair of extra tokens" together. A relative clause, a new
+# subject or a separate purpose cannot change the result noun itself.
+_RESULT_BOUNDARY = (
+    rf"(?:{_NOUN_BOUNDARY}|{_SUBJECT_PRONOUN}|who(?:m|se)?|where(?:ver)?|which|how"
+    r"|because|if|unless|so|although|though|since|once|without|beside|within|under|over)"
+)
+# A determiner after "of" belongs to the same phrase. Do not let the
+# exception extend to "where she used the ..." or to a new sentence.
+_PARTITIVE = rf"of(?:[ \t]+(?:all|both))?(?:[ \t]+(?:{_TURN_DETERMINER}|its|these|those))?\b"
+_CONVERSION_WORD = rf"(?:{_NAMED_OWNER}|[a-z-]+|\d+)"
+_RESULT_WORD = rf"(?:{_PARTITIVE}|(?!{_RESULT_BOUNDARY}\b){_CONVERSION_WORD})"
+_CONVERSION = _after(
+    rf"(?P<source>(?:{_TURN_DETERMINER}|these|those|{_SCORE_AMOUNT})(?:[ \t]+{_CONVERSION_WORD}){{1,6}}"
+    rf"|it|this|that|them|{_RESOURCE_NOUN})[ \t]+into[ \t]+"
+    rf"(?P<result>something|(?:the|{_SCORE_AMOUNT})(?:[ \t]+{_RESULT_WORD}){{1,6}}|{_RESOURCE_NOUN})"
+)
+_GAME_RESOURCE = re.compile(rf"\b{_RESOURCE_NOUN}\b", re.I)
+_ORDINARY_RESOURCE = re.compile(
+    r"\b(?:(?:survey|reference|compass|vantage|turning|meeting)[ \t]+points?"
+    r"|points?[ \t]+of[ \t]+(?:light|interest|reference)"
+    r"|(?:greeting|birthday|christmas|post|index|business|visiting|library)[ \t]+cards?"
+    rf"|tokens?[ \t]+of[ \t]+(?:{_POSSESSIVE}[ \t]+)?(?:affection|respect|gratitude|thanks|appreciation)"
+    r"|(?:dance|ballet|martial[ \t]+arts)[ \t]+moves?"
+    r"|(?:musical|orchestral|film)[ \t]+scores?)\b", re.I,
+)
+_CRAFT_MATERIAL = re.compile(r"(?:the|those|these|an?|their|his|her)(?:[ \t]+old)?[ \t]+cards?", re.I)
+_CRAFT_RESULT = re.compile(r"\b(?:collage|scrapbook|bookmark|decoration|mosaic)\b", re.I)
+
+
+def _converts_resource(change: re.Match[str]) -> bool:
+    source, result = change["source"], change["result"]
+    if _GAME_RESOURCE.search(_ORDINARY_RESOURCE.sub("", result)):
+        return True
+    if _CRAFT_MATERIAL.fullmatch(source) and _CRAFT_RESULT.search(result):
+        return False
+    return bool(_GAME_RESOURCE.search(_ORDINARY_RESOURCE.sub("", source)))
+
+
 # A roll can describe fog, sleeves or rope on a path. A number
 # followed by a physical noun ("two barrels") isn't a dice result.
 _ROLL_RESULT = (
@@ -1756,7 +1822,12 @@ def _placed_instruments(recent: str, offset: int) -> list[re.Match[str]]:
 
 def _recent_instrument(text: str, start: int, after: str, *, indirect: bool = False) -> bool:
     """Resolve the last tool reference only up to a change of context."""
-    recent, offset = _source_window(text, start, 1536 if indirect else 1024)
+    # Returning to a previously named instrument can span several
+    # paragraphs. Keep the shorter limits for ordinary handling.
+    limit = 1536 if indirect else 1024
+    if indirect and _RETURN_TO_TOOL.search(text[max(0, start - 96):start]):
+        limit = 2048
+    recent, offset = _source_window(text, start, limit)
     tools = list(_INSTRUMENT.finditer(recent, offset))
     if indirect:
         tools.extend(_INSTRUMENT_BUBBLE.finditer(recent, offset))
@@ -1917,6 +1988,10 @@ def _previous_placement(text: str, start: int, *, ownership: bool) -> bool:
 
 def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[re.Match[str]]:
     """Resolve the word from the bubble, physical storage or a prior placement."""
+    # A definition names the same object twice. Other occurrences still
+    # go through the control and progress checks individually.
+    if _TOOL_DEFINITION.match(after) and _physical_context(before, after):
+        return _LEVEL_DESCRIPTION.search(before)
     if _NEXT_BUBBLE.match(after) and _instrument_context(before, after.split(".", 1)[1]):
         return _INSPECT_TOOL.search(before)
     if handling := _tool_handling(before, after):
@@ -1924,6 +1999,13 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
             return handling
     if not _instrument_context(before, after):
         return None
+    if (storey := _BUILDING_STOREY.search(before)) and not _virtual_action(before, after):
+        return storey
+    if _AGAINST_IT.match(after) and _WORKPIECE.search(_sentence_sides(before, after)[0]):
+        return _PLACE_TOOL.search(before)
+    if (fetch := _FETCH_TOOL.search(before)) and (placement := _FETCHED_PLACEMENT.match(after)):
+        if _WORK_SURFACE.match(after[placement.end():]):
+            return fetch
     if _SLIDE_DISTANCE.match(after):
         if _virtual_action(before, after):
             return None
@@ -1963,10 +2045,14 @@ def _tool_reference(text: str, start: int, before: str, after: str) -> Optional[
     # Delivering, returning or looking at an unnamed level requires a
     # preceding instrument. A physical action alone is ambiguous here.
     reference = None
-    if _DUE_BACK.match(after):
+    if _SETTLED_TOOL.match(after):
+        reference = _LEVEL_DESCRIPTION.search(before)
+    elif _DUE_BACK.match(after):
         reference = _BORROWER.search(before)
-    elif re.match(_OBJECT_BOUNDARY, after):
-        reference = _DELIVER_TOOL.search(before)
+    elif _HANDLED.match(after):
+        reference = _RETURN_TO_TOOL.search(before)
+        if not reference and re.match(_OBJECT_BOUNDARY, after):
+            reference = _DELIVER_TOOL.search(before)
     if reference and _recent_instrument(text, start, after, indirect=True):
         return reference
     if _TOOL_ORIGIN.match(after) and _previous_placement(text, start, ownership=True):
@@ -2093,8 +2179,11 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         return True
     if word == "save" and _PRESERVED_OBJECT.match(after) and (cost := _PRESERVATION_COST.search(before)):
         return not (command_at(cost.start()) or _game_action_in_sentence(before, after))
-    if word == "save" and re.match(_OBJECT_BOUNDARY, after) and (obj := _FRONTED_STRUCTURE.search(before)):
-        return not command_at(obj.start())
+    if word == "save" and re.match(_OBJECT_BOUNDARY, after):
+        if obj := _FRONTED_STRUCTURE.search(before):
+            return not command_at(obj.start())
+        if rescue := _RESCUE_PURPOSE.search(before):
+            return not command_at(rescue.start()) and _physical_context(before, after)
     if word == "level":
         if _LEVEL_UP_CONTROL.match(after):
             return False
@@ -2158,6 +2247,20 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             or (not turn_quantity and _game_action_in_sentence(before, after))
         ):
             return False
+        if change := _CONVERSION.match(after):
+            if (
+                _converts_resource(change) or _game_action_in_sentence(before, after)
+                or any(_REWARD.search(side) for side in _sentence_sides(before, after))
+            ):
+                return False
+            if verb := _DIRECTED_VERB.search(before):
+                # "Musical score" is not a scoreboard. Keep all controls
+                # outside the identified noun phrases visible to the check.
+                context_after = _ORDINARY_RESOURCE.sub(" ", change[0]) + after[change.end():]
+                return (
+                    not command_at(verb.start()) and not _CLICK_TO.search(before)
+                    and not _virtual_action(before, after) and _physical_context(before, context_after)
+                )
         if turn_quantity and turn_quantity.group("part") and _INSTRUCTION_START.search(before):
             return not _game_action_in_sentence(before, after)
         # "They pass the next turn in the road" describes the same motion
@@ -2249,6 +2352,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
                 motion = _OBSERVED_ROTATION.search(before) or _TRIGGERED_MOTION.search(before)
             if motion:
                 return not command_at(motion.start())
+            if pause := _PAUSE_ON_ROUTE.search(before):
+                left, right = _sentence_sides(before, after)
+                if _ROUTE_MOTION.search(left):
+                    return (
+                        not command_at(pause.start()) and not _TABLETOP_ACTION.search(right)
+                        and _physical_antecedent(text, start, after)
+                    )
             if climb := _ON_ROUTE.search(before):
                 left, right = _sentence_sides(before, after)
                 if _ROUTE.search(left) or _ROUTE.search(right):

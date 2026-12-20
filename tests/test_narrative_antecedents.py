@@ -765,3 +765,232 @@ def test_rotation_and_music_do_not_grant_another_move(expected, text):
 def test_adverbs_preserve_the_purpose_of_a_turn(expected, text):
     assert len(hits(text)) == expected
     assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "The old man climbed the stair slowly, pausing on each turn to catch his breath."),
+        (0, "She climbed the spiral staircase, stopping at every turn."),
+        (0, "As he descended the stairs he paused on each turn to listen."),
+        (0, "They walked up the steps and rested at each turn."),
+        (1, "She paused on each turn to catch her breath."),
+        (1, "They played chess by the stairs, pausing on each turn."),
+        (1, "He climbed the stairs on screen, pausing on each turn."),
+        (1, "She climbed the stairs, pausing on each turn to draw a card."),
+        (1, "He climbed the stairs. On each turn he earned a point."),
+        (1, "She climbed the stairs and spent each turn watching the door."),
+        (1, "He climbed the stairs, pausing on his turn."),
+        (0, "Three days to turn a notebook full of measurements into something a room full of people would believe."),
+        (0, "They wanted to turn a pile of stones into a shelter."),
+        (0, "She hoped to turn those notes into something useful."),
+        (0, "They could turn their old house into a library."),
+        (1, "She signed in to turn the bonus into a reward."),
+        (1, "Try to turn a stack of cards into something useful."),
+        (1, "He tried to turn a pile of stones into a bonus."),
+        (1, "He tried to turn the points into something useful."),
+        (1, "Your turn. A pile of stones fell into the water."),
+        (1, "Click to turn a notebook full of measurements into something useful."),
+        (0, "She looked up at the building she had come here to save."),
+        (0, "This was the observatory they had returned to save."),
+        (0, "He saw the old warehouse that he came to save."),
+        (1, "She looked up at the building she had come here to save and quit."),
+        (1, "He saw the building he had come to save to slot 3."),
+        (1, "This was the file they had returned to save."),
+        (1, "She saw the building and the document she had come here to save."),
+        (0, "She needed to see the foundation level before she decided. The cellar, if it was safe."),
+        (0, "The cracks reached down to the basement level."),
+        (0, "Water had risen above the foundation level."),
+        (1, "She completed the foundation level."),
+        (1, "Select the basement level."),
+        (1, "She unlocked the foundation level."),
+        (1, "Tap the foundation level to start."),
+        (1, "She replayed the basement level."),
+        (1, "The foundation level grants a bonus."),
+        (0, "Mara turned back to the doorframe, set her level against it once more, and began to measure."),
+        (0, "She checked the beam, then placed the level against it."),
+        (1, "She checked the score, then set the level against it."),
+        (1, "She set the level against it."),
+        (1, "The screen showed a beam. She set the level to hard."),
+        (0, "The level was an old spirit level, its bubble sluggish and yellow."),
+        (0, "Her level was a carpenter's level."),
+        (0, "The level is a laser level."),
+        (1, "She completed the level. It was a spirit level."),
+        (1, "The level was a bonus."),
+        (0, "She fetched the level again and laid it along the sill. The bubble crept left."),
+        (0, "He fetched his level and placed it on the frame."),
+        (1, "He fetched the level again and played it."),
+        (1, "She fetched the level again and laid it along the score bar."),
+        (0, "She held a spirit level. She turned back to the level and made a note in the notebook."),
+        (1, "She turned back to the level and made a note in the notebook."),
+        (1, "She held a spirit level. She turned back to the level and played it."),
+        (1, "She held a spirit level. She opened a menu. She turned back to the level and made a note."),
+        (0, "She left the level in the shed. Neither man spoke as the level settled, true and steady, between them."),
+        (0, "He held a brass level. The level settled."),
+        (1, "The level settled, true and steady, between them."),
+        (1, "She left the level in the shed. Her score rose. The level settled."),
+        (1, "He held a brass level. The level settled after he beat it."),
+    ],
+)
+def test_story_phrases_keep_physical_meanings_local(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize("interruption", ["", "She opened the menu. ", "The score rose. "])
+def test_instrument_reference_between_paragraphs(interruption):
+    text = (
+        "The level was an old spirit level, its bubble sluggish and yellow.\n\n"
+        + "The wind pressed against the window. " * 44
+        + interruption
+        + "She turned back to the level and made a note in the notebook."
+    )
+    assert len(hits(text)) == int(bool(interruption))
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (1, "She wanted to turn a stone into five extra tokens."),
+        (1, "They hoped to turn a stone into a new token."),
+        (1, "He tried to turn the stone into a free bonus."),
+        (1, "She hoped to turn her old cards into two new action points."),
+        (1, "She tried to turn the survey points into ten bonus tokens."),
+        (1, "He tried to turn it into a rare reward."),
+        (1, "She wanted to turn a pebble into three new gold tokens."),
+        (1, "She wanted to turn a stone into 25 bonus points."),
+        (1, "He tried to turn his accumulated points into a map."),
+        (1, "She tried to turn a stone into tokens."),
+        (1, "She wanted to turn the tokens into a reward."),
+        (1, "They wanted to turn her notes into two extra moves."),
+        (1, "Click to turn the survey points into a map."),
+        (1, "She wanted to turn an old card into a free move."),
+        (1, "She tried to turn a pile of stones into a bonus card."),
+        (1, "He tried to turn the cards into a collage for ten points."),
+        (0, "She tried to turn the survey points into a map."),
+        (0, "You can turn the old cards into a collage."),
+        (0, "She wanted to turn the reference points into a diagram."),
+        (0, "They planned to turn the cards into a paper collage."),
+        (0, "She hoped to turn her old Christmas cards into a scrapbook."),
+        (0, "She tried to turn the index cards into a catalogue."),
+        (0, "They could turn an old map into a set of postcards."),
+        (0, "He hoped to turn the list into a set of survey points."),
+        (0, "He wanted to turn the wood into a token of gratitude."),
+        (0, "She tried to turn those notes into a musical score."),
+        (0, "He wanted to turn a pile of stones into a shelter and mark survey points on a map."),
+        (0, "She tried to turn the cloth into a bag for cards."),
+        (0, "She tried to turn the survey points into a map. Her brother won five points."),
+        (0, "She tried to turn the cloth into a bag. The next chapter was about tokens."),
+        (1, "She tried to turn the survey points into a map. End your turn."),
+        (0, "She tried to turn a greeting card into a bookmark."),
+    ],
+)
+def test_conversion_distinguishes_game_resources_from_ordinary_objects(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "She wanted to turn the barn into a studio where she taught dance moves."),
+        (0, "They could turn the barn into a studio that hosted dance classes and taught new moves."),
+        (0, "They wanted to turn the house into a museum that displayed old cards."),
+        (0, "She wanted to turn the barn into a studio which taught dance moves."),
+        (0, "He planned to turn a loft into a workshop in which he repaired cards."),
+        (0, "She wanted to turn a photo into a painting she titled Four Points."),
+        (0, "He planned to turn the hall into a studio so they could teach dance moves."),
+        (0, "She wanted to turn a room into a studio because dancers need space for their moves."),
+        (0, "They hoped to turn the hall into a club where neighbors exchanged cards."),
+        (0, "She tried to turn a book into a play whose title was Seven Points."),
+        (0, "She wanted to turn the barn into a studio where light moves."),
+        (0, "He wanted to turn the shed into a library with old cards."),
+        (0, "She wanted to turn the loft into a studio for rehearsing dance moves."),
+        (0, "He planned to turn an attic into an office after moving the index cards."),
+        (0, "He planned to turn an attic into an office after packing the cards."),
+        # An unqualified card move is still a separate gameplay cue.
+        (1, "He planned to turn an attic into an office after moving the cards."),
+        (0, "She tried to turn the barn into a studio where they put survey points on maps."),
+        (0, "She tried to turn her notes into a song. She knew the next moves."),
+        (1, "She planned to turn the barn into a studio where she earned ten points."),
+        (1, "She wanted to turn the barn into a studio where she drew a card."),
+        (1, "She planned to turn the barn into a studio where he rolled the dice."),
+        (1, "She wanted to turn the barn into a studio that granted five points."),
+        (1, "She tried to turn the pebble into a pair of extra tokens which he could use."),
+        (1, "The child wanted to turn the key into five extra moves before midnight."),
+        (1, "They tried to turn a stone into a new token that glowed."),
+        (1, "She hoped to turn a stone into five extra tokens where she trained."),
+        (1, "She tried to turn the barn into a studio where she taught dance moves. Press Save."),
+    ],
+)
+def test_conversion_ends_at_the_result_not_the_next_clause(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (1, "She wanted to turn the stone into a pile of the tokens."),
+        (1, "She wanted to turn the stone into a bag of her tokens."),
+        (1, "He wanted to turn a pebble into a stack of his bonus cards."),
+        (1, "They tried to turn the stone into a portion of their remaining points."),
+        (1, "She wanted to turn a stone into a pile of these new tokens."),
+        (1, "The mayor wanted to turn a rock into one of those free rewards."),
+        (1, "She planned to turn the stone into two of her five extra tokens."),
+        (1, "She wanted to turn it into a bag of 25 tokens."),
+        (1, "She tried to turn the stone into a collection of all the tokens."),
+        (1, "We can turn a stone into one of our opponent's tokens."),
+        (1, "You can turn an old map into a pile of the new gold tokens if you wait."),
+        (1, "He planned to turn a rock into a small pile of her remaining bonus tokens."),
+        (1, "He wanted to turn a rock into a pile of the tokens that she collected."),
+        (1, "She hoped to turn a stone into one of the 25 tokens."),
+        (1, "He tried to turn a bag of 25 tokens into a map."),
+        (1, "She wanted to turn the barn into a copy of her old studio where she earned five points."),
+        (0, "He could turn his field notes into a map of the survey points."),
+        (0, "She planned to turn the barn into a copy of her studio where she taught dance moves."),
+        (0, "She decided to turn the barn into one of the studios which taught the new moves."),
+        (0, "He hoped to turn a sketch into a map of her reference points."),
+        (0, "They wanted to turn the stones into a pair of the garden ornaments."),
+        (0, "She wanted to turn the cloth into a bag of her own for carrying cards."),
+        (0, "She tried to turn a gift into a token of her gratitude."),
+        (0, "He tried to turn a notebook into a list of the names of those who visited."),
+        (0, "She tried to turn her diary into a record of the winter when she collected postcards."),
+        (0, "She wanted to turn the barn into a studio where one of the boys demonstrated dance moves."),
+        (1, "She wanted to turn the barn into a studio where one of the boys demonstrated dance moves. End your turn."),
+    ],
+)
+def test_conversion_keeps_the_complete_of_phrase(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2
+
+
+@pytest.mark.parametrize(
+    "expected,text",
+    [
+        (0, "She wanted to turn her notes into a record of the dance moves."),
+        (0, "She wanted to turn her notes into a record of her dance moves."),
+        (0, "He could turn the dance moves into a short film."),
+        (0, "They hoped to turn the list into a series of ballet moves."),
+        (0, "He planned to turn his sketch into a chart of their dance moves."),
+        (0, "They wanted to turn the old dance moves into something new."),
+        (0, "She tried to turn a passage into three dance moves."),
+        (0, "She decided to turn her notes into a list of the new dance moves."),
+        (0, "She wanted to turn the steps into a series of martial arts moves."),
+        (0, "She wanted to turn her notes into a record of the dance moves where they practiced."),
+        (1, "She wanted to turn her dance moves into five extra tokens."),
+        (1, "He tried to turn the dance moves into two bonus points."),
+        (1, "She wanted to turn the tokens into a list of the dance moves."),
+        (1, "She tried to turn the dance moves into a new reward."),
+        (1, "She wanted to turn her notes into a record of her dance moves for ten points."),
+        (1, "Click to turn the dance moves into a short film."),
+        (1, "He wanted to turn his notes into a record of the remaining moves."),
+        (1, "She wanted to turn her notes into a record of her extra moves."),
+        (1, "She wanted to turn the stone into a pile of her tokens."),
+        (1, "She wanted to turn the stone into a pile of the tokens."),
+        (1, "She hoped to turn the dance moves into a film. End your turn."),
+    ],
+)
+def test_dance_moves_and_game_resources_are_checked_independently(expected, text):
+    assert len(hits(text)) == expected
+    assert len(hits(text + " Press Save. End your turn.")) == expected + 2

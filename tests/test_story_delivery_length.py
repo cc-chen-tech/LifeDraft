@@ -1454,6 +1454,29 @@ def test_ordinary_measurements_and_turns_stream_the_first_draft(scene):
 )
 @pytest.mark.parametrize("add_command", [False, True])
 def test_physical_story_fragments_reach_options_on_first_prose_request(scene, add_command):
+    _assert_story_reaches_options(scene, add_command)
+
+
+@pytest.mark.parametrize(
+    "scene",
+    [
+        "The old man climbed the stair slowly, pausing on each turn to catch his breath.",
+        "Three days to turn a notebook full of measurements into something a room full of people would believe.",
+        "She looked up at the building she had come here to save.",
+        "She needed to see the foundation level before she decided. The cellar, if it was safe.",
+        "Mara turned back to the doorframe, set her level against it once more, and began to measure.",
+        "The level was an old spirit level, its bubble sluggish and yellow.",
+        "She fetched the level again and laid it along the sill. The bubble crept left.",
+        "She held a spirit level. She turned back to the level and made a note in the notebook.",
+        "She left the level in the shed. Neither man spoke as the level settled, true and steady, between them.",
+    ],
+)
+@pytest.mark.parametrize("add_command", [False, True])
+def test_story_phrases_reach_options(scene, add_command):
+    _assert_story_reaches_options(scene, add_command)
+
+
+def _assert_story_reaches_options(scene, add_command):
     story = scene + " Mara inspected the wooden door." * 110
     replies = [(story + " End your turn.", "stop")] if add_command else []
     replies.extend([(story, "stop"), (json.dumps(_OPTIONS), "stop")])
