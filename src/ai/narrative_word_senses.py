@@ -1808,12 +1808,12 @@ def _rescuing_structure(context: str) -> bool:
 
 
 def _physical_antecedent(
-    text: str, start: int, after: str, *, chess: bool = False, direct: bool = False,
+    text: str, start: int, after: str, *, cue: re.Pattern[str] = _STEPS, direct: bool = False,
 ) -> bool:
     """Follow the latest physical cue, including the sentence that supplied it."""
+    chess = cue is _CHESS_TABLE
     recent = text[max(0, start - (1536 if chess else 512)):start]
     right = _sentence_sides("", after)[1]
-    cue = _CHESS_TABLE if chess else _STEPS
     if direct and not _STEPS.search(right):
         cue = _ROAD
     references = list(cue.finditer(recent))
@@ -1950,7 +1950,7 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
     if word == "game":
         match_end = _CHESS_RESIGNATION.search(before)
         if not match_end and (finished := _MATCH_END.search(before)):
-            if _physical_antecedent(text, start, after, chess=True):
+            if _physical_antecedent(text, start, after, cue=_CHESS_TABLE):
                 match_end = finished
         if match_end:
             return not command_at(match_end.start()) and _physical_context(before, after)
@@ -2051,11 +2051,13 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
             return not command_at(twist.start()) and _physical_context(before, after)
         if motion := _ROUNDING_BEND.search(before):
             return not command_at(motion.start()) and not _game_action_in_sentence(before, after)
-        if not cost and (movement := _RESTORE_MOTION.search(before)):
-            return bool(
-                _ROTATING_MACHINE.search(context) and not command_at(movement.start())
-                and _physical_context(before, after, follows_move=True)
-            )
+        # An explicit direction or object can establish the verb on its
+        # own. Only infer a bare rotation from a physical antecedent.
+        if (
+            not cost and (movement := _RESTORE_MOTION.search(before))
+            and _physical_antecedent(text, start, after, cue=_ROTATING_MACHINE)
+        ):
+            return not command_at(movement.start()) and _physical_context(before, after, follows_move=True)
         if subject := _DESIGNED_TO_TURN.search(before):
             return not command_at(subject.start()) and not _game_action_in_sentence(before, after)
         # Only infer a switching action after establishing whether an

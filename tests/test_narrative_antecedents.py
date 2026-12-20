@@ -324,3 +324,23 @@ def test_physical_measurement_and_travel_retain_their_meaning(scene):
 )
 def test_scores_displays_and_bare_labels_still_require_a_rewrite(text):
     assert len(hits(text)) == 1
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("The device was stuck. It could be made to turn clockwise.", 0),
+        ("She examined the device. It could be made to turn off the lights.", 0),
+        ("The device can be made to turn the key.", 0),
+        ("She tried the wheel. It could be made to turn again.", 0),
+        ("The gears had seized. It could be cleaned. It could be made to turn again.", 0),
+        ("The wheel appeared on the screen. It could be made to turn again.", 1),
+        ("The wheel appeared on the screen. It was rusty. It could be made to turn again.", 1),
+        ("He saw a virtual wheel. It could be made to turn again.", 1),
+        ("The gears appeared on the leaderboard. They can be made to turn again.", 1),
+        ("Press the button labeled “The wheel can be made to turn again.”", 1),
+        ("The wheel could be made to turn again for ten points.", 1),
+    ],
+)
+def test_restoring_motion_checks_the_source_and_keeps_explicit_objects(text, expected):
+    assert len(hits(text)) == expected
