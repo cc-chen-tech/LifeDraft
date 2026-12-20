@@ -6,13 +6,15 @@ import json
 import logging
 import threading
 import time
-from typing import Any, AsyncIterator, Dict, Optional
+from concurrent.futures import Future
+from typing import Any, AsyncIterator, Callable, Dict, NamedTuple, Optional
 
 import openai
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
-from src.ai.budgets import NarrativeKind, length_correction, resolve_scene_budget
+from src.ai.story_cache import contains_interface_instruction
+from src.ai.budgets import NarrativeBudget, NarrativeKind, length_correction, resolve_scene_budget
 from src.ai.truncation_recovery import AIResponseTruncatedError, TruncationRecovery
 from src.api.schemas import (GenerateAttributesRequest,
                              GenerateRelationshipRequest,
@@ -57,21 +59,23 @@ def _build_opening_story_cache_key(req: OpeningStoryRequest) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def _prune_opening_story_cache_locked(now: float) -> None:
+def _prune_opening_story_cache_locked(now: float, *, reserve: int = 0) -> None:
     """淘汰过期条目并限制缓存总量（调用方必须持有 _cache_lock）。"""
     expired = [
         key
         for key, entry in _opening_story_cache.items()
         if now - entry.get("timestamp", 0) > OPENING_STORY_CACHE_MAX_AGE
+        and not (entry.get("job") and entry["job"].active())
     ]
     for key in expired:
         _opening_story_cache.pop(key, None)
-    if len(_opening_story_cache) > OPENING_STORY_CACHE_MAX_ENTRIES:
+    overflow = len(_opening_story_cache) + reserve - OPENING_STORY_CACHE_MAX_ENTRIES
+    if overflow > 0:
         oldest = sorted(
-            _opening_story_cache.items(),
+            ((k, v) for k, v in _opening_story_cache.items() if not (v.get("job") and v["job"].active())),
             key=lambda item: item[1].get("timestamp", 0.0),
         )
-        for key, _ in oldest[: len(_opening_story_cache) - OPENING_STORY_CACHE_MAX_ENTRIES]:
+        for key, _ in oldest[:overflow]:
             _opening_story_cache.pop(key, None)
 
 
@@ -184,200 +188,259 @@ async def generate_attributes(req: GenerateAttributesRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _opening_frame(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _opening_error(
+    story: str, budget: NarrativeBudget, finish_reason: Optional[str] = None
+) -> Optional[str]:
+    if not story.strip():
+        return "Opening story stream completed without story text"
+    if length_correction(story, budget):
+        return "Opening story exceeds length limit"
+    if _opening_story_appears_truncated(story, finish_reason, budget.language):
+        return "Opening story appears truncated"
+    if contains_interface_instruction(story):
+        return "Opening story contains an interface instruction"
+    return None
+
+
+class _OpeningResult(NamedTuple):
+    story: str
+    error: Optional[str]
+    used_fallback: bool = False
+
+
+class _OpeningJob:
+    """A producer owns the cache slot independently of the first subscriber."""
+
+    def __init__(self, key: str, timeout: float) -> None:
+        self.key = key
+        self.ticket = object()
+        self._settled = False
+        self.used_fallback = False
+        self.deadline = time.monotonic() + timeout
+        self.result: Future[tuple[str, Optional[str]]] = Future()
+
+    def active(self) -> bool:
+        return time.monotonic() < self.deadline
+
+    def finish(self, story: str, error: Optional[str], *, used_fallback: bool = False) -> None:
+        with _cache_lock:
+            if self._settled:
+                return
+            self._settled = True
+            if _opening_story_cache.get(self.key, {}).get("job") is not self:
+                error = "Opening story request superseded"
+            else:
+                if not self.active():
+                    error = "Generation timeout"
+                # A local outage response belongs to current waiters only. A new
+                # request must be able to reach the provider once it recovers.
+                self.used_fallback = used_fallback and not error
+                _opening_story_cache[self.key] = {
+                    "ticket": self.ticket,
+                    "timestamp": time.time(),
+                    "generating": False,
+                    "result": None if error or used_fallback else story,
+                }
+        # Future callbacks run synchronously. Release the cache lock first so
+        # a woken subscriber can immediately read or retry the committed entry.
+        self.result.set_result(("" if error else story, error))
+
+
+def _cached_opening(key: str, budget: NarrativeBudget) -> Optional[str]:
+    """Only a valid, completed response can be replayed. Caller holds _cache_lock."""
+    entry = _opening_story_cache.get(key, {})
+    result = entry.get("result")
+    if (
+        not entry.get("generating")
+        and isinstance(result, str)
+        and time.time() - entry.get("timestamp", 0) < 300
+        and not _opening_error(result, budget)
+    ):
+        return result
+    return None
+
+
+def _produce_opening(
+    req: OpeningStoryRequest,
+    budget: NarrativeBudget,
+    preview: Callable[[str], None],
+) -> _OpeningResult:
+    creator = CharacterCreator(language=req.language)
+    visible = ""
+
+    def publish(fragment: str) -> None:
+        nonlocal visible
+        if fragment:
+            visible += fragment
+            preview(fragment)
+
+    response = creator.generate_opening_story(
+        character_settings=req.character_settings,
+        player_name=req.player_name,
+        life_vision=req.life_vision,
+        stream_callback=publish,
+    )
+    if isinstance(response, str):
+        if not response.startswith(visible):
+            return _OpeningResult("", "Opening story preview changed")
+        return _OpeningResult(response, _opening_error(response, budget))
+    if visible:
+        return _OpeningResult("", "Opening story appears truncated")
+
+    # An iterator must finish normally. Never append a local fallback to a cut response.
+    parts: list[str] = []
+    finish_reason = None
+    for chunk in response:
+        if isinstance(chunk, str):
+            # CharacterCreator returns exactly one plain text item on an initial outage.
+            if parts or next(response, None) is not None:
+                return _OpeningResult("", "Opening story appears truncated")
+            return _OpeningResult(chunk, _opening_error(chunk, budget), used_fallback=True)
+        if getattr(chunk, "choices", None):
+            choice = chunk.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+            parts.append(getattr(choice.delta, "content", None) or "")
+    story = "".join(parts)
+    if story and finish_reason != "stop":
+        return _OpeningResult("", "Opening story appears truncated")
+    return _OpeningResult(story, _opening_error(story, budget, finish_reason))
+
+
+async def _opening_frames(
+    req: OpeningStoryRequest, key: str, budget: NarrativeBudget
+) -> AsyncIterator[str]:
+    with _cache_lock:
+        cached = _cached_opening(key, budget)
+    if cached:
+        yield _opening_frame("status", {"phase": "cached"})
+        yield _opening_frame("story", cached)
+        yield _opening_frame("complete", {"full_story": cached})
+        return
+
+    # No work or reservation exists until the consumer actually asks for more.
+    yield _opening_frame("status", {"phase": "preparing"})
+    with _cache_lock:
+        cached = _cached_opening(key, budget)
+        job: Optional[_OpeningJob] = _opening_story_cache.get(key, {}).get("job")
+        owner = cached is None and (job is None or not job.active())
+        if owner:
+            _prune_opening_story_cache_locked(time.time(), reserve=1)
+            if len(_opening_story_cache) < OPENING_STORY_CACHE_MAX_ENTRIES:
+                job = _OpeningJob(key, min(
+                    OPENING_STORY_HARD_TIMEOUT,
+                    budget.total_deadline_seconds or OPENING_STORY_HARD_TIMEOUT,
+                ))
+                _opening_story_cache[key] = {
+                    "job": job, "generating": True, "timestamp": time.time(), "result": None,
+                }
+            else:
+                job = None
+
+    if cached:
+        yield _opening_frame("story", cached)
+        yield _opening_frame("complete", {"full_story": cached})
+        return
+    if job is None:
+        yield _opening_frame("error", {"error": "Opening story capacity reached"})
+        return
+
+    loop = asyncio.get_running_loop()
+    events: asyncio.Queue[Optional[str]] = asyncio.Queue()
+    disconnected = threading.Event()
+
+    def notify(text: Optional[str]) -> None:
+        if disconnected.is_set():
+            return
+        try:
+            loop.call_soon_threadsafe(events.put_nowait, text)
+        except RuntimeError:
+            # The request loop may already be closed. The cache still belongs to the producer.
+            pass
+
+    def produce(producer: _OpeningJob) -> None:
+        if not producer.active():
+            producer.finish("", "Generation timeout")
+            return
+        result = _OpeningResult("", "Opening story generation failed")
+        try:
+            result = _produce_opening(req, budget, notify)
+        except AIResponseTruncatedError:
+            result = _OpeningResult("", "Opening story appears truncated")
+        except Exception as exc:
+            logger.warning("Opening story stream failed (%s)", type(exc).__name__)
+        finally:
+            producer.finish(result.story, result.error, used_fallback=result.used_fallback)
+
+    # Each connection gets its own terminal notification. Cancelling a waiter
+    # must never cancel the shared generation or strand a completed response.
+    job.result.add_done_callback(lambda _: notify(None))
+    thread = None
+    if owner and not job.active():
+        job.finish("", "Generation timeout")
+    elif owner:
+        try:
+            thread = threading.Thread(target=bind_current_context(produce, job), daemon=True)
+            thread.start()
+        except RuntimeError:
+            job.finish("", "Opening story generation failed")
+
+    shown = ""
+    try:
+        while True:
+            remaining = job.deadline - time.monotonic()
+            try:
+                item = await asyncio.wait_for(events.get(), timeout=min(remaining, OPENING_STORY_HEARTBEAT_INTERVAL))
+            except (asyncio.TimeoutError, TimeoutError):
+                if not job.result.done() and job.active() and (thread is None or thread.is_alive()):
+                    yield _opening_frame("status", {"phase": "writing"})
+                    await asyncio.sleep(0.1)
+                    continue
+                # A slow reader can wake after an on-time producer has committed.
+                # Use the already settled result if it won this race.
+                job.finish("", "Generation timeout")
+                break
+
+            if item is None:
+                break
+            # A fast worker may already have committed the same preview. A
+            # different producer's ticket must never extend this connection.
+            with _cache_lock:
+                entry = _opening_story_cache.get(key, {})
+                current = entry.get("job") is job or entry.get("ticket") is job.ticket
+            if current and job.active() and item and not contains_interface_instruction(shown + item):
+                shown += item
+                yield _opening_frame("story", item)
+    finally:
+        disconnected.set()
+
+    story, error = await asyncio.shield(asyncio.wrap_future(job.result))
+    if error or not story.startswith(shown):
+        yield _opening_frame("error", {"error": error or "Opening story preview changed"})
+        return
+    if story != shown:
+        yield _opening_frame("story", story[len(shown):])
+    complete: Dict[str, Any] = {"full_story": story}
+    if job.used_fallback:
+        complete["used_fallback"] = True
+    yield _opening_frame("complete", complete)
+
+
 @router.post("/opening-story")
 async def generate_opening_story(req: OpeningStoryRequest) -> StreamingResponse:
     """Generate opening story via SSE streaming."""
-    cache_key = _build_opening_story_cache_key(req)
+    key = _build_opening_story_cache_key(req)
     budget = resolve_scene_budget(NarrativeKind.OPENING, "expert", req.language)
-
-    # ★ 检查是否正在生成或已有缓存
     with _cache_lock:
-        cache_entry = _opening_story_cache.get(cache_key)
-        if cache_entry:
-            cache_age = time.time() - cache_entry.get("timestamp", 0)
-
-            # 如果正在生成中，但超过 60 秒，认为已失效（可能客户端断开了）
-            if cache_entry.get("generating"):
-                if cache_age < 60:
-                    logger.warning(
-                        f"[opening-story] Already generating for {cache_key}, rejecting duplicate request"
-                    )
-                    raise HTTPException(
-                        status_code=409, detail="Opening story generation in progress"
-                    )
-                else:
-                    logger.warning(
-                        f"[opening-story] Stale generating state for {cache_key}, resetting..."
-                    )
-                    # 继续执行，重新生成
-
-            # 如果有缓存结果且不超过 5 分钟，直接返回
-            if (
-                cache_entry.get("result") and cache_age < 300
-                and not length_correction(cache_entry["result"], budget)
-            ):
-                logger.info(f"[opening-story] Returning cached result for {cache_key}")
-                cached_text = cache_entry["result"]
-
-                async def cached_generator() -> AsyncIterator[str]:
-                    yield f"event: status\ndata: {json.dumps({'phase': 'cached'}, ensure_ascii=False)}\n\n"
-                    yield f"event: story\ndata: {json.dumps(cached_text, ensure_ascii=False)}\n\n"
-                    yield f"event: complete\ndata: {json.dumps({'full_story': cached_text}, ensure_ascii=False)}\n\n"
-
-                return StreamingResponse(
-                    cached_generator(),
-                    media_type="text/event-stream",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "Connection": "keep-alive",
-                        "X-Accel-Buffering": "no",
-                    },
-                )
-
-        # 标记为正在生成
-        _opening_story_cache[cache_key] = {
-            "generating": True,
-            "result": None,
-            "timestamp": time.time(),
-        }
-        _prune_opening_story_cache_locked(time.time())
-
-    creator = CharacterCreator(language=req.language)
-
-    async def stream_generator() -> AsyncIterator[str]:
-        loop = asyncio.get_running_loop()
-        q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-
-        full_text_holder = [""]
-        error_holder: list[Optional[str]] = [None]
-        timed_out = False
-        last_activity = [time.time()]
-        finish_reason_holder: list[Optional[str]] = [None]
-
-        def publish(event_type: str, data: Any) -> None:
-            """Publish only while the subscriber event loop is still available."""
-            if loop.is_closed():
-                return
-            try:
-                loop.call_soon_threadsafe(q.put_nowait, (event_type, data))
-            except RuntimeError:
-                # The client may disconnect or a timeout test may close the loop
-                # before the background provider thread exits.
-                return
-
-        def publish_story(text: Optional[str]) -> None:
-            if text:
-                full_text_holder[0] += text
-                last_activity[0] = time.time()
-                publish("story", text)
-
-        def run() -> None:
-            try:
-                stream_response = creator.generate_opening_story(
-                    character_settings=req.character_settings,
-                    player_name=req.player_name,
-                    life_vision=req.life_vision,
-                    stream_callback=publish_story,
-                )
-                if isinstance(stream_response, str):
-                    if length_correction(stream_response, budget):
-                        error_holder[0] = "Opening story exceeds length limit"
-                        return
-                    # Completion is authoritative. Preview chunks alone must never
-                    # enter the replay cache after a provider error or interruption.
-                    if not full_text_holder[0]:
-                        publish_story(stream_response)
-                    full_text_holder[0] = stream_response
-                    return
-
-                # Legacy iterators and local fallbacks have no validated preview.
-                legacy_parts = []
-                for chunk in stream_response:
-                    if hasattr(chunk, "choices") and len(chunk.choices) > 0:
-                        if getattr(chunk.choices[0], "finish_reason", None):
-                            finish_reason_holder[0] = chunk.choices[0].finish_reason
-                        legacy_parts.append(getattr(chunk.choices[0].delta, "content", None) or "")
-                    elif isinstance(chunk, str):
-                        # A local fallback is a single complete string, never a
-                        # suffix for an interrupted provider response.
-                        if full_text_holder[0] or legacy_parts:
-                            error_holder[0] = "Opening story appears truncated"
-                            return
-                        legacy_parts.append(chunk)
-                        finish_reason_holder[0] = "stop"
-                        break
-                legacy_story = "".join(legacy_parts)
-                if length_correction(legacy_story, budget):
-                    error_holder[0] = "Opening story exceeds length limit"
-                elif legacy_story and finish_reason_holder[0] != "stop":
-                    error_holder[0] = "Opening story appears truncated"
-                else:
-                    publish_story(legacy_story)
-            except AIResponseTruncatedError:
-                error_holder[0] = "Opening story appears truncated"
-            except Exception as exc:
-                logger.warning("Opening story stream failed (%s)", type(exc).__name__)
-                error_holder[0] = "Opening story generation failed"
-            finally:
-                publish("__done__", None)
-
-        # Immediate status so client knows connection is alive
-        yield f"event: status\ndata: {json.dumps({'phase': 'preparing'}, ensure_ascii=False)}\n\n"
-
-        thread = threading.Thread(target=bind_current_context(run), daemon=True)
-        thread.start()
-
-        next_heartbeat = time.time() + OPENING_STORY_HEARTBEAT_INTERVAL
-
-        while True:
-            try:
-                wait_time = max(0.1, next_heartbeat - time.time())
-                event_type, data = await asyncio.wait_for(q.get(), timeout=wait_time)
-            except (asyncio.TimeoutError, TimeoutError):
-                now = time.time()
-                if thread.is_alive() and now - last_activity[0] < OPENING_STORY_HARD_TIMEOUT:
-                    next_heartbeat = now + OPENING_STORY_HEARTBEAT_INTERVAL
-                    yield f"event: status\ndata: {json.dumps({'phase': 'writing'}, ensure_ascii=False)}\n\n"
-                    await asyncio.sleep(0.1)
-                    continue
-                timed_out = True
-                break
-
-            if event_type == "__done__":
-                break
-            yield f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-            next_heartbeat = time.time() + OPENING_STORY_HEARTBEAT_INTERVAL
-
-        # ★ 线程通常已完成，最多等0.1秒（原为5秒，导致不必要的延迟）
-        thread.join(timeout=0.1)
-
-        # Finalize the cache before yielding. A client can disconnect as soon
-        # as it sees an error, so no event may suspend while holding the lock.
-        story = full_text_holder[0]
-        error = "Generation timeout" if timed_out else error_holder[0]
-        if not error and _opening_story_appears_truncated(
-            story, finish_reason_holder[0], req.language
-        ):
-            error = "Opening story appears truncated"
-        if not error and not story.strip():
-            error = "Opening story stream completed without story text"
-        with _cache_lock:
-            _opening_story_cache[cache_key] = {
-                "generating": False,
-                "result": None if error else story,
-                "timestamp": time.time(),
-            }
-            _prune_opening_story_cache_locked(time.time())
-
-        if error:
-            yield f"event: error\ndata: {json.dumps({'error': error}, ensure_ascii=False)}\n\n"
-            return
-
-        # Send complete event with full text
-        yield f"event: complete\ndata: {json.dumps({'full_story': story}, ensure_ascii=False)}\n\n"
-
+        entry = _opening_story_cache.get(key, {})
+        # A legacy marker has no producer to subscribe to.
+        if entry.get("generating") and not entry.get("job") and time.time() - entry.get("timestamp", 0) < 60:
+            raise HTTPException(status_code=409, detail="Opening story generation in progress")
     return StreamingResponse(
-        stream_generator(),
+        _opening_frames(req, key, budget),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
