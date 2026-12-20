@@ -12,7 +12,6 @@ from src.api.session_store import GameLoopSession
 pytestmark = [pytest.mark.unit]
 
 
-
 class _ChoiceLoop:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
@@ -20,7 +19,8 @@ class _ChoiceLoop:
     def get_state(self):
         return None
 
-    def make_round_choice(self, option_index, stream_callback, status_callback):
+    def make_round_choice(self, option_index, stream_callback, status_callback, *, event_id=None, revision=None):
+        assert (event_id, revision) == (None, None)
         if self.fail:
             raise ValueError("invalid option payload")
         status_callback("writing")
