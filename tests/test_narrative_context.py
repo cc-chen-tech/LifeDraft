@@ -175,3 +175,99 @@ def test_prior_game_does_not_make_every_later_action_a_turn(context):
     assert not hits(context + " She walked out to the shed. The lock clicked on the second turn.")
     assert not hits(context + " He tried the lock. The door gave on the second turn.")
     assert not hits(context + " She climbed the stairs. The fifth turn opened onto a landing.")
+
+
+@pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
+@pytest.mark.parametrize("speaker", ["", "she asked. ", "Mara said, following his gesture. "])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The wheel beside the door.",
+        "The key in the lock.",
+        "The iron crank on your left, by the wall.",
+        "The wheel. It is stiff from years in the rain, so use both hands and push gently until you feel it loosen.",
+        "The lever under the old carpenter's bench. It's behind the broken lamp.",
+        "The wheel beside the door. " + "There is no hurry. " * 26 + "Use both hands.",
+    ],
+)
+def test_the_complete_physical_reply_supplies_location_and_balanced_quotes(marks, speaker, reply):
+    exchange = f"{marks[0]}Turn what?{marks[1]} {speaker}{marks[0]}{reply}{marks[1]}"
+    assert not hits(exchange)
+    assert quick_validate_story(exchange, language="en").passed
+    assert len(hits(exchange + " End the turn.")) == 1
+    assert hits("Click " + exchange)
+
+
+@pytest.mark.parametrize("marks", ['""', "“”", "''", "‘’"])
+@pytest.mark.parametrize(
+    "ending",
+    [
+        "Roll the dice.",
+        "Move a pawn.",
+        "The next button is on the left.",
+        "Pick a bonus.",
+        "Spend two action points.",
+        "Then draw a card.",
+        "Check the menu.",
+        "Select the icon.",
+        "Your turn is over.",
+    ],
+)
+def test_closing_quote_must_not_hide_gameplay_beyond_the_clue_window(marks, ending):
+    lead = f"{marks[0]}Turn what?{marks[1]} she asked. {marks[0]}The wheel beside the door. "
+    exchange = lead + "It is stiff from the rain. " * 7 + ending + marks[1]
+    assert any("'Turn'" in item for item in hits(exchange))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '“The wheel in the alley."',
+        "“The wheel beside the door.",
+        "“The wheel in the shed. “Which one?”",
+        "“The wheel beside the door.\n“Anything else?”",
+        "“The wheelhouse on the pier.”",
+        "“The next card beside the wheel.”",
+        "“The wheel of bonus points.”",
+        "“The key in the lock. Click the button.”",
+    ],
+)
+def test_quoted_answer_cannot_cross_a_speaker_change_or_label(answer):
+    assert hits("“Turn what?” she asked. " + answer)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Turn it twice to the left.",
+        "Give it a quarter turn.",
+        "Make it turn freely again.",
+        "It turns the brass gear.",
+        "The one that points north.",
+        "The pin on its right moves with the wind.",
+        "It won't move until the sun hits the window.",
+    ],
+)
+def test_another_physical_action_in_the_answer_is_not_a_game_instruction(detail):
+    speech = f'"Turn what?" she asked. "The wheel by the door. {detail}"'
+    assert not hits(speech)
+    assert len(hits(speech + " End your turn.")) == 1
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Click Start.",
+        "Select Continue.",
+        "Tap Load.",
+        "Click Save.",
+        "End your turn.",
+        "It costs two turns.",
+        "Press Next to continue.",
+        "Then take the next turn and draw a card.",
+        "It awards three points.",
+    ],
+)
+def test_a_command_in_the_reply_does_not_qualify_the_question(detail):
+    text = f'"Turn what?" she asked. "The wheel beside the door. {detail}"'
+    assert any("'Turn'" in item for item in hits(text))

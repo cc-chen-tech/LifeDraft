@@ -372,9 +372,9 @@ _HANDOFF_BRIDGE = (
 # A question can be followed by its attribution before the answer.
 # Do not search past arbitrary narration for a mention of a mechanism.
 _ROTATION_ANSWER = re.compile(
-    rf"""^[ \t]+what\?(?P<close>["”’'])\s+(?:{_SPEECH_TAG}"""
+    rf"""[ \t]+what\?(?P<close>["”’'])\s+(?:{_SPEECH_TAG}"""
     rf"(?:,[ \t]+(?:following[ \t]+{_POSSESSIVE}[ \t]+gesture|pointing[ \t]+at[ \t]+the[ \t]+door))?\.\s+)?"
-    rf"""(?P<open>["“‘']){_MECHANISM}[.,!?]""", re.I,
+    rf"""(?P<open>["“‘']){_MECHANISM}\b""", re.I,
 )
 _HANDOFF_REASON = re.compile(
     rf"^(?:[ \t]*,[ \t]+|{_HANDOFF_BRIDGE})(?:since|because)[ \t]+"
@@ -754,6 +754,15 @@ _PLAY_OR_DISPLAY = re.compile(
 # reward or a count. Strip the relative verb only, not the whole reason.
 _RELATIVE_ROTATION = re.compile(
     r"\b(?:that|which)[ \t]+(?:(?:can|could|will|still|actually)[ \t]+){0,2}turns?\b", re.I,
+)
+# A second turn in an answer can itself be literal ("Give it a
+# quarter turn"). Check for a game instruction, not another bare verb.
+_REPLY_GAME = re.compile(
+    rf"\b(?:{_INTERFACE_NAME}|{_CONTROL_NOUN}|games?|bonuses|bonus|scores?|dice|tokens?|cards?|rewards?"
+    rf"|(?:{_CARDINAL}|\d+)[ \t]+(?:points?|rounds?|turns?)"
+    rf"|(?:your|this|next|extra|last|final|the)[ \t]+turn"
+    rf"|(?:{_UI_VERB}|{_NARRATED_OPERATION})[ \t]+(?:on[ \t]+)?(?:the[ \t]+)?"
+    r"""["'“‘]?(?:start|continue|next|back|save|load|restart|play|end|quit|pause|resume))\b""", re.I,
 )
 _LEVEL_INTERFACE = re.compile(
     rf"\b(?:{_CONTROL_NOUN}|{_INTERFACE_NAME}|game|difficulty|selector|settings|score|ranking|rewards?|"
@@ -1465,6 +1474,24 @@ def _recent_instrument(text: str, start: int, after: str) -> bool:
     return True
 
 
+def _physical_reply(text: str, start: int, end: int) -> bool:
+    """Read the answer from the original text, not the short word-sense window."""
+    question = text[start - 1:start]
+    answer = _ROTATION_ANSWER.match(text, end)
+    if not answer or question != answer["open"] or _DIALOGUE_QUOTES[question] != answer["close"]:
+        return False
+    quote = _CLOSED_QUOTE.match(text, answer.start("open"))
+    if not quote or quote.end() <= answer.end():
+        return False
+    # The mechanism may be qualified ("the wheel beside the door").
+    # Do not accept a second speaker's closing quote or overlook a game
+    # instruction later in this same answer.
+    reply = text[answer.end():quote.end() - 1]
+    if question in ("“", "‘") and question in reply:
+        return False
+    return not any(p.search(reply) for p in (_GAME_ACTION, _TABLETOP_ACTION, _REPLY_GAME))
+
+
 def _physical_context(before: str, after: str, *, follows_move: bool = False) -> bool:
     """Exclude explicit controls or a move governing an otherwise physical phrase."""
     left, right = _sentence_sides(before, after)
@@ -1689,13 +1716,8 @@ def is_ordinary_english_use(text: str, occurrence: re.Match[str]) -> bool:
         # a following clause ("with a quarter-turn it left its socket").
         if fraction := _FRACTION.search(before):
             return not command_at(fraction.start())
-        if (answer := _ROTATION_ANSWER.match(after)) and _INSTRUCTION_START.search(before):
-            reply, close, _ = after[answer.end() - 1:].partition(answer["close"])
-            return bool(
-                close and before.endswith(answer["open"])
-                and _DIALOGUE_QUOTES[answer["open"]] == answer["close"]
-                and not any(p.search(reply) for p in (_GAME_ACTION, _TABLETOP_ACTION, _PLAY_OR_DISPLAY))
-            )
+        if _INSTRUCTION_START.search(before) and _physical_reply(text, start, end):
+            return True
         if not cost and not _game_action_in_sentence(before, after):
             movement = _MECHANICAL_TWIST.search(before) or _LOCK_OPENED.search(before)
             if movement:
