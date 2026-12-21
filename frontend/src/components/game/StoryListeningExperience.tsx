@@ -937,14 +937,14 @@ function StoryListeningSession({
     }
   });
 
-  useEffect(() => {
+  // A cached source can emit canplay before passive effects. That request
+  // and the subsequent autoplay must share one playback generation.
+  useLayoutEffect(() => {
     const audio = audioRef.current;
-    const source = activeAudioSource;
-    if (!audio || !source) return;
+    if (!audio || !activeAudioSource) return;
     requestedParagraphRef.current = null;
     clearRecoveryWatchdog();
     playbackGenerationRef.current += 1;
-    activateBufferedAudio(audio, source);
     return () => {
       clearRecoveryWatchdog();
       playbackGenerationRef.current += 1;
@@ -954,6 +954,11 @@ function StoryListeningSession({
       if (metadataSeekRef.current?.audio === audio) metadataSeekRef.current = null;
       audio.pause();
     };
+  }, [activeAudioSource]);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (audio && activeAudioSource) activateBufferedAudio(audio, activeAudioSource);
   }, [activeAudioSource]);
 
   useEffect(() => {

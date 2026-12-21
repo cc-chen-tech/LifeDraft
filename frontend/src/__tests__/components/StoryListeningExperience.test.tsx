@@ -1,3 +1,4 @@
+import { Profiler } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 import {
@@ -2149,6 +2150,32 @@ describe("StoryListeningExperience", () => {
     fireEvent.canPlay(audio);
 
     expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a canplay arriving at commit in the same playback generation", async () => {
+    // The parent profiler sees the committed audio after layout but before passive effects.
+    let source: HTMLAudioElement | null = null;
+    const notifyWhenMounted = () => {
+      if (source) return;
+      source = document.querySelector("audio");
+      source?.dispatchEvent(new Event("canplay"));
+    };
+    await act(async () => {
+      render(
+        <Profiler id="listener" onRender={notifyWhenMounted}>
+          <StoryListeningExperience
+            context={context}
+            storyText={context.text}
+            options={[]}
+            onSelectChoice={() => {}}
+          />
+        </Profiler>,
+      );
+    });
+
+    expect(source).not.toBeNull();
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(pause.mock.instances).not.toContain(source);
   });
 
   it("does not replay after a fulfilled request when the current media is already unpaused", async () => {
