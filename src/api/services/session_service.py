@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import HTTPException
 
+from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import SessionLocal  # ★ 添加 SessionLocal 导入
 from src.database.singletons import get_game_db
@@ -24,6 +25,12 @@ from src.observability.request_context import bind_current_context
 from src.utils.language import detect_language_from_state
 
 logger = logging.getLogger(__name__)
+
+
+def require_confirmed_session(session: Optional[GameLoopSession]) -> None:
+    """A settings change may target a dormant game, never a temporary preview."""
+    if getattr(session, "preview", None) is not None:
+        raise HTTPException(status_code=409, detail="save_point_confirmation_required")
 
 
 class SessionService:
@@ -65,6 +72,7 @@ class SessionService:
             HTTPException: 404 如果游戏不存在
         """
         session = session_store.get(game_id, user_id)
+        require_confirmed_session(session)
         if session is not None:
             return session
 
@@ -103,10 +111,9 @@ class SessionService:
 
             # Create GameLoop and load state
             game_loop = GameLoop(language=language)
-            game_loop._daily_postprocess_persist_callback = lambda: get_game_db().save_game_progress(
-                game_id, game_loop.get_state()
-            )
+            bind_daily_worker(game_loop, game_id)
             game_loop.load_game(state_data)
+            recover_interrupted_generation(game_loop, game_id)
 
             # Store in session
             session = session_store.put(game_id, game_loop, user_id=user_id, language=language)

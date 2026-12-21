@@ -703,3 +703,39 @@ def test_short_selection_that_fits_on_first_draft_has_one_prose_request(client, 
         assert len(calls) == 2
         assert "最多22字" in calls[0][0]["messages"][-1]["content"]
         assert len(snapshots(loop.game_id)) == 2
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("route", ["rewrite", "rewrite-stream"])
+def test_confirmed_rewind_never_replays_an_edit_from_the_original_branch(client, daily, route, monkeypatch):
+    from src.database.models import GameState
+
+    monkeypatch.setenv("ENABLE_SAVE_POINT_CONFIRMATION", "1")
+
+    with editing(UPDATED, OPTIONS_REPLY, daily=daily) as (loop, calls, headers):
+        game_id = loop.game_id
+        url = f"/api/games/{game_id}"
+        assert client.post(url + "/rewrite", json=EDIT, headers=headers).status_code == 200
+        with SessionLocal() as db:
+            result = (
+                db.query(GameState)
+                .filter_by(game_id=game_id)
+                .order_by(GameState.state_id.desc())
+                .first()
+            )
+            assert result.state_json["last_story_rewrite"]
+            point = result.state_id
+        preview = client.get(f"/api/games/load-save-point/{point}", headers=headers)
+        assert preview.status_code == 200
+        confirmation = client.post(
+            url + "/confirm-save-point", headers={**headers, "If-Match": preview.headers["etag"]}
+        )
+        assert confirmation.status_code == 200
+        before = snapshots(game_id)
+        response = client.post(url + "/" + route, json=EDIT, headers=headers)
+        if route == "rewrite-stream" and response.status_code == 200:
+            assert [kind for kind, _ in sse(response)] == ["status", "error"]
+        else:
+            assert response.status_code == 409
+        assert len(calls) == 2 and snapshots(game_id) == before
+        assert not before[-1].get("last_story_rewrite")

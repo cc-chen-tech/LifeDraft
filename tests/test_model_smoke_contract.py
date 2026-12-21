@@ -525,3 +525,43 @@ def test_projection_smoke_rejects_incomplete_provider_calls_without_transport_re
     )
     assert requests == ["/v1/chat/completions"]
     assert checks[0]["outcome"] == "failed"
+
+
+@pytest.mark.parametrize("real_smoke", [False, True], ids=["browser", "release"])
+def test_browser_and_model_smoke_resolve_separate_text_credentials(real_smoke):
+    """Evaluate the runner's assignments in a fresh process with inherited SDK credentials."""
+    import os
+    import re
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "test.sh").read_text(encoding="utf-8")
+    section = "run_model_smoke_impl" if real_smoke else "run_e2e_browser_impl"
+    runner = script.split(f"{section}() {{", 1)[1].split("\n}", 1)[0]
+    launch = re.search(r"((?:^ +\w+=.*\\\n)+) +python run_api\.py ", runner, re.MULTILINE)
+    assert launch
+    # Configuration is imported after the shell applies assignments, just like run_api.py.
+    probe = """
+import os
+from config.settings import settings
+from src.ai.image_config import get_scene_analyzer_config
+
+release = os.environ["E2E_DETERMINISTIC_STORY"] == "0"
+assert release == (os.environ["EXPECT_REAL"] == "1")
+assert settings.OPENAI_API_KEY == ("inherited-text" if release else "")
+assert get_scene_analyzer_config()[0] == ("inherited-analyzer" if release else "")
+assert settings.get_image_api_key() == "inherited-image"
+"""
+    subprocess.run(
+        ["bash", "-c", launch[1] + ' "$1" -c "$2"', "runner", sys.executable, probe],
+        cwd=root,
+        env={
+            **os.environ,
+            "EXPECT_REAL": "1" if real_smoke else "0",
+            "OPENAI_API_KEY": "inherited-text",
+            "SCENE_ANALYZER_API_KEY": "inherited-analyzer",
+            "IMAGE_API_KEY": "inherited-image",
+        },
+        check=True,
+    )

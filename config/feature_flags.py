@@ -33,6 +33,7 @@ class FeatureFlags(TypedDict, total=False):
     soft_narrative_lengths: bool
     unified_narrative_budgets: bool
     structured_story_memory: bool
+    save_point_confirmation: bool
     daily_timeline_v2: bool
     daily_recommended_prefetch: bool
     daily_recommended_tts_prefetch: bool
@@ -56,6 +57,7 @@ _ENV_VAR_MAP: Dict[str, str] = {
     "soft_narrative_lengths": "ENABLE_SOFT_NARRATIVE_LENGTHS",
     "unified_narrative_budgets": "ENABLE_UNIFIED_NARRATIVE_BUDGETS",
     "structured_story_memory": "ENABLE_STRUCTURED_STORY_MEMORY",
+    "save_point_confirmation": "ENABLE_SAVE_POINT_CONFIRMATION",
     "daily_timeline_v2": "ENABLE_DAILY_TIMELINE_V2",
     "daily_recommended_prefetch": "ENABLE_DAILY_RECOMMENDED_PREFETCH",
     "daily_recommended_tts_prefetch": "ENABLE_DAILY_RECOMMENDED_TTS_PREFETCH",
@@ -78,6 +80,7 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "soft_narrative_lengths": False,
     "unified_narrative_budgets": False,
     "structured_story_memory": False,
+    "save_point_confirmation": False,
     "daily_timeline_v2": False,
     "daily_recommended_prefetch": False,
     "daily_recommended_tts_prefetch": False,

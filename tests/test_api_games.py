@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.api
 
 from src.api.main import app
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 
 
 @pytest.fixture
@@ -411,38 +412,39 @@ class TestLoadGame:
         assert response.status_code == 404
         assert "not found" in response.json()["detail"].lower()
 
-    def test_load_save_point_installs_daily_postprocess_persistence_callback(
-        self, client, mock_db, mock_session_store, mock_auth, auth_headers
-    ):
-        """Restored daily saves must persist background collection enrichment."""
-        mock_db.load_save_point.return_value = {
-            "_game_id": 1,
-            "player_name": "Test",
-            "timeline_version": 2,
-            "day_history": [],
-            "round_history": [],
-            "decision_history": [],
-            "yearly_summaries": [],
-        }
-        mock_db.save_game_progress.return_value = True
+    @pytest.mark.usefixtures("isolated_story_settings")
+    def test_load_save_point_installs_daily_postprocess_persistence_callback(self, client):
+        from src.api.deps import create_token
+        from src.api.session_store import session_store
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import saved_story
 
-        with patch("src.api.routers.games.GameLoop") as MockLoop:
-            mock_game_loop = MagicMock()
-            mock_state = MagicMock()
-            mock_state.to_dict.return_value = {"player_name": "Test"}
-            mock_game_loop.get_state.return_value = mock_state
-            mock_game_loop.get_progress.return_value = {}
-            mock_game_loop.get_round_info.return_value = {}
-            mock_game_loop.current_event = None
-            MockLoop.return_value = mock_game_loop
-
-            response = client.get("/api/games/load-save-point/1", headers=auth_headers)
-
-        assert response.status_code == 200
-        persist = mock_game_loop._daily_postprocess_persist_callback
-        assert callable(persist)
-        assert persist() is True
-        mock_db.save_game_progress.assert_called_once_with(1, mock_state)
+        with saved_story() as (game_id, user_id, loop, calls):
+            db = get_game_db()
+            save_id = db.create_save_point(game_id, user_id, loop.player_state, "重读")
+            assert save_id
+            response = client.get(
+                f"/api/games/load-save-point/{save_id}",
+                headers={"Authorization": f"Bearer {create_token(user_id)}"},
+            )
+            assert response.status_code == 200
+            restored = session_store.get(game_id, user_id).game_loop
+            try:
+                assert restored is not loop and not restored._daily_postprocess_persist_callback
+                saved = client.post(
+                    f"/api/games/{game_id}/confirm-save-point",
+                    headers={
+                        "Authorization": f"Bearer {create_token(user_id)}",
+                        "If-Match": response.headers["etag"],
+                    },
+                )
+                assert saved.status_code == 200
+                assert saved.json()["success"] and restored._persist_daily_postprocess_state()
+                latest = db.load_saved_game(game_id, user_id)
+                assert latest["current_event_data"] == loop.current_event.model_dump()
+                assert not calls
+            finally:
+                restored.shutdown()
 
     def test_load_game_no_auth(self, client):
         """Test loading game without authentication."""

@@ -17,6 +17,7 @@ from config.settings import settings
 from src.ai.narrative.style_manifest import get_style
 from src.api.deps import get_current_user_optional, get_db, require_session as _require_session  # noqa: N813
 from src.api.schemas import GameStateResponse, GenerateSummaryRequest
+from src.api.services.save_point_preview import resume_committed_session
 from src.api.session_store import session_store
 from src.game.endings import EndingEvaluator
 from src.services.life_summary_grounding import (
@@ -47,6 +48,7 @@ async def get_game_state(
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Get current game state, progress, and round info."""
+    await resume_committed_session(session_store.get(game_id, user_id))
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
 

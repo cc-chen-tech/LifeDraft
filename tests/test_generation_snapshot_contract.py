@@ -1,91 +1,27 @@
 """Generation, replay and refusal through bound sessions and a real snapshot database."""
 
 import json
-from contextlib import contextmanager
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import event
 
-from src.api.deps import create_token
-from src.api.main import app
 from src.api.routers.gameplay.sse_helpers import _set_generation_resume_view, stream_regenerate
 from src.api.session_store import session_store
-from src.database.models import Base, GameState, SessionLocal
+from src.database.models import SessionLocal
 from src.database.singletons import get_game_db
 from tests.story_commit_fixture import (
     GENERATION,
     ORIGINAL,
     PROSE,
-    REWRITE,
     OPTIONS_REPLY,
     saved_story,
 )
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+from tests.story_snapshot_fixture import db_engine  # noqa: F401
+from tests.story_snapshot_fixture import before_provider_reply, client, install_newer, snapshots
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("isolated_story_settings")]
-
-
-@pytest.fixture
-def db_engine(tmp_path):
-    engine = create_engine(f"sqlite:///{tmp_path / 'parallel-writes.sqlite'}")
-    Base.metadata.create_all(engine)
-    try:
-        yield engine
-    finally:
-        engine.dispose()
-
-
-def snapshots(game_id):
-    with SessionLocal() as db:
-        return list(
-            db.scalars(
-                select(GameState.state_json)
-                .where(GameState.game_id == game_id)
-                .order_by(GameState.state_id)
-            )
-        )
-
-
-def client(user_id):
-    return httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-        headers={"Authorization": f"Bearer {create_token(user_id)}"},
-    )
-
-
-def install_newer(game_id, loop, *, text=REWRITE):
-    other = loop.player_state.model_copy(deep=True)
-    other.current_event_data = {
-        "event_id": "tower",
-        "revision": 8,
-        "event_description": text,
-        "story_date": (other.timeline or {}).get("current_date", ""),
-        "options": [{"text": "看图", "effects": {}}, {"text": "走下城楼", "effects": {}}],
-    }
-    other.resume_view = None
-    other.established_facts.append({"fact": "另一会话已经核验道路。"})
-    assert get_game_db().save_game_progress(game_id, other)
-    return other.current_event_data
-
-
-@contextmanager
-def before_provider_reply(loop, callback):
-    # Public HTTPX response hooks run after transport dispatch, before SDK parsing.
-    http = loop.ai_generator.ai_client.client._client
-    replies = []
-
-    def on_response(response):
-        replies.append(response.status_code)
-        if len(replies) == 1:
-            callback()
-
-    http.event_hooks["response"].append(on_response)
-    try:
-        yield replies
-    finally:
-        http.event_hooks["response"].remove(on_response)
 
 
 @pytest.mark.parametrize("daily", [True, False])

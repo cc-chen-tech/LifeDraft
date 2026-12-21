@@ -86,7 +86,7 @@ function handle401Redirect() {
 export function shouldRetryApiResponse(status: number, url: string, attemptIndex: number): boolean {
   if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
-  if (isChoiceMutation(url)) return false;
+  if (isChoiceMutation(url) || isSnapshotWrite(url)) return false;
   if (isImageGenerationMutation(url)) return false;
   if (status === 502 || status === 504) return true;
   // P-修复：只重试可重试的 5xx（500/502/503/504），501 等无意义重试。
@@ -98,9 +98,14 @@ export function shouldRetryApiResponse(status: number, url: string, attemptIndex
 export function shouldRetryApiError(url: string, attemptIndex: number, retries: number): boolean {
   if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
-  if (isChoiceMutation(url)) return false;
+  if (isChoiceMutation(url) || isSnapshotWrite(url)) return false;
   if (isImageGenerationMutation(url)) return false;
   return attemptIndex < retries - 1;
+}
+
+// A response can be lost after the snapshot has already become the new head.
+function isSnapshotWrite(url: string): boolean {
+  return /^\/games\/\d+\/(?:save(?:-point)?|confirm-save-point)\/?(?:\?|$)/.test(url);
 }
 
 function isChoiceMutation(url: string): boolean {

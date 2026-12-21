@@ -34,6 +34,7 @@ GENERATION = ((PROSE, "stop"), ('{"issues":[],"should_retry":false}', "stop"), O
 
 @pytest.fixture
 def isolated_story_settings(monkeypatch, db_engine):
+    monkeypatch.setenv("ENABLE_SAVE_POINT_CONFIRMATION", "1")
     # Production uses the same session factory across the API and worker threads.
     monkeypatch.setitem(SessionLocal.kw, "bind", db_engine)
     monkeypatch.setenv("ENABLE_DAILY_RECOMMENDED_PREFETCH", "false")

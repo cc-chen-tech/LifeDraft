@@ -4,10 +4,13 @@ import hashlib
 import logging
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from src.api.services.event_generation_operation import EventGenerationCoordinator
 from src.game.game_loop import GameLoop
+
+if TYPE_CHECKING:
+    from src.api.services.save_point_preview import SavePointPreview
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,7 @@ class GameLoopSession:
         "language",
         "event_generation",
         "retired",
+        "preview",
         "sse_cache",
         "_sse_event_id",
         # ★ Options cache for fast resume
@@ -52,6 +56,7 @@ class GameLoopSession:
         self.language = language
         self.event_generation = EventGenerationCoordinator()
         self.retired = False
+        self.preview: Optional["SavePointPreview"] = None
         # SSE reconnection support: cache story chunks with event IDs
         self.sse_cache: list[str] = []
         self._sse_event_id: int = 0
@@ -218,6 +223,8 @@ class SessionStore:
         game_loop: GameLoop,
         user_id: Optional[int] = None,
         language: str = "zh",
+        *,
+        preview: Optional["SavePointPreview"] = None,
     ) -> GameLoopSession:
         """Create or update a session.
 
@@ -233,7 +240,12 @@ class SessionStore:
 
         with self._lock:
             existing_session = self._sessions.get(key)
-            if existing_session is not None and not existing_session.is_expired:
+            if (
+                existing_session is not None
+                and not existing_session.is_expired
+                and existing_session.preview is None
+                and preview is None
+            ):
                 # ★ Preserve cache: Update game_loop reference but keep cached options
                 if existing_session.game_loop is not game_loop:
                     existing_session.event_generation = EventGenerationCoordinator()
@@ -253,6 +265,7 @@ class SessionStore:
                 user_id=user_id,
                 language=language,
             )
+            session.preview = preview
             self._sessions[key] = session
             logger.info(f"Session created: {key}")
             return session
@@ -298,7 +311,7 @@ class SessionStore:
             return [
                 session
                 for session in self._sessions.values()
-                if session.game_id == game_id and not session.is_expired
+                if session.game_id == game_id and session.preview is None and not session.is_expired
             ]
 
     @property

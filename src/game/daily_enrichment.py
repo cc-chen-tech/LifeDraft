@@ -20,6 +20,37 @@ def settled_record_identity(record: dict[str, Any]) -> tuple[Any, ...]:
     ))
 
 
+def summary_window(
+    state: PlayerState, start: int, end: int, yearly: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    days = sorted(
+        (
+            row for row in state.day_history
+            if isinstance(row, dict) and type(row.get("day_index")) is int
+            and start <= row["day_index"] <= end
+        ),
+        key=lambda row: row["day_index"],
+    )
+    periods = [
+        row for row in state.four_week_summaries
+        if isinstance(row, dict) and type(row.get("start_day")) is int
+        and type(row.get("end_day")) is int
+        and start <= row["start_day"] <= row["end_day"] <= end and row.get("summary")
+    ] if yearly else []
+    return days, periods
+
+
+def summary_source(
+    days: list[dict[str, Any]], periods: list[dict[str, Any]], yearly: bool,
+) -> tuple[Any, ...]:
+    """Only settled branches and the summary inputs in this window are relevant."""
+    return (
+        [settled_record_identity(row) for row in days],
+        [row.get("summary") for row in days] if yearly else [],
+        [(row["start_day"], row["end_day"], row["summary"]) for row in periods],
+    )
+
+
 # The aggregate state has no per-entry event IDs. Use recorded patches to
 # protect changes made after a delayed day, including removals and resolutions.
 def _supersedes(category: str, old: dict[str, Any], newer: dict[str, Any]) -> bool:

@@ -48,7 +48,7 @@ def _matches_event(loop: GameLoop) -> bool:
 
 
 def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
-    if is_daily_timeline(state) != is_daily_timeline(other):
+    if state.save_branch != other.save_branch or is_daily_timeline(state) != is_daily_timeline(other):
         return False
     if is_daily_timeline(state):
         # Settlement adds derived fields (e.g. game_over) which are discarded

@@ -1,13 +1,13 @@
 """Provider-free contracts for choice SSE streaming state transitions."""
 
 import json
-from types import SimpleNamespace
 from typing import Optional, Tuple
 
 import pytest
 
 from src.api.routers.gameplay.sse_helpers import stream_choice
-from src.api.session_store import GameLoopSession
+from src.api.session_store import GameLoopSession, session_store
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 
 pytestmark = [pytest.mark.unit]
 
@@ -30,21 +30,6 @@ class _ChoiceLoop:
     def make_custom_choice(self, custom_text, stream_callback, status_callback):
         del custom_text
         return self.make_round_choice(0, stream_callback, status_callback)
-
-
-class _DailyChoiceLoop:
-    def __init__(self) -> None:
-        self.player_state = SimpleNamespace(timeline={"version": 2})
-
-    def get_state(self):
-        return {"timeline": {"version": 2, "day_index": 1}}
-
-    def make_round_choice(self, **kwargs):
-        assert callable(kwargs["persist_callback"])
-        assert callable(self._daily_postprocess_persist_callback)
-        assert kwargs["persist_callback"]({"settled": True}) is True
-        self._daily_postprocess_persist_callback()
-        return {"summary": "daily choice committed"}
 
 
 def _event_type_and_payload(frame: str) -> Tuple[str, Optional[int], object]:
@@ -115,37 +100,24 @@ async def test_choice_stream_data_error_emits_error_and_clears_cache() -> None:
 
 
 @pytest.mark.asyncio
-async def test_daily_choice_stream_installs_postprocess_persistence(monkeypatch) -> None:
-    saved = []
+@pytest.mark.usefixtures("isolated_story_settings")
+async def test_daily_choice_stream_installs_postprocess_persistence() -> None:
+    from src.database.singletons import get_game_db
+    from src.services.entity_recognition_service import clear_entity_recognition_cache
+    from tests.story_commit_fixture import saved_story
+    from tests.test_daily_prefetch_commit import ENRICHMENT
 
-    class _DB:
-        def save_game_progress(self, game_id, state):
-            saved.append((game_id, state))
-            return True
-
-    monkeypatch.setattr(
-        "src.api.routers.gameplay.sse_helpers.get_db",
-        lambda: _DB(),
-    )
-    game_id = 783_004
-    loop = _DailyChoiceLoop()
-    frames = [
-        frame
-        async for frame in stream_choice(
-            loop,
-            0,
-            game_id,
-            event_id="daily-event",
-            revision=1,
-        )
-    ]
-
-    assert _event_type_and_payload(frames[-1]) == (
-        "complete",
-        None,
-        {"summary": "daily choice committed"},
-    )
-    assert saved == [
-        (game_id, {"settled": True}),
-        (game_id, {"timeline": {"version": 2, "day_index": 1}}),
-    ]
+    clear_entity_recognition_cache()
+    with saved_story(*([ENRICHMENT] * 3)) as (game_id, user_id, loop, calls):
+        frames = [
+            frame async for frame in stream_choice(
+                loop, 0, game_id, session_store.get(game_id, user_id),
+                event_id="tower", revision=1,
+            )
+        ]
+        loop._daily_postprocessor.shutdown(wait=True)
+        assert _event_type_and_payload(frames[-1])[0] == "complete"
+        latest = get_game_db().load_saved_game(game_id, user_id)
+        assert latest["day_history"][0]["postprocessing_status"] == "complete"
+        assert latest["day_history"][0]["event_id"] == "tower"
+        assert len(calls) == 3

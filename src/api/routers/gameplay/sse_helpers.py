@@ -11,7 +11,6 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import partial
 from threading import RLock
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
@@ -694,6 +693,10 @@ def _persist_choice_state(game_loop, game_id: int) -> bool:
         db = get_db()
         state = game_loop.get_state()
         if state:
+            if is_daily_timeline(state):
+                from src.api.services.daily_worker_save import save_daily_enrichment
+
+                return save_daily_enrichment(game_loop, game_id)
             persisted = bool(db.save_game_progress(game_id, state))
             logger.info(f"Auto-saved game state after choice: game_id={game_id}")
             return persisted
@@ -1027,7 +1030,9 @@ async def _stream_saved_operation(
         await asyncio.sleep(0.1)
 
 
-def _daily_choice_snapshot(game_loop: Any, game_id: int, event: Any) -> tuple[int, Any]:
+def _daily_choice_snapshot(
+    game_loop: Any, game_id: int, event: Any, event_id: Optional[str],
+) -> tuple[int, Any]:
     from src.database.models import GameState, SessionLocal
     from src.game.round.daily_choice_processor import matches_daily_source
     from src.game.state import PlayerState
@@ -1042,54 +1047,66 @@ def _daily_choice_snapshot(game_loop: Any, game_id: int, event: Any) -> tuple[in
     if latest is None or not isinstance(latest.state_json, dict) or game_loop.game_id != game_id:
         raise ValueError("stale_event_revision")
     saved = latest.state_json
+    # Never let a queued worker adopt a new branch from an identical saved chapter.
+    if saved.get("save_branch") != game_loop.player_state.save_branch:
+        raise ValueError("stale_event_revision")
     day = game_loop.player_state.timeline["day_index"]
-    if not matches_daily_source(saved, event, day):
-        # The other session may have already committed this exact choice.
-        # The processor returns its durable receipt or rejects a different index.
-        if not any(record.get("event_id") == event.event_id for record in saved.get("day_history") or []):
+    if event is None or not matches_daily_source(saved, event, day):
+        # Reconnects and mismatched sources may only replay a durable receipt.
+        # The processor checks its revision and option index before returning it.
+        if not any(record.get("event_id") == event_id for record in saved.get("day_history") or []):
             raise ValueError("stale_event_revision")
     return int(latest.state_id), PlayerState.from_dict(saved)
 
 
 def _settle_daily_choice(
     game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
-    option_index: int,
+    option_index: int, session: Any = None, reconnect: bool = False,
 ) -> Dict[str, Any]:
     """Use the same choice commit boundary for synchronous and SSE requests."""
     from config.feature_flags import get_feature
+    from src.database.state_repository import StaleGameState
     from src.services.daily_recommended_prefetch import (
         consume_ready_prefetch,
         finalize_choice_prefetch,
         resolve_choice_prefetch_for_game,
     )
 
-    db = get_db()
-    game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
     persisted = False
-    source_id = None
-    source = None
+
+    def require_owner() -> None:
+        if session is not None and (
+            session.retired or session.preview or session.game_id != game_id or session.game_loop is not game_loop
+        ):
+            raise StaleGameState("stale_event_revision")
+
+    def guard(db: Any) -> bool:
+        require_owner()
+        if resolution is not None and resolution.next_event is not None:
+            return consume_ready_prefetch(db, resolution)
+        return True
 
     def persist(candidate: Any) -> bool:
         nonlocal persisted
-        if source_id is None:
-            persisted = db.save_game_progress(game_id, candidate)
-        else:
-            guard = None
-            if resolution is not None and resolution.next_event is not None:
-                guard = partial(consume_ready_prefetch, resolution=resolution)
-            persisted = db.save_game_progress(
-                game_id, candidate, expected_state_id=source_id, snapshot_guard=guard,
-            )
+        if not settling:
+            raise ValueError("stale_event_revision")
+        persisted = get_db().save_game_progress(
+            game_id, candidate, expected_state_id=source_id, snapshot_guard=guard,
+        )
         return persisted
 
     # Rewrites and late workers also use the loop's re-entrant settlement lock.
     # Keep the candidate tied to the exact version validated by make_round_choice.
     with getattr(game_loop, "_daily_mutation_lock", None) or RLock():
+        require_owner()
         resolution = None
         event = getattr(game_loop, "current_event", None)
-        settling = event is not None and (event.event_id, event.revision) == (event_id, revision)
+        settling = (
+            not reconnect and event is not None and (event.event_id, event.revision) == (event_id, revision)
+        )
+        source_id, source = _daily_choice_snapshot(game_loop, game_id, event if settling else None, event_id)
         if settling:
-            source_id, source = _daily_choice_snapshot(game_loop, game_id, event)
+            game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
         if settling and get_feature("daily_recommended_prefetch"):
             try:
                 resolution = resolve_choice_prefetch_for_game(
@@ -1180,6 +1197,7 @@ async def stream_choice(
                 if daily_mode:
                     result_holder[0] = _settle_daily_choice(
                         game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
+                        session=session, reconnect=last_event_id is not None,
                     )
                 else:
                     result_holder[0] = game_loop.make_round_choice(

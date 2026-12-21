@@ -10,6 +10,18 @@ from src.database.models import Game, GameState, SessionLocal, get_db
 logger = logging.getLogger(__name__)
 
 
+def saved_story_settings(game: Game) -> Dict[str, str]:
+    """Apply the same authoritative overrides to a resume and a historical preview."""
+    fields = {"constraint_level": str(game.constraint_level or "expert")}
+    if game.language in ("en", "zh"):
+        fields["language"] = str(game.language)
+    initial = game.initial_state if isinstance(game.initial_state, dict) else {}
+    style = game.narrative_style_id or initial.get("narrative_style_id")
+    if style:
+        fields["narrative_style_id"] = str(style)
+    return fields
+
+
 class GameRepository:
     """Repository for game-related database operations."""
 

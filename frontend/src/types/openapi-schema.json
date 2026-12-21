@@ -369,7 +369,7 @@
           "Games"
         ],
         "summary": "Save Game",
-        "description": "Save current game progress to database.\n\n使用 SessionService 统一处理 session 获取和恢复逻辑。",
+        "description": "Save only the currently committed game.",
         "operationId": "save_game_api_games__game_id__save_post",
         "security": [
           {
@@ -384,6 +384,63 @@
             "schema": {
               "type": "integer",
               "title": "Game Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveGameResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/games/{game_id}/confirm-save-point": {
+      "post": {
+        "tags": [
+          "Games"
+        ],
+        "summary": "Confirm Save Point",
+        "description": "Confirm an owned preview once. Older servers must fail closed on this URL.",
+        "operationId": "confirm_save_point_api_games__game_id__confirm_save_point_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "If-Match"
             }
           }
         ],
@@ -636,7 +693,7 @@
           "Games"
         ],
         "summary": "Load Save Point",
-        "description": "★ 加载特定存档点（时间回溯）。\n\n恢复到指定存档点的游戏状态。",
+        "description": "Preview an owned snapshot. Send its ETag as If-Match to POST /{game_id}/confirm-save-point.",
         "operationId": "load_save_point_api_games_load_save_point__state_id__get",
         "security": [
           {
@@ -661,6 +718,14 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GameStateResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Single-use preview token for the corresponding save request.",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
