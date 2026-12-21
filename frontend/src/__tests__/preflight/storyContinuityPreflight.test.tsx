@@ -86,6 +86,8 @@ describe('story continuity preflight', () => {
         handlers.setStoryText('');
       },
     );
+    // The real setter above has cleared the previous retry epoch.
+    (useGameStore.getState as jest.Mock).mockReturnValue({ storyText: '', currentEvent: null });
     handleEventComplete(
       {
         event_description: retryStory,

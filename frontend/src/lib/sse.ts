@@ -114,8 +114,8 @@ function parseSSEStream(reader: ReadableStreamDefaultReader<Uint8Array>, callbac
             continue;
           }
           if (trimmed.startsWith('data: ')) {
-            const data = trimmed.slice(6);
-            if (data === '[DONE]') {
+            const data = line.trimStart().slice(6).replace(/\r$/, '');
+            if (data.trim() === '[DONE]') {
               // [DONE] marker - resolve with any stored complete data
               if (!isResolved) {
                 if (isErrorReceived) {
@@ -273,19 +273,36 @@ function shouldRetrySSEResponse(status: number): boolean {
   return status === 502 || status === 504 || status >= 500;
 }
 
+export function createSSEOperationId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `sse-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+interface ReplacementReplay {
+  operationId?: string;
+  lastEventId?: number;
+  beforeReplay?: () => Promise<void>;
+}
+
 async function fetchSSEWithRetry(
   input: RequestInfo | URL,
   init: RequestInit,
   callbacks: StreamCallbacks,
-  maxRetries = 3
+  maxRetries = 3,
+  replacement?: ReplacementReplay,
 ): Promise<Response> {
   let lastError: Error | null = null;
-  const operationId = globalThis.crypto?.randomUUID?.() ?? `sse-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const operationId = replacement?.operationId ?? createSSEOperationId();
   init = { ...init, headers: { ...init.headers, 'X-Operation-ID': operationId } };
   const match = String(input).match(/\/games\/(\d+)/);
   const gameId = match ? Number(match[1]) : undefined;
 
   for (let attempt = 0; attempt < maxRetries; attempt++) {
+    // Even a lost response header may follow a committed replacement.
+    // Only reconnect to that operation, never submit a fresh replacement.
+    if (replacement && (attempt > 0 || replacement.lastEventId !== undefined) && !init.signal?.aborted) {
+      await replacement.beforeReplay?.();
+      init.headers = { ...init.headers, 'Last-Event-ID': String(replacement.lastEventId ?? -1) };
+    }
     if (init.signal?.aborted) {
       throw new DOMException('The operation was aborted.', 'AbortError');
     }
@@ -407,22 +424,17 @@ export async function streamGameEvent(
 export async function streamRegenerate(
   gameId: number,
   callbacks: StreamCallbacks,
-  options?: {
+  options?: ReplacementReplay & {
     story_context?: string;
     adjustment?: string;
     signal?: AbortSignal;
-    lastEventId?: number;
   }
 ): Promise<void> {
-  const headers = options?.lastEventId === undefined
-    ? undefined
-    : { 'Last-Event-ID': String(options.lastEventId) };
   const response = await fetchSSEWithRetry(`/api/games/${gameId}/regenerate-stream`, {
     method: 'GET',
     credentials: 'include',
-    headers,
     signal: options?.signal,
-  }, callbacks);
+  }, callbacks, 3, options ?? {});
 
   if (!response.ok) {
     throw new Error(`HTTP error! status: ${response.status}`);

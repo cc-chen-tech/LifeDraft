@@ -122,7 +122,7 @@ export async function fetchGameplayStateSnapshot(
     const storyCandidates = [event.event_description, event.story_text, event.story];
     const story = storyCandidates.find(
       (value): value is string => typeof value === "string" && value.trim().length > 0,
-    )?.trim() ?? "";
+    ) ?? "";
     const options = Array.isArray(event.options) ? event.options as EventOption[] : [];
     const deliveryNotice = event.delivery_notice && typeof event.delivery_notice === "object"
       ? event.delivery_notice as StoryDeliveryNotice

@@ -140,6 +140,13 @@ export function prepareGameSnapshot(state: GameStateResponse) {
     event.story = rawEvent.story;
   }
   const playerState = stripRetiredWealthKeys(state.player_state) as PlayerState;
+  // A versioned choice set cannot borrow last week's text. Old weekly
+  // saves without a version still use their single saved resume payload.
+  if (event && !event.story.trim() && (
+    event.event_id || event.revision !== undefined || event.story_date || playerState?.timeline?.version === 2
+  )) {
+    return { event: null, playerState, storyText: "" };
+  }
   const storyText = resolveRecoveredStoryText({
     eventStory: event?.story,
     playerState,

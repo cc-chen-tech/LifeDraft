@@ -898,7 +898,15 @@ export default function PlayPage() {
             </div>
           </section>
         )}
-        {dailyTransition.active && !isViewingHistory ? (
+        {dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" && !isViewingHistory ? (
+          <section role="alert" className="space-y-4 py-6">
+            <p>当前正文和已保存的章节不一致，已暂停选择。重新读取不会生成新故事。</p>
+            <Button variant="outline" onClick={() => void generateEvent({ restoreOnly: true })}>
+              读取已保存的章节
+            </Button>
+            <p className="whitespace-pre-wrap leading-8">{storyText}</p>
+          </section>
+        ) : dailyTransition.active && !isViewingHistory ? (
           <DailyTransitionLayer
             choiceText={dailyTransition.active.choiceText}
             transitionText={dailyTransition.active.transitionText}

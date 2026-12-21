@@ -4,7 +4,7 @@
  * 管理游戏事件、故事文本和总结相关状态
  */
 import { create } from "zustand";
-import type { GameEvent, EventOption } from "@/lib/types";
+import type { GameEvent } from "@/lib/types";
 import api from "@/lib/api";
 
 interface EventState {
@@ -35,9 +35,11 @@ export const useEventStore = create<EventState>((set, get) => ({
       return;
     }
     
-    // 优先保留前端流式累积的 storyText
+    // Only an unversioned, unfinished preview can reuse the current stream.
+    // Rehydrating an event must restore its own prose and options together.
     const currentStory = get().storyText;
-    const newStory = currentStory || event.story || "";
+    const isPreview = !event.options?.length && !event.event_id && event.revision === undefined && !event.story_date;
+    const newStory = (isPreview && currentStory) || event.story || "";
     const newEvent: GameEvent = { 
       ...event,
       story: newStory, 
