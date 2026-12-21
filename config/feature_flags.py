@@ -80,7 +80,7 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "soft_narrative_lengths": False,
     "unified_narrative_budgets": False,
     "structured_story_memory": False,
-    "save_point_confirmation": True,
+    "save_point_confirmation": False,
     "daily_timeline_v2": False,
     "daily_recommended_prefetch": False,
     "daily_recommended_tts_prefetch": False,

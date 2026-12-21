@@ -702,8 +702,10 @@ def test_short_selection_that_fits_on_first_draft_has_one_prose_request(client, 
 
 @pytest.mark.parametrize("daily", [True, False])
 @pytest.mark.parametrize("route", ["rewrite", "rewrite-stream"])
-def test_confirmed_rewind_never_replays_an_edit_from_the_original_branch(client, daily, route):
+def test_confirmed_rewind_never_replays_an_edit_from_the_original_branch(client, daily, route, monkeypatch):
     from src.database.models import GameState
+
+    monkeypatch.setenv("ENABLE_SAVE_POINT_CONFIRMATION", "1")
 
     with editing(UPDATED, OPTIONS_REPLY, daily=daily) as (loop, calls, headers):
         game_id = loop.game_id
