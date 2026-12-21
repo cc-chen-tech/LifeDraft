@@ -23,13 +23,10 @@ def _review_fields(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
-# Skip prose punctuation that cannot start a JSON object or array. A decoder
-# consumes each complete value, including escaped braces and fences in evidence.
-_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
-_REVIEW_START = re.compile(
-    r'\{\s*(?=\}|' + _JSON_STRING + r'\s*:)'
-    r'|\[\s*(?=[\[{0-9-]|true\b|false\b|null\b|' + _JSON_STRING + r'\s*[,\]])'
-)
+# Only locate possible starts. The JSON decoder owns the full value, including
+# escaped quotes, braces and examples in quoted commentary or evidence.
+_REVIEW_START = re.compile(r'"|\{\s*(?=["}])|\[\s*(?=[\[{"0-9-]|true\b|false\b|null\b)')
+_OBJECT_KEY = re.compile(r'"(?:[^"\\]|\\.)*"\s*:')
 
 
 def _review_object(response: str) -> Dict[str, Any]:
@@ -41,7 +38,21 @@ def _review_object(response: str) -> Dict[str, Any]:
         match = _REVIEW_START.search(response, offset)
         if not match:
             break
-        value, offset = decoder.raw_decode(response, match.start())
+        try:
+            value, offset = decoder.raw_decode(response, match.start())
+        except json.JSONDecodeError:
+            # A stray quote in prose consumes no following text. Once a
+            # container starts, never salvage an inner or later verdict.
+            if response[match.start()] != '"':
+                raise
+            offset = match.end()
+            continue
+        if isinstance(value, str):
+            # A stray opener can pair with the first key's quote. Do not let
+            # an ambiguous string boundary swallow the start of an object.
+            if value.rstrip().endswith("{") and _OBJECT_KEY.match(response, offset - 1):
+                raise ValueError("Overlapping prose and consistency object")
+            continue
         if isinstance(value, list) and not any(isinstance(i, (list, dict)) for i in value):
             continue  # Numbered notes such as [1] contain no verdict.
         if data is not None or not isinstance(value, dict):

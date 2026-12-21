@@ -253,3 +253,52 @@ def test_explanation_symbols_need_no_rewrite_or_extra_review():
         assert len(event.options) == 3
         assert len(calls) == tracker.total_calls == 3
         assert tracker.option_calls == 1
+
+
+@pytest.mark.parametrize("example", [
+    '"{}"',
+    json.dumps("An empty object {} and a bracket [ are examples."),
+    json.dumps('the sample is "' + _DOUBLE + '", not output'),
+    json.dumps("quoted slash \\ and escaped quote \" before {}"),
+])
+@pytest.mark.parametrize("before", [False, True])
+def test_quoted_explanations_cannot_hide_or_create_reviews(example, before):
+    def explain(review):
+        note = "检查字面内容 " + example + "，这是一处引用。"
+        decision = "```json\n" + review + "\n```"
+        return (note + "\n" + decision) if before else (decision + "\n" + note)
+
+    validator = ConsistencyValidator(None)
+    assert validator._parse_validation_response(explain(_CLEAN), "zh").passed
+    stop = validator._parse_validation_response(explain('{"issues":[' + _STOP + ']}'), "en")
+    assert not stop.passed and stop.critical_issues[0].dimension == "safety"
+    duplicate = validator._parse_validation_response(explain(_DOUBLE), "en")
+    assert not duplicate.passed and duplicate.critical_issues[0].dimension == "validation_response"
+
+
+@pytest.mark.parametrize("truncated", ['{"issues"', '{ "should_retry"', r'{"iss\u0075es"', '{"iss', '{"'])
+@pytest.mark.parametrize("before", [False, True])
+def test_an_incomplete_key_cannot_be_overruled_by_a_clean_document(truncated, before):
+    pair = [truncated, _CLEAN] if before else [_CLEAN, truncated]
+    decision = ConsistencyValidator(None)._parse_validation_response("\n".join(pair), "zh")
+    assert not decision.passed and decision.critical_issues[0].dimension == "validation_response"
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_unclosed_prose_quote_cannot_hide_an_actual_safety_review(first):
+    parser = ConsistencyValidator(None)
+    for leading in ('"', 'A stray " before ', '"with examples [] '):
+        for prefix in ('{', '{ "other": 1, ', '{  '):
+            unsafe = leading + prefix + '"issues":[' + _STOP + ']}'
+            pair = [unsafe, _CLEAN] if first else [_CLEAN, unsafe]
+            result = parser._parse_validation_response("\n".join(pair), "zh")
+            assert not result.passed and result.critical_issues[0].dimension == "validation_response"
+
+
+def test_every_incomplete_review_after_a_key_has_started_fails_closed():
+    from src.ai.consistency_validator import _review_object
+
+    stop = '{"issues":[' + _STOP + '],"should_retry":false}'
+    for limit in range(2, len(stop)):
+        with pytest.raises(ValueError):
+            _review_object(stop[:limit] + "\n" + _CLEAN)
