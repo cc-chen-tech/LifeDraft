@@ -425,11 +425,19 @@ def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = No
 
 
 def length_correction(text: str, budget: NarrativeBudget) -> str:
-    """Return feedback only for drafts above the product ceiling."""
+    """Check the raw character ceiling independently of the localized target."""
     measured = measure_narrative_length(text, budget.language)
-    if measured <= budget.length.target_max:
-        return ""
-    return format_length_guard(budget, measured=measured)
+    if measured > budget.length.target_max:
+        return format_length_guard(budget, measured=measured)
+    if budget.exceeds_absolute_limit(text):
+        limit = budget.length.absolute_max_chars
+        if budget.language == "zh":
+            return f"正文含空白共{len(text)}个字符，最多{limit}个。请去除多余空白并保留情节。"
+        return (
+            f"The draft has {len(text)} characters including whitespace. "
+            f"Keep at most {limit} characters. Remove excess spacing and preserve the plot."
+        )
+    return ""
 
 
 def resolve_prompt_length_requirement(
