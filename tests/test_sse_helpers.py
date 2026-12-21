@@ -740,22 +740,28 @@ class TestStreamRegenerateRegression:
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("isolated_story_settings")
     async def test_last_round_full_story_cleared_to_empty_string_not_none(self):
-        """A weekly regeneration can be restored from a real database after commit."""
+        from src.api.session_store import session_store
         from src.database.singletons import get_game_db
+        from src.game.state import PlayerState
         from tests.story_commit_fixture import GENERATION, PROSE, saved_story
 
-        with saved_story(*GENERATION, daily=False) as (game_id, user_id, loop, requests):
+        with saved_story(*GENERATION, daily=False) as (game_id, user_id, loop, calls):
             state = loop.player_state
+            state.week, state.current_round = 5, 2
             state.last_round_full_story = "Previous story content"
-            db = get_game_db()
-            assert db.save_game_progress(game_id, state)
-            chunks = [part async for part in stream_regenerate(loop, game_id)]
-            assert len(requests) == 3
-            assert any("event: complete" in part for part in chunks)
-            saved = db.load_saved_game(game_id, user_id)
-            assert state.last_round_full_story == saved["last_round_full_story"] == ""
-            assert saved["current_event_data"]["event_description"] == PROSE
-            loop.load_game(saved)
+            prior = {"week": 5, "round": 1, "summary": "Previous round"}
+            state.round_history = [
+                {"week": 5, "round": 2, "summary": "Current round"}, prior
+            ]
+            assert get_game_db().save_game_progress(game_id, state)
+            stream = stream_regenerate(loop, game_id, session_store.get(game_id, user_id))
+            result = "".join([frame async for frame in stream])
+            assert "event: complete" in result and len(calls) == 3
+            restored = PlayerState.from_dict(get_game_db().load_saved_game(game_id, user_id))
+            assert restored.last_round_full_story == state.last_round_full_story == ""
+            assert prior in restored.round_history
+            assert restored.current_event_data["event_description"] == PROSE
+            loop.load_game(get_game_db().load_saved_game(game_id, user_id))
             assert loop.current_event.event_description == PROSE
             assert loop.player_state.last_round_full_story == ""
 

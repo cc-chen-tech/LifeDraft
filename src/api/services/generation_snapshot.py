@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from threading import RLock
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
@@ -98,6 +98,55 @@ def _saved_state(db: Session, game_id: int) -> PlayerState:
     return PlayerState.from_dict(data)
 
 
+def require_current_event(loop: Any, game_id: int, session: Any, event: Any) -> None:
+    """A replay cursor alone cannot identify a version, even in the same slot."""
+    if not isinstance(loop, GameLoop):
+        return
+    with loop._daily_mutation_lock:
+        if (
+            loop.player_state is None
+            or not _attached(loop, session)
+            or loop.current_event != event
+            or not _matches_event(loop)
+        ):
+            raise EventGenerationConflict(STALE)
+        try:
+            data = get_game_db().load_game_state(game_id)
+            if data is None or not _same_chapter(loop.player_state, PlayerState.from_dict(data)):
+                raise EventGenerationConflict(STALE)
+        except Exception as exc:
+            raise EventGenerationConflict(STALE) from exc
+
+
+_ENTITY_MAPS = {"relationships", "characters", "items", "landmarks"}
+
+
+def _merge_current_value(field: str, before: Any, draft: Any, current: Any) -> Any:
+    """Accept independent entity keys, but never splice two versions of one entity."""
+    if current == before or current == draft:
+        return draft
+    if draft == before:
+        return copy.deepcopy(current)
+    if field not in _ENTITY_MAPS:
+        raise StaleGameState(STALE)
+
+    missing = object()
+    result = dict(draft)
+    for name in dict.fromkeys((*before, *current)):
+        previous = before.get(name, missing)
+        update = current.get(name, missing)
+        proposed = draft.get(name, missing)
+        if update == previous or proposed == update:
+            continue
+        if proposed != previous:
+            raise StaleGameState(STALE)
+        if update is missing:
+            result.pop(name, None)
+        else:
+            result[name] = copy.deepcopy(update)
+    return result
+
+
 @dataclass
 class GenerationSnapshot:
     loop: GameLoop
@@ -129,6 +178,11 @@ class GenerationSnapshot:
             draft._init_round_services()
             return cls(loop, game_id, session, source, draft)
 
+    def reset_draft(self) -> None:
+        """Discard provider side effects without taking ownership of a newer branch."""
+        self.draft.player_state = self.source.model_copy(deep=True)
+        self.draft.current_event = copy.deepcopy(self.loop.current_event)
+
     def save(self, candidate: PlayerState) -> bool:
         """Recheck the branch under the database lock, never during provider I/O."""
         live = self.loop.player_state
@@ -150,11 +204,7 @@ class GenerationSnapshot:
                 before = getattr(self.source, field)
                 value = getattr(candidate, field)
                 for owner in (latest, live):
-                    updated = getattr(owner, field)
-                    if updated != before:
-                        if value != before and updated != value:
-                            return False
-                        value = updated
+                    value = _merge_current_value(field, before, value, getattr(owner, field))
                 setattr(candidate, field, value)
             return True
 
@@ -172,3 +222,13 @@ class GenerationSnapshot:
             self.loop.current_event = self.draft.current_event
             self.source = candidate.model_copy(deep=True)
             return True
+
+
+def private_generation(
+    loop: Any, game_id: int, session: Any
+) -> tuple[Any, Optional[GenerationSnapshot]]:
+    """Bound game sessions publish through a detached generation candidate."""
+    if not isinstance(loop, GameLoop):
+        return loop, None
+    transaction = GenerationSnapshot.start(loop, game_id, session)
+    return transaction.draft, transaction

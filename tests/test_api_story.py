@@ -10,8 +10,10 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.api
 
 from src.api.main import app
-from src.api.services.event_generation_operation import EventGenerationCoordinator
-from src.game.daily_timeline import build_daily_timeline
+from src.api.deps import create_token
+from src.api.session_store import session_store
+from src.database.singletons import get_game_db
+from tests.story_commit_fixture import GENERATION, OPTIONS_REPLY as GENERATED_OPTIONS_REPLY, PROSE, saved_story
 from tests.story_edit_case import EDIT, OPTIONS_REPLY, ORIGINAL, UPDATED, editing, snapshots
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 
@@ -417,199 +419,90 @@ class TestStoryChat:
         mock_session.game_loop.ai_generator.generate_completion_json.assert_not_called()
 
 
+def _regenerate(client, game_id, user_id):
+    response = client.get(
+        f"/api/games/{game_id}/regenerate-stream",
+        headers={"Authorization": f"Bearer {create_token(user_id)}"},
+    )
+    assert response.status_code == 200
+    return response.text
+
+
+@pytest.mark.usefixtures("isolated_story_settings")
 class TestRegenerateStreamSSE:
-    """Tests for GET /api/story/{game_id}/regenerate-stream (SSE).
-
-    ★ 这些测试验证流式重新生成使用完整的 generate_round_event 流程。
-    """
-
-    def test_regenerate_stream_uses_generate_round_event(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that regenerate-stream calls generate_round_event (完整流程)."""
-        # ★ 模拟 generate_round_event 返回有效事件
-        mock_event = MagicMock()
-        mock_event.event_description = "Regenerated story via full flow"
-        mock_event.options = [MagicMock(text="Option 1"), MagicMock(text="Option 2")]
-        mock_event.model_dump.return_value = {
-            "event_description": "Regenerated story via full flow",
-            "options": [{"text": "Option 1"}, {"text": "Option 2"}],
-        }
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        # SSE 端点应该返回 200
-        assert response.status_code == 200
-        # ★ 关键验证：应该调用 generate_round_event，而不是 regenerate_story
-        mock_session.game_loop.generate_round_event.assert_called_once()
-
-    def test_daily_regenerate_without_current_event_generates_missing_story(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """A mistaken replacement call must repair a missing daily event."""
-        from src.ai.models import EventOption, GameEvent
-
-        generated = GameEvent(
-            event_description="补生成的当天故事",
-            options=[
-                EventOption(text="继续前进", effects={}),
-                EventOption(text="停下观察", effects={}),
-            ],
-        )
-        from src.game.state import PlayerState
-        mock_session.game_loop.player_state = PlayerState(player_name="测试人物")
-        mock_session.user_id = 1
-        mock_session.game_loop.current_event = None
-        mock_session.game_loop.player_state.timeline = build_daily_timeline(
-            start_date="2026-08-16",
-            day_index=0,
-        )
-        mock_session.game_loop.player_state.current_event_data = None
-        mock_session.game_loop.generate_round_event.return_value = generated
-        mock_session.event_generation = EventGenerationCoordinator()
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        with (
-            patch(
-                "src.api.routers.gameplay.sse_helpers._set_generation_resume_view", return_value=True
-            ),
-            patch(
-                "src.api.routers.gameplay.sse_helpers._trigger_round_illustration_generation"
-            ),
-            patch(
-                "src.services.daily_recommended_prefetch.ensure_daily_recommended_prefetch"
-            ),
-        ):
-            response = client.get(
-                "/api/games/1/regenerate-stream",
-                headers=auth_headers,
+    def test_regenerate_stream_uses_generate_round_event(self, client):
+        with saved_story(*GENERATION, daily=False) as (game_id, user, loop, calls):
+            result = _regenerate(client, game_id, user)
+            assert "event: complete" in result
+            assert len(calls) == 3 and loop.current_event.event_description == PROSE
+            assert get_game_db().load_saved_game(game_id, user)["current_event_data"] == (
+                loop.current_event.model_dump()
             )
 
-        assert response.status_code == 200
-        assert "event: complete" in response.text
-        assert "补生成的当天故事" in response.text
-        assert "No current daily event" not in response.text
-        mock_session.game_loop.generate_round_event.assert_called_once()
+    def test_daily_regenerate_without_current_event_generates_missing_story(self, client):
+        with saved_story(*GENERATION, current=False) as (game_id, user, loop, calls):
+            result = _regenerate(client, game_id, user)
+            assert "generate_missing" in result and "event: complete" in result
+            assert len(calls) == 3 and loop.current_event.event_description == PROSE
 
-    def test_regenerate_stream_handles_empty_result(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test handling when generate_round_event returns None."""
-        # ★ 模拟空结果
-        mock_session.game_loop.generate_round_event.return_value = None
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_regenerate_stream_handles_empty_result(self, client):
+        with saved_story(*([("", "stop")] * 6), daily=False) as (game_id, user, loop, calls):
+            original = loop.current_event.model_dump()
+            result = _regenerate(client, game_id, user)
+            assert "event: error" in result and "EMPTY_OUTPUT" in result
+            assert calls and loop.current_event.model_dump() == original
 
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
+    def test_regenerate_stream_handles_no_options(self, client):
+        responses = [*GENERATION[:2], ('{"options":[]}', "stop"), GENERATED_OPTIONS_REPLY]
+        with saved_story(*responses, daily=False) as (game_id, user, loop, calls):
+            result = _regenerate(client, game_id, user)
+            assert "event: complete" in result and len(calls) == 4
+            assert loop.current_event.event_description == PROSE and loop.current_event.options
 
-        assert response.status_code == 200
-        # 应该返回 SSE 流
-        assert "text/event-stream" in response.headers.get("content-type", "")
+    def test_regenerate_stream_handles_exception(self, client):
+        import httpx
 
-    def test_regenerate_stream_handles_no_options(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test handling when event has no options."""
-        # ★ 模拟没有选项的事件
-        mock_event = MagicMock()
-        mock_event.event_description = "Story without options"
-        mock_event.options = []  # 空选项
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-
-    def test_regenerate_stream_handles_exception(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test handling when generate_round_event raises exception."""
-        # ★ 模拟异常
-        mock_session.game_loop.generate_round_event.side_effect = Exception("Generation failed")
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-        # SSE 流应该包含错误事件
+        error = httpx.Response(400, json={"error": {"message": "rejected", "code": "invalid"}})
+        with saved_story(*([error] * 6), daily=False) as (game_id, user, loop, calls):
+            original = loop.current_event.model_dump()
+            result = _regenerate(client, game_id, user)
+            assert calls and "event: error" in result and "event: complete" not in result
+            assert loop.current_event.model_dump() == original
 
 
+@pytest.mark.usefixtures("isolated_story_settings")
 class TestRegenerateEdgeCases:
-    """Tests for edge cases in story regeneration.
-
-    ★ 这些测试覆盖之前遗漏的边界情况。
-    """
-
-    def test_regenerate_with_consistency_retry(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test regenerate when consistency validation triggers retry."""
-        # ★ 这个测试验证一致性校验重试在重新生成中也能工作
-        from src.ai.models import EventOption, GameEvent
-
-        mock_event = GameEvent(
-            event_description="Story after consistency fix",
-            options=[
-                EventOption(text="Choice A", effects={"energy": 0}),
-                EventOption(text="Choice B", effects={"energy": 0}),
-            ],
+    def test_regenerate_with_consistency_retry(self, client):
+        judge = (
+            '{"issues":[{"severity":"CRITICAL","dimension":"geographic",'
+            '"description":"地点冲突","fix_suggestion":"改写地点。"}],'
+            '"should_retry":true,"retry_reason":"地点冲突"}',
+            "stop",
         )
+        rejected = PROSE.replace("北城门", "南城门")
+        with saved_story((rejected, "stop"), judge, *GENERATION, daily=False) as (
+            game_id, user, loop, calls
+        ):
+            result = _regenerate(client, game_id, user)
+            assert len(calls) == 5 and "南城门" not in result and "北城门" in result
+            assert loop.current_event.event_description == PROSE
 
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_regenerate_with_world_model(self, client):
+        with saved_story(*GENERATION, daily=False) as (game_id, user, loop, calls):
+            commitment = {"description": "明早见守卫"}
+            loop.player_state.world_model_data = {"active_commitments": [commitment]}
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+            result = _regenerate(client, game_id, user)
+            assert len(calls) == 3 and "event: complete" in result
+            saved = get_game_db().load_saved_game(game_id, user)
+            assert saved["world_model_data"]["active_commitments"] == [commitment]
 
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-
-    def test_regenerate_with_world_model(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that regenerate uses world model for consistency."""
-        # ★ 设置 player_state 有 world_model_data
-        mock_session.game_loop.player_state.world_model_data = {
-            "active_commitments": [{"description": "承诺内容"}],
-            "causal_chains": [{"cause": "A", "effect": "B"}],
-        }
-
-        mock_event = MagicMock()
-        mock_event.event_description = "Story respecting commitments"
-        mock_event.options = [MagicMock(text="Option")]
-        mock_event.model_dump.return_value = {
-            "event_description": "Story",
-            "options": [{"text": "Option"}],
-        }
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-
-    def test_regenerate_session_cleared_cache(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that SSE cache is cleared before regeneration."""
-        mock_event = MagicMock()
-        mock_event.event_description = "Fresh story"
-        mock_event.options = [MagicMock(text="Option")]
-        mock_event.model_dump.return_value = {
-            "event_description": "Fresh story",
-            "options": [{"text": "Option"}],
-        }
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session.sse_cache = ["old_chunk_1", "old_chunk_2"]
-        mock_session.clear_sse_cache = MagicMock()
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-        # ★ 缓存应该在生成前被清理（可能在 session 和 event_generator_service 中各清理一次）
-        assert mock_session.clear_sse_cache.call_count >= 1
+    @pytest.mark.parametrize("daily", [True, False])
+    def test_regenerate_session_cleared_cache(self, client, daily):
+        with saved_story(*GENERATION, daily=daily) as (game_id, user, _loop, _calls):
+            session = session_store.get(game_id, user)
+            session.cache_sse_chunk("stale")
+            session.set_cached_options(1, 1, [{"text": "旧选项"}], "stale")
+            assert "event: complete" in _regenerate(client, game_id, user)
+            assert session.sse_cache == []
+            assert session.get_cached_options(1, 1, "stale") is None

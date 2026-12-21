@@ -493,12 +493,19 @@ def local_generation(monkeypatch, request):
 
 
 @pytest.mark.parametrize("route", ["event-sync", "event", "regenerate", "regenerate-stream"])
-async def test_confirmed_rewind_can_generate_and_persist_once(local_generation, route):
+@pytest.mark.parametrize("daily", [True, False])
+async def test_confirmed_rewind_can_generate_and_persist_once(local_generation, route, daily):
     from src.api.services.generation_snapshot import GenerationSnapshot
     from tests.story_commit_fixture import OPTIONS, PROSE
 
     replace = route.startswith("regenerate")
-    with saved_story(current=replace) as (game_id, user, loop, original_calls):
+    if not daily and not replace:
+        # A separate weekly illustration job also calls the text SDK.
+        # Exercise story generation with optional media admission closed.
+        from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+
+        shutdown_sse_thread_pool(prevent_new_background_jobs=True)
+    with saved_story(current=replace, daily=daily) as (game_id, user, loop, original_calls):
         database = get_game_db()
         point = database.create_save_point(game_id, user, loop.player_state)
         install_newer(game_id, loop)

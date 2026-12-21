@@ -11,15 +11,13 @@ from fastapi.responses import StreamingResponse
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.api.deps import (
     get_current_user_optional,
-    get_db,
     require_session as _require_session,
 )  # noqa: N813
 from src.api.routers.gameplay.sse_helpers import (
-    _enqueue_accepted_daily_projection,
-    invalidate_daily_media_after_event_replacement,
+    get_or_start_regeneration,
+    wait_for_event_generation,
     rewrite_current_story,
     rewrite_error,
-    regenerate_weekly_event,
     stream_regenerate,
     stream_rewrite,
 )
@@ -29,6 +27,8 @@ from src.api.schemas import (
     StoryChatRequest,
     StoryChatResponse,
 )
+from src.api.services.event_generation_operation import EventGenerationConflict
+from src.api.services.generation_snapshot import require_current_event
 from src.api.session_store import GameLoopSession
 from src.game.assistant_grounding import AssistantGroundingService
 
@@ -88,41 +88,24 @@ async def regenerate_story(
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
 
-    # The daily backend resolves this request defensively: a complete current
-    # event is replaced atomically; a missing/incomplete event is generated.
-
     try:
-        from src.game.daily_event_revision import regenerate_daily_event_atomically
-        from src.game.daily_timeline import is_daily_timeline
-
-        if is_daily_timeline(game_loop.player_state):
-            db = get_db()
-            # P2-性能修复：同步生成+持久化移出事件循环。
-            new_event = await asyncio.to_thread(
-                regenerate_daily_event_atomically,
-                game_loop,
-                persist_callback=lambda candidate: db.save_game_progress(
-                    game_id, candidate
-                ),
+        operation, _ = get_or_start_regeneration(game_loop, game_id, session)
+        snapshot = await wait_for_event_generation(operation)
+        if snapshot.status == "failed" or snapshot.result is None:
+            code = (snapshot.failure or {}).get("code")
+            raise HTTPException(
+                status_code=409 if code == "STALE_EVENT_REVISION" else 500,
+                detail=snapshot.error or "Story regeneration failed",
             )
-            invalidate_daily_media_after_event_replacement(game_loop, game_id)
-            _enqueue_accepted_daily_projection(
-                game_id, new_event, game_loop.player_state, replacement=True
-            )
-            return {
-                "new_story": new_event.event_description,
-                "event": new_event.model_dump(),
-            }
-        new_event = await asyncio.to_thread(
-            regenerate_weekly_event, game_loop, game_id, session
-        )
+        await asyncio.to_thread(require_current_event, game_loop, game_id, session, snapshot.result)
         return {
-            "new_story": new_event.event_description,
-            "event": new_event.model_dump(),
+            "new_story": snapshot.result.event_description,
+            "event": snapshot.result.model_dump(),
         }
-    except Exception as e:
-        logger.error(f"Story regeneration failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except EventGenerationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Story regeneration is still running") from exc
 
 
 @router.post("/{game_id}/rewrite-stream")
@@ -172,14 +155,10 @@ async def regenerate_story_stream(
 
     # Parse Last-Event-ID for reconnection support
     last_event_id_str = request.headers.get("Last-Event-ID")
-    last_event_id = int(last_event_id_str) if last_event_id_str is not None else None
-
-    # ★ 移除 current_event 检查，因为重新生成可以在任何状态下工作
-    # 即使没有 current_event，也可以生成新事件
-
-    # Clear cache before starting regeneration
-    if last_event_id is None:
-        session.clear_sse_cache()
+    try:
+        last_event_id = int(last_event_id_str) if last_event_id_str is not None else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid Last-Event-ID") from exc
 
     return StreamingResponse(
         stream_regenerate(game_loop, game_id, session, last_event_id),

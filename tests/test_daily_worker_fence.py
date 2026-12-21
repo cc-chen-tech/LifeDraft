@@ -334,3 +334,43 @@ async def test_summary_cannot_write_untrusted_derived_dates_back_to_storage():
         loop.player_state.timeline["current_date"] = "1999-12-31"
         assert loop._persist_daily_postprocess_state()
         assert snapshots(game_id)[-1]["timeline"]["current_date"] == before["current_date"]
+
+
+@pytest.mark.parametrize("mode", ["event", "event-sync"])
+async def test_next_generation_failure_keeps_an_independent_summary(mode):
+    """A new provider failure cannot restore yesterday's already completed receipt."""
+    import httpx
+
+    rejected = httpx.Response(400, json={"error": {"message": "rejected", "code": "invalid"}})
+    with saved_story(*([rejected] * 12), current=False) as (game_id, user, loop, calls):
+        bind_daily_worker(loop, game_id)
+        state = loop.player_state
+        state.day_history = [pending()]
+        assert get_game_db().save_game_progress(game_id, state)
+        wrote = []
+
+        def finish_yesterday():
+            state.day_history[0].update(
+                postprocessing_status="complete",
+                postprocessing={
+                    "narrative": {"summary": "关内已换防。"},
+                    "world": {}, "entities": {}, "entities_materialized": {},
+                },
+            )
+            wrote.append(loop._persist_daily_postprocess_state())
+
+        url = f"/api/games/{game_id}/{mode}"
+        async with client(user) as api:
+            with before_provider_reply(loop, finish_yesterday):
+                response = await (api.get(url) if mode == "event" else api.post(url))
+            assert calls and wrote == [True]
+            if mode == "event":
+                assert "event: error" in response.text and "event: complete" not in response.text
+            else:
+                assert response.status_code >= 400
+        latest = snapshots(game_id)[-1]
+        assert latest["resume_view"]["phase"] == "failed"
+        assert not latest.get("current_event_data")
+        assert latest["day_history"][0]["postprocessing_status"] == "complete"
+        assert state.day_history == latest["day_history"]
+        assert latest["day_history"][0]["summary"] == "关内已换防。"
