@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+
 from src.ai.models import EventOption, GameEvent
 from src.api.routers.gameplay import sse_helpers
 from src.api.services.event_generation_operation import (
@@ -20,7 +22,6 @@ from src.api.services.event_generation_operation import (
 from src.game.daily_timeline import build_daily_timeline
 
 pytestmark = [pytest.mark.unit]
-
 
 
 @dataclass
@@ -95,7 +96,8 @@ async def test_failed_worker_emits_error_without_complete(monkeypatch) -> None:
 
     assert events[-1] == ("error", None, {"error": "provider timed out"})
     assert all(event_type != "complete" for event_type, _, _ in events)
-    assert ("story", 0, "在失败前生成的片段") in events
+    assert all(event_type != "story" for event_type, _, _ in events)
+    assert operation.snapshot_after(-1).chunks == ()
 
 
 @pytest.mark.asyncio
@@ -231,6 +233,7 @@ async def test_reconnect_inside_repaired_candidate_keeps_received_prefix(monkeyp
     operation.publish_phase({"phase": "retry", "attempt": 2, "max_attempts": 3})
     fixed_a_id = operation.publish_story("FIXED-A")
     fixed_b_id = operation.publish_story("FIXED-B")
+    operation.complete(_EventResult("FIXED-AFIXED-B"))
     monkeypatch.setattr(
         sse_helpers,
         "get_or_start_round_event_generation",
@@ -240,38 +243,40 @@ async def test_reconnect_inside_repaired_candidate_keeps_received_prefix(monkeyp
     stream = sse_helpers.stream_round_event(
         object(), 880_001, session=object(), last_event_id=fixed_a_id
     )
-    first = _parse_frame(await stream.__anext__())
-    second = _parse_frame(await stream.__anext__())
-    await stream.aclose()
-
-    assert first == ("status", None, {"phase": "resuming"})
-    assert second == ("story", fixed_b_id, "FIXED-B")
+    events = await _frames(stream)
+    assert events[0] == ("status", None, {"phase": "resuming"})
+    assert events[1] == ("status", None, {"phase": "completed"})
+    assert events[2] == ("story", fixed_b_id, "FIXED-B")
 
 
 @pytest.mark.asyncio
-async def test_daily_reconnect_inside_repaired_candidate_keeps_received_prefix(
-    monkeypatch,
-) -> None:
-    operation = _operation()
-    operation.publish_story("REJECTED")
-    operation.publish_phase({"phase": "retry", "attempt": 2, "max_attempts": 3})
-    fixed_a_id = operation.publish_story("FIXED-A")
-    fixed_b_id = operation.publish_story("FIXED-B")
-    monkeypatch.setattr(
-        sse_helpers,
-        "_get_or_start_daily_regeneration",
-        lambda *args, **kwargs: (operation, False),
-    )
+@pytest.mark.usefixtures("isolated_story_settings")
+async def test_daily_reconnect_inside_repaired_candidate_keeps_received_prefix() -> None:
+    from src.api.session_store import session_store
+    from src.game.daily_generation_intent import resolve_daily_generation_intent
+    from tests.story_commit_fixture import saved_story
 
-    stream = sse_helpers._stream_daily_regeneration_operation(
-        object(), 880_001, object(), last_event_id=fixed_a_id
-    )
-    first = _parse_frame(await stream.__anext__())
-    second = _parse_frame(await stream.__anext__())
-    await stream.aclose()
-
-    assert first == ("status", None, {"phase": "resuming"})
-    assert second == ("story", fixed_b_id, "FIXED-B")
+    with saved_story() as (game_id, user_id, loop, calls):
+        session = session_store.get(game_id, user_id)
+        resolution = resolve_daily_generation_intent("replace_current", loop.current_event)
+        key = sse_helpers._build_daily_operation_key(game_id, loop, resolution)
+        operation, _ = session.event_generation.get_or_create(key)
+        operation.publish_story("REJECTED")
+        operation.publish_phase({"phase": "retry", "attempt": 2, "max_attempts": 3})
+        prose = loop.current_event.event_description
+        fixed_a_id = operation.publish_story(prose[:5])
+        fixed_b_id = operation.publish_story(prose[5:])
+        operation.complete(loop.current_event)
+        events = await _frames(sse_helpers.stream_regenerate(
+            loop, game_id, session, last_event_id=fixed_a_id
+        ))
+        assert events == [
+            ("status", None, {"phase": "resuming"}),
+            ("status", None, {"phase": "completed"}),
+            ("story", fixed_b_id, prose[5:]),
+            ("complete", None, loop.current_event.model_dump()),
+        ]
+        assert not calls
 
 
 def test_retry_discards_rejected_candidate_chunks_before_replay() -> None:

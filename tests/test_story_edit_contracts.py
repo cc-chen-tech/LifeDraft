@@ -430,7 +430,12 @@ def test_weekly_judge_repair_respects_selection_and_never_logs_evidence(client, 
         events = sse(
             client.post(f"/api/games/{loop.game_id}/rewrite-stream", json=EDIT, headers=headers)
         )
-        assert [kind for kind, _ in events] == ["status", "complete"]
+        assert events[0] == ("status", {"phase": "rewriting"})
+        assert all(
+            message == ("status", {"phase": "processing", "heartbeat": True})
+            for message in events[1:-1]
+        )
+        assert events[-1][0] == "complete"
         assert len(calls) == 5
         assert events[-1][1]["new_story"] == expected
         assert expected in calls[-1][0]["messages"][-1]["content"]

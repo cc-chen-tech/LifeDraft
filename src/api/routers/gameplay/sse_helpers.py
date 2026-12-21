@@ -9,13 +9,12 @@ import copy
 import json
 import logging
 import threading
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from threading import RLock
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 from weakref import WeakValueDictionary
 
 from sqlalchemy import or_
@@ -37,6 +36,13 @@ from src.api.deps import get_db
 from src.api.services.event_generation_operation import (
     EventGenerationConflict,
     EventGenerationKey,
+    EventGenerationOperation,
+)
+from src.api.services.generation_snapshot import (
+    STALE,
+    GenerationSnapshot,
+    private_generation,
+    require_current_event,
 )
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
@@ -589,15 +595,21 @@ def clear_sse_cache_if_retry(status: dict, session) -> None:
         session.clear_sse_cache()
 
 
-def _persist_generated_event_state(game_loop, game_id: int) -> bool:
+def _persist_generated_event_state(
+    game_loop, game_id: int, transaction: Optional[GenerationSnapshot] = None
+) -> bool:
     """Report the durable result without exposing database exception messages."""
     try:
         state = game_loop.get_state()
-        persisted = bool(state and get_db().save_game_progress(game_id, state))
+        persisted = bool(state and (
+            transaction.save(state) if transaction else get_db().save_game_progress(game_id, state)
+        ))
         emit_diagnostic("story_persistence", phase="save", game_id=game_id,
                         outcome="passed" if persisted else "failed", persisted=persisted,
                         error_code=None if persisted else "PERSISTENCE_FAILED")
         return persisted
+    except EventGenerationConflict:
+        raise
     except Exception as exc:
         emit_diagnostic("story_persistence", phase="save", outcome="failed", error=exc,
                         game_id=game_id, persisted=False, error_code="PERSISTENCE_FAILED")
@@ -610,8 +622,15 @@ def _set_generation_resume_view(
     phase: str,
     error: str = "",
     failure: Optional[dict[str, Any]] = None,
+    transaction: Optional[GenerationSnapshot] = None,
 ) -> bool:
-    """Persist a recoverable visible phase around the durable worker."""
+    """A delayed progress marker cannot replace a newer saved event."""
+    standalone = transaction is None
+    if standalone:
+        try:
+            game_loop, transaction = private_generation(game_loop, game_id, None)
+        except EventGenerationConflict:
+            return False
     player_state = getattr(game_loop, "player_state", None)
     if player_state is None:
         return False
@@ -640,8 +659,12 @@ def _set_generation_resume_view(
             player_state.resume_view["failure"] = failure
         elif phase == "generating" and previous_failure:
             player_state.resume_view["previous_failure"] = previous_failure
-    if _persist_generated_event_state(game_loop, game_id):
-        return True
+    try:
+        if _persist_generated_event_state(game_loop, game_id, transaction):
+            return True
+    except EventGenerationConflict:
+        if not standalone:
+            raise
     player_state.resume_view = original_view
     return False
 
@@ -704,6 +727,40 @@ def build_event_generation_key(game_id: int, game_loop) -> EventGenerationKey:
     )
 
 
+def _generation_failure(
+    exc: Exception, game_loop: Any, operation: EventGenerationOperation
+) -> dict[str, Any]:
+    quality = getattr(game_loop, "quality_level", None) or "expert"
+    failure = build_generation_failure(
+        exc, quality_level=getattr(quality, "value", quality),
+        operation_id=operation.operation_id,
+    ).to_dict()
+    if isinstance(exc, EventGenerationConflict):
+        failure.update(code="STALE_EVENT_REVISION", summary=STALE, detail=STALE, retryable=False)
+    return failure
+
+
+def _verify_generation_key(game_loop: Any, game_id: int, key: EventGenerationKey) -> None:
+    """The worker might have been waiting behind an edit or settlement."""
+    if not isinstance(key, EventGenerationKey):
+        return
+    if getattr(game_loop, "game_id", None) != game_id:
+        return
+    current = build_event_generation_key(game_id, game_loop)
+    if (key.week, key.round_number) != (current.week, current.round_number):
+        raise EventGenerationConflict(STALE)
+    event = getattr(game_loop, "current_event", None)
+    if key.base_event_id and (
+        event is None or (key.base_event_id, key.base_revision) != (event.event_id, event.revision)
+    ):
+        raise EventGenerationConflict(STALE)
+    if key.resolved_mode == "generate_missing":
+        from src.game.daily_generation_intent import is_complete_daily_event
+
+        if is_complete_daily_event(event):
+            raise EventGenerationConflict(STALE)
+
+
 def _run_event_generation_operation(operation, game_loop, game_id: int, session) -> None:
     """Publish success only after the accepted state is durably saved."""
     with diagnostic_context(game_id=game_id, user_id=getattr(session, "user_id", None),
@@ -712,14 +769,28 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
         with _get_game_state_lock(game_id):
             prior_state = None
             prior_event = None
+            transaction = None
             committed = False
+            marker_saved = False
             try:
-                prior_state = copy.deepcopy(getattr(game_loop, "player_state", None))
-                prior_event = copy.deepcopy(getattr(game_loop, "current_event", None))
+                _verify_generation_key(game_loop, game_id, operation.key)
+                draft, transaction = private_generation(game_loop, game_id, session)
+                if transaction:
+                    if not _set_generation_resume_view(
+                        draft, game_id, "generating", transaction=transaction
+                    ):
+                        raise StoryGenerationFailure(
+                            "Generation marker could not be persisted",
+                            failure_code=GenerationFailureCode.PERSISTENCE_FAILED,
+                        )
+                    transaction.reset_draft()
+                else:
+                    prior_state = copy.deepcopy(getattr(game_loop, "player_state", None))
+                    prior_event = copy.deepcopy(getattr(game_loop, "current_event", None))
+                marker_saved = True
                 emit_diagnostic("story_operation", phase="generation", outcome="started")
-                # Buffer delivery until save commits, including reconnect replay.
                 chunks: list[str] = []
-                event = game_loop.generate_round_event(
+                event = draft.generate_round_event(
                     stream_callback=chunks.append,
                     status_callback=operation.publish_phase,
                     session=session,
@@ -728,7 +799,9 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                 )
                 if event is None:
                     raise RuntimeError("No event returned from event generation")
-                if not _set_generation_resume_view(game_loop, game_id, "options"):
+                if not _set_generation_resume_view(
+                    draft, game_id, "options", transaction=transaction
+                ):
                     raise StoryGenerationFailure(
                         "Generated story could not be persisted",
                         failure_code=GenerationFailureCode.PERSISTENCE_FAILED,
@@ -740,33 +813,32 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                 operation.complete(event)
                 emit_diagnostic("story_operation", phase="delivery", outcome="completed", persisted=True)
             except Exception as exc:
-                if not committed:
-                    if prior_state is not None:
-                        live_state = getattr(game_loop, "player_state", None)
-                        fields = getattr(type(prior_state), "model_fields", None)
-                        if fields and live_state is not None:
-                            for field_name in fields:
-                                setattr(live_state, field_name, copy.deepcopy(getattr(prior_state, field_name)))
-                        else:
-                            game_loop.player_state = prior_state
+                if not committed and prior_state is not None:
+                    live_state = getattr(game_loop, "player_state", None)
+                    fields = getattr(type(prior_state), "model_fields", None)
+                    if fields and live_state is not None:
+                        for field_name in fields:
+                            setattr(live_state, field_name, copy.deepcopy(getattr(prior_state, field_name)))
+                    else:
+                        game_loop.player_state = prior_state
                     game_loop.current_event = prior_event
-                quality_level = getattr(game_loop, "quality_level", None) or "expert"
-                failure = build_generation_failure(
-                    exc, quality_level=getattr(quality_level, "value", quality_level),
-                    operation_id=operation.operation_id,
-                ).to_dict()
+                failure = _generation_failure(exc, game_loop, operation)
                 emit_diagnostic("story_operation", phase="delivery", outcome="failed",
                                 error=exc, error_code=failure["code"], persisted=committed)
-                try:
-                    saved = _set_generation_resume_view(
-                        game_loop, game_id, "failed", failure["summary"], failure=failure,
-                    )
-                    if not saved:
+                if marker_saved and not committed and not isinstance(exc, EventGenerationConflict):
+                    try:
+                        if transaction:
+                            transaction.reset_draft()
+                        saved = _set_generation_resume_view(
+                            draft, game_id, "failed", failure["summary"],
+                            failure=failure, transaction=transaction,
+                        )
+                        if not saved:
+                            emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed",
+                                            error_code="PERSISTENCE_FAILED", persisted=False)
+                    except Exception as save_error:
                         emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed",
-                                        error_code="PERSISTENCE_FAILED", persisted=False)
-                except Exception as save_error:
-                    emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed",
-                                    error=save_error, error_code="PERSISTENCE_FAILED", persisted=False)
+                                        error=save_error, error_code="PERSISTENCE_FAILED", persisted=False)
                 operation.fail(failure["summary"], failure=failure)
                 return
             try:
@@ -802,7 +874,6 @@ def get_or_start_round_event_generation(
     key = build_event_generation_key(game_id, game_loop)
     operation, should_start = session.event_generation.get_or_create(key)
     if should_start:
-        _set_generation_resume_view(game_loop, game_id, "generating")
         _get_sse_thread_pool().submit(
             bind_current_context(
                 _run_event_generation_operation,
@@ -869,7 +940,10 @@ async def stream_round_event(
         return
     if prefetched_event is not None:
         yield make_sse_event("status", {"phase": "prefetch_hit"})
-        yield make_sse_event("complete", prefetched_event.model_dump())
+        async for frame in return_existing_event(
+            prefetched_event, game_loop=game_loop, game_id=game_id, session=session
+        ):
+            yield frame
         return
 
     try:
@@ -880,40 +954,48 @@ async def stream_round_event(
         yield make_sse_event("error", {"error": str(exc)})
         return
 
+    initial_status = {"phase": "preparing" if should_start else "resuming"}
+    if should_start and operation.key.stage == "daily":
+        initial_status.update(
+            operation_id=operation.operation_id, requested_intent="ensure_current",
+            resolved_mode=operation.key.resolved_mode,
+        )
+    yield make_sse_event("status", initial_status)
+    async for frame in _stream_saved_operation(operation, game_loop, game_id, session, last_event_id):
+        yield frame
+
+
+async def _stream_saved_operation(
+    operation: EventGenerationOperation, game_loop: Any, game_id: int, session: Any,
+    last_event_id: Optional[int],
+) -> AsyncIterator[str]:
+    """A subscriber can pause between receiving the story and the final choices."""
     cursor = -1 if last_event_id is None else last_event_id
     last_phase_payload: Optional[dict[str, Any]] = None
     last_retry_version = 0
     last_heartbeat = asyncio.get_running_loop().time()
-    initial_status = {"phase": "preparing" if should_start else "resuming"}
-    if should_start and operation.key.stage == "daily":
-        initial_status.update(
-            {
-                "operation_id": operation.operation_id,
-                "requested_intent": "ensure_current",
-                "resolved_mode": operation.key.resolved_mode,
-            }
-        )
-    yield make_sse_event("status", initial_status)
-
     while True:
         snapshot = operation.snapshot_after(cursor)
         if snapshot.retry_version > last_retry_version:
             last_retry_version = snapshot.retry_version
             last_phase_payload = snapshot.retry_payload
-            # A reconnect cursor at or beyond the current candidate boundary
-            # proves that client already received the reset and some repaired
-            # prose. Re-emitting retry would erase that retained prefix.
             if cursor < snapshot.retry_start_event_id:
                 yield make_sse_event("status", snapshot.retry_payload)
         if snapshot.phase_payload != last_phase_payload:
             last_phase_payload = snapshot.phase_payload
             yield make_sse_event("status", snapshot.phase_payload)
-        for event_id, chunk in snapshot.chunks:
-            cursor = event_id
-            yield make_sse_event("story", chunk, event_id=event_id)
-
         if snapshot.status == "completed":
-            yield make_sse_event("complete", snapshot.result.model_dump())
+            if snapshot.result is None:
+                yield make_sse_event("error", {"error": "Event generation returned no result"})
+                return
+            try:
+                for event_id, chunk in snapshot.chunks:
+                    await asyncio.to_thread(require_current_event, game_loop, game_id, session, snapshot.result)
+                    yield make_sse_event("story", chunk, event_id=event_id)
+                await asyncio.to_thread(require_current_event, game_loop, game_id, session, snapshot.result)
+                yield make_sse_event("complete", snapshot.result.model_dump())
+            except EventGenerationConflict as exc:
+                yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
             return
         if snapshot.status == "failed":
             payload = {"error": snapshot.error or "Event generation failed"}
@@ -1183,12 +1265,21 @@ async def return_sse_error(message: str):
     yield make_sse_event("error", {"error": message, "message": message})
 
 
-async def return_existing_event(event):
-    """Return existing event as SSE stream."""
+async def return_existing_event(
+    event: Any, *, game_loop: Any = None, game_id: int = 0, session: Any = None
+) -> AsyncIterator[str]:
+    """The response can be subscribed after the saved version changed."""
+    try:
+        await asyncio.to_thread(require_current_event, game_loop, game_id, session, event)
+    except EventGenerationConflict as exc:
+        yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
+        return
     yield make_sse_event("complete", event.model_dump())
 
 
-async def replay_cached_then_complete(session, last_event_id: int, event):
+async def replay_cached_then_complete(
+    session: Any, last_event_id: int, event: Any, *, game_loop: Any = None, game_id: int = 0
+) -> AsyncIterator[str]:
     """Send complete event for reconnection after generation finished.
 
     Frontend already has the story content, just send the complete event.
@@ -1197,7 +1288,10 @@ async def replay_cached_then_complete(session, last_event_id: int, event):
         f"Reconnection after completion, sending complete event directly (last_event_id={last_event_id})"
     )
     yield make_sse_event("status", {"phase": "resuming"})
-    yield make_sse_event("complete", event.model_dump())
+    async for frame in return_existing_event(
+        event, game_loop=game_loop, game_id=game_id, session=session
+    ):
+        yield frame
 
 
 def _build_daily_operation_key(
@@ -1229,63 +1323,39 @@ def _run_daily_regeneration_operation(operation, game_loop, game_id: int, sessio
 def _run_daily_regeneration_operation_impl(
     operation, game_loop, game_id: int, session
 ) -> None:
-    """Run one atomic daily replacement independently of its SSE subscriber."""
+    """Keep the prior complete event playable if replacement fails."""
     try:
-        from src.game.daily_event_revision import regenerate_daily_event_atomically
-        from src.services.daily_recommended_prefetch import (
-            ensure_daily_recommended_prefetch,
-        )
+        if operation.key.stage == "weekly":
+            event = regenerate_weekly_event(
+                game_loop, game_id, session, status_callback=operation.publish_phase,
+                key=operation.key,
+            )
+            operation.publish_story(event.event_description)
+            operation.complete(event)
+            emit_diagnostic("story_operation", phase="delivery", outcome="completed", persisted=True)
+            return
 
+        from src.game.daily_event_revision import regenerate_daily_event_atomically
         with _get_game_state_lock(game_id):
-            db = get_db()
+            _verify_generation_key(game_loop, game_id, operation.key)
+            draft, transaction = private_generation(game_loop, game_id, session)
             event = regenerate_daily_event_atomically(
-                game_loop,
+                draft,
                 operation_id=operation.operation_id,
-                persist_callback=lambda candidate: db.save_game_progress(
-                    game_id, candidate
+                persist_callback=transaction.save if transaction else (
+                    lambda candidate: get_db().save_game_progress(game_id, candidate)
                 ),
                 status_callback=operation.publish_phase,
                 session=session,
             )
-            # Subscribers, including reconnects, must never see provisional prose.
+            _clear_replaced_cache(session)
             operation.publish_story(event.event_description)
             operation.complete(event)
             emit_diagnostic("story_operation", phase="delivery", outcome="completed", persisted=True)
-            try:
-                invalidate_daily_media_after_event_replacement(game_loop, game_id)
-            except Exception:
-                logger.exception(
-                    "Daily regeneration committed but old scene media invalidation failed"
-                )
-            _enqueue_accepted_daily_projection(
-                game_id, event, game_loop.player_state, replacement=True
-            )
-            try:
-                ensure_daily_recommended_prefetch(
-                    game_id=game_id, user_id=getattr(session, "user_id", None), game_loop=game_loop,
-                )
-            except Exception as error:
-                emit_diagnostic("story_postprocess", phase="prefetch", outcome="failed", error=error)
+            _after_daily_edit(game_id, game_loop, event, session)
     except Exception as exc:
         emit_diagnostic("story_operation", phase="replacement", outcome="failed", error=exc)
-        quality_level = getattr(game_loop, "quality_level", None) or "expert"
-        failure = build_generation_failure(
-            exc,
-            quality_level=getattr(quality_level, "value", quality_level),
-            operation_id=operation.operation_id,
-        ).to_dict()
-        try:
-            persisted = _set_generation_resume_view(
-                game_loop,
-                game_id,
-                "failed",
-                failure["summary"],
-                failure=failure,
-            )
-            if not persisted:
-                emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed", persisted=False)
-        except Exception as error:
-            emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed", error=error, persisted=False)
+        failure = _generation_failure(exc, game_loop, operation)
         operation.fail(failure["summary"], failure=failure)
 
 
@@ -1318,57 +1388,69 @@ def _daily_slot_matches(operation, key: EventGenerationKey) -> bool:
 
 
 def _get_or_start_daily_operation(
-    game_loop,
-    game_id: int,
-    session,
-    requested_intent,
-    last_event_id,
-):
+    game_loop: Any, game_id: int, session: Any, requested_intent: Any,
+    last_event_id: Optional[int],
+) -> tuple[EventGenerationOperation, bool]:
     """Resolve and coalesce every daily ensure/replacement request."""
 
     from src.game.daily_generation_intent import resolve_daily_generation_intent
 
-    with _get_game_state_lock(game_id):
-        current_event = getattr(game_loop, "current_event", None)
-        resolution = resolve_daily_generation_intent(
-            requested_intent,
-            current_event,
-        )
-        key = _build_daily_operation_key(game_id, game_loop, resolution)
+    current_event = getattr(game_loop, "current_event", None)
+    resolution = resolve_daily_generation_intent(requested_intent, current_event)
+    key = _build_daily_operation_key(game_id, game_loop, resolution)
+    return _join_or_start_operation(
+        game_loop, game_id, session, key, requested_intent, current_event, last_event_id
+    )
 
+
+def _join_or_start_operation(
+    game_loop: Any, game_id: int, session: Any, key: EventGenerationKey,
+    requested_intent: str, current_event: Any, last_event_id: Optional[int],
+) -> tuple[EventGenerationOperation, bool]:
+    # Joining a stream must not block the event loop behind the provider call.
     current = session.event_generation.current()
-    if (
-        last_event_id is not None
-        and current is not None
-        and _daily_slot_matches(current, key)
-        and current.key.stage == "daily"
-    ):
-        return current, False
+    if last_event_id is not None:
+        if current is not None and _daily_slot_matches(current, key) and current.key.stage == key.stage:
+            # Recheck the committed version at delivery, including after a subscriber pause.
+            return current, False
+        if requested_intent == "replace_current":
+            raise EventGenerationConflict(STALE)
 
     operation, should_start = session.event_generation.get_or_create_for_slot(
-        key,
-        restart_completed=(
-            last_event_id is None and resolution.resolved_mode == "replace_current"
-        ),
+        key, restart_completed=(key.resolved_mode == "replace_current"),
     )
     if should_start:
-        _set_generation_resume_view(game_loop, game_id, "generating")
-        if resolution.resolved_mode == "return_existing":
+        if key.resolved_mode == "return_existing":
             operation.complete(current_event)
         else:
             _get_sse_thread_pool().submit(
-                bind_current_context(
-                    _run_daily_operation,
-                    operation,
-                    game_loop,
-                    game_id,
-                    session,
-                )
+                bind_current_context(_run_daily_operation, operation, game_loop, game_id, session)
             )
     return operation, should_start
 
 
-def _get_or_start_daily_regeneration(game_loop, game_id: int, session, last_event_id):
+def get_or_start_regeneration(
+    game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int] = None
+) -> tuple[EventGenerationOperation, bool]:
+    """Synchronous, streaming and reconnect requests share one producer per slot."""
+    if is_daily_timeline(game_loop.player_state):
+        return _get_or_start_daily_regeneration(game_loop, game_id, session, last_event_id)
+    current = game_loop.current_event
+    key = EventGenerationKey(
+        game_id=game_id, week=int(game_loop.player_state.week),
+        round_number=int(game_loop.player_state.current_round),
+        stage="weekly", resolved_mode="replace_current",
+        base_event_id=current.event_id if current else "",
+        base_revision=current.revision if current else 0,
+    )
+    return _join_or_start_operation(
+        game_loop, game_id, session, key, "replace_current", current, last_event_id
+    )
+
+
+def _get_or_start_daily_regeneration(
+    game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int]
+) -> tuple[EventGenerationOperation, bool]:
     """Compatibility wrapper for the daily replacement subscriber."""
 
     return _get_or_start_daily_operation(
@@ -1389,70 +1471,25 @@ async def _stream_daily_regeneration_operation(
 ):
     """Subscribe or reconnect to one durable daily replacement transaction."""
     try:
-        operation, should_start = _get_or_start_daily_regeneration(
+        operation, should_start = get_or_start_regeneration(
             game_loop, game_id, session, last_event_id
         )
     except EventGenerationConflict as exc:
         yield make_sse_event("error", {"error": str(exc)})
         return
 
-    cursor = -1 if last_event_id is None else last_event_id
-    last_phase_payload: Optional[dict[str, Any]] = None
-    last_retry_version = 0
-    last_heartbeat = asyncio.get_running_loop().time()
-    yield make_sse_event(
-        "status",
-        {
-            "phase": (
-                "resuming"
-                if not should_start
-                else (
-                    "regenerating"
-                    if operation.key.resolved_mode == "replace_current"
-                    else "generating"
-                )
-            ),
-            **(
-                {
-                    "operation_id": operation.operation_id,
-                    "requested_intent": "replace_current",
-                    "resolved_mode": operation.key.resolved_mode,
-                }
-                if should_start
-                else {}
-            ),
-        },
-    )
-
-    while True:
-        snapshot = operation.snapshot_after(cursor)
-        if snapshot.retry_version > last_retry_version:
-            last_retry_version = snapshot.retry_version
-            last_phase_payload = snapshot.retry_payload
-            if cursor < snapshot.retry_start_event_id:
-                yield make_sse_event("status", snapshot.retry_payload)
-        if snapshot.phase_payload != last_phase_payload:
-            last_phase_payload = snapshot.phase_payload
-            yield make_sse_event("status", snapshot.phase_payload)
-        for event_id, chunk in snapshot.chunks:
-            cursor = event_id
-            yield make_sse_event("story", chunk, event_id=event_id)
-
-        if snapshot.status == "completed":
-            yield make_sse_event("complete", snapshot.result.model_dump())
-            return
-        if snapshot.status == "failed":
-            payload = {"error": snapshot.error or "Daily regeneration failed"}
-            if snapshot.failure:
-                payload.update(snapshot.failure)
-            yield make_sse_event("error", payload)
-            return
-
-        now = asyncio.get_running_loop().time()
-        if now - last_heartbeat >= HEARTBEAT_INTERVAL:
-            last_heartbeat = now
-            yield make_sse_event("status", {"phase": snapshot.phase, "heartbeat": True})
-        await asyncio.sleep(0.1)
+    phase = "resuming"
+    if should_start:
+        phase = "regenerating" if operation.key.resolved_mode == "replace_current" else "generating"
+    initial_status = {"phase": phase}
+    if should_start:
+        initial_status.update(
+            operation_id=operation.operation_id, requested_intent="replace_current",
+            resolved_mode=operation.key.resolved_mode,
+        )
+    yield make_sse_event("status", initial_status)
+    async for frame in _stream_saved_operation(operation, game_loop, game_id, session, last_event_id):
+        yield frame
 
 
 def regenerate_weekly_event(
@@ -1461,9 +1498,13 @@ def regenerate_weekly_event(
     session: Any,
     *,
     status_callback: Optional[Callable[[Any], None]] = None,
+    key: Optional[EventGenerationKey] = None,
 ) -> Any:
     """Run the synchronous and streaming legacy routes under the same save boundary."""
     with _get_game_state_lock(game_id):
+        if key:
+            _verify_generation_key(game_loop, game_id, key)
+        game_loop, transaction = private_generation(game_loop, game_id, session)
         state = game_loop.player_state
         before = copy.deepcopy(state)
         previous_event = copy.deepcopy(game_loop.current_event)
@@ -1483,9 +1524,13 @@ def regenerate_weekly_event(
             )
             if not event or not event.options:
                 raise ValueError("Failed to generate valid event with options")
+            if previous_event is not None:
+                event.event_id = previous_event.event_id
+                event.revision = previous_event.revision + 1
+                state.current_event_data = event.model_dump()
             state.resume_view = None
             mark_scene_replacement(state)
-            if not _persist_generated_event_state(game_loop, game_id):
+            if not _persist_generated_event_state(game_loop, game_id, transaction):
                 raise StoryGenerationFailure(
                     "Generated story could not be persisted",
                     failure_code=GenerationFailureCode.PERSISTENCE_FAILED,
@@ -1495,183 +1540,30 @@ def regenerate_weekly_event(
                 setattr(state, field, getattr(before, field))
             game_loop.current_event = previous_event
             raise
-        if session is not None:
-            session.clear_options_cache()
-            session.clear_sse_cache()
+        _clear_replaced_cache(session)
         return event
+
+
+def _clear_replaced_cache(session: Any) -> None:
+    """Optional cache maintenance cannot fail an already committed chapter."""
+    try:
+        session.clear_options_cache()
+        session.clear_sse_cache()
+    except Exception as exc:
+        logger.warning("Replacement cache invalidation failed error_type=%s", type(exc).__name__)
 
 
 async def stream_regenerate(
     game_loop, game_id: int, session=None, last_event_id: Optional[int] = None
 ):
-    """
-    Async generator that streams story regeneration via SSE.
-
-    ★ 统一流程：使用完整的 generate_round_event 流程，
-    确保一致性校验、关系事件、世界模型等都正常工作。
-
-    Yields SSE events: status, story (chunks), complete (final event).
-    """
-    from src.game.daily_timeline import is_daily_timeline
-
-    daily_mode = is_daily_timeline(game_loop.player_state)
-    if daily_mode and session is not None:
-        async for frame in _stream_daily_regeneration_operation(
-            game_loop,
-            game_id,
-            session,
-            last_event_id=last_event_id,
-        ):
-            yield frame
-        return
-
-    loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
-
-    # ★ 标记连接是否已关闭
-    closed = [False]
-
-    def stream_cb(text):
-        if closed[0] or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(q.put_nowait, ("story", text))
-        except RuntimeError:
-            closed[0] = True
-
-    def status_cb(status):
-        if closed[0] or loop.is_closed():
-            return
-        try:
-            payload = status if isinstance(status, dict) else {"phase": status}
-            loop.call_soon_threadsafe(q.put_nowait, ("status", payload))
-        except RuntimeError:
-            closed[0] = True
-
-    result_holder: list[Any] = [None]
-    error_holder: list[Optional[Exception]] = [None]
-    operation_id = uuid.uuid4().hex
-
-    def run() -> None:
-        try:
-            if daily_mode:
-                from src.game.daily_event_revision import regenerate_daily_event_atomically
-                from src.services.daily_recommended_prefetch import (
-                    ensure_daily_recommended_prefetch,
-                    invalidate_daily_recommended_prefetch_for_current_event,
-                )
-
-                with _get_game_state_lock(game_id):
-                    invalidate_daily_recommended_prefetch_for_current_event(
-                        game_id=game_id, game_loop=game_loop
-                    )
-                    new_event = regenerate_daily_event_atomically(
-                        game_loop,
-                        persist_callback=lambda candidate: get_db().save_game_progress(
-                            game_id, candidate
-                        ),
-                        status_callback=status_cb,
-                    )
-                    invalidate_daily_media_after_event_replacement(game_loop, game_id)
-                    _enqueue_accepted_daily_projection(
-                        game_id, new_event, game_loop.player_state, replacement=True
-                    )
-                    try:
-                        ensure_daily_recommended_prefetch(
-                            game_id=game_id, user_id=None, game_loop=game_loop
-                        )
-                    except Exception as error:
-                        emit_diagnostic(
-                            "story_postprocess", phase="prefetch", outcome="failed", error=error
-                        )
-            else:
-                new_event = regenerate_weekly_event(
-                    game_loop, game_id, session, status_callback=status_cb
-                )
-            result_holder[0] = new_event
-            stream_cb(new_event.event_description)
-        except Exception as error:
-            error_holder[0] = error
-        finally:
-            if not closed[0] and not loop.is_closed():
-                try:
-                    loop.call_soon_threadsafe(q.put_nowait, ("__done__", None))
-                except RuntimeError:
-                    closed[0] = True
-
-    # Tell client we're starting
-    yield make_sse_event("status", {"phase": "regenerating"})
-
-    _get_sse_thread_pool().submit(bind_current_context(run))
-
-    # Heartbeat + timeout: use module-level constants
-    last_event_time = asyncio.get_event_loop().time()
-
-    while True:
-        try:
-            event_type, data = await asyncio.wait_for(
-                q.get(), timeout=HEARTBEAT_INTERVAL
-            )
-            last_event_time = asyncio.get_event_loop().time()
-        except asyncio.TimeoutError:
-            elapsed = asyncio.get_event_loop().time() - last_event_time
-            if elapsed > SSE_STREAM_TIMEOUT:
-                quality_level = getattr(game_loop, "quality_level", None) or "expert"
-                failure = build_generation_failure(
-                    TimeoutError("regeneration stream timeout"),
-                    quality_level=getattr(quality_level, "value", quality_level),
-                    operation_id=operation_id,
-                ).to_dict()
-                yield make_sse_event("error", {"error": failure["summary"], **failure})
-                return
-            yield make_sse_event("status", {"phase": "processing", "heartbeat": True})
-            continue
-
-        if event_type == "__done__":
-            logger.info("[stream_regenerate] Received __done__ signal, breaking loop")
-            break
-
-        # ★ Handle retry status: clear cache before sending
-        if event_type == "status" and isinstance(data, dict):
-            clear_sse_cache_if_retry(data, session)
-
-        # Cache story chunks for reconnection support
-        if event_type == "story" and session is not None:
-            event_id = session.cache_sse_chunk(data)
-            yield make_sse_event(event_type, data, event_id=event_id)
-        else:
-            yield make_sse_event(event_type, data)
-
-    if error_holder[0] is not None:
-        quality_level = getattr(game_loop, "quality_level", None) or "expert"
-        failure = build_generation_failure(
-            error_holder[0],
-            quality_level=getattr(quality_level, "value", quality_level),
-            operation_id=operation_id,
-        ).to_dict()
-        yield make_sse_event(
-            "error",
-            {"error": failure["summary"], **failure},
-        )
-        if session is not None:
-            session.clear_sse_cache()
-        return
-
-    # Send complete event with full event data
-    event = result_holder[0]
-    logger.info(
-        f"[stream_regenerate] Sending complete event, event is None: {event is None}"
-    )
-    if event is not None:
-        event_data = event.model_dump()
-        logger.info(
-            f"[stream_regenerate] Complete event data keys: {list(event_data.keys())}"
-        )
-        yield make_sse_event("complete", event_data)
-
-    else:
-        logger.info("[stream_regenerate] Sending empty complete event (event is None)")
-        yield make_sse_event("complete", {"event_description": "", "options": []})
+    """Subscribe to a committed replacement without owning its worker."""
+    if session is None:
+        from src.api.session_store import GameLoopSession
+        session = GameLoopSession(game_loop=game_loop, game_id=game_id)
+    async for frame in _stream_daily_regeneration_operation(
+        game_loop, game_id, session, last_event_id=last_event_id
+    ):
+        yield frame
 
 
 def rewrite_current_story(

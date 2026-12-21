@@ -94,6 +94,9 @@ def regenerate_daily_event_atomically(
     with _mutation_lock(loop):
         original = _require_current(loop).model_copy(deep=True)
         original_state = loop.player_state.model_copy(deep=True)
+        require_source_event(original, original_state.current_event_data)
+        if original.story_date and original_state.timeline.get("current_date") != original.story_date:
+            raise StoryEditConflict("stale_daily_event_replacement")
         replacement_operation_id = operation_id or uuid.uuid4().hex
         loop._active_daily_replacement_operation_id = replacement_operation_id
         try:

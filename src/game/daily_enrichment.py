@@ -10,6 +10,16 @@ from src.game.world_model_updater import WorldModelUpdater
 from src.services.entity_recognition_materializer import materialize_recognized_entities
 
 
+def settled_record_identity(record: dict[str, Any]) -> tuple[Any, ...]:
+    """Allow summary and entity enrichment without crossing a different story branch."""
+    return tuple(record.get(key) for key in (
+        "event_id", "revision", "week", "round", "day_index", "story_date",
+        "event_description", "story_continuation", "choice", "choice_option_index",
+        "option_index", "selected_option_index", "options", "effects_applied", "effects",
+        "is_custom", "legacy_event_description", "legacy_story_continuation",
+    ))
+
+
 # The aggregate state has no per-entry event IDs. Use recorded patches to
 # protect changes made after a delayed day, including removals and resolutions.
 def _supersedes(category: str, old: dict[str, Any], newer: dict[str, Any]) -> bool:

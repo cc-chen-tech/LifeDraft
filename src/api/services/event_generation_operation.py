@@ -113,6 +113,8 @@ class EventGenerationOperation:
 
     def fail(self, error: str, *, failure: Optional[dict[str, Any]] = None) -> None:
         with self._lock:
+            # No subscriber may resume a candidate that failed its final save.
+            self._chunks.clear()
             self._result = None
             self._error = error
             self._failure = failure
@@ -144,7 +146,7 @@ class EventGenerationOperation:
 class EventGenerationCoordinator:
     """Own the current operation for one game session."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self._current: Optional[EventGenerationOperation] = None
 
