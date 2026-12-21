@@ -565,3 +565,55 @@ assert settings.get_image_api_key() == "inherited-image"
         },
         check=True,
     )
+
+
+def test_projection_reply_cannot_attach_to_a_new_game_after_deletion(projection_smoke):
+    """Delete the save on the wire, before the production SDK consumes the reply."""
+    from uuid import uuid4
+
+    from src.database.game_repository import GameRepository
+    from src.database.models import (
+        DailyWorldProjection,
+        DailyWorldProjectionAttempt,
+        Game,
+        GameState,
+        SessionLocal,
+        User,
+    )
+
+    generator, _, requests, _, _, collector = projection_smoke
+    crossed = {}
+
+    def replace_game(response):
+        response.raise_for_status()
+        games = GameRepository()
+        with SessionLocal.begin() as db:
+            old = db.query(Game).one()
+            fresh = User(private_id=uuid4().hex, public_id=uuid4().hex[:8])
+            db.add(fresh)
+            db.flush()
+            owner, old_id, next_owner = old.user_id, old.game_id, fresh.user_id
+        assert games.delete_saved_game(old_id, owner)
+        crossed["old"] = old_id
+        crossed["new"] = games.create_game(
+            user_id=next_owner, initial_state={"player_name": "new traveler"}
+        )
+
+    hooks = generator.ai_client.require_openai_client()._client.event_hooks["response"]
+    hooks.append(replace_game)
+    try:
+        with pytest.raises(RuntimeError, match="daily_projection_attempt_failed"):
+            model_smoke._run_projection_check(generator, collector)
+    finally:
+        hooks.remove(replace_game)
+
+    assert requests == ["/v1/chat/completions"]
+    assert crossed["old"] != crossed["new"]
+    with SessionLocal() as db:
+        task = db.query(DailyWorldProjection).one()
+        attempt = db.query(DailyWorldProjectionAttempt).one()
+        assert task.status == "superseded" and task.story_patch_json is None
+        assert attempt.outcome == "lease_lost"
+        assert db.get(Game, crossed["old"]) is None
+        assert db.get(Game, crossed["new"]).initial_state == {"player_name": "new traveler"}
+        assert not db.query(GameState).filter_by(game_id=crossed["new"]).count()

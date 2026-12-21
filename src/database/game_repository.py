@@ -5,7 +5,15 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import case, func
 
-from src.database.models import Game, GameState, SessionLocal, get_db
+from src.database.models import (
+    DailyRecommendedPrefetch,
+    DailyWorldProjection,
+    Game,
+    GameState,
+    SessionLocal,
+    User,
+    get_db,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -246,13 +254,39 @@ class GameRepository:
         """
         db = SessionLocal()
         try:
-            game = db.query(Game).filter(Game.game_id == game_id, Game.user_id == user_id).first()
+            owned = db.query(Game).filter(Game.game_id == game_id, Game.user_id == user_id)
+            if db.get_bind().dialect.name == "sqlite":
+                # Obtain the writer before loading children or revoking leases.
+                if not owned.update({Game.updated_at: Game.updated_at}, synchronize_session=False):
+                    return False
+            game = owned.with_for_update().one_or_none()
+            if game is None:
+                return False
 
-            if game:
-                db.delete(game)  # cascade 会自动删除关联的 states 和 decisions
-                db.commit()
-                return True
-            return False
+            # Withdraw only the deleted game's outstanding work. Retain the
+            # historical projection and attempt rows for audit.
+            db.query(DailyWorldProjection).filter(
+                DailyWorldProjection.game_id == game_id,
+                DailyWorldProjection.status.in_(
+                    ("pending", "running", "failed_retryable", "ready", "ready_no_change")
+                ),
+            ).update(
+                {"status": "superseded", "lease_owner": None, "lease_expires_at": None},
+                synchronize_session=False,
+            )
+            db.query(DailyRecommendedPrefetch).filter(
+                DailyRecommendedPrefetch.game_id == game_id,
+                DailyRecommendedPrefetch.status.notin_(("failed", "invalidated", "consumed")),
+            ).update(
+                {"status": "invalidated", "lease_token": None, "lease_expires_at": None},
+                synchronize_session=False,
+            )
+            db.query(User).filter(
+                User.user_id == user_id, User.last_active_game_id == game_id
+            ).update({"last_active_game_id": None}, synchronize_session=False)
+            db.delete(game)
+            db.commit()
+            return True
         finally:
             db.close()
 

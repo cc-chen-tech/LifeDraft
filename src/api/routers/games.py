@@ -364,19 +364,13 @@ async def delete_game(
     """Delete a saved game."""
     db = get_db()
 
-    # 检查是否是当前活跃游戏
-    active_game_id = db.get_active_game(user_id)
-
+    # The repository clears the matching active pointer in the delete transaction.
     success = db.delete_saved_game(game_id, user_id)
     if not success:
         raise HTTPException(status_code=404, detail="Game not found or not owned by user")
 
     # Also remove from session store
     session_store.remove(game_id, user_id)
-
-    # 如果删除的是活跃游戏，清除活跃引用
-    if active_game_id == game_id:
-        db.clear_active_game(user_id)
 
     return MessageResponse(message="Game deleted")
 
