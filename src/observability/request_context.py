@@ -40,13 +40,17 @@ def resolve_request_id(value: Optional[str]) -> str:
     return uuid.uuid4().hex
 
 
+def provided_operation_id(value: Optional[str]) -> Optional[str]:
+    """Validate the caller's ID without inventing a new operation on retry."""
+
+    candidate = (value or "").strip()
+    return candidate if _REQUEST_ID_PATTERN.fullmatch(candidate) else None
+
+
 def resolve_operation_id(value: Optional[str]) -> str:
     """Keep a bounded operation ID or generate an opaque ID for a request."""
 
-    candidate = (value or "").strip()
-    if _REQUEST_ID_PATTERN.fullmatch(candidate):
-        return candidate
-    return uuid.uuid4().hex
+    return provided_operation_id(value) or uuid.uuid4().hex
 
 
 def current_request_context() -> Optional[RequestContext]:

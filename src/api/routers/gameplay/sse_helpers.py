@@ -10,7 +10,8 @@ import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from threading import RLock
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
@@ -36,6 +37,7 @@ from src.api.services.event_generation_operation import (
     EventGenerationConflict,
     EventGenerationKey,
     EventGenerationOperation,
+    StaleRegeneration,
 )
 from src.api.services.generation_snapshot import (
     STALE,
@@ -43,6 +45,8 @@ from src.api.services.generation_snapshot import (
     private_generation,
     require_current_event,
 )
+from src.api.services.regeneration_receipts import fail_receipt, keep_reservation, reserve_or_replay
+from src.database.state_repository import StaleGameState
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
 from src.services.image.scene_source import saved_scene_state, scene_source
@@ -730,10 +734,6 @@ def build_event_generation_key(game_id: int, game_loop) -> EventGenerationKey:
     )
 
 
-class _ExpiredReplay(EventGenerationConflict):
-    """No recoverable operation remains for this cursor."""
-
-
 def _generation_conflict_frame() -> str:
     # A reconnect may fail before an operation exists. Give it the same
     # read-only recovery path as a revision conflict during delivery.
@@ -787,7 +787,9 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
             marker_saved = False
             try:
                 _verify_generation_key(game_loop, game_id, operation.key)
-                draft, transaction = private_generation(game_loop, game_id, session)
+                draft, transaction = private_generation(
+                    game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id
+                )
                 if transaction:
                     if not _set_generation_resume_view(
                         draft, game_id, "generating", transaction=transaction
@@ -1008,10 +1010,14 @@ async def _stream_saved_operation(
                 yield make_sse_event("error", {"error": "Event generation returned no result"})
                 return
             try:
+                check = partial(
+                    require_current_event, game_loop, game_id, session, snapshot.result,
+                    regeneration_digest=operation.key.regeneration_digest,
+                )
                 for event_id, chunk in snapshot.chunks:
-                    await asyncio.to_thread(require_current_event, game_loop, game_id, session, snapshot.result)
+                    await asyncio.to_thread(check)
                     yield make_sse_event("story", chunk, event_id=event_id)
-                await asyncio.to_thread(require_current_event, game_loop, game_id, session, snapshot.result)
+                await asyncio.to_thread(check)
                 yield make_sse_event("complete", snapshot.result.model_dump())
             except EventGenerationConflict:
                 yield _generation_conflict_frame()
@@ -1362,7 +1368,7 @@ def _run_daily_regeneration_operation_impl(
         if operation.key.stage == "weekly":
             event = regenerate_weekly_event(
                 game_loop, game_id, session, status_callback=operation.publish_phase,
-                key=operation.key,
+                key=operation.key, regeneration_receipt_id=operation.regeneration_receipt_id,
             )
             operation.publish_story(event.event_description)
             operation.complete(event)
@@ -1372,7 +1378,9 @@ def _run_daily_regeneration_operation_impl(
         from src.game.daily_event_revision import regenerate_daily_event_atomically
         with _get_game_state_lock(game_id):
             _verify_generation_key(game_loop, game_id, operation.key)
-            draft, transaction = private_generation(game_loop, game_id, session)
+            draft, transaction = private_generation(
+                game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id
+            )
             event = regenerate_daily_event_atomically(
                 draft,
                 operation_id=operation.operation_id,
@@ -1393,9 +1401,44 @@ def _run_daily_regeneration_operation_impl(
         operation.fail(failure["summary"], failure=failure)
 
 
-def _run_daily_operation(operation, game_loop, game_id: int, session) -> None:
-    """Dispatch a resolved daily operation to generation or atomic replacement."""
+def _run_daily_operation(
+    operation: EventGenerationOperation, game_loop: Any, game_id: int, session: Any,
+    *, replay_only: bool = False,
+) -> None:
+    """Dispatch replacement or recover its committed result without another provider call."""
+    digest = operation.key.regeneration_digest
+    try:
+        if digest:
+            if not replay_only:
+                operation.regeneration_receipt_id = reserve_or_replay(game_id, session.user_id, digest)
+            if operation.regeneration_receipt_id is None:
+                event = game_loop.current_event
+                require_current_event(
+                    game_loop, game_id, session, event, regeneration_digest=digest
+                )
+                operation.publish_story(event.event_description)
+                operation.complete(event)
+                return
+            with keep_reservation(operation.regeneration_receipt_id):
+                _dispatch_daily_operation(operation, game_loop, game_id, session)
+        else:
+            _dispatch_daily_operation(operation, game_loop, game_id, session)
+    except Exception as exc:
+        if isinstance(exc, StaleGameState):
+            exc = EventGenerationConflict(STALE)
+        failure = _generation_failure(exc, game_loop, operation)
+        operation.fail(failure["summary"], failure=failure)
+    finally:
+        if operation.regeneration_receipt_id is not None and operation.status != "completed":
+            try:
+                fail_receipt(operation.regeneration_receipt_id)
+            except Exception as exc:
+                logger.warning("Could not close failed regeneration error_type=%s", type(exc).__name__)
 
+
+def _dispatch_daily_operation(
+    operation: EventGenerationOperation, game_loop: Any, game_id: int, session: Any
+) -> None:
     operation.publish_phase(
         {
             "phase": (
@@ -1423,7 +1466,7 @@ def _daily_slot_matches(operation, key: EventGenerationKey) -> bool:
 
 def _get_or_start_daily_operation(
     game_loop: Any, game_id: int, session: Any, requested_intent: Any,
-    last_event_id: Optional[int],
+    last_event_id: Optional[int], *, regeneration_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     """Resolve and coalesce every daily ensure/replacement request."""
 
@@ -1433,44 +1476,54 @@ def _get_or_start_daily_operation(
     resolution = resolve_daily_generation_intent(requested_intent, current_event)
     key = _build_daily_operation_key(game_id, game_loop, resolution)
     return _join_or_start_operation(
-        game_loop, game_id, session, key, requested_intent, current_event, last_event_id
+        game_loop, game_id, session, key, requested_intent, current_event, last_event_id,
+        regeneration_digest=regeneration_digest,
     )
 
 
 def _join_or_start_operation(
     game_loop: Any, game_id: int, session: Any, key: EventGenerationKey,
     requested_intent: str, current_event: Any, last_event_id: Optional[int],
+    *, regeneration_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     # Joining a stream must not block the event loop behind the provider call.
     current = session.event_generation.current()
-    if last_event_id is not None:
+    if regeneration_digest:
+        key = replace(key, regeneration_digest=regeneration_digest)
+    elif last_event_id is not None:
         if current is not None and _daily_slot_matches(current, key) and current.key.stage == key.stage:
             # Recheck the committed version at delivery, including after a subscriber pause.
             return current, False
         if requested_intent == "replace_current":
             if current is not None and current.status == "running":
                 raise EventGenerationConflict("generation already running for another round")
-            raise _ExpiredReplay(STALE)
+            raise StaleRegeneration(STALE)
 
     operation, should_start = session.event_generation.get_or_create_for_slot(
-        key, restart_completed=(key.resolved_mode == "replace_current"),
+        key, restart_completed=(key.resolved_mode == "replace_current" or bool(regeneration_digest)),
     )
     if should_start:
         if key.resolved_mode == "return_existing":
             operation.complete(current_event)
         else:
             _get_sse_thread_pool().submit(
-                bind_current_context(_run_daily_operation, operation, game_loop, game_id, session)
+                bind_current_context(
+                    _run_daily_operation, operation, game_loop, game_id, session,
+                    replay_only=last_event_id is not None,
+                )
             )
     return operation, should_start
 
 
 def get_or_start_regeneration(
-    game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int] = None
+    game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int] = None,
+    *, regeneration_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     """Synchronous, streaming and reconnect requests share one producer per slot."""
     if is_daily_timeline(game_loop.player_state):
-        return _get_or_start_daily_regeneration(game_loop, game_id, session, last_event_id)
+        return _get_or_start_daily_regeneration(
+            game_loop, game_id, session, last_event_id, regeneration_digest=regeneration_digest
+        )
     current = game_loop.current_event
     key = EventGenerationKey(
         game_id=game_id, week=int(game_loop.player_state.week),
@@ -1480,12 +1533,14 @@ def get_or_start_regeneration(
         base_revision=current.revision if current else 0,
     )
     return _join_or_start_operation(
-        game_loop, game_id, session, key, "replace_current", current, last_event_id
+        game_loop, game_id, session, key, "replace_current", current, last_event_id,
+        regeneration_digest=regeneration_digest,
     )
 
 
 def _get_or_start_daily_regeneration(
-    game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int]
+    game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int],
+    *, regeneration_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     """Compatibility wrapper for the daily replacement subscriber."""
 
@@ -1495,6 +1550,7 @@ def _get_or_start_daily_regeneration(
         session,
         "replace_current",
         last_event_id,
+        regeneration_digest=regeneration_digest,
     )
 
 
@@ -1504,19 +1560,22 @@ async def _stream_daily_regeneration_operation(
     session,
     *,
     last_event_id: Optional[int],
+    regeneration_digest: Optional[str] = None,
 ):
     """Subscribe or reconnect to one durable daily replacement transaction."""
     try:
         operation, should_start = get_or_start_regeneration(
-            game_loop, game_id, session, last_event_id
+            game_loop, game_id, session, last_event_id, regeneration_digest=regeneration_digest
         )
-    except _ExpiredReplay:
+    except StaleRegeneration:
         yield _generation_conflict_frame()
         return
     except EventGenerationConflict as exc:
         yield make_sse_event("error", {"error": str(exc)})
         return
 
+    if last_event_id is not None:
+        should_start = False
     phase = "resuming"
     if should_start:
         phase = "regenerating" if operation.key.resolved_mode == "replace_current" else "generating"
@@ -1538,12 +1597,15 @@ def regenerate_weekly_event(
     *,
     status_callback: Optional[Callable[[Any], None]] = None,
     key: Optional[EventGenerationKey] = None,
+    regeneration_receipt_id: Optional[int] = None,
 ) -> Any:
     """Run the synchronous and streaming legacy routes under the same save boundary."""
     with _get_game_state_lock(game_id):
         if key:
             _verify_generation_key(game_loop, game_id, key)
-        game_loop, transaction = private_generation(game_loop, game_id, session)
+        game_loop, transaction = private_generation(
+            game_loop, game_id, session, regeneration_receipt_id=regeneration_receipt_id
+        )
         state = game_loop.player_state
         before = copy.deepcopy(state)
         previous_event = copy.deepcopy(game_loop.current_event)
@@ -1593,14 +1655,16 @@ def _clear_replaced_cache(session: Any) -> None:
 
 
 async def stream_regenerate(
-    game_loop, game_id: int, session=None, last_event_id: Optional[int] = None
+    game_loop, game_id: int, session=None, last_event_id: Optional[int] = None,
+    *, regeneration_digest: Optional[str] = None,
 ):
     """Subscribe to a committed replacement without owning its worker."""
     if session is None:
         from src.api.session_store import GameLoopSession
         session = GameLoopSession(game_loop=game_loop, game_id=game_id)
     async for frame in _stream_daily_regeneration_operation(
-        game_loop, game_id, session, last_event_id=last_event_id
+        game_loop, game_id, session, last_event_id=last_event_id,
+        regeneration_digest=regeneration_digest,
     ):
         yield frame
 

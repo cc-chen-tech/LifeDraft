@@ -29,8 +29,10 @@ from src.api.schemas import (
 )
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import require_current_event
+from src.api.services.regeneration_receipts import regeneration_digest
 from src.api.session_store import GameLoopSession
 from src.game.assistant_grounding import AssistantGroundingService
+from src.observability.request_context import provided_operation_id
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -41,6 +43,16 @@ def _is_api_contract_probe(request: Request) -> bool:
     if os.getenv("E2E_CONTRACT_PROBE_FAST") != "1":
         return False
     return request.headers.get("x-e2e-contract-probe") == "1"
+
+
+def _regeneration_digest(request: Request, game_id: int, user_id: Optional[int]) -> Optional[str]:
+    values = request.headers.getlist("X-Operation-ID")
+    if not values:
+        return None
+    operation_id = provided_operation_id(values[0])
+    if len(values) != 1 or operation_id is None:
+        raise HTTPException(status_code=400, detail="Invalid X-Operation-ID")
+    return regeneration_digest(operation_id, game_id, user_id)
 
 
 def _rewrite_fields(req: RewriteStoryRequest, session: GameLoopSession) -> dict[str, Any]:
@@ -89,7 +101,10 @@ async def regenerate_story(
     game_loop = session.game_loop
 
     try:
-        operation, _ = get_or_start_regeneration(game_loop, game_id, session)
+        digest = _regeneration_digest(request, game_id, user_id)
+        operation, _ = get_or_start_regeneration(
+            game_loop, game_id, session, regeneration_digest=digest
+        )
         snapshot = await wait_for_event_generation(operation)
         if snapshot.status == "failed" or snapshot.result is None:
             code = (snapshot.failure or {}).get("code")
@@ -97,7 +112,10 @@ async def regenerate_story(
                 status_code=409 if code == "STALE_EVENT_REVISION" else 500,
                 detail=snapshot.error or "Story regeneration failed",
             )
-        await asyncio.to_thread(require_current_event, game_loop, game_id, session, snapshot.result)
+        await asyncio.to_thread(
+            require_current_event, game_loop, game_id, session, snapshot.result,
+            regeneration_digest=digest,
+        )
         return {
             "new_story": snapshot.result.event_description,
             "event": snapshot.result.model_dump(),
@@ -161,7 +179,10 @@ async def regenerate_story_stream(
         raise HTTPException(status_code=400, detail="Invalid Last-Event-ID") from exc
 
     return StreamingResponse(
-        stream_regenerate(game_loop, game_id, session, last_event_id),
+        stream_regenerate(
+            game_loop, game_id, session, last_event_id,
+            regeneration_digest=_regeneration_digest(request, game_id, user_id),
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
