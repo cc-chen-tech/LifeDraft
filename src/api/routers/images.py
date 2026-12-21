@@ -42,6 +42,7 @@ from src.database.models import Game
 from src.database.models import Image as ImageModel
 from src.database.models import PortraitImageGenerationJob, SceneImage, User
 from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene
+from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
 from src.services.image.scene_source import (
     SceneSource, SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_history, scene_source,
 )
@@ -353,15 +354,24 @@ def verify_image_ownership(db: Session, image_id: int, user_id: int) -> ImageMod
     Raises:
         HTTPException: 如果图片不存在或不属于该用户
     """
+    return _owned_image(db, image_id, user_id)[0]
+
+
+def _owned_image(db: Session, image_id: int, user_id: int) -> tuple[ImageModel, Game]:
     image = db.query(ImageModel).filter(ImageModel.image_id == image_id).first()
 
     if not image:
         raise HTTPException(status_code=404, detail="图片不存在")
 
-    # 验证游戏归属权
-    verify_game_ownership(db, int(image.game_id), user_id)  # type: ignore[arg-type]
+    game = verify_game_ownership(db, int(image.game_id), user_id)  # type: ignore[arg-type]
+    return image, game
 
-    return image
+
+def _image_write_origin(db: Session, image_id: int, user_id: Optional[int]) -> ImageWriteOrigin:
+    if not user_id:
+        raise HTTPException(status_code=401, detail="未登录")
+    image, game = _owned_image(db, image_id, user_id)
+    return ImageWriteOrigin.capture(image, game)
 
 
 @router.post("/generate", response_model=ImageListResponse)
@@ -607,6 +617,7 @@ def _enqueue_main_portrait_regeneration(
             "entity_key": "player_main",
             "operation": operation,
             "source_image_id": int(source.image_id),
+            "source_fingerprint": StoredImage.capture(source).fingerprint(),
             "feedback": feedback,
             "new_description": new_description,
             "use_deepseek_prompt": use_deepseek_prompt,
@@ -1034,7 +1045,7 @@ async def regenerate_opening_illustration(
 async def regenerate_image(
     req: RegenerateImageRequest,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     重新生成图片（保持人物一致性）
@@ -1043,12 +1054,7 @@ async def regenerate_image(
     """
     logger.info(f"Regenerating image: id={req.image_id}, feedback={req.feedback}")
 
-    # ★ 权限验证：必须登录
-    if not user:
-        raise HTTPException(status_code=401, detail="未登录")
-
-    # ★ 权限验证：验证图片归属（会自动验证游戏归属）
-    verify_image_ownership(db, req.image_id, user)  # user 已经是 user_id (int)
+    origin = _image_write_origin(db, req.image_id, user)
 
     try:
         service = ImageService(db)
@@ -1057,6 +1063,7 @@ async def regenerate_image(
             image_id=req.image_id,
             feedback=req.feedback,
             new_description=req.new_description,
+            expected_origin=origin,
         )
 
         return ImageListResponse(
@@ -1092,6 +1099,8 @@ async def regenerate_image(
             status_code=400,
             detail="您的修改描述可能包含敏感内容，无法生成图片。请尝试使用其他描述方式，如：穿着简洁的衣服、换一套服装等。",
         )
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Image regeneration failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1107,7 +1116,7 @@ async def regenerate_image(
 async def regenerate_fresh_image(
     req: RegenerateFreshImageRequest,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     完全重新生成图片（抛弃历史修改）
@@ -1119,12 +1128,7 @@ async def regenerate_fresh_image(
         f"Fresh regenerating image: id={req.image_id}, use_deepseek={req.use_deepseek_prompt}"
     )
 
-    # ★ 权限验证：必须登录
-    if not user:
-        raise HTTPException(status_code=401, detail="未登录")
-
-    # ★ 权限验证：验证图片归属
-    verify_image_ownership(db, req.image_id, user)
+    origin = _image_write_origin(db, req.image_id, user)
 
     try:
         service = ImageService(db)
@@ -1132,6 +1136,7 @@ async def regenerate_fresh_image(
             service.regenerate_fresh_image,
             image_id=req.image_id,
             use_deepseek_prompt=req.use_deepseek_prompt,
+            expected_origin=origin,
         )
 
         return ImageListResponse(
@@ -1167,6 +1172,8 @@ async def regenerate_fresh_image(
             status_code=400,
             detail="生成图片时触发了内容安全审核。请稍后重试，或尝试完全重新生成。",
         )
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Fresh image regeneration failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1803,14 +1810,15 @@ async def get_image(
 async def delete_image(
     image_id: int,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """删除图片（软删除，标记为不活跃）"""
-    service = ImageService(db)
-    image_model = service.get_image(image_id)
-
-    if not image_model:
-        raise HTTPException(status_code=404, detail="图片不存在")
+    origin = _image_write_origin(db, image_id, user)
+    locked = lock_image_game(db, origin.image.game_id)
+    image_model = origin.reload(db, for_update=True) if locked else None
+    if image_model is None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(ImageWriteConflict()))
 
     # 软删除
     image_model.is_active = False  # type: ignore[assignment]

@@ -21,7 +21,7 @@ from src.services.image import ImageContentError as ImageContentError
 from src.services.image import ImageProviderServiceError as ImageProviderServiceError
 from src.services.image import ImageServiceError as ImageServiceError
 from src.services.image.character_service import CharacterImageService
-from src.services.image.ownership import StoredImage
+from src.services.image.ownership import ImageWriteOrigin, StoredImage
 from src.services.image.scene_service import SceneImageService
 from src.services.image.scene_prefetch import DailyScene, PreparedScene
 from src.services.image.scene_source import (
@@ -148,6 +148,7 @@ class ImageService:
         feedback: Optional[str] = None,
         new_description: Optional[str] = None,
         defer_activation: bool = False,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> List[ImageModel]:
         """重新生成图片（保持人物一致性）"""
         return self._character_service.regenerate_image(
@@ -155,6 +156,7 @@ class ImageService:
             feedback=feedback,
             new_description=new_description,
             defer_activation=defer_activation,
+            expected_origin=expected_origin,
             build_description_func=self._build_description_from_settings,
             extract_era_func=self._extract_era_from_settings,
         )
@@ -164,12 +166,14 @@ class ImageService:
         image_id: int,
         use_deepseek_prompt: bool = True,
         defer_activation: bool = False,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> List[ImageModel]:
         """完全重新生成图片（抛弃历史修改）"""
         return self._character_service.regenerate_fresh_image(
             image_id=image_id,
             use_deepseek_prompt=use_deepseek_prompt,
             defer_activation=defer_activation,
+            expected_origin=expected_origin,
             build_description_func=self._build_description_from_settings,
             extract_era_func=self._extract_era_from_settings,
         )

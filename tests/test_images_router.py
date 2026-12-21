@@ -548,18 +548,8 @@ class TestGetImageEndpoint:
 class TestDeleteImageEndpoint:
     """Test DELETE /{image_id} endpoint."""
 
-    @patch("src.api.routers.images.ImageService")
-    def test_delete_image_not_found(self, mock_service_class, client):
-        """Test deleting non-existent image."""
-        mock_service = MagicMock()
-        mock_service.get_image.return_value = None
-        mock_service_class.return_value = mock_service
-
-        with patch("src.api.routers.images.get_session") as mock_session_gen:
-            mock_session_gen.return_value = iter([MagicMock()])
-            response = client.delete("/images/999")
-
-        assert response.status_code == 404
+    def test_delete_image_requires_login(self, client):
+        assert client.delete("/images/999").status_code == 401
 
 
 class TestImageMetadataEndpointsWithoutProviderConfig:
@@ -583,23 +573,20 @@ class TestImageMetadataEndpointsWithoutProviderConfig:
 
         assert response.status_code == 404
 
-    def test_delete_missing_image_returns_404_without_image_api_key(self, app, monkeypatch):
-        monkeypatch.setattr(Settings, "IMAGE_API_KEY", None)
-        monkeypatch.setattr(Settings, "OPENAI_API_KEY", None)
+    @pytest.mark.asyncio
+    async def test_delete_missing_image_returns_404_without_image_api_key(self, db_session):
+        from fastapi import HTTPException
+        from src.api.routers.images import delete_image
 
-        mock_db = MagicMock()
-        mock_db.query.return_value.filter.return_value.first.return_value = None
-
-        def override_get_session():
-            yield mock_db
-
-        app.dependency_overrides[get_session] = override_get_session
+        key, openai_key = Settings.IMAGE_API_KEY, Settings.OPENAI_API_KEY
+        Settings.IMAGE_API_KEY = Settings.OPENAI_API_KEY = None
         try:
-            response = TestClient(app, raise_server_exceptions=False).delete("/images/999999")
+            with pytest.raises(HTTPException) as error:
+                await delete_image(999999, db=db_session, user=1)
         finally:
-            app.dependency_overrides.clear()
+            Settings.IMAGE_API_KEY, Settings.OPENAI_API_KEY = key, openai_key
 
-        assert response.status_code == 404
+        assert error.value.status_code == 404
 
 
 # ==================== Path Traversal Security Tests ====================

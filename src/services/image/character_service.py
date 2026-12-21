@@ -17,7 +17,7 @@ from src.database.models import PortraitCandidateBatch, PortraitCandidateSlot
 from src.services.image import (ImageContentError, PortraitReferenceUnavailable,
                                 ImageProviderServiceError,
                                 ImageServiceError)
-from src.services.image.ownership import StoredImage
+from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
 from src.services.image_storage import ImageStorageService
 from src.observability.diagnostics import emit_diagnostic
 
@@ -311,24 +311,45 @@ class CharacterImageService:
             query = query.filter_by(entity_name=image.entity_name)
         return query.populate_existing().all()
 
-    def _publish_redraw(self, source: StoredImage, prior: set[StoredImage],
-                        generated: List[ImageModel]) -> None:
-        """Publish a synchronous redraw only over the images it started from."""
-        from src.services.portrait_candidate_jobs import _lock_game
+    def _redraw_source(
+        self, image_id: int, defer_activation: bool, expected_origin: Optional[ImageWriteOrigin],
+    ) -> tuple[ImageModel, StoredImage, set[StoredImage]]:
+        if expected_origin is not None:
+            original = expected_origin.reload(self.db)
+            if original is None or original.image_id != image_id or not original.is_active:
+                raise ImageWriteConflict()
+        else:
+            original = self.db.query(ImageModel).filter(ImageModel.image_id == image_id).first()
+            if original is None:
+                raise ImageServiceError(f"图片不存在: {image_id}")
 
+        source = StoredImage.capture(original)
+        prior = set() if defer_activation else {
+            StoredImage.capture(row) for row in self._active_group(original)
+        }
+        if expected_origin is not None and not defer_activation and source not in prior:
+            raise ImageWriteConflict()
+        return original, source, prior
+
+    def _publish_redraw(
+        self, source: StoredImage, prior: set[StoredImage], generated: List[ImageModel],
+        expected_origin: Optional[ImageWriteOrigin],
+    ) -> None:
+        """Publish a synchronous redraw only over the images it started from."""
         replacements = [StoredImage.capture(image) for image in generated]
-        locked = _lock_game(self.db, source.game_id)
-        current = source.reload(self.db)
+        locked = lock_image_game(self.db, source.game_id)
+        current = source.reload(self.db, for_update=True)
         previous = self._active_group(current) if current is not None else []
         if (
             not locked or current is None or not current.is_active
+            or (expected_origin is not None and not expected_origin.matches_game(self.db))
             or prior != {StoredImage.capture(row) for row in previous}
             or any(ref.game_id != source.game_id or ref.reload(self.db) is None
                    for ref in replacements)
         ):
             self.db.rollback()
             self._delete_image_files(replacements)
-            raise ImageServiceError("原图片已变更，请刷新后重试")
+            raise ImageWriteConflict()
         for row in previous:
             row.is_active = False
         for row in generated:
@@ -344,6 +365,7 @@ class CharacterImageService:
         build_description_func: Optional[Callable[[Dict[str, Any]], str]] = None,
         extract_era_func: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
         defer_activation: bool = False,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> List[ImageModel]:
         """
         重新生成图片（保持人物一致性）
@@ -360,15 +382,7 @@ class CharacterImageService:
         """
         logger.info(f"Regenerating image: {image_id}, feedback: {feedback}")
 
-        original = self.db.query(ImageModel).filter(ImageModel.image_id == image_id).first()
-
-        if not original:
-            raise ImageServiceError(f"图片不存在: {image_id}")
-
-        source = StoredImage.capture(original)
-        prior = set() if defer_activation else {
-            StoredImage.capture(row) for row in self._active_group(original)
-        }
+        original, source, prior = self._redraw_source(image_id, defer_activation, expected_origin)
         metadata: Dict[str, Any] = original.metadata_json or {}  # type: ignore[assignment]
         char_settings = metadata.get("characterSettings", {})
 
@@ -421,12 +435,12 @@ class CharacterImageService:
             )
 
             if not defer_activation:
-                self._publish_redraw(source, prior, new_images)
+                self._publish_redraw(source, prior, new_images, expected_origin)
             return new_images
 
         except ImageContentError:
             raise
-        except ImageProviderServiceError:
+        except (ImageProviderServiceError, ImageWriteConflict):
             raise
         except Exception as e:
             logger.error(f"Failed to regenerate image: {e}")
@@ -440,6 +454,7 @@ class CharacterImageService:
         extract_era_func: Optional[Callable[[Dict[str, Any]], Optional[str]]] = None,
         use_deepseek_prompt: bool = True,
         defer_activation: bool = False,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> List[ImageModel]:
         """
         完全重新生成图片（抛弃历史修改）
@@ -455,15 +470,7 @@ class CharacterImageService:
         """
         logger.info(f"Fresh regenerating image: {image_id}, use_deepseek={use_deepseek_prompt}")
 
-        original = self.db.query(ImageModel).filter(ImageModel.image_id == image_id).first()
-
-        if not original:
-            raise ImageServiceError(f"图片不存在: {image_id}")
-
-        source = StoredImage.capture(original)
-        prior = set() if defer_activation else {
-            StoredImage.capture(row) for row in self._active_group(original)
-        }
+        original, source, prior = self._redraw_source(image_id, defer_activation, expected_origin)
         metadata: Dict[str, Any] = original.metadata_json or {}  # type: ignore[assignment]
         char_settings = metadata.get("characterSettings", {})
 
@@ -515,10 +522,10 @@ class CharacterImageService:
             )
 
             if not defer_activation:
-                self._publish_redraw(source, prior, new_images)
+                self._publish_redraw(source, prior, new_images, expected_origin)
             return new_images
 
-        except ImageProviderServiceError:
+        except (ImageProviderServiceError, ImageWriteConflict):
             raise
         except Exception as e:
             logger.error(f"Failed to fresh regenerate image: {e}")
