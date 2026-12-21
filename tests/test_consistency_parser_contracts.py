@@ -302,3 +302,39 @@ def test_every_incomplete_review_after_a_key_has_started_fails_closed():
     for limit in range(2, len(stop)):
         with pytest.raises(ValueError):
             _review_object(stop[:limit] + "\n" + _CLEAN)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_independent_literals_do_not_form_keys_across_a_prose_boundary(first):
+    for note in ('说明符号 "{" 和 ":"。', '说明 "{"和":"。', '"{" and ": ..."',
+                 '检查 "left {" 与 "right }"。', '看 "\\u007b" 与 ":"。'):
+        parts = [note, _CLEAN] if first else [_CLEAN, note]
+        result = ConsistencyValidator(None)._parse_validation_response("\n".join(parts), "zh")
+        assert result.passed, note
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_an_unclosed_quote_cannot_hide_a_partial_object(first):
+    from src.ai.consistency_validator import _review_object
+
+    for prefix in ('游离引号 " 后跟残缺判定 ', '"', 'A stray " then '):
+        for fragment in ('{"issues"', '{ "should_retry"', r'{"iss\u0075es"', '{"iss'):
+            note = prefix + fragment
+            parts = [note, _CLEAN] if first else [_CLEAN, note]
+            with pytest.raises(ValueError):
+                _review_object("\n".join(parts))
+
+
+def test_stray_quote_before_any_decision_prefix_does_not_suppress_the_object():
+    from src.ai.consistency_validator import _review_object
+
+    for intro in ('{"issues":', r'{"iss\u0075es":', '{"meta":"hint","issues":'):
+        stop = intro + '[' + _STOP + '],"should_retry":false}'
+        # Two characters alone after a quotation mark form the literal "{".
+        # Once a key starts there is evidence of an overlapping decision.
+        for end in range(3, len(stop) + 1):
+            fragment = '游离引号 " 后跟残缺判定 ' + stop[:end]
+            for separator in ("", " ", "\n", "\r\n"):
+                for a, b in ((fragment, _CLEAN), (_CLEAN, fragment)):
+                    with pytest.raises(ValueError):
+                        _review_object(a + separator + b)

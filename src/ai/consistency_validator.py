@@ -26,7 +26,27 @@ def _review_fields(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
 # Only locate possible starts. The JSON decoder owns the full value, including
 # escaped quotes, braces and examples in quoted commentary or evidence.
 _REVIEW_START = re.compile(r'"|\{\s*(?=["}])|\[\s*(?=[\[{"0-9-]|true\b|false\b|null\b)')
-_OBJECT_KEY = re.compile(r'"(?:[^"\\]|\\.)*"\s*:')
+
+
+# An ASCII field (including the start of an escape) attached directly
+# to the closing quote is ambiguous even if the key was cut short.
+_ATTACHED_FIELD = re.compile(r"[a-zA-Z0-9_\\]")
+
+
+def _check_quoted_boundary(decoder: json.JSONDecoder, text: str, start: int, end: int) -> None:
+    """A closing prose quote must not consume the opening quote of an object key."""
+    raw = text[start + 1:end - 1].rstrip()
+    if not raw.endswith("{"):
+        return
+    if _ATTACHED_FIELD.match(text, end):
+        raise ValueError("Ambiguous first key in consistency response")
+    # Check for a *complete* alternate object even with an unusual first
+    # key. Never pair quotes across independent symbols like "{" and ":".
+    try:
+        decoder.raw_decode(text, start + len(raw))
+    except json.JSONDecodeError:
+        return
+    raise ValueError("Overlapping prose and consistency object")
 
 
 def _review_object(response: str) -> Dict[str, Any]:
@@ -48,10 +68,7 @@ def _review_object(response: str) -> Dict[str, Any]:
             offset = match.end()
             continue
         if isinstance(value, str):
-            # A stray opener can pair with the first key's quote. Do not let
-            # an ambiguous string boundary swallow the start of an object.
-            if value.rstrip().endswith("{") and _OBJECT_KEY.match(response, offset - 1):
-                raise ValueError("Overlapping prose and consistency object")
+            _check_quoted_boundary(decoder, response, match.start(), offset)
             continue
         if isinstance(value, list) and not any(isinstance(i, (list, dict)) for i in value):
             continue  # Numbered notes such as [1] contain no verdict.
