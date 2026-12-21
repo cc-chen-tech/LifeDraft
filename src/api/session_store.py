@@ -225,6 +225,7 @@ class SessionStore:
         language: str = "zh",
         *,
         preview: Optional["SavePointPreview"] = None,
+        only_if_absent: bool = False,
     ) -> GameLoopSession:
         """Create or update a session.
 
@@ -240,6 +241,9 @@ class SessionStore:
 
         with self._lock:
             existing_session = self._sessions.get(key)
+            # A slow cold load must not rebind a newer owner or displace a preview.
+            if only_if_absent and existing_session is not None and not existing_session.is_expired:
+                return existing_session
             if (
                 existing_session is not None
                 and not existing_session.is_expired
@@ -279,6 +283,13 @@ class SessionStore:
                 logger.info(f"Session removed: {key}")
                 return True
         return False
+
+    def remove_if_current(self, session: GameLoopSession, game_loop: GameLoop) -> None:
+        """Discard a stale owner without evicting a concurrent reload, even when put reused the wrapper."""
+        key = self.make_key(session.game_id, session.user_id)
+        with self._lock:
+            if self._sessions.get(key) is session and session.game_loop is game_loop:
+                self._retire_locked(key)
 
     def remove_game_sessions(self, game_id: int) -> int:
         """Invalidate every in-process owner session for one restored game."""

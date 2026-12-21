@@ -10,11 +10,12 @@ import json
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from threading import RLock
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
 from weakref import WeakValueDictionary
 
 from sqlalchemy import or_
@@ -47,6 +48,8 @@ from src.api.services.generation_snapshot import (
 )
 from src.api.services.regeneration_receipts import fail_receipt, keep_reservation, reserve_or_replay
 from src.database.state_repository import StaleGameState
+from src.api.session_store import session_store
+from src.api.services.session_service import discard_rewound_session
 from src.api.services.weekly_choice import WeeklyChoice, saved_weekly_result, settle_weekly_choice
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
@@ -1098,6 +1101,7 @@ def _settle_daily_choice(
             not reconnect and event is not None and (event.event_id, event.revision) == (event_id, revision)
         )
         source_id, source = _daily_choice_snapshot(game_loop, game_id, event if settling else None, event_id)
+        require_owner()
         if settling:
             game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
         if settling and get_feature("daily_recommended_prefetch"):
@@ -1174,7 +1178,8 @@ async def stream_choice(
                     game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
                     session=session, reconnect=last_event_id is not None,
                 )
-        except (ValueError, TypeError, KeyError) as e:
+        except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
+            discard_rewound_session(session, game_loop)
             logger.warning(f"[stream_choice] Data error in run(): {e}")
             error_holder[0] = e
         except Exception as e:
@@ -1244,6 +1249,7 @@ async def stream_choice(
                 ):
                     raise EventGenerationConflict(STALE)
         except EventGenerationConflict as exc:
+            await asyncio.to_thread(discard_rewound_session, session, game_loop)
             yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
             return
     yield make_sse_event("complete", result)
@@ -1631,6 +1637,17 @@ async def stream_regenerate(
         yield frame
 
 
+@contextmanager
+def _retire_stale_edit(session: Any, game_loop: Any) -> Iterator[None]:
+    try:
+        yield
+    except StaleGameState:
+        # Another process can confirm a rewind even while this worker is saving.
+        if session is not None:
+            session_store.remove_if_current(session, game_loop)
+        raise
+
+
 def rewrite_current_story(
     game_loop,
     game_id: int,
@@ -1643,18 +1660,28 @@ def rewrite_current_story(
     from src.game.daily_event_revision import _mutation_lock, rewrite_daily_event_atomically
 
     edit = StoryEdit(**fields)
-    with _get_game_state_lock(game_id), _mutation_lock(game_loop):
+    with _get_game_state_lock(game_id), _mutation_lock(game_loop), _retire_stale_edit(session, game_loop):
         state = game_loop.player_state
         original = game_loop.current_event
         daily = is_daily_timeline(state)
+        # Legacy weekly previews have no current event, but still belong to
+        # the same branch that admitted the request before the stream opened.
+        db = get_db()
+        saved = db.load_game_state(game_id)
+        if saved and (state is None or saved.get("save_branch") != state.save_branch):
+            raise StaleGameState("stale_save_branch")
         if original is not None:
             original = original.model_copy(deep=True)
-            db = get_db()
-            saved = db.load_game_state(game_id)
             require_source_snapshot(original, saved, state)
         elif daily:
             raise StoryEditConflict("stale_story_edit")
 
+        # The wrapper can be retired or rebound after the first SSE frame or
+        # even during the snapshot read. Check before replay or inference.
+        if session is not None and (
+            session.retired or session.preview or session.game_id != game_id or session.game_loop is not game_loop
+        ):
+            raise StoryEditConflict("stale_story_edit")
         if daily:
             event = rewrite_daily_event_atomically(
                 game_loop,
@@ -1738,7 +1765,7 @@ def _after_daily_edit(game_id: int, game_loop, event, session) -> None:
 
 
 def rewrite_error(exc: Exception) -> tuple[int, str]:
-    if isinstance(exc, StoryEditConflict):
+    if isinstance(exc, (StoryEditConflict, StaleGameState)):
         return 409, "故事版本已更新，请刷新后重新选择要改写的内容。"
     if isinstance(exc, InvalidStoryEdit):
         return 422, "请输入改写要求，并选择唯一的原文片段。"

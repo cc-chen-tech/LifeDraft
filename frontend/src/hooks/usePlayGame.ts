@@ -242,6 +242,15 @@ export function usePlayGame() {
     recoverChoiceGeneration,
   } = useChoiceHandler({
     gameId,
+    visibleEvent: currentEvent,
+    onStoryConflict: () => {
+      const message = "章节版本已变化，请读取已保存的章节。";
+      setDailyGenerationCommand({
+        ...INITIAL_DAILY_GENERATION_COMMAND,
+        status: "failed",
+        failure: { code: "STORY_VERSION_CONFLICT", summary: message, message, retryable: true },
+      });
+    },
     runTokenRef,
     abortRef,
     generatingRef,

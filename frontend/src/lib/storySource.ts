@@ -2,6 +2,12 @@ import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
 import type { GameEvent } from "./types";
 
+// Omission is reserved for legacy clients. An original save and a confirmed
+// rewind may have the exact same event and revision.
+export function storyBranchHeaders(saveBranch?: string) {
+  return { "X-Story-Source-Branch": saveBranch ?? "original" };
+}
+
 // Match story_source_digest on the server. Preserve the original line breaks
 // and choice order. Maps become pairs so even numeric names stay sorted.
 function pairs(fields: Record<string, unknown>): unknown[] {

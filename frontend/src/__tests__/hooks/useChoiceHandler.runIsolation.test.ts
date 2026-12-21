@@ -396,7 +396,7 @@ describe("useChoiceHandler run isolation", () => {
   it.each([
     ["normal", (result: ReturnType<typeof useChoiceHandler>) => result.handleChoice(0)],
     ["custom", (result: ReturnType<typeof useChoiceHandler>) => result.handleCustomChoice("B custom")],
-  ] as const)("retries a restored %s choice at most once after repeated 404 responses", async (_kind, start) => {
+  ] as const)("fails an unversioned %s choice on 404 without a second write", async (_kind, start) => {
     const callbacks: StreamCallbacks[] = [];
     mockStreamChoice.mockImplementation(pendingStream(callbacks));
     mockStreamCustomChoice.mockImplementation(pendingStream(callbacks));
@@ -420,14 +420,11 @@ describe("useChoiceHandler run isolation", () => {
     act(() => {
       callbacks[0].onError?.(new Error("404 Not Found"));
     });
-    await waitFor(() => expect(callbacks).toHaveLength(2));
-    act(() => {
-      callbacks[1].onError?.(new Error("404 Not Found"));
-    });
     await waitFor(() => expect(setters.setTransport).toHaveBeenCalledWith("failed"));
-
-    expect(callbacks).toHaveLength(2);
-    expect(mockStreamChoice.mock.calls.length + mockStreamCustomChoice.mock.calls.length).toBe(2);
+    expect(callbacks).toHaveLength(1);
+    expect(mockStreamChoice.mock.calls.length + mockStreamCustomChoice.mock.calls.length).toBe(1);
+    expect(mockMakeChoiceSync).not.toHaveBeenCalled();
+    expect(mockMakeCustomChoiceSync).not.toHaveBeenCalled();
     errorSpy.mockRestore();
   });
 

@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 from typing import Generator, Optional, cast
 
 from fastapi import Depends, HTTPException, Request, status
@@ -9,21 +10,48 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
+from src.api.services.generation_snapshot import STALE
 from src.api.services.session_service import session_service
 from src.api.session_store import GameLoopSession
 from src.database.models import SessionLocal
 from src.database.singletons import get_game_db, get_user_manager  # noqa: F401
+from src.game.game_loop import GameLoop
 
 logger = logging.getLogger(__name__)
+_STORY_BRANCH = "X-Story-Source-Branch"
 
 
-def require_session(game_id: int, user_id: Optional[int]) -> GameLoopSession:
+def require_session(
+    game_id: int, user_id: Optional[int], *, story_request: Optional[Request] = None
+) -> GameLoopSession:
     """Get a session, restoring it from persistent state when needed.
 
     P4-去重：此前 events/choices/summary/story 四个路由各自复制了一份
     完全相同的实现，统一收敛到这里。
     """
-    return session_service.get_or_restore(game_id, user_id)
+    # A rewind may restore the same event ID, revision, prose and options.
+    values = story_request.headers.getlist(_STORY_BRANCH) if story_request is not None else []
+    if not values:
+        return session_service.get_or_restore(game_id, user_id)
+    if len(values) != 1 or not re.fullmatch(r"original|[0-9a-f]{32}", values[0]):
+        raise HTTPException(status_code=400, detail="Invalid X-Story-Source-Branch")
+
+    return session_service.get_or_restore(game_id, user_id, source_branch=values[0])
+
+
+def story_action_loop(session: GameLoopSession, request: Request) -> GameLoop:
+    """Bind one loop to the validated request, even if a reload reuses the wrapper."""
+    loop = session.game_loop
+    source = request.headers.get(_STORY_BRANCH)
+    if source is not None and (
+        session.retired
+        or session.preview is not None
+        or loop.player_state is None
+        or (loop.player_state.save_branch or "original") != source
+    ):
+        raise HTTPException(status_code=409, detail=STALE)
+    return loop
+
 
 # JWT configuration — 必须从环境变量读取，禁止硬编码回退值
 JWT_ALGORITHM = "HS256"
@@ -172,6 +200,7 @@ def get_game_session(
     Raises 404 if game not found.
     """
     return session_service.get_or_restore(game_id, user_id)
+
 
 def get_session() -> Generator[Session, None, None]:
     """Get a SQLAlchemy session for router operations.
