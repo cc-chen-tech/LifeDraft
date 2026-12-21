@@ -451,6 +451,11 @@ async def test_removed_session_cannot_commit_a_late_result_or_failure_marker(dai
         assert not session_store.get_game_sessions(game_id)
         assert "event: error" in response.text and "event: complete" not in response.text
         assert snapshots(game_id) == removed
+        error = json.loads(response.text.split("event: error\ndata: ")[1].splitlines()[0])
+        assert error["code"] == "STALE_EVENT_REVISION" and error["retryable"] is False
+        snapshot = owner.event_generation.current().snapshot_after(-1)
+        assert snapshot.failure["code"] == error["code"]
+        assert snapshot.status == "failed" and not snapshot.chunks
 
 
 @pytest.mark.parametrize("daily", [True, False])
@@ -601,3 +606,71 @@ async def test_same_title_and_choice_text_do_not_identify_a_settled_branch(
             assert last[field] == new
         else:
             assert last["day_history" if daily else "round_history"][0][field] == new
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("cursor", [None, "-1", "0"])
+async def test_other_round_stays_busy_even_with_a_reconnect_cursor(daily, cursor):
+    from src.api.services.event_generation_operation import EventGenerationKey
+
+    with saved_story(daily=daily) as (game_id, user, _loop, calls):
+        session = session_store.get(game_id, user)
+        active, started = session.event_generation.get_or_create_for_slot(
+            EventGenerationKey(game_id=game_id, week=47, round_number=98)
+        )
+        assert started
+        before = snapshots(game_id)
+        async with client(user) as api:
+            result = await api.get(
+                f"/api/games/{game_id}/regenerate-stream",
+                headers={} if cursor is None else {"Last-Event-ID": cursor},
+            )
+        assert result.text.count("event: error") == 1
+        assert "generation already running" in result.text
+        assert "STALE_EVENT_REVISION" not in result.text and "event: story" not in result.text
+        assert active.status == "running" and session.event_generation.current() is active
+        assert not calls and snapshots(game_id) == before
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("field", ["relationships", "characters", "items", "landmarks"])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_generation_merges_disjoint_entities_and_fences_same_key(daily, field, conflict):
+    from src.api.services.event_generation_operation import EventGenerationConflict
+    from src.api.services.generation_snapshot import GenerationSnapshot
+
+    def value(name, affinity):
+        return affinity if field == "relationships" else {"name": name, "affinity": affinity}
+
+    with saved_story(daily=daily) as (game_id, user, loop, calls):
+        saved = get_game_db()
+        initial = getattr(loop.player_state, field)
+        initial["老友"] = value("老友", 40)
+        initial["故人"] = value("故人", 45)
+        assert saved.save_game_progress(game_id, loop.player_state)
+        session = session_store.get(game_id, user)
+        transaction = GenerationSnapshot.start(loop, game_id, session)
+        candidate = transaction.draft.player_state
+        pending = getattr(candidate, field)
+        pending["乙"] = value("乙", 56)
+        pending.pop("故人")
+        updated = loop.player_state.model_copy(deep=True)
+        changes = getattr(updated, field)
+        changes["甲"] = value("甲", 39)
+        changes["老友"] = value("老友", 41)
+        if conflict:
+            changes["乙"] = value("乙", 42)
+        assert saved.save_game_progress(game_id, updated)
+        initial["丙"] = value("丙", 47)
+        initial["老友"] = value("老友", 41)
+        before = snapshots(game_id)
+        if conflict:
+            with pytest.raises(EventGenerationConflict):
+                transaction.save(candidate)
+            assert snapshots(game_id) == before
+            assert "乙" not in initial and "故人" in initial
+        else:
+            assert transaction.save(candidate)
+            expected = {k: value(k, v) for k, v in (("甲", 39), ("乙", 56), ("丙", 47), ("老友", 41))}
+            assert snapshots(game_id)[-1][field] == getattr(loop.player_state, field) == expected
+        assert not calls

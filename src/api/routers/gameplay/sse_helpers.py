@@ -727,6 +727,10 @@ def build_event_generation_key(game_id: int, game_loop) -> EventGenerationKey:
     )
 
 
+class _ExpiredReplay(EventGenerationConflict):
+    """No recoverable operation remains for this cursor."""
+
+
 def _generation_conflict_frame() -> str:
     # A reconnect may fail before an operation exists. Give it the same
     # read-only recovery path as a revision conflict during delivery.
@@ -829,8 +833,6 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                         game_loop.player_state = prior_state
                     game_loop.current_event = prior_event
                 failure = _generation_failure(exc, game_loop, operation)
-                emit_diagnostic("story_operation", phase="delivery", outcome="failed",
-                                error=exc, error_code=failure["code"], persisted=committed)
                 if marker_saved and not committed and not isinstance(exc, EventGenerationConflict):
                     try:
                         if transaction:
@@ -842,9 +844,17 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                         if not saved:
                             emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed",
                                             error_code="PERSISTENCE_FAILED", persisted=False)
+                    except EventGenerationConflict as conflict:
+                        # The provider failure belongs to a retired branch. No
+                        # subscriber should retry it against the new chapter.
+                        failure = _generation_failure(conflict, game_loop, operation)
+                        emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed",
+                                        error=conflict, error_code=failure["code"], persisted=False)
                     except Exception as save_error:
                         emit_diagnostic("story_failure_persistence", phase="save_failure", outcome="failed",
                                         error=save_error, error_code="PERSISTENCE_FAILED", persisted=False)
+                emit_diagnostic("story_operation", phase="delivery", outcome="failed",
+                                error=exc, error_code=failure["code"], persisted=committed)
                 operation.fail(failure["summary"], failure=failure)
                 return
             try:
@@ -1420,7 +1430,9 @@ def _join_or_start_operation(
             # Recheck the committed version at delivery, including after a subscriber pause.
             return current, False
         if requested_intent == "replace_current":
-            raise EventGenerationConflict(STALE)
+            if current is not None and current.status == "running":
+                raise EventGenerationConflict("generation already running for another round")
+            raise _ExpiredReplay(STALE)
 
     operation, should_start = session.event_generation.get_or_create_for_slot(
         key, restart_completed=(key.resolved_mode == "replace_current"),
@@ -1480,11 +1492,11 @@ async def _stream_daily_regeneration_operation(
         operation, should_start = get_or_start_regeneration(
             game_loop, game_id, session, last_event_id
         )
+    except _ExpiredReplay:
+        yield _generation_conflict_frame()
+        return
     except EventGenerationConflict as exc:
-        if last_event_id is not None:
-            yield _generation_conflict_frame()
-        else:
-            yield make_sse_event("error", {"error": str(exc)})
+        yield make_sse_event("error", {"error": str(exc)})
         return
 
     phase = "resuming"

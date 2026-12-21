@@ -118,6 +118,35 @@ def require_current_event(loop: Any, game_id: int, session: Any, event: Any) -> 
             raise EventGenerationConflict(STALE) from exc
 
 
+_ENTITY_MAPS = {"relationships", "characters", "items", "landmarks"}
+
+
+def _merge_current_value(field: str, before: Any, draft: Any, current: Any) -> Any:
+    """Accept independent entity keys, but never splice two versions of one entity."""
+    if current == before or current == draft:
+        return draft
+    if draft == before:
+        return copy.deepcopy(current)
+    if field not in _ENTITY_MAPS:
+        raise StaleGameState(STALE)
+
+    missing = object()
+    result = dict(draft)
+    for name in dict.fromkeys((*before, *current)):
+        previous = before.get(name, missing)
+        update = current.get(name, missing)
+        proposed = draft.get(name, missing)
+        if update == previous or proposed == update:
+            continue
+        if proposed != previous:
+            raise StaleGameState(STALE)
+        if update is missing:
+            result.pop(name, None)
+        else:
+            result[name] = copy.deepcopy(update)
+    return result
+
+
 @dataclass
 class GenerationSnapshot:
     loop: GameLoop
@@ -175,11 +204,7 @@ class GenerationSnapshot:
                 before = getattr(self.source, field)
                 value = getattr(candidate, field)
                 for owner in (latest, live):
-                    updated = getattr(owner, field)
-                    if updated != before:
-                        if value != before and updated != value:
-                            return False
-                        value = updated
+                    value = _merge_current_value(field, before, value, getattr(owner, field))
                 setattr(candidate, field, value)
             return True
 
