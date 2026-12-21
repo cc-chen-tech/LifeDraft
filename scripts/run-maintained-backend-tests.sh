@@ -16,6 +16,7 @@ maintained_tests=(
   tests/test_pending_weekly_scenes.py
   tests/test_weekly_scene_versions.py
   tests/test_story_commit_boundaries.py
+  tests/test_story_action_branch.py
   tests/test_generation_snapshot_contract.py
   tests/test_daily_worker_fence.py
   tests/test_weekly_choice_authority.py

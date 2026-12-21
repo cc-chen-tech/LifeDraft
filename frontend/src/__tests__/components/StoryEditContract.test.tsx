@@ -12,7 +12,9 @@ const event = { event_id: "chapter", revision: 3, story_date: "2030-02-13", stor
 const payload = { new_story: updated, event: { ...event, event_description: updated, revision: 4 } };
 const received: Record<string, unknown>[] = [];
 const completed: string[] = [];
+const branches: Array<string | string[] | undefined> = [];
 let respond: (response: ServerResponse) => void;
+let conflict = false;
 const server = createServer(async (request, response) => {
   if (request.url !== "/api/games/99/rewrite-stream") {
     response.writeHead(204).end();
@@ -21,6 +23,8 @@ const server = createServer(async (request, response) => {
   let body = "";
   for await (const chunk of request) body += chunk;
   received.push(JSON.parse(body));
+  branches.push(request.headers["x-story-source-branch"]);
+  if (conflict) return void response.writeHead(409).end();
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   respond(response);
 });
@@ -31,6 +35,8 @@ afterAll(async () => { await stop(); });
 
 beforeEach(() => {
   received.length = 0;
+  branches.length = 0;
+  conflict = false;
   completed.length = 0;
   useGameStore.setState({
     gameId: 99,
@@ -73,6 +79,7 @@ test("submits a real text selection with its original newlines, language and ver
   select("🪶 waited.\nThe bell rang.");
   fireEvent.click(button);
   await waitFor(() => expect(completed).toEqual([updated]));
+  expect(branches).toEqual(["original"]);
   expect(received).toEqual([expect.objectContaining({
     full_story: original,
     segment_to_replace: "🪶 waited.\r\nThe bell rang.",
@@ -219,4 +226,32 @@ test("a weekly preview without a committed event must never replace the saved st
   expect(await screen.findByRole("alert")).toBeVisible();
   expect(completed).toEqual([]);
   expect(screen.queryByText("故事已改写")).not.toBeInTheDocument();
+});
+
+test("a whole edit uses the branch of the visible event rather than a newer progress response", async () => {
+  const branch = "a".repeat(32);
+  useGameStore.setState({
+    currentEvent: { ...event, save_branch: branch },
+    playerState: { ...useGameStore.getState().playerState!, save_branch: "b".repeat(32) },
+  });
+  fireEvent.click(open());
+  await waitFor(() => expect(completed).toEqual([updated]));
+  expect(branches).toEqual([branch]);
+});
+
+test("an open selection cannot move to an identical revision on a different branch", async () => {
+  const button = open();
+  select("The bell rang.");
+  act(() => useGameStore.setState({ currentEvent: { ...event, save_branch: "c".repeat(32) } }));
+  fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent("故事版本已更新");
+  expect(received).toHaveLength(0);
+});
+
+test("a branch conflict only prompts a refresh without replaying the edit", async () => {
+  conflict = true;
+  fireEvent.click(open());
+  expect(await screen.findByRole("alert")).toHaveTextContent("故事版本已更新");
+  expect(received).toHaveLength(1);
+  expect(completed).toHaveLength(0);
 });

@@ -4,7 +4,7 @@ from contextlib import contextmanager
 
 import httpx
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.api.deps import create_token
@@ -71,6 +71,7 @@ def add_scene(game_id, day=1):
 
 async def rewrite_current(game_id, user_id):
     return await rewrite_story(
+        request=Request({"type": "http", "headers": []}),
         game_id=game_id,
         user_id=user_id,
         req=RewriteStoryRequest(

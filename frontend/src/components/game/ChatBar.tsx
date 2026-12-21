@@ -159,6 +159,7 @@ export function ChatBar({
     eventId?: string;
     revision?: number;
     storyDate?: string;
+    saveBranch?: string;
     language: "zh" | "en";
     hasEvent: boolean;
   } | null>(null);
@@ -181,6 +182,7 @@ export function ChatBar({
     const source = {
       gameId, storyText, eventId: currentEvent?.event_id, revision: currentEvent?.revision,
       storyDate: currentEvent?.story_date,
+      saveBranch: currentEvent?.save_branch,
       language: resolveDailyTransitionLanguage(playerState),
       hasEvent: Boolean(currentEvent),
     };
@@ -434,6 +436,7 @@ export function ChatBar({
         (state.gameId === null || state.gameId === gameId) &&
         Boolean(state.currentEvent) === source.hasEvent &&
         state.currentEvent?.story_date === source.storyDate &&
+        state.currentEvent?.save_branch === source.saveBranch &&
         state.currentEvent?.event_id === source.eventId &&
         state.currentEvent?.revision === source.revision &&
         (!source.eventId || state.storyText === storyText);
@@ -511,6 +514,7 @@ export function ChatBar({
       {
         signal: controller.signal,
         eventId: source.eventId,
+        saveBranch: source.saveBranch,
         revision: source.eventId ? source.revision ?? 1 : undefined,
         requestId: source.hasEvent ? requestId : undefined,
       },
@@ -527,9 +531,10 @@ export function ChatBar({
       if (!controller.signal.aborted && !result.completed) {
         showRewriteToast("error", result.error?.message || "改写未完成，请重试");
       }
-    } catch {
+    } catch (error) {
       if (!controller.signal.aborted) {
-        showRewriteToast("error", isCurrent() ? "改写失败，请重试" : stale);
+        const conflict = error instanceof Error && error.message.includes("status: 409");
+        showRewriteToast("error", conflict || !isCurrent() ? stale : "改写失败，请重试");
       }
     } finally {
       if (rewriteAbortRef.current === controller) {

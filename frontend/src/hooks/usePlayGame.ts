@@ -242,6 +242,7 @@ export function usePlayGame() {
     recoverChoiceGeneration,
   } = useChoiceHandler({
     gameId,
+    visibleEvent: currentEvent,
     runTokenRef,
     abortRef,
     generatingRef,

@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException
 
 from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
+from src.api.services.generation_snapshot import STALE
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import SessionLocal  # ★ 添加 SessionLocal 导入
 from src.database.singletons import get_game_db
@@ -31,6 +32,11 @@ def require_confirmed_session(session: Optional[GameLoopSession]) -> None:
     """A settings change may target a dormant game, never a temporary preview."""
     if getattr(session, "preview", None) is not None:
         raise HTTPException(status_code=409, detail="save_point_confirmation_required")
+
+
+def _require_saved_branch(source_branch: str, saved: Optional[Dict[str, Any]]) -> None:
+    if not saved or (saved.get("save_branch") or "original") != source_branch:
+        raise HTTPException(status_code=409, detail=STALE)
 
 
 class SessionService:
@@ -58,7 +64,9 @@ class SessionService:
         """
         return session_store.get(game_id, user_id)
 
-    def get_or_restore(self, game_id: int, user_id: Optional[int] = None) -> GameLoopSession:
+    def get_or_restore(
+        self, game_id: int, user_id: Optional[int] = None, *, source_branch: Optional[str] = None
+    ) -> GameLoopSession:
         """获取 session，如果不存在则从数据库恢复。
 
         Args:
@@ -74,6 +82,12 @@ class SessionService:
         session = session_store.get(game_id, user_id)
         require_confirmed_session(session)
         if session is not None:
+            if source_branch is not None:
+                state = session.game_loop.player_state
+                if state is None or (state.save_branch or "original") != source_branch:
+                    raise HTTPException(status_code=409, detail=STALE)
+                # A different worker can confirm a rewind without retiring this session.
+                _require_saved_branch(source_branch, get_game_db().load_game_state(game_id))
             return session
 
         # 内存中没有 session，尝试从数据库恢复
@@ -81,9 +95,11 @@ class SessionService:
         logger.debug(
             f"Session not in memory for game_id={game_id}, attempting auto-restore from database..."
         )
-        return self._restore_from_database(game_id, user_id)
+        return self._restore_from_database(game_id, user_id, source_branch=source_branch)
 
-    def _restore_from_database(self, game_id: int, user_id: Optional[int]) -> GameLoopSession:
+    def _restore_from_database(
+        self, game_id: int, user_id: Optional[int], *, source_branch: Optional[str] = None
+    ) -> GameLoopSession:
         """从数据库恢复游戏状态到内存 session。
 
         Args:
@@ -105,6 +121,10 @@ class SessionService:
                     status_code=404,
                     detail=f"Game not found or not owned by user: game_id={game_id}",
                 )
+
+            # Restoring a session can persist interrupted generation and restart workers.
+            if source_branch is not None:
+                _require_saved_branch(source_branch, state_data)
 
             # Determine language from state
             language = detect_language_from_state(state_data)

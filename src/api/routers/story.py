@@ -76,10 +76,11 @@ def _rewrite_fields(req: RewriteStoryRequest, session: GameLoopSession) -> dict[
 async def rewrite_story(
     game_id: int,
     req: RewriteStoryRequest,
+    request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Rewrite only the requested part of the current story."""
-    session = _require_session(game_id, user_id)
+    session = _require_session(game_id, user_id, story_request=request)
     try:
         return await asyncio.to_thread(
             rewrite_current_story, session.game_loop, game_id, session=session, **_rewrite_fields(req, session)
@@ -144,7 +145,7 @@ async def rewrite_story_stream(
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Send progress and one complete, durably saved edit over SSE."""
-    session = _require_session(game_id, user_id)
+    session = _require_session(game_id, user_id, story_request=request)
     return StreamingResponse(
         stream_rewrite(session.game_loop, game_id, session=session, **_rewrite_fields(req, session)),
         media_type="text/event-stream",

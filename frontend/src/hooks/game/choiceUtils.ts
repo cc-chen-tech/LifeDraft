@@ -19,7 +19,7 @@ export interface ChoiceErrorContext {
   isRetry: boolean;
   sseSucceeded: boolean;
   baseStoryText?: string;
-  source?: { event_id?: string; revision?: number };
+  source?: { event_id?: string; revision?: number; save_branch?: string };
   retryChoice?: () => Promise<void>;
   signal?: AbortSignal;
   allowSyncFallback?: boolean;
@@ -398,7 +398,10 @@ export async function handleSessionExpired(
     // 如果有 currentEvent，可以重试
     if (snapshot?.options.length) {
       const source = context.source;
-      if (source && (source.event_id !== snapshot.event_id || source.revision !== snapshot.revision)) {
+      if (source && (
+        source.event_id !== snapshot.event_id || source.revision !== snapshot.revision ||
+        source.save_branch !== snapshot.save_branch
+      )) {
         return false;
       }
       if (!context.retryChoice) return false;
@@ -448,7 +451,9 @@ export async function handleFallbackChoice(
     };
 
     const source = context.source ?? useGameStore.getState().currentEvent;
-    const version = { event_id: source?.event_id, revision: source?.revision };
+    const version = {
+      event_id: source?.event_id, revision: source?.revision, save_branch: context.source?.save_branch,
+    };
     if (context.customText !== undefined) {
       result = await gameplay.makeCustomChoiceSync(
         gameId,
@@ -601,7 +606,7 @@ export async function handleChoiceError(
   }
 
   if (
-    context.allowSyncFallback !== false &&
+    context.allowSyncFallback !== false && !errorMsg.includes("status: 409") &&
     (!context.sseSucceeded || isRecoverableChoiceStreamError(errorMsg))
   ) {
     const handled = await handleFallbackChoice(gameId, context, handlers, logPrefix);

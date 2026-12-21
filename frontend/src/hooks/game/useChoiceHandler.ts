@@ -37,6 +37,7 @@ const COMPLETED_SESSION_TIMEOUT_MS = 10_000;
 
 interface UseChoiceHandlerParams {
   gameId: number | null;
+  visibleEvent?: GameEvent | null;
   runTokenRef: React.MutableRefObject<number>;
   abortRef: React.MutableRefObject<AbortController | null>;
   generatingRef: React.MutableRefObject<boolean>;
@@ -67,6 +68,7 @@ interface ChoiceRecoveryTarget {
   eventId?: string;
   revision?: number;
   storyDate?: string;
+  saveBranch?: string;
   dayIndex?: number;
 }
 
@@ -77,6 +79,7 @@ interface ChoiceRecoveryTarget {
  */
 export function useChoiceHandler({
   gameId,
+  visibleEvent,
   runTokenRef,
   abortRef,
   generatingRef,
@@ -152,6 +155,7 @@ export function useChoiceHandler({
       snapshot: Awaited<ReturnType<typeof fetchGameplayStateSnapshot>>,
     ): "complete" | "failed" | "pending" => {
       if (!isLive()) return "pending";
+      if (snapshot.playerState?.save_branch !== target.saveBranch) return "failed";
       const playerState = snapshot.playerState as Record<string, unknown> | null;
       const resumeView = playerState?.resume_view;
       const resume = resumeView && typeof resumeView === "object"
@@ -319,7 +323,8 @@ export function useChoiceHandler({
     watchdogCleanupRef.current?.();
     const run = beginGameplayRun(runTokenRef, abortRef);
     const { controller, isCurrent, isLive } = run;
-    const { currentEvent, playerState, storyText } = useGameStore.getState();
+    const { playerState, storyText, currentEvent: storedEvent } = useGameStore.getState();
+    const currentEvent = visibleEvent === undefined ? storedEvent : visibleEvent;
     const recoveryTarget: ChoiceRecoveryTarget = retryTarget ?? {
       operation,
       baseStory: storyText ?? "",
@@ -329,9 +334,10 @@ export function useChoiceHandler({
       eventId: currentEvent?.event_id,
       revision: currentEvent?.revision,
       storyDate: currentEvent?.story_date,
+      saveBranch: currentEvent?.save_branch,
       dayIndex: playerState?.timeline?.day_index,
     };
-    const { baseStory, choiceText, eventId, revision } = recoveryTarget;
+    const { baseStory, choiceText, eventId, revision, saveBranch } = recoveryTarget;
     if (!retryTarget) recoveryTargetRef.current = recoveryTarget;
     const logPrefix = operation.kind === "normal" ? "handleChoice" : "handleCustomChoice";
 
@@ -421,7 +427,7 @@ export function useChoiceHandler({
           isRetry: operation.kind === "normal" ? operation.isRetry : false,
           sseSucceeded,
           baseStoryText: baseStory,
-          source: { event_id: eventId, revision },
+          source: { event_id: eventId, revision, save_branch: saveBranch },
           signal: controller.signal,
           allowSyncFallback: false,
           retryChoice: !retryTarget
@@ -554,7 +560,12 @@ export function useChoiceHandler({
 
     armWatchdog();
     try {
-      const options = { signal: controller.signal, eventId, revision };
+      // A retry may have lost even the first frame after a successful commit.
+      const replay = retryTarget || (operation.kind === "normal" && operation.isRetry);
+      const options = {
+        signal: controller.signal, eventId, revision, saveBranch,
+        ...(replay ? { lastEventId: -1 } : {}),
+      };
       if (operation.kind === "normal") {
         await streamChoice(gameId, operation.optionIndex, callbacks, options);
       } else {

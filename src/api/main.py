@@ -186,6 +186,7 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],  # H-01: 收紧 methods
     allow_headers=[
         "X-Story-Source-SHA256",
+        "X-Story-Source-Branch",
         "Last-Event-ID",
         "Content-Type",
         "Authorization",

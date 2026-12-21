@@ -27,9 +27,11 @@ import type {
 } from './types';
 import type { components } from '@/types/api-generated';
 import { resolveApiBase } from './apiBase';
-import { storySourceDigest } from './storySource';
+import { storyBranchHeaders, storySourceDigest } from './storySource';
 import { createSSEOperationId } from './sse';
 import { reportDiagnostic } from './remote-log';
+
+type ChoiceSource = Pick<GameEvent, "event_id" | "revision" | "save_branch">;
 
 const API_BASE = resolveApiBase();
 export const LIFE_SUMMARY_REQUEST_TIMEOUT_MS = 30_000;
@@ -561,7 +563,7 @@ export const api = {
         timeout: LIFE_SUMMARY_REQUEST_TIMEOUT_MS,
       }),
     // Synchronous choice methods (non-streaming)
-    makeChoiceSync: (gameId: number, data: { option_index: number; event_id?: string; revision?: number }, signal?: AbortSignal) =>
+    makeChoiceSync: (gameId: number, { save_branch, ...data }: ChoiceSource & { option_index: number }, signal?: AbortSignal) =>
       fetchJson<{
         story_continuation: string;
         summary: string;
@@ -575,10 +577,11 @@ export const api = {
         transition_text?: string;
       }>(`/games/${gameId}/choice-sync`, {
         method: 'POST',
+        headers: storyBranchHeaders(save_branch),
         body: JSON.stringify(data),
         signal,
       }),
-    makeCustomChoiceSync: (gameId: number, data: { custom_text: string; event_id?: string; revision?: number }, signal?: AbortSignal) =>
+    makeCustomChoiceSync: (gameId: number, { save_branch, ...data }: ChoiceSource & { custom_text: string }, signal?: AbortSignal) =>
       fetchJson<{
         story_continuation: string;
         summary: string;
@@ -590,6 +593,7 @@ export const api = {
         game_over?: boolean;
       }>(`/games/${gameId}/custom-choice-sync`, {
         method: 'POST',
+        headers: storyBranchHeaders(save_branch),
         body: JSON.stringify(data),
         signal,
       }),
@@ -664,9 +668,13 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    rewrite: (gameId: number, data: components["schemas"]["RewriteStoryRequest"]) =>
+    rewrite: (
+      gameId: number,
+      { save_branch, ...data }: components["schemas"]["RewriteStoryRequest"] & Pick<GameEvent, "save_branch">,
+    ) =>
       fetchJson<{ new_story: string; rewritten_story: string; event: CurrentEventData | null; request_id?: string | null }>(`/games/${gameId}/rewrite`, {
         method: 'POST',
+        headers: storyBranchHeaders(save_branch),
         body: JSON.stringify(data),
       }),
     regenerate: (gameId: number, data: { story_context?: string; adjustment?: string }, source?: GameEvent) =>
