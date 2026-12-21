@@ -104,7 +104,7 @@ class GameLoopSession:
                 result.append((event_id, self.sse_cache[cache_index]))
         return result
 
-    def clear_sse_cache(self):
+    def clear_sse_cache(self) -> None:
         """Clear SSE cache after generation complete."""
         self.sse_cache.clear()
         self._sse_event_id = 0

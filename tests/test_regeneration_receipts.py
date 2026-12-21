@@ -61,7 +61,9 @@ def provider(monkeypatch, request):
             requests.append(self.path)
             entered.set()
             assert release.wait(10)
-            text, reason = generation[index % len(generation)]
+            text, reason = (
+                generation(request) if callable(generation) else generation[index % len(generation)]
+            )
             stream = request.get("stream", False)
             choice = {"index": 0, "finish_reason": reason}
             choice["delta" if stream else "message"] = {"role": "assistant", "content": text}

@@ -373,13 +373,17 @@ export async function streamCustomChoice(
   gameId: number,
   customChoice: string,
   callbacks: StreamCallbacks,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; eventId?: string; revision?: number }
 ): Promise<void> {
   const response = await fetchSSEWithRetry(`/api/games/${gameId}/custom-choice`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     credentials: 'include',
-    body: JSON.stringify({ custom_text: customChoice }),
+    body: JSON.stringify({
+      custom_text: customChoice,
+      event_id: options?.eventId,
+      revision: options?.revision,
+    }),
     signal: options?.signal,
   }, callbacks, 1);
 

@@ -578,7 +578,7 @@ export const api = {
         body: JSON.stringify(data),
         signal,
       }),
-    makeCustomChoiceSync: (gameId: number, data: { custom_text: string }, signal?: AbortSignal) =>
+    makeCustomChoiceSync: (gameId: number, data: { custom_text: string; event_id?: string; revision?: number }, signal?: AbortSignal) =>
       fetchJson<{
         story_continuation: string;
         summary: string;
