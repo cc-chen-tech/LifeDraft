@@ -287,12 +287,15 @@ async def test_already_saved_fast_path_refuses_an_outdated_live_event(daily, rou
 
 
 @pytest.mark.parametrize("daily", [True, False])
-async def test_reconnect_without_an_operation_does_not_invent_a_replacement(daily):
+@pytest.mark.parametrize("cursor", ["-1", "0"])
+async def test_reconnect_without_an_operation_does_not_invent_a_replacement(daily, cursor):
     with saved_story(*GENERATION, daily=daily) as (game_id, user, _loop, calls):
         async with client(user) as api:
             url = f"/api/games/{game_id}/regenerate-stream"
-            replay = await api.get(url, headers={"Last-Event-ID": "0"})
+            replay = await api.get(url, headers={"Last-Event-ID": cursor})
             assert "event: error" in replay.text and "event: complete" not in replay.text
+            error = json.loads(replay.text.split("event: error\ndata: ")[1].splitlines()[0])
+            assert error["code"] == "STALE_EVENT_REVISION"
             assert (await api.get(url, headers={"Last-Event-ID": "broken"})).status_code == 400
         assert not calls and len(snapshots(game_id)) == 1
 

@@ -727,6 +727,12 @@ def build_event_generation_key(game_id: int, game_loop) -> EventGenerationKey:
     )
 
 
+def _generation_conflict_frame() -> str:
+    # A reconnect may fail before an operation exists. Give it the same
+    # read-only recovery path as a revision conflict during delivery.
+    return make_sse_event("error", {"error": STALE, "code": "STALE_EVENT_REVISION", "retryable": False})
+
+
 def _generation_failure(
     exc: Exception, game_loop: Any, operation: EventGenerationOperation
 ) -> dict[str, Any]:
@@ -994,8 +1000,8 @@ async def _stream_saved_operation(
                     yield make_sse_event("story", chunk, event_id=event_id)
                 await asyncio.to_thread(require_current_event, game_loop, game_id, session, snapshot.result)
                 yield make_sse_event("complete", snapshot.result.model_dump())
-            except EventGenerationConflict as exc:
-                yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
+            except EventGenerationConflict:
+                yield _generation_conflict_frame()
             return
         if snapshot.status == "failed":
             payload = {"error": snapshot.error or "Event generation failed"}
@@ -1271,8 +1277,8 @@ async def return_existing_event(
     """The response can be subscribed after the saved version changed."""
     try:
         await asyncio.to_thread(require_current_event, game_loop, game_id, session, event)
-    except EventGenerationConflict as exc:
-        yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
+    except EventGenerationConflict:
+        yield _generation_conflict_frame()
         return
     yield make_sse_event("complete", event.model_dump())
 
@@ -1475,7 +1481,10 @@ async def _stream_daily_regeneration_operation(
             game_loop, game_id, session, last_event_id
         )
     except EventGenerationConflict as exc:
-        yield make_sse_event("error", {"error": str(exc)})
+        if last_event_id is not None:
+            yield _generation_conflict_frame()
+        else:
+            yield make_sse_event("error", {"error": str(exc)})
         return
 
     phase = "resuming"
