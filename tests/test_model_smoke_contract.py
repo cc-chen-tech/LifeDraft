@@ -332,3 +332,196 @@ def test_safe_opening_is_playable_but_does_not_pass_model_quality_release_gate()
     ], [], "2026-09-27T00:00:00Z")
     assert report["status"] == "failed"
     assert "daily_opening_used_safe_fallback" in report["errors"]
+
+
+@pytest.fixture
+def projection_smoke(tmp_path, monkeypatch):
+    """Drive the production SDK over loopback and inspect a file-backed database."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from sqlalchemy import create_engine
+
+    from src.ai.generator import EventGenerator
+    from src.database.models import Base, SessionLocal
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'projection-smoke.sqlite'}")
+    Base.metadata.create_all(engine)
+    monkeypatch.setitem(SessionLocal.kw, "bind", engine)
+    monkeypatch.setenv("E2E_DETERMINISTIC_STORY", "0")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    payload = {
+        "story_patch": {},
+        "option_patches": {
+            "0": {"fact_updates": ["The map was recorded."]},
+            "1": {"fact_updates": ["The traveler left."]},
+        },
+    }
+    requests = []
+    response = {"finish_reason": "stop", "status": 200}
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(self.path)
+            body = json.dumps(
+                {
+                    "id": "projection",
+                    "model": request["model"],
+                    "created": 1,
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": response["finish_reason"],
+                            "message": {"role": "assistant", "content": json.dumps(payload)},
+                        }
+                    ],
+                }
+            ).encode()
+            self.send_response(response["status"])
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    generator = EventGenerator(api_key="loopback-only", model="deepseek-v4-flash", use_cache=False)
+    client = generator.ai_client.require_openai_client()
+    collector = model_smoke.ModelEventCollector()
+    logger = logging.getLogger("model")
+    old_level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(collector)
+    with HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        client.base_url = f"http://127.0.0.1:{server.server_port}/v1"
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield generator, engine, requests, payload, response, collector
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            client.close()
+            logger.removeHandler(collector)
+            logger.setLevel(old_level)
+            collector.close()
+            engine.dispose()
+
+
+@pytest.mark.parametrize("no_change", [False, True])
+def test_projection_smoke_reads_back_the_settled_choice_and_its_world(
+    projection_smoke, no_change, caplog
+):
+    from src.database.models import (
+        DailyWorldProjection,
+        DailyWorldProjectionAttempt,
+        GameState,
+        SessionLocal,
+    )
+    from src.game.state import PlayerState
+
+    generator, _, requests, payload, _, collector = projection_smoke
+    if no_change:
+        payload["option_patches"] = {"0": {}, "1": {}}
+    details = model_smoke._run_projection_check(generator, collector)
+    assert requests == ["/v1/chat/completions"]
+    assert not [record for record in caplog.records if record.exc_info]
+    assert details["projection_status"] == "applied"
+    assert details["provider_calls"] == 1
+    assert details["state_reloaded"] is True
+    assert details["attempt_outcome"] == "success"
+    assert "traveler" not in json.dumps(details).lower()
+    with SessionLocal() as db:
+        projection = db.query(DailyWorldProjection).one()
+        assert projection.applied_at and projection.status == "applied"
+        assert db.query(DailyWorldProjectionAttempt).one().projection_id == projection.projection_id
+        snapshots = db.query(GameState).order_by(GameState.state_id).all()
+        assert snapshots[0].state_json["current_event_data"]["event_id"] == projection.event_id
+        assert snapshots[-2].state_json["day_history"][0]["world_projection_status"] == "pending"
+        player = PlayerState.from_dict(snapshots[-1].state_json)
+        assert player.timeline["day_index"] == 1
+        assert player.timeline["start_date"] == player.day_history[0]["story_date"]
+        assert player.day_history[0]["world_projection_status"] == "applied"
+        assert player.day_history[0]["choice_option_index"] == 0
+        layer = player.world_projection_state
+        assert layer["applied_through_day_index"] == 0
+        assert layer["applied_sources"] == [
+            {
+                "event_id": projection.event_id,
+                "revision": 1,
+                "day_index": 0,
+                "source_hash": projection.source_hash,
+                "option_index": 0,
+            }
+        ]
+        facts = [record["fact"] for record in layer["world"]["fact_updates"]]
+        assert facts == ([] if no_change else ["The map was recorded."])
+
+
+@pytest.mark.parametrize(
+    "fault", ["blocked", "lost_ledger", "wrong_option", "wrong_story", "lost_world"]
+)
+def test_projection_smoke_fails_the_gate_if_application_did_not_survive_a_reload(
+    projection_smoke, fault
+):
+    from src.database.models import DailyWorldProjection, DailyWorldProjectionAttempt, SessionLocal
+
+    generator, engine, requests, _, _, collector = projection_smoke
+    action = {
+        "blocked": "SELECT RAISE(ABORT, 'application blocked');",
+        "lost_ledger": """UPDATE game_states SET state_json = json_set(
+            state_json, '$.world_projection_state.applied_sources', json('[]')
+        ) WHERE state_id = NEW.state_id;""",
+        "lost_world": """UPDATE game_states SET state_json = json_set(
+            state_json, '$.world_projection_state.world.fact_updates', json('[]')
+        ) WHERE state_id = NEW.state_id;""",
+        "wrong_story": """UPDATE game_states SET state_json = json_set(
+            state_json, '$.day_history[0].event_description', 'A different story.'
+        ) WHERE state_id = NEW.state_id;""",
+        "wrong_option": """UPDATE game_states SET state_json = json_set(
+            state_json, '$.day_history[0].choice_option_index', 1
+        ) WHERE state_id = NEW.state_id;""",
+    }[fault]
+    with engine.begin() as db:
+        db.exec_driver_sql(f"""
+            CREATE TRIGGER fault_on_applied_state AFTER INSERT ON game_states
+            WHEN json_extract(NEW.state_json, '$.world_projection_state.applied_through_day_index') = 0
+            BEGIN {action} END
+        """)
+    checks = []
+    model_smoke._check(
+        checks,
+        "daily_world_projection_persistence",
+        "openai-compatible",
+        generator.ai_client.model,
+        lambda: model_smoke._run_projection_check(generator, collector),
+    )
+    assert requests == ["/v1/chat/completions"]
+    with SessionLocal() as db:
+        assert db.query(DailyWorldProjectionAttempt).one().outcome == "success"
+        assert db.query(DailyWorldProjection).one().status == (
+            "ready" if fault == "blocked" else "applied"
+        )
+    assert checks[0]["outcome"] == "failed"
+    assert model_smoke._build_report(checks, [], "2026-09-06T00:00:00Z")["status"] == "failed"
+
+
+@pytest.mark.parametrize("failure", ["http", "truncated"])
+def test_projection_smoke_rejects_incomplete_provider_calls_without_transport_retries(
+    projection_smoke, failure
+):
+    generator, _, requests, _, response, collector = projection_smoke
+    if failure == "http":
+        response["status"] = 503
+    else:
+        response["finish_reason"] = "length"
+    checks = []
+    model_smoke._check(
+        checks,
+        "daily_world_projection_persistence",
+        "openai-compatible",
+        generator.ai_client.model,
+        lambda: model_smoke._run_projection_check(generator, collector),
+    )
+    assert requests == ["/v1/chat/completions"]
+    assert checks[0]["outcome"] == "failed"

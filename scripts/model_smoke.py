@@ -20,8 +20,8 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 from urllib.request import Request, urlopen
 
@@ -544,92 +544,152 @@ def _run_tts_check(provider: Any, base_url: Optional[str] = None) -> Dict[str, A
     return {"duration_ms": duration_ms, "persisted": True, "playable": True, "job_status": "ready"}
 
 
-def _run_projection_check(generator: Any) -> Dict[str, Any]:
-    from src.database.models import (
-        DailyWorldProjection,
-        DailyWorldProjectionAttempt,
-        Game,
-        SessionLocal,
-        init_db,
-    )
+def _run_projection_check(generator: Any, collector: ModelEventCollector) -> Dict[str, Any]:
+    """Settle one day before extraction, then require its projection in the saved game."""
+    from src.ai.models import EventOption, GameEvent
+    from src.database.models import DailyWorldProjection, DailyWorldProjectionAttempt, SessionLocal
+    from src.database.singletons import get_game_db
+    from src.game.daily_timeline import build_daily_timeline
+    from src.game.round.daily_choice_processor import DailyChoiceProcessor
+    from src.game.state import PlayerState
+    from src.game.world_projection_schema import compute_projection_source_hash
+    from src.game.world_projection_state import apply_world_projection_patch
     from src.services.daily_world_projection import DailyWorldProjectionService
 
-    init_db()
-    session = SessionLocal()
-    game: Optional[Game] = None
-    try:
-        story = "The traveler opens the observatory and records a new star map."
-        options = [
-            {"text": "Record the map", "effects": {}},
-            {"text": "Leave the observatory", "effects": {}},
-        ]
-        event = SimpleNamespace(
-            event_id="release-smoke-event",
-            revision=1,
-            day_index=0,
-            story_date="2099-01-01",
-            event_description=story,
-            options=options,
-        )
-        state = SimpleNamespace(
-            timeline={"version": 2, "day_index": 0, "current_date": "2099-01-01"}
-        )
-        game = Game(
-            user_id=None,
-            language="en",
-            initial_state={
-                "player_name": "Release Smoke Traveler",
-                "timeline": state.timeline,
-                "current_event_data": {
-                    "event_id": event.event_id,
-                    "revision": event.revision,
-                    "event_description": story,
-                    "options": options,
-                },
-            },
-        )
-        session.add(game)
-        session.commit()
-        game_id = int(game.game_id)
-    finally:
-        session.close()
+    database = get_game_db()
+    user_id, game_id = _create_owned_fixture()
+    timeline = build_daily_timeline(start_date="2099-01-01", day_index=0)
+    event = GameEvent(
+        story_date=timeline["current_date"],
+        event_description="The traveler opens the observatory and records a new star map.",
+        options=[
+            EventOption(text="Record the map", effects={}),
+            EventOption(text="Leave the observatory", effects={}),
+        ],
+    )
+    state = PlayerState.from_dict(
+        {
+            "player_name": "Release Smoke Traveler",
+            "timeline": timeline,
+            "timeline_version": 2,
+            "current_event_data": event.model_dump(),
+        }
+    )
+    if not database.save_game_progress(game_id, state):
+        raise RuntimeError("daily_projection_source_save_failed")
 
-    source = {"revision": 1, "story": story, "options": options, "tracked_state": {"player_name": "Release Smoke Traveler"}}
+    # A single reservation must cover exactly one physical request, including
+    # SDK retries. Keep the deadline local to this smoke check.
+    bounded = copy.copy(generator)
+    bounded.summary_gen = copy.copy(generator.summary_gen)
+    bounded.summary_gen.client = copy.copy(generator.ai_client)
+    bounded.summary_gen.client.call_json = partial(
+        generator.ai_client.call_json, request_deadline=time.monotonic() + 60
+    )
     service = DailyWorldProjectionService(
-        extractor=lambda source_story, source_options, tracked_state: generator.extract_daily_world_projection(
-            source_story, list(source_options), tracked_state, language="en", retry_count=1
+        extractor=lambda story, options, tracked: bounded.extract_daily_world_projection(
+            story, list(options), tracked, language="en", retry_count=1
         ),
-        canonical_loader=lambda _game_id, _event_id, _revision: source,
-        scan_seconds=0.01,
+        claim_limit=1,
     )
     service.ensure_world_projection(game_id, event, state)
+    processor = DailyChoiceProcessor(
+        player_state_getter=lambda: state,
+        current_event_getter=lambda: GameEvent.model_validate(state.current_event_data),
+        current_event_setter=lambda value: setattr(
+            state, "current_event_data", value.model_dump() if value else None
+        ),
+        game_id_getter=lambda: game_id,
+        language_getter=lambda: "en",
+        projection_lookup=service.lookup_choice_projection,
+    )
+    processor.make_choice(
+        event_id=event.event_id,
+        revision=event.revision,
+        option_index=0,
+        persist_callback=lambda candidate: database.save_game_progress(game_id, candidate),
+    )
     if service.run_once() != 1:
-        raise RuntimeError("daily projection claim was not processed")
+        raise RuntimeError("daily_projection_claim_failed")
 
-    session = SessionLocal()
-    try:
-        projection = (
-            session.query(DailyWorldProjection)
-            .filter(DailyWorldProjection.game_id == game_id)
-            .one()
-        )
-        attempt = (
-            session.query(DailyWorldProjectionAttempt)
-            .filter(DailyWorldProjectionAttempt.game_id == game_id)
-            .order_by(DailyWorldProjectionAttempt.attempt_id.desc())
-            .first()
-        )
-        if projection.status not in {"ready", "ready_no_change"}:
-            raise RuntimeError("daily projection was not persisted as ready")
-        if attempt is None or attempt.outcome != "success":
-            raise RuntimeError("daily projection attempt did not finish successfully")
-        if not isinstance(projection.story_patch_json, dict) or not isinstance(
-            projection.option_patches_json, dict
+    with SessionLocal() as session:
+        projection = session.query(DailyWorldProjection).filter_by(game_id=game_id).one()
+        attempt = session.query(DailyWorldProjectionAttempt).filter_by(game_id=game_id).one()
+        if (
+            attempt.projection_id != projection.projection_id
+            or attempt.outcome != "success"
+            or attempt.finished_at is None
+            or projection.attempt_count != 1
         ):
-            raise ValueError("daily projection payload was not persisted")
-    finally:
-        session.close()
-    return {"projection_status": projection.status, "attempt_outcome": attempt.outcome}
+            raise RuntimeError("daily_projection_attempt_failed")
+        operation = (
+            f"daily-world-projection:{game_id}:{projection.projection_id}:{attempt.attempt_id}"
+        )
+        calls = [
+            entry
+            for entry in collector.events
+            if entry.get("operation_id") == operation and entry.get("phase") == "provider"
+        ]
+        if (
+            len(calls) != 1
+            or calls[0].get("outcome") != "success"
+            or calls[0].get("finish_reason") != "stop"
+        ):
+            raise RuntimeError("daily_projection_provider_attempt_invalid")
+        if (
+            projection.status != "applied"
+            or projection.applied_at is None
+            or not isinstance(projection.story_patch_json, dict)
+            or not isinstance(projection.option_patches_json, dict)
+        ):
+            raise RuntimeError("daily_projection_not_applied")
+
+        saved = database.load_saved_game(game_id, user_id)
+        if not saved:
+            raise RuntimeError("daily_projection_readback_missing")
+        restored = PlayerState.from_dict(saved)
+        identity = {
+            "event_id": event.event_id,
+            "revision": event.revision,
+            "day_index": 0,
+            "source_hash": compute_projection_source_hash(event.event_description, event.options),
+        }
+        (record,) = restored.day_history
+        layer = restored.world_projection_state
+        next_day = build_daily_timeline(start_date=event.story_date, day_index=1)
+        expected_record = {
+            "event_id": event.event_id,
+            "revision": event.revision,
+            "day_index": 0,
+            "story_date": event.story_date,
+            "event_description": event.event_description,
+            "options": [option.model_dump() for option in event.options],
+            "choice_option_index": 0,
+            "choice": event.options[0].text,
+            "world_projection_id": projection.projection_id,
+            "world_projection_status": "applied",
+            "world_projection_identity": identity,
+        }
+        if (
+            restored.timeline != next_day
+            or any(record.get(key) != value for key, value in expected_record.items())
+            or layer["applied_through_day_index"] != 0
+            or layer["applied_sources"] != [{**identity, "option_index": 0}]
+        ):
+            raise RuntimeError("daily_projection_readback_mismatch")
+
+        # Replay on an isolated copy only as an oracle for the materialized
+        # fields. Never repair the persisted state on behalf of the worker.
+        expected = state.model_copy(deep=True)
+        apply_world_projection_patch(expected, projection, 0)
+        if layer["world"] != expected.world_projection_state["world"]:
+            raise RuntimeError("daily_projection_world_mismatch")
+        return {
+            "projection_status": projection.status,
+            "attempt_outcome": attempt.outcome,
+            "provider_calls": len(calls),
+            "state_reloaded": True,
+        }
 
 
 def _build_report(
@@ -704,7 +764,7 @@ def run(
     _check(checks, "story_origin_generation", "openai-compatible", generator.ai_client.model, lambda: _run_story_origin_check(generator, collector))
     _check(checks, "image_generation_persistence_and_resource", "minimax", image_generator.model, lambda: _run_image_check(image_generator, artifact_dir / "images", base_url))
     _check(checks, "tts_generation_persistence_and_playability", "minimax", tts_provider.model, lambda: _run_tts_check(tts_provider, base_url))
-    _check(checks, "daily_world_projection_persistence", "openai-compatible", generator.ai_client.model, lambda: _run_projection_check(generator))
+    _check(checks, "daily_world_projection_persistence", "openai-compatible", generator.ai_client.model, lambda: _run_projection_check(generator, collector))
 
     report = _build_report(checks, collector.events, started_at)
     status = report["status"]
