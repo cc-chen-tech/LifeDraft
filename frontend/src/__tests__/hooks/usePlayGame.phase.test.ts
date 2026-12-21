@@ -38,7 +38,7 @@ function makeStatusResponse() {
     'event: status\ndata: {"phase":"loading_context"}\n\n',
     'event: status\ndata: {"phase":"generating_story"}\n\n',
     'event: story\ndata: Story with status phases\n\n',
-    'event: complete\ndata: {"event_description":"Story","options":[{"text":"Option"}]}\n\n',
+    'event: complete\ndata: {"event_description":"Story with status phases","options":[{"text":"Option"}]}\n\n',
   ]);
 }
 

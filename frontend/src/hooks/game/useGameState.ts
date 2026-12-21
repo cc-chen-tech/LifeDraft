@@ -1,18 +1,30 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import { useGameStore } from "@/stores/useGameStore";
 import { useSceneImageStore } from "@/stores/useSceneImageStore";
-import { streamRegenerate, type GenerationFailurePayload } from "@/lib/sse";
+import { fetchPersistedEventSnapshot } from "./eventRecovery";
+import { createSSEOperationId, streamRegenerate, type GenerationFailurePayload } from "@/lib/sse";
 import api from "@/lib/api";
 import type { EventOption, StoryDeliveryNotice } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import {
   INITIAL_DAILY_GENERATION_COMMAND,
   isCompleteClientEvent,
+  replacementResume,
   type DailyGenerationCommandState,
   type DailyGenerationMode,
 } from "./dailyGenerationCommand";
+
+// SSE and a saved JSON snapshot may serialize keys in different orders.
+// Array order is significant because a choice is submitted by index.
+function optionSnapshot(options: EventOption[] | undefined) {
+  return JSON.stringify(options, (_, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const fields = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(fields).sort().map(key => [key, fields[key]]));
+  });
+}
 
 interface ToastState {
   type: "success" | "error" | "loading";
@@ -54,7 +66,6 @@ export function useGameState({
   isGameOver,
   setPhase,
   setStoryText,
-  appendStoryText,
   setCurrentEvent,
   setOptions,
   setProcessing,
@@ -76,6 +87,12 @@ export function useGameState({
   const [regenerateToast, setRegenerateToast] = useState<ToastState | null>(null);
   const [regenerationFailure, setRegenerationFailure] = useState<GenerationFailurePayload | null>(null);
 
+  useEffect(() => {
+    if (regenerateToast?.type !== "success") return;
+    const timeout = window.setTimeout(() => setRegenerateToast(null), 2000);
+    return () => window.clearTimeout(timeout);
+  }, [regenerateToast]);
+
   // Summary state
   const [summaryText, setSummaryText] = useState("");
   const [roundSummary, setRoundSummary] = useState<string | null>(null);
@@ -85,8 +102,6 @@ export function useGameState({
 
   // Regenerate abort controller
   const regenerateAbortRef = useRef<AbortController | null>(null);
-  const regenerateLastEventIdRef = useRef<number | null>(null);
-  const replacementBufferRef = useRef("");
   const localDailyGenerationFlightRef = useRef<Promise<void> | null>(null);
   const [localDailyGenerationCommand, setLocalDailyGenerationCommand] = useState(
     INITIAL_DAILY_GENERATION_COMMAND,
@@ -95,6 +110,12 @@ export function useGameState({
     dailyGenerationFlightRef || localDailyGenerationFlightRef;
   const updateDailyGenerationCommand =
     setDailyGenerationCommand || setLocalDailyGenerationCommand;
+
+  useEffect(() => () => {
+    regenerateAbortRef.current?.abort();
+    regenerateAbortRef.current = null;
+    activeDailyGenerationFlightRef.current = null;
+  }, [gameId, activeDailyGenerationFlightRef]);
 
   const startGenerationAfterSync = useCallback(async () => {
     if (!gameId) return;
@@ -162,46 +183,57 @@ export function useGameState({
 
     setPhase("loading");
     void startGenerationAfterSync();
-  }, [setRoundSummary, prefetchResultRef, setStoryText, setOptions, setCurrentEvent, setPhase, generatingRef, prefetchingRef, prefetchAbortRef, startGenerationAfterSync]);
+  }, [setRoundSummary, prefetchResultRef, setStoryText, setCurrentEvent, setPhase, generatingRef, prefetchingRef, prefetchAbortRef, startGenerationAfterSync]);
 
   // Regenerate - now uses SSE streaming
   const performDailyReplacement = useCallback(async () => {
+    if (!gameId) return;
     console.log("[handleRegenerate] Starting SSE regeneration...");
 
     // Show loading toast
     setRegenerateToast({ type: "loading", message: "正在重新生成..." });
     setRegenerationFailure(null);
-    replacementBufferRef.current = "";
-
-    const previousStory = useGameStore.getState().storyText;
     const previousEvent = useGameStore.getState().currentEvent;
-    const cursorStorageKey = `story101:regenerate-cursor:${gameId}`;
-    const activeStorageKey = `story101:regenerate-active:${gameId}`;
-    const resumeRequested = window.sessionStorage.getItem(activeStorageKey) === "1";
-    if (regenerateLastEventIdRef.current === null) {
-      const stored = window.sessionStorage.getItem(cursorStorageKey);
-      const parsed = stored === null ? Number.NaN : Number.parseInt(stored, 10);
-      regenerateLastEventIdRef.current = Number.isFinite(parsed) ? parsed : null;
-    }
+    const resume = replacementResume(gameId);
+    const source = JSON.stringify([previousEvent?.event_id, previousEvent?.story_date, previousEvent?.revision]);
+    const previousOperation = window.sessionStorage.getItem(resume.operationKey);
+    const resumeRequested = previousOperation && window.sessionStorage.getItem(resume.sourceKey) === source;
+    const operationId = resumeRequested ? previousOperation : createSSEOperationId();
+    if (!resumeRequested) resume.clear();
+    const stored = window.sessionStorage.getItem(resume.cursorKey);
+    let lastEventId = stored === null ? null : Number.parseInt(stored, 10);
+    if (!Number.isSafeInteger(lastEventId)) lastEventId = null;
+    window.sessionStorage.setItem(resume.sourceKey, source);
+    window.sessionStorage.setItem(resume.operationKey, operationId);
 
-    const clearRegenerationCursor = () => {
-      regenerateLastEventIdRef.current = null;
-      window.sessionStorage.removeItem(cursorStorageKey);
-      window.sessionStorage.removeItem(activeStorageKey);
-    };
-    const markReplacementFailed = (summary: string) => {
+    const markReplacementFailed = (summary: string, code?: string) => {
       updateDailyGenerationCommand((current) => ({
         ...current,
         status: "failed",
         mode: "replace_current",
         failure: {
+          ...(code ? { code } : {}),
           message: summary,
           summary,
           retryable: true,
         },
       }));
     };
-    window.sessionStorage.setItem(activeStorageKey, "1");
+
+    // Restore one complete event. A partially streamed candidate and old
+    // choices never constitute a saved replacement.
+    const showPreservedEvent = () => {
+      const current = useGameStore.getState().currentEvent;
+      const event = current?.story.trim() && current.options?.length ? current : previousEvent;
+      if (!event?.story.trim() || !event.options?.length) {
+        setPhase("error");
+        return;
+      }
+      setStoryText(event.story);
+      setOptions(event.options);
+      setCurrentEvent(event);
+      setPhase("options");
+    };
 
     // Cancel ongoing prefetch
     if (prefetchingRef.current) {
@@ -213,7 +245,45 @@ export function useGameState({
 
     // Cancel any previous regeneration
     regenerateAbortRef.current?.abort();
-    regenerateAbortRef.current = new AbortController();
+    const controller = new AbortController();
+    regenerateAbortRef.current = controller;
+    const owner = useGameStore.getState().gameId;
+    const isLive = () => !controller.signal.aborted && controller === regenerateAbortRef.current
+      && useGameStore.getState().gameId === owner;
+
+    const sameSource = (event: typeof previousEvent) =>
+      event?.event_id === previousEvent?.event_id
+      && event?.revision === previousEvent?.revision
+      && event?.story_date === previousEvent?.story_date
+      && event?.story === previousEvent?.story
+      && optionSnapshot(event?.options) === optionSnapshot(previousEvent?.options);
+    const requestSavedVersion = (summary = "章节版本未确认，请读取已保存的章节。") => {
+      resume.clear();
+      generatingRef.current = false;
+      setProcessing(false);
+      setRegenerateToast(null);
+      setOptions([]);
+      setPhase("error");
+      markReplacementFailed(summary, "STORY_VERSION_CONFLICT");
+      controller.abort();
+    };
+
+    // A later revision might be another tab's edit. Never apply it as our
+    // response or retry a paid replacement against it without confirmation.
+    const verifySavedSource = async () => {
+      const saved = await fetchPersistedEventSnapshot(gameId, controller.signal, 10_000).catch(() => null);
+      if (!isLive()) return controller.abort();
+      if (!saved?.options.length || saved.gameOver || !sameSource(saved)
+          || !sameSource(useGameStore.getState().currentEvent)) {
+        requestSavedVersion();
+      }
+    };
+    const beforeReplay = async () => {
+      if (!isLive()) return controller.abort();
+      // Legacy weekly replacements cannot replay a cursor.
+      if (!previousEvent?.story_date) return requestSavedVersion();
+      await verifySavedSource();
+    };
 
     generatingRef.current = true;
     setPhase("generating");
@@ -222,17 +292,19 @@ export function useGameState({
     // ★ 定义重试逻辑
     const attemptRegenerate = async (isRetry: boolean = false) => {
       return new Promise<void>((resolve, reject) => {
+        if (!isLive()) return resolve();
+        controller.signal.addEventListener("abort", () => resolve(), { once: true });
+        let terminal = false;
         streamRegenerate(
-          gameId!,
+          gameId,
           {
-            onStory: (text) => {
-              replacementBufferRef.current += text;
-            },
             onEventId: (eventId) => {
-              regenerateLastEventIdRef.current = eventId;
-              window.sessionStorage.setItem(cursorStorageKey, String(eventId));
+              if (terminal || !isLive()) return;
+              lastEventId = eventId;
+              window.sessionStorage.setItem(resume.cursorKey, String(eventId));
             },
             onStatus: (status) => {
+              if (terminal || !isLive()) return;
               const progressPhase = status.phase === "retry"
                 && typeof status.attempt === "number"
                 && typeof status.max_attempts === "number"
@@ -252,14 +324,11 @@ export function useGameState({
                   : current.maxAttempts,
                 failure: null,
               }));
-              // ★ 当后端因一致性校验失败触发 retry 时，清空已累积的故事文本
-              // 否则旧故事和新故事会被拼接在一起
-              if (status.phase === 'retry') {
-                console.log('[handleRegenerate] Retry detected, clearing accumulated story text');
-                replacementBufferRef.current = "";
-              }
             },
             onComplete: (data) => {
+              if (terminal) return;
+              terminal = true;
+              if (!isLive()) return resolve();
               setProcessing(false);
               generatingRef.current = false;
 
@@ -274,27 +343,14 @@ export function useGameState({
               };
 
               const receivedOptions = eventData.options || [];
-              if (receivedOptions.length > 0) {
-                // ★ CRITICAL: 重新生成时，优先使用后端返回的完整故事
-                // 因为重新生成会创建全新的故事内容，不应该与前端累积的流式文本比较
-                const backendStory = eventData.event_description || eventData.story || "";
-                const frontendStory = replacementBufferRef.current;
-                
-                // 如果后端返回了清洗后的完整故事，直接覆盖前端流式累积文本；否则回退到前端累积文本
-                const finalStory = backendStory.trim() ? backendStory : frontendStory;
-                
-                console.log(`[handleRegenerate] Using story: backend=${backendStory.length} chars, frontend=${frontendStory.length} chars, final=${finalStory.length} chars`);
-
-                if (!finalStory.trim()) {
-                  console.error("[handleRegenerate] Complete event contained options but no story text");
-                  setPhase("error");
-                  setRegenerateToast({ type: "error", message: "生成失败，请重试" });
-                  markReplacementFailed("生成失败，请重试");
-                  clearRegenerationCursor();
-                  reject(new Error("No story text in complete event"));
-                  return;
-                }
-
+              const finalStory = eventData.event_description || eventData.story || "";
+              const current = useGameStore.getState().currentEvent;
+              const followsSource = !previousEvent?.story_date || (
+                previousEvent.story_date === eventData.story_date
+                && previousEvent.event_id === eventData.event_id
+                && (previousEvent.revision === undefined || previousEvent.revision + 1 === eventData.revision)
+              );
+              if (sameSource(current) && followsSource && receivedOptions.length > 0 && finalStory.trim()) {
                 setStoryText(finalStory);
                 setOptions(receivedOptions);
                 setCurrentEvent({
@@ -314,66 +370,53 @@ export function useGameState({
                   mode: "replace_current",
                   failure: null,
                 }));
-                clearRegenerationCursor();
+                resume.clear();
                 // 后端只会在原子替换成功后删除旧配图；此时再刷新前端图片状态。
                 useSceneImageStore.getState().clearCurrentRoundImages();
                 console.log("[handleRegenerate] Regeneration complete!");
                 
                 // Show success toast (auto-hide after 2s)
                 setRegenerateToast({ type: "success", message: "已生成新故事" });
-                setTimeout(() => setRegenerateToast(null), 2000);
                 resolve();
               } else {
-                console.error("[handleRegenerate] No options in complete event");
+                showPreservedEvent();
                 setRegenerateToast({ type: "error", message: "生成失败，请重试" });
                 markReplacementFailed("生成失败，请重试");
-                clearRegenerationCursor();
-                reject(new Error("No options in complete event"));
+                resume.clear();
+                reject(new Error("Incomplete replacement event"));
               }
             },
             onError: async (err) => {
+              if (terminal) return;
+              terminal = true;
+              if (!isLive()) return resolve();
               // ★ 确保错误对象有 message 属性
               const errorMsg = err?.message || "重新生成失败，请重试";
               console.error("[handleRegenerate] SSE error:", err, "message:", errorMsg);
               
-              // ★ 如果是 404 错误且不是重试，尝试恢复 session
-              if (errorMsg.includes("404") && errorMsg.includes("No active game session") && !isRetry) {
-                console.log("[handleRegenerate] Session not found, attempting to restore...");
-                setRegenerateToast({ type: "loading", message: "恢复会话中..." });
-                
-                try {
-                  // 尝试恢复 session
-                  await syncPlayerState();
-                  clearRegenerationCursor();
-                  console.log("[handleRegenerate] Session restored, retrying regeneration...");
-                  
-                  // 递归重试
-                  await attemptRegenerate(true);
-                  resolve();
-                } catch (restoreErr) {
-                  console.error("[handleRegenerate] Failed to restore session:", restoreErr);
-                  setProcessing(false);
-                  generatingRef.current = false;
-                  setPhase("error");
-                  setRegenerateToast({ type: "error", message: "会话恢复失败，请刷新页面" });
-                  markReplacementFailed("会话恢复失败，请刷新页面");
-                  reject(restoreErr);
-                }
-                return;
+              if (!(err instanceof Error) && err.code === "STALE_EVENT_REVISION") {
+                requestSavedVersion();
+                return resolve();
               }
 
               const recoverableTransport = err instanceof Error && (
                 errorMsg.includes("Stream ended")
+                || (errorMsg.includes("404") && errorMsg.includes("No active game session"))
                 || errorMsg.toLowerCase().includes("network")
                 || errorMsg.toLowerCase().includes("failed to fetch")
                 || errorMsg.toLowerCase().includes("terminated")
               );
-              if (recoverableTransport && !isRetry) {
-                await attemptRegenerate(true);
-                resolve();
+              if (recoverableTransport) {
+                if (isRetry) return requestSavedVersion();
+                await attemptRegenerate(true).then(resolve, reject);
                 return;
               }
-              
+
+              // A failed operation cannot authorize a different tab's successful edit.
+              // Check the snapshot before exposing either the old choices or a retry.
+              resume.clear();
+              await verifySavedSource();
+              if (!isLive()) return resolve();
               setProcessing(false);
               generatingRef.current = false;
 
@@ -395,32 +438,8 @@ export function useGameState({
                 operationId: commandFailure.operation_id || current.operationId,
                 failure: commandFailure,
               }));
-              clearRegenerationCursor();
+              showPreservedEvent();
 
-              // 后端事务失败时旧故事仍然有效。先从服务端同步；若同步失败，
-              // 仍用操作开始前的本地快照恢复阅读，避免玩家面对空白页。
-              try {
-                await useGameStore.getState().syncState({ gameId: gameId! });
-              } catch (syncErr) {
-                console.warn("[handleRegenerate] Failed to refresh preserved story:", syncErr);
-              }
-              const refreshed = useGameStore.getState();
-              const restoredEvent = refreshed.currentEvent || previousEvent;
-              const restoredStory = restoredEvent?.story || refreshed.storyText || previousStory;
-              const restoredOptions = restoredEvent?.options || previousEvent?.options || [];
-              if (restoredStory && restoredOptions.length > 0) {
-                setStoryText(restoredStory);
-                setOptions(restoredOptions);
-                setCurrentEvent({
-                  ...(restoredEvent || {}),
-                  story: restoredStory,
-                  options: restoredOptions,
-                });
-                setPhase("options");
-              } else {
-                setPhase("error");
-              }
-              
               // 显示简化的错误消息
               const displayMsg = structuredFailure?.summary || (errorMsg.includes("404")
                 ? "会话已过期，请刷新页面" 
@@ -432,21 +451,21 @@ export function useGameState({
             },
           },
           {
-            signal: regenerateAbortRef.current?.signal,
-            ...(regenerateLastEventIdRef.current === null
+            signal: controller.signal,
+            operationId,
+            beforeReplay,
+            ...(lastEventId === null
               ? ((isRetry || resumeRequested) ? { lastEventId: -1 } : {})
-              : { lastEventId: regenerateLastEventIdRef.current }),
+              : { lastEventId }),
           }
         ).catch((err) => {
-          if (err?.name !== "AbortError") {
-            console.error("[handleRegenerate] Failed:", err);
-            setProcessing(false);
-            generatingRef.current = false;
-            setPhase("error");
-            setRegenerateToast({ type: "error", message: "重新生成失败" });
-            markReplacementFailed("重新生成失败");
-            reject(err);
-          }
+          // A stream read failure also calls onError. Only its owner may
+          // resume the request or finish the replacement.
+          if (terminal) return;
+          if (!isLive() || err?.name === "AbortError") return resolve();
+          terminal = true;
+          // The request may have committed even if no response reached us.
+          requestSavedVersion("重新生成失败");
         });
       });
     };
@@ -457,7 +476,7 @@ export function useGameState({
     } catch {
       // 错误已在 attemptRegenerate 中处理
     }
-  }, [gameId, prefetchingRef, prefetchAbortRef, prefetchResultRef, setIsPrefetching, setStoryText, setOptions, setCurrentEvent, setPhase, setProcessing, generatingRef, setRoundSummary, syncPlayerState, updateDailyGenerationCommand]);
+  }, [gameId, prefetchingRef, prefetchAbortRef, prefetchResultRef, setIsPrefetching, setStoryText, setOptions, setCurrentEvent, setPhase, setProcessing, generatingRef, setRoundSummary, updateDailyGenerationCommand]);
 
   const handleDailyStoryAction = useCallback((): Promise<void> => {
     if (activeDailyGenerationFlightRef.current) {

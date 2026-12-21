@@ -1,7 +1,7 @@
 "use client";
 
 import { useGameStore } from "@/stores/useGameStore";
-import type { EventOption, StoryDeliveryNotice } from "@/lib/types";
+import type { EventOption, GameEvent, StoryDeliveryNotice } from "@/lib/types";
 import type { NarrativeTransportState } from "@/components/narrative-loading/NarrativeLoadingState";
 
 // ==================== Types ====================
@@ -38,6 +38,7 @@ export interface EventHandlers {
   isRetryingRef?: React.MutableRefObject<boolean>;
   hadRetryRef?: React.MutableRefObject<boolean>;
   isCurrentRun?: () => boolean;
+  onVersionConflict?: () => void;
   setTransport?: (transport: NarrativeTransportState) => void;
 }
 
@@ -75,45 +76,34 @@ function enterRetryableCompleteError(
 
 // ==================== Story Helpers ====================
 
-/**
- * 选择最终要使用的故事文本
- */
+// A completion describes the entire saved event. A shorter body is not
+// evidence of a summary, and two equal-length stories can be different.
+export function matchesStoryVersion(
+  visible: string,
+  saved: string,
+  current: GameEvent | null,
+  incoming: Pick<GameEvent, "event_id" | "revision" | "story_date">,
+): boolean {
+  if (!saved.trim() || (visible && !saved.startsWith(visible))) return false;
+  if (!current || current.story !== visible || !visible) return true;
+  return (!current.event_id || current.event_id === incoming.event_id)
+    && (current.revision === undefined || current.revision === incoming.revision)
+    && (!current.story_date || current.story_date === incoming.story_date);
+}
+
 export function selectFinalStory(
   backendStory: string,
-  frontendStory: string
+  frontendStory: string,
 ): { useBackend: boolean; finalStory: string; remainingText?: string } {
-  // 如果前端故事为空或极短，才使用后端故事
-  // 避免流式生成过程中被后端文本覆盖
-  const useBackendStory = frontendStory.length < 10;
-  
-  if (useBackendStory && backendStory.length > 0) {
-    return { useBackend: true, finalStory: backendStory };
-  }
-  
-  // 如果后端故事比前端长，且前端文本是后端文本前缀，则流式补充剩余部分。
-  // 若两者已经分叉，继续 slice 会把无关后端片段拼到前端故事后面。
-  if (backendStory.length > frontendStory.length && backendStory.startsWith(frontendStory)) {
+  if (!frontendStory && backendStory) return { useBackend: true, finalStory: backendStory };
+  if (backendStory !== frontendStory && backendStory.startsWith(frontendStory)) {
     return {
       useBackend: false,
       finalStory: frontendStory,
       remainingText: backendStory.slice(frontendStory.length),
     };
   }
-
-  if (backendStory.length > frontendStory.length && frontendStory.length <= 100) {
-    return { useBackend: true, finalStory: backendStory };
-  }
-  
-  // 使用前端故事
   return { useBackend: false, finalStory: frontendStory };
-}
-
-function shouldKeepRetryStream(frontendStory: string, backendStory: string): boolean {
-  if (!frontendStory.trim() || !backendStory.trim()) return false;
-  if (backendStory.length < 50 && frontendStory.length > 100) return true;
-  if (frontendStory.length < 800) return false;
-  if (backendStory.length >= frontendStory.length * 0.7) return false;
-  return !frontendStory.startsWith(backendStory) && !backendStory.startsWith(frontendStory);
 }
 
 /**
@@ -197,42 +187,21 @@ export function handleEventComplete(
   }
 
   const backendStory = eventData.event_description || eventData.story || "";
-  const frontendStory = useGameStore.getState().storyText;
-  if (!backendStory.trim() && !frontendStory.trim()) {
-    console.error("[onComplete] No story text in complete event");
-    enterRetryableCompleteError(handlers);
-    return false;
-  }
-  
-  // Retry streams may complete with either the full backend story or a shorter
-  // event summary; keep substantial streamed prose when the payload is only a summary.
+  const { storyText: frontendStory, currentEvent } = useGameStore.getState();
   const wasRetry = handlers.hadRetryRef?.current ?? false;
   if (handlers.hadRetryRef) handlers.hadRetryRef.current = false;
-  if (wasRetry && backendStory) {
-    // If retry streaming already produced a substantial story and the complete
-    // payload only carries a short event summary, keep the streamed story body.
-    if (shouldKeepRetryStream(frontendStory, backendStory)) {
-      console.log(`[onComplete] Retry detected but backend story is shorter than streamed story (${backendStory.length}/${frontendStory.length} chars), using frontend story`);
-      setStoryText(frontendStory);
-      setOptions(receivedOptions);
-      setCurrentEvent(buildCurrentEvent(eventData, frontendStory, receivedOptions));
-      setPhase("options");
-      setRoundSummary(null);
-      return true;
-    }
-    console.log(`[onComplete] Retry detected, forcing backend story (${backendStory.length} chars)`);
-    setStoryText(backendStory);
-    setOptions(receivedOptions);
-    setCurrentEvent(buildCurrentEvent(eventData, backendStory, receivedOptions));
-    setPhase("options");
-    setRoundSummary(null);
-    return true;
+  if (!matchesStoryVersion(frontendStory, backendStory, currentEvent, eventData)) {
+    if (!backendStory.trim()) console.error("[onComplete] No story text in complete event");
+    setOptions([]);
+    enterRetryableCompleteError(handlers);
+    if (frontendStory) handlers.onVersionConflict?.();
+    return false;
   }
 
   const result = selectFinalStory(backendStory, frontendStory);
   // Daily transitions cover the story until options are ready. Replaying the
   // remaining characters under the overlay can stall a background tab.
-  if (result.useBackend || eventData.story_date) {
+  if (result.useBackend || wasRetry || eventData.story_date) {
     const finalStory = result.remainingText ? backendStory : result.finalStory;
     setStoryText(finalStory);
     setOptions(receivedOptions);
@@ -243,8 +212,7 @@ export function handleEventComplete(
   }
 
   if (result.remainingText) {
-    // 流式补充剩余文本
-    setOptions(receivedOptions);
+    // Keep choices unavailable until the matching story is fully visible.
     handlers.setTransport?.("active");
     // 保持 generating 阶段以维持流式显示效果
     streamRemainingText(result.remainingText, appendStoryText, () => {
@@ -252,6 +220,7 @@ export function handleEventComplete(
         console.warn("[onComplete] Skipping stale remaining-text completion");
         return;
       }
+      setOptions(receivedOptions);
       setCurrentEvent(buildCurrentEvent(eventData, backendStory, receivedOptions));
       setPhase("options");
     }, 3, 20, isCurrentRun);
@@ -305,7 +274,7 @@ export function handleStatusUpdate(
     return;
   }
   if (status.phase === "retry") {
-    console.log("[onStatus] Retry event received, clearing story for new content");
+    console.log("[onStatus] Retry event received, waiting for the saved revision");
     onRetry?.();
     if (isRetryingRef) isRetryingRef.current = true;
     const retryProgress = typeof status.attempt === "number"

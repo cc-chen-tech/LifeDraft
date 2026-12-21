@@ -326,31 +326,13 @@ export const useGameStore = create<GameState>()(
         const result = await useSessionStore.getState().syncState(options);
         if (!isCurrentRequest()) return;
         if (result && result.event) {
-          const newOptions = result.event.options || [];
-          const currentStoryText = useEventStore.getState().storyText;
-          const backendStory = result.event.story || result.eventStory || "";
-          const restoredStory = backendStory || currentStoryText;
-
-          if (newOptions.length > 0) {
-            if (backendStory && backendStory !== currentStoryText) {
-              useEventStore.getState().setStoryText(backendStory);
-            }
-            useEventStore.getState().setCurrentEvent({
-              ...result.event,
-              story: restoredStory,
-            });
-          }
-
-          if (!useEventStore.getState().storyText && restoredStory) {
-            useEventStore.getState().setStoryText(restoredStory);
-          }
-
-          const currentEvent = useEventStore.getState().currentEvent;
-          if (newOptions.length > 0 && restoredStory && currentEvent?.story !== restoredStory) {
-            useEventStore.getState().setCurrentEvent({
-              ...result.event,
-              story: restoredStory,
-            });
+          const story = result.event.story || result.eventStory || "";
+          if (result.event.options?.length && story.trim()) {
+            useEventStore.getState().setCurrentEvent({ ...result.event, story });
+          } else if (result.event.options?.length) {
+            useEventStore.getState().setCurrentEvent(null);
+          } else if (!useEventStore.getState().storyText && story.trim()) {
+            useEventStore.getState().setStoryText(story);
           }
         }
         if (isCurrentRequest()) get()._syncFromSubStores();

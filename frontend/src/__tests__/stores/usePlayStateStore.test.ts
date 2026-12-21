@@ -115,7 +115,7 @@ describe('usePlayStateStore (Gameplay State)', () => {
       expect(useGameStore.getState().storyText).toBe('');
     });
 
-    it('should preserve existing storyText when setting event', () => {
+    it('should restore matching storyText when installing complete choices', () => {
       act(() => {
         useGameStore.getState().setStoryText('Existing story');
         useGameStore.getState().setCurrentEvent({
@@ -123,8 +123,8 @@ describe('usePlayStateStore (Gameplay State)', () => {
           options: [{ text: 'Option' }],
         });
       });
-      // storyText should be preserved as existing
-      expect(useGameStore.getState().storyText).toBe('Existing story');
+      expect(useGameStore.getState().storyText).toBe('New event');
+      expect(useGameStore.getState().currentEvent).toEqual({ story: 'New event', options: [{ text: 'Option' }] });
     });
 
     it('should use event story when no existing storyText', () => {
