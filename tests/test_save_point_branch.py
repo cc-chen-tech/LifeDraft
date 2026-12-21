@@ -534,3 +534,236 @@ async def test_confirmed_rewind_can_generate_and_persist_once(local_generation, 
                 assert not original_calls
             finally:
                 session.game_loop.shutdown()
+
+
+@pytest.mark.parametrize(
+    "column,value",
+    [("constraint_level", "fast"), ("narrative_style_id", "chinese_classic_saga"), ("language", "en")],
+)
+async def test_confirmation_rechecks_authoritative_settings_under_lock(column, value):
+    with saved_story() as (game_id, user, loop, calls):
+        point = make_history(game_id, user, loop)
+        before = snapshots(game_id)
+        async with client(user) as api, preview(api, game_id, user, point) as (pending, reply):
+            with SessionLocal.begin() as db:
+                setattr(db.get(Game, game_id), column, value)
+            result = await api.post(
+                f"/api/games/{game_id}/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+            )
+            assert result.status_code == 409
+            assert pending.preview is not None and not calls
+            assert snapshots(game_id) == before
+            with SessionLocal() as db:
+                assert getattr(db.get(Game, game_id), column) == value
+
+
+@pytest.mark.parametrize("success", [True, False])
+async def test_queued_replacement_cannot_overwrite_a_confirmed_rewind(success):
+    from src.api.routers.gameplay.sse_helpers import _run_daily_regeneration_operation
+    from src.api.services.event_generation_operation import EventGenerationKey, EventGenerationOperation
+    from tests.story_commit_fixture import GENERATION
+
+    with saved_story(*(GENERATION if success else [])) as (game_id, user, loop, calls):
+        point = make_history(game_id, user, loop)
+        old = session_store.get(game_id, user)
+        op = EventGenerationOperation(
+            EventGenerationKey(game_id, 0, 1, "daily", "replace_current", "tower", 2)
+        )
+        async with client(user) as api, preview(api, game_id, user, point) as (current, reply):
+            result = await api.post(
+                f"/api/games/{game_id}/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+            )
+            assert result.json()["success"] and old.retired
+            saved = snapshots(game_id)
+            _run_daily_regeneration_operation(op, loop, game_id, old)
+            assert snapshots(game_id) == saved
+            assert current.game_loop.current_event.revision == 1
+            assert op.status == "failed" and not calls
+
+
+@pytest.mark.parametrize("settled", [False, True])
+async def test_rewind_does_not_quarantine_unchanged_migrated_weekly_scenes(monkeypatch, settled):
+    from tests.test_weekly_scene_versions import complete
+
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    with saved_story(daily=False) as (game_id, user, loop, calls):
+        if settled:
+            complete(game_id, loop)
+        point = get_game_db().create_save_point(game_id, user, loop.player_state)
+        stages = ["event", "result"] if settled else ["event"]
+        ids = []
+        for stage in reversed(stages):
+            scene_id = add_scene(game_id, day=0)
+            ids.append(scene_id)
+            with SessionLocal.begin() as db:
+                image = db.get(SceneImage, scene_id)
+                image.day_index = image.story_date = None
+                image.stage = stage
+                assert scene_source(snapshots(game_id)[-1], 0, 0).includes(image)
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        async with client(user) as api:
+            reply = await api.get(f"/api/games/load-save-point/{point}")
+            result = await api.post(
+                f"/api/games/{game_id}/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+            )
+            assert result.json()["success"] and not calls
+            current = scene_source(snapshots(game_id)[-1], 0, 0)
+            assert current.day_index is not None
+            with SessionLocal() as db:
+                assert all(current.includes(db.get(SceneImage, scene_id)) for scene_id in ids)
+            session_store.get(game_id, user).game_loop.shutdown()
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("path", ["progress", "manual", "state"])
+async def test_saving_an_identical_event_still_requires_the_confirmed_branch(daily, path):
+    from src.database.state_repository import StaleGameState
+    from src.game.state import PlayerState
+
+    with saved_story(daily=daily) as (game_id, user, loop, calls):
+        database = get_game_db()
+        point = database.create_save_point(game_id, user, loop.player_state)
+        stale = PlayerState.from_dict(database.load_saved_game(game_id, user))
+        for _ in range(2):
+            async with client(user) as api, preview(api, game_id, user, point) as (session, reply):
+                result = await api.post(
+                    f"/api/games/{game_id}/confirm-save-point",
+                    headers={"If-Match": reply.headers["etag"]},
+                )
+                assert result.json()["success"]
+                before = snapshots(game_id)
+                assert stale.current_event_data == before[-1]["current_event_data"]
+                stale.resume_view = {"phase": "failed", "error": "previous job"}
+                with pytest.raises(StaleGameState):
+                    if path == "manual":
+                        database.create_save_point(game_id, user, stale)
+                    elif path == "state":
+                        database.save_state(game_id, stale)
+                    else:
+                        database.save_game_progress(game_id, stale)
+                assert snapshots(game_id) == before and not calls
+                stale = PlayerState.from_dict(database.load_saved_game(game_id, user))
+                assert database.save_game_progress(game_id, stale)
+                assert database.create_save_point(game_id, user, session.game_loop.player_state)
+                assert "save_branch" not in stale.to_prompt_context()
+
+
+@pytest.mark.parametrize("fail_provider", [False, True])
+def test_rewind_in_another_process_while_a_replacement_is_in_flight(
+    local_generation, fail_provider
+):
+    import os
+    import subprocess
+    import sys
+
+    from src.ai.generator import EventGenerator
+    from src.api.routers.gameplay.sse_helpers import _run_daily_regeneration_operation
+    from src.api.services.event_generation_operation import EventGenerationKey, EventGenerationOperation
+    from tests.story_snapshot_fixture import before_provider_reply
+
+    with saved_story() as (game_id, user, loop, calls):
+        point = make_history(game_id, user, loop)
+        # The SDK talks to a real loopback server. The other process has no
+        # access to this session store, game lock or worker queue.
+        loop.set_quality_level("expert", ai_generator=EventGenerator(use_cache=False))
+        active = session_store.get(game_id, user)
+        op = EventGenerationOperation(
+            EventGenerationKey(game_id, 0, 1, "daily", "replace_current", "tower", 2)
+        )
+        committed = []
+
+        def confirm_in_separate_process():
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    """
+import sys
+from src.api.services.save_point_preview import open_preview, confirm_preview
+from src.database.singletons import get_game_db
+
+game_id, user, point = map(int, sys.argv[1:])
+active = open_preview(point, user)
+try:
+    assert confirm_preview(get_game_db(), game_id, user, active.preview.etag)
+finally:
+    active.game_loop.shutdown()
+""",
+                    str(game_id),
+                    str(user),
+                    str(point),
+                ],
+                check=True,
+                timeout=25,
+                env={
+                    **os.environ,
+                    "DATABASE_URL": str(SessionLocal.kw["bind"].url),
+                    "OPENAI_API_KEY": "",
+                    "SCENE_ANALYZER_API_KEY": "",
+                },
+            )
+            committed.extend(snapshots(game_id))
+            if fail_provider:
+                raise ValueError("interrupted response after rewind")
+
+        with before_provider_reply(loop, confirm_in_separate_process):
+            _run_daily_regeneration_operation(op, loop, game_id, active)
+        assert local_generation and not calls and committed
+        assert not active.retired
+        assert committed[-1]["current_event_data"]["revision"] == 1
+        assert snapshots(game_id) == committed
+        assert op.status == "failed" and op.snapshot_after(0).result is None
+
+
+async def test_confirmation_uses_the_same_legacy_style_fallback_as_reloading():
+    with saved_story() as (game_id, user, loop, calls):
+        point = make_history(game_id, user, loop)
+        with SessionLocal.begin() as db:
+            game = db.get(Game, game_id)
+            game.narrative_style_id = None
+            game.initial_state = {**game.initial_state, "narrative_style_id": "chinese_classic_saga"}
+        async with client(user) as api, preview(api, game_id, user, point) as (session, reply):
+            assert session.game_loop.player_state.narrative_style_id == "chinese_classic_saga"
+            with SessionLocal.begin() as db:
+                game = db.get(Game, game_id)
+                game.initial_state = {**game.initial_state, "narrative_style_id": None}
+            result = await api.post(
+                f"/api/games/{game_id}/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+            )
+            assert result.status_code == 409 and not calls
+
+
+@pytest.mark.parametrize("migrate", [False, True])
+async def test_rewinding_only_the_weekly_choice_keeps_the_event_art(monkeypatch, migrate):
+    from tests.test_weekly_scene_versions import complete
+
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    with saved_story(daily=False) as (game_id, user, loop, calls):
+        complete(game_id, loop)
+        point = get_game_db().create_save_point(game_id, user, loop.player_state)
+        loop.player_state.round_history[-1]["choice"] = "走到城门外询问"
+        loop.player_state.round_history[-1]["story_continuation"] = "军士们已经动身。"
+        assert get_game_db().save_game_progress(game_id, loop.player_state)
+        scenes = {}
+        for stage in ("result", "event"):
+            scenes[stage] = add_scene(game_id, day=0)
+            with SessionLocal.begin() as db:
+                row = db.get(SceneImage, scenes[stage])
+                row.stage = stage
+                row.day_index = row.story_date = None
+        if migrate:
+            monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        async with client(user) as api:
+            reply = await api.get(f"/api/games/load-save-point/{point}")
+            try:
+                result = await api.post(
+                    f"/api/games/{game_id}/confirm-save-point",
+                    headers={"If-Match": reply.headers["etag"]},
+                )
+                assert result.json()["success"] and not calls
+                source = scene_source(snapshots(game_id)[-1], 0, 0)
+                with SessionLocal() as db:
+                    assert source.includes(db.get(SceneImage, scenes["event"]))
+                    assert not source.includes(db.get(SceneImage, scenes["result"]))
+            finally:
+                session_store.get(game_id, user).game_loop.shutdown()

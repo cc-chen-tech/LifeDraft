@@ -124,10 +124,16 @@ def _isolate_unversioned_scenes(db: Session, game_id: int, candidate: PlayerStat
         .with_for_update()
     ):
         slot = int(image.week), int(image.round_number)
-        if scene_source(previous, *slot, before) != scene_source(current, *slot, after):
-            # A non-digest tag cannot match any future event, even when the
-            # rewound branch later reaches a slot without a saved story today.
-            setattr(image, "source_key", f"unattributed-{image.scene_id}")
+        stage = str(image.stage)
+        original = scene_source(previous, *slot, before).for_stage(stage)
+        selected = scene_source(current, *slot, after).for_stage(stage)
+        if original == selected or (
+            selected.migrated_from(original) and original.includes(image) and selected.includes(image)
+        ):
+            continue
+        # A non-digest tag cannot match any future event, even when the
+        # rewound branch later reaches a slot without a saved story today.
+        setattr(image, "source_key", f"unattributed-{image.scene_id}")
 
 
 def confirm_preview(database: GameDatabase, game_id: int, user_id: int, etag: str) -> bool:

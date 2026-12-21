@@ -1241,6 +1241,10 @@ def _run_daily_regeneration_operation_impl(
         )
 
         with _get_game_state_lock(game_id):
+            # A replacement can sit in the executor while the owner changes branches.
+            if getattr(session, "retired", False):
+                operation.fail("故事版本已更新，请重新读取已保存的章节。")
+                return
             db = get_db()
             event = regenerate_daily_event_atomically(
                 game_loop,
