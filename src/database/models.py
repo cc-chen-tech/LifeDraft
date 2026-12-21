@@ -1,5 +1,6 @@
 """SQLite database models."""
 
+import json
 from contextlib import contextmanager
 from datetime import datetime
 from uuid import uuid4
@@ -14,12 +15,18 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
+    Table,
     Text,
     create_engine,
+    event,
+    func,
     inspect,
+    select,
     text,
 )
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, Session, relationship, sessionmaker
 
 from config.settings import settings
@@ -908,6 +915,83 @@ class GeneratedMusicLibraryEntry(Base):
             "updated_at",
         ),
     )
+
+
+class GameIdWatermark(Base):
+    """One SQLite counter, independent of live games and rewindable state."""
+
+    __tablename__ = "game_id_watermark"
+    singleton: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    highest: Mapped[int] = mapped_column(nullable=False)
+
+
+def _legacy_game_id_floor(connection: Connection) -> int:
+    """Include orphaned foreign keys left by older SQLite deletions."""
+    available = set(inspect(connection).get_table_names())
+    columns = [Game.__table__.c.game_id]
+    for table in Base.metadata.tables.values():
+        if table.name in available:
+            columns.extend(
+                key.parent for key in table.foreign_keys
+                if key.target_fullname == "games.game_id"
+            )
+    floor = max(int(connection.scalar(select(func.max(column))) or 0) for column in columns)
+    # Older narration jobs/assets store the game in JSON rather than an FK.
+    # Stream bytes once so neither JSON1 nor decoding malformed historical
+    # rows can prevent creating a save. Only accept browser-safe numeric ids.
+    for model in (VoiceReadingJob, GeneratedVoiceAsset):
+        if model.__tablename__ not in available:
+            continue
+        query = select(model.__table__.c.context_json.cast(LargeBinary))
+        with connection.execute(query) as rows:
+            for raw in rows.scalars():
+                try:
+                    context = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    continue
+                candidate = context.get("game_id") if isinstance(context, dict) else None
+                if type(candidate) is int and 0 < candidate < 2**53:
+                    floor = max(floor, candidate)
+    return floor
+
+
+@event.listens_for(Game, "before_insert")
+@event.listens_for(Game, "before_delete")
+def _reserve_sqlite_game_id(_mapper: Any, connection: Connection, game: Game) -> None:
+    """Keep auto-assigned ids monotonic on old INTEGER PRIMARY KEY tables."""
+    if connection.dialect.name != "sqlite":
+        return
+    # The first write serializes initial seeding and allocation with deletion,
+    # including when two processes are opening a legacy database concurrently.
+    counter = cast(Table, GameIdWatermark.__table__)
+    created = connection.execute(
+        counter.insert().prefix_with("OR IGNORE").values(singleton=1, highest=0)
+    )
+    floor = 0
+    if created.rowcount:
+        floor = _legacy_game_id_floor(connection)
+        # Older binaries bypass this mapper hook. Remember their allocations
+        # even when they delete the game again before this version restarts.
+        connection.exec_driver_sql(
+            "CREATE TRIGGER IF NOT EXISTS remember_game_id AFTER INSERT ON games "
+            "BEGIN UPDATE game_id_watermark SET highest = NEW.game_id "
+            "WHERE singleton = 1 AND highest < NEW.game_id; END"
+        )
+    if game.game_id is None:
+        # A restored backup or a legacy writer can have added live rows.
+        floor = max(floor, int(connection.scalar(select(func.max(Game.game_id))) or 0))
+    else:
+        # Explicit imports keep their ids. Reserve even a pre-upgrade game
+        # deleted before the first allocation.
+        floor = max(floor, int(game.game_id))
+    updated = counter.update().where(counter.c.singleton == 1)
+    connection.execute(
+        updated.values(highest=func.max(counter.c.highest, floor) + int(game.game_id is None))
+    )
+    if game.game_id is None:
+        game.game_id = connection.execute(
+            select(counter.c.highest).where(counter.c.singleton == 1)
+        ).scalar_one()
 
 
 # Create engine and session

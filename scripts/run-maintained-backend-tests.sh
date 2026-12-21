@@ -69,6 +69,7 @@ maintained_tests=(
   tests/test_choice_sse_stream_contracts.py
   tests/test_session_store_replay_contracts.py
   tests/test_active_game_owner_recovery_db_no_mock.py
+  tests/test_deleted_game_identity.py
   tests/test_round_event_sse_terminal_contracts.py
   tests/test_image_service_db_failure_contracts.py
   tests/test_story_voice_reading_contract.py

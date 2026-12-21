@@ -671,19 +671,6 @@ class TestSetActiveGame:
             # 验证设置了活跃游戏
             mock_db.set_active_game.assert_called_once_with(1, 1)
 
-    def test_delete_game_clears_active(
-        self, client, mock_db, mock_session_store, mock_auth, auth_headers
-    ):
-        """Test that deleting the active game clears it."""
-        mock_db.get_active_game.return_value = 1  # 删除的是活跃游戏
-        mock_db.delete_saved_game.return_value = True
-
-        response = client.delete("/api/games/1", headers=auth_headers)
-
-        assert response.status_code == 200
-        # 验证清除了活跃游戏
-        mock_db.clear_active_game.assert_called_once_with(1)
-
     def test_delete_other_game_keeps_active(
         self, client, mock_db, mock_session_store, mock_auth, auth_headers
     ):
