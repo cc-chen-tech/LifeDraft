@@ -155,6 +155,8 @@ def confirm_preview(database: GameDatabase, game_id: int, user_id: int, etag: st
             if loop.player_state is None or loop.game_id != game_id:
                 raise HTTPException(status_code=409, detail="stale_save_point_preview")
             candidate = loop.player_state.model_copy(deep=True)
+            # A save point restores the prose, not the previous branch's request identity.
+            candidate.last_story_rewrite = None
             # The transaction verifies the source even for an automatic snapshot.
             # Never persist a one-shot marker if projection settings changed.
             candidate.world_projection_state.pop("rewind_from_state_id", None)
