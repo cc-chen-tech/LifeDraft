@@ -17,6 +17,7 @@ from src.api.services.daily_worker_save import (
     recover_interrupted_generation,
 )
 from src.api.services.generation_snapshot import _same_chapter, _saved_state
+from src.api.services.regeneration_receipts import supersede_receipt
 from src.api.session_store import GameLoopSession, session_store
 from src.database.db import GameDatabase
 from src.database.models import Game, SceneImage, User
@@ -175,6 +176,7 @@ def confirm_preview(database: GameDatabase, game_id: int, user_id: int, etag: st
                 setattr(owner, "last_active_game_id", game_id)
                 _isolate_unversioned_scenes(db, game_id, candidate)
                 DailyRecommendedPrefetchRepository(db).invalidate_game(game_id)
+                supersede_receipt(db, game_id)
                 return True
 
             try:

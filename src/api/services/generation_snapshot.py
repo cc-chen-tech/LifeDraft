@@ -10,7 +10,8 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from src.api.services.event_generation_operation import EventGenerationConflict
-from src.database.models import Game, GameState
+from src.api.services.regeneration_receipts import publish_receipt, require_receipt, supersede_receipt
+from src.database.models import Game, GameState, SessionLocal
 from src.database.singletons import get_game_db
 from src.database.state_repository import StaleGameState
 from src.game.daily_enrichment import settled_record_identity
@@ -98,7 +99,9 @@ def _saved_state(db: Session, game_id: int) -> PlayerState:
     return PlayerState.from_dict(data)
 
 
-def require_current_event(loop: Any, game_id: int, session: Any, event: Any) -> None:
+def require_current_event(
+    loop: Any, game_id: int, session: Any, event: Any, *, regeneration_digest: Optional[str] = None
+) -> None:
     """A replay cursor alone cannot identify a version, even in the same slot."""
     if not isinstance(loop, GameLoop):
         return
@@ -111,9 +114,12 @@ def require_current_event(loop: Any, game_id: int, session: Any, event: Any) -> 
         ):
             raise EventGenerationConflict(STALE)
         try:
-            data = get_game_db().load_game_state(game_id)
-            if data is None or not _same_chapter(loop.player_state, PlayerState.from_dict(data)):
-                raise EventGenerationConflict(STALE)
+            with SessionLocal() as db:
+                saved = _saved_state(db, game_id)
+                if not _same_chapter(loop.player_state, saved):
+                    raise EventGenerationConflict(STALE)
+                if regeneration_digest:
+                    require_receipt(db, game_id, session.user_id, regeneration_digest, saved)
         except Exception as exc:
             raise EventGenerationConflict(STALE) from exc
 
@@ -154,6 +160,7 @@ class GenerationSnapshot:
     session: Any
     source: PlayerState
     draft: GameLoop
+    regeneration_receipt_id: Optional[int] = None
 
     @classmethod
     def start(cls, loop: GameLoop, game_id: int, session: Any = None) -> GenerationSnapshot:
@@ -206,6 +213,18 @@ class GenerationSnapshot:
                 for owner in (latest, live):
                     value = _merge_current_value(field, before, value, getattr(owner, field))
                 setattr(candidate, field, value)
+            # Intermediate generating/failed markers are not playable outcomes.
+            if self.regeneration_receipt_id and candidate.resume_view is None:
+                if not is_complete_daily_event(candidate.current_event_data):
+                    return False
+                publish_receipt(db, self.game_id, self.regeneration_receipt_id, candidate)
+            elif (
+                candidate.resume_view is None
+                and candidate.current_event_data != self.source.current_event_data
+                and is_complete_daily_event(candidate.current_event_data)
+            ):
+                # Older clients can replace the chapter without claiming an operation ID.
+                supersede_receipt(db, self.game_id)
             return True
 
         with self.loop._daily_mutation_lock:
@@ -225,10 +244,11 @@ class GenerationSnapshot:
 
 
 def private_generation(
-    loop: Any, game_id: int, session: Any
+    loop: Any, game_id: int, session: Any, *, regeneration_receipt_id: Optional[int] = None
 ) -> tuple[Any, Optional[GenerationSnapshot]]:
     """Bound game sessions publish through a detached generation candidate."""
     if not isinstance(loop, GameLoop):
         return loop, None
     transaction = GenerationSnapshot.start(loop, game_id, session)
+    transaction.regeneration_receipt_id = regeneration_receipt_id
     return transaction.draft, transaction

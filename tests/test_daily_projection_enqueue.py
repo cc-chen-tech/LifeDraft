@@ -1,6 +1,6 @@
 """Accepted daily-event boundaries enqueue durable world projections."""
 
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 from sqlalchemy import create_engine, event as sqlalchemy_event
@@ -9,14 +9,15 @@ from sqlalchemy.orm import sessionmaker
 
 from config.feature_flags import reset_features, set_feature
 from src.ai.models import EventOption, GameEvent
-from src.database.models import Base, DailyWorldProjection, Game
+from src.database.models import Base, DailyWorldProjection, Game, SessionLocal
 from src.game.game_loop import GameLoop
 from src.game.daily_timeline import build_daily_timeline
 from src.game.state import PlayerState
 from src.services.daily_world_projection import DailyWorldProjectionService
+from tests.story_commit_fixture import GENERATION, saved_story
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 
 pytestmark = [pytest.mark.unit]
-
 
 
 def _event(revision: int = 1) -> GameEvent:
@@ -193,115 +194,45 @@ def test_replacement_serializes_callbacks_with_a_game_lock(tmp_path) -> None:
     assert statements
 
 
-def test_failed_normal_persistence_does_not_enqueue_projection(
-    db_engine, monkeypatch
-) -> None:
-    """Treating a swallowed save failure as success would create a phantom job."""
+@pytest.mark.usefixtures("isolated_story_settings")
+@pytest.mark.parametrize("refuse_save", [True, False])
+def test_missing_day_enqueues_once_only_after_durable_save(db_engine, refuse_save) -> None:
+    """Reject only the final snapshot, after the normal generation marker succeeded."""
     from src.api.routers.gameplay import sse_helpers
+    from src.api.services.event_generation_operation import EventGenerationOperation
+    from src.api.session_store import session_store
 
-    sessions = sessionmaker(bind=db_engine)
-    with sessions() as session:
-        session.add(Game(game_id=156, initial_state={}))
-        session.commit()
-    service = DailyWorldProjectionService(session_factory=sessions)
-    event = _event()
-    state = _state(event)
-    loop = SimpleNamespace(
-        player_state=state,
-        generate_round_event=lambda **_kwargs: event,
-        get_state=lambda: state,
-    )
-    operation = SimpleNamespace(
-        key=SimpleNamespace(resolved_mode="generate_missing"),
-        operation_id="normal-save-fails",
-        publish_story=lambda _chunk: None,
-        publish_phase=lambda _phase: None,
-        complete=lambda _event: None,
-        fail=lambda *_args, **_kwargs: None,
-    )
-
-    monkeypatch.setattr(
-        sse_helpers,
-        "get_db",
-        lambda: SimpleNamespace(save_game_progress=lambda *_: False),
-    )
-    monkeypatch.setattr(
-        "src.services.daily_world_projection.get_daily_world_projection_service",
-        lambda: service,
-    )
-    monkeypatch.setattr(
-        "src.services.daily_recommended_prefetch.ensure_daily_recommended_prefetch",
-        lambda **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        sse_helpers,
-        "_trigger_round_illustration_generation",
-        lambda *_args, **_kwargs: None,
-    )
-
-    sse_helpers._run_event_generation_operation(
-        operation, loop, 156, SimpleNamespace(user_id=None)
-    )
-
-    with sessions() as session:
-        assert session.query(DailyWorldProjection).count() == 0
-
-
-def test_successful_normal_persistence_enqueues_projection_once(
-    db_engine, monkeypatch
-) -> None:
-    """Skipping the post-save enqueue would leave an accepted story without work."""
-    from src.api.routers.gameplay import sse_helpers
-
-    sessions = sessionmaker(bind=db_engine)
-    with sessions() as session:
-        session.add(Game(game_id=157, initial_state={}))
-        session.commit()
-    service = DailyWorldProjectionService(session_factory=sessions)
-    event = _event()
-    state = _state(event)
-    loop = SimpleNamespace(
-        player_state=state,
-        generate_round_event=lambda **_kwargs: event,
-        get_state=lambda: state,
-    )
-    operation = SimpleNamespace(
-        key=SimpleNamespace(resolved_mode="generate_missing"),
-        operation_id="normal-save-succeeds",
-        publish_story=lambda _chunk: None,
-        publish_phase=lambda _phase: None,
-        complete=lambda _event: None,
-        fail=lambda *_args, **_kwargs: None,
-    )
-
-    monkeypatch.setattr(
-        sse_helpers,
-        "get_db",
-        lambda: SimpleNamespace(save_game_progress=lambda *_: True),
-    )
-    monkeypatch.setattr(
-        "src.services.daily_world_projection.get_daily_world_projection_service",
-        lambda: service,
-    )
-    monkeypatch.setattr(
-        "src.services.daily_recommended_prefetch.ensure_daily_recommended_prefetch",
-        lambda **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        sse_helpers,
-        "_trigger_round_illustration_generation",
-        lambda *_args, **_kwargs: None,
-    )
-
-    sse_helpers._run_event_generation_operation(
-        operation, loop, 157, SimpleNamespace(user_id=None)
-    )
-    sse_helpers._run_event_generation_operation(
-        operation, loop, 157, SimpleNamespace(user_id=None)
-    )
-
-    with sessions() as session:
-        assert session.query(DailyWorldProjection).count() == 1
+    with saved_story(*GENERATION, current=False) as (game_id, user_id, loop, calls):
+        if refuse_save:
+            with db_engine.begin() as db:
+                db.exec_driver_sql(
+                    "CREATE TRIGGER refuse_final BEFORE INSERT ON game_states "
+                    "WHEN json_extract(NEW.state_json, '$.current_event_data.event_id') IS NOT NULL "
+                    "BEGIN SELECT RAISE(ABORT, 'refused final save'); END"
+                )
+        operation = EventGenerationOperation(
+            replace(
+                sse_helpers.build_event_generation_key(game_id, loop),
+                resolved_mode="generate_missing",
+            )
+        )
+        sse_helpers._run_event_generation_operation(
+            operation, loop, game_id, session_store.get(game_id, user_id)
+        )
+        result = operation.snapshot_after(-1)
+        assert len(calls) == len(GENERATION)
+        with SessionLocal() as db:
+            jobs = db.query(DailyWorldProjection).filter_by(game_id=game_id)
+            if refuse_save:
+                assert result.status == "failed" and result.failure["code"] == "PERSISTENCE_FAILED"
+                assert result.result is None and not result.chunks and jobs.count() == 0
+                return
+            assert result.status == "completed" and result.result == loop.current_event
+            first = jobs.one().projection_id
+        # A later reconciliation of this exact snapshot must reuse the job.
+        DailyWorldProjectionService().ensure_world_projection(game_id, result.result, loop.player_state)
+        with SessionLocal() as db:
+            assert db.query(DailyWorldProjection).filter_by(game_id=game_id).one().projection_id == first
 
 
 def test_daily_load_reconciles_current_and_explicit_pending_events_only(

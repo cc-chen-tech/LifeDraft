@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Optional
 
 EventGenerationStatus = Literal["running", "completed", "failed"]
@@ -26,6 +26,7 @@ class EventGenerationKey:
     resolved_mode: str = "event"
     base_event_id: str = ""
     base_revision: int = 0
+    regeneration_digest: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,10 @@ class EventGenerationConflict(RuntimeError):
     """Raised when a different operation tries to replace a running one."""
 
 
+class StaleRegeneration(EventGenerationConflict):
+    """A replacement request cannot subscribe to this operation or cursor."""
+
+
 class EventGenerationOperation:
     """Thread-safe event log and terminal state for one generation job."""
 
@@ -56,6 +61,7 @@ class EventGenerationOperation:
     def __init__(self, key: EventGenerationKey):
         self.key = key
         self.operation_id = uuid.uuid4().hex
+        self.regeneration_receipt_id: Optional[int] = None
         self._lock = threading.RLock()
         self._status: EventGenerationStatus = "running"
         self._phase = "preparing"
@@ -191,6 +197,9 @@ class EventGenerationCoordinator:
                     current.key.round_number,
                 ) == (key.game_id, key.week, key.round_number)
                 if same_slot:
+                    # A retry must never subscribe to a different replacement.
+                    if key.regeneration_digest and current.key.regeneration_digest != key.regeneration_digest:
+                        raise StaleRegeneration("A different operation is in progress")
                     return current, False
                 raise EventGenerationConflict(
                     f"generation already running for {current.key}"

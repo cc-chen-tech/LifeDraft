@@ -4,7 +4,7 @@ import json
 from contextlib import contextmanager
 from datetime import datetime
 from uuid import uuid4
-from typing import Any, Callable, Generator, TypeVar, cast
+from typing import Any, Callable, Generator, Optional, TypeVar, cast
 
 from sqlalchemy import (
     JSON,
@@ -137,6 +137,9 @@ class Game(Base):
     states = relationship(
         "GameState", back_populates="game", cascade="all, delete-orphan"
     )
+    regeneration_receipts = relationship(
+        "RegenerationReceipt", cascade="all, delete-orphan"
+    )
     decisions = relationship(
         "Decision", back_populates="game", cascade="all, delete-orphan"
     )
@@ -161,6 +164,23 @@ class Game(Base):
     # ★ 复合索引：加速 list_saved_games 查询 (user_id + ending_type IS NULL + ORDER BY updated_at)
     __table_args__ = (
         Index("ix_games_user_ending_updated", "user_id", "ending_type", "updated_at"),
+    )
+
+
+class RegenerationReceipt(Base):
+    """Bounded retry fingerprints, separate from rewindable player snapshots."""
+
+    __tablename__ = "regeneration_receipts"
+    receipt_id: Mapped[int] = mapped_column(primary_key=True)
+    game_id: Mapped[int] = mapped_column(ForeignKey("games.game_id", ondelete="CASCADE"))
+    operation_digest: Mapped[str] = mapped_column(String(64))
+    result_digest: Mapped[Optional[str]] = mapped_column(String(64))
+    pending_until: Mapped[Optional[datetime]] = mapped_column(DateTime)
+
+    __table_args__ = (
+        Index("ix_regeneration_game_operation", "game_id", "operation_digest", unique=True),
+        # A delayed worker must never acquire a newer row by a reused SQLite id.
+        {"sqlite_autoincrement": True},
     )
 
 
