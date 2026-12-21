@@ -423,3 +423,19 @@ async def test_unsaved_weekly_preview_keeps_its_owner_and_is_never_published(pro
             result = await api.post(path, json=payload)
             assert result.status_code == 200 and result.json()["persisted"] is False
             assert session_store.get(game, user) is owner and snapshots(game) == before
+
+
+@pytest.mark.parametrize("provider", [REVIEWED_EDIT], indirect=True)
+async def test_queued_unversioned_preview_cannot_use_a_restored_branch(provider):
+    with game_session(False, current=False) as (game, user, _):
+        owner = session_store.get(game, user)
+        payload = action("rewrite-stream")
+        for field in ("event_id", "revision", "request_id"):
+            payload.pop(field)
+        frames = await open_rewrite_stream(game, user, payload)
+        rewind_on_other_worker(game, user, owner.game_loop)
+        before = snapshots(game)
+        result = "".join([frame async for frame in frames])
+        assert "event: error" in result and '"status": 409' in result
+        assert not provider[0] and snapshots(game) == before
+        assert "event: complete" not in result

@@ -1661,12 +1661,14 @@ def rewrite_current_story(
         state = game_loop.player_state
         original = game_loop.current_event
         daily = is_daily_timeline(state)
+        # Legacy weekly previews have no current event, but still belong to
+        # the same branch that admitted the request before the stream opened.
+        db = get_db()
+        saved = db.load_game_state(game_id)
+        if saved and (state is None or saved.get("save_branch") != state.save_branch):
+            raise StaleGameState("stale_save_branch")
         if original is not None:
             original = original.model_copy(deep=True)
-            db = get_db()
-            saved = db.load_game_state(game_id)
-            if saved and saved.get("save_branch") != state.save_branch:
-                raise StaleGameState("stale_save_branch")
             require_source_snapshot(original, saved, state)
         elif daily:
             raise StoryEditConflict("stale_story_edit")
