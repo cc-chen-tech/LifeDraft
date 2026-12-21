@@ -28,6 +28,7 @@ from src.game.story_origin import (
 
 if TYPE_CHECKING:
     from src.ai.models import GameEvent
+    from src.database.save_point_repository import SavePointSource
     from src.game.state import PlayerState
 
 from src.observability.diagnostics import emit_diagnostic
@@ -105,6 +106,7 @@ class StateRepository:
         expected_event: Optional["GameEvent"] = None,
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
+        restore: Optional["SavePointSource"] = None,
     ) -> bool:
         """
         保存游戏进度（更新最新状态）。
@@ -139,6 +141,8 @@ class StateRepository:
         db = SessionLocal()
         try:
             game = None
+            if restore is not None:
+                expected_state_id = restore.head_id
             merge_projection = self._projection_merge_enabled(player_state)
             if merge_projection or expected_event is not None or expected_state_id is not None or snapshot_guard is not None:
                 game = self._lock_game_for_projection_merge(db, game_id)
@@ -154,6 +158,13 @@ class StateRepository:
                 )
                 if game is None or latest_id != expected_state_id:
                     raise StaleGameState("stale_event_revision")
+            if restore is not None and (
+                game is None
+                or restore.game_id != game_id
+                or game.user_id != restore.user_id
+                or not restore.matches(db)
+            ):
+                raise StaleGameState("stale_restore_source")
             if expected_event is not None:
                 latest = (
                     db.query(GameState).filter(GameState.game_id == game_id)
@@ -177,7 +188,7 @@ class StateRepository:
                 raise StaleGameState("stale_event_prefetch")
             if merge_projection:
                 self._merge_authoritative_projection_state(
-                    db, game_id, player_state, game
+                    db, game_id, player_state, game, confirmed_rewind=restore is not None
                 )
             # An alternative first draft after a rewind can reuse the same
             # day without incrementing revision. Do not carry unkeyed art over.
@@ -302,6 +313,8 @@ class StateRepository:
         game_id: int,
         player_state: "PlayerState",
         game: Optional[Game],
+        *,
+        confirmed_rewind: bool = False,
     ) -> None:
         """Rebase a stale candidate onto the durable derived-state snapshot."""
 
@@ -332,7 +345,7 @@ class StateRepository:
                 )
                 .one_or_none()
             )
-        if rewind is not None:
+        if confirmed_rewind or rewind is not None:
             StateRepository._prepare_projection_rewind(db, game_id, player_state)
         else:
             latest = (

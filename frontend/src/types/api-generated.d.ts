@@ -170,11 +170,29 @@ export interface paths {
         put?: never;
         /**
          * Save Game
-         * @description Save current game progress to database.
-         *
-         *     使用 SessionService 统一处理 session 获取和恢复逻辑。
+         * @description Save only the currently committed game.
          */
         post: operations["save_game_api_games__game_id__save_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/games/{game_id}/confirm-save-point": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Save Point
+         * @description Confirm an owned preview once. Older servers must fail closed on this URL.
+         */
+        post: operations["confirm_save_point_api_games__game_id__confirm_save_point_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -274,9 +292,7 @@ export interface paths {
         };
         /**
          * Load Save Point
-         * @description ★ 加载特定存档点（时间回溯）。
-         *
-         *     恢复到指定存档点的游戏状态。
+         * @description Preview an owned snapshot. Send its ETag as If-Match to POST /{game_id}/confirm-save-point.
          */
         get: operations["load_save_point_api_games_load_save_point__state_id__get"];
         put?: never;
@@ -4111,6 +4127,39 @@ export interface operations {
             };
         };
     };
+    confirm_save_point_api_games__game_id__confirm_save_point_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "If-Match": string;
+            };
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SaveGameResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     clear_game_cache_api_games__game_id__clear_cache_post: {
         parameters: {
             query?: never;
@@ -4255,6 +4304,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description Single-use preview token for the corresponding save request. */
+                    ETag?: string;
                     [name: string]: unknown;
                 };
                 content: {

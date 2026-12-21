@@ -189,7 +189,9 @@ class GameLoop(RoundSystemMixin):
         )
         return self.player_state
 
-    def load_game(self, state_dict: Dict[str, Any]) -> PlayerState:
+    def load_game(
+        self, state_dict: Dict[str, Any], *, resume_workers: bool = True
+    ) -> PlayerState:
         """
         Load a game from saved state.
 
@@ -299,9 +301,8 @@ class GameLoop(RoundSystemMixin):
         # Daily settlement is never held hostage by enrichment. Preserve all
         # pending records and surface them to the normal background worker on
         # every restore.
-        if self.player_state.timeline_version == 2:
-            self._retry_pending_daily_postprocessing()
-            self._reconcile_daily_world_projections(state_dict)
+        if resume_workers:
+            self.resume_daily_workers(state_dict)
 
         # Initialize year tracking based on loaded state
         if self.player_state.yearly_summaries:
@@ -343,6 +344,12 @@ class GameLoop(RoundSystemMixin):
             f"Loaded game at age {self.player_state.age}, 第{self.player_state.week + 1}周"
         )
         return self.player_state
+
+    def resume_daily_workers(self, state_dict: Dict[str, Any]) -> None:
+        """A temporary save-point view must not submit work for an uncommitted branch."""
+        if self.player_state is not None and self.player_state.timeline_version == 2:
+            self._retry_pending_daily_postprocessing()
+            self._reconcile_daily_world_projections(state_dict)
 
     def _reconcile_daily_world_projections(self, state_dict: Dict[str, Any]) -> None:
         """Restore only explicitly recoverable projection work after a daily load."""
