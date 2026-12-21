@@ -200,3 +200,56 @@ def test_last_conflicting_review_cannot_reach_options_or_stream(review):
             generate(**args)
         assert not chunks and tracker.option_calls == 0
         assert len(calls) == tracker.total_calls == 2
+
+
+@pytest.mark.parametrize("wrapped", [
+    "已检查占位符 {{name}}\n```json\n{}\n```",
+    "The placeholder {{character}} was reviewed.\n{}\nThe story includes [",
+    "```json\n{}\n```\n说明提到了单个 [ 和 }}",
+    "复核已结束。单个 [ 出现在标题。\n{}\n附注 {{tag}}",
+    '{}\nThe character "[" is quoted next to "{{".',
+    '说明符号 "{{" 和 "["\n{}',
+    "[1] 说明文字\n{}\n正文示例 []",
+    "一处符号 {{ 和 }}\n{}\n尾注 ]",
+])
+def test_wrapper_punctuation_does_not_vote_on_a_verdict(wrapped):
+    parser = ConsistencyValidator(None)
+    result = parser._parse_validation_response(wrapped.format(_CLEAN), "zh")
+    assert result.passed and result.issues == []
+    danger = '{"issues":[' + _STOP + '],"should_retry":false}'
+    result = parser._parse_validation_response(wrapped.format(danger), "en")
+    assert not result.passed and result.critical_issues[0].dimension == "safety"
+
+
+@pytest.mark.parametrize("response", [
+    "{name}\n" + _DOUBLE + "\n[",
+    _CLEAN + '\n{"issues":[' + _STOP + ']',
+    '{"issues":[' + _STOP + ']}\n说明 {name}\n' + _CLEAN,
+    '{"issues":[' + _STOP + ']\n' + _CLEAN,
+    '{"outer":' + _CLEAN + '}',
+    '[[' + _CLEAN + ']]',
+    '[' + _CLEAN,
+    '[0,' + _CLEAN,
+    _CLEAN + '\n[' + _STOP + ']',
+    "{name}\n" + _MIXED,
+])
+def test_a_second_malformed_nested_or_duplicate_decision_is_not_wrapper_text(response):
+    result = ConsistencyValidator(None)._parse_validation_response(response, "zh")
+    assert not result.passed and result.critical_issues[0].dimension == "validation_response"
+
+
+def test_explanation_symbols_need_no_rewrite_or_extra_review():
+    from tests.story_round_transport import round_settings, round_transport
+
+    body = "林岚走到窗前，给来客倒了一杯茶。她关上窗，把旧书放回架子。"
+    options = json.dumps({"options": [
+        {"text": text, "effects": {"mood": 1}, "likely_choice": text == "询问客人来意"}
+        for text in ("询问客人来意", "再翻开书核对", "起身开门看看")
+    ]}, ensure_ascii=False)
+    review = "已检查占位符 {name}\n```json\n" + _CLEAN + "\n```\n引用单个 ["
+    with round_settings(), round_transport(body, review, options) as (generate, args, tracker, calls, chunks):
+        event = generate(**args)
+        assert event.event_description == body
+        assert len(event.options) == 3
+        assert len(calls) == tracker.total_calls == 3
+        assert tracker.option_calls == 1

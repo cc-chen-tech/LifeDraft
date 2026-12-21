@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -22,19 +23,30 @@ def _review_fields(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
+# Skip prose punctuation that cannot start a JSON object or array. A decoder
+# consumes each complete value, including escaped braces and fences in evidence.
+_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+_REVIEW_START = re.compile(
+    r'\{\s*(?=\}|' + _JSON_STRING + r'\s*:)'
+    r'|\[\s*(?=[\[{0-9-]|true\b|false\b|null\b|' + _JSON_STRING + r'\s*[,\]])'
+)
+
+
 def _review_object(response: str) -> Dict[str, Any]:
-    """Allow a single wrapped object but never choose between competing verdicts."""
-    start, end = response.find("{"), response.rfind("}")
-    prefix, suffix = response[:start], response[end + 1:]
-    if (
-        start < 0 or end <= start
-        or prefix.count("[") != prefix.count("]")
-        or suffix.count("[") != suffix.count("]")
-    ):
-        raise ValueError("Expected one consistency object")
-    # Decode the entire span, including all fences between the first and last
-    # brace. JSON strings can contain braces, code blocks and quoted examples.
-    data = json.loads(response[start:end + 1], object_pairs_hook=_review_fields)
+    """Accept commentary around one decision, never unwrap or select among competing reviews."""
+    decoder = json.JSONDecoder(object_pairs_hook=_review_fields)
+    data = None
+    offset = 0
+    while True:
+        match = _REVIEW_START.search(response, offset)
+        if not match:
+            break
+        value, offset = decoder.raw_decode(response, match.start())
+        if isinstance(value, list) and not any(isinstance(i, (list, dict)) for i in value):
+            continue  # Numbered notes such as [1] contain no verdict.
+        if data is not None or not isinstance(value, dict):
+            raise ValueError("Expected one consistency object")
+        data = value
     # The existing reviewer contract also permits a bare empty object.
     if data == {}:
         return {}
