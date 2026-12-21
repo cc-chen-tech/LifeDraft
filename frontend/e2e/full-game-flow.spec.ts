@@ -7,8 +7,7 @@
  * 捕获所有API调用错误
  */
 
-import { createHash } from 'node:crypto';
-import { normalizeStoryVoiceTextForHash } from '../src/lib/storyVoiceTextHash';
+import { splitStoryVoiceParagraphs, storyVoiceTextToHash } from '../src/lib/storyVoiceTextHash';
 import { matchesSavedVoiceProgress, type SavedVoiceProgress } from './helpers/saved-voice-progress';
 import { test, expect, type BrowserContext, type Page } from '@playwright/test';
 import { API_URL, ensureActiveGame, ensureAuthenticated } from './helpers/auth';
@@ -52,7 +51,7 @@ async function createGameWithSavedVoiceProgress(context: BrowserContext, playerN
   });
   const saved: SavedVoiceProgress = {
     game_id: gameId, day_index: state.player_state.timeline.day_index,
-    text_hash: createHash('sha256').update(normalizeStoryVoiceTextForHash(story)).digest('hex'),
+    text_hash: await storyVoiceTextToHash(splitStoryVoiceParagraphs(story)),
     // Stay within the deterministic WAV's real 8-second media duration.
     // Paragraph zero + 1200ms still detects loss/reset of saved progress.
     voice_id: 'female-shaonv', speed: 1, paragraph_index: 0, position_ms: 1200, completed: false,

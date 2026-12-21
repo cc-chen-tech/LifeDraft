@@ -462,6 +462,27 @@ class StoryVoiceReadingRepository:
                 segment.error_message = None
         self.db.flush()
 
+    def prior_job_paragraphs(
+        self, progress: VoiceReadingProgress, text_hash: str
+    ) -> list[list[str]]:
+        """Only audio jobs that existed when the legacy position was saved can identify it."""
+        rows = (
+            self.db.query(VoiceReadingSegment.job_id, VoiceReadingSegment.text_content)
+            .join(VoiceReadingJob, VoiceReadingSegment.job_id == VoiceReadingJob.job_id)
+            .filter(
+                VoiceReadingJob.user_id == progress.user_id,
+                VoiceReadingJob.text_hash == text_hash,
+                VoiceReadingJob.voice_id == progress.voice_id,
+                VoiceReadingJob.speed == progress.speed,
+                VoiceReadingJob.created_at <= progress.updated_at,
+            )
+            .order_by(VoiceReadingSegment.job_id, VoiceReadingSegment.paragraph_index)
+        )
+        jobs: dict[int, list[str]] = {}
+        for job_id, paragraph in rows:
+            jobs.setdefault(job_id, []).append(paragraph)
+        return list(jobs.values())
+
     def get_progress(
         self,
         user_id: int,

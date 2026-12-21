@@ -58,6 +58,7 @@ __all__ = [
     "build_deterministic_wav",
     "media_type_for_voice_asset",
     "normalize_text_hash",
+    "paragraph_hash",
     "split_story_paragraphs",
 ]
 
@@ -336,21 +337,27 @@ class StoryVoiceReadingService:
             cast_identity = ["cast-v5", context["cast_scope"], story_cast.fingerprint(
                 [context["cast_plan"], context.get("narration_plan")]
             )]
-        dedupe_key = normalize_text_hash(
-            ":".join(
-                [
-                    str(user_id),
-                    str(context["text_hash"]),
-                    request.voice_id,
-                    str(request.speed),
-                    provider_metadata.provider,
-                    provider_metadata.model,
-                    f"asset-v{VOICE_ASSET_VERSION}",
-                    *cast_identity,
-                ]
-            )
+        # The public checksum intentionally ignores whitespace. The audio
+        # timeline cannot: moving a paragraph changes both cue times and seeking.
+        layout = paragraph_hash(paragraphs)
+        identity = [
+            str(user_id), str(context["text_hash"]), request.voice_id,
+            str(request.speed), provider_metadata.provider, provider_metadata.model,
+            f"asset-v{VOICE_ASSET_VERSION}", *cast_identity,
+        ]
+        render_key = layout if cast_identity else _solo_audio_key(
+            provider, layout, request.speed, context.get("narration_plan")
         )
+        dedupe_key = normalize_text_hash(":".join([*identity, render_key]))
         job = self.repository.find_job_by_dedupe_key(dedupe_key)
+        if job is None and render_key == layout:
+            legacy = self.repository.find_job_by_dedupe_key(normalize_text_hash(":".join(identity)))
+            if legacy is not None and paragraph_hash(
+                [str(segment.text_content) for segment in legacy.segments]
+            ) == layout:
+                prior_plan = legacy.context_json.get("narration_plan")
+                if cast_identity or _solo_audio_key(provider, layout, request.speed, prior_plan) == layout:
+                    job = legacy
         if job is None:
             try:
                 job = self.repository.create_chapter_job(
@@ -471,7 +478,11 @@ class StoryVoiceReadingService:
             paragraphs = [str(segment.text_content) for segment in job.segments]
             chapter_context["paragraphs"] = paragraphs
             voice_id, speed = str(job.voice_id), float(job.speed)
-            text_hash = str(job.text_hash)
+            # Keep compatibility with single-scene assets in the DB. The assembler
+            # also caches files by name, so a chapter merged down to one scene
+            # still needs a distinct path from a pre-upgrade multi-scene chapter.
+            assembly_hash = paragraph_hash(paragraphs)
+            text_hash = str(job.text_hash) if len(paragraphs) == 1 else assembly_hash
             if chapter_context.get("narration_plan") is None:
                 plan = build_legacy_narration_plan(paragraphs)
                 metrics = self._narration_metrics(
@@ -489,10 +500,15 @@ class StoryVoiceReadingService:
             if chapter_context.get("cast_plan"):
                 self.repository.db.rollback()
                 cast_scenes, text_hash = render_plan(chapter_context, voice_id, speed)
+                assembly_hash = text_hash
                 story_cast.publish_samples(self.repository.db, chapter_context)
                 if not supports_cast(self.provider):
                     raise RuntimeError("Provider does not support multiple speakers")
                 cast_provider = self.provider
+            else:
+                render_key = _solo_audio_key(self.provider, assembly_hash, speed, plan)
+                if render_key != assembly_hash:
+                    assembly_hash = text_hash = render_key
             # JSON and heartbeat update share the exact lease comparison. Never
             # flush a job mutation that changes updated_at before this check.
             commit(context_json=chapter_context)
@@ -530,20 +546,31 @@ class StoryVoiceReadingService:
                     segment = job.segments[index]
                     scene_context = dict(chapter_context)
                     scene_context.update(
-                        text=paragraph, text_hash=str(segment.text_hash), paragraphs=[paragraph]
+                        text=paragraph,
+                        text_hash=assembly_hash if len(paragraphs) == 1 else str(segment.text_hash),
+                        paragraphs=[paragraph],
                     )
                     entries = plan.get("segments", [])
                     scene_speed = speed
                     if index < len(entries) and isinstance(entries[index], dict):
                         scene_context.update(entries[index])
                         if isinstance(entries[index].get("speed"), (int, float)):
-                            scene_speed = float(entries[index]["speed"])
+                            # The final MP3 joins clips without changing their tempo.
+                            rate = float(entries[index]["speed"])
+                            scene_speed = max(0.5, min(2.0, speed * rate))
                     if cast_scenes:
                         scene_context.pop("cast_plan", None)
                         scene_context["text_hash"] = story_cast.fingerprint(
                             ["cast-paragraph-v5", cast_scenes[index]]
                         )
                         scene_speed = speed
+                    else:
+                        scene_context["speed"] = scene_speed
+                        if plan.get("source") != "deterministic-fallback":
+                            scene_context["text_hash"] = story_cast.fingerprint([
+                                "solo-scene-v2", str(segment.text_hash),
+                                scene_context.get("emotion"), scene_context.get("vocal_cue"),
+                            ])
                     asset = segment.asset
                     if (
                         str(segment.status) == "ready"
@@ -639,11 +666,11 @@ class StoryVoiceReadingService:
                 phase = "assembly"
                 emit_diagnostic("voice_stage", phase=phase, outcome="started", count=len(paths))
                 speech = assemble_scenes(
-                    paths, {**chapter_context, "text_hash": text_hash}, voice_id, speed, on_progress=commit
+                    paths, {**chapter_context, "text_hash": assembly_hash}, voice_id, speed, on_progress=commit
                 )
             else:
                 speech = self.provider.synthesize(
-                    chapter_context, voice_id, speed, on_progress=commit
+                    {**chapter_context, "text_hash": text_hash}, voice_id, speed, on_progress=commit
                 )
             if (
                 speech.playback_mode != "audio"
@@ -919,6 +946,21 @@ class StoryVoiceReadingService:
         )
         if asset is None:
             return None, None
+        # A pre-upgrade chapter may share the single-scene text checksum.
+        # Keep it usable by its original job, even after a paragraph merge.
+        context: Dict[str, Any] = asset.context_json if isinstance(asset.context_json, dict) else {}
+        original = context.get("text")
+        if isinstance(original, str):
+            paragraphs = split_story_paragraphs(original)
+            if len(paragraphs) != paragraph_count:
+                return None, None
+            if not context.get("cast_plan"):
+                layout = paragraph_hash(paragraphs)
+                prior_key = _solo_audio_key(
+                    self.provider, layout, speed, context.get("narration_plan")
+                )
+                if prior_key != layout and prior_key != text_hash:
+                    return None, None
         if not self._is_valid_cached_asset(asset):
             self.repository.invalidate_asset(
                 asset,
@@ -1083,6 +1125,24 @@ def story_auto_read_default_enabled() -> bool:
 def normalize_text_hash(text: str) -> str:
     normalized = " ".join(text.split())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _solo_audio_key(
+    provider: StoryTTSProvider, layout: str, speed: float, plan: Optional[Dict[str, Any]]
+) -> str:
+    """Keep unaffected 1x audio, but avoid old clips that ignored user tempo or a custom plan."""
+    if not callable(getattr(provider, "synthesize_scene", None)):
+        return layout
+    if isinstance(plan, dict) and plan.get("source") == "deterministic-fallback":
+        plan = None
+    if speed == 1.0 and plan is None:
+        return layout
+    return story_cast.fingerprint(["solo-v2", layout, speed, plan])
+
+
+def paragraph_hash(paragraphs: list[str]) -> str:
+    """Match the browser's ordered list of whitespace-normalized spoken paragraphs."""
+    return "p1-" + story_cast.fingerprint([" ".join(paragraph.split()) for paragraph in paragraphs])
 
 
 def split_story_paragraphs(text: str) -> list[str]:
