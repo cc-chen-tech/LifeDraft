@@ -33,6 +33,7 @@ maintained_tests=(
   tests/test_story_voice_recovery.py
   tests/test_story_voice_shutdown.py
   tests/test_minimax_tts_shutdown.py
+  tests/test_minimax_tts_protocol_parser_contracts.py
   tests/test_story_voice_io_isolation.py
   tests/test_minimax_tts_receive_deadlines.py
   tests/test_portrait_image_jobs.py
