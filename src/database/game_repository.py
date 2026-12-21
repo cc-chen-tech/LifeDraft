@@ -278,7 +278,11 @@ class GameRepository:
                 DailyRecommendedPrefetch.game_id == game_id,
                 DailyRecommendedPrefetch.status.notin_(("failed", "invalidated", "consumed")),
             ).update(
-                {"status": "invalidated", "lease_token": None, "lease_expires_at": None},
+                {
+                    DailyRecommendedPrefetch.status: "invalidated",
+                    DailyRecommendedPrefetch.lease_token: None,
+                    DailyRecommendedPrefetch.lease_expires_at: None,
+                },
                 synchronize_session=False,
             )
             db.query(User).filter(
