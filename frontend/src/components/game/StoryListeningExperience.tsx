@@ -29,7 +29,7 @@ import { api } from "@/lib/api";
 import { pollStoryVoiceJob } from "@/lib/storyVoicePolling";
 import { reportDiagnostic } from "@/lib/remote-log";
 import { createStoryVoiceProgressSession } from "@/lib/storyVoiceProgress";
-import { storyVoiceTextToHash } from "@/lib/storyVoiceTextHash";
+import { splitStoryVoiceParagraphs, storyVoiceTextToHash } from "@/lib/storyVoiceTextHash";
 import type {
   EventOption,
   ReadingContext,
@@ -93,15 +93,6 @@ function clockTime(milliseconds: number) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-function splitParagraphs(text: string): string[] {
-  return text
-    .replace(/\r\n?/g, "\n")
-    .trim()
-    .split(/\n\s*\n+/)
-    .map((paragraph) => paragraph.trim())
-    .filter(Boolean);
-}
-
 function browserSpeechAvailable(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -141,7 +132,15 @@ function buildBrowserSpeechSegments(
   });
 }
 
-export function StoryListeningExperience({
+export function StoryListeningExperience(props: StoryListeningExperienceProps) {
+  // A new edition must drop the old buffers before the next paint. An effect
+  // runs too late: the settings/hash response can briefly remount stale media.
+  const { game_id, day_index, source_type, attempt_id } = props.context;
+  const key = JSON.stringify([game_id, day_index, source_type, attempt_id, props.storyText]);
+  return <StoryListeningSession key={key} {...props} />;
+}
+
+function StoryListeningSession({
   context,
   storyText,
   options,
@@ -150,7 +149,7 @@ export function StoryListeningExperience({
   historyNavigation,
   onChapterComplete,
 }: StoryListeningExperienceProps) {
-  const paragraphs = useMemo(() => splitParagraphs(storyText), [storyText]);
+  const paragraphs = useMemo(() => splitStoryVoiceParagraphs(storyText), [storyText]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const generationRef = useRef(0);
   const autoPlayRequestedRef = useRef(true);
@@ -205,6 +204,7 @@ export function StoryListeningExperience({
 
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [textHash, setTextHash] = useState("");
+  const [paragraphHash, setParagraphHash] = useState("");
   const [hashedStory, setHashedStory] = useState<string | null>(null);
   const [segments, setSegments] = useState<VoiceReadingSegment[]>([]);
   const [jobId, setJobId] = useState<number | null>(null);
@@ -227,7 +227,9 @@ export function StoryListeningExperience({
   const [savingCast, setSavingCast] = useState(false);
   const [castError, setCastError] = useState("");
   const castRevision = cast?.enabled ? cast.revision : undefined;
-  const progressHash = castRevision == null ? textHash : textHash + "-cast-" + castRevision;
+  const castSuffix = castRevision == null ? "" : "-cast-" + castRevision;
+  const progressHash = paragraphHash + castSuffix;
+  const legacyProgressHash = textHash + castSuffix;
   const previewGeneration = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [choiceSheet, setChoiceSheet] = useState<"waiting" | "open" | "dismissed">("waiting");
@@ -391,9 +393,9 @@ export function StoryListeningExperience({
     const audio = audioRef.current;
     void Promise.all([
       api.voice_reading.getSettings(), storyVoiceTextToHash(storyText),
-      api.voice_reading.getCast(context.game_id),
+      api.voice_reading.getCast(context.game_id), storyVoiceTextToHash(paragraphs),
     ])
-      .then(([settings, hash, savedCast]) => {
+      .then(([settings, hash, savedCast, layoutHash]) => {
         if (!active) return;
         const catalog = (settings.voice_catalog || []).filter((voice) =>
           voice.language === "普通话" || voice.language === "粤语",
@@ -414,6 +416,7 @@ export function StoryListeningExperience({
         setCastGame(context.game_id);
         setCastError("");
         setTextHash(hash);
+        setParagraphHash(layoutHash);
         setHashedStory(storyText);
         setSettingsLoaded(true);
       })
@@ -436,7 +439,7 @@ export function StoryListeningExperience({
       if (browserSpeechAvailable()) window.speechSynthesis.cancel();
       browserUtteranceRef.current = null;
     };
-  }, [context.game_id, storyText, stopPreview, settingsRetry]);
+  }, [context.game_id, paragraphs, storyText, stopPreview, settingsRetry]);
 
   useEffect(() => {
     if (!settingsOpen || !cast?.enabled || !jobId) return;
@@ -603,7 +606,10 @@ export function StoryListeningExperience({
       try {
         if (!continuing) {
           try {
-            const progress = await api.voice_reading.getProgress(identity);
+            const progress = await api.voice_reading.getProgress({
+              ...identity,
+              legacy_text_hash: legacyProgressHash,
+            });
             if (!active || generation !== generationRef.current) return;
             // A completed chapter should reopen at the beginning, never seek straight to ended.
             if (requestedParagraphRef.current === null && !progress.completed) {
@@ -675,6 +681,7 @@ export function StoryListeningExperience({
     castGame,
     castRevision,
     progressHash,
+    legacyProgressHash,
     context.attempt_id,
     context.day_index,
     context.game_id,

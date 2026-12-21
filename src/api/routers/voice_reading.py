@@ -32,7 +32,12 @@ from src.services import story_cast
 from src.services.minimax_config import build_minimax_config
 from src.services.minimax_voice_catalog import canonical_voice_id
 from src.services.story_tts_provider import generated_voice_file_path
-from src.services.story_voice_reading import StoryVoiceReadingService, build_deterministic_wav
+from src.services.story_voice_reading import (
+    StoryVoiceReadingService,
+    build_deterministic_wav,
+    legacy_timing_matches,
+    paragraph_hash,
+)
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_voice_progress import ProgressStoreBusy, save_voice_progress
 from src.services.story_voice_worker import submit_story_voice_job
@@ -234,10 +239,32 @@ def get_voice_reading_progress(
     speed: float = 1.0,
     user_id: int = Depends(get_current_user),
     db: Session = Depends(get_session),
+    legacy_text_hash: Optional[str] = None,
 ) -> VoiceReadingProgressResponse:
-    progress = StoryVoiceReadingRepository(db).get_progress(
-        user_id, game_id, day_index, text_hash, voice_id, speed
-    )
+    repository = StoryVoiceReadingRepository(db)
+    progress = repository.get_progress(user_id, game_id, day_index, text_hash, voice_id, speed)
+    if progress is None and legacy_text_hash and legacy_text_hash != text_hash:
+        # Older clients flattened all whitespace. Resume only if the old audio
+        # identifies one unambiguous paragraph layout with the same cast.
+        layout, *cast = text_hash.split("-cast-", 1)
+        checksum, *old_cast = legacy_text_hash.split("-cast-", 1)
+        prior = repository.get_progress(
+            user_id, game_id, day_index, legacy_text_hash, voice_id, speed
+        )
+        if prior is not None and cast == old_cast:
+            jobs = repository.prior_jobs_for_progress(prior, checksum)
+            if jobs and all(
+                paragraph_hash([str(segment.text_content) for segment in job.segments]) == layout
+                for job in jobs
+            ):
+                # A matching paragraph is safe even when its old recording ran
+                # at a different tempo. Never skip words or change the old row.
+                exact = all(legacy_timing_matches(job, layout) for job in jobs)
+                response = _progress_response(prior)
+                return response.model_copy(update={
+                    "text_hash": text_hash,
+                    "position_ms": response.position_ms if exact else 0,
+                })
     if progress is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Progress not found")
     return _progress_response(progress)

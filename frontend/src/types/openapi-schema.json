@@ -5353,6 +5353,22 @@
               "default": 1.0,
               "title": "Speed"
             }
+          },
+          {
+            "name": "legacy_text_hash",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Legacy Text Hash"
+            }
           }
         ],
         "responses": {

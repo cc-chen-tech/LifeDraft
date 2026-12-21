@@ -720,7 +720,9 @@ export const api = {
         timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
         signal,
       }),
-    getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'>) => {
+    getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'> & {
+      legacy_text_hash?: string;
+    }) => {
       const query = new URLSearchParams({
         game_id: String(identity.game_id),
         day_index: String(identity.day_index),
@@ -728,6 +730,7 @@ export const api = {
         voice_id: identity.voice_id,
         speed: String(identity.speed),
       });
+      if (identity.legacy_text_hash) query.set('legacy_text_hash', identity.legacy_text_hash);
       return fetchJson<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`);
     },
     updateProgress: (data: VoiceReadingProgress) =>

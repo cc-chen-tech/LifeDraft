@@ -24,6 +24,7 @@ jest.mock("@/lib/api", () => ({
 }));
 
 jest.mock("@/lib/storyVoiceTextHash", () => ({
+  ...jest.requireActual("@/lib/storyVoiceTextHash"),
   storyVoiceTextToHash: jest.fn().mockResolvedValue("chapter-text-hash"),
 }));
 
@@ -1389,6 +1390,33 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByRole("dialog", { name: "你的选择" })).toBeVisible();
     expect(screen.getByText("已就绪")).toBeInTheDocument();
     await waitFor(() => expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ paragraph_index: 1, completed: true })));
+  });
+
+  it("starts a fresh session when the same day's prose is regrouped, even with the same checksum", async () => {
+    const original = "第一段故事。\n\n第二段故事。 第三句。";
+    const view = renderExperience(undefined, { context: { ...context, text: original }, storyText: original });
+    await waitFor(() => expect(view.container.querySelector("audio")).not.toBeNull());
+    const mounted: HTMLAudioElement[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        record.addedNodes.forEach(node => {
+          if (node instanceof HTMLAudioElement) mounted.push(node);
+        });
+      }
+    });
+    observer.observe(view.container, { childList: true, subtree: true });
+    try {
+      const edited = "第一段故事。 第二段故事。\n\n第三句。";
+      view.rerender(<StoryListeningExperience context={{ ...context, text: edited }}
+        storyText={edited} options={[]} onSelectChoice={view.onSelectChoice} />);
+      await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(view.container.querySelector("audio")).not.toBeNull());
+      expect(voiceApi.getProgress).toHaveBeenCalledTimes(2);
+      expect(mounted).toHaveLength(1);
+      expect(mounted[0]).toBe(view.container.querySelector("audio"));
+    } finally {
+      observer.disconnect();
+    }
   });
 
   it("does not request a new story with the previous story hash", async () => {

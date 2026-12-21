@@ -77,6 +77,7 @@ maintained_tests=(
   tests/test_image_service_db_failure_contracts.py
   tests/test_story_voice_reading_contract.py
   tests/test_story_voice_chapter_contract.py
+  tests/test_story_voice_version.py
   tests/test_story_voice_routes_v2.py
   tests/test_music_runtime_removed.py
   tests/test_integration_real_db.py

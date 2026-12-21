@@ -7234,6 +7234,7 @@ export interface operations {
                 text_hash: string;
                 voice_id: string;
                 speed?: number;
+                legacy_text_hash?: string | null;
             };
             header?: never;
             path?: never;
