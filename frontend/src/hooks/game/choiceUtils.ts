@@ -5,10 +5,7 @@ import { gameplay } from "@/lib/api";
 import type { DailyTimeline, EventOption } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import type { NarrativeTransportState } from "@/components/narrative-loading/NarrativeLoadingState";
-import {
-  fetchGameplayStateSnapshot,
-  fetchPersistedEventSnapshot,
-} from "./eventRecovery";
+import { fetchGameplayStateSnapshot } from "./eventRecovery";
 import { isAbortError } from "./gameplayRun";
 
 // ==================== Types ====================
@@ -20,7 +17,6 @@ export interface ChoiceErrorContext {
   sseSucceeded: boolean;
   baseStoryText?: string;
   source?: { event_id?: string; revision?: number; save_branch?: string };
-  retryChoice?: () => Promise<void>;
   signal?: AbortSignal;
   allowSyncFallback?: boolean;
 }
@@ -42,7 +38,7 @@ export interface ChoiceHandlers {
   setTransport?: (transport: NarrativeTransportState) => void;
   gameId?: number;
   choiceText?: string;
-  syncDailyProgress?: (nextTimeline: DailyTimeline) => Promise<void>;
+  syncChoiceProgress?: (nextTimeline?: DailyTimeline) => Promise<boolean>;
   signal?: AbortSignal;
 }
 
@@ -216,8 +212,8 @@ export function handleChoiceComplete(
 
   // ★ 同步 player_state 以获取最新的 week/round 等状态
   // 这确保前端显示的周数与后端一致
-  const syncPromise = (isDaily && handlers.syncDailyProgress
-    ? handlers.syncDailyProgress(result.next_timeline as DailyTimeline)
+  const syncPromise = (handlers.syncChoiceProgress
+    ? handlers.syncChoiceProgress(result.next_timeline as DailyTimeline | undefined)
     : useGameStore.getState().syncPlayerState()
   ).catch(err => {
     console.warn('[handleChoiceComplete] Failed to sync player state:', err);
@@ -227,8 +223,8 @@ export function handleChoiceComplete(
     setOptions([]);
     setStoryText("");
     setPhase("loading");
-    void syncPromise.then(() => {
-      if (!isCurrentChoiceRun(handlers) || handlers.signal?.aborted) return;
+    void syncPromise.then(confirmed => {
+      if (confirmed === false || !isCurrentChoiceRun(handlers) || handlers.signal?.aborted) return;
       window.dispatchEvent(new CustomEvent("story2:generate-next-day"));
     });
     return true;
@@ -363,66 +359,6 @@ export async function handleNoCurrentEvent(
   );
   if (!isCurrentChoiceRun(handlers)) return;
   enterResultPhase(handlers);
-}
-
-/**
- * 处理 session 过期错误
- */
-export async function handleSessionExpired(
-  gameId: number,
-  handlers: ChoiceHandlers,
-  context: ChoiceErrorContext,
-  logPrefix: string
-): Promise<boolean> {
-  const { setProcessing, setOptions, setCurrentEvent, setPhase } = handlers;
-
-  if (!isCurrentChoiceRun(handlers)) return true;
-  try {
-    setProcessing(true, "恢复游戏状态...");
-    if (!context.signal) return false;
-    const snapshot = await fetchPersistedEventSnapshot(gameId, context.signal);
-    if (!isCurrentChoiceRun(handlers)) return true;
-    setProcessing(false);
-
-    if (snapshot?.gameOver) {
-      setProcessing(false);
-      handlers.generatingRef.current = false;
-      setOptions([]);
-      setCurrentEvent(null);
-      handlers.setGameOver(true);
-      setPhase("ending");
-      handlers.setTransport?.("active");
-      return true;
-    }
-
-    // 如果有 currentEvent，可以重试
-    if (snapshot?.options.length) {
-      const source = context.source;
-      if (source && (
-        source.event_id !== snapshot.event_id || source.revision !== snapshot.revision ||
-        source.save_branch !== snapshot.save_branch
-      )) {
-        return false;
-      }
-      if (!context.retryChoice) return false;
-      await context.retryChoice();
-      if (!isCurrentChoiceRun(handlers)) return true;
-      return true;
-    }
-    
-    // 没有 currentEvent，进入结果阶段
-    console.log(`[${logPrefix}] No currentEvent after restore, entering result phase...`);
-    setOptions([]);
-    setCurrentEvent(null);
-    setPhase("result");
-    handlers.setTransport?.("active");
-    return true;
-  } catch (restoreErr) {
-    if (!isCurrentChoiceRun(handlers) || isAbortError(restoreErr)) return true;
-    console.error(`[${logPrefix}] Failed to restore session:`, restoreErr);
-    setProcessing(false);
-    return false;
-  }
 }
 
 /**
@@ -568,21 +504,14 @@ export async function handleChoiceError(
     return;
   }
 
-  // 3. Session 过期
-  const isSessionExpired = errorMsg.includes("404") || errorMsg.includes("No active game session");
-  if (isSessionExpired) {
-    handlers.setTransport?.("polling");
-    const handled = await handleSessionExpired(gameId, handlers, context, logPrefix);
-    if (!isCurrentChoiceRun(handlers)) return;
-    if (handled) return;
-    if (context.allowSyncFallback === false) {
-      setProcessing(false);
-      setConnectionStatus("error");
-      handlers.generatingRef.current = false;
-      handlers.setTransport?.("failed");
-      setPhase("error");
-      return;
-    }
+  // Only useChoiceHandler has the original event and can verify its receipt.
+  if (errorMsg.includes("404") || errorMsg.includes("No active game session")) {
+    setProcessing(false);
+    setConnectionStatus("error");
+    handlers.generatingRef.current = false;
+    handlers.setTransport?.("failed");
+    setPhase("error");
+    return;
   }
 
   // 4. Fallback

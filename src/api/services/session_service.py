@@ -83,11 +83,17 @@ class SessionService:
         require_confirmed_session(session)
         if session is not None:
             if source_branch is not None:
-                state = session.game_loop.player_state
-                if state is None or (state.save_branch or "original") != source_branch:
+                loop = session.game_loop
+                state = loop.player_state
+                if state is None:
                     raise HTTPException(status_code=409, detail=STALE)
-                # A different worker can confirm a rewind without retiring this session.
-                _require_saved_branch(source_branch, get_game_db().load_game_state(game_id))
+                # Only a durable branch change proves this worker is stale. A
+                # mismatched client header alone must never evict a live session.
+                saved = get_game_db().load_game_state(game_id)
+                if saved and saved.get("save_branch") != state.save_branch:
+                    session_store.remove_if_current(session, loop)
+                    raise HTTPException(status_code=409, detail=STALE)
+                _require_saved_branch(source_branch, saved)
             return session
 
         # 内存中没有 session，尝试从数据库恢复

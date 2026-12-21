@@ -280,6 +280,13 @@ class SessionStore:
                 return True
         return False
 
+    def remove_if_current(self, session: GameLoopSession, game_loop: GameLoop) -> None:
+        """Discard a stale owner without evicting a concurrent reload, even when put reused the wrapper."""
+        key = self.make_key(session.game_id, session.user_id)
+        with self._lock:
+            if self._sessions.get(key) is session and session.game_loop is game_loop:
+                self._retire_locked(key)
+
     def remove_game_sessions(self, game_id: int) -> int:
         """Invalidate every in-process owner session for one restored game."""
 

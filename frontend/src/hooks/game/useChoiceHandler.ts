@@ -70,6 +70,8 @@ interface ChoiceRecoveryTarget {
   storyDate?: string;
   saveBranch?: string;
   dayIndex?: number;
+  optionTexts?: string[];
+  sessionExpired?: boolean;
 }
 
 /**
@@ -220,6 +222,30 @@ export function useChoiceHandler({
       const last = Array.isArray(playerState?.round_history) ? playerState.round_history.at(-1) : null;
       const historyEntry = last && typeof last === "object" ? last as Record<string, unknown> : undefined;
       const status = checkWeeklyReceipt(target, snapshot.event, historyEntry, resume);
+      // A 404 may precede either a committed choice or an unprocessed one.
+      // Reopen an unchanged event for an explicit click, never replay the write.
+      if (target.sessionExpired && status === "pending") {
+        const event = snapshot.event;
+        if (!event || snapshot.gameOver || !isCompleteClientEvent(event) ||
+          event.story !== target.baseStory || event.options.length !== target.optionTexts?.length ||
+          !event.options.every((option, i) =>
+            typeof option?.text === "string" && option.text.trim() && option.text === target.optionTexts?.[i])
+        ) return "failed";
+        commitSessionFields(snapshot, isLive);
+        if (!isLive()) return "pending";
+        recoveryTargetRef.current = null;
+        generatingRef.current = false;
+        setProcessing(false);
+        setConnectionStatus(null);
+        setReconnectAttempt(null);
+        setRoundSummary(null);
+        setStoryText(event.story);
+        setCurrentEvent(event);
+        setOptions(event.options);
+        setTransport("active");
+        setPhase("options");
+        return "complete";
+      }
       if (status !== "complete") return status;
       const continuation = typeof historyEntry?.story_continuation === "string"
         ? historyEntry.story_continuation.trim()
@@ -315,7 +341,6 @@ export function useChoiceHandler({
 
   const startChoice = async (
     operation: ChoiceOperation,
-    retryTarget?: ChoiceRecoveryTarget,
   ): Promise<void> => {
     if (!gameId) return;
 
@@ -325,7 +350,7 @@ export function useChoiceHandler({
     const { controller, isCurrent, isLive } = run;
     const { playerState, storyText, currentEvent: storedEvent } = useGameStore.getState();
     const currentEvent = visibleEvent === undefined ? storedEvent : visibleEvent;
-    const recoveryTarget: ChoiceRecoveryTarget = retryTarget ?? {
+    const recoveryTarget: ChoiceRecoveryTarget = {
       operation,
       baseStory: storyText ?? "",
       choiceText: operation.kind === "custom"
@@ -336,17 +361,14 @@ export function useChoiceHandler({
       storyDate: currentEvent?.story_date,
       saveBranch: currentEvent?.save_branch,
       dayIndex: playerState?.timeline?.day_index,
+      optionTexts: currentEvent?.options?.map(option => option.text),
     };
     const { baseStory, choiceText, eventId, revision, saveBranch } = recoveryTarget;
-    if (!retryTarget) recoveryTargetRef.current = recoveryTarget;
+    recoveryTargetRef.current = recoveryTarget;
     const logPrefix = operation.kind === "normal" ? "handleChoice" : "handleCustomChoice";
 
-    if (!retryTarget) {
-      setLoadingIdentity((identity) => identity + 1);
-      setTransport("active");
-    } else {
-      setTransport("reconnecting");
-    }
+    setLoadingIdentity((identity) => identity + 1);
+    setTransport("active");
     generatingRef.current = true;
     setPhase("choosing");
     setConnectionStatus(null);
@@ -393,7 +415,7 @@ export function useChoiceHandler({
       setTransport: guard(setTransport),
       gameId,
       choiceText,
-      syncDailyProgress: (nextTimeline) => refreshCompletedSession(nextTimeline),
+      syncChoiceProgress: (nextTimeline) => refreshCompletedSession(nextTimeline),
       signal: controller.signal,
     };
 
@@ -404,14 +426,14 @@ export function useChoiceHandler({
       const errorMessage = parseSSEError(error);
       const isSessionExpired = errorMessage.includes("404") ||
         errorMessage.includes("No active game session");
-      const isDaily = recoveryTarget.dayIndex != null || Boolean(recoveryTarget.storyDate);
-      const shouldReconcileReadOnly = isSessionExpired ? isDaily : (
+      const shouldReconcileReadOnly = isSessionExpired || (
         errorMessage.includes("choice_already_processed") ||
         errorMessage.includes("event_already_settled") ||
         errorMessage.includes("No current event") ||
         isRecoverableChoiceStreamError(errorMessage)
       );
       if (shouldReconcileReadOnly) {
+        recoveryTarget.sessionExpired = isSessionExpired;
         await reconcileChoiceTarget(recoveryTarget, run);
         return;
       }
@@ -430,9 +452,6 @@ export function useChoiceHandler({
           source: { event_id: eventId, revision, save_branch: saveBranch },
           signal: controller.signal,
           allowSyncFallback: false,
-          retryChoice: !retryTarget
-            ? () => startChoice(operation, recoveryTarget)
-            : undefined,
         },
         logPrefix,
       );
@@ -481,20 +500,31 @@ export function useChoiceHandler({
     const refreshCompletedSession = async (nextTimeline?: DailyTimeline) => {
       // The SSE acknowledgement already committed this date. A slow or
       // stale follow-up GET must not put the next story on the previous day.
-      if (nextTimeline?.version === 2 && playerState && isLive()) {
+      if (nextTimeline?.version === 2 && playerState && playerState.save_branch === saveBranch && isLive()) {
         const advanced = { ...playerState, timeline: nextTimeline, current_event_data: null, resume_view: null };
         useSessionStore.setState({ playerState: advanced });
         useGameStore.setState({ playerState: advanced });
       }
       try {
         const snapshot = await fetchGameplayStateSnapshot(gameId, controller.signal, COMPLETED_SESSION_TIMEOUT_MS);
-        if (!isLive()) return;
-        if (nextTimeline && snapshot.playerState?.timeline?.day_index !== nextTimeline.day_index) return;
-        commitSessionFields(snapshot, isLive);
+        if (!isLive()) return false;
+        // A different tab may have restored the same day after the acknowledgement.
+        if (snapshot.playerState?.save_branch !== saveBranch) {
+          recoveryTargetRef.current = recoveryTarget;
+          setProcessing(false);
+          setConnectionStatus("error");
+          setTransport("failed");
+          setPhase("error");
+          return false;
+        }
+        if (!nextTimeline || snapshot.playerState?.timeline?.day_index === nextTimeline.day_index) {
+          commitSessionFields(snapshot, isLive);
+        }
       } catch (error) {
-        if (!isLive() || isAbortError(error)) return;
+        if (!isLive() || isAbortError(error)) return false;
         console.warn("[choiceComplete] Read-only state refresh failed:", error);
       }
+      return true;
     };
 
     const callbacks = {
@@ -548,7 +578,6 @@ export function useChoiceHandler({
         if (!storyChunkReceived) applyCompleteOnlyStoryFallback(data);
         if (handleChoiceComplete(data, handlers)) {
           recoveryTargetRef.current = null;
-          if (!data.next_timeline) void refreshCompletedSession();
         }
       },
       onError: (error: unknown) => {
@@ -561,7 +590,7 @@ export function useChoiceHandler({
     armWatchdog();
     try {
       // A retry may have lost even the first frame after a successful commit.
-      const replay = retryTarget || (operation.kind === "normal" && operation.isRetry);
+      const replay = operation.kind === "normal" && operation.isRetry;
       const options = {
         signal: controller.signal, eventId, revision, saveBranch,
         ...(replay ? { lastEventId: -1 } : {}),

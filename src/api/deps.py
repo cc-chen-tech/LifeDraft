@@ -10,12 +10,15 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
 
+from src.api.services.generation_snapshot import STALE
 from src.api.services.session_service import session_service
 from src.api.session_store import GameLoopSession
 from src.database.models import SessionLocal
 from src.database.singletons import get_game_db, get_user_manager  # noqa: F401
+from src.game.game_loop import GameLoop
 
 logger = logging.getLogger(__name__)
+_STORY_BRANCH = "X-Story-Source-Branch"
 
 
 def require_session(
@@ -27,13 +30,27 @@ def require_session(
     完全相同的实现，统一收敛到这里。
     """
     # A rewind may restore the same event ID, revision, prose and options.
-    values = story_request.headers.getlist("X-Story-Source-Branch") if story_request is not None else []
+    values = story_request.headers.getlist(_STORY_BRANCH) if story_request is not None else []
     if not values:
         return session_service.get_or_restore(game_id, user_id)
     if len(values) != 1 or not re.fullmatch(r"original|[0-9a-f]{32}", values[0]):
         raise HTTPException(status_code=400, detail="Invalid X-Story-Source-Branch")
 
     return session_service.get_or_restore(game_id, user_id, source_branch=values[0])
+
+
+def story_action_loop(session: GameLoopSession, request: Request) -> GameLoop:
+    """Bind one loop to the validated request, even if a reload reuses the wrapper."""
+    loop = session.game_loop
+    source = request.headers.get(_STORY_BRANCH)
+    if source is not None and (
+        session.retired
+        or session.preview is not None
+        or loop.player_state is None
+        or (loop.player_state.save_branch or "original") != source
+    ):
+        raise HTTPException(status_code=409, detail=STALE)
+    return loop
 
 
 # JWT configuration — 必须从环境变量读取，禁止硬编码回退值

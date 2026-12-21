@@ -465,63 +465,18 @@ describe('choiceUtils', () => {
       expect(mockHandlers.setPhase).toHaveBeenCalledWith('result');
     });
 
-    it('handles session expired (404)', async () => {
-      storeSpy.spies.syncState.mockResolvedValue(undefined);
-
-      const context: ChoiceErrorContext = {
-        optionIndex: 0, isRetry: false, sseSucceeded: false,
-        retryChoice: jest.fn(),
-      };
-
-      await handleChoiceError(
-        { message: '404 Not Found' },
-        123, mockHandlers, context, 'test'
-      );
-
-      expect(mockHandlers.setProcessing).toHaveBeenCalledWith(true, '恢复游戏状态...');
-    });
-
-    it('falls through to the existing failure path when the read-only session probe fails', async () => {
-      const signal = new AbortController().signal;
-      (global.fetch as jest.Mock)
-        .mockRejectedValueOnce(new Error('restore probe failed'))
-        .mockResolvedValueOnce(jsonResponse({
-          story_continuation: 'sync fallback result',
-          need_weekly_summary: false,
-          game_over: false,
-        }));
-      const context: ChoiceErrorContext = {
-        optionIndex: 0,
-        isRetry: false,
-        sseSucceeded: false,
-        signal,
-      };
-
-      await handleChoiceError({ message: '404 Not Found' }, 123, mockHandlers, context, 'test');
-
-      expect((global.fetch as jest.Mock).mock.calls.some(([url]) =>
-        String(url).includes('/choice-sync')
-      )).toBe(true);
-    });
-
-    it('commits ending when a restored session snapshot is already game-over', async () => {
-      (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({
-        current_event: null,
-        player_state: { resume_view: { phase: 'ending' } },
-        progress: { week: 52, total_weeks: 52 },
-      }));
-      const context: ChoiceErrorContext = {
-        optionIndex: 0,
-        isRetry: false,
-        sseSucceeded: false,
-        signal: new AbortController().signal,
-      };
-
-      await handleChoiceError({ message: '404 Not Found' }, 123, mockHandlers, context, 'test');
-
-      expect(mockHandlers.setGameOver).toHaveBeenCalledWith(true);
-      expect(mockHandlers.setPhase).toHaveBeenCalledWith('ending');
-    });
+    it.each(['404 Not Found', 'No active game session'])(
+      'fails closed without a recovery target for %s',
+      async message => {
+        const context: ChoiceErrorContext = {
+          optionIndex: 0, isRetry: false, sseSucceeded: false, signal: new AbortController().signal,
+        };
+        await handleChoiceError({ message }, 123, mockHandlers, context, 'test');
+        expect(mockHandlers.setPhase).toHaveBeenCalledWith('error');
+        expect(mockHandlers.setProcessing).toHaveBeenCalledWith(false);
+        expect(global.fetch).not.toHaveBeenCalled();
+      },
+    );
 
     it('handles fallback when SSE not succeeded', async () => {
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({
