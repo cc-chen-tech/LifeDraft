@@ -6,11 +6,12 @@ import pytest
 from sqlalchemy import create_engine
 
 from src.api.routers.gameplay.sse_helpers import _persist_choice_state
+from src.api.services.daily_worker_save import bind_daily_worker
 from src.api.session_store import session_store
 from src.database.models import Base
 from src.database.singletons import get_game_db
 from src.services.entity_recognition_service import clear_entity_recognition_cache
-from tests.story_commit_fixture import ORIGINAL, saved_story
+from tests.story_commit_fixture import GENERATION, ORIGINAL, PROSE, saved_story
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from tests.story_snapshot_fixture import (
     before_provider_reply,
@@ -267,3 +268,69 @@ async def test_worker_must_not_save_a_yearly_summary_of_an_older_stored_period()
         ]
         assert not loop._persist_daily_postprocess_state()
         assert snapshots(game_id) == before
+
+
+@pytest.mark.parametrize("mode", ["event", "event-sync"])
+@pytest.mark.parametrize("result", ["failed", "complete"])
+async def test_summary_during_next_generation_does_not_move_the_calendar(mode, result):
+    """Real post-settlement timelines contain a derived False removed by deserialization."""
+    from src.game.daily_timeline import advance_daily_timeline, build_daily_timeline
+
+    with saved_story(*GENERATION, current=False) as (game_id, user, loop, calls):
+        bind_daily_worker(loop, game_id)
+        state = loop.player_state
+        state.timeline = advance_daily_timeline({
+            "timeline": build_daily_timeline(start_date="1421-04-10", day_index=0)
+        })
+        state.day_history = [pending()]
+        assert state.timeline.get("game_over") is False
+        assert get_game_db().save_game_progress(game_id, state)
+        receipts = []
+
+        def finish_yesterday():
+            record = state.day_history[0]
+            if result == "complete":
+                record["postprocessing"] = {
+                    "narrative": {"summary": "城楼有守军。"},
+                    "world": {}, "entities": {}, "entities_materialized": {},
+                }
+            else:
+                record["postprocessing_error"] = "extraction failed"
+            record["postprocessing_status"] = result
+            receipts.append(loop._persist_daily_postprocess_state())
+
+        url = f"/api/games/{game_id}/{mode}"
+        async with client(user) as api:
+            with before_provider_reply(loop, finish_yesterday):
+                response = await (api.get(url) if mode == "event" else api.post(url))
+            assert receipts == [True]
+            assert response.status_code == 200
+            if mode == "event":
+                assert "event: complete" in response.text and "event: error" not in response.text
+            latest = snapshots(game_id)[-1]
+            assert latest["current_event_data"]["event_description"] == PROSE
+            assert latest["day_history"][0]["postprocessing_status"] == result
+            assert latest["timeline"]["day_index"] == 1
+            assert (await api.post(f"/api/games/{game_id}/event-sync")).json() == latest["current_event_data"]
+            assert len(calls) == 3
+
+
+@pytest.mark.parametrize("start,day", [("1421-04-10", 2), ("1421-04-11", 1)])
+async def test_worker_still_rejects_a_real_calendar_change(start, day):
+    from src.game.daily_timeline import build_daily_timeline
+
+    async with loaded_story() as (game_id, _user, loop, _calls, _):
+        advanced = loop.player_state.model_copy(deep=True)
+        advanced.timeline = build_daily_timeline(start_date=start, day_index=day)
+        assert get_game_db().save_game_progress(game_id, advanced)
+        before = snapshots(game_id)
+        assert not loop._persist_daily_postprocess_state()
+        assert snapshots(game_id) == before
+
+
+async def test_summary_cannot_write_untrusted_derived_dates_back_to_storage():
+    async with loaded_story() as (game_id, _user, loop, _calls, _):
+        before = snapshots(game_id)[-1]["timeline"]
+        loop.player_state.timeline["current_date"] = "1999-12-31"
+        assert loop._persist_daily_postprocess_state()
+        assert snapshots(game_id)[-1]["timeline"]["current_date"] == before["current_date"]

@@ -88,8 +88,12 @@ def save_daily_enrichment(loop: GameLoop, game_id: int) -> bool:
                 return False
         except StaleGameState:
             return False
+        # Deserialization drops derived values such as game_over=False.
+        # Save the database's canonical date, but leave the live calendar
+        # untouched: changing its shape aborts an in-flight daily generation.
         for field in type(candidate).model_fields:
-            setattr(state, field, getattr(candidate, field))
+            if field != "timeline":
+                setattr(state, field, getattr(candidate, field))
         return True
 
 
