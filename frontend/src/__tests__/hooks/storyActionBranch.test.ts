@@ -1,5 +1,7 @@
 import { createServer } from "node:http";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement } from "react";
+import PlayPage from "@/app/play/page";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { startLoopback } from "@/__tests__/helpers/loopback";
 import { useChoiceHandler } from "@/hooks/game/useChoiceHandler";
 import type { Phase } from "@/hooks/game/usePhaseManager";
@@ -15,17 +17,37 @@ const options = [{ text: choice }, { text: "回家" }];
 const event = { ...version, story, options };
 const calls: Array<{ path: string; branch?: string | string[]; cursor?: string | string[]; body: string }> = [];
 const nextTimeline = { version: 2, day_index: 2, current_date: "1449-10-12" };
-let mode: "expired-unavailable" | "daily-complete" | "weekly-complete" | "expired" | "expired-receipt" | "expired-ending" | "expired-invalid" |
+let mode: "weekly-ending" | "daily-rewind" | "daily-rewind-pending" | "daily-rewind-ending" | "expired-unavailable" | "daily-complete" | "weekly-complete" | "expired" | "expired-receipt" | "expired-ending" | "expired-invalid" |
   "expired-missing" | "expired-options" | "expired-story" | "empty" | "conflict" | "sync";
 let savedBranch: string;
+let readError: number | undefined;
 const server = createServer(async (req, res) => {
   const path = req.url?.replace("/api/games/17", "") ?? "";
-  if (!req.url?.startsWith("/api/games/17")) return void res.writeHead(204).end();
+  if (!req.url?.startsWith("/api/games/17")) {
+    return void res.writeHead(200, { "Content-Type": "application/json" })
+      .end(JSON.stringify({ images: [], voices: [], settings: {}, scenes: [] }));
+  }
   let body = "";
   for await (const chunk of req) body += chunk;
   calls.push({ path, body, branch: req.headers["x-story-source-branch"], cursor: req.headers["last-event-id"] });
   if (req.method === "GET") {
+    if (readError) {
+      const status = readError;
+      readError = undefined;
+      return void res.writeHead(status).end();
+    }
     if (mode === "expired-unavailable") return void res.writeHead(404).end();
+    if (mode.startsWith("daily-rewind")) {
+      const timeline = mode === "daily-rewind-ending" && savedBranch === old && calls.some(x => x.path === "/choice")
+        ? { ...nextTimeline, game_over: true }
+        : { ...nextTimeline, day_index: 1, current_date: "1449-10-11", game_over: false };
+      return void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+        game_id: 17,
+        current_event: timeline.game_over || (mode === "daily-rewind-pending" && savedBranch === restored) ? null
+          : { ...version, event_description: story, story_date: timeline.current_date, options },
+        player_state: { save_branch: savedBranch, player_name: "于谦", character_settings: {}, day_history: [], timeline },
+      }));
+    }
     const continuation = "他展开舆图。";
     const result = { story_continuation: continuation, summary: "巡查粮道" };
     const custom = calls[0].path === "/custom-choice";
@@ -50,8 +72,12 @@ const server = createServer(async (req, res) => {
       },
     }));
   }
-  if (mode === "daily-complete" || mode === "weekly-complete") {
-    const result = mode === "daily-complete" ? { next_timeline: nextTimeline } : { story_continuation: "他展开舆图。" };
+  if (mode.startsWith("daily-rewind") || mode === "daily-complete" || mode === "weekly-complete" || mode === "weekly-ending") {
+    const result = mode.startsWith("weekly") ? {
+      story_continuation: "他展开舆图。", game_over: mode === "weekly-ending",
+    } : {
+      next_timeline: nextTimeline, game_over: mode === "daily-rewind-ending",
+    };
     return void res.writeHead(200, { "Content-Type": "text/event-stream" })
       .end("event: complete\ndata: " + JSON.stringify(result) + "\n\n");
   }
@@ -61,10 +87,11 @@ const server = createServer(async (req, res) => {
 });
 
 let stop: () => Promise<void>;
-beforeAll(async () => { stop = await startLoopback(server); });
+beforeAll(async () => { stop = await startLoopback(server, { drainOnClose: true }); });
 afterAll(async () => { await stop(); });
 beforeEach(() => {
   calls.length = 0;
+  readError = undefined;
   savedBranch = restored;
   useGameStore.setState({
     gameId: 17, storyText: story, currentEvent: { ...event, save_branch: old },
@@ -127,6 +154,15 @@ it.each([false, true])("restores options on a matching 404 and only submits on a
   expect(calls.map(x => x.path)).toEqual([path, "", path]);
   expect(calls.filter(x => x.path).map(x => [x.branch, x.cursor])).toEqual([[old, undefined], [old, undefined]]);
   expect(calls[0].body).toEqual(calls[2].body);
+});
+
+it.each([401, 403, 404, 409])("stops disconnected choice recovery on GET %s", async status => {
+  mode = "empty";
+  readError = status;
+  const { result, ui } = reader();
+  await act(() => result.current.handleChoice(0));
+  expect(ui.phase).toBe("error");
+  expect(calls.map(x => x.path)).toEqual(["/choice", ""]);
 });
 
 it("only reads when retrying a failed snapshot after a 404", async () => {
@@ -233,6 +269,30 @@ it("still advances once after a confirmed same-branch daily refresh", async () =
   }
 });
 
+it.each(["daily-rewind-ending", "weekly-ending"] as const)(
+  "opens a confirmed ending on the same branch without starting another day (%s)", async response => {
+    mode = response;
+    savedBranch = old;
+    useGameStore.setState({ playerState: { ...useGameStore.getState().playerState!, save_branch: old } });
+    const { result, ui } = reader();
+    await act(() => result.current.handleChoice(0));
+    await waitFor(() => expect(ui.phase).toBe("ending"));
+    expect(calls.map(x => x.path)).toEqual(["/choice", ""]);
+    expect(useGameStore.getState().isGameOver).toBe(true);
+    useGameStore.getState().setGameOver(false);
+  },
+);
+
+it("does not navigate to a weekly ending when the save rejects the follow-up read", async () => {
+  mode = "weekly-ending";
+  readError = 409;
+  const { result, ui } = reader();
+  await act(() => result.current.handleChoice(0));
+  await waitFor(() => expect(ui.phase).toBe("error"));
+  expect(calls.map(x => x.path)).toEqual(["/choice", ""]);
+  expect(useGameStore.getState().isGameOver).toBe(false);
+});
+
 it("sends the source on sync choices and edits without putting a branch in the payload", async () => {
   mode = "sync";
   const source = { ...version, save_branch: old };
@@ -243,3 +303,42 @@ it("sends the source on sync choices and edits without putting a branch in the p
   expect(calls.map(x => x.branch)).toEqual([old, old, old, "original"]);
   for (const call of calls) expect(JSON.parse(call.body)).not.toHaveProperty("save_branch");
 });
+
+it.each([
+  ["daily-rewind", undefined], ["daily-rewind-pending", undefined], ["daily-rewind-ending", undefined],
+  ["daily-rewind", 401], ["daily-rewind", 403], ["daily-rewind", 404], ["daily-rewind", 409],
+  ["daily-rewind-ending", 409],
+] as const)(
+  "keeps recovery available after a different branch settles (%s, GET %s)", async (response, status) => {
+    mode = response;
+    savedBranch = old;
+    useGameStore.getState().setGameId(17);
+    render(createElement(PlayPage));
+    const option = { name: /选择 1：查看粮道/ };
+    const button = await screen.findByRole("button", option);
+    expect(useGameStore.getState().currentEvent?.save_branch).toBe(old);
+
+    calls.length = 0;
+    savedBranch = restored;
+    readError = status;
+    fireEvent.click(button);
+    const reopen = await screen.findByRole("button", { name: "读取已保存的章节" });
+    expect(screen.queryByTestId("daily-transition-layer")).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(story);
+    expect(useGameStore.getState().playerState?.save_branch).toBe(old);
+
+    expect(useGameStore.getState().playerState?.timeline?.day_index).toBe(1);
+    expect(screen.getByRole("link", { name: "查看存档" })).toHaveAttribute("href", "/saves");
+    fireEvent.click(reopen);
+    if (response === "daily-rewind-pending") {
+      await waitFor(() => expect(calls.filter(x => x.path === "")).toHaveLength(2));
+      await screen.findByRole("link", { name: "查看存档" });
+    } else {
+      await screen.findByRole("button", option, { timeout: 2500 });
+      expect(useGameStore.getState().currentEvent?.save_branch).toBe(restored);
+    }
+    expect(calls.filter(x => x.path === "/choice").map(x => x.branch)).toEqual([old]);
+    expect(calls.filter(x => x.path === "")).toHaveLength(2);
+    expect(calls.some(x => /^\/(?:event|regenerate|choice-sync)/.test(x.path))).toBe(false);
+  },
+);

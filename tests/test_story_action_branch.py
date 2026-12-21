@@ -7,8 +7,10 @@ import pytest
 from fastapi import Request
 from sqlalchemy import event
 
+from src.api.routers.gameplay.choices import make_choice, make_custom_choice
 from src.api.routers.story import rewrite_story_stream
-from src.api.schemas import RewriteStoryRequest
+from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest, RewriteStoryRequest
+from src.api.services.save_point_preview import open_preview
 from src.api.session_store import session_store
 from src.database.save_point_repository import SavePointRepository
 from src.database.singletons import get_game_db
@@ -17,6 +19,7 @@ from tests.story_commit_fixture import GENERATION, OPTIONS_REPLY, ORIGINAL, REWR
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from tests.story_snapshot_fixture import before_provider_reply, client, install_newer, snapshots
 from tests.story_snapshot_fixture import db_engine  # noqa: F401
+from tests.test_daily_worker_fence import pending
 from tests.test_regeneration_receipts import game_session
 from tests.test_regeneration_receipts import provider as receipt_provider
 from tests.test_weekly_choice_authority import CUSTOM, EFFECTS, SUMMARY
@@ -439,3 +442,173 @@ async def test_queued_unversioned_preview_cannot_use_a_restored_branch(provider)
         assert "event: error" in result and '"status": 409' in result
         assert not provider[0] and snapshots(game) == before
         assert "event: complete" not in result
+
+
+@pytest.mark.parametrize("daily, route", [(True, "choice"), (False, "choice"), (False, "custom-choice")])
+async def test_first_read_after_queued_choice_conflict_sees_the_restored_branch(daily, route, provider):
+    with game_session(daily) as (game, user, _):
+        owner = session_store.get(game, user)
+        request = Request({"type": "http", "headers": [(BRANCH.lower().encode(), b"original")]})
+        endpoint, schema = (
+            (make_choice, MakeChoiceRequest) if route == "choice" else (make_custom_choice, CustomChoiceRequest)
+        )
+        frames = (await endpoint(game, schema(**action(route)), request, user)).body_iterator
+        assert "event: status" in await frames.__anext__()
+        branch = rewind_on_other_worker(game, user, owner.game_loop)
+        before = snapshots(game)
+        result = "".join([frame async for frame in frames])
+        assert "event: error" in result and "event: complete" not in result
+        async with client(user) as api:
+            read = await api.get(f"/api/games/{game}")
+            active = await api.get("/api/games/active")
+            try:
+                assert read.json()["player_state"].get("save_branch") == branch
+                assert active.json()["player_state"].get("save_branch") == branch
+                assert owner.retired and not provider[0] and snapshots(game) == before
+            finally:
+                session_store.get(game, user).game_loop.shutdown()
+
+
+@pytest.mark.parametrize("route,provider", [
+    ("choice-sync", REGULAR), ("rewrite", EDIT), ("load", EDIT), ("active", EDIT), ("state", EDIT),
+], indirect=["provider"])
+@pytest.mark.parametrize("winner", ["restored", "preview"])
+async def test_cold_restore_never_replaces_a_newer_session_or_preview(request, route, provider, winner):
+    engine = request.getfixturevalue("db_engine")
+    with engine.connect() as db:
+        assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+    with game_session(True) as (game, user, _):
+        old = session_store.get(game, user).game_loop
+        point = get_game_db().create_save_point(game, user, old.player_state)
+        get_game_db().set_active_game(user, game)
+        session_store.remove(game, user)
+        installed = {}
+
+        def install_winner(conn, cursor, statement, *args):
+            if installed or "FROM game_states" not in statement:
+                return
+            installed["started"] = True
+            if winner == "preview":
+                owner = open_preview(point, user)
+            else:
+                rewind_on_other_worker(game, user, old)
+                fresh = GameLoop(language="zh")
+                fresh.load_game(get_game_db().load_saved_game(game, user), resume_workers=False)
+                owner = session_store.put(game, fresh, user_id=user)
+            installed.update(owner=owner, loop=owner.game_loop, before=snapshots(game))
+
+        event.listen(engine, "after_cursor_execute", install_winner)
+        try:
+            async with client(user) as api:
+                path = f"/api/games/{game}"
+                reads = {"load": path, "state": f"{path}/state", "active": "/api/games/active"}
+                if route in reads:
+                    response = await api.get(reads[route])
+                else:
+                    response = await api.post(f"{path}/{route}", json=action(route), headers={BRANCH: "original"})
+                current = session_store.get(game, user)
+                assert current is installed["owner"] and current.game_loop is installed["loop"]
+                assert not current.retired and not provider[0] and snapshots(game) == installed["before"]
+                if winner == "preview":
+                    assert response.status_code == 409 and current.preview is not None
+                elif route in reads:
+                    assert response.status_code == 200
+                    assert response.json()["player_state"]["save_branch"] == current.game_loop.player_state.save_branch
+                else:
+                    assert response.status_code == 409
+        finally:
+            event.remove(engine, "after_cursor_execute", install_winner)
+            current = session_store.get(game, user)
+            if current and current.game_loop is not installed.get("loop"):
+                current.game_loop._daily_postprocessor.shutdown(wait=True)
+                current.game_loop.shutdown()
+            if "loop" in installed:
+                installed["loop"].shutdown()
+
+
+@pytest.mark.parametrize("lookup", [1, 2, 3], ids=["owned-read", "branch-check", "marker-recovery"])
+async def test_recovery_loses_to_a_pending_preview_before_starting_daily_work(request, provider, caplog, lookup):
+    engine = request.getfixturevalue("db_engine")
+    with engine.connect() as db:
+        assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+    with game_session(True) as (game, user, _):
+        loop = session_store.get(game, user).game_loop
+        loop.player_state.day_history.append(pending())
+        loop.player_state.resume_view = {"phase": "generating", "story_text": ""}
+        point = get_game_db().create_save_point(game, user, loop.player_state)
+        before = snapshots(game)
+        session_store.remove(game, user)
+        seen = 0
+        preview = None
+
+        def interrupt_recovery(conn, cursor, statement, *args):
+            nonlocal seen, preview
+            if "FROM game_states" in statement:
+                seen += 1
+                if seen == lookup:
+                    preview = open_preview(point, user)
+
+        event.listen(engine, "after_cursor_execute", interrupt_recovery)
+        try:
+            with caplog.at_level("INFO", logger="src.game.game_loop"):
+                async with client(user) as api:
+                    response = await api.post(
+                        f"/api/games/{game}/rewrite", json=action("rewrite"), headers={BRANCH: "original"}
+                    )
+            assert preview is not None and preview.preview is not None
+            assert response.status_code == 409 and session_store.get(game, user) is preview
+            assert "Daily post-processing retry pending" not in caplog.text
+            assert not provider[0] and snapshots(game) == before
+        finally:
+            event.remove(engine, "after_cursor_execute", interrupt_recovery)
+            if preview:
+                preview.game_loop.shutdown()
+
+
+async def test_same_branch_read_budget_is_unchanged_for_a_warm_session(request, provider):
+    engine = request.getfixturevalue("db_engine")
+    statements = []
+
+    def observe(conn, cursor, statement, *args):
+        if "FROM game_states" in statement:
+            statements.append(statement)
+
+    with game_session(True) as (game, user, _):
+        path = f"/api/games/{game}"
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            async with client(user) as api:
+                for route in (path, "/api/games/active", f"{path}/state"):
+                    assert (await api.get(route)).status_code == 200
+                assert not statements
+                result = await api.post(
+                    f"{path}/rewrite", json=action("rewrite"), headers={BRANCH: "a" * 32}
+                )
+                assert result.status_code == 409 and not provider[0]
+                assert len(statements) == 1 and "JSON_EXTRACT" in statements.pop()
+                session_store.remove(game, user)
+                assert (await api.get(path)).status_code == 200
+                assert len(statements) == 2 and "JSON_EXTRACT" in statements[-1]
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+            owner = session_store.get(game, user)
+            if owner:
+                owner.game_loop.shutdown()
+
+
+async def test_unpublished_session_is_not_evicted_by_a_header_or_a_failed_branch_read(provider):
+    with game_session(False, current=False) as (game, user, _):
+        draft_id = game + 1000
+        loop = GameLoop(language="zh")
+        loop.load_game(get_game_db().load_saved_game(game, user), resume_workers=False)
+        cached = session_store.put(draft_id, loop, user_id=user)
+        try:
+            async with client(user) as api:
+                denied = await api.post(
+                    f"/api/games/{draft_id}/rewrite", json=action("rewrite"), headers={BRANCH: "original"}
+                )
+                assert denied.status_code == 409 and not provider[0]
+                assert not cached.retired and session_store.get(draft_id, user) is cached
+        finally:
+            session_store.remove(draft_id, user)
+            loop.shutdown()

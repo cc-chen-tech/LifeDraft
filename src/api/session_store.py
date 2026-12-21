@@ -225,6 +225,7 @@ class SessionStore:
         language: str = "zh",
         *,
         preview: Optional["SavePointPreview"] = None,
+        only_if_absent: bool = False,
     ) -> GameLoopSession:
         """Create or update a session.
 
@@ -240,6 +241,9 @@ class SessionStore:
 
         with self._lock:
             existing_session = self._sessions.get(key)
+            # A slow cold load must not rebind a newer owner or displace a preview.
+            if only_if_absent and existing_session is not None and not existing_session.is_expired:
+                return existing_session
             if (
                 existing_session is not None
                 and not existing_session.is_expired

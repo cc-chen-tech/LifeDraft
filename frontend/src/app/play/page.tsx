@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, Suspense, useCallback, useMemo, useRef } from "react";
+import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import {
   Sheet,
@@ -904,6 +905,9 @@ export default function PlayPage() {
             <Button variant="outline" onClick={() => void generateEvent({ restoreOnly: true })}>
               读取已保存的章节
             </Button>
+            <Link href="/saves" prefetch={false} className="inline-flex min-h-11 items-center px-4 text-sm underline underline-offset-4">
+              查看存档
+            </Link>
             <p className="whitespace-pre-wrap leading-8">{storyText}</p>
           </section>
         ) : dailyTransition.active && !isViewingHistory ? (

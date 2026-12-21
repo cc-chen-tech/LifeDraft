@@ -25,6 +25,7 @@ from src.api.routers.gameplay.events import _parse_last_event_id
 from src.api.routers.gameplay.sse_helpers import _get_game_state_lock, _settle_daily_choice, stream_choice
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE
+from src.api.services.session_service import discard_rewound_session
 from src.api.services.weekly_choice import WeeklyChoice, settle_weekly_choice
 from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest
 from src.game.daily_timeline import is_daily_timeline
@@ -258,6 +259,7 @@ async def make_choice_sync(
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
     except (ValueError, EventGenerationConflict) as exc:
+        await asyncio.to_thread(discard_rewound_session, session, game_loop)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -285,4 +287,5 @@ async def make_custom_choice_sync(
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
     except (ValueError, EventGenerationConflict) as exc:
+        await asyncio.to_thread(discard_rewound_session, session, game_loop)
         raise HTTPException(status_code=409, detail=str(exc)) from exc

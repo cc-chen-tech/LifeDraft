@@ -233,6 +233,16 @@ export function handleChoiceComplete(
     setSummaryText(result.weekly_summary as string);
     setPhase("summary");
   } else if (result.game_over) {
+    // Navigating to the ending unmounts this run. Verify the branch first.
+    if (handlers.syncChoiceProgress) {
+      void syncPromise.then(confirmed => {
+        if (confirmed === false || !isCurrentChoiceRun(handlers) || handlers.signal?.aborted) return;
+        handlers.generatingRef.current = false;
+        setGameOver(true);
+        setPhase("ending");
+      });
+      return true;
+    }
     setPhase("ending");
     setGameOver(true);
   } else {

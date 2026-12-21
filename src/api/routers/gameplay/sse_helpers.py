@@ -49,6 +49,7 @@ from src.api.services.generation_snapshot import (
 from src.api.services.regeneration_receipts import fail_receipt, keep_reservation, reserve_or_replay
 from src.database.state_repository import StaleGameState
 from src.api.session_store import session_store
+from src.api.services.session_service import discard_rewound_session
 from src.api.services.weekly_choice import WeeklyChoice, saved_weekly_result, settle_weekly_choice
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
@@ -1177,7 +1178,8 @@ async def stream_choice(
                     game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
                     session=session, reconnect=last_event_id is not None,
                 )
-        except (ValueError, TypeError, KeyError) as e:
+        except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
+            discard_rewound_session(session, game_loop)
             logger.warning(f"[stream_choice] Data error in run(): {e}")
             error_holder[0] = e
         except Exception as e:
@@ -1247,6 +1249,7 @@ async def stream_choice(
                 ):
                     raise EventGenerationConflict(STALE)
         except EventGenerationConflict as exc:
+            await asyncio.to_thread(discard_rewound_session, session, game_loop)
             yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
             return
     yield make_sse_event("complete", result)

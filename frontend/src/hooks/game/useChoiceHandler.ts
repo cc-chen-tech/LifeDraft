@@ -35,9 +35,15 @@ export const CHOICE_RECOVERY_TIMEOUT_MS = 180_000;
 const DAILY_CHOICE_RECOVERY_TIMEOUT_MS = 15_000;
 const COMPLETED_SESSION_TIMEOUT_MS = 10_000;
 
+function rejectedSaveRead(error: unknown): boolean {
+  const status = (error as { status?: unknown } | null)?.status;
+  return status === 401 || status === 403 || status === 404 || status === 409;
+}
+
 interface UseChoiceHandlerParams {
   gameId: number | null;
   visibleEvent?: GameEvent | null;
+  onStoryConflict?: () => void;
   runTokenRef: React.MutableRefObject<number>;
   abortRef: React.MutableRefObject<AbortController | null>;
   generatingRef: React.MutableRefObject<boolean>;
@@ -82,6 +88,7 @@ interface ChoiceRecoveryTarget {
 export function useChoiceHandler({
   gameId,
   visibleEvent,
+  onStoryConflict,
   runTokenRef,
   abortRef,
   generatingRef,
@@ -157,7 +164,10 @@ export function useChoiceHandler({
       snapshot: Awaited<ReturnType<typeof fetchGameplayStateSnapshot>>,
     ): "complete" | "failed" | "pending" => {
       if (!isLive()) return "pending";
-      if (snapshot.playerState?.save_branch !== target.saveBranch) return "failed";
+      if (snapshot.playerState?.save_branch !== target.saveBranch) {
+        onStoryConflict?.();
+        return "failed";
+      }
       const playerState = snapshot.playerState as Record<string, unknown> | null;
       const resumeView = playerState?.resume_view;
       const resume = resumeView && typeof resumeView === "object"
@@ -314,8 +324,8 @@ export function useChoiceHandler({
         }
       } catch (error) {
         if (!isLive() || isAbortError(error)) return;
-        const status = (error as { status?: unknown })?.status;
-        if (status === 404) {
+        if (rejectedSaveRead(error)) {
+          onStoryConflict?.();
           finishFailed();
           return;
         }
@@ -498,30 +508,42 @@ export function useChoiceHandler({
     };
 
     const refreshCompletedSession = async (nextTimeline?: DailyTimeline) => {
-      // The SSE acknowledgement already committed this date. A slow or
-      // stale follow-up GET must not put the next story on the previous day.
-      if (nextTimeline?.version === 2 && playerState && playerState.save_branch === saveBranch && isLive()) {
-        const advanced = { ...playerState, timeline: nextTimeline, current_event_data: null, resume_view: null };
+      // The acknowledgement moves the calendar immediately. If the read
+      // detects a rewind, undo only this run's optimistic update.
+      const advanced = nextTimeline?.version === 2 && playerState && playerState.save_branch === saveBranch
+        ? { ...playerState, timeline: nextTimeline, current_event_data: null, resume_view: null }
+        : null;
+      if (advanced && isLive()) {
         useSessionStore.setState({ playerState: advanced });
         useGameStore.setState({ playerState: advanced });
       }
+      const conflict = () => {
+        if (advanced && useSessionStore.getState().playerState === advanced) {
+          useSessionStore.setState({ playerState });
+        }
+        if (advanced && useGameStore.getState().playerState === advanced) {
+          useGameStore.setState({ playerState });
+        }
+        recoveryTargetRef.current = recoveryTarget;
+        generatingRef.current = false;
+        if (nextTimeline) setStoryText(baseStory);
+        onStoryConflict?.();
+        setProcessing(false);
+        setConnectionStatus("error");
+        setTransport("failed");
+        setPhase("error");
+        return false;
+      };
       try {
         const snapshot = await fetchGameplayStateSnapshot(gameId, controller.signal, COMPLETED_SESSION_TIMEOUT_MS);
         if (!isLive()) return false;
-        // A different tab may have restored the same day after the acknowledgement.
-        if (snapshot.playerState?.save_branch !== saveBranch) {
-          recoveryTargetRef.current = recoveryTarget;
-          setProcessing(false);
-          setConnectionStatus("error");
-          setTransport("failed");
-          setPhase("error");
-          return false;
-        }
+        if (snapshot.playerState?.save_branch !== saveBranch) return conflict();
         if (!nextTimeline || snapshot.playerState?.timeline?.day_index === nextTimeline.day_index) {
           commitSessionFields(snapshot, isLive);
         }
       } catch (error) {
         if (!isLive() || isAbortError(error)) return false;
+        if (rejectedSaveRead(error)) return conflict();
         console.warn("[choiceComplete] Read-only state refresh failed:", error);
       }
       return true;
