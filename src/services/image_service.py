@@ -6,7 +6,7 @@
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from src.services.image import ImageContentError as ImageContentError
 from src.services.image import ImageProviderServiceError as ImageProviderServiceError
 from src.services.image import ImageServiceError as ImageServiceError
 from src.services.image.character_service import CharacterImageService
+from src.services.image.ownership import StoredImage
 from src.services.image.scene_service import SceneImageService
 from src.services.image.scene_prefetch import DailyScene, PreparedScene
 from src.services.image.scene_source import (
@@ -123,6 +124,7 @@ class ImageService:
         feedback: Optional[str] = None,
         reference_image_url: Optional[str] = None,
         keep_old_active: bool = False,
+        defer_activation: bool = False,
     ) -> List[ImageModel]:
         """生成人物全身像图片"""
         return self._character_service.generate_character_image(
@@ -137,6 +139,7 @@ class ImageService:
             feedback=feedback,
             reference_image_url=reference_image_url,
             keep_old_active=keep_old_active,
+            candidate_only=defer_activation,
         )
 
     def regenerate_image(
@@ -171,7 +174,7 @@ class ImageService:
             extract_era_func=self._extract_era_from_settings,
         )
 
-    def delete_image_files(self, images: List[ImageModel]) -> None:
+    def delete_image_files(self, images: Sequence[Union[ImageModel, StoredImage]]) -> None:
         """Remove files only after their database images have been deactivated."""
         self._character_service._delete_image_files(images)
 

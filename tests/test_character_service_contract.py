@@ -722,39 +722,49 @@ class TestCharacterServiceEdgeCases:
 class TestRegenerateDeletesDeactivatedFiles:
     """P3-存储修复：重生成后，停用的旧图片文件必须被删除。"""
 
-    def test_regenerate_image_deletes_old_files(self, db_session):
-        storage = StubImageStorage()
+    def test_regenerate_image_deletes_old_files(self, db_session, tmp_path):
+        game = Game(initial_state={})
+        db_session.add(game)
+        db_session.flush()
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
         service = CharacterImageService(
             db_session,
             image_client=StubImageClient(),
             storage_service=storage,
         )
         first = service.generate_character_image(
-            game_id=1,
+            game_id=game.game_id,
             name="del_test",
             description="test",
             entity_key="del_key",
         )
-        service.regenerate_image(image_id=first[0].image_id)
+        original = storage.get_full_path(first[0].storage_path)
+        assert original.is_file()
+        [redrawn] = service.regenerate_image(image_id=first[0].image_id)
 
-        assert storage.deleted_paths == [storage.save_path]
+        assert not original.exists()
+        assert storage.get_full_path(redrawn.storage_path).is_file()
 
-    def test_regenerate_file_deletion_failure_does_not_fail_regeneration(self, db_session):
-        storage = StubImageStorage()
-        storage.delete_image = lambda *a, **k: (_ for _ in ()).throw(OSError("disk gone"))
+    def test_regenerate_file_deletion_failure_does_not_fail_regeneration(self, db_session, tmp_path, caplog):
+        game = Game(initial_state={})
+        db_session.add(game)
+        db_session.flush()
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
         service = CharacterImageService(
             db_session,
             image_client=StubImageClient(),
             storage_service=storage,
         )
         first = service.generate_character_image(
-            game_id=1,
+            game_id=game.game_id,
             name="del_fail_test",
             description="test",
             entity_key="del_fail_key",
         )
-        # 删除失败只记日志，重生成仍应成功返回新图片
+        # The old path can disappear before cleanup. Keep the replacement.
+        storage.get_full_path(first[0].storage_path).unlink()
         result = service.regenerate_image(image_id=first[0].image_id)
+        assert "Image not found for deletion" in caplog.text
         assert len(result) == 1
         assert result[0].is_active is True
 
@@ -820,6 +830,7 @@ def test_candidate_feedback_requires_readable_reference(db_session, monkeypatch,
     image.is_active = True
     db_session.add(PortraitSelection(game_id=game_id, image_id=image.image_id, is_user_selected=True))
     db_session.commit()
+
     def read(_):
         if failure == "error":
             raise OSError("storage unavailable")
