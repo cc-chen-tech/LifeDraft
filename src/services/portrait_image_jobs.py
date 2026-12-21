@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from src.database.models import (Game, GameState, Image,
                                  PortraitImageGenerationJob, PortraitCandidateSlot, PortraitSelection, SessionLocal)
 from src.services.image import ImageContentError, ImageProviderServiceError, ImageServiceError, PortraitReferenceUnavailable
+from src.services.image.ownership import StoredImage
 from src.services.image_service import ImageService, get_image_thread_pool
 from src.observability.request_context import bind_current_context
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
@@ -34,23 +35,54 @@ def _job_diagnostic_fields(job, *, next_attempt=False):
                 attempt_id=f"portrait-job-{job_id}-attempt-{attempt}")
 
 
-def _record_job_failure(db, job_id, error, *, phase="generation"):
+def _attempt_identity(job):
+    return {
+        "game_id": job.game_id, "user_id": job.user_id,
+        "created_at": job.created_at, "attempt_count": job.attempt_count,
+    }
+
+
+def _record_job_failure(db, job_id, error, *, phase="generation", attempt=None):
     # Log before touching the database: reporting must survive a second DB fault.
     error_code, error_message = _safe_failure(error)
     emit_diagnostic("portrait_job_finished", phase=phase, outcome="failed",
                     error=error, job_id=job_id, error_code=error_code, persisted=False)
     try:
         db.rollback()
-        job = db.get(PortraitImageGenerationJob, job_id)
-        if job is not None:
-            job.status, job.error_code, job.error_message = "failed", error_code, error_message
-            db.commit()
+        query = db.query(PortraitImageGenerationJob).filter_by(job_id=job_id)
+        if attempt:
+            query = query.filter_by(status="running", **attempt)
+        else:
+            query = query.filter_by(status="queued")
+        changed = query.update(
+            {"status": "failed", "error_code": error_code, "error_message": error_message},
+            synchronize_session=False,
+        )
+        db.commit()
         emit_diagnostic("portrait_job_failure_persistence", phase="persistence",
-                        outcome="succeeded", job_id=job_id, persisted=job is not None)
+                        outcome="succeeded", job_id=job_id, persisted=bool(changed))
     except Exception as persistence_error:
         emit_diagnostic("portrait_job_failure_persistence", phase="persistence", outcome="failed",
                         error=persistence_error, job_id=job_id, error_code=error_code, persisted=False)
         raise
+
+
+def _claim_portrait_job(db, job):
+    # Only one scheduler delivery may start a paid attempt. Startup recovery
+    # requeues an interrupted job explicitly.
+    claimed = db.query(PortraitImageGenerationJob).filter_by(
+        job_id=job.job_id, game_id=job.game_id, user_id=job.user_id, status="queued",
+    ).update({
+        "status": "running",
+        "attempt_count": PortraitImageGenerationJob.attempt_count + 1,
+        "error_code": None,
+        "error_message": None,
+    }, synchronize_session=False)
+    db.commit()
+    if not claimed:
+        return False
+    db.refresh(job)
+    return True
 
 
 def _current_origin_revision(db: Session, game_id: int) -> Optional[int]:
@@ -80,6 +112,11 @@ def _job_origin_revision(request: dict[str, Any]) -> Optional[int]:
 
 
 def _origin_is_current(db: Session, job: PortraitImageGenerationJob) -> bool:
+    game = db.query(Game.user_id, Game.created_at).filter_by(game_id=job.game_id).first()
+    if game is None or game.user_id != job.user_id:
+        return False
+    if game.created_at and job.created_at and game.created_at > job.created_at:
+        return False
     request = job.request_json or {}
     requested = _job_origin_revision(request)
     if "origin_revision" in request:
@@ -95,6 +132,31 @@ def _mark_superseded(db: Session, job: PortraitImageGenerationJob) -> None:
     db.commit()
     emit_diagnostic("portrait_job_finished", phase="origin_fence", outcome="superseded",
                     **fields, error_code="story_origin_superseded", persisted=True)
+
+
+def _source_portrait(db, game_id, request):
+    image = db.get(Image, int(request["source_image_id"]), populate_existing=True)
+    if (image is None or image.game_id != game_id or not image.is_active
+            or image.image_type != "character" or image.entity_key != "player_main"):
+        return None
+    expected = request.get("source_fingerprint")
+    if expected is not None and expected != StoredImage.capture(image).fingerprint():
+        return None
+    return image
+
+
+def _reject_changed_portrait(db, job):
+    job.status, job.error_code = "failed", "portrait_source_superseded"
+    job.error_message = "原人物形象已更新，请从当前形象重新开始"
+    db.commit()
+    emit_diagnostic("portrait_job_finished", phase="origin_fence", outcome="superseded",
+                    error_code="portrait_source_superseded", persisted=True)
+
+
+def _active_portraits(db, game_id):
+    return db.query(Image).filter_by(
+        game_id=game_id, image_type="character", entity_key="player_main", is_active=True
+    ).all()
 
 
 class PortraitImageJobService:
@@ -120,6 +182,10 @@ class PortraitImageJobService:
             # An absent slot is deliberately legacy single-image behavior.
             source_id = request_json.get("source_image_id")
             if source_id is not None:
+                source = _source_portrait(self.db, game_id, request_json)
+                if source is None:
+                    raise ValueError("原人物形象已更新，请从当前形象重新开始")
+                request_json["source_fingerprint"] = StoredImage.capture(source).fingerprint()
                 slot = self.db.query(PortraitCandidateSlot).filter_by(
                     image_id=source_id, status="ready").first()
                 if slot is not None:
@@ -141,9 +207,12 @@ class PortraitImageJobService:
                 .order_by(PortraitImageGenerationJob.created_at.desc())
                 .all()
             )
-            existing = next((item for item in existing_jobs
+            existing = next((
+                item for item in existing_jobs
                 if (item.request_json or {}).get("operation", "generate") == request_json.get("operation", "generate")
-                and (item.request_json or {}).get("source_image_id") == source_id), None)
+                and (item.request_json or {}).get("source_image_id") == source_id
+                and (item.request_json or {}).get("source_fingerprint") == request_json.get("source_fingerprint")
+            ), None)
             if existing:
                 if _origin_is_current(self.db, existing):
                     emit_diagnostic("portrait_job_queued", phase="enqueue", outcome="reused",
@@ -218,10 +287,11 @@ def run_portrait_image_job(
     db = session_factory()
     contexts = ExitStack()
     delegated = False
+    attempt = None
     diagnostic_phase = "persistence"
     try:
         job = db.get(PortraitImageGenerationJob, job_id)
-        if job is None or job.status not in ACTIVE_JOB_STATUSES:
+        if job is None or job.status != "queued":
             return
         contexts.enter_context(diagnostic_context(**_job_diagnostic_fields(job, next_attempt=True)))
 
@@ -237,18 +307,29 @@ def run_portrait_image_job(
             _mark_superseded(db, job)
             return
 
-        job.status = "running"
-        job.attempt_count += 1
-        job.error_code = None
-        job.error_message = None
-        db.commit()
+        if not _claim_portrait_job(db, job):
+            return
         emit_diagnostic("portrait_job_started", phase="generation", outcome="running",
                         attempt=job.attempt_count)
 
-        request = job.request_json
+        request = dict(job.request_json)
+        game_id = int(job.game_id)
+        attempt = _attempt_identity(job)
+        operation = request.get("operation", "generate")
+        if operation != "generate":
+            source = _source_portrait(db, game_id, request)
+            # A legacy queued redraw has no fingerprint. Its source still
+            # cannot have been created after the job was enqueued.
+            if source is None or (
+                not request.get("source_fingerprint")
+                and source.created_at and job.created_at and source.created_at > job.created_at
+            ):
+                _reject_changed_portrait(db, job)
+                return
+            request["source_fingerprint"] = StoredImage.capture(source).fingerprint()
+        previous = {StoredImage.capture(row) for row in _active_portraits(db, game_id)}
         diagnostic_phase = "generation"
         image_service = image_service_factory(db)
-        operation = request.get("operation", "generate")
         if operation == "regenerate":
             images = image_service.regenerate_image(
                 image_id=int(request["source_image_id"]),
@@ -264,7 +345,8 @@ def run_portrait_image_job(
             )
         elif operation == "generate":
             images = image_service.generate_character_image(
-                game_id=int(request["game_id"]),
+                game_id=game_id,
+                defer_activation=True,
                 name=str(request["entity_name"]),
                 description=str(request["description"]),
                 era=str(request.get("era") or "现代"),
@@ -280,54 +362,65 @@ def run_portrait_image_job(
 
         diagnostic_phase = "persistence"
 
-        # Serialize the final fence and slot swap with batch writes. Refresh
-        # objects after provider execution, which may have taken minutes.
+        # expire_all() can attach a different row to the provider's object if
+        # an image id has been reused. Carry its file identity across the lock.
+        asset = StoredImage.capture(images[0])
         from src.services.portrait_candidate_jobs import _lock_game
-        _lock_game(db, int(job.game_id))
+        _lock_game(db, game_id)
         db.expire_all()
         db.refresh(job)
+        if attempt != _attempt_identity(job):
+            db.rollback()
+            return
+        candidate = asset.reload(db)
+        if (candidate is None or asset.game_id != game_id
+                or asset.image_type != "character" or asset.entity_key != "player_main"):
+            if job.status == "running":
+                _reject_changed_portrait(db, job)
+            return
         if job.status != "running" or not _origin_is_current(db, job):
-            db.query(Image).filter(Image.image_id == int(images[0].image_id)).update(
-                {"is_active": False}
-            )
+            candidate.is_active = False
             if job.status == "running":
                 _mark_superseded(db, job)
             else:
                 db.commit()
                 emit_diagnostic("portrait_job_finished", phase="origin_fence", outcome="superseded",
                                 reason="job_no_longer_running", persisted=True)
-            if operation != "generate":
-                image_service.delete_image_files(images)
+            image_service.delete_image_files([asset])
             return
 
         old_images: list[Image] = []
-        if operation != "generate":
-            candidate = db.get(Image, int(images[0].image_id))
-            if (
-                candidate is None
-                or int(candidate.game_id) != int(job.game_id)
-                or candidate.entity_key != "player_main"
-            ):
-                raise ImageServiceError("regeneration candidate is missing or invalid")
+        if operation == "generate" or "source_batch_id" not in request:
+            active = _active_portraits(db, game_id)
+            if previous != {StoredImage.capture(row) for row in active if row.image_id != asset.image_id}:
+                _reject_changed_portrait(db, job)
+                image_service.delete_image_files([asset])
+                return
+        if operation == "generate":
+            for old_image in active:
+                old_image.is_active = False
+        else:
+            source = _source_portrait(db, game_id, request)
+            if source is None:
+                _reject_changed_portrait(db, job)
+                image_service.delete_image_files([asset])
+                return
             source_slot = None
             if "source_batch_id" in request:
                 from src.services.portrait_selection import is_selectable_candidate
-                source_slot = db.get(PortraitCandidateSlot,
-                    (request["source_batch_id"], request["source_slot_index"]))
+                source_slot = db.get(
+                    PortraitCandidateSlot, (request["source_batch_id"], request["source_slot_index"])
+                )
                 source_id = int(request["source_image_id"])
                 if (source_slot is None or source_slot.status != "ready"
                         or source_slot.image_id != source_id
                         or not is_selectable_candidate(db, int(job.game_id), source_id)):
                     candidate.is_active = False
-                    job.status, job.error_code = "failed", "portrait_source_superseded"
-                    job.error_message = "原人物形象已更新，请从当前形象重新开始"
-                    db.commit()
-                    emit_diagnostic("portrait_job_finished", phase="origin_fence", outcome="superseded",
-                                    error_code="portrait_source_superseded", persisted=True)
-                    image_service.delete_image_files(images)
+                    _reject_changed_portrait(db, job)
+                    image_service.delete_image_files([asset])
                     return
                 source_slot.image_id = candidate.image_id
-                db.get(Image, source_id).is_active = False
+                source.is_active = False
                 # Compare-and-swap preserves a selection made during generation.
                 db.query(PortraitSelection).filter_by(
                     game_id=job.game_id, image_id=source_id).update(
@@ -339,6 +432,7 @@ def run_portrait_image_job(
                     db.query(Image)
                     .filter(
                         Image.game_id == job.game_id,
+                        Image.image_type == "character",
                         Image.entity_key == "player_main",
                         Image.is_active.is_(True),
                         Image.image_id != candidate.image_id,
@@ -353,21 +447,21 @@ def run_portrait_image_job(
                 db.query(PortraitSelection).filter_by(
                     game_id=job.game_id, image_id=int(request["source_image_id"])).update(
                         {"image_id": candidate.image_id}, synchronize_session=False)
-            candidate.is_active = True
-
-        completed_image_id = int(images[0].image_id)
+        candidate.is_active = True
+        retired = [StoredImage.capture(image) for image in old_images]
+        completed_image_id = asset.image_id
         job.image_id = completed_image_id
         job.status = "succeeded"
         db.commit()
-        if old_images:
-            image_service.delete_image_files(old_images)
+        if retired:
+            image_service.delete_image_files(retired)
         logger.info("portrait image job completed job_id=%s status=succeeded", job_id)
         emit_diagnostic("portrait_job_finished", phase="persistence", outcome="succeeded",
                         asset_id=completed_image_id, persisted=True)
     except Exception as error:
         if delegated:
             raise
-        _record_job_failure(db, job_id, error, phase=diagnostic_phase)
+        _record_job_failure(db, job_id, error, phase=diagnostic_phase, attempt=attempt)
     finally:
         try:
             db.close()
@@ -401,6 +495,7 @@ def schedule_portrait_image_job(job_id: int) -> None:
 
     try:
         future = get_image_thread_pool().submit(bind_current_context(_run))
+
         def observe(completed):
             try:
                 completed.result()

@@ -16,9 +16,12 @@ from src.database.models import (Game, GameState, Image, PortraitCandidateBatch,
                                  PortraitCandidateSlot, PortraitImageGenerationJob,
                                  PortraitSelection, SessionLocal)
 from src.observability.request_context import bind_current_context, current_request_context
+from src.services.image.ownership import StoredImage
 from src.services.image_service import ImageService
-from src.services.portrait_image_jobs import (_origin_is_current, _safe_failure,
-                                             _job_diagnostic_fields, _record_job_failure)
+from src.services.portrait_image_jobs import (
+    _attempt_identity, _claim_portrait_job, _job_diagnostic_fields,
+    _origin_is_current, _record_job_failure, _safe_failure,
+)
 from src.services.portrait_selection import selected_portrait, set_default_portrait
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 
@@ -41,8 +44,8 @@ def _owned_game(db, game_id, user_id):
 def _lock_game(db, game_id):
     # A real database write serializes enqueue/retry across processes, including
     # SQLite (where SELECT FOR UPDATE does not acquire a row lock).
-    db.query(Game).filter_by(game_id=game_id).update(
-        {Game.game_id: Game.game_id}, synchronize_session=False)
+    return db.query(Game).filter_by(game_id=game_id).update(
+        {Game.game_id: Game.game_id}, synchronize_session=False) == 1
 
 
 def _snapshot(db, game):
@@ -114,13 +117,16 @@ def enqueue_candidate_batch(db: Session, user_id: int, game_id: int, mode: str):
             db.commit()
             return db.get(PortraitImageGenerationJob, previous.job_id)
     key = f"initial:{game_id}:{revision}" if mode == "initial" else f"fresh:{game_id}"
-    job = PortraitImageGenerationJob(game_id=game_id, user_id=user_id,
-        entity_key="player_main", request_json=snapshot, status="queued")
+    job = PortraitImageGenerationJob(
+        game_id=game_id, user_id=user_id, entity_key="player_main", request_json=snapshot, status="queued"
+    )
     try:
         db.add(job)
         db.flush()
-        batch = PortraitCandidateBatch(game_id=game_id, user_id=user_id, job_id=job.job_id,
-            mode=mode, origin_revision=revision, active_key=key)
+        batch = PortraitCandidateBatch(
+            game_id=game_id, user_id=user_id, job_id=job.job_id,
+            mode=mode, origin_revision=revision, active_key=key,
+        )
         db.add(batch)
         db.flush()
         db.add_all([PortraitCandidateSlot(batch_id=batch.batch_id, slot_index=i) for i in range(3)])
@@ -189,21 +195,26 @@ def _batch_state(db, batch):
         completed_count=sum(slot.status == "ready" for slot in slots),
         selected_image_id=selected.image_id if selected else None,
         error_code=job.error_code, error_message=job.error_message,
-        slots=[PortraitCandidateSlotResponse(slot_index=s.slot_index, status=s.status,
-            image_id=s.image_id, error_code=s.error_code) for s in slots],
+        slots=[PortraitCandidateSlotResponse(
+            slot_index=s.slot_index, status=s.status, image_id=s.image_id, error_code=s.error_code
+        ) for s in slots],
     )
 
 
 def _saved_image(db, batch, slot):
     # Constrain by game/type/entity before scanning JSON for SQLite portability.
-    images = db.query(Image).filter_by(game_id=batch.game_id, image_type="character",
-                                      entity_key="player_main").order_by(Image.image_id).all()
+    images = db.query(Image).filter_by(
+        game_id=batch.game_id, image_type="character", entity_key="player_main"
+    ).order_by(Image.image_id).all()
     return next((image for image in images if (image.metadata_json or {}).get("batch_id") == batch.batch_id
                  and (image.metadata_json or {}).get("slot_index") == slot.slot_index), None)
 
 
 def _discard_stale_candidate_images(db, batch, image_service_factory):
     """Remove unreferenced files after all slots of a superseded batch stop."""
+    if not _lock_game(db, batch.game_id):
+        return
+    db.refresh(batch)
     referenced = {slot.image_id for slot in db.query(PortraitCandidateSlot).filter_by(
         batch_id=batch.batch_id) if slot.image_id is not None}
     job = db.get(PortraitImageGenerationJob, batch.job_id)
@@ -215,16 +226,17 @@ def _discard_stale_candidate_images(db, batch, image_service_factory):
     images = db.query(Image).filter_by(
         game_id=batch.game_id, image_type="character", entity_key="player_main",
         is_active=False,
-    ).all()
+    ).populate_existing().all()
     stale = [image for image in images
              if image.image_id not in referenced
              and (image.metadata_json or {}).get("batch_id") == batch.batch_id]
     if not stale:
         return
+    retired = [StoredImage.capture(image) for image in stale]
     for image in stale:
         db.delete(image)
     db.commit()
-    image_service_factory(db).delete_image_files(stale)
+    image_service_factory(db).delete_image_files(retired)
 
 
 def _run_candidate_slot(job_id, index, *, session_factory, image_service_factory):
@@ -247,6 +259,7 @@ def _process_candidate_slot(job_id, index, *, session_factory, image_service_fac
         contexts.enter_context(diagnostic_context(**fields))
         batch = db.query(PortraitCandidateBatch).filter_by(job_id=job_id).one()
         request = deepcopy(job.request_json)
+        attempt = _attempt_identity(job)
         db.expire_all()
         if job.status != "running":
             return
@@ -274,17 +287,18 @@ def _process_candidate_slot(job_id, index, *, session_factory, image_service_fac
                     batch_id=batch.batch_id,
                     slot_index=index,
                 )
-            image_id = image.image_id
+            asset = StoredImage.capture(image)
+            image_id = asset.image_id
             diagnostic_phase = "persistence"
             _lock_game(db, job.game_id)
             db.refresh(job)
-            if job.status != "running":
+            if job.status != "running" or _attempt_identity(job) != attempt:
                 db.rollback()
                 return
             if not _origin_is_current(db, job):
                 _supersede(db, job, batch)
                 return
-            image = db.get(Image, image_id)
+            image = asset.reload(db)
             if (
                 image is None
                 or image.game_id != batch.game_id
@@ -308,7 +322,7 @@ def _process_candidate_slot(job_id, index, *, session_factory, image_service_fac
                             error_code=_safe_failure(error)[0], persisted=False)
             db.rollback()
             db.refresh(job)
-            if job.status != "running":
+            if job.status != "running" or _attempt_identity(job) != attempt:
                 return
             slot = db.get(PortraitCandidateSlot, (batch.batch_id, index))
             slot.status, slot.error_code = "failed", _safe_failure(error)[0]
@@ -332,6 +346,7 @@ def run_candidate_batch(
 ):
     db = session_factory()
     contexts = ExitStack()
+    attempt = None
     diagnostic_phase = "persistence"
     try:
         job = db.get(PortraitImageGenerationJob, job_id)
@@ -341,25 +356,9 @@ def run_candidate_batch(
         if current_request_context() is not None:
             fields["request_id"] = current_request_context().request_id
         contexts.enter_context(diagnostic_context(**fields))
-        # Atomic claim prevents duplicate scheduler deliveries from generating
-        # the same paid slots. Startup recovery resets interrupted running jobs.
-        claimed = (
-            db.query(PortraitImageGenerationJob)
-            .filter_by(job_id=job_id, status="queued")
-            .update(
-                {
-                    "status": "running",
-                    "attempt_count": PortraitImageGenerationJob.attempt_count + 1,
-                    "error_code": None,
-                    "error_message": None,
-                },
-                synchronize_session=False,
-            )
-        )
-        db.commit()
-        if not claimed:
+        if not _claim_portrait_job(db, job):
             return
-        db.refresh(job)
+        attempt = _attempt_identity(job)
         batch = db.query(PortraitCandidateBatch).filter_by(job_id=job_id).one()
         emit_diagnostic("portrait_job_started", phase="generation", outcome="running",
                         batch_id=batch.batch_id, attempt=job.attempt_count)
@@ -388,6 +387,8 @@ def run_candidate_batch(
         job = db.get(PortraitImageGenerationJob, job_id)
         _lock_game(db, job.game_id)
         db.refresh(job)
+        if _attempt_identity(job) != attempt:
+            return
         batch = db.query(PortraitCandidateBatch).filter_by(job_id=job_id).one()
         if job.status != "running":
             stale = job.error_code == "story_origin_superseded"
@@ -414,7 +415,7 @@ def run_candidate_batch(
         emit_diagnostic("portrait_job_finished", phase="persistence", outcome=outcome,
                         batch_id=batch_id, count=completed, persisted=True)
     except Exception as error:
-        _record_job_failure(db, job_id, error, phase=diagnostic_phase)
+        _record_job_failure(db, job_id, error, phase=diagnostic_phase, attempt=attempt)
     finally:
         try:
             db.close()

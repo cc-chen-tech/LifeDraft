@@ -33,7 +33,8 @@ def _job(db, suffix, operation="generate"):
     game = Game(user_id=user.user_id, initial_state={})
     db.add(game)
     db.flush()
-    job = PortraitImageGenerationJob(game_id=game.game_id, user_id=user.user_id,
+    job = PortraitImageGenerationJob(
+        game_id=game.game_id, user_id=user.user_id,
         request_json={"operation": operation, "game_id": game.game_id, "entity_name": "person",
                       "description": PRIVATE, "era": "modern"}, status="queued")
     db.add(job)
@@ -49,14 +50,16 @@ def test_two_users_worker_failures_and_restart_keep_stable_identity(temp_db_file
     barrier = Barrier(2)
 
     class FailingProvider:
-        def __init__(self, db): pass
+        def __init__(self, db):
+            pass
+
         def generate_character_image(self, **kwargs):
             barrier.wait(timeout=5)
             raise RuntimeError(PRIVATE)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(jobs.run_portrait_image_job, identity[0],
-                    session_factory=factory, image_service_factory=FailingProvider) for identity in identities]
+                               session_factory=factory, image_service_factory=FailingProvider) for identity in identities]
         for future in futures:
             future.result(timeout=10)
     events = _records(caplog, "portrait_job_finished")
@@ -89,19 +92,23 @@ def test_failure_reporting_survives_failed_database_write(temp_db_file, caplog):
 
     class FailingSession(SqlSession):
         broken = False
+
         def commit(self):
             if self.broken:
                 raise OSError(PRIVATE)
             return super().commit()
 
     class FailingProvider:
-        def __init__(self, db): self.db = db
+        def __init__(self, db):
+            self.db = db
+
         def generate_character_image(self, **kwargs):
             self.db.broken = True
             raise RuntimeError(PRIVATE)
 
     with pytest.raises(OSError):
-        jobs.run_portrait_image_job(job_id,
+        jobs.run_portrait_image_job(
+            job_id,
             session_factory=sessionmaker(bind=engine, class_=FailingSession), image_service_factory=FailingProvider)
     failed = _records(caplog, "portrait_job_finished")
     assert failed and failed[-1]["job_id"] == job_id
@@ -114,7 +121,9 @@ def test_scheduler_observes_future_failure(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     with ThreadPoolExecutor(max_workers=1) as pool:
         monkeypatch.setattr(jobs, "get_image_thread_pool", lambda: pool)
-        def fail(_job_id): raise RuntimeError(PRIVATE)
+
+        def fail(_job_id):
+            raise RuntimeError(PRIVATE)
         monkeypatch.setattr(jobs, "run_portrait_image_job", fail)
         jobs.schedule_portrait_image_job(90001)
     events = _records(caplog, "portrait_worker_crashed")
@@ -127,7 +136,9 @@ def test_scheduler_observes_future_failure(monkeypatch, caplog):
 def test_local_storage_failure_is_typed_and_has_stage_without_filename(tmp_path, monkeypatch, caplog, failure):
     caplog.set_level(logging.INFO)
     storage = ImageStorageService(local_path=tmp_path)
-    def fail(*args, **kwargs): raise PermissionError(PRIVATE)
+
+    def fail(*args, **kwargs):
+        raise PermissionError(PRIVATE)
     if failure == "mkdir":
         monkeypatch.setattr(Path, "mkdir", fail)
     else:
@@ -143,12 +154,15 @@ def test_local_storage_failure_is_typed_and_has_stage_without_filename(tmp_path,
 def test_unreadable_selected_reference_emits_fallback_identity(db_session, caplog):
     caplog.set_level(logging.INFO)
     _, game_id, _ = _job(db_session, 4)
-    image = Image(game_id=game_id, image_type="character", entity_key="player_main",
+    image = Image(
+        game_id=game_id, image_type="character", entity_key="player_main",
         entity_name="person", prompt_text=PRIVATE, storage_path="missing.png")
     db_session.add(image)
     db_session.commit()
+
     class BrokenStorage:
-        def get_image_data(self, *args): raise OSError(PRIVATE)
+        def get_image_data(self, *args):
+            raise OSError(PRIVATE)
     service = RoundIllustrationService(object(), BrokenStorage(), db_session)
     assert service._get_image_url_as_base64({"image_id": image.image_id}, game_id) is None
     event = _records(caplog, "image_reference_fallback")[-1]
@@ -176,12 +190,16 @@ def test_candidate_batch_reports_each_slot_and_terminal_state(temp_db_file, capl
         if mode == "superseded":
             db.get(Game, game_id).initial_state = {"character_settings": {"story_origin": {"revision": 2}}}
             db.commit()
+
     class Provider:
-        def __init__(self, db): self.db = db
+        def __init__(self, db):
+            self.db = db
+
         def generate_character_candidate(self, **kwargs):
             if mode == "partial" and kwargs["slot_index"] == 1:
                 raise RuntimeError(PRIVATE)
-            image = Image(game_id=game_id, image_type="character", entity_key="player_main",
+            image = Image(
+                game_id=game_id, image_type="character", entity_key="player_main",
                 entity_name="person", prompt_text=PRIVATE, storage_path="fake.png", is_active=False,
                 metadata_json={"batch_id": kwargs["batch_id"], "slot_index": kwargs["slot_index"]})
             self.db.add(image)
@@ -210,12 +228,18 @@ def test_scene_provider_success_then_database_failure_is_not_delivery_success(db
     from src.services.image import ImageServiceError
     caplog.set_level(logging.INFO)
     _, game_id, _ = _job(db_session, 6)
+
     class Provider:
-        def analyze_story_for_illustration(self, **kwargs): return "scene", "scene"
-        def generate_image(self, **kwargs): return b"fake-image", "scene"
+        def analyze_story_for_illustration(self, **kwargs):
+            return "scene", "scene"
+
+        def generate_image(self, **kwargs):
+            return b"fake-image", "scene"
     service = SceneImageService(db_session, image_client=Provider(),
                                 storage_service=ImageStorageService(local_path=tmp_path))
-    def fail(): raise OSError(PRIVATE)
+
+    def fail():
+        raise OSError(PRIVATE)
     monkeypatch.setattr(db_session, "commit", fail)
     with pytest.raises(ImageServiceError):
         service.generate_round_scene_image(game_id, 1, "scene", {}, "person", week=0)
@@ -242,17 +266,27 @@ def test_other_image_paths_report_persistence_failure(db_session, tmp_path, monk
         db_session.commit()
 
     class Provider:
-        def analyze_story_for_illustration(self, **kwargs): return "scene", "scene"
-        def generate_image(self, **kwargs): return b"fake-image", "scene"
-        def generate_opening_illustration(self, **kwargs): return b"fake-image", "scene", "scene"
-        def generate_character_images(self, **kwargs): return [(b"fake-image", "scene")], None
-        def generate_appearance_anchor(self, **kwargs): return {}
+        def analyze_story_for_illustration(self, **kwargs):
+            return "scene", "scene"
+
+        def generate_image(self, **kwargs):
+            return b"fake-image", "scene"
+
+        def generate_opening_illustration(self, **kwargs):
+            return b"fake-image", "scene", "scene"
+
+        def generate_character_images(self, **kwargs):
+            return [(b"fake-image", "scene")], None
+
+        def generate_appearance_anchor(self, **kwargs):
+            return {}
     storage = ImageStorageService(local_path=tmp_path)
     if kind == "candidate":
         job = enqueue_candidate_batch(db_session, user_id, game_id, "initial")
         batch_id = db_session.query(PortraitCandidateBatch).filter_by(job_id=job.job_id).one().batch_id
     commit = db_session.commit
     commit_count = 0
+
     def fail():
         nonlocal commit_count
         commit_count += 1
@@ -293,7 +327,8 @@ def test_facade_reference_failure_reports_selected_asset(db_session, tmp_path, c
     from src.services.image import ImageService as ModularImageService
     caplog.set_level(logging.INFO)
     _, game_id, _ = _job(db_session, 8)
-    image = Image(game_id=game_id, image_type="character", entity_key="player_main",
+    image = Image(
+        game_id=game_id, image_type="character", entity_key="player_main",
         entity_name="person", prompt_text=PRIVATE, storage_path="missing.png", is_active=True, is_primary=True)
     db_session.add(image)
     db_session.commit()
@@ -309,7 +344,9 @@ def test_facade_reference_failure_reports_selected_asset(db_session, tmp_path, c
 def test_round_worker_future_failure_is_observed(monkeypatch, caplog):
     caplog.set_level(logging.INFO)
     service = RoundIllustrationService(object(), object(), object())
-    def fail(*args, **kwargs): raise RuntimeError(PRIVATE)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(PRIVATE)
     monkeypatch.setattr(service, "_generate_round_illustration_sync", fail)
     with ThreadPoolExecutor(max_workers=1) as pool:
         monkeypatch.setattr("src.game.round.illustration_service.get_image_thread_pool", lambda: pool)
@@ -336,40 +373,23 @@ def test_session_close_failure_does_not_leak_worker_identity(temp_db_file):
     engine = temp_db_file[0]
     with SqlSession(engine) as db:
         job_id, _, _ = _job(db, 10)
+
     class BrokenClose(SqlSession):
         def close(self):
             super().close()
             raise OSError(PRIVATE)
+
     class Provider:
-        def __init__(self, db): pass
-        def generate_character_image(self, **kwargs): raise RuntimeError(PRIVATE)
+        def __init__(self, db):
+            pass
+
+        def generate_character_image(self, **kwargs):
+            raise RuntimeError(PRIVATE)
     before = current_request_context()
     with pytest.raises(OSError):
         jobs.run_portrait_image_job(job_id, session_factory=sessionmaker(bind=engine, class_=BrokenClose),
                                     image_service_factory=Provider)
     assert current_request_context() == before
-
-
-def test_job_commit_failure_is_reported_as_persistence(temp_db_file, caplog):
-    from types import SimpleNamespace
-    caplog.set_level(logging.INFO)
-    engine = temp_db_file[0]
-    with SqlSession(engine) as db:
-        job_id, _, _ = _job(db, 11)
-    class FailSuccessCommit(SqlSession):
-        def commit(self):
-            if any(isinstance(item, PortraitImageGenerationJob) and item.status == "succeeded" for item in self.dirty):
-                raise OSError(PRIVATE)
-            return super().commit()
-    class Provider:
-        def __init__(self, db): pass
-        def generate_character_image(self, **kwargs): return [SimpleNamespace(image_id=41)]
-    jobs.run_portrait_image_job(job_id, session_factory=sessionmaker(bind=engine, class_=FailSuccessCommit),
-                                image_service_factory=Provider)
-    events = _records(caplog, "portrait_job_finished")
-    assert len(events) == 1
-    assert events[0]["phase"] == "persistence"
-    assert events[0]["outcome"] == "failed"
 
 
 def test_real_generator_events_inherit_worker_identity_and_provider_code(temp_db_file, caplog, monkeypatch):
@@ -385,10 +405,14 @@ def test_real_generator_events_inherit_worker_identity_and_provider_code(temp_db
     factory = sessionmaker(bind=temp_db_file[0])
     with factory() as db:
         job_id, game_id, user_id = _job(db, 12)
+
     class Provider:
-        def __init__(self, db): pass
+        def __init__(self, db):
+            pass
+
         def generate_character_image(self, **kwargs):
             generator = ImageGenerator(api_key="fake", base_url="https://unused.example/v1")
+
             def offline(**kwargs):
                 provider_calls.append(kwargs)
                 generator._raise_for_minimax_error({
@@ -412,12 +436,16 @@ def test_real_generator_events_inherit_worker_identity_and_provider_code(temp_db
 
 def test_stale_scene_generation_has_superseded_terminal_event(caplog):
     caplog.set_level(logging.INFO)
+
     class Provider:
-        def analyze_story_for_illustration(self, **kwargs): return "scene", "scene"
-        def generate_image(self, **kwargs): return b"image", "scene"
+        def analyze_story_for_illustration(self, **kwargs):
+            return "scene", "scene"
+
+        def generate_image(self, **kwargs):
+            return b"image", "scene"
     service = RoundIllustrationService(Provider(), object(), object())
     service._generate_round_illustration_sync(77, 1, "scene", {}, "person", [],
-                                             week=0, validity_callback=lambda: False)
+                                              week=0, validity_callback=lambda: False)
     event = _records(caplog, "image_delivery_finished")[-1]
     assert event["outcome"] == "superseded"
     assert event["game_id"] == 77

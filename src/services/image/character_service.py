@@ -3,7 +3,7 @@
 import base64
 from copy import deepcopy
 import logging
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,7 @@ from src.database.models import PortraitCandidateBatch, PortraitCandidateSlot
 from src.services.image import (ImageContentError, PortraitReferenceUnavailable,
                                 ImageProviderServiceError,
                                 ImageServiceError)
+from src.services.image.ownership import StoredImage
 from src.services.image_storage import ImageStorageService
 from src.observability.diagnostics import emit_diagnostic
 
@@ -105,8 +106,7 @@ class CharacterImageService:
                 },
             )
             diagnostic_phase = "persistence"
-            self.db.commit()
-            self.db.refresh(image)
+            self._commit_images([image])
             emit_diagnostic("image_delivery_finished", phase="persistence", outcome="succeeded",
                             game_id=game_id, asset_id=image.image_id, batch_id=batch_id,
                             slot_index=slot_index, persisted=True)
@@ -128,22 +128,27 @@ class CharacterImageService:
                 raise
             raise ImageServiceError(f"生成人物形象失败: {e}") from e
 
-    def _delete_image_files(self, images: List[ImageModel]) -> None:
+    def _commit_images(self, images: List[ImageModel]) -> None:
+        self.db.flush()
+        expected = [StoredImage.capture(image) for image in images]
+        self.db.commit()
+        if any(asset.reload(self.db) is None for asset in expected):
+            raise ImageServiceError("图片已变更，请刷新后重试")
+
+    def _delete_image_files(self, images: Sequence[Union[ImageModel, StoredImage]]) -> None:
         """P3-存储修复：删除已停用图片的磁盘/OSS 文件。
 
         单文件删除失败只记日志，绝不影响重生成主流程。
         """
         for img in images:
             try:
-                self.storage_service.delete_image(
-                    str(img.storage_path),
-                    str(img.storage_type or "local"),
-                )
-                logger.info(f"Deleted deactivated image file: {img.storage_path}")
+                asset = img if isinstance(img, StoredImage) else StoredImage.capture(img)
+                if not asset.can_remove_file(self.db):
+                    continue
+                self.storage_service.delete_image(asset.storage_path, asset.storage_type)
+                logger.info("Deleted deactivated image file id=%s", asset.image_id)
             except Exception as exc:
-                logger.warning(
-                    f"Failed to delete deactivated image file {img.storage_path}: {exc}"
-                )
+                logger.warning("Could not delete deactivated image file: %s", type(exc).__name__)
 
     def generate_character_image(
         self,
@@ -269,15 +274,11 @@ class CharacterImageService:
                     primary_image_model = image_model
 
             diagnostic_phase = "persistence"
-            self.db.commit()
-
-            if primary_image_model:
+            if primary_image_model and len(image_models) > 1:
+                self.db.flush()
                 for model in image_models[1:]:
                     model.primary_image_id = primary_image_model.image_id
-                self.db.commit()
-
-            for model in image_models:
-                self.db.refresh(model)
+            self._commit_images(image_models)
 
             logger.info(f"Character images saved: {len(image_models)} images for {name}")
             emit_diagnostic("image_delivery_finished", phase="persistence", outcome="succeeded",
@@ -299,6 +300,41 @@ class CharacterImageService:
                             error=e, game_id=game_id, persisted=False)
             self.db.rollback()
             raise ImageServiceError(f"生成人物形象失败: {e}")
+
+    def _active_group(self, image: ImageModel) -> List[ImageModel]:
+        query = self.db.query(ImageModel).filter_by(
+            game_id=image.game_id, image_type=image.image_type, is_active=True,
+        )
+        if image.entity_key:
+            query = query.filter_by(entity_key=image.entity_key)
+        else:
+            query = query.filter_by(entity_name=image.entity_name)
+        return query.populate_existing().all()
+
+    def _publish_redraw(self, source: StoredImage, prior: set[StoredImage],
+                        generated: List[ImageModel]) -> None:
+        """Publish a synchronous redraw only over the images it started from."""
+        from src.services.portrait_candidate_jobs import _lock_game
+
+        replacements = [StoredImage.capture(image) for image in generated]
+        locked = _lock_game(self.db, source.game_id)
+        current = source.reload(self.db)
+        previous = self._active_group(current) if current is not None else []
+        if (
+            not locked or current is None or not current.is_active
+            or prior != {StoredImage.capture(row) for row in previous}
+            or any(ref.game_id != source.game_id or ref.reload(self.db) is None
+                   for ref in replacements)
+        ):
+            self.db.rollback()
+            self._delete_image_files(replacements)
+            raise ImageServiceError("原图片已变更，请刷新后重试")
+        for row in previous:
+            row.is_active = False
+        for row in generated:
+            row.is_active = True
+        self.db.commit()
+        self._delete_image_files(list(prior))
 
     def regenerate_image(
         self,
@@ -329,6 +365,10 @@ class CharacterImageService:
         if not original:
             raise ImageServiceError(f"图片不存在: {image_id}")
 
+        source = StoredImage.capture(original)
+        prior = set() if defer_activation else {
+            StoredImage.capture(row) for row in self._active_group(original)
+        }
         metadata: Dict[str, Any] = original.metadata_json or {}  # type: ignore[assignment]
         char_settings = metadata.get("characterSettings", {})
 
@@ -377,52 +417,11 @@ class CharacterImageService:
                 feedback=feedback,
                 reference_image_url=reference_url,
                 keep_old_active=True,
-                candidate_only=defer_activation,
+                candidate_only=True,
             )
 
-            if defer_activation:
-                return new_images
-
-            # ★ 新图片生成成功后，停用旧图片
-            new_image_ids = [img.image_id for img in new_images]
-            if original.entity_key:
-                old_images = (
-                    self.db.query(ImageModel)
-                    .filter(
-                        ImageModel.game_id == original.game_id,
-                        ImageModel.entity_key == original.entity_key,
-                        ImageModel.image_id.notin_(new_image_ids),
-                    )
-                    .all()
-                )
-                self.db.query(ImageModel).filter(
-                    ImageModel.game_id == original.game_id,
-                    ImageModel.entity_key == original.entity_key,
-                    ImageModel.image_id.notin_(new_image_ids),
-                ).update({"is_active": False})
-            else:
-                old_images = (
-                    self.db.query(ImageModel)
-                    .filter(
-                        ImageModel.game_id == original.game_id,
-                        ImageModel.image_type == original.image_type,
-                        ImageModel.entity_name == original.entity_name,
-                        ImageModel.image_id.notin_(new_image_ids),
-                    )
-                    .all()
-                )
-                self.db.query(ImageModel).filter(
-                    ImageModel.game_id == original.game_id,
-                    ImageModel.image_type == original.image_type,
-                    ImageModel.entity_name == original.entity_name,
-                    ImageModel.image_id.notin_(new_image_ids),
-                ).update({"is_active": False})
-            self.db.commit()
-
-            # P3-存储修复：停用的旧图片不再被引用，删除其磁盘/OSS 文件。
-            self._delete_image_files(old_images)
-
-            logger.info(f"Images regenerated: {len(new_images)} new images, old images deactivated")
+            if not defer_activation:
+                self._publish_redraw(source, prior, new_images)
             return new_images
 
         except ImageContentError:
@@ -461,6 +460,10 @@ class CharacterImageService:
         if not original:
             raise ImageServiceError(f"图片不存在: {image_id}")
 
+        source = StoredImage.capture(original)
+        prior = set() if defer_activation else {
+            StoredImage.capture(row) for row in self._active_group(original)
+        }
         metadata: Dict[str, Any] = original.metadata_json or {}  # type: ignore[assignment]
         char_settings = metadata.get("characterSettings", {})
 
@@ -508,32 +511,11 @@ class CharacterImageService:
                 feedback=None,
                 reference_image_url=None,
                 keep_old_active=True,
-                candidate_only=defer_activation,
+                candidate_only=True,
             )
 
-            if defer_activation:
-                return new_images
-
-            new_image_ids = [img.image_id for img in new_images]
-            if original.entity_key:
-                old_query = self.db.query(ImageModel).filter(
-                    ImageModel.game_id == original.game_id,
-                    ImageModel.entity_key == original.entity_key,
-                    ImageModel.image_id.notin_(new_image_ids),
-                )
-            else:
-                old_query = self.db.query(ImageModel).filter(
-                    ImageModel.game_id == original.game_id,
-                    ImageModel.image_type == original.image_type,
-                    ImageModel.entity_name == original.entity_name,
-                    ImageModel.image_id.notin_(new_image_ids),
-                )
-            old_images = old_query.all()
-            old_query.update({"is_active": False})
-            self.db.commit()
-            self._delete_image_files(old_images)
-
-            logger.info(f"Fresh images regenerated: {len(new_images)} new images")
+            if not defer_activation:
+                self._publish_redraw(source, prior, new_images)
             return new_images
 
         except ImageProviderServiceError:
