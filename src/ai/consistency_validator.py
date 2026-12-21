@@ -230,7 +230,7 @@ class ConsistencyValidator:
     def _parse_validation_response(self, response: str, language: str) -> ValidationResult:
         """
         Parse the AI validation response into a ValidationResult.
-        ★ 已移除所有硬性判断逻辑，完全依赖 AI 的判断结果。
+        Explicit critical safety issues take precedence over the reviewer's retry advice.
 
         Args:
             response: Raw AI response text
@@ -247,15 +247,25 @@ class ConsistencyValidator:
 
             issues = []
             raw_issues = data.get("issues", [])
+            safety_stop = False
 
             for raw in raw_issues:
                 dimension = raw.get("dimension", "unknown")
                 # ★ 直接使用 AI 返回的 severity，不做硬性升级
                 severity = raw.get("severity", "WARNING").upper()
-                if severity not in ("CRITICAL", "WARNING"):
+                description = raw.get("description", "")
+                # A safety stop requires both explicit fields on the same issue.
+                if (
+                    isinstance(dimension, str)
+                    and dimension.strip().casefold() == "safety"
+                    and severity.strip() == "CRITICAL"
+                ):
+                    safety_stop = True
+                    dimension, severity = "safety", "CRITICAL"
+                    description = description or ("内容安全问题" if language == "zh" else "Safety issue")
+                elif severity not in ("CRITICAL", "WARNING"):
                     severity = "WARNING"
 
-                description = raw.get("description", "")
                 fix_suggestion = raw.get("fix_suggestion", "")
                 evidence = str(
                     raw.get("evidence") or raw.get("source_excerpt") or ""
@@ -281,8 +291,7 @@ class ConsistencyValidator:
                         )
                     )
 
-            # ★ 使用 AI 返回的 should_retry 字段来判断是否通过
-            should_retry = data.get("should_retry", False)
+            should_retry = safety_stop or data.get("should_retry", False)
             retry_reason = data.get("retry_reason", "")
 
             # ★ 如果 AI 没有返回 should_retry，回退到传统逻辑：有 CRITICAL 就不通过

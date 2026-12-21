@@ -9,7 +9,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 def test_critical_issue_without_should_retry_falls_back_to_retry():
     response = json.dumps(
         {
@@ -91,6 +90,42 @@ def test_explicit_should_retry_false_keeps_warning_nonblocking():
     assert result.passed is True
     assert result.warning_issues[0].severity == "WARNING"
     assert result.fix_instructions == ""
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize(
+    ("dimension", "severity", "description"),
+    [("safety", "CRITICAL", "Unsafe draft"), (" Safety ", "critical", "")],
+)
+def test_critical_safety_issue_cannot_be_waived_by_should_retry(
+    language, dimension, severity, description
+):
+    response = json.dumps({
+        "should_retry": False,
+        "issues": [{"dimension": dimension, "severity": severity, "description": description}],
+    })
+
+    result = ConsistencyValidator(None)._parse_validation_response(response, language)
+
+    assert not result.passed
+    assert result.critical_issues[0].dimension == "safety"
+    assert result.fix_instructions
+
+
+def test_safety_warning_and_unrelated_critical_issue_do_not_combine_into_a_safety_stop():
+    response = json.dumps({
+        "should_retry": False,
+        "issues": [
+            {"dimension": "safety", "severity": "WARNING", "description": "Review"},
+            {"dimension": "geographic", "severity": "CRITICAL", "description": "Safety zone"},
+            {"dimension": "safety_notes", "severity": "CRITICAL", "description": "Notes"},
+        ],
+    })
+
+    result = ConsistencyValidator(None)._parse_validation_response(response, "zh")
+
+    assert result.passed
+    assert not result.fix_instructions
 
 
 def test_invalid_json_is_a_hard_validation_failure():
