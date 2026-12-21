@@ -25,7 +25,6 @@ from src.services.story_tts_provider import ParagraphCue
 pytestmark = [pytest.mark.unit]
 
 
-
 def _tar_bytes(member_name: str, data: bytes) -> bytes:
     stream = BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
@@ -194,25 +193,70 @@ def test_minimax_websocket_client_writes_audio_and_stops_on_task_finished(
     assert fake_websocket.finish_sent_before_recv == [False, False, False, False]
 
 
-def test_streamed_mp3_with_zero_frame_metadata_uses_bitrate_duration(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("rate", [32000, 44100])
+@pytest.mark.parametrize("streamed", [False, True])
+def test_chapter_cues_follow_audio_packets_and_remain_reusable(
+    rate: int, streamed: bool, tmp_path: Path
 ) -> None:
-    import src.services.minimax_story_tts_provider as provider_module
-    from src.services.minimax_story_tts_provider import _validated_audio_duration_ms
+    import shutil
+    import subprocess
+    from dataclasses import asdict
+    from types import SimpleNamespace
 
-    class FakeInfo:
-        length = 0.0
-        bitrate = 128_000
+    from mutagen.mp3 import MP3
 
-    class FakeMP3:
-        info = FakeInfo()
+    from src.services.minimax_story_tts_provider import (
+        MiniMaxTTSProvider, _validated_audio_duration_ms,
+    )
+    from src.services.story_voice_reading import StoryVoiceReadingService
 
-    audio_path = tmp_path / "streamed.mp3"
-    audio_path.write_bytes(b"x" * 128_000)
-    monkeypatch.setattr(provider_module, "MP3", FakeMP3)
-    monkeypatch.setattr(provider_module.mutagen, "File", lambda path: FakeMP3())
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required for MP3 packet timing")
+    reference, scene = tmp_path / "reference.mp3", tmp_path / "scene.mp3"
 
-    assert _validated_audio_duration_ms(audio_path, "mp3") == 8_000
+    def write_scene(duration: float) -> float:
+        subprocess.run([
+            ffmpeg, "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
+            f"sine=frequency=440:duration={duration}:sample_rate={rate}",
+            "-b:a", "128k", "-write_xing", "1", str(reference),
+        ], check=True, timeout=10)
+        raw = bytearray(reference.read_bytes())
+        if streamed:
+            # Reproduce an unfinished frame count in the stream's Info/Xing header.
+            pos = max(raw.find(b"Info"), raw.find(b"Xing"))
+            assert 0 < pos < 1024 and raw[pos + 7] & 1
+            raw[pos + 8:pos + 12] = bytes(4)
+        replacement = tmp_path / "replacement.mp3"
+        replacement.write_bytes(raw)
+        replacement.replace(scene)
+        if streamed:
+            assert MP3(scene).info.length == 0
+        return MP3(reference).info.length * 1000
+
+    expected = write_scene(0.412)
+    assert _validated_audio_duration_ms(scene, "mp3") == round(expected)
+
+    provider = MiniMaxTTSProvider(MiniMaxConfig.from_env(env={}, voice_asset_dir=tmp_path))
+    paths = [str(reference), str(scene)] * 8
+    speech = provider.assemble_scenes(paths, {"text_hash": "chapter"}, "warm_female", 1.5)
+    cues = speech.paragraph_cues
+    assert len(cues) == len(paths)
+    assert cues[0].start_ms == 0 and cues[-1].end_ms == speech.duration_ms
+    for i, cue in enumerate(cues):
+        assert cue.start_ms == (cues[i - 1].end_ms if i else 0)
+        assert abs(cue.start_ms - expected * i) <= 1
+        assert cue.end_ms > cue.start_ms
+    asset = SimpleNamespace(
+        duration_ms=speech.duration_ms,
+        context_json={"paragraph_cues": [asdict(c) for c in cues]},
+    )
+    assert StoryVoiceReadingService._paragraph_cues_from_asset(asset, len(paths)) == cues
+
+    # Another worker can publish a new file at this very same path.
+    replaced = write_scene(0.903)
+    assert replaced > expected
+    assert _validated_audio_duration_ms(scene, "mp3") == round(replaced)
 
 
 def test_runtime_image_installs_ffmpeg_for_scene_assembly() -> None:
