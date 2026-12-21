@@ -22,7 +22,7 @@ from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from tests.story_commit_fixture import ORIGINAL, REWRITE, saved_story
 from tests.story_snapshot_fixture import db_engine  # noqa: F401
 from tests.story_snapshot_fixture import client, install_newer, snapshots
-from tests.test_daily_prefetch_commit import _claim, _next_event, _ready
+from tests.test_daily_prefetch_commit import ENRICHMENT, _claim, _next_event, _ready
 from tests.test_story_commit_boundaries import add_scene, refuse_write
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("isolated_story_settings")]
@@ -427,7 +427,7 @@ async def test_preview_uses_live_game_settings_and_is_not_a_projection_worker_ta
 
 
 @pytest.fixture
-def local_generation(monkeypatch):
+def local_generation(monkeypatch, request):
     """Exercise the real SDK created by the preview rather than the original game loop."""
     import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -436,16 +436,17 @@ def local_generation(monkeypatch):
     from config.settings import Settings, settings
     from tests.story_commit_fixture import GENERATION
 
+    generation = getattr(request, "param", GENERATION)
     requests = []
 
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(self.path)
-            if len(requests) > len(GENERATION):
+            if len(requests) > len(generation):
                 self.send_error(400)
                 return
-            text, reason = GENERATION[len(requests) - 1]
+            text, reason = generation[len(requests) - 1]
             stream = body.get("stream")
             choice = {"index": 0, "finish_reason": reason}
             choice["delta" if stream else "message"] = {"role": "assistant", "content": text}
@@ -767,3 +768,95 @@ async def test_rewinding_only_the_weekly_choice_keeps_the_event_art(monkeypatch,
                     assert not source.includes(db.get(SceneImage, scenes["result"]))
             finally:
                 session_store.get(game_id, user).game_loop.shutdown()
+
+
+@pytest.mark.parametrize("stage", ["preview", "confirmed", "detached"])
+async def test_queued_daily_choice_does_not_adopt_the_identical_restored_chapter(stage):
+    from src.api.routers.gameplay.sse_helpers import stream_choice
+
+    with saved_story(*([ENRICHMENT] * 3)) as (game_id, user, loop, calls):
+        point = get_game_db().create_save_point(game_id, user, loop.player_state)
+        owner = session_store.get(game_id, user)
+        # A worker in another process cannot observe the local session retiring.
+        stream = stream_choice(
+            loop, 0, game_id, None if stage == "detached" else owner, event_id="tower", revision=1,
+        )
+        assert "event: status" in await stream.__anext__()
+        async with client(user) as api, preview(api, game_id, user, point) as (_, reply):
+            assert owner.retired
+            if stage != "preview":
+                result = await api.post(
+                    f"/api/games/{game_id}/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+                )
+                assert result.json()["success"]
+            before = snapshots(game_id)
+            assert before[-1]["current_event_data"] == loop.current_event.model_dump()
+            response = "".join([frame async for frame in stream])
+            loop._daily_postprocessor.shutdown(wait=True)
+            assert "event: error" in response and "event: complete" not in response
+            assert snapshots(game_id) == before and not loop.player_state.day_history and not calls
+
+
+@pytest.mark.parametrize("local_generation", [(ENRICHMENT,) * 6], indirect=True)
+@pytest.mark.parametrize("cursor", ["0", "-1"])
+async def test_daily_choice_cursor_only_reads_a_committed_receipt(local_generation, cursor, monkeypatch):
+    from src.api.routers.gameplay.sse_helpers import _persist_choice_state
+    from src.services.entity_recognition_service import clear_entity_recognition_cache
+
+    clear_entity_recognition_cache()
+    with saved_story() as (game_id, user, loop, calls):
+        point = get_game_db().create_save_point(game_id, user, loop.player_state)
+        url = f"/api/games/{game_id}"
+        payload = {"event_id": "tower", "revision": 1, "option_index": 0}
+        headers = {"Last-Event-ID": cursor}
+        async with client(user) as api, preview(api, game_id, user, point) as (session, reply):
+            assert (await api.post(
+                url + "/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+            )).json()["success"]
+            first = await api.post(url + "/choice", json=payload)
+            session.game_loop._daily_postprocessor.shutdown(wait=True)
+            before = snapshots(game_id)
+            assert "event: complete" in first.text and len(before[-1]["day_history"]) == 1
+            assert len(local_generation) == 3 and not calls
+            same = await api.post(url + "/choice", json=payload, headers=headers)
+            assert same.text == first.text
+            wrong = await api.post(url + "/choice", json={**payload, "option_index": 1}, headers=headers)
+            assert "event: error" in wrong.text and snapshots(game_id) == before
+            async with preview(api, game_id, user, point) as (active, reply):
+                assert (await api.post(
+                    url + "/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+                )).json()["success"]
+                before = snapshots(game_id)
+                assert not _persist_choice_state(session.game_loop, game_id)
+                monkeypatch.setenv("ENABLE_DAILY_RECOMMENDED_PREFETCH", "true")
+                task, lease = _claim(active.game_loop, user)
+                assert _ready(task, lease, _next_event())
+                response = await api.post(url + "/choice", json=payload, headers=headers)
+                active.game_loop._daily_postprocessor.shutdown(wait=True)
+                assert "event: error" in response.text and "event: complete" not in response.text
+                assert snapshots(game_id) == before and not active.game_loop.player_state.day_history
+                assert len(local_generation) == 3 and not calls
+                with SessionLocal() as db:
+                    assert db.get(DailyRecommendedPrefetch, task).status == "story_ready"
+
+
+@pytest.mark.parametrize("route", ["choice", "choice-sync"])
+async def test_daily_choice_retired_during_save_cannot_consume_the_prefetch(monkeypatch, route):
+    from tests.test_daily_prefetch_commit import _before_snapshot
+
+    with saved_story(*([ENRICHMENT] * 3)) as (game_id, user, loop, calls):
+        monkeypatch.setenv("ENABLE_DAILY_RECOMMENDED_PREFETCH", "true")
+        task, lease = _claim(loop, user)
+        assert _ready(task, lease, _next_event())
+        before = snapshots(game_id)
+        async with client(user) as api:
+            with _before_snapshot(lambda: session_store.remove(game_id, user)):
+                result = await api.post(
+                    f"/api/games/{game_id}/{route}",
+                    json={"event_id": "tower", "revision": 1, "option_index": 0},
+                )
+        loop._daily_postprocessor.shutdown(wait=True)
+        assert "event: error" in result.text if route == "choice" else result.status_code == 409
+        assert snapshots(game_id) == before and loop.current_event.event_id == "tower" and not calls
+        with SessionLocal() as db:
+            assert db.get(DailyRecommendedPrefetch, task).status == "story_ready"
