@@ -26,6 +26,7 @@ class GameLoopSession:
         "last_access",
         "language",
         "event_generation",
+        "retired",
         "sse_cache",
         "_sse_event_id",
         # ★ Options cache for fast resume
@@ -50,6 +51,7 @@ class GameLoopSession:
         self.last_access = time.time()
         self.language = language
         self.event_generation = EventGenerationCoordinator()
+        self.retired = False
         # SSE reconnection support: cache story chunks with event IDs
         self.sse_cache: list[str] = []
         self._sse_event_id: int = 0
@@ -204,7 +206,7 @@ class SessionStore:
             if session is None:
                 return None
             if session.is_expired:
-                del self._sessions[key]
+                self._retire_locked(key)
                 logger.info(f"Session expired: {key}")
                 return None
             session.touch()
@@ -233,6 +235,8 @@ class SessionStore:
             existing_session = self._sessions.get(key)
             if existing_session is not None and not existing_session.is_expired:
                 # ★ Preserve cache: Update game_loop reference but keep cached options
+                if existing_session.game_loop is not game_loop:
+                    existing_session.event_generation = EventGenerationCoordinator()
                 existing_session.game_loop = game_loop
                 existing_session.touch()
                 logger.info(
@@ -241,7 +245,8 @@ class SessionStore:
                 )
                 return existing_session
 
-            # Create new session
+            if existing_session is not None:
+                self._retire_locked(key)
             session = GameLoopSession(
                 game_loop=game_loop,
                 game_id=game_id,
@@ -257,7 +262,7 @@ class SessionStore:
         key = self.make_key(game_id, user_id)
         with self._lock:
             if key in self._sessions:
-                del self._sessions[key]
+                self._retire_locked(key)
                 logger.info(f"Session removed: {key}")
                 return True
         return False
@@ -272,7 +277,7 @@ class SessionStore:
                 if session.game_id == game_id
             ]
             for key in keys:
-                del self._sessions[key]
+                self._retire_locked(key)
                 logger.info(f"Session removed after game restore: {key}")
             return len(keys)
 
@@ -303,6 +308,10 @@ class SessionStore:
 
     # ---- internal ----
 
+    def _retire_locked(self, key: str) -> None:
+        # A worker can hold the old wrapper after logout, restore or eviction.
+        self._sessions.pop(key).retired = True
+
     def _maybe_cleanup(self):
         """Periodically remove expired sessions."""
         now = time.time()
@@ -312,7 +321,7 @@ class SessionStore:
         with self._lock:
             expired = [k for k, s in self._sessions.items() if s.is_expired]
             for k in expired:
-                del self._sessions[k]
+                self._retire_locked(k)
             if expired:
                 logger.info(f"Cleaned up {len(expired)} expired sessions")
 

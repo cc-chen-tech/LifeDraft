@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import HTTPException
 
+from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import SessionLocal  # ★ 添加 SessionLocal 导入
 from src.database.singletons import get_game_db
@@ -103,10 +104,9 @@ class SessionService:
 
             # Create GameLoop and load state
             game_loop = GameLoop(language=language)
-            game_loop._daily_postprocess_persist_callback = lambda: get_game_db().save_game_progress(
-                game_id, game_loop.get_state()
-            )
+            bind_daily_worker(game_loop, game_id)
             game_loop.load_game(state_data)
+            recover_interrupted_generation(game_loop, game_id)
 
             # Store in session
             session = session_store.put(game_id, game_loop, user_id=user_id, language=language)

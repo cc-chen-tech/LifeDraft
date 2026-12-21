@@ -671,6 +671,10 @@ def _persist_choice_state(game_loop, game_id: int) -> bool:
         db = get_db()
         state = game_loop.get_state()
         if state:
+            if is_daily_timeline(state):
+                from src.api.services.daily_worker_save import save_daily_enrichment
+
+                return save_daily_enrichment(game_loop, game_id)
             persisted = bool(db.save_game_progress(game_id, state))
             logger.info(f"Auto-saved game state after choice: game_id={game_id}")
             return persisted
