@@ -29,6 +29,7 @@ from config.prompts.story_prompts import (
     resolve_protagonist_name,
 )
 from src.ai.budgets import (
+    ABSOLUTE_MAX_NARRATIVE_CHARS,
     GenerationBudgetError,
     GenerationCallTracker,
     GenerationOperation,
@@ -125,26 +126,23 @@ def _localized_story_shape_issues(
     target_min: int,
     target_max: int,
     use_localized_measurement: bool,
+    absolute_max_chars: int = ABSOLUTE_MAX_NARRATIVE_CHARS,
 ) -> list[str]:
     """Validate narrative shape without treating English characters as words."""
-    if not use_localized_measurement:
-        return validate_narrative_quality(
-            candidate,
-            language=language,
-            perspective="third",
-            min_chars=target_min,
-            max_chars=target_max,
-        )
-
     issues = validate_narrative_quality(
         candidate,
         language=language,
         perspective="third",
+        min_chars=None if use_localized_measurement else target_min,
+        max_chars=None if use_localized_measurement else target_max,
     )
-    measured_length = measure_narrative_length(candidate, language)
-    if measured_length < target_min:
-        issues.append("story_too_short")
-    if measured_length > target_max:
+    too_long = len(candidate) > absolute_max_chars
+    if use_localized_measurement:
+        measured_length = measure_narrative_length(candidate, language)
+        if measured_length < target_min:
+            issues.append("story_too_short")
+        too_long = too_long or measured_length > target_max
+    if too_long and "story_too_long" not in issues:
         issues.append("story_too_long")
     return issues
 
@@ -1273,13 +1271,17 @@ class StoryGenerator:
                 target_min=target_min,
                 target_max=target_max,
                 use_localized_measurement=narrative_budget is not None,
+                absolute_max_chars=(
+                    narrative_budget.length.absolute_max_chars
+                    if narrative_budget is not None else ABSOLUTE_MAX_NARRATIVE_CHARS
+                ),
             )
             # Short complete scenes may pass under the soft policy. Only
             # unbudgeted legacy weekly saves also have an advisory maximum.
             soft_length_issues: set[str] = set()
             if self._soft_narrative_lengths:
                 soft_length_issues.add("story_too_short")
-                if narrative_budget is None:
+                if narrative_budget is None and len(candidate) <= ABSOLUTE_MAX_NARRATIVE_CHARS:
                     soft_length_issues.add("story_too_long")
             emit_diagnostic("story_validation", phase="shape", outcome="rejected" if any(i not in soft_length_issues for i in shape_issues) else "passed",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
@@ -1760,10 +1762,13 @@ class StoryGenerator:
                     instruction = _build_shape_retry_instruction(hard_shape_issues, story_text)
                     repair_prompt = attempt_prompt + instruction
                     if "story_too_long" in hard_shape_issues and narrative_budget is not None:
+                        limit_unit = (
+                            "character" if narrative_budget.exceeds_absolute_limit(story_text) else "word"
+                        )
                         repair_prompt = _build_targeted_repair_prompt(
                             attempt_prompt,
                             story_text,
-                            ["篇幅超过上限。" if language == "zh" else "The story is over the word limit."],
+                            ["篇幅超过上限。" if language == "zh" else f"The story is over the {limit_unit} limit."],
                             shape_instruction=instruction,
                         )
                     story_text = _call_candidate_story(
