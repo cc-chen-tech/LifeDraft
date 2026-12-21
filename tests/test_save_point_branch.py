@@ -860,3 +860,31 @@ async def test_daily_choice_retired_during_save_cannot_consume_the_prefetch(monk
         assert snapshots(game_id) == before and loop.current_event.event_id == "tower" and not calls
         with SessionLocal() as db:
             assert db.get(DailyRecommendedPrefetch, task).status == "story_ready"
+
+
+async def test_disabled_confirmation_preserves_the_saved_head_and_allows_resume(monkeypatch):
+    monkeypatch.setenv("ENABLE_SAVE_POINT_CONFIRMATION", "0")
+    with saved_story(daily=True) as (game_id, user, loop, calls):
+        point = make_history(game_id, user, loop)
+        before = snapshots(game_id)
+        async with client(user) as api, preview(api, game_id, user, point) as (_, reply):
+            url = f"/api/games/{game_id}"
+            result = await api.post(
+                url + "/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
+            )
+            assert result.status_code == 409
+            assert result.json()["detail"] == "save_point_confirmation_disabled"
+            assert (await api.post(url + "/save")).status_code == 409
+            assert not calls and snapshots(game_id) == before
+            resumed = await api.get(url)
+            assert resumed.json()["current_event"]["event_description"] == REWRITE
+
+
+def test_ecs_stages_confirmations_behind_a_separate_switch():
+    from pathlib import Path
+
+    import yaml
+
+    compose = yaml.safe_load(Path("docker-compose.ecs.yml").read_text())
+    env = compose["services"]["backend"]["environment"]
+    assert "ENABLE_SAVE_POINT_CONFIRMATION=${ENABLE_SAVE_POINT_CONFIRMATION-0}" in env

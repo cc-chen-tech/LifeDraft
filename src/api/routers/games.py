@@ -11,6 +11,7 @@ from typing import Annotated, Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel
 
+from config.feature_flags import get_feature
 from src.ai.narrative.style_manifest import get_default_loader, get_style
 from src.api.deps import get_current_user, get_current_user_optional, get_db
 from src.api.schemas import CreateGameRequest  # 时间回溯存档系统
@@ -348,6 +349,8 @@ async def confirm_save_point(
     user_id: int = Depends(get_current_user),
 ) -> SaveGameResponse:
     """Confirm an owned preview once. Older servers must fail closed on this URL."""
+    if not get_feature("save_point_confirmation"):
+        raise HTTPException(status_code=409, detail="save_point_confirmation_disabled")
     if not await asyncio.to_thread(confirm_preview, get_db(), game_id, user_id, if_match):
         raise HTTPException(status_code=503, detail="Failed to confirm save point")
     return SaveGameResponse(success=True, message="Save point confirmed")
