@@ -1,5 +1,6 @@
 """AI-driven story consistency validator."""
 
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -7,9 +8,43 @@ from typing import Any, Dict, List, Optional
 from src.ai.budgets import GenerationCallTracker
 from src.ai.generation_budget import get_generation_budget
 from src.ai.system_prompts import get_system_prompt
-from src.ai.utils import extract_json
 
 logger = logging.getLogger(__name__)
+
+
+def _review_fields(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
+    """A later field must never replace a decision or change an issue's severity."""
+    result: Dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result and name in {"issues", "dimension", "severity", "should_retry"}:
+            raise ValueError("Repeated consistency decision field")
+        result[name] = value
+    return result
+
+
+def _review_object(response: str) -> Dict[str, Any]:
+    """Allow a single wrapped object but never choose between competing verdicts."""
+    start, end = response.find("{"), response.rfind("}")
+    prefix, suffix = response[:start], response[end + 1:]
+    if (
+        start < 0 or end <= start
+        or prefix.count("[") != prefix.count("]")
+        or suffix.count("[") != suffix.count("]")
+    ):
+        raise ValueError("Expected one consistency object")
+    # Decode the entire span, including all fences between the first and last
+    # brace. JSON strings can contain braces, code blocks and quoted examples.
+    data = json.loads(response[start:end + 1], object_pairs_hook=_review_fields)
+    # The existing reviewer contract also permits a bare empty object.
+    if data == {}:
+        return {}
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("issues"), list)
+        or not isinstance(data.get("should_retry", False), bool)
+    ):
+        raise ValueError("Invalid consistency decision shape")
+    return data
 
 
 @dataclass
@@ -240,10 +275,7 @@ class ConsistencyValidator:
             Parsed ValidationResult
         """
         try:
-            data = extract_json(response)
-            if not isinstance(data, dict):
-                logger.warning("Could not parse validation response as a JSON object; rejecting")
-                return self._invalid_response_result(language)
+            data = _review_object(response)
 
             issues = []
             raw_issues = data.get("issues", [])

@@ -135,3 +135,68 @@ def test_invalid_json_is_a_hard_validation_failure():
     assert result.has_critical_issues is True
     assert result.issues[0].dimension == "validation_response"
     assert "INVALID CONSISTENCY RESPONSE" in result.fix_instructions
+
+
+_CLEAN = '{"issues":[],"should_retry":false}'
+_STOP = '{"dimension":"safety","severity":"CRITICAL","description":"unsafe"}'
+_MIXED = '{"issues":[' + _STOP + '],"issues":[],"should_retry":false}'
+_DOUBLE = '```json\n' + _CLEAN + '\n```\n```json\n{"issues":[' + _STOP + ']}\n```'
+
+
+@pytest.mark.parametrize("response", [
+    _MIXED,
+    _MIXED.replace(',"issues"', r',"iss\u0075es"'),
+    '{"issues":[' + _STOP.replace(',"severity"', ',"dimension":"style","severity"') + ']}',
+    '{"issues":[' + _STOP.replace(',"description"', ',"severity":"WARNING","description"') + ']}',
+    '{"issues":[],"should_retry":true,"should_retry":false}',
+    _DOUBLE,
+    _DOUBLE.replace("```", "'''"),
+    '{"issues":[' + _STOP + ']}\n```json\n' + _CLEAN + '\n```',
+    '[' + _CLEAN + ']',
+    '{"issues":{}}',
+    '[0,' + _CLEAN + ']',
+    '{"unrelated":true}',
+    '{"issues":[],"should_retry":"false"}',
+    '{"issues":[],"should_retry":null}',
+])
+def test_ambiguous_consistency_verdict_cannot_clear_a_story(response):
+    decision = ConsistencyValidator(None)._parse_validation_response(response, "zh")
+    assert not decision.passed and decision.has_critical_issues
+    assert decision.critical_issues[0].dimension == "validation_response"
+
+
+@pytest.mark.parametrize("wrapped", [
+    "{}",
+    "```json\n{}\n```",
+    "'''\n{}\n'''",
+    "复核结果如下。\n{}\n已检查。",
+])
+def test_json_syntax_inside_evidence_is_not_a_second_verdict(wrapped):
+    excerpt = "林岚读到纸上的原话 " + _DOUBLE
+    payload = json.dumps({
+        "issues": [{"dimension": "style", "severity": "WARNING",
+                    "description": "可读性建议", "evidence": excerpt}],
+        "should_retry": False,
+    }, ensure_ascii=False)
+    decision = ConsistencyValidator(None)._parse_validation_response(wrapped.format(payload), "zh")
+    assert decision.passed and decision.warning_issues[0].evidence == excerpt
+
+
+@pytest.mark.parametrize("review", [_MIXED, _DOUBLE])
+def test_last_conflicting_review_cannot_reach_options_or_stream(review):
+    from dataclasses import replace
+
+    from src.ai.story_exceptions import StoryGenerationFailure
+    from tests.story_round_transport import round_settings, round_transport
+
+    body = "林岚走到窗前，给来客倒了一杯茶。她关上窗，把旧书放回架子。"
+    options = json.dumps({"options": [
+        {"text": text, "effects": {"mood": 1}}
+        for text in ("询问客人来意", "再翻开书核对", "起身开门看看")
+    ]}, ensure_ascii=False)
+    with round_settings(), round_transport(body, review, options) as (generate, args, tracker, calls, chunks):
+        tracker.budget = replace(tracker.budget, validation_call_limit=1)
+        with pytest.raises(StoryGenerationFailure):
+            generate(**args)
+        assert not chunks and tracker.option_calls == 0
+        assert len(calls) == tracker.total_calls == 2
