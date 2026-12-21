@@ -1,15 +1,50 @@
 """Save point repository for time rewind save system."""
 
+import hashlib
+import json
 import logging
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
+from sqlalchemy import func
+from sqlalchemy.orm import Session, aliased
+
+from src.database.game_repository import saved_story_settings
 from src.database.models import Game, GameState, SessionLocal
 
 if TYPE_CHECKING:
     from src.game.state import PlayerState
 
 logger = logging.getLogger(__name__)
+
+
+def snapshot_digest(data: Dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class SavePointSource:
+    """Only the owned snapshot selected against this exact head can become current."""
+
+    game_id: int
+    user_id: int
+    state_id: int
+    head_id: int
+    digest: str
+    settings_digest: str
+
+    def matches(self, db: Session, locked_game: Game) -> bool:
+        # These fields can change independently of the latest GameState.
+        if snapshot_digest(saved_story_settings(locked_game)) != self.settings_digest:
+            return False
+        data = (
+            db.query(GameState.state_json)
+            .filter(GameState.game_id == self.game_id, GameState.state_id == self.state_id)
+            .with_for_update()
+            .scalar()
+        )
+        return isinstance(data, dict) and snapshot_digest(data) == self.digest
 
 
 class SavePointRepository:
@@ -21,6 +56,8 @@ class SavePointRepository:
         user_id: int,
         player_state: "PlayerState",
         save_name: Optional[str] = None,
+        *,
+        snapshot_guard: Optional[Callable[[Session], bool]] = None,
     ) -> Optional[int]:
         """
         ★ 创建存档点（手动存档）。
@@ -36,16 +73,20 @@ class SavePointRepository:
         Returns:
             存档点ID，失败返回None
         """
+        from src.database.state_repository import StaleGameState, StateRepository
+
         db = SessionLocal()
         try:
-            # 验证游戏属于该用户
-            game = db.query(Game).filter(Game.game_id == game_id, Game.user_id == user_id).first()
-
-            if not game:
+            game = StateRepository._lock_game_for_projection_merge(db, game_id)
+            if game is None or game.user_id != user_id:
                 logger.warning(
                     f"create_save_point: Game {game_id} not found or not owned by user {user_id}"
                 )
                 return None
+
+            StateRepository.require_save_branch(db, game_id, player_state)
+            if snapshot_guard is not None and not snapshot_guard(db):
+                raise StaleGameState("stale_save_point")
 
             # 创建存档点
             save_point = GameState(
@@ -68,6 +109,9 @@ class SavePointRepository:
                 f"create_save_point: Created save_point {save_point.state_id} for game {game_id}"
             )
             return int(save_point.state_id)  # type: ignore[arg-type, return-value]
+        except StaleGameState:
+            db.rollback()
+            raise
         except Exception as e:
             logger.error(f"create_save_point: Failed to create save point, error={e}")
             db.rollback()
@@ -124,46 +168,42 @@ class SavePointRepository:
         finally:
             db.close()
 
-    def load_save_point(self, state_id: int, user_id: int) -> Optional[Dict[str, Any]]:
-        """
-        ★ 加载特定存档点（时间回溯）。
-
-        Args:
-            state_id: 存档点ID
-            user_id: 用户ID（验证权限）
-
-        Returns:
-            游戏状态字典
-        """
-        db = SessionLocal()
-        try:
-            # 查询存档点并验证权限
-            save_point = db.query(GameState).filter(GameState.state_id == state_id).first()
-
-            if not save_point:
-                return None
-
-            # 验证游戏属于该用户
-            game = (
-                db.query(Game)
-                .filter(Game.game_id == save_point.game_id, Game.user_id == user_id)
-                .first()
+    def select_save_point(
+        self, state_id: int, user_id: int
+    ) -> Optional[tuple[SavePointSource, Dict[str, Any]]]:
+        """Read the source, owner and current head in a single database snapshot."""
+        head = aliased(GameState)
+        with SessionLocal() as db:
+            latest = (
+                db.query(func.max(head.state_id))
+                .filter(head.game_id == GameState.game_id)
+                .correlate(GameState)
+                .scalar_subquery()
             )
-
-            if not game:
+            selected = (
+                db.query(GameState, Game, latest)
+                .join(Game, Game.game_id == GameState.game_id)
+                .filter(GameState.state_id == state_id, Game.user_id == user_id)
+                .one_or_none()
+            )
+            if selected is None:
                 return None
+            point, game, head_id = selected
+            settings = saved_story_settings(game)
+            if not isinstance(point.state_json, dict) or not point.state_json:
+                return None
+            source = SavePointSource(
+                int(point.game_id), user_id, state_id, int(head_id),
+                snapshot_digest(point.state_json), snapshot_digest(settings),
+            )
+            data = {**point.state_json, "_game_id": source.game_id, **settings}
+            if point.is_save_point is True:
+                data["_loaded_save_point_state_id"] = state_id
+            return source, data
 
-            state_data = save_point.state_json
-            if state_data:
-                state_data["_game_id"] = save_point.game_id
-                if game.language in ("en", "zh"):
-                    state_data["language"] = game.language
-                if save_point.is_save_point is True:
-                    state_data["_loaded_save_point_state_id"] = save_point.state_id
-
-            return state_data  # type: ignore[return-value]
-        finally:
-            db.close()
+    def load_save_point(self, state_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        selected = self.select_save_point(state_id, user_id)
+        return selected[1] if selected is not None else None
 
     def delete_save_point(self, state_id: int, user_id: int) -> bool:
         """

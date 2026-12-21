@@ -4,9 +4,16 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
+
+from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
+from src.database.models import Game, SessionLocal
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+from tests.story_commit_fixture import saved_story
+from tests.story_snapshot_fixture import client as story_client
+from tests.story_snapshot_fixture import db_engine  # noqa: F401
 
 pytestmark = [pytest.mark.api]
-
 
 
 def test_game_state_response_schema_has_constraint_level():
@@ -105,50 +112,34 @@ def test_quality_switch_rebinds_all_live_round_services() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_quality_switch_uses_generation_lock(monkeypatch) -> None:
-    """A tier switch must not replace services while a worker is using them."""
-    from src.api.routers import games as games_router
-    from src.api.routers.gameplay import sse_helpers
-    from src.api.schemas import UpdateGameSettingsRequest
+@pytest.mark.usefixtures("isolated_story_settings")
+async def test_live_quality_switch_uses_generation_lock() -> None:
+    """The active services and the database commit must share the generation lock."""
+    with saved_story() as (game_id, user_id, loop, calls):
+        engine = SessionLocal.kw["bind"]
+        lock = _get_game_state_lock(game_id)
+        observed = []
+        original = loop.ai_generator
 
-    lock_state = {"held": False, "entered": 0}
+        def observe_commit(connection):
+            observed.append((
+                lock.locked(),
+                loop.quality_level,
+                loop.ai_generator is not original,
+                loop.story_service.ai_generator is loop.ai_generator,
+            ))
 
-    class Guard:
-        def __enter__(self):
-            lock_state["held"] = True
-            lock_state["entered"] += 1
-
-        def __exit__(self, *_args):
-            lock_state["held"] = False
-
-    class FakeDb:
-        def load_saved_game(self, game_id, user_id):
-            return {"game_id": game_id, "user_id": user_id}
-
-    game_row = MagicMock()
-    db_session = MagicMock()
-    db_session.query.return_value.filter.return_value.first.return_value = game_row
-    db_session.commit.side_effect = lambda: (
-        None if lock_state["held"] else (_ for _ in ()).throw(AssertionError("commit outside lock"))
-    )
-    loop = MagicMock()
-
-    def set_quality_level(level):
-        assert lock_state["held"] is True
-        loop.quality_level = level
-
-    loop.set_quality_level.side_effect = set_quality_level
-    session = MagicMock(game_loop=loop)
-    monkeypatch.setattr(games_router, "get_db", lambda: FakeDb())
-    monkeypatch.setattr(games_router, "SessionLocal", lambda: db_session)
-    monkeypatch.setattr(games_router.session_store, "get", lambda *args, **kwargs: session)
-    monkeypatch.setattr(sse_helpers, "_get_game_state_lock", lambda _game_id: Guard())
-
-    await games_router.update_game_settings(
-        42,
-        UpdateGameSettingsRequest(constraint_level="master"),
-        user_id=7,
-    )
-
-    assert lock_state["entered"] == 1
-    loop.set_quality_level.assert_called_once_with("master")
+        assert not lock.locked()
+        event.listen(engine, "commit", observe_commit)
+        try:
+            async with story_client(user_id) as api:
+                response = await api.patch(
+                    f"/api/games/{game_id}/settings", json={"constraint_level": "master"}
+                )
+                assert response.status_code == 200
+        finally:
+            event.remove(engine, "commit", observe_commit)
+        assert observed == [(True, "master", True, True)]
+        assert not lock.locked() and not calls
+        with SessionLocal() as session:
+            assert session.get(Game, game_id).constraint_level == loop.quality_level == "master"

@@ -206,6 +206,9 @@ class PlayerDataMixin:
     # Structure: [{"week": 0, "summary": "周总结文本", "bonus_effects": {...}}]
     weekly_summaries: list = Field(default_factory=list)
 
+    # Rotates on every confirmed rewind, even when the same event is replayed.
+    save_branch: Optional[str] = None
+
     # Only edited chapters need to reject unversioned illustrations from older workers.
     scene_versions: Dict[str, str] = Field(default_factory=dict)
 
@@ -405,6 +408,8 @@ class PlayerDataMixin:
         data["world_model_data"] = sanitize_world_model_financial_authority(
             data.get("world_model_data")
         )
+        if not data.get("save_branch"):
+            data.pop("save_branch", None)
         ledger = data.get("continuity_ledger")
         if isinstance(ledger, Mapping):
             data["continuity_ledger"] = ContinuityLedger(ledger).to_dict()
@@ -429,6 +434,7 @@ class PlayerDataMixin:
             -recent_decisions:
         ]
         for key in (
+            "save_branch",
             "scene_versions",
             "story_history",
             "four_week_summaries",

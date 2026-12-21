@@ -5,14 +5,13 @@ Includes narrative-style endpoints for style browsing and per-game style updates
 
 import asyncio
 import logging
-import threading
-from collections import defaultdict
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel
 
+from config.feature_flags import get_feature
 from src.ai.narrative.style_manifest import get_default_loader, get_style
 from src.api.deps import get_current_user, get_current_user_optional, get_db
 from src.api.schemas import CreateGameRequest  # 时间回溯存档系统
@@ -26,7 +25,10 @@ from src.api.schemas import (CreateSavePointRequest, GameListItem,
                              ReplaceStoryOriginResponse)
 from src.api.services.daily_worker_save import _mark_orphaned_generation_interrupted  # noqa: F401
 from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
-from src.api.services.session_service import session_service
+from src.api.services.save_point_preview import (
+    confirm_preview, open_preview, resume_committed_session, save_current_snapshot,
+)
+from src.api.services.session_service import require_confirmed_session, session_service
 from src.api.session_store import session_store
 from src.database.models import Game, SessionLocal
 from src.game.game_initializer import GameInitializer
@@ -41,7 +43,6 @@ from src.utils.language import detect_language_from_state
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-_story_origin_locks: defaultdict[int, threading.Lock] = defaultdict(threading.Lock)
 
 
 def _format_utc_timestamp(value: Optional[datetime]) -> Optional[str]:
@@ -228,7 +229,7 @@ async def get_active_game(
 
     logger.info(f"[get_active_game] Found active game for user {user_id}: game_id={active_game_id}")
 
-    live_session = session_service.get(active_game_id, user_id)
+    live_session = await resume_committed_session(session_service.get(active_game_id, user_id))
     if live_session is not None:
         logger.info("[get_active_game] Reusing live session for exact phase recovery")
         return _response_from_live_session(active_game_id, live_session.game_loop)
@@ -288,7 +289,7 @@ async def load_game(
 ):
     """Load a saved game and create a GameLoop session."""
     db = get_db()
-    live_session = session_service.get(game_id, user_id)
+    live_session = await resume_committed_session(session_service.get(game_id, user_id))
     if live_session is not None:
         db.set_active_game(user_id, game_id)
         logger.info("[load_game] Reusing live session for exact phase recovery")
@@ -330,23 +331,29 @@ async def load_game(
 async def save_game(
     game_id: int,
     user_id: int = Depends(get_current_user),
-):
-    """Save current game progress to database.
-
-    使用 SessionService 统一处理 session 获取和恢复逻辑。
-    """
+    if_match: Annotated[Optional[str], Header(alias="If-Match", include_in_schema=False)] = None,
+) -> SaveGameResponse:
+    """Save only the currently committed game."""
+    if if_match is not None:
+        raise HTTPException(status_code=409, detail="use_confirm_save_point")
     session = session_service.get_or_restore(game_id, user_id)
+    if not await asyncio.to_thread(save_current_snapshot, get_db(), session, game_id, user_id):
+        raise HTTPException(status_code=503, detail="Failed to save game")
+    return SaveGameResponse(success=True, message="Game saved")
 
-    db = get_db()
-    state = session.game_loop.get_state()
-    if state is None:
-        raise HTTPException(status_code=400, detail="No game state to save")
 
-    success = db.save_game_progress(game_id, state)
-    return SaveGameResponse(
-        success=success,
-        message="Game saved" if success else "Failed to save game",
-    )
+@router.post("/{game_id}/confirm-save-point", response_model=SaveGameResponse)
+async def confirm_save_point(
+    game_id: int,
+    if_match: Annotated[str, Header(alias="If-Match")],
+    user_id: int = Depends(get_current_user),
+) -> SaveGameResponse:
+    """Confirm an owned preview once. Older servers must fail closed on this URL."""
+    if not get_feature("save_point_confirmation"):
+        raise HTTPException(status_code=409, detail="save_point_confirmation_disabled")
+    if not await asyncio.to_thread(confirm_preview, get_db(), game_id, user_id, if_match):
+        raise HTTPException(status_code=503, detail="Failed to confirm save point")
+    return SaveGameResponse(success=True, message="Save point confirmed")
 
 
 @router.delete("/{game_id}", response_model=MessageResponse)
@@ -398,7 +405,7 @@ async def create_save_point(
     game_id: int,
     req: Optional[CreateSavePointRequest] = None,
     user_id: int = Depends(get_current_user),
-):
+) -> SaveGameResponse:
     """
     ★ 创建存档点（手动存档）。
 
@@ -406,13 +413,10 @@ async def create_save_point(
     """
     session = session_service.get_or_restore(game_id, user_id)
 
-    db = get_db()
-    state = session.game_loop.get_state()
-    if state is None:
-        raise HTTPException(status_code=400, detail="No game state to save")
-
-    save_name = req.save_name if req else None
-    state_id = db.create_save_point(game_id, user_id, state, save_name)
+    state_id = await asyncio.to_thread(
+        save_current_snapshot, get_db(), session, game_id, user_id,
+        manual=True, save_name=req.save_name if req else None,
+    )
 
     if state_id:
         return SaveGameResponse(
@@ -497,51 +501,25 @@ async def get_state_timeline(
     )
 
 
-@router.get("/load-save-point/{state_id}", response_model=GameStateResponse)
+@router.get(
+    "/load-save-point/{state_id}",
+    response_model=GameStateResponse,
+    responses={200: {"headers": {"ETag": {
+        "description": "Single-use preview token for the corresponding save request.",
+        "schema": {"type": "string"},
+    }}}},
+)
 async def load_save_point(
     state_id: int,
     user_id: int = Depends(get_current_user),
-):
-    """
-    ★ 加载特定存档点（时间回溯）。
-
-    恢复到指定存档点的游戏状态。
-    """
-    db = get_db()
-    state_data = db.load_save_point(state_id, user_id)
-
-    if state_data is None:
-        raise HTTPException(status_code=404, detail="Save point not found or not owned by user")
-
-    game_id = state_data.get("_game_id")
-
-    # 确定语言
-    language = detect_language_from_state(state_data)
-
-    # 创建 GameLoop 并加载状态
-    constraint_level = state_data.get("constraint_level", "expert") if state_data else "expert"
-    game_loop = GameLoop(language=language, quality_level=constraint_level)
-    if not isinstance(game_id, int) or isinstance(game_id, bool) or game_id < 1:
-        raise HTTPException(status_code=404, detail="Invalid save point")
-    bind_daily_worker(game_loop, game_id)
-    game_loop.load_game(state_data)
-
-    # 存储到会话
-    session_store.put(game_id, game_loop, user_id=user_id, language=language)  # type: ignore[arg-type]
-
-    # 更新活跃游戏
-    db.set_active_game(user_id, game_id)  # type: ignore[arg-type]
-
-    state = game_loop.get_state()
-    return GameStateResponse(
-        game_id=game_id,  # type: ignore[arg-type]
-        player_state=_public_player_state(state, game_loop),
-        progress=game_loop.get_progress(),
-        round_info=game_loop.get_round_info(),
-        current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
-        timeline=_timeline_from_state(state),
-        constraint_level=constraint_level,
-    )
+    response: Response = None,  # type: ignore[assignment]
+) -> GameStateResponse:
+    """Preview an owned snapshot. Send its ETag as If-Match to POST /{game_id}/confirm-save-point."""
+    session = await asyncio.to_thread(open_preview, state_id, user_id)
+    if response is not None and session.preview is not None:
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["ETag"] = session.preview.etag
+    return _response_from_live_session(session.game_id, session.game_loop)
 
 
 @router.patch("/{game_id}/character-settings", response_model=MessageResponse)
@@ -564,6 +542,8 @@ async def update_character_settings(
     )
 
     with _get_game_state_lock(game_id):
+        game_session = session_store.get(game_id, user_id=user_id)
+        require_confirmed_session(game_session)
         db = get_db()
         state_data = db.load_saved_game(game_id, user_id)
         if state_data is None:
@@ -614,7 +594,6 @@ async def update_character_settings(
                 and state_data.get("life_vision") != req.life_vision
             )
         )
-        game_session = session_store.get(game_id, user_id)
         if settings_changed and game_session and game_session.game_loop and game_session.game_loop.player_state:
             game_session.game_loop.player_state.character_settings = merged_settings
             if req.player_name is not None and req.player_name.strip():
@@ -641,7 +620,11 @@ async def replace_story_origin(
     user_id: int = Depends(get_current_user),
 ):
     """Atomically replace the complete origin of an unplayed owned draft."""
-    with _story_origin_locks[game_id]:
+    from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
+
+    with _get_game_state_lock(game_id):
+        game_session = session_store.get(game_id, user_id=user_id)
+        require_confirmed_session(game_session)
         db = get_db()
         state_data = db.load_saved_game(game_id, user_id)
         if state_data is None:
@@ -694,7 +677,6 @@ async def replace_story_origin(
 
         # Durability is the commit point. A live session sees the new revision
         # only after the complete state snapshot has been saved successfully.
-        game_session = session_store.get(game_id, user_id)
         if game_session and game_session.game_loop:
             game_session.game_loop.load_game(player_state.to_dict())
             game_session.clear_options_cache()
@@ -734,8 +716,9 @@ async def update_game_settings(
             # concurrent A/B PATCH requests observe the same serial order in
             # persistence and in the active session.
             with _get_game_state_lock(game_id):
-                db_session = SessionLocal()
                 game_session = session_store.get(game_id, user_id=user_id)
+                require_confirmed_session(game_session)
+                db_session = SessionLocal()
                 game_loop = game_session.game_loop if game_session else None
                 previous_live_quality = (
                     getattr(game_loop, "quality_level", None) if game_loop else None
@@ -863,29 +846,30 @@ async def update_narrative_style(
     if not manifest:
         raise HTTPException(status_code=400, detail=f"Unknown style_id: {req.style_id}")
 
-    db_session = SessionLocal()
-    try:
-        game = (
-            db_session.query(Game).filter(Game.game_id == game_id, Game.user_id == user_id).first()
-        )
-        if not game:
-            raise HTTPException(status_code=404, detail="Game not found")
+    from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
 
-        setting_changed = game.narrative_style_id != req.style_id
-        game.narrative_style_id = req.style_id  # type: ignore[assignment]
-        db_session.commit()
-    finally:
-        db_session.close()
+    with _get_game_state_lock(game_id):
+        game_session = session_store.get(game_id, user_id=user_id)
+        require_confirmed_session(game_session)
+        db_session = SessionLocal()
+        try:
+            game = (
+                db_session.query(Game).filter(Game.game_id == game_id, Game.user_id == user_id).first()
+            )
+            if not game:
+                raise HTTPException(status_code=404, detail="Game not found")
 
-    # 同步更新会话中的 style
-    game_session = session_store.get(game_id, user_id=user_id)
-    if game_session and game_session.game_loop:
-        from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
-        from src.services.daily_recommended_prefetch import (
-            refresh_daily_recommended_prefetch_for_current_event,
-        )
+            setting_changed = game.narrative_style_id != req.style_id
+            game.narrative_style_id = req.style_id  # type: ignore[assignment]
+            db_session.commit()
+        finally:
+            db_session.close()
 
-        with _get_game_state_lock(game_id):
+        if game_session and game_session.game_loop:
+            from src.services.daily_recommended_prefetch import (
+                refresh_daily_recommended_prefetch_for_current_event,
+            )
+
             game_session.game_loop.narrative_style_id = req.style_id  # type: ignore[attr-defined]
             if game_session.game_loop.player_state:
                 game_session.game_loop.player_state.narrative_style_id = req.style_id
@@ -895,13 +879,13 @@ async def update_narrative_style(
                     user_id=user_id,
                     game_loop=game_session.game_loop,
                 )
-    elif setting_changed:
-        state_data = get_db().load_saved_game(game_id, user_id)
-        if isinstance(state_data, dict):
-            _invalidate_daily_prefetch_for_saved_state(
-                game_id=game_id,
-                state_data=state_data,
-            )
+        elif setting_changed:
+            state_data = get_db().load_saved_game(game_id, user_id)
+            if isinstance(state_data, dict):
+                _invalidate_daily_prefetch_for_saved_state(
+                    game_id=game_id,
+                    state_data=state_data,
+                )
 
     return MessageResponse(success=True, message="Narrative style updated")
 

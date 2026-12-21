@@ -320,7 +320,7 @@ async def make_choice_sync(
         if daily_mode:
             return _settle_daily_choice(
                 game_loop, game_id, event_id=req.event_id, revision=req.revision,
-                option_index=req.option_index,
+                option_index=req.option_index, session=session,
             )
         game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(
             game_loop, game_id

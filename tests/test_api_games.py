@@ -430,7 +430,16 @@ class TestLoadGame:
             assert response.status_code == 200
             restored = session_store.get(game_id, user_id).game_loop
             try:
-                assert restored is not loop and restored._persist_daily_postprocess_state()
+                assert restored is not loop and not restored._daily_postprocess_persist_callback
+                saved = client.post(
+                    f"/api/games/{game_id}/confirm-save-point",
+                    headers={
+                        "Authorization": f"Bearer {create_token(user_id)}",
+                        "If-Match": response.headers["etag"],
+                    },
+                )
+                assert saved.status_code == 200
+                assert saved.json()["success"] and restored._persist_daily_postprocess_state()
                 latest = db.load_saved_game(game_id, user_id)
                 assert latest["current_event_data"] == loop.current_event.model_dump()
                 assert not calls

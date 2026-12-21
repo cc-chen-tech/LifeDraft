@@ -10,7 +10,7 @@ from uuid import uuid4
 from sqlalchemy import case, or_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session
 
 from src.database.models import DailyRecommendedPrefetch, Game
 
@@ -483,6 +483,18 @@ class DailyRecommendedPrefetchRepository:
             query = query.filter(
                 DailyRecommendedPrefetch.option_index != selected_option_index
             )
+        return self._invalidate(query)
+
+    def invalidate_game(self, game_id: int) -> int:
+        """Cancel all outstanding leases in the transaction that switches branches."""
+        return self._invalidate(
+            self.db.query(DailyRecommendedPrefetch).filter(
+                DailyRecommendedPrefetch.game_id == game_id,
+                DailyRecommendedPrefetch.status.notin_(TERMINAL_STATUSES),
+            )
+        )
+
+    def _invalidate(self, query: Query[DailyRecommendedPrefetch]) -> int:
         updated = query.update(
             {
                 DailyRecommendedPrefetch.status: "invalidated",

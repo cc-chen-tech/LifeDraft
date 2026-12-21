@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
@@ -12,7 +11,6 @@ from src.game.state import PlayerState
 import pytest
 
 pytestmark = [pytest.mark.api]
-
 
 
 client = TestClient(app)
@@ -280,31 +278,23 @@ class TestCharacterSettingsUpdateAPIContract:
         assert "wealth" not in saved_state["character_settings"]
         assert "wealth" not in saved_state
 
+    @pytest.mark.usefixtures("story_edit_db")
     def test_update_character_settings_keeps_live_response_and_next_save_sanitized(
         self,
     ) -> None:
         """A PATCH must not reintroduce retired keys into the live session."""
-        db = MagicMock()
-        db.load_saved_game.return_value = {
-            "player_name": "林岚",
-            "life_vision": "经营一家社区书店",
-            "age": 31,
-            "week": 0,
-            "current_round": 0,
-            "character_settings": {"era": {"era_name": "现代上海"}},
-        }
-        db.save_game_progress.return_value = True
+        from scripts.model_smoke import _create_owned_fixture
+        from src.api.deps import create_token
+        from src.api.session_store import session_store
+        from src.database.singletons import get_game_db
+        from tests.story_snapshot_fixture import snapshots
 
-        live_state = PlayerState.from_dict(db.load_saved_game.return_value)
-        game_loop = SimpleNamespace(
-            player_state=live_state,
-            get_state=lambda: live_state,
-            get_progress=lambda: {},
-            get_round_info=lambda: {},
-            current_event=None,
-            quality_level="expert",
+        owner, game_id = _create_owned_fixture(language="zh")
+        state = PlayerState(
+            player_name="林岚", life_vision="经营一家社区书店", age=31,
+            character_settings={"era": {"era_name": "现代上海"}},
         )
-        live_session = SimpleNamespace(game_loop=game_loop)
+        assert get_game_db().save_game_progress(game_id, state)
         nested_legacy_settings = {
             "family": {
                 "description": "家里经营小店",
@@ -321,34 +311,32 @@ class TestCharacterSettingsUpdateAPIContract:
             }
         }
 
-        with patch("src.api.deps.decode_token", return_value=1), patch(
-            "src.api.routers.games.get_db", return_value=db
-        ), patch(
-            "src.api.routers.games.session_store.get", return_value=live_session
-        ):
-            patch_response = client.patch(
-                "/api/games/77/character-settings",
-                json={"character_settings": nested_legacy_settings},
-                headers={"Authorization": "Bearer test-token"},
+        url = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(owner)}"}
+        assert client.get(url, headers=headers).status_code == 200
+        loop = session_store.get(game_id, owner).game_loop
+        try:
+            response = client.patch(
+                url + "/character-settings", json={"character_settings": nested_legacy_settings},
+                headers=headers,
             )
-            live_response = client.get(
-                "/api/games/77",
-                headers={"Authorization": "Bearer test-token"},
-            )
-            save_response = client.post(
-                "/api/games/77/save",
-                headers={"Authorization": "Bearer test-token"},
-            )
-
-        assert patch_response.status_code == 200
-        assert live_response.status_code == 200
-        assert save_response.status_code == 200
-        assert live_state.character_settings["family"]["description"] == "家里经营小店"
-        assert live_state.character_settings["family"]["audit"][0]["details"]["note"] == "保留"
-        _assert_no_legacy_keys(live_state.to_dict())
-        _assert_no_legacy_keys(live_response.json()["player_state"])
-        for call in db.save_game_progress.call_args_list:
-            _assert_no_legacy_keys(call.args[1].to_dict())
+            assert response.status_code == 200
+            live = client.get(url, headers=headers)
+            assert live.status_code == 200
+            assert client.post(url + "/save", headers=headers).status_code == 200
+            family = loop.player_state.character_settings["family"]
+            assert family["description"] == "家里经营小店"
+            assert family["audit"][0]["details"]["note"] == "保留"
+            _assert_no_legacy_keys(loop.player_state.to_dict())
+            _assert_no_legacy_keys(live.json()["player_state"])
+            written = snapshots(game_id)[1:]
+            assert len(written) == 2
+            for snapshot in written:
+                assert snapshot["character_settings"]["family"] == family
+                _assert_no_legacy_keys(snapshot)
+        finally:
+            session_store.remove(game_id, owner)
+            loop.shutdown()
 
     def test_update_character_settings_can_replace_stale_identity_before_play(self) -> None:
         """已有 gameId 继续创建新角色时，应同步覆盖旧 player_name/life_vision。"""

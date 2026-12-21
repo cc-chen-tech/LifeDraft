@@ -27,6 +27,12 @@ from src.utils.language import detect_language_from_state
 logger = logging.getLogger(__name__)
 
 
+def require_confirmed_session(session: Optional[GameLoopSession]) -> None:
+    """A settings change may target a dormant game, never a temporary preview."""
+    if getattr(session, "preview", None) is not None:
+        raise HTTPException(status_code=409, detail="save_point_confirmation_required")
+
+
 class SessionService:
     """统一的会话管理服务。
 
@@ -66,6 +72,7 @@ class SessionService:
             HTTPException: 404 如果游戏不存在
         """
         session = session_store.get(game_id, user_id)
+        require_confirmed_session(session)
         if session is not None:
             return session
 

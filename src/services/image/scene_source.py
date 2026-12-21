@@ -68,6 +68,12 @@ class SceneSource:
             return self.story_text + "\n\n" + self.continuation
         return self.story_text
 
+    def for_stage(self, stage: str) -> "SceneSource":
+        """The event precedes the choice. Only result art belongs to its outcome."""
+        if stage == "event":
+            return replace(self, choice="", continuation="")
+        return self
+
     def migrated_from(self, saved: "SceneSource") -> bool:
         # Loading can convert a weekly save before the owner writes the new
         # calendar. Only settled history trims both parts. A pending event
