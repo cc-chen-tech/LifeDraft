@@ -788,7 +788,8 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
             try:
                 _verify_generation_key(game_loop, game_id, operation.key)
                 draft, transaction = private_generation(
-                    game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id
+                    game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id,
+                    source_digest=operation.key.source_digest,
                 )
                 if transaction:
                     if not _set_generation_resume_view(
@@ -1379,7 +1380,8 @@ def _run_daily_regeneration_operation_impl(
         with _get_game_state_lock(game_id):
             _verify_generation_key(game_loop, game_id, operation.key)
             draft, transaction = private_generation(
-                game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id
+                game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id,
+                source_digest=operation.key.source_digest,
             )
             event = regenerate_daily_event_atomically(
                 draft,
@@ -1467,6 +1469,7 @@ def _daily_slot_matches(operation, key: EventGenerationKey) -> bool:
 def _get_or_start_daily_operation(
     game_loop: Any, game_id: int, session: Any, requested_intent: Any,
     last_event_id: Optional[int], *, regeneration_digest: Optional[str] = None,
+    source_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     """Resolve and coalesce every daily ensure/replacement request."""
 
@@ -1477,7 +1480,7 @@ def _get_or_start_daily_operation(
     key = _build_daily_operation_key(game_id, game_loop, resolution)
     return _join_or_start_operation(
         game_loop, game_id, session, key, requested_intent, current_event, last_event_id,
-        regeneration_digest=regeneration_digest,
+        regeneration_digest=regeneration_digest, source_digest=source_digest,
     )
 
 
@@ -1485,13 +1488,17 @@ def _join_or_start_operation(
     game_loop: Any, game_id: int, session: Any, key: EventGenerationKey,
     requested_intent: str, current_event: Any, last_event_id: Optional[int],
     *, regeneration_digest: Optional[str] = None,
+    source_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     # Joining a stream must not block the event loop behind the provider call.
     current = session.event_generation.current()
-    if regeneration_digest:
-        key = replace(key, regeneration_digest=regeneration_digest)
-    elif last_event_id is not None:
-        if current is not None and _daily_slot_matches(current, key) and current.key.stage == key.stage:
+    if regeneration_digest or source_digest:
+        key = replace(key, regeneration_digest=regeneration_digest, source_digest=source_digest)
+    if not regeneration_digest and last_event_id is not None:
+        if (
+            current is not None and _daily_slot_matches(current, key) and current.key.stage == key.stage
+            and (not source_digest or current.key.source_digest == source_digest)
+        ):
             # Recheck the committed version at delivery, including after a subscriber pause.
             return current, False
         if requested_intent == "replace_current":
@@ -1518,11 +1525,13 @@ def _join_or_start_operation(
 def get_or_start_regeneration(
     game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int] = None,
     *, regeneration_digest: Optional[str] = None,
+    source_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     """Synchronous, streaming and reconnect requests share one producer per slot."""
     if is_daily_timeline(game_loop.player_state):
         return _get_or_start_daily_regeneration(
-            game_loop, game_id, session, last_event_id, regeneration_digest=regeneration_digest
+            game_loop, game_id, session, last_event_id,
+            regeneration_digest=regeneration_digest, source_digest=source_digest,
         )
     current = game_loop.current_event
     key = EventGenerationKey(
@@ -1534,13 +1543,14 @@ def get_or_start_regeneration(
     )
     return _join_or_start_operation(
         game_loop, game_id, session, key, "replace_current", current, last_event_id,
-        regeneration_digest=regeneration_digest,
+        regeneration_digest=regeneration_digest, source_digest=source_digest,
     )
 
 
 def _get_or_start_daily_regeneration(
     game_loop: Any, game_id: int, session: Any, last_event_id: Optional[int],
     *, regeneration_digest: Optional[str] = None,
+    source_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
     """Compatibility wrapper for the daily replacement subscriber."""
 
@@ -1550,7 +1560,7 @@ def _get_or_start_daily_regeneration(
         session,
         "replace_current",
         last_event_id,
-        regeneration_digest=regeneration_digest,
+        regeneration_digest=regeneration_digest, source_digest=source_digest,
     )
 
 
@@ -1561,11 +1571,13 @@ async def _stream_daily_regeneration_operation(
     *,
     last_event_id: Optional[int],
     regeneration_digest: Optional[str] = None,
+    source_digest: Optional[str] = None,
 ):
     """Subscribe or reconnect to one durable daily replacement transaction."""
     try:
         operation, should_start = get_or_start_regeneration(
-            game_loop, game_id, session, last_event_id, regeneration_digest=regeneration_digest
+            game_loop, game_id, session, last_event_id,
+            regeneration_digest=regeneration_digest, source_digest=source_digest,
         )
     except StaleRegeneration:
         yield _generation_conflict_frame()
@@ -1604,7 +1616,8 @@ def regenerate_weekly_event(
         if key:
             _verify_generation_key(game_loop, game_id, key)
         game_loop, transaction = private_generation(
-            game_loop, game_id, session, regeneration_receipt_id=regeneration_receipt_id
+            game_loop, game_id, session, regeneration_receipt_id=regeneration_receipt_id,
+            source_digest=key.source_digest if key else None,
         )
         state = game_loop.player_state
         before = copy.deepcopy(state)
@@ -1657,6 +1670,7 @@ def _clear_replaced_cache(session: Any) -> None:
 async def stream_regenerate(
     game_loop, game_id: int, session=None, last_event_id: Optional[int] = None,
     *, regeneration_digest: Optional[str] = None,
+    source_digest: Optional[str] = None,
 ):
     """Subscribe to a committed replacement without owning its worker."""
     if session is None:
@@ -1664,7 +1678,7 @@ async def stream_regenerate(
         session = GameLoopSession(game_loop=game_loop, game_id=game_id)
     async for frame in _stream_daily_regeneration_operation(
         game_loop, game_id, session, last_event_id=last_event_id,
-        regeneration_digest=regeneration_digest,
+        regeneration_digest=regeneration_digest, source_digest=source_digest,
     ):
         yield frame
 

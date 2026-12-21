@@ -13,7 +13,7 @@
 import { create } from "zustand";
 import type {
   GameStateResponse,
-  EventOption,
+  GameEvent,
   PlayerState,
   GameProgress,
   RoundInfo,
@@ -111,18 +111,10 @@ function _writePersistedState(gameId: number | null): void {
 
 const _persisted = _readPersistedState();
 
-type RecoveredCurrentEvent = {
-  story: string;
-  options: EventOption[];
-  event_id?: string;
-  revision?: number;
-  story_date?: string;
-  delivery_notice?: CurrentEventData["delivery_notice"];
-};
-
-function recoverCurrentEvent(rawEvent: CurrentEventData | null): RecoveredCurrentEvent | null {
+function recoverCurrentEvent(rawEvent: CurrentEventData | null, saveBranch?: string): GameEvent | null {
   if (!rawEvent) return null;
   return {
+    ...(saveBranch ? { save_branch: saveBranch } : {}),
     story: rawEvent.event_description || rawEvent.story_text || "",
     options: rawEvent.options || [],
     ...(rawEvent.event_id ? { event_id: rawEvent.event_id } : {}),
@@ -135,7 +127,7 @@ function recoverCurrentEvent(rawEvent: CurrentEventData | null): RecoveredCurren
 // The active-session and explicit save endpoints both return GameStateResponse.
 export function prepareGameSnapshot(state: GameStateResponse) {
   const rawEvent = state.current_event as (CurrentEventData & { story?: string }) | null;
-  const event = recoverCurrentEvent(rawEvent);
+  const event = recoverCurrentEvent(rawEvent, state.player_state?.save_branch);
   if (event && !event.story && typeof rawEvent?.story === "string") {
     event.story = rawEvent.story;
   }
@@ -159,7 +151,7 @@ export function prepareGameSnapshot(state: GameStateResponse) {
 // 浅比较辅助函数
 const KEY_FIELDS = [
   "energy", "mood", "knowledge", "wealth", "age", "week", "current_round",
-  "timeline_version", "timeline", "day_history",
+  "timeline_version", "timeline", "day_history", "save_branch",
 ];
 
 function resumeViewChanged(
@@ -201,14 +193,14 @@ export interface SessionState {
   setGameId: (gameId: number) => void;
   setGameSession: (gameId: number, sessionId: string) => void;
   loadGameState: (gameId: number) => Promise<{
-    event: RecoveredCurrentEvent | null;
+    event: GameEvent | null;
     storyText: string;
     characterSettings?: CharacterSettings;
     playerName?: string;
     constraintLevel?: "fast" | "expert" | "master";
   }>;
   syncState: (options?: { gameId?: number; signal?: AbortSignal }) => Promise<{
-    event: RecoveredCurrentEvent | null;
+    event: GameEvent | null;
     hasNewOptions: boolean;
     eventStory?: string;
   } | void>;
@@ -319,7 +311,7 @@ export const useSessionStore = create<SessionState>()(
       }
 
       const rawEvent = state.current_event as CurrentEventData | null;
-      const event = recoverCurrentEvent(rawEvent);
+      const event = recoverCurrentEvent(rawEvent, state.player_state?.save_branch);
 
       const currentState = get();
       const updates: Partial<SessionState> = {};

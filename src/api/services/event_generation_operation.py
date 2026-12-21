@@ -27,6 +27,7 @@ class EventGenerationKey:
     base_event_id: str = ""
     base_revision: int = 0
     regeneration_digest: Optional[str] = field(default=None, repr=False)
+    source_digest: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -198,6 +199,8 @@ class EventGenerationCoordinator:
                 ) == (key.game_id, key.week, key.round_number)
                 if same_slot:
                     # A retry must never subscribe to a different replacement.
+                    if key.source_digest and current.key.source_digest != key.source_digest:
+                        raise StaleRegeneration("A different source is in progress")
                     if key.regeneration_digest and current.key.regeneration_digest != key.regeneration_digest:
                         raise StaleRegeneration("A different operation is in progress")
                     return current, False

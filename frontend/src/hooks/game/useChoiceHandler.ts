@@ -203,8 +203,8 @@ export function useChoiceHandler({
         ) {
           setStoryText(event.story);
           setOptions(event.options);
-          const { story, options, event_id, revision, story_date, delivery_notice } = event;
-          setCurrentEvent({ story, options, event_id, revision, story_date, delivery_notice });
+          const { story, options, event_id, revision, story_date, delivery_notice, save_branch } = event;
+          setCurrentEvent({ story, options, event_id, revision, story_date, delivery_notice, save_branch });
           setPhase("options");
         } else {
           announceDailySettlement(timeline, day.transition_text, day.choice);

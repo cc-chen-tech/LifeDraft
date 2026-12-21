@@ -27,6 +27,29 @@ def selection_bounds(full_story: str, segment: str) -> tuple[str, str]:
     return full_story[:start], full_story[start + len(segment) :]
 
 
+def story_source_digest(event: GameEvent, save_branch: Optional[str] = None) -> str:
+    """Digest only the exact playable source, before any regeneration work.
+
+    Match storySource.ts. GameEvent validates effect deltas as integers. Encode
+    maps as ordered pairs so numeric names and JSON key order cannot interfere.
+    """
+    def pairs(fields: dict[str, Any]) -> list[list[Any]]:
+        return [
+            [name, pairs(value) if isinstance(value, dict) else value]
+            for name, value in sorted(fields.items(), key=lambda item: item[0].encode("utf-16-be"))
+        ]
+
+    source = [
+        event.event_id, event.revision, event.story_date, event.event_description,
+        [[opt.text, opt.likely_choice, opt.transition_text, pairs(opt.effects)] for opt in event.options],
+    ]
+    # A restored save can have the exact same event and options. Preserve the
+    # original digest for unbranched saves and older clients.
+    if save_branch:
+        source.append(save_branch)
+    return hashlib.sha256(json.dumps(source, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
 def require_source_event(event: GameEvent, saved: Any) -> None:
     """Old weekly snapshots may predate event ids, dates and revisions."""
     if (

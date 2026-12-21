@@ -26,10 +26,31 @@ from tests.test_story_commit_boundaries import refuse_write
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("isolated_story_settings")]
 
 
+EN_ORIGINAL = "Mara reached the tower.\r\n\r\nA bell rang below."
+EN_OPTIONS = [
+    {"text": "Visit the guard", "effects": {"mood": 1}, "likely_choice": True},
+    {"text": "Examine the coast", "effects": {"energy": -1}},
+    {"text": "Read the letter", "effects": {"knowledge": 1}},
+]
+EN_GENERATION = (
+    (
+        "Mara studied the road from the tower. The watchman traced the winding path down to the "
+        "wharf, his finger resting on the spot where two carts had vanished in the fog.\n\n"
+        "She unrolled a damp letter. The captain had given a different account of the crossing. "
+        "Somewhere below them a horse stamped twice against the boards. She folded the letter "
+        "and hurried down to the gate.",
+        "stop",
+    ),
+    GENERATION[1],
+    (json.dumps({"options": EN_OPTIONS}), "stop"),
+)
+
+
 @pytest.fixture
-def provider(monkeypatch):
+def provider(monkeypatch, request):
     from config.settings import settings
 
+    generation = getattr(request, "param", GENERATION)
     requests, entered, release = [], Event(), Event()
     release.set()
 
@@ -40,7 +61,7 @@ def provider(monkeypatch):
             requests.append(self.path)
             entered.set()
             assert release.wait(10)
-            text, reason = GENERATION[index % len(GENERATION)]
+            text, reason = generation[index % len(generation)]
             stream = request.get("stream", False)
             choice = {"index": 0, "finish_reason": reason}
             choice["delta" if stream else "message"] = {"role": "assistant", "content": text}
@@ -79,14 +100,15 @@ def provider(monkeypatch):
 
 
 @contextmanager
-def game_session(daily, *, current=True):
-    user, game = _create_owned_fixture(language="zh", constraint_level="expert")
+def game_session(daily, *, current=True, language="zh"):
+    user, game = _create_owned_fixture(language=language, constraint_level="expert")
+    name = "于谦" if language == "zh" else "Mara"
     state = PlayerState(
-        player_name="于谦",
+        player_name=name,
         age=25,
-        life_vision="核实边关情况",
+        life_vision="核实边关情况" if language == "zh" else "Inspect the coastal road",
         character_settings={
-            "name": "于谦",
+            "name": name,
             "era": {"year": 1421, "era_description": "明永乐十九年"},
             "age": {"age": 25},
             "relationships": {"key_people": []},
@@ -97,8 +119,8 @@ def game_session(daily, *, current=True):
         state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=1)
     if current:
         state.current_event_data = GameEvent(
-            event_description=ORIGINAL,
-            options=OPTIONS,
+            event_description=ORIGINAL if language == "zh" else EN_ORIGINAL,
+            options=OPTIONS if language == "zh" else EN_OPTIONS,
             event_id="tower",
             revision=3,
             story_date="1421-04-11" if daily else "",
@@ -109,11 +131,11 @@ def game_session(daily, *, current=True):
     def reload_session():
         session_store.remove(game, user)
         loop = GameLoop(
-            language="zh", ai_generator=EventGenerator(use_cache=False), quality_level="expert"
+            language=language, ai_generator=EventGenerator(use_cache=False), quality_level="expert"
         )
         loops.append(loop)
         loop.load_game(get_game_db().load_saved_game(game, user))
-        return session_store.put(game, loop, user_id=user, language="zh")
+        return session_store.put(game, loop, user_id=user, language=language)
 
     try:
         reload_session()
@@ -125,8 +147,10 @@ def game_session(daily, *, current=True):
             loop.ai_generator.ai_client.require_openai_client().close()
 
 
-async def regenerate(api, game, operation, *, stream=True, cursor=None):
+async def regenerate(api, game, operation, *, stream=True, cursor=None, source=None):
     headers = {"X-Operation-ID": operation} if operation else {}
+    if source is not None:
+        headers["X-Story-Source-SHA256"] = source
     if cursor is not None:
         headers["Last-Event-ID"] = str(cursor)
     url = f"/api/games/{game}/regenerate"
@@ -697,3 +721,201 @@ async def test_invalid_explicit_operation_ids_are_rejected_before_any_provider_w
             first = completed(await regenerate(api, game, f"  {op}  ", stream=stream))
             assert completed(await regenerate(api, game, op, stream=not stream)) == first
             assert len(requests) == 3
+
+
+# Also exercised by the browser's real HTTP transport in storySnapshotRecovery.test.ts.
+ORIGINAL_SOURCES = {
+    ("zh", True): "48824c7a610fc43ff7f2e6314048a83cd273eac55da37f6dfda1c8af6108d947",
+    ("zh", False): "810caacfd1644277b945a56a0e5d4017abe1393624655415c5c85a6058358059",
+    ("en", True): "0be3e366584dc78e63df1a551524ef11edec1243b3b7cb69125d3f6037bb3222",
+    ("en", False): "f210a51804a4215263a83228c5f4f630504d8d182bf85bc2b907b6d19e43fb5d",
+}
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "language,provider", [("zh", GENERATION), ("en", EN_GENERATION)], indirect=["provider"]
+)
+async def test_new_action_from_stale_tab_cannot_regenerate_another_tabs_revision(
+    provider, language, daily, stream
+):
+    requests, _, _ = provider
+    source = ORIGINAL_SOURCES[language, daily]
+    operation = str(uuid4())
+    with game_session(daily, language=language) as (game, user, reload_session):
+        async with client(user) as stale_tab, client(user) as current_tab:
+            path = f"/api/games/{game}"
+            first = (await stale_tab.get(path)).json()["current_event"]
+            assert first == (await current_tab.get(path)).json()["current_event"]
+            assert first["revision"] == 3
+            second = completed(
+                await regenerate(current_tab, game, operation, source=source, stream=not stream)
+            )
+            assert second["revision"] == 4 and len(requests) == 3
+            assert ("木窗" if language == "zh" else "Mara studied") in second["event_description"]
+            before = snapshots(game)
+            stale(await regenerate(stale_tab, game, str(uuid4()), source=source, stream=stream))
+            assert snapshots(game) == before and len(requests) == 3
+            reload_session()
+            # A committed receipt wins over its now-outdated source precondition.
+            assert completed(
+                await regenerate(current_tab, game, operation, source=source, stream=stream)
+            ) == second
+            assert completed(await regenerate(current_tab, game, operation, source=source, cursor=-1)) == second
+            assert (await stale_tab.get(path)).json()["current_event"] == second
+            # A separate ordinary read/reconnect must still serve the current version.
+            headers = {"Last-Event-ID": "0", "X-Operation-ID": str(uuid4())}
+            assert completed(await stale_tab.get(f"{path}/event", headers=headers)) == second
+            assert (await stale_tab.post(f"{path}/event-sync")).json() == second
+            assert snapshots(game) == before and len(requests) == 3
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("field", ["story", "choices"])
+async def test_source_covers_the_saved_content_even_without_an_operation_id(provider, daily, field):
+    requests, _, _ = provider
+    source = ORIGINAL_SOURCES["zh", daily]
+    with game_session(daily) as (game, user, reload_session):
+        loop = session_store.get(game, user).game_loop
+        variant = loop.player_state.model_copy(deep=True)
+        if field == "story":
+            variant.current_event_data["event_description"] += "\r\n一封新的信送到了。"
+        else:
+            variant.current_event_data["options"].reverse()
+        assert get_game_db().save_game_progress(game, variant)
+        reload_session()
+        before = snapshots(game)
+        async with client(user) as api:
+            stale(await regenerate(api, game, None, source=source))
+            stale(await regenerate(api, game, str(uuid4()), stream=False, source=source))
+        assert not requests and snapshots(game) == before
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_source_header_is_checked_for_duplicates_and_allowed_through_cors(provider, stream):
+    requests, _, _ = provider
+    with game_session(True) as (game, user, _):
+        async with client(user) as api:
+            url = f"/api/games/{game}/regenerate" + ("-stream" if stream else "")
+            name = "X-Story-Source-SHA256"
+            response = await api.options(url, headers={
+                "Origin": "http://localhost:3000",
+                "Access-Control-Request-Method": "GET" if stream else "POST",
+                "Access-Control-Request-Headers": f"{name}, X-Operation-ID, Last-Event-ID",
+            })
+            assert response.status_code == 200
+            for values in [[""], ["z" * 64], ["a" * 65], ["b" * 64, "c" * 64]]:
+                headers = [(name, value) for value in values]
+                result = (
+                    await api.get(url, headers=headers)
+                    if stream
+                    else await api.post(url, headers=headers, json={})
+                )
+                assert result.status_code == 400
+        assert not requests
+
+
+def test_source_digest_matches_browser_for_validated_effects_and_exact_unicode():
+    from src.game.story_edit import story_source_digest
+
+    event = GameEvent(
+        event_id="b🦊",
+        revision=3,
+        story_date="1421-04-11",
+        event_description="  书信\r\n\n🌫️ The key.  ",
+        options=[
+            {
+                "text": "留守",
+                "likely_choice": True,
+                "effects": {
+                    "relationships": {"\ue000": 4, "🔑": 3, "2": -1, "1": 1, "12": 2},
+                    "mood": 1,
+                    "energy": 1.5,  # Not a playable effect. GameEvent drops it before delivery.
+                },
+            },
+            {"text": "Go.", "transition_text": "", "effects": {}},
+        ],
+    )
+    assert "energy" not in event.options[0].effects
+    assert story_source_digest(event) == "5e520761407f3ebb8a6b7ed609e552a68b1b150145d9430e8137e21b1a8d5840"
+    assert story_source_digest(event, "abcd" * 8) == "ee59caca3edc373941375b929dbba31c18fe7a35a88c41ad189ffe652e4252e1"
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_rewind_rejects_a_new_action_from_a_tab_showing_the_identical_story(
+    provider, daily, stream
+):
+    from src.game.story_edit import story_source_digest
+    from tests.story_snapshot_fixture import install_newer
+
+    requests, _, _ = provider
+    with game_session(daily) as (game, user, reload_session):
+        url = f"/api/games/{game}"
+        async with client(user) as tab, client(user) as other:
+            original = (await tab.get(url)).json()
+            loop = session_store.get(game, user).game_loop
+            source = ORIGINAL_SOURCES["zh", daily]
+            assert story_source_digest(loop.current_event) == source
+            point = get_game_db().create_save_point(game, user, loop.player_state)
+            install_newer(game, loop)
+            preview = await other.get(f"/api/games/load-save-point/{point}")
+            restored = session_store.get(game, user).game_loop
+            try:
+                confirm = await other.post(
+                    f"{url}/confirm-save-point", headers={"If-Match": preview.headers["etag"]}
+                )
+                assert confirm.status_code == 200 and confirm.json()["success"]
+                current = (await other.get(url)).json()
+                branch = current["player_state"]["save_branch"]
+                assert current["current_event"] == original["current_event"]
+                assert branch and original["player_state"].get("save_branch") != branch
+                before = snapshots(game)
+                stale(await regenerate(tab, game, str(uuid4()), stream=stream, source=source))
+                assert snapshots(game) == before and not requests
+
+                digest = story_source_digest(restored.current_event, branch)
+                operation = str(uuid4())
+                accepted = completed(await regenerate(
+                    other, game, operation, stream=stream, source=digest
+                ))
+                assert accepted["revision"] == 4
+                reload_session()
+                assert completed(await regenerate(
+                    other, game, operation, cursor=-1, source=digest
+                )) == accepted
+                assert len(requests) == 3
+                # Legacy clients without a source header remain supported.
+                assert completed(await regenerate(other, game, str(uuid4())))["revision"] == 5
+                assert len(requests) == 6
+            finally:
+                restored.shutdown()
+
+
+async def test_source_cannot_authorize_generation_if_the_chapter_has_disappeared(provider):
+    requests, _, _ = provider
+    with game_session(True, current=False) as (game, user, _):
+        original = snapshots(game)
+        async with client(user) as api:
+            stale(await regenerate(api, game, str(uuid4()), source=ORIGINAL_SOURCES["zh", True]))
+            assert not requests and snapshots(game) == original
+            event = completed(await api.get(f"/api/games/{game}/event"))
+            assert event["event_description"] == PROSE and len(requests) == 3
+
+
+async def test_wrong_source_cannot_join_inflight_regeneration_even_with_the_same_id(provider):
+    requests, entered, release = provider
+    with game_session(True) as (game, user, _):
+        async with client(user) as api:
+            op = str(uuid4())
+            source = ORIGINAL_SOURCES["zh", True]
+            release.clear()
+            pending = asyncio.create_task(regenerate(api, game, op, source=source))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                stale(await asyncio.wait_for(regenerate(api, game, op, source="0" * 64, cursor=-1), 3))
+                assert len(requests) == 1
+            finally:
+                release.set()
+            assert completed(await pending)["revision"] == 4 and len(requests) == 3
