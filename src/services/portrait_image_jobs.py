@@ -113,7 +113,8 @@ def _job_origin_revision(request: dict[str, Any]) -> Optional[int]:
 
 def _origin_is_current(db: Session, job: PortraitImageGenerationJob) -> bool:
     game = db.query(Game.user_id, Game.created_at).filter_by(game_id=job.game_id).first()
-    if game is None or game.user_id != job.user_id:
+    # Match verify_game_ownership for authenticated jobs on legacy, unassigned saves.
+    if game is None or (game.user_id is not None and game.user_id != job.user_id):
         return False
     if game.created_at and job.created_at and game.created_at > job.created_at:
         return False

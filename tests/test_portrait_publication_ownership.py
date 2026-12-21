@@ -122,6 +122,50 @@ def _enqueue(game_id, source=None):
         return job.job_id
 
 
+@pytest.mark.parametrize("operation", ["generate", "regenerate", "regenerate_fresh"])
+@pytest.mark.parametrize("change", [None, "new_owner", "new_origin"])
+def test_legacy_save_preserves_authenticated_portrait_jobs_until_superseded(
+    portraits, operation, change
+):
+    from src.api.routers.images import verify_game_ownership, verify_image_ownership
+
+    _, storage, requests, game, _, service = portraits
+    with SessionLocal.begin() as db:
+        db.get(Game, game).user_id = None
+    source = None if operation == "generate" else _portrait(storage, game)[0]
+    with SessionLocal() as db:
+        assert verify_game_ownership(db, game, 1).user_id is None
+        request = {"game_id": game, "entity_name": "Traveler", "description": "At the gate"}
+        if source is not None:
+            assert verify_image_ownership(db, source, 1).game_id == game
+            request.update(operation=operation, source_image_id=source, use_deepseek_prompt=False)
+        queued, reused = PortraitImageJobService(db).enqueue(1, request)
+        assert not reused and queued.status == "queued"
+        job_id = queued.job_id
+
+    with SessionLocal.begin() as db:
+        if change == "new_owner":
+            db.get(Game, game).user_id = 2
+        elif change == "new_origin":
+            db.get(Game, game).initial_state = _origin(2)
+    run_portrait_image_job(job_id, image_service_factory=service)
+    with SessionLocal() as db:
+        job = db.get(PortraitImageGenerationJob, job_id)
+        if change:
+            assert not requests and job.status == "failed"
+            assert job.error_code == "story_origin_superseded" and job.image_id is None
+            if source is not None:
+                assert db.get(Image, source).is_active
+            return
+        assert job.status == "succeeded" and job.user_id == 1 and job.image_id != source
+        assert requests.count("/v1/image_generation") == 1
+        saved = db.get(Image, job.image_id)
+        assert saved.game_id == game and saved.is_active
+        assert storage.get_full_path(saved.storage_path).is_file()
+        if source is not None:
+            assert not db.get(Image, source).is_active
+
+
 def test_worker_persists_image_result_with_an_independent_session(portraits):
     _, storage, requests, game, _, service = portraits
     job_id = _enqueue(game)
