@@ -129,11 +129,14 @@ def test_prior_client_job_remains_reusable_only_for_its_own_spoken_paragraphs(au
 
 
 @pytest.mark.parametrize("cast", ["", "-cast-3"])
-async def test_resume_legacy_progress_only_when_the_saved_audio_confirms_the_layout(audio_db, cast):
+@pytest.mark.parametrize("speed, restored_ms", [(1.0, 1819), (1.25, 0)])
+async def test_resume_legacy_progress_only_when_the_saved_audio_confirms_the_layout(
+    audio_db, cast, speed, restored_ms
+):
     sessions, user = audio_db
     flat_hash = normalize_text_hash(OLD) + cast
     with sessions.begin() as db:
-        _legacy_job(db, user, OLD)
+        _legacy_job(db, user, OLD, speed=speed)
         db.flush()
         StoryVoiceReadingRepository(db).upsert_progress(
             user_id=user,
@@ -142,7 +145,7 @@ async def test_resume_legacy_progress_only_when_the_saved_audio_confirms_the_lay
             story_date="2026-08-15",
             text_hash=flat_hash,
             voice_id="warm_female",
-            speed=1.25,
+            speed=speed,
             paragraph_index=1,
             position_ms=1819,
             completed=False,
@@ -150,7 +153,7 @@ async def test_resume_legacy_progress_only_when_the_saved_audio_confirms_the_lay
     query = {
         "game_id": 901,
         "day_index": 9,
-        "speed": 1.25,
+        "speed": speed,
         "voice_id": "warm_female",
         "legacy_text_hash": flat_hash,
         "text_hash": FIRST_LAYOUT + cast,
@@ -162,12 +165,12 @@ async def test_resume_legacy_progress_only_when_the_saved_audio_confirms_the_lay
         headers={"Authorization": f"Bearer {create_token(user)}"},
     ) as api:
         old = await api.get(url, params=query)
-        assert old.status_code == 200 and old.json()["position_ms"] == 1819
+        assert old.status_code == 200 and old.json()["position_ms"] == restored_ms
         assert old.json()["paragraph_index"] == 1 and old.json()["text_hash"] == FIRST_LAYOUT + cast
         for changes in [
             {"text_hash": REVISED_LAYOUT + cast},
             {"text_hash": FIRST_LAYOUT + "-cast-4"},
-            {"speed": 1.0},
+            {"speed": 1.5},
             {"voice_id": "calm_male"},
             {"day_index": 10},
             {"game_id": 902},
@@ -175,8 +178,10 @@ async def test_resume_legacy_progress_only_when_the_saved_audio_confirms_the_lay
             assert (await api.get(url, params={**query, **changes})).status_code == 404
         with sessions.begin() as db:
             # A later worker cannot make yesterday's flat checkpoint fit a new layout.
-            reader(db).request_reading(user, _request(REVISED))
-        assert (await api.get(url, params=query)).json()["position_ms"] == 1819
+            request = _request(REVISED)
+            request.speed = speed
+            reader(db).request_reading(user, request)
+        assert (await api.get(url, params=query)).json()["position_ms"] == restored_ms
         assert (
             await api.get(url, params={**query, "text_hash": REVISED_LAYOUT + cast})
         ).status_code == 404
@@ -369,3 +374,95 @@ def test_old_custom_solo_tempo_is_not_the_default_one_x_recording(audio_db, loca
         ready = service.process_job(user, job.job_id)
         assert ready.status == "ready" and ready.audio_url != old.storage_path
         assert db.get(GeneratedVoiceAsset, old_asset_id).status == "ready"
+
+
+@pytest.mark.parametrize(
+    "speed, custom, rendered, expected",
+    [
+        (1.5, False, False, 0), (0.75, False, False, 0), (1.0, False, False, 1819),
+        (1.0, True, False, 0), (1.5, False, True, 1819),
+    ],
+)
+async def test_old_solo_resume_never_skips_unheard_words(
+    audio_db, local_audio, speed, custom, rendered, expected
+):
+    sessions, user = audio_db
+    with sessions() as db:
+        job = _legacy_job(db, user, OLD, provider=local_audio, speed=speed)
+        if custom:
+            job.context_json = {
+                **job.context_json,
+                "narration_plan": {"source": "request", "segments": [
+                    {"paragraph_index": i, "speed": 0.75, "emotion": "calm",
+                     "vocal_cue": "", "pause_after_ms": 0} for i in range(2)
+                ]},
+            }
+        db.commit()
+        if rendered:
+            service = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider=local_audio)
+            assert service.process_job(user, job.job_id).status == "ready"
+        StoryVoiceReadingRepository(db).upsert_progress(
+            user_id=user, game_id=901, day_index=9, story_date="2026-08-15",
+            text_hash=normalize_text_hash(OLD), voice_id="warm_female", speed=speed,
+            paragraph_index=1, position_ms=1819, completed=False,
+        )
+        db.commit()
+    query = {
+        "game_id": 901, "day_index": 9, "speed": speed, "voice_id": "warm_female",
+        "legacy_text_hash": normalize_text_hash(OLD), "text_hash": FIRST_LAYOUT,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": f"Bearer {create_token(user)}"},
+    ) as client:
+        url = "/api/voice-reading/progress"
+        result = await client.get(url, params=query)
+        assert result.status_code == 200
+        restored = result.json()
+        assert restored["paragraph_index"] == 1 and restored["position_ms"] == expected
+        flat = await client.get(url, params={**query, "text_hash": normalize_text_hash(OLD)})
+        assert flat.json()["position_ms"] == 1819
+        saved = await client.patch(url, json={**restored, "position_ms": 1234})
+        assert saved.status_code == 200
+        assert (await client.get(url, params=query)).json()["position_ms"] == 1234
+
+
+def test_custom_pause_changes_the_file_even_at_equal_effective_speed(audio_db, local_audio):
+    sessions, user = audio_db
+    paths = []
+    with sessions() as db:
+        service = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider=local_audio)
+        for selected, tempo, pause in [(1.0, 0.75, 0), (1.5, 0.5, 900)]:
+            request = _request(OLD)
+            request.speed = selected
+            request.context.narration_plan = {"segments": [
+                {"paragraph_index": i, "speed": tempo, "emotion": "calm",
+                 "vocal_cue": "", "pause_after_ms": pause if i == 0 else 0} for i in range(2)
+            ]}
+            job = service.request_reading(user, request)
+            db.commit()
+            assert service.process_job(user, job.job_id).status == "ready"
+            scenes = db.query(GeneratedVoiceAsset).filter(
+                GeneratedVoiceAsset.asset_id != service.get_job(user, job.job_id).asset_id
+            ).order_by(GeneratedVoiceAsset.asset_id.desc()).limit(2).all()
+            first, last = reversed(scenes)
+            assert first.speed == last.speed == 0.75
+            assert first.context_json["pause_after_ms"] == pause
+            paths.append([first.storage_path, last.storage_path])
+    assert paths[0][0] != paths[1][0]
+    assert paths[0][1] == paths[1][1]
+
+
+def test_identical_first_and_last_paragraphs_have_different_default_pauses(audio_db, local_audio):
+    sessions, user = audio_db
+    with sessions() as db:
+        service = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider=local_audio)
+        request = _request("城门开了。\n\n城门开了。")
+        job = service.request_reading(user, request)
+        db.commit()
+        assert service.process_job(user, job.job_id).status == "ready"
+        first, last = db.query(GeneratedVoiceAsset).filter(
+            GeneratedVoiceAsset.asset_id != service.get_job(user, job.job_id).asset_id
+        ).order_by(GeneratedVoiceAsset.asset_id).all()
+        assert first.context_json["pause_after_ms"] > last.context_json["pause_after_ms"]
+        assert first.storage_path != last.storage_path

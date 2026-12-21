@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Sequence
 
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from src.database.models import (
     DailyRecommendedPrefetch,
@@ -462,13 +462,13 @@ class StoryVoiceReadingRepository:
                 segment.error_message = None
         self.db.flush()
 
-    def prior_job_paragraphs(
+    def prior_jobs_for_progress(
         self, progress: VoiceReadingProgress, text_hash: str
-    ) -> list[list[str]]:
-        """Only audio jobs that existed when the legacy position was saved can identify it."""
-        rows = (
-            self.db.query(VoiceReadingSegment.job_id, VoiceReadingSegment.text_content)
-            .join(VoiceReadingJob, VoiceReadingSegment.job_id == VoiceReadingJob.job_id)
+    ) -> list[VoiceReadingJob]:
+        """Only jobs predating the checkpoint can identify its layout and rendered tempo."""
+        return (
+            self.db.query(VoiceReadingJob)
+            .options(selectinload(VoiceReadingJob.segments), joinedload(VoiceReadingJob.asset))
             .filter(
                 VoiceReadingJob.user_id == progress.user_id,
                 VoiceReadingJob.text_hash == text_hash,
@@ -476,12 +476,8 @@ class StoryVoiceReadingRepository:
                 VoiceReadingJob.speed == progress.speed,
                 VoiceReadingJob.created_at <= progress.updated_at,
             )
-            .order_by(VoiceReadingSegment.job_id, VoiceReadingSegment.paragraph_index)
+            .all()
         )
-        jobs: dict[int, list[str]] = {}
-        for job_id, paragraph in rows:
-            jobs.setdefault(job_id, []).append(paragraph)
-        return list(jobs.values())
 
     def get_progress(
         self,

@@ -22,7 +22,7 @@ from src.api.schemas import (
     VoiceReadingSettingsResponse,
 )
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
-from src.database.models import VOICE_ASSET_VERSION
+from src.database.models import VOICE_ASSET_VERSION, VoiceReadingJob
 from src.services.minimax_config import build_minimax_config
 from src.ai.narration_plan import (
     NarrationPlanGenerator,
@@ -59,6 +59,7 @@ __all__ = [
     "media_type_for_voice_asset",
     "normalize_text_hash",
     "paragraph_hash",
+    "legacy_timing_matches",
     "split_story_paragraphs",
 ]
 
@@ -566,11 +567,14 @@ class StoryVoiceReadingService:
                         scene_speed = speed
                     else:
                         scene_context["speed"] = scene_speed
-                        if plan.get("source") != "deterministic-fallback":
-                            scene_context["text_hash"] = story_cast.fingerprint([
-                                "solo-scene-v2", str(segment.text_hash),
-                                scene_context.get("emotion"), scene_context.get("vocal_cue"),
-                            ])
+                        # The provider writes the trailing silence into the file.
+                        # Even a default plan pauses between identical paragraphs
+                        # but omits that pause after the last one.
+                        scene_context["text_hash"] = story_cast.fingerprint([
+                            "solo-scene-v3", str(segment.text_hash),
+                            scene_context.get("emotion"), scene_context.get("vocal_cue"),
+                            int(scene_context.get("pause_after_ms") or 0),
+                        ])
                     asset = segment.asset
                     if (
                         str(segment.status) == "ready"
@@ -1127,6 +1131,29 @@ def normalize_text_hash(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def legacy_timing_matches(job: VoiceReadingJob, layout: str) -> bool:
+    """An older client can also save progress on a newly rendered recording."""
+    context = job.context_json
+    if context.get("cast_plan"):
+        return True
+    plan = context.get("narration_plan")
+    if plan is not None and not (isinstance(plan, dict) and plan.get("source") == "deterministic-fallback"):
+        return False
+    speed = float(job.speed)
+    if speed == 1.0:
+        return True
+    # Old solo jobs stored the chosen speed but rendered the plan speed alone.
+    # Only an asset with the actual speed in its rendering key proves otherwise.
+    return bool(
+        job.asset is not None and job.asset.status == "ready"
+        and job.asset.text_hash == _solo_render_key(layout, speed, None)
+    )
+
+
+def _solo_render_key(layout: str, speed: float, plan: Optional[Dict[str, Any]]) -> str:
+    return story_cast.fingerprint(["solo-v2", layout, speed, plan])
+
+
 def _solo_audio_key(
     provider: StoryTTSProvider, layout: str, speed: float, plan: Optional[Dict[str, Any]]
 ) -> str:
@@ -1137,7 +1164,7 @@ def _solo_audio_key(
         plan = None
     if speed == 1.0 and plan is None:
         return layout
-    return story_cast.fingerprint(["solo-v2", layout, speed, plan])
+    return _solo_render_key(layout, speed, plan)
 
 
 def paragraph_hash(paragraphs: list[str]) -> str:
