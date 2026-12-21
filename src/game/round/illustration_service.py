@@ -184,8 +184,6 @@ class RoundIllustrationService:
                 character_info=char_info,
             )
 
-            logger.info(f"[RoundIllustration] Selected scene: {scene_desc[:50]}...")
-
             # Step 2: 检查并获取参考图片
             reference_urls = []
             referenced_image_ids = []

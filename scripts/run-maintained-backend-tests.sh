@@ -36,6 +36,7 @@ maintained_tests=(
   tests/test_portrait_candidates.py
   tests/test_portrait_origin_fence.py
   tests/test_round_illustration_contracts.py
+  tests/test_scene_analysis_preflight.py
   tests/test_image_service_persistence_contracts.py
   tests/test_diagnostic_lifecycle.py
   tests/test_validation_evidence.py

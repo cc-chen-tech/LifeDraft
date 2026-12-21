@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # Re-export settings for backward compatibility (needed by tests)
 # Re-export exceptions for backward compatibility
 from src.ai.image_exceptions import ContentInspectionError  # noqa: F401
-from src.ai.image_exceptions import ImageGenerationError
+from src.ai.image_exceptions import ImageGenerationError, ImageProviderError
 # Import internal modules
 from src.ai.image_generator import ImageGenerator
 from src.ai.image_prompt_builder import (DeepSeekPromptEnhancer,
@@ -90,6 +90,15 @@ class ImageClient:  # noqa: E303
         character_info: Dict[str, Any],
     ) -> Tuple[str, str]:
         """使用 DeepSeek 分析故事，选择最重要/最视觉化的场景"""
+        if not self._generator._e2e_local_image_enabled():
+            try:
+                self._generator.require_generation_config()
+            except ImageProviderError as exc:
+                if exc.code != "image_provider_not_configured":
+                    raise
+                # A local selection can still hit the prompt cache. On a miss
+                # the renderer reports its normal typed configuration error.
+                return self._fallback_scene_selection(story_text, character_info)
         return self._deepseek_enhancer.analyze_story_for_illustration(story_text, character_info)
 
     def rewrite_prompt_for_content_safety(
@@ -469,9 +478,6 @@ class ImageClient:  # noqa: E303
             story_text,
             character_info,
         )
-
-        logger.info(f"Selected scene: {scene_desc[:50]}...")
-        logger.debug(f"Illustration prompt: {illustration_prompt[:100]}...")
 
         # ★ 注入时代约束，防止画面出现时代错位元素
         if era_constraints:
