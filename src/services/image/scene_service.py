@@ -167,8 +167,6 @@ class SceneImageService:
                 character_info=char_info,
             )
 
-            logger.info(f"Selected scene: {scene_desc[:50]}...")
-
             # Step 2: 获取玩家形象图片作为参考
             reference_url = None
             referenced_image_ids = []
