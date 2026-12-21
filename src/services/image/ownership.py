@@ -10,7 +10,22 @@ from typing import Optional, cast
 
 from sqlalchemy.orm import Session
 
-from src.database.models import Image, PortraitCandidateSlot, PortraitSelection, SceneImage
+from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SceneImage
+from src.database.state_repository import StateRepository
+from src.services.image import ImageServiceError
+
+
+def lock_image_game(db: Session, game_id: int) -> bool:
+    # Share the scene publication lock. A regular ORM update would also
+    # change games.updated_at and move this save to the top of the list.
+    return StateRepository._lock_game_for_projection_merge(db, game_id) is not None
+
+
+class ImageWriteConflict(ImageServiceError):
+    """The requested portrait or its game changed after authorization."""
+
+    def __init__(self) -> None:
+        super().__init__("原图片已变更，请刷新后重试")
 
 
 @dataclass(frozen=True)
@@ -40,9 +55,9 @@ class StoredImage:
         data = json.dumps(asdict(self), default=str, sort_keys=True)
         return hashlib.sha256(data.encode()).hexdigest()
 
-    def reload(self, db: Session) -> Optional[Image]:
+    def reload(self, db: Session, *, for_update: bool = False) -> Optional[Image]:
         """A refreshed ORM object may be a different row at the same primary key."""
-        current = db.get(Image, self.image_id, populate_existing=True)
+        current = db.get(Image, self.image_id, populate_existing=True, with_for_update=for_update)
         if current is None or self.capture(current) != self:
             return None
         return current
@@ -57,3 +72,26 @@ class StoredImage:
         if db.query(PortraitSelection).filter_by(image_id=self.image_id).first():
             return False
         return db.query(SceneImage.scene_id).filter_by(storage_path=self.storage_path).first() is None
+
+
+@dataclass(frozen=True)
+class ImageWriteOrigin:
+    """Snapshot of the image and game authorized by the request."""
+
+    image: StoredImage
+    owner_id: Optional[int]
+    game_created_at: Optional[datetime]
+
+    @classmethod
+    def capture(cls, image: Image, game: Game) -> ImageWriteOrigin:
+        return cls(StoredImage.capture(image), cast(Optional[int], game.user_id),
+                   cast(Optional[datetime], game.created_at))
+
+    def matches_game(self, db: Session) -> bool:
+        current = db.query(Game.user_id, Game.created_at).filter_by(game_id=self.image.game_id).first()
+        return current is not None and tuple(current) == (self.owner_id, self.game_created_at)
+
+    def reload(self, db: Session, *, for_update: bool = False) -> Optional[Image]:
+        if not self.matches_game(db):
+            return None
+        return self.image.reload(db, for_update=for_update)

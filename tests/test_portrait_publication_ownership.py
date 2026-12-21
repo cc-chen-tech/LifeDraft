@@ -402,3 +402,141 @@ def test_redraw_keeps_the_other_games_portrait_and_publishes_only_its_own(portra
         live = db.query(Image).filter_by(game_id=game, is_active=True).one()
         assert live.image_id == image_id and storage.get_full_path(live.storage_path).is_file()
     assert requests.count("/v1/image_generation") == 1
+
+
+@pytest.fixture
+def write_image(portraits):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from config.settings import Settings
+    from src.api.deps import create_token
+    from src.api.routers.images import router
+
+    _, storage, _, _, _, _ = portraits
+    app = FastAPI()
+    app.include_router(router, prefix="/images")
+    secret = os.environ.get("JWT_SECRET")
+    os.environ["JWT_SECRET"] = uuid4().hex
+    key, url = Settings.IMAGE_API_KEY, Settings.IMAGE_API_BASE_URL
+    kind, path = Settings.IMAGE_STORAGE_TYPE, Settings.IMAGE_LOCAL_PATH
+    Settings.IMAGE_API_KEY, Settings.IMAGE_API_BASE_URL = "loopback", settings.SCENE_ANALYZER_BASE_URL
+    Settings.IMAGE_STORAGE_TYPE, Settings.IMAGE_LOCAL_PATH = "local", storage.local_path
+    try:
+        with TestClient(app) as client:
+            def submit(operation, image_id, actor=1):
+                headers = {"Cookie": f"auth_token={create_token(actor)}"} if actor else {}
+                if operation == "delete":
+                    return client.delete(f"/images/{image_id}", headers=headers)
+                return client.post(f"/images/{operation}", json={"image_id": image_id}, headers=headers)
+
+            yield submit
+    finally:
+        Settings.IMAGE_API_KEY, Settings.IMAGE_API_BASE_URL = key, url
+        Settings.IMAGE_STORAGE_TYPE, Settings.IMAGE_LOCAL_PATH = kind, path
+        if secret is None:
+            os.environ.pop("JWT_SECRET", None)
+        else:
+            os.environ["JWT_SECRET"] = secret
+
+
+@pytest.mark.parametrize("operation", ["delete", "regenerate", "regenerate-fresh"])
+def test_only_owner_can_write_a_portrait(portraits, write_image, operation):
+    _, storage, requests, game, _, _ = portraits
+    image_id, path = _portrait(storage, game)
+    assert write_image(operation, image_id, actor=None).status_code == 401
+    assert write_image(operation, image_id, actor=2).status_code == 404
+    assert write_image(operation, image_id + 1).status_code == 404
+    with SessionLocal() as db:
+        assert db.get(Image, image_id).is_active
+        last_save = db.get(Game, game).updated_at
+    assert not requests
+    response = write_image(operation, image_id)
+    assert response.status_code == 200
+    with SessionLocal() as db:
+        assert not db.get(Image, image_id).is_active
+        assert db.get(Game, game).updated_at == last_save
+        if operation == "delete":
+            assert response.json()["success"] and storage.get_full_path(path).is_file()
+            assert not requests
+        else:
+            [created] = response.json()["images"]
+            assert db.get(Image, created["image_id"]).is_active
+            assert created["game_id"] == game and created["image_id"] != image_id
+            assert requests.count("/v1/image_generation") == 1
+            assert requests.count("/v1/chat/completions") == (2 if operation == "regenerate-fresh" else 1)
+
+
+@pytest.mark.parametrize("operation", [
+    "delete", "regenerate", "regenerate-fresh",
+    "character/regenerate-async", "character/regenerate-fresh-async",
+])
+@pytest.mark.parametrize("same_game", [True, False])
+def test_write_stays_bound_to_the_checked_image(portraits, write_image, operation, same_game):
+    engine, storage, requests, game, sibling, _ = portraits
+    image_id, _ = _portrait(storage, game)
+    target = game if same_game else sibling
+    new_path, _ = storage.save_image(_LOCAL_E2E_IMAGE_BYTES, target, "character", "replacement")
+    queued = operation.endswith("-async")
+    if queued:
+        # Do not let a regression schedule background work past the end of the test.
+        with engine.begin() as db:
+            db.exec_driver_sql(
+                "CREATE TRIGGER reject_stale_job BEFORE INSERT ON portrait_image_generation_jobs "
+                "BEGIN SELECT RAISE(ABORT, 'stale source reached queue'); END"
+            )
+    replaced = False
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def replace_after_image_lookup(conn, cursor, statement, parameters, context, executemany):
+        nonlocal replaced
+        if replaced or ("FROM games" not in statement and not statement.startswith("UPDATE images")):
+            return
+        replaced = True
+        with SessionLocal.begin() as db:
+            latest = db.get(Image, image_id)
+            latest.game_id, latest.storage_path = target, new_path
+
+    response = write_image(operation, image_id)
+    assert replaced and response.status_code == (422 if queued else 409)
+    assert not requests
+    with SessionLocal() as db:
+        assert db.query(PortraitImageGenerationJob).count() == 0
+        [latest] = db.query(Image).all()
+        assert latest.game_id == target and latest.storage_path == new_path
+        assert latest.is_active and storage.get_full_path(new_path).is_file()
+
+
+@pytest.mark.parametrize("operation", ["regenerate", "regenerate-fresh"])
+def test_redraw_checks_game_owner_again_before_publish(portraits, write_image, operation):
+    _, storage, requests, game, _, _ = portraits
+    image_id, path = _portrait(storage, game)
+    transferred = False
+
+    def transfer(_session):
+        nonlocal transferred
+        if transferred or "/v1/image_generation" not in requests:
+            return
+        transferred = True
+        with SessionLocal.begin() as db:
+            db.get(Game, game).user_id = 2
+
+    event.listen(SessionLocal, "after_commit", transfer)
+    try:
+        response = write_image(operation, image_id)
+    finally:
+        event.remove(SessionLocal, "after_commit", transfer)
+    assert transferred and response.status_code == 409
+    with SessionLocal() as db:
+        [live] = db.query(Image).filter_by(is_active=True).all()
+        assert live.image_id == image_id and storage.get_full_path(path).is_file()
+    assert requests.count("/v1/image_generation") == 1
+
+
+def test_legacy_unowned_image_still_allows_authenticated_delete(portraits, write_image):
+    _, storage, _, game, _, _ = portraits
+    image_id, _ = _portrait(storage, game)
+    with SessionLocal.begin() as db:
+        db.get(Game, game).user_id = None
+    assert write_image("delete", image_id, actor=None).status_code == 401
+    assert write_image("delete", image_id).status_code == 200
