@@ -10,6 +10,7 @@ from src.ai.models import GameEvent
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE, GenerationSnapshot, _attached, _same_chapter
+from src.api.services.weekly_enrichment import queue_weekly_enrichment
 from src.api.session_store import GameLoopSession
 from src.database.singletons import get_game_db
 from src.game.effects import normalize_gameplay_effects
@@ -96,6 +97,7 @@ def settle_weekly_choice(
     if loop.current_event is None:
         return saved_weekly_result(loop, game_id, session, request)
     tx = GenerationSnapshot.start(loop, game_id, session)
+    tx.draft._finalizer.defer_post_week_enrichment = True
     event = tx.draft.current_event
     if request.reconnect or event is None or event != request.event:
         raise EventGenerationConflict(STALE)
@@ -129,4 +131,6 @@ def settle_weekly_choice(
         raise StoryContinuationFailure("选择结果未保存，请稍后重试。")
     session.clear_options_cache()
     session.clear_sse_cache()
+    if result.get("need_weekly_summary"):
+        queue_weekly_enrichment(tx)
     return result
