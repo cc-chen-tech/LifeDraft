@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.api
 
 from src.api.main import app  # noqa: E402
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from src.api.services.event_generation_operation import (  # noqa: E402
     EventGenerationCoordinator,
     EventGenerationKey,
@@ -383,27 +384,9 @@ class TestChoiceSync:
         )
         assert response.status_code == 400
 
-    def test_choice_sync_returns_retryable_error_without_saving_failed_choice(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """A provider failure must preserve the event for a later retry."""
-        from src.ai.story_exceptions import StoryContinuationFailure
-
-        event = MagicMock()
-        event.options = [{"text": "复盘预算"}]
-        mock_session.game_loop.current_event = event
-        mock_session.game_loop.make_round_choice.side_effect = StoryContinuationFailure(
-            "provider unavailable"
-        )
-        mock_session_service.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/choice-sync", json={"option_index": 0}, headers=auth_headers
-        )
-
-        assert response.status_code == 503
-        assert response.json()["detail"]["error"] == "story_continuation_failed"
-        assert mock_session.game_loop.current_event is event
+    @pytest.mark.usefixtures("isolated_story_settings")
+    def test_choice_sync_returns_retryable_error_without_saving_failed_choice(self, client):
+        _assert_retryable_choice_failure(client, "choice-sync", {"option_index": 0})
 
 
 class TestCustomChoiceSync:
@@ -421,26 +404,29 @@ class TestCustomChoiceSync:
         )
         assert response.status_code == 422
 
-    def test_custom_choice_sync_returns_retryable_error_without_saving_failed_choice(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Custom-choice fallback must expose generation failure as retryable."""
-        from src.ai.story_exceptions import StoryContinuationFailure
+    @pytest.mark.usefixtures("isolated_story_settings")
+    def test_custom_choice_sync_returns_retryable_error_without_saving_failed_choice(self, client):
+        _assert_retryable_choice_failure(client, "custom-choice-sync", {"custom_text": "核对粮道"})
 
-        mock_session.game_loop.current_event = MagicMock()
-        mock_session.game_loop.make_custom_choice.side_effect = StoryContinuationFailure(
-            "provider unavailable"
-        )
-        mock_session_service.return_value = mock_session
 
+def _assert_retryable_choice_failure(client, route, payload):
+    import httpx
+
+    from src.api.deps import create_token
+    from src.database.singletons import get_game_db
+    from tests.story_commit_fixture import saved_story
+
+    rejected = httpx.Response(400, json={"error": {"code": "invalid", "message": "rejected"}})
+    with saved_story(*([rejected] * 12), daily=False) as (game_id, user_id, loop, calls):
+        before = loop.current_event.model_dump()
         response = client.post(
-            "/api/games/1/custom-choice-sync",
-            json={"custom_text": "和陈越核对预算"},
-            headers=auth_headers,
+            f"/api/games/{game_id}/{route}", json=payload,
+            headers={"Authorization": f"Bearer {create_token(user_id)}"},
         )
-
-        assert response.status_code == 503
+        assert response.status_code == 503 and calls
         assert response.json()["detail"]["error"] == "story_continuation_failed"
+        assert loop.current_event.model_dump() == before
+        assert get_game_db().load_saved_game(game_id, user_id)["current_event_data"] == before
 
 
 class TestSummaryWeekRange:

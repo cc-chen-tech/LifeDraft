@@ -47,6 +47,7 @@ from src.api.services.generation_snapshot import (
 )
 from src.api.services.regeneration_receipts import fail_receipt, keep_reservation, reserve_or_replay
 from src.database.state_repository import StaleGameState
+from src.api.services.weekly_choice import WeeklyChoice, saved_weekly_result, settle_weekly_choice
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
 from src.services.image.scene_source import saved_scene_state, scene_source
@@ -691,26 +692,11 @@ def _enqueue_accepted_daily_projection(
         )
 
 
-def _persist_choice_state(game_loop, game_id: int) -> bool:
-    """Persist choice result state immediately after worker choice processing returns."""
-    try:
-        db = get_db()
-        state = game_loop.get_state()
-        if state:
-            if is_daily_timeline(state):
-                from src.api.services.daily_worker_save import save_daily_enrichment
+def _persist_choice_state(game_loop: Any, game_id: int) -> bool:
+    """Only delayed day enrichment uses this hook. Weekly choices commit in the worker."""
+    from src.api.services.daily_worker_save import save_daily_enrichment
 
-                return save_daily_enrichment(game_loop, game_id)
-            persisted = bool(db.save_game_progress(game_id, state))
-            logger.info(f"Auto-saved game state after choice: game_id={game_id}")
-            return persisted
-        return False
-    except (OSError, IOError) as e:
-        logger.warning(f"Auto-save IO error after choice: {e}")
-        return False
-    except Exception as e:
-        logger.exception(f"Auto-save unexpected error after choice: {e}")
-        return False
+    return save_daily_enrichment(game_loop, game_id)
 
 
 def build_event_generation_key(game_id: int, game_loop) -> EventGenerationKey:
@@ -1145,33 +1131,24 @@ async def stream_choice(
     custom_text: str = "",
     event_id: Optional[str] = None,
     revision: Optional[int] = None,
+    weekly_request: Optional[WeeklyChoice] = None,
 ):
-    """
-    Async generator that streams choice processing (story continuation) via SSE.
-    Uses asyncio.Queue for zero-latency event forwarding from worker thread.
-    Yields SSE events: status, story (continuation chunks), complete (result).
-    Includes heartbeat mechanism to keep connection alive.
+    """Stream progress while the worker runs, then deliver only a verified saved choice."""
+    from src.api.session_store import GameLoopSession
 
-    Reconnection support:
-    - session: GameLoopSession for caching story chunks
-    - last_event_id: If provided, replay cached chunks first (断点续传)
-    """
     loop = asyncio.get_running_loop()
     q: asyncio.Queue = asyncio.Queue()
-    from src.game.daily_timeline import is_daily_timeline
-
     daily_mode = is_daily_timeline(getattr(game_loop, "player_state", None))
-
-    # ★ 标记连接是否已关闭，避免向已关闭的事件循环发送回调
+    if session is None:
+        session = GameLoopSession(game_loop, game_id)
+    if not daily_mode and weekly_request is None:
+        weekly_request = WeeklyChoice(
+            copy.deepcopy(game_loop.current_event),
+            option_index=None if is_custom else option_index,
+            custom_text=custom_text if is_custom else None,
+            event_id=event_id, revision=revision, reconnect=last_event_id is not None,
+        )
     closed = [False]
-
-    def stream_cb(text):
-        if closed[0] or loop.is_closed():
-            return
-        try:
-            loop.call_soon_threadsafe(q.put_nowait, ("story", text))
-        except RuntimeError:
-            closed[0] = True
 
     def status_cb(status):
         if closed[0] or loop.is_closed():
@@ -1186,36 +1163,17 @@ async def stream_choice(
 
     def _run_locked():
         try:
-            if is_custom:
-                if daily_mode:
-                    from src.services.daily_recommended_prefetch import (
-                        invalidate_daily_recommended_prefetch_for_current_event,
-                    )
-
-                    invalidate_daily_recommended_prefetch_for_current_event(
-                        game_id=game_id, game_loop=game_loop
-                    )
-                result_holder[0] = game_loop.make_custom_choice(
-                    custom_text=custom_text,
-                    stream_callback=stream_cb,
-                    status_callback=status_cb,
+            if weekly_request is not None:
+                result_holder[0] = settle_weekly_choice(
+                    game_loop, game_id, session, weekly_request, status_cb
                 )
+            elif is_custom:
+                raise ValueError("custom_choice_disabled")
             else:
-                if daily_mode:
-                    result_holder[0] = _settle_daily_choice(
-                        game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
-                        session=session, reconnect=last_event_id is not None,
-                    )
-                else:
-                    result_holder[0] = game_loop.make_round_choice(
-                        option_index=option_index,
-                        event_id=event_id,
-                        revision=revision,
-                        stream_callback=stream_cb,
-                        status_callback=status_cb,
-                    )
-            if result_holder[0] is not None and not daily_mode:
-                _persist_choice_state(game_loop, game_id)
+                result_holder[0] = _settle_daily_choice(
+                    game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
+                    session=session, reconnect=last_event_id is not None,
+                )
         except (ValueError, TypeError, KeyError) as e:
             logger.warning(f"[stream_choice] Data error in run(): {e}")
             error_holder[0] = e
@@ -1234,20 +1192,6 @@ async def stream_choice(
         # 防止多个 worker 同时改写 player_state/current_event。
         with _get_game_state_lock(game_id):
             _run_locked()
-
-    # Daily choices return a saved result, never prose. Cached chunks belong
-    # to a different operation and their cursors are not story event IDs.
-    if not daily_mode and last_event_id is not None and session is not None:
-        cached_chunks = session.get_cached_chunks_after(last_event_id)
-        if cached_chunks:
-            logger.info(
-                f"Replaying {len(cached_chunks)} cached chunks from event_id={last_event_id + 1}"
-            )
-            yield make_sse_event(
-                "status", {"phase": "replaying", "cached_count": len(cached_chunks)}
-            )
-            for cursor, chunk in cached_chunks:
-                yield make_sse_event("story", chunk, event_id=cursor)
 
     # Immediately tell the client we're alive and processing
     yield make_sse_event("status", {"phase": "preparing"})
@@ -1276,29 +1220,33 @@ async def stream_choice(
         if event_type == "__done__":
             break
 
-        # ★ Handle retry status: clear cache before sending
-        if event_type == "status" and isinstance(data, dict):
-            clear_sse_cache_if_retry(data, session)
-
-        # Cache story chunks for reconnection support
-        if event_type == "story" and session is not None:
-            cursor = session.cache_sse_chunk(data)
-            yield make_sse_event(event_type, data, event_id=cursor)
-        else:
-            yield make_sse_event(event_type, data)
+        yield make_sse_event(event_type, data)
 
     if error_holder[0] is not None:
         yield make_sse_event("error", {"error": str(error_holder[0])})
-        # Clear cache on error
-        if session is not None:
-            session.clear_sse_cache()
         return
 
     result = result_holder[0]
-    if result is not None:
-        yield make_sse_event("complete", result)
-    else:
+    if result is None:
         yield make_sse_event("error", {"error": "No result from choice processing"})
+        return
+    if weekly_request is not None:
+        try:
+            saved = await asyncio.to_thread(
+                saved_weekly_result, game_loop, game_id, session, weekly_request
+            )
+            if saved != result:
+                raise EventGenerationConflict(STALE)
+            if (last_event_id is None or last_event_id < 0) and saved.get("story_continuation"):
+                yield make_sse_event("story", saved["story_continuation"], event_id=0)
+                if result != await asyncio.to_thread(
+                    saved_weekly_result, game_loop, game_id, session, weekly_request
+                ):
+                    raise EventGenerationConflict(STALE)
+        except EventGenerationConflict as exc:
+            yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
+            return
+    yield make_sse_event("complete", result)
 
 
 async def return_sse_error(message: str):

@@ -9,17 +9,20 @@ This module provides endpoints for processing player choices:
 
 import asyncio
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.api.deps import get_current_user_optional, get_db, require_session as _require_session  # noqa: N813
-from src.api.routers.gameplay.sse_helpers import stream_choice
+from src.api.routers.gameplay.events import _parse_last_event_id
+from src.api.routers.gameplay.sse_helpers import _get_game_state_lock, _settle_daily_choice, stream_choice
+from src.api.services.event_generation_operation import EventGenerationConflict
+from src.api.services.generation_snapshot import STALE
+from src.api.services.weekly_choice import WeeklyChoice, settle_weekly_choice
 from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest
-from src.game.effects import normalize_gameplay_effects
-from src.utils.legacy_data import strip_retired_wealth_keys
+from src.game.daily_timeline import is_daily_timeline
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -43,62 +46,6 @@ def _is_choice_already_processed(exc: HTTPException) -> bool:
     return "choice_already_processed" in str(detail)
 
 
-def _latest_processed_choice_result(
-    state_data: Optional[Dict[str, Any]],
-) -> Optional[Dict[str, Any]]:
-    """Build an idempotent sync response from the latest saved round result."""
-    day_history = state_data.get("day_history", []) if state_data else []
-    if isinstance(day_history, list) and day_history:
-        latest_day = day_history[-1]
-        saved_result = latest_day.get("choice_result") if isinstance(latest_day, dict) else None
-        if isinstance(saved_result, dict):
-            return saved_result
-    round_history = state_data.get("round_history", []) if state_data else []
-    if not isinstance(round_history, list) or not round_history:
-        return None
-
-    latest = strip_retired_wealth_keys(round_history[-1])
-    if not isinstance(latest, dict):
-        return None
-
-    story_continuation = latest.get("story_continuation")
-    summary = latest.get("summary")
-    if not isinstance(story_continuation, str) and not isinstance(summary, str):
-        return None
-
-    effects = normalize_gameplay_effects(latest.get("effects"))
-    effects_requested = normalize_gameplay_effects(
-        latest.get("effects_requested") or effects
-    )
-    resource_warnings = latest.get("resource_warnings")
-
-    return {
-        "story_continuation": story_continuation if isinstance(story_continuation, str) else "",
-        "summary": summary if isinstance(summary, str) else "",
-        "effects_applied": effects,
-        "effects_requested": effects_requested,
-        "resource_warnings": resource_warnings if isinstance(resource_warnings, list) else [],
-        "need_weekly_summary": False,
-        "weekly_summary": None,
-        "game_over": bool(state_data.get("game_over", False)) if state_data else False,
-    }
-
-
-def _restore_latest_processed_choice_result(
-    game_id: int,
-    user_id: Optional[int],
-) -> Optional[Dict[str, Any]]:
-    db = get_db()
-    state_data = db.load_saved_game(game_id, user_id)  # type: ignore[arg-type]
-    result = _latest_processed_choice_result(state_data)
-    if result is not None:
-        logger.info(
-            "Returning latest processed choice result for duplicate sync request: game_id=%s",
-            game_id,
-        )
-    return result
-
-
 def _restore_current_event_if_needed(game_loop, game_id: int, user_id: Optional[int]) -> bool:
     """Restore current_event from database if it's None.
 
@@ -120,8 +67,9 @@ def _restore_current_event_if_needed(game_loop, game_id: int, user_id: Optional[
         if state_data and state_data.get("current_event_data"):
             from src.ai.models import GameEvent
 
+            if game_loop.player_state.current_event_data != state_data["current_event_data"]:
+                raise HTTPException(status_code=409, detail=STALE)
             game_loop.current_event = GameEvent(**state_data["current_event_data"])
-            game_loop.player_state.current_event_data = state_data["current_event_data"]
             logger.info(f"Restored current_event from database for game_id={game_id}")
             return True
 
@@ -161,6 +109,32 @@ def _restore_current_event_if_needed(game_loop, game_id: int, user_id: Optional[
     raise HTTPException(status_code=400, detail="No current event. Generate an event first.")
 
 
+def _weekly_request(
+    game_loop: Any, game_id: int, user_id: Optional[int],
+    req: Union[MakeChoiceRequest, CustomChoiceRequest], cursor: Optional[int] = None,
+    *, sync: bool = False,
+) -> WeeklyChoice:
+    try:
+        _restore_current_event_if_needed(game_loop, game_id, user_id)
+    except HTTPException as exc:
+        # Anonymous sync probes historically return 422. SSE keeps the
+        # original transport status and only owners may recover a receipt.
+        if user_id is None and sync and exc.status_code == 400:
+            raise HTTPException(status_code=422, detail=exc.detail) from exc
+        if user_id is None or not _is_choice_already_processed(exc):
+            raise
+    current = game_loop.current_event
+    event = current.model_copy(deep=True) if current is not None else None
+    return WeeklyChoice(
+        event,
+        option_index=req.option_index if isinstance(req, MakeChoiceRequest) else None,
+        custom_text=req.custom_text if isinstance(req, CustomChoiceRequest) else None,
+        event_id=req.event_id,
+        revision=req.revision,
+        reconnect=cursor is not None,
+    )
+
+
 @router.post("/{game_id}/choice")
 async def make_choice(
     game_id: int,
@@ -174,32 +148,20 @@ async def make_choice(
     """
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
-    from src.game.daily_timeline import is_daily_timeline
-
     daily_mode = is_daily_timeline(game_loop.player_state)
-
-    # Parse Last-Event-ID for reconnection support
-    last_event_id_str = request.headers.get("Last-Event-ID")
-    last_event_id = int(last_event_id_str) if last_event_id_str is not None else None
-
-    if last_event_id is not None:
-        logger.info(
-            f"SSE reconnection detected for choice, game_id={game_id}, last_event_id={last_event_id}"
-        )
-
-    # Restore current_event from database if needed
-    if not daily_mode or game_loop.current_event is not None:
-        _restore_current_event_if_needed(game_loop, game_id, user_id)
+    last_event_id = _parse_last_event_id(request)
+    weekly = None if daily_mode else _weekly_request(
+        game_loop, game_id, user_id, req, last_event_id
+    )
 
     if (game_loop.current_event is not None
             and (not daily_mode or game_loop.current_event.event_id == req.event_id)
             and req.option_index >= len(game_loop.current_event.options)):
         raise HTTPException(status_code=400, detail="Invalid option index")
 
-    # Clear cache before starting new choice processing (unless reconnecting)
-    if last_event_id is None:
+    if daily_mode and last_event_id is None:
         session.clear_sse_cache()
-        session.clear_options_cache()  # ★ Clear options cache when choice is made
+        session.clear_options_cache()
 
     return StreamingResponse(
         stream_choice(
@@ -210,6 +172,7 @@ async def make_choice(
             last_event_id,
             event_id=req.event_id,
             revision=req.revision,
+            weekly_request=weekly,
         ),
         media_type="text/event-stream",
         headers={
@@ -233,27 +196,10 @@ async def make_custom_choice(
     """
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
-    from src.game.daily_timeline import is_daily_timeline
-
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
-
-    # Parse Last-Event-ID for reconnection support
-    last_event_id_str = request.headers.get("Last-Event-ID")
-    last_event_id = int(last_event_id_str) if last_event_id_str is not None else None
-
-    if last_event_id is not None:
-        logger.info(
-            f"SSE reconnection detected for custom choice, game_id={game_id}, last_event_id={last_event_id}"
-        )
-
-    # Restore current_event from database if needed
-    _restore_current_event_if_needed(game_loop, game_id, user_id)
-
-    # Clear cache before starting new choice processing (unless reconnecting)
-    if last_event_id is None:
-        session.clear_sse_cache()
-        session.clear_options_cache()  # ★ Clear options cache when custom choice is made
+    last_event_id = _parse_last_event_id(request)
+    weekly = _weekly_request(game_loop, game_id, user_id, req, last_event_id)
 
     return StreamingResponse(
         stream_choice(
@@ -264,6 +210,7 @@ async def make_custom_choice(
             last_event_id,
             is_custom=True,
             custom_text=req.custom_text,
+            weekly_request=weekly,
         ),
         media_type="text/event-stream",
         headers={
@@ -283,72 +230,29 @@ async def make_choice_sync(
     """Process a player choice (non-streaming fallback for mobile)."""
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
-    from src.game.daily_timeline import is_daily_timeline
-
     daily_mode = is_daily_timeline(game_loop.player_state)
-
-    # Restore current_event from database if needed
-    try:
-        if not daily_mode or game_loop.current_event is not None:
-            _restore_current_event_if_needed(game_loop, game_id, user_id)
-    except HTTPException as exc:
-        if user_id is not None and _is_choice_already_processed(exc):
-            result = _restore_latest_processed_choice_result(game_id, user_id)
-            if result is not None:
-                return result
-        if user_id is None and exc.status_code == 400:
-            raise HTTPException(status_code=422, detail=exc.detail)
-        raise
+    weekly = None if daily_mode else _weekly_request(game_loop, game_id, user_id, req, sync=True)
 
     if (game_loop.current_event is not None
             and (not daily_mode or game_loop.current_event.event_id == req.event_id)
             and req.option_index >= len(game_loop.current_event.options)):
         raise HTTPException(status_code=400, detail="Invalid option index")
 
-    # Run in thread pool to avoid blocking
-    loop = asyncio.get_running_loop()
-
     def run():
-        from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
-
         with _get_game_state_lock(game_id):
-            return _run_unlocked()
-
-    def _run_unlocked():
-        from src.api.routers.gameplay.sse_helpers import _persist_choice_state, _settle_daily_choice
-
-        if daily_mode:
+            if weekly is not None:
+                return settle_weekly_choice(game_loop, game_id, session, weekly)
             return _settle_daily_choice(
                 game_loop, game_id, event_id=req.event_id, revision=req.revision,
                 option_index=req.option_index, session=session,
             )
-        game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(
-            game_loop, game_id
-        )
-        return game_loop.make_round_choice(
-            option_index=req.option_index, event_id=req.event_id, revision=req.revision,
-        )
 
     try:
-        result = await loop.run_in_executor(None, run)
+        return await asyncio.to_thread(run)
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
-    except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-
-    # Legacy choices retain their existing best-effort save behavior. Daily
-    # choices were already durably written inside their atomic commit.
-    if not daily_mode:
-        try:
-            db = get_db()
-            state = game_loop.get_state()
-            if state:
-                db.save_game_progress(game_id, state)
-                logger.info(f"Auto-saved game state after sync choice: game_id={game_id}")
-        except Exception as e:
-            logger.warning(f"Auto-save failed after sync choice: {e}")
-
-    return result
+    except (ValueError, EventGenerationConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/{game_id}/custom-choice-sync")
@@ -361,44 +265,17 @@ async def make_custom_choice_sync(
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
 
-    from src.game.daily_timeline import is_daily_timeline
-
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
-
-    # Restore current_event from database if needed
-    try:
-        _restore_current_event_if_needed(game_loop, game_id, user_id)
-    except HTTPException as exc:
-        if user_id is not None and _is_choice_already_processed(exc):
-            result = _restore_latest_processed_choice_result(game_id, user_id)
-            if result is not None:
-                return result
-        if user_id is None and exc.status_code == 400:
-            raise HTTPException(status_code=422, detail=exc.detail)
-        raise
-
-    # Run in thread pool to avoid blocking
-    loop = asyncio.get_running_loop()
+    weekly = _weekly_request(game_loop, game_id, user_id, req, sync=True)
 
     def run():
-        return game_loop.make_custom_choice(custom_text=req.custom_text)
+        with _get_game_state_lock(game_id):
+            return settle_weekly_choice(game_loop, game_id, session, weekly)
 
     try:
-        result = await loop.run_in_executor(None, run)
+        return await asyncio.to_thread(run)
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
-    except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e))
-
-    # Auto-save after custom choice to persist current_event_data=None
-    try:
-        db = get_db()
-        state = game_loop.get_state()
-        if state:
-            db.save_game_progress(game_id, state)
-            logger.info(f"Auto-saved game state after sync custom choice: game_id={game_id}")
-    except Exception as e:
-        logger.warning(f"Auto-save failed after sync custom choice: {e}")
-
-    return result
+    except (ValueError, EventGenerationConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc

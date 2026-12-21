@@ -181,6 +181,7 @@ class GenerationSnapshot:
             draft.player_state = source.model_copy(deep=True)
             draft._current_event = copy.deepcopy(loop.current_event)
             draft.event_callback = None
+            draft.result_callback = None
             draft._daily_mutation_lock = RLock()
             draft._init_round_services()
             return cls(loop, game_id, session, source, draft)

@@ -271,6 +271,8 @@ class MakeChoiceRequest(BaseModel):
 
 class CustomChoiceRequest(BaseModel):
     custom_text: str = Field(..., min_length=1, max_length=CUSTOM_ACTION_MAX_CHARS)
+    event_id: Optional[str] = None
+    revision: Optional[int] = Field(default=None, ge=1)
 
 
 class GenerateSummaryRequest(BaseModel):

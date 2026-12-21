@@ -26,6 +26,7 @@ def _persist_completed_choice_state(
     *,
     user_id: int,
     suffix: str,
+    custom: bool = False,
 ) -> int:
     state_json = {
         "player_name": f"Choice Sync {suffix}",
@@ -70,6 +71,20 @@ def _persist_completed_choice_state(
         },
         "constraint_level": "expert",
     }
+    state_json["resume_view"] = {"phase": "result", "completed_week": 1, "completed_round": 0}
+    record = state_json["round_history"][-1]
+    record.update(
+        event_id="meeting", revision=1, choice_option_index=None if custom else 0,
+        is_custom=custom,
+        choice_result={
+            "story_continuation": record["story_continuation"],
+            "summary": record["summary"],
+            "effects_applied": record["effects"],
+            "effects_requested": record["effects_requested"],
+            "resource_warnings": [], "need_weekly_summary": False,
+            "weekly_summary": None, "game_over": False,
+        },
+    )
     game = Game(user_id=user_id, language="zh", initial_state=state_json)
     session.add(game)
     session.flush()
@@ -472,6 +487,7 @@ def test_duplicate_custom_choice_sync_returns_latest_saved_result_real_db(
             session,
             user_id=int(user.user_id),
             suffix=suffix,
+            custom=True,
         )
         created_game_ids.append(game_id)
 
@@ -481,7 +497,12 @@ def test_duplicate_custom_choice_sync_returns_latest_saved_result_real_db(
             json={"custom_text": "继续确认明天安排"},
             headers={"Authorization": f"Bearer {token}"},
         )
-
+        assert response.status_code == 409 and "陈思颖" not in response.text
+        response = client.post(
+            f"/api/games/{game_id}/custom-choice-sync",
+            json={"custom_text": "致电陈思颖确认明天安排"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
         assert response.status_code == 200
         payload = response.json()
         assert payload["story_continuation"] == "你决定给陈思颖打电话确认明天的安排。"

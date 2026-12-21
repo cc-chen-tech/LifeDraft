@@ -2286,6 +2286,10 @@ export interface components {
         CustomChoiceRequest: {
             /** Custom Text */
             custom_text: string;
+            /** Event Id */
+            event_id?: string | null;
+            /** Revision */
+            revision?: number | null;
         };
         /** GameListItem */
         GameListItem: {

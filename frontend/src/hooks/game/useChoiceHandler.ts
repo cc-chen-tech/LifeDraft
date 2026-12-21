@@ -19,6 +19,7 @@ import {
   type ChoiceHandlers,
 } from "./choiceUtils";
 import { fetchGameplayStateSnapshot } from "./eventRecovery";
+import { checkWeeklyReceipt } from "./weeklyChoiceReceipt";
 import { isCompleteClientEvent } from "./dailyGenerationCommand";
 import {
   abortableSleep,
@@ -58,11 +59,6 @@ interface UseChoiceHandlerParams {
 type ChoiceOperation =
   | { kind: "normal"; optionIndex: number; isRetry: boolean }
   | { kind: "custom"; customText: string };
-
-interface StartChoiceOptions {
-  baseStory?: string;
-  sessionRetry?: boolean;
-}
 
 interface ChoiceRecoveryTarget {
   operation: ChoiceOperation;
@@ -217,20 +213,10 @@ export function useChoiceHandler({
         return "complete";
       }
 
-      const history = Array.isArray(playerState?.round_history)
-        ? playerState.round_history.filter(
-            (entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object",
-          )
-        : [];
-      const normalizeChoice = (value: unknown) =>
-        typeof value === "string" ? value.trim().replace(/\s+/g, " ") : "";
-      const expectedChoice = normalizeChoice(target.choiceText);
-      const entriesWithChoice = history.filter((entry) => normalizeChoice(entry.choice));
-      const historyEntry = entriesWithChoice.length > 0
-        ? [...entriesWithChoice].reverse().find(
-            (entry) => normalizeChoice(entry.choice) === expectedChoice,
-          )
-        : history[history.length - 1];
+      const last = Array.isArray(playerState?.round_history) ? playerState.round_history.at(-1) : null;
+      const historyEntry = last && typeof last === "object" ? last as Record<string, unknown> : undefined;
+      const status = checkWeeklyReceipt(target, snapshot.event, historyEntry, resume);
+      if (status !== "complete") return status;
       const continuation = typeof historyEntry?.story_continuation === "string"
         ? historyEntry.story_continuation.trim()
         : "";
@@ -325,7 +311,7 @@ export function useChoiceHandler({
 
   const startChoice = async (
     operation: ChoiceOperation,
-    startOptions: StartChoiceOptions = {},
+    retryTarget?: ChoiceRecoveryTarget,
   ): Promise<void> => {
     if (!gameId) return;
 
@@ -334,21 +320,22 @@ export function useChoiceHandler({
     const run = beginGameplayRun(runTokenRef, abortRef);
     const { controller, isCurrent, isLive } = run;
     const { currentEvent, playerState, storyText } = useGameStore.getState();
-    const baseStory = startOptions.baseStory ?? storyText ?? "";
-    const choiceText = operation.kind === "custom"
-      ? operation.customText
-      : currentEvent?.options?.[operation.optionIndex]?.text ?? "";
-    const recoveryTarget: ChoiceRecoveryTarget = {
-      operation, baseStory, choiceText,
+    const recoveryTarget: ChoiceRecoveryTarget = retryTarget ?? {
+      operation,
+      baseStory: storyText ?? "",
+      choiceText: operation.kind === "custom"
+        ? operation.customText
+        : currentEvent?.options?.[operation.optionIndex]?.text ?? "",
       eventId: currentEvent?.event_id,
       revision: currentEvent?.revision,
       storyDate: currentEvent?.story_date,
       dayIndex: playerState?.timeline?.day_index,
     };
-    if (!startOptions.sessionRetry) recoveryTargetRef.current = recoveryTarget;
+    const { baseStory, choiceText, eventId, revision } = recoveryTarget;
+    if (!retryTarget) recoveryTargetRef.current = recoveryTarget;
     const logPrefix = operation.kind === "normal" ? "handleChoice" : "handleCustomChoice";
 
-    if (!startOptions.sessionRetry) {
+    if (!retryTarget) {
       setLoadingIdentity((identity) => identity + 1);
       setTransport("active");
     } else {
@@ -434,10 +421,11 @@ export function useChoiceHandler({
           isRetry: operation.kind === "normal" ? operation.isRetry : false,
           sseSucceeded,
           baseStoryText: baseStory,
+          source: { event_id: eventId, revision },
           signal: controller.signal,
           allowSyncFallback: false,
-          retryChoice: !startOptions.sessionRetry
-            ? () => startChoice(operation, { baseStory, sessionRetry: true })
+          retryChoice: !retryTarget
+            ? () => startChoice(operation, recoveryTarget)
             : undefined,
         },
         logPrefix,
@@ -566,14 +554,11 @@ export function useChoiceHandler({
 
     armWatchdog();
     try {
+      const options = { signal: controller.signal, eventId, revision };
       if (operation.kind === "normal") {
-        await streamChoice(gameId, operation.optionIndex, callbacks, {
-          signal: controller.signal,
-          eventId: currentEvent?.event_id,
-          revision: currentEvent?.revision,
-        });
+        await streamChoice(gameId, operation.optionIndex, callbacks, options);
       } else {
-        await streamCustomChoice(gameId, operation.customText, callbacks, { signal: controller.signal });
+        await streamCustomChoice(gameId, operation.customText, callbacks, options);
       }
       if (!isLive()) return;
       if (errorHandlingPromise) await errorHandlingPromise;

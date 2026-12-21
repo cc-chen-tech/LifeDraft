@@ -5,7 +5,7 @@
 
 from queue import Queue
 from threading import Event, current_thread
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -380,81 +380,41 @@ class TestSSEAsyncFunctions:
                 break
 
     @pytest.mark.asyncio
-    async def test_stream_choice_with_mock(self):
-        """测试流式选择处理"""
-        game_loop = MagicMock()
-        game_loop.process_choice = AsyncMock()
+    @pytest.mark.usefixtures("isolated_story_settings")
+    async def test_stream_choice_persists_state_before_complete_event(self):
+        from src.api.session_store import session_store
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import PROSE
+        from tests.test_weekly_choice_authority import weekly
 
-        mock_result = MagicMock()
-        mock_result.story_continuation = "故事继续..."
-        game_loop.process_choice.return_value = mock_result
-
-        results = []
-        try:
-            async for event in stream_choice(game_loop, 0, 1):
-                results.append(event)
-                if len(results) > 5:
-                    break
-        except Exception:
-            pass
-
-        assert True
+        with weekly("choice") as (game_id, user, loop, calls):
+            session = session_store.get(game_id, user)
+            delivered = []
+            async for frame in stream_choice(loop, 0, game_id, session):
+                if "event: story" in frame or "event: complete" in frame:
+                    latest = get_game_db().load_saved_game(game_id, user)
+                    assert latest["round_history"][-1]["story_continuation"] == PROSE
+                    assert latest["current_event_data"] is None
+                    delivered.append(frame)
+            assert len(delivered) == 2 and calls
 
     @pytest.mark.asyncio
-    async def test_stream_choice_persists_state_before_complete_event(self, monkeypatch):
-        """SSE choice complete must not be emitted before the choice result is persisted."""
-        from src.api.routers.gameplay import sse_helpers
+    @pytest.mark.usefixtures("isolated_story_settings")
+    async def test_stream_choice_failure_emits_no_complete_or_persistence(self):
+        import httpx
 
-        saved = {"called": False}
+        from src.api.session_store import session_store
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import saved_story
 
-        class FakeDb:
-            def save_game_progress(self, game_id, state):
-                saved["called"] = True
-                saved["game_id"] = game_id
-                saved["state"] = state
-
-        result = {
-            "story_continuation": "选择后的故事",
-            "summary": "小结",
-            "need_weekly_summary": False,
-            "game_over": False,
-        }
-        state = {"round_history": [{"story_continuation": "选择后的故事"}]}
-
-        game_loop = MagicMock()
-        game_loop.make_round_choice = MagicMock(return_value=result)
-        game_loop.get_state = MagicMock(return_value=state)
-
-        monkeypatch.setattr(sse_helpers, "get_db", lambda: FakeDb())
-
-        async for event in stream_choice(game_loop, 0, 456):
-            if "event: complete" in event:
-                assert saved["called"] is True
-                assert saved["game_id"] == 456
-                assert saved["state"] == state
-                break
-
-    @pytest.mark.asyncio
-    async def test_stream_choice_failure_emits_no_complete_or_persistence(self, monkeypatch):
-        """A rejected choice must not publish a new story for media consumers."""
-        from src.ai.story_exceptions import StoryContinuationFailure
-        from src.api.routers.gameplay import sse_helpers
-
-        class ImmediateExecutor:
-            def submit(self, callback):
-                callback()
-
-        game_loop = MagicMock()
-        game_loop.make_round_choice.side_effect = StoryContinuationFailure("provider unavailable")
-        persist = MagicMock()
-        monkeypatch.setattr(sse_helpers, "_get_sse_thread_pool", lambda: ImmediateExecutor())
-        monkeypatch.setattr(sse_helpers, "_persist_choice_state", persist)
-
-        events = [event async for event in stream_choice(game_loop, 0, 456)]
-
-        assert any("event: error" in event for event in events)
-        assert not any("event: complete" in event for event in events)
-        persist.assert_not_called()
+        error = httpx.Response(400, json={"error": {"code": "invalid", "message": "rejected"}})
+        with saved_story(*([error] * 10), daily=False) as (game_id, user, loop, calls):
+            before = get_game_db().load_game_state(game_id)
+            stream = stream_choice(loop, 0, game_id, session_store.get(game_id, user))
+            frames = [frame async for frame in stream]
+            assert "event: error" in frames[-1] and calls
+            assert all("event: complete" not in frame and "event: story" not in frame for frame in frames)
+            assert get_game_db().load_game_state(game_id) == before
 
 
 class TestSSEFunctionsExist:
