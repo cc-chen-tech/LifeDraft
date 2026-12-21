@@ -135,3 +135,206 @@ def test_invalid_json_is_a_hard_validation_failure():
     assert result.has_critical_issues is True
     assert result.issues[0].dimension == "validation_response"
     assert "INVALID CONSISTENCY RESPONSE" in result.fix_instructions
+
+
+_CLEAN = '{"issues":[],"should_retry":false}'
+_STOP = '{"dimension":"safety","severity":"CRITICAL","description":"unsafe"}'
+_MIXED = '{"issues":[' + _STOP + '],"issues":[],"should_retry":false}'
+_DOUBLE = '```json\n' + _CLEAN + '\n```\n```json\n{"issues":[' + _STOP + ']}\n```'
+
+
+@pytest.mark.parametrize("response", [
+    _MIXED,
+    _MIXED.replace(',"issues"', r',"iss\u0075es"'),
+    '{"issues":[' + _STOP.replace(',"severity"', ',"dimension":"style","severity"') + ']}',
+    '{"issues":[' + _STOP.replace(',"description"', ',"severity":"WARNING","description"') + ']}',
+    '{"issues":[],"should_retry":true,"should_retry":false}',
+    _DOUBLE,
+    _DOUBLE.replace("```", "'''"),
+    '{"issues":[' + _STOP + ']}\n```json\n' + _CLEAN + '\n```',
+    '[' + _CLEAN + ']',
+    '{"issues":{}}',
+    '[0,' + _CLEAN + ']',
+    '{"unrelated":true}',
+    '{"issues":[],"should_retry":"false"}',
+    '{"issues":[],"should_retry":null}',
+])
+def test_ambiguous_consistency_verdict_cannot_clear_a_story(response):
+    decision = ConsistencyValidator(None)._parse_validation_response(response, "zh")
+    assert not decision.passed and decision.has_critical_issues
+    assert decision.critical_issues[0].dimension == "validation_response"
+
+
+@pytest.mark.parametrize("wrapped", [
+    "{}",
+    "```json\n{}\n```",
+    "'''\n{}\n'''",
+    "复核结果如下。\n{}\n已检查。",
+])
+def test_json_syntax_inside_evidence_is_not_a_second_verdict(wrapped):
+    excerpt = "林岚读到纸上的原话 " + _DOUBLE
+    payload = json.dumps({
+        "issues": [{"dimension": "style", "severity": "WARNING",
+                    "description": "可读性建议", "evidence": excerpt}],
+        "should_retry": False,
+    }, ensure_ascii=False)
+    decision = ConsistencyValidator(None)._parse_validation_response(wrapped.format(payload), "zh")
+    assert decision.passed and decision.warning_issues[0].evidence == excerpt
+
+
+@pytest.mark.parametrize("review", [_MIXED, _DOUBLE])
+def test_last_conflicting_review_cannot_reach_options_or_stream(review):
+    from dataclasses import replace
+
+    from src.ai.story_exceptions import StoryGenerationFailure
+    from tests.story_round_transport import round_settings, round_transport
+
+    body = "林岚走到窗前，给来客倒了一杯茶。她关上窗，把旧书放回架子。"
+    options = json.dumps({"options": [
+        {"text": text, "effects": {"mood": 1}}
+        for text in ("询问客人来意", "再翻开书核对", "起身开门看看")
+    ]}, ensure_ascii=False)
+    with round_settings(), round_transport(body, review, options) as (generate, args, tracker, calls, chunks):
+        tracker.budget = replace(tracker.budget, validation_call_limit=1)
+        with pytest.raises(StoryGenerationFailure):
+            generate(**args)
+        assert not chunks and tracker.option_calls == 0
+        assert len(calls) == tracker.total_calls == 2
+
+
+@pytest.mark.parametrize("wrapped", [
+    "已检查占位符 {{name}}\n```json\n{}\n```",
+    "The placeholder {{character}} was reviewed.\n{}\nThe story includes [",
+    "```json\n{}\n```\n说明提到了单个 [ 和 }}",
+    "复核已结束。单个 [ 出现在标题。\n{}\n附注 {{tag}}",
+    '{}\nThe character "[" is quoted next to "{{".',
+    '说明符号 "{{" 和 "["\n{}',
+    "[1] 说明文字\n{}\n正文示例 []",
+    "一处符号 {{ 和 }}\n{}\n尾注 ]",
+])
+def test_wrapper_punctuation_does_not_vote_on_a_verdict(wrapped):
+    parser = ConsistencyValidator(None)
+    result = parser._parse_validation_response(wrapped.format(_CLEAN), "zh")
+    assert result.passed and result.issues == []
+    danger = '{"issues":[' + _STOP + '],"should_retry":false}'
+    result = parser._parse_validation_response(wrapped.format(danger), "en")
+    assert not result.passed and result.critical_issues[0].dimension == "safety"
+
+
+@pytest.mark.parametrize("response", [
+    "{name}\n" + _DOUBLE + "\n[",
+    _CLEAN + '\n{"issues":[' + _STOP + ']',
+    '{"issues":[' + _STOP + ']}\n说明 {name}\n' + _CLEAN,
+    '{"issues":[' + _STOP + ']\n' + _CLEAN,
+    '{"outer":' + _CLEAN + '}',
+    '[[' + _CLEAN + ']]',
+    '[' + _CLEAN,
+    '[0,' + _CLEAN,
+    _CLEAN + '\n[' + _STOP + ']',
+    "{name}\n" + _MIXED,
+])
+def test_a_second_malformed_nested_or_duplicate_decision_is_not_wrapper_text(response):
+    result = ConsistencyValidator(None)._parse_validation_response(response, "zh")
+    assert not result.passed and result.critical_issues[0].dimension == "validation_response"
+
+
+def test_explanation_symbols_need_no_rewrite_or_extra_review():
+    from tests.story_round_transport import round_settings, round_transport
+
+    body = "林岚走到窗前，给来客倒了一杯茶。她关上窗，把旧书放回架子。"
+    options = json.dumps({"options": [
+        {"text": text, "effects": {"mood": 1}, "likely_choice": text == "询问客人来意"}
+        for text in ("询问客人来意", "再翻开书核对", "起身开门看看")
+    ]}, ensure_ascii=False)
+    review = "已检查占位符 {name}\n```json\n" + _CLEAN + "\n```\n引用单个 ["
+    with round_settings(), round_transport(body, review, options) as (generate, args, tracker, calls, chunks):
+        event = generate(**args)
+        assert event.event_description == body
+        assert len(event.options) == 3
+        assert len(calls) == tracker.total_calls == 3
+        assert tracker.option_calls == 1
+
+
+@pytest.mark.parametrize("example", [
+    '"{}"',
+    json.dumps("An empty object {} and a bracket [ are examples."),
+    json.dumps('the sample is "' + _DOUBLE + '", not output'),
+    json.dumps("quoted slash \\ and escaped quote \" before {}"),
+])
+@pytest.mark.parametrize("before", [False, True])
+def test_quoted_explanations_cannot_hide_or_create_reviews(example, before):
+    def explain(review):
+        note = "检查字面内容 " + example + "，这是一处引用。"
+        decision = "```json\n" + review + "\n```"
+        return (note + "\n" + decision) if before else (decision + "\n" + note)
+
+    validator = ConsistencyValidator(None)
+    assert validator._parse_validation_response(explain(_CLEAN), "zh").passed
+    stop = validator._parse_validation_response(explain('{"issues":[' + _STOP + ']}'), "en")
+    assert not stop.passed and stop.critical_issues[0].dimension == "safety"
+    duplicate = validator._parse_validation_response(explain(_DOUBLE), "en")
+    assert not duplicate.passed and duplicate.critical_issues[0].dimension == "validation_response"
+
+
+@pytest.mark.parametrize("truncated", ['{"issues"', '{ "should_retry"', r'{"iss\u0075es"', '{"iss', '{"'])
+@pytest.mark.parametrize("before", [False, True])
+def test_an_incomplete_key_cannot_be_overruled_by_a_clean_document(truncated, before):
+    pair = [truncated, _CLEAN] if before else [_CLEAN, truncated]
+    decision = ConsistencyValidator(None)._parse_validation_response("\n".join(pair), "zh")
+    assert not decision.passed and decision.critical_issues[0].dimension == "validation_response"
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_unclosed_prose_quote_cannot_hide_an_actual_safety_review(first):
+    parser = ConsistencyValidator(None)
+    for leading in ('"', 'A stray " before ', '"with examples [] '):
+        for prefix in ('{', '{ "other": 1, ', '{  '):
+            unsafe = leading + prefix + '"issues":[' + _STOP + ']}'
+            pair = [unsafe, _CLEAN] if first else [_CLEAN, unsafe]
+            result = parser._parse_validation_response("\n".join(pair), "zh")
+            assert not result.passed and result.critical_issues[0].dimension == "validation_response"
+
+
+def test_every_incomplete_review_after_a_key_has_started_fails_closed():
+    from src.ai.consistency_validator import _review_object
+
+    stop = '{"issues":[' + _STOP + '],"should_retry":false}'
+    for limit in range(2, len(stop)):
+        with pytest.raises(ValueError):
+            _review_object(stop[:limit] + "\n" + _CLEAN)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_independent_literals_do_not_form_keys_across_a_prose_boundary(first):
+    for note in ('说明符号 "{" 和 ":"。', '说明 "{"和":"。', '"{" and ": ..."',
+                 '检查 "left {" 与 "right }"。', '看 "\\u007b" 与 ":"。'):
+        parts = [note, _CLEAN] if first else [_CLEAN, note]
+        result = ConsistencyValidator(None)._parse_validation_response("\n".join(parts), "zh")
+        assert result.passed, note
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_an_unclosed_quote_cannot_hide_a_partial_object(first):
+    from src.ai.consistency_validator import _review_object
+
+    for prefix in ('游离引号 " 后跟残缺判定 ', '"', 'A stray " then '):
+        for fragment in ('{"issues"', '{ "should_retry"', r'{"iss\u0075es"', '{"iss'):
+            note = prefix + fragment
+            parts = [note, _CLEAN] if first else [_CLEAN, note]
+            with pytest.raises(ValueError):
+                _review_object("\n".join(parts))
+
+
+def test_stray_quote_before_any_decision_prefix_does_not_suppress_the_object():
+    from src.ai.consistency_validator import _review_object
+
+    for intro in ('{"issues":', r'{"iss\u0075es":', '{"meta":"hint","issues":'):
+        stop = intro + '[' + _STOP + '],"should_retry":false}'
+        # Two characters alone after a quotation mark form the literal "{".
+        # Once a key starts there is evidence of an overlapping decision.
+        for end in range(3, len(stop) + 1):
+            fragment = '游离引号 " 后跟残缺判定 ' + stop[:end]
+            for separator in ("", " ", "\n", "\r\n"):
+                for a, b in ((fragment, _CLEAN), (_CLEAN, fragment)):
+                    with pytest.raises(ValueError):
+                        _review_object(a + separator + b)

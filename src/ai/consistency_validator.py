@@ -1,15 +1,90 @@
 """AI-driven story consistency validator."""
 
+import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.ai.budgets import GenerationCallTracker
 from src.ai.generation_budget import get_generation_budget
 from src.ai.system_prompts import get_system_prompt
-from src.ai.utils import extract_json
 
 logger = logging.getLogger(__name__)
+
+
+def _review_fields(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
+    """A later field must never replace a decision or change an issue's severity."""
+    result: Dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result and name in {"issues", "dimension", "severity", "should_retry"}:
+            raise ValueError("Repeated consistency decision field")
+        result[name] = value
+    return result
+
+
+# Only locate possible starts. The JSON decoder owns the full value, including
+# escaped quotes, braces and examples in quoted commentary or evidence.
+_REVIEW_START = re.compile(r'"|\{\s*(?=["}])|\[\s*(?=[\[{"0-9-]|true\b|false\b|null\b)')
+
+
+# An ASCII field (including the start of an escape) attached directly
+# to the closing quote is ambiguous even if the key was cut short.
+_ATTACHED_FIELD = re.compile(r"[a-zA-Z0-9_\\]")
+
+
+def _check_quoted_boundary(decoder: json.JSONDecoder, text: str, start: int, end: int) -> None:
+    """A closing prose quote must not consume the opening quote of an object key."""
+    raw = text[start + 1:end - 1].rstrip()
+    if not raw.endswith("{"):
+        return
+    if _ATTACHED_FIELD.match(text, end):
+        raise ValueError("Ambiguous first key in consistency response")
+    # Check for a *complete* alternate object even with an unusual first
+    # key. Never pair quotes across independent symbols like "{" and ":".
+    try:
+        decoder.raw_decode(text, start + len(raw))
+    except json.JSONDecodeError:
+        return
+    raise ValueError("Overlapping prose and consistency object")
+
+
+def _review_object(response: str) -> Dict[str, Any]:
+    """Accept commentary around one decision, never unwrap or select among competing reviews."""
+    decoder = json.JSONDecoder(object_pairs_hook=_review_fields)
+    data = None
+    offset = 0
+    while True:
+        match = _REVIEW_START.search(response, offset)
+        if not match:
+            break
+        try:
+            value, offset = decoder.raw_decode(response, match.start())
+        except json.JSONDecodeError:
+            # A stray quote in prose consumes no following text. Once a
+            # container starts, never salvage an inner or later verdict.
+            if response[match.start()] != '"':
+                raise
+            offset = match.end()
+            continue
+        if isinstance(value, str):
+            _check_quoted_boundary(decoder, response, match.start(), offset)
+            continue
+        if isinstance(value, list) and not any(isinstance(i, (list, dict)) for i in value):
+            continue  # Numbered notes such as [1] contain no verdict.
+        if data is not None or not isinstance(value, dict):
+            raise ValueError("Expected one consistency object")
+        data = value
+    # The existing reviewer contract also permits a bare empty object.
+    if data == {}:
+        return {}
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("issues"), list)
+        or not isinstance(data.get("should_retry", False), bool)
+    ):
+        raise ValueError("Invalid consistency decision shape")
+    return data
 
 
 @dataclass
@@ -240,10 +315,7 @@ class ConsistencyValidator:
             Parsed ValidationResult
         """
         try:
-            data = extract_json(response)
-            if not isinstance(data, dict):
-                logger.warning("Could not parse validation response as a JSON object; rejecting")
-                return self._invalid_response_result(language)
+            data = _review_object(response)
 
             issues = []
             raw_issues = data.get("issues", [])
