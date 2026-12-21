@@ -5,6 +5,7 @@ mode="${1:-test}"
 coverage_xml_path="${COVERAGE_XML_PATH:-coverage.xml}"
 
 maintained_tests=(
+  tests/test_daily_worker_fence.py
   tests/test_opening_singleflight.py
   tests/test_pending_weekly_scenes.py
   tests/test_weekly_scene_versions.py

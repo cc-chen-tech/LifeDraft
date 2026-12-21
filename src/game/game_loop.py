@@ -4,6 +4,7 @@ import logging
 from threading import RLock
 import random
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from typing import Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
@@ -475,6 +476,10 @@ class GameLoop(RoundSystemMixin):
         # Hold the settlement lock only while applying results, never during model I/O.
         lock = getattr(self, "_daily_mutation_lock", None) or RLock()
 
+        from src.game.daily_enrichment import settled_record_identity
+
+        source: Optional[tuple[Any, ...]] = None
+
         def find_record() -> Optional[dict[str, Any]]:
             if self.player_state is not state:
                 return None
@@ -483,12 +488,15 @@ class GameLoop(RoundSystemMixin):
                     item
                     for item in state.day_history
                     if isinstance(item, dict) and item.get("event_id") == event_id
+                    and (source is None or settled_record_identity(item) == source)
                 ),
                 None,
             )
 
         with lock:
-            record = find_record()
+            record = deepcopy(find_record())
+            if record is not None:
+                source = settled_record_identity(record)
             threads = NarrativeManager.daily_storyline_snapshot(state)
         if record is None or record.get("postprocessing_status") == "complete":
             return
@@ -505,7 +513,9 @@ class GameLoop(RoundSystemMixin):
                     from src.game.daily_enrichment import apply_daily_enrichment
 
                     apply_daily_enrichment(state, record, narrative, world, entities)
-            self._generate_daily_milestone_summaries(record, source_state=state)
+            if not self._generate_daily_milestone_summaries(record, source_state=state):
+                # The work no longer describes this window. Leave it retryable.
+                return
         except Exception as exc:
             with lock:
                 record = find_record()
@@ -578,15 +588,17 @@ class GameLoop(RoundSystemMixin):
 
     def _generate_daily_milestone_summaries(
         self, record: Dict[str, Any], *, source_state: Optional[PlayerState] = None
-    ) -> None:
-        """Generate 28-day and 365-day context summaries off the choice path."""
+    ) -> bool:
+        """Return False when an in-flight summary lost its source window."""
+        from src.game.daily_enrichment import settled_record_identity, summary_source, summary_window
+
         milestones = record.get("summary_milestones") or []
         yearly = "yearly" in milestones
         state = self.player_state
         if source_state is not None and source_state is not state:
-            return
+            return False
         if state is None or not (yearly or "long_term" in milestones):
-            return
+            return True
 
         # Queued work may run days later or be retried on load. Migrated games
         # can have sparse day indexes, so a slice of the last N rows is unsafe.
@@ -607,18 +619,11 @@ class GameLoop(RoundSystemMixin):
 
         with lock:
             if already_stored():
-                return
-            records = sorted(
-                (
-                    item
-                    for item in state.day_history
-                    if isinstance(item, dict)
-                    and type(item.get("day_index")) is int
-                    and start <= item["day_index"] <= end
-                ),
-                key=lambda item: item["day_index"],
-            )
-            periods = list(state.four_week_summaries) if yearly else []
+                return True
+            records, periods = deepcopy(summary_window(state, start, end, yearly))
+            source = summary_source(records, periods, yearly)
+            if not any(settled_record_identity(day) == settled_record_identity(record) for day in records):
+                return False
 
         date_info = {
             "start_date": (state.timeline or {}).get("start_date"),
@@ -647,15 +652,8 @@ class GameLoop(RoundSystemMixin):
             covered: set[int] = set()
             summaries = []
             for item in periods:
-                if not isinstance(item, dict):
-                    continue
-                first, last = item.get("start_day"), item.get("end_day")
-                if (
-                    type(first) is int and type(last) is int
-                    and start <= first <= last <= end
-                    and item.get("summary")
-                    and covered.isdisjoint(range(first, last + 1))
-                ):
+                first, last = item["start_day"], item["end_day"]
+                if covered.isdisjoint(range(first, last + 1)):
                     summaries.append(item)
                     covered.update(range(first, last + 1))
             for item in records:
@@ -681,8 +679,12 @@ class GameLoop(RoundSystemMixin):
         # Settlement swaps lists during model I/O. Write to the current list
         # in chronological order so an old retry cannot become the latest entry.
         with lock:
-            if self.player_state is not state or already_stored():
-                return
+            if self.player_state is not state:
+                return False
+            if already_stored():
+                return True
+            if source != summary_source(*summary_window(state, start, end, yearly), yearly):
+                return False
             history = target()
             position = next(
                 (
@@ -703,6 +705,7 @@ class GameLoop(RoundSystemMixin):
                     "timeline_version": 2,
                 },
             )
+            return True
 
     def generate_weekly_event(
         self,

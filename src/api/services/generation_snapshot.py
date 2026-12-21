@@ -1,0 +1,174 @@
+"""Keep generated candidates private until their source survives the save lock."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from threading import RLock
+from typing import Any
+
+from sqlalchemy.orm import Session
+
+from src.api.services.event_generation_operation import EventGenerationConflict
+from src.database.models import Game, GameState
+from src.database.singletons import get_game_db
+from src.database.state_repository import StaleGameState
+from src.game.daily_enrichment import settled_record_identity
+from src.game.daily_generation_intent import is_complete_daily_event
+from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
+from src.game.game_loop import GameLoop
+from src.game.state import PlayerState
+from src.game.story_edit import StoryEditConflict, require_source_event
+
+STALE = "故事版本已更新，请重新读取已保存的章节。"
+
+
+def _attached(loop: GameLoop, session: Any) -> bool:
+    return getattr(session, "game_loop", loop) is loop and not getattr(session, "retired", False)
+
+
+def _matches_event(loop: GameLoop) -> bool:
+    if loop.player_state is None:
+        return False
+    event = loop.current_event
+    saved = loop.player_state.current_event_data
+    if event is None or not is_complete_daily_event(event):
+        return not is_complete_daily_event(saved)
+    if (
+        event.story_date
+        and is_daily_timeline(loop.player_state)
+        and (loop.player_state.timeline or {}).get("current_date") != event.story_date
+    ):
+        return False
+    try:
+        require_source_event(event, saved)
+        return True
+    except StoryEditConflict:
+        return False
+
+
+def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
+    if is_daily_timeline(state) != is_daily_timeline(other):
+        return False
+    if is_daily_timeline(state):
+        # Settlement adds derived fields (e.g. game_over) which are discarded
+        # on reload. Only the canonical start date and day identify the slot.
+        if normalize_daily_timeline(state.timeline or {}) != normalize_daily_timeline(
+            other.timeline or {}
+        ):
+            return False
+    elif (
+        (state.week, state.current_round) != (other.week, other.current_round)
+        or state.last_round_full_story != other.last_round_full_story
+    ):
+        return False
+    if (
+        state.current_event_data != other.current_event_data
+        or state.resume_view != other.resume_view
+    ):
+        return False
+    # Day history is enriched asynchronously. Match the chosen branch without
+    # treating newly extracted entities or summaries as a different chapter.
+    for left, right in (
+        (state.day_history, other.day_history),
+        (state.round_history, other.round_history),
+    ):
+        if len(left) != len(right):
+            return False
+        for a, b in zip(left, right):
+            if not isinstance(a, dict) or not isinstance(b, dict):
+                if a != b:
+                    return False
+                continue
+            if settled_record_identity(a) != settled_record_identity(b):
+                return False
+    return True
+
+
+def _saved_state(db: Session, game_id: int) -> PlayerState:
+    latest = (
+        db.query(GameState.state_json)
+        .filter_by(game_id=game_id)
+        .order_by(GameState.state_id.desc())
+        .first()
+    )
+    data = latest[0] if latest else db.query(Game.initial_state).filter_by(game_id=game_id).scalar()
+    if not isinstance(data, dict):
+        raise StaleGameState(STALE)
+    return PlayerState.from_dict(data)
+
+
+@dataclass
+class GenerationSnapshot:
+    loop: GameLoop
+    game_id: int
+    session: Any
+    source: PlayerState
+    draft: GameLoop
+
+    @classmethod
+    def start(cls, loop: GameLoop, game_id: int, session: Any = None) -> GenerationSnapshot:
+        """Copy only the mutable state. Candidate services must close over the copy."""
+        with loop._daily_mutation_lock:
+            if (
+                loop.player_state is None
+                or loop.game_id not in (None, game_id)
+                or not _attached(loop, session)
+                or not _matches_event(loop)
+            ):
+                raise EventGenerationConflict(STALE)
+            source = loop.player_state.model_copy(deep=True)
+            data = get_game_db().load_game_state(game_id)
+            if data is None or not _same_chapter(source, PlayerState.from_dict(data)):
+                raise EventGenerationConflict(STALE)
+            draft = copy.copy(loop)
+            draft.player_state = source.model_copy(deep=True)
+            draft._current_event = copy.deepcopy(loop.current_event)
+            draft.event_callback = None
+            draft._daily_mutation_lock = RLock()
+            draft._init_round_services()
+            return cls(loop, game_id, session, source, draft)
+
+    def save(self, candidate: PlayerState) -> bool:
+        """Recheck the branch under the database lock, never during provider I/O."""
+        live = self.loop.player_state
+
+        def guard(db: Session) -> bool:
+            latest = _saved_state(db, self.game_id)
+            if (
+                live is None
+                or live is not self.loop.player_state
+                or not _attached(self.loop, self.session)
+                or not _matches_event(self.loop)
+                or not _same_chapter(self.source, live)
+                or not _same_chapter(self.source, latest)
+            ):
+                return False
+            # Generation can update the cast and storylines. Preserve disjoint
+            # worker changes, and fail closed if both sides changed a field.
+            for field in type(candidate).model_fields:
+                before = getattr(self.source, field)
+                value = getattr(candidate, field)
+                for owner in (latest, live):
+                    updated = getattr(owner, field)
+                    if updated != before:
+                        if value != before and updated != value:
+                            return False
+                        value = updated
+                setattr(candidate, field, value)
+            return True
+
+        with self.loop._daily_mutation_lock:
+            try:
+                success = get_game_db().save_game_progress(
+                    self.game_id, candidate, snapshot_guard=guard
+                )
+            except StaleGameState as exc:
+                raise EventGenerationConflict(STALE) from exc
+            if not success:
+                return False
+            for field in type(candidate).model_fields:
+                setattr(live, field, getattr(candidate, field))
+            self.loop.current_event = self.draft.current_event
+            self.source = candidate.model_copy(deep=True)
+            return True

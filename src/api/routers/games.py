@@ -24,6 +24,8 @@ from src.api.schemas import (CreateSavePointRequest, GameListItem,
                              UpdateGameSettingsRequest,
                              ReplaceStoryOriginRequest,
                              ReplaceStoryOriginResponse)
+from src.api.services.daily_worker_save import _mark_orphaned_generation_interrupted  # noqa: F401
+from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
 from src.api.services.session_service import session_service
 from src.api.session_store import session_store
 from src.database.models import Game, SessionLocal
@@ -180,19 +182,6 @@ def _response_from_live_session(game_id: int, game_loop) -> GameStateResponse:
     )
 
 
-def _mark_orphaned_generation_interrupted(game_loop) -> None:
-    """A persisted running marker without a live session has no attachable worker."""
-    player_state = game_loop.get_state()
-    resume_view = getattr(player_state, "resume_view", None) if player_state else None
-    if not isinstance(resume_view, dict) or resume_view.get("phase") != "generating":
-        return
-    player_state.resume_view = {
-        **resume_view,
-        "phase": "failed",
-        "error": "上次生成会话已中断，请点击恢复当前进度后重试。",
-    }
-
-
 @router.get("", response_model=List[GameListItem])
 async def list_games(
     limit: int = 50,
@@ -260,14 +249,12 @@ async def get_active_game(
     try:
         constraint_level = state_data.get("constraint_level", "expert") if state_data else "expert"
         game_loop = GameLoop(language=language, quality_level=constraint_level)
-        game_loop._daily_postprocess_persist_callback = lambda: db.save_game_progress(
-            active_game_id, game_loop.get_state()
-        )
+        bind_daily_worker(game_loop, active_game_id)
         game_loop.load_game(state_data)
-        _mark_orphaned_generation_interrupted(game_loop)
-        if game_loop.player_state and game_loop.player_state.resume_view:
-            db.save_game_progress(active_game_id, game_loop.player_state)
+        recover_interrupted_generation(game_loop, active_game_id)
         logger.info("[get_active_game] GameLoop loaded successfully")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception(f"[get_active_game] Failed to load game: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load game state: {str(e)}")
@@ -317,14 +304,9 @@ async def load_game(
     # Create GameLoop and load state
     constraint_level = state_data.get("constraint_level", "expert") if state_data else "expert"
     game_loop = GameLoop(language=language, quality_level=constraint_level)
-    game_loop._daily_postprocess_persist_callback = lambda: db.save_game_progress(
-        game_id, game_loop.get_state()
-    )
+    bind_daily_worker(game_loop, game_id)
     game_loop.load_game(state_data)
-    _mark_orphaned_generation_interrupted(game_loop)
-
-    if game_loop.player_state and game_loop.player_state.resume_view:
-        db.save_game_progress(game_id, game_loop.player_state)
+    recover_interrupted_generation(game_loop, game_id)
 
     # Store in session
     session_store.put(game_id, game_loop, user_id=user_id, language=language)
@@ -539,9 +521,9 @@ async def load_save_point(
     # 创建 GameLoop 并加载状态
     constraint_level = state_data.get("constraint_level", "expert") if state_data else "expert"
     game_loop = GameLoop(language=language, quality_level=constraint_level)
-    game_loop._daily_postprocess_persist_callback = lambda: db.save_game_progress(
-        game_id, game_loop.get_state()
-    )
+    if not isinstance(game_id, int) or isinstance(game_id, bool) or game_id < 1:
+        raise HTTPException(status_code=404, detail="Invalid save point")
+    bind_daily_worker(game_loop, game_id)
     game_loop.load_game(state_data)
 
     # 存储到会话
