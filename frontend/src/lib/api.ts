@@ -8,6 +8,7 @@ import type {
   GameListItem,
   RoundInfo,
   CurrentEventData,
+  GameEvent,
   CharacterSettings,
   StoryOrigin,
   EffectValues,
@@ -26,6 +27,8 @@ import type {
 } from './types';
 import type { components } from '@/types/api-generated';
 import { resolveApiBase } from './apiBase';
+import { storySourceDigest } from './storySource';
+import { createSSEOperationId } from './sse';
 import { reportDiagnostic } from './remote-log';
 
 const API_BASE = resolveApiBase();
@@ -666,7 +669,7 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    regenerate: (gameId: number, data: { story_context?: string; adjustment?: string }) =>
+    regenerate: (gameId: number, data: { story_context?: string; adjustment?: string }, source?: GameEvent) =>
       fetchJson<{
         data: {
           new_story: string;
@@ -677,6 +680,10 @@ export const api = {
         };
       }>(`/games/${gameId}/regenerate`, {
         method: 'POST',
+        headers: {
+          'X-Operation-ID': createSSEOperationId(),
+          ...(source ? { 'X-Story-Source-SHA256': storySourceDigest(source) } : {}),
+        },
         body: JSON.stringify(data),
       }),
   },

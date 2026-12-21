@@ -279,6 +279,7 @@ export function createSSEOperationId(): string {
 
 interface ReplacementReplay {
   operationId?: string;
+  sourceDigest?: string;
   lastEventId?: number;
   beforeReplay?: () => Promise<void>;
 }
@@ -434,6 +435,7 @@ export async function streamRegenerate(
     method: 'GET',
     credentials: 'include',
     signal: options?.signal,
+    headers: options?.sourceDigest ? { 'X-Story-Source-SHA256': options.sourceDigest } : undefined,
   }, callbacks, 3, options ?? {});
 
   if (!response.ok) {

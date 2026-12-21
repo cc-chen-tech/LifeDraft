@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { act, renderHook } from "@testing-library/react";
 import { startLoopback } from "@/__tests__/helpers/loopback";
+import { storySourceDigest } from "@/lib/storySource";
 import { useGameState } from "@/hooks/game/useGameState";
 import { useSessionStore, prepareGameSnapshot } from "@/stores/useSessionStore";
 import type { GameStateResponse } from "@/lib/types";
@@ -11,6 +12,7 @@ import type { Phase } from "@/hooks/game/usePhaseManager";
 import type { EventOption } from "@/lib/types";
 
 const urls: string[] = [];
+const sources: Array<string | string[] | undefined> = [];
 const cursors: Array<string | string[] | undefined> = [];
 const operations: Array<string | string[] | undefined> = [];
 const old = "于谦在旧桥上等了一夜。";
@@ -18,15 +20,17 @@ const body = "  于谦从别院出发，天亮时抵达城门。\r\n书信已到
 const version = { event_id: "letter", revision: 4, story_date: "1421-11-21" };
 const options = [{ text: "读信" }, { text: "等天亮" }];
 const saved = { ...version, event_description: body, options };
-let persisted: typeof saved;
+let persisted: Pick<typeof saved, "event_description" | "options"> & Partial<typeof version>;
 let stop: () => Promise<void>;
 let retryBody: string | null;
 let failReplacement = false;
+let savedBranch: string | undefined;
 let interruption: "missed" | "saved" | "expired" | "stale" | "stream" | "repeat" | "weekly" | "gone" | null;
 let afterRequest: (() => void) | undefined;
 const server = createServer((req, res) => {
   urls.push(req.url || "");
   if (req.url?.endsWith("/regenerate-stream")) {
+    sources.push(req.headers["x-story-source-sha256"]);
     cursors.push(req.headers["last-event-id"]);
     operations.push(req.headers["x-operation-id"]);
   }
@@ -72,7 +76,10 @@ const server = createServer((req, res) => {
     const current = interruption && interruption !== "saved"
       ? { ...persisted, revision: 3, event_description: old, story_date: interruption === "weekly" ? "" : saved.story_date }
       : persisted;
-    res.end(JSON.stringify({ current_event: current }));
+    res.end(JSON.stringify({
+      current_event: current,
+      ...(savedBranch ? { player_state: { save_branch: savedBranch } } : {}),
+    }));
   } else {
     res.writeHead(404).end();
   }
@@ -83,9 +90,11 @@ afterAll(async () => { await stop(); });
 beforeEach(() => {
   urls.length = 0;
   cursors.length = 0;
+  sources.length = 0;
   operations.length = 0;
   interruption = null;
   persisted = saved;
+  savedBranch = undefined;
   retryBody = null;
   failReplacement = false;
   afterRequest = undefined;
@@ -246,7 +255,12 @@ it.each(["event", "revision", "date", "newer", "reordered"])("refuses a stale re
   const expected = mode === "newer" || mode === "reordered" ? newer : original;
   expect(useGameStore.getState().currentEvent).toEqual(expected);
   expect(useGameStore.getState().storyText).toBe(expected.story);
-  expect(ui.options).toEqual(expected.options);
+  if (expected === original) {
+    expect(ui.command.failure?.code).toBe("STORY_VERSION_CONFLICT");
+    expect(ui.options).toEqual([]);
+  } else {
+    expect(ui.options).toEqual(expected.options);
+  }
   expect(ui.command.status).toBe("failed");
   expect(urls).toEqual(["/api/games/17/regenerate-stream"]);
 });
@@ -283,7 +297,7 @@ it.each(["unmount", "switch"])("ignores a completed old game request after %s", 
   }
 });
 
-it.each(["same", "saved", "restored", "legacy"])("only resumes an interrupted replacement for its original source (%s)", async mode => {
+it.each(["same", "saved", "restored", "branch", "legacy", "different-text", "different-choices"])("only resumes an interrupted replacement for its original source (%s)", async mode => {
   const { params, ui } = reader();
   const original = { ...version, revision: 3, story: old, options };
   const store = useGameStore.getState();
@@ -298,6 +312,8 @@ it.each(["same", "saved", "restored", "legacy"])("only resumes an interrupted re
   afterRequest = () => interrupted.unmount();
   await act(() => interrupted.result.current.handleDailyStoryAction());
   afterRequest = undefined;
+  expect(sources[0]).toMatch(/^[0-9a-f]{64}$/);
+  expect(sessionStorage.getItem("story101:regenerate-active:17")).toEqual(sources[0]);
   expect(sessionStorage.getItem("story101:regenerate-active:17")).not.toContain(old);
   if (mode === "saved") {
     store.setCurrentEvent({ ...version, story: body, options });
@@ -308,6 +324,13 @@ it.each(["same", "saved", "restored", "legacy"])("only resumes an interrupted re
     await act(() => restored.current.generateEvent({ restoreOnly: true }));
     expect(urls.at(-1)).toBe("/api/games/17");
     persisted = saved;
+  } else if (mode === "branch") {
+    const restored = { ...original, save_branch: "b".repeat(32) };
+    store.setCurrentEvent(restored);
+  } else if (mode === "different-text") {
+    store.setCurrentEvent({ ...original, story: old + " " });
+  } else if (mode === "different-choices") {
+    store.setCurrentEvent({ ...original, options: [...options].reverse() });
   } else if (mode === "legacy") {
     sessionStorage.setItem("story101:regenerate-active:17", "1");
     sessionStorage.setItem("story101:regenerate-cursor:17", "0");
@@ -381,6 +404,8 @@ it.each(["missed", "saved", "expired", "stale", "stream", "reordered", "effect",
     const retry = ["missed", "stale", "stream", "key-order"].includes(mode);
     expect(cursors).toEqual(retry ? [undefined, mode === "stream" ? "0" : "-1"] : [undefined]);
     expect(new Set(operations).size).toBe(1);
+    expect(sources[0]).toMatch(/^[0-9a-f]{64}$/);
+    expect(new Set(sources).size).toBe(1);
     expect(urls.filter(url => url === "/api/games/17")).toHaveLength(1);
     if (mode === "missed" || mode === "stream" || mode === "key-order") {
       expect(ui.command.status).toBe("succeeded");
@@ -393,6 +418,62 @@ it.each(["missed", "saved", "expired", "stale", "stream", "reordered", "effect",
     }
   },
 );
+
+it.each(["initial", "changed", "same"] as const)(
+  "pins the replacement to the visible save across a player-only sync and a retry (%s)", async mode => {
+    const { params, ui } = reader();
+    const store = useGameStore.getState();
+    store.setGameSession(17, "local");
+    const visible = mode === "initial" ? undefined : "a".repeat(32);
+    const snapshot = prepareGameSnapshot({
+      current_event: { ...saved, revision: 3, event_description: old },
+      player_state: { save_branch: visible },
+    } as GameStateResponse);
+    store.setCurrentEvent(snapshot.event);
+    savedBranch = mode === "same" ? visible : "b".repeat(32);
+    interruption = "missed";
+    try {
+      await store.syncPlayerState();
+      const { result } = renderHook(() => useGameState({
+        ...params,
+        isGameOver: false,
+        generateEventRef: { current: async () => { throw new Error("unexpected extra generation"); } },
+        syncPlayerState: store.syncPlayerState,
+      }));
+      await act(() => result.current.handleDailyStoryAction());
+      const source = { ...version, revision: 3, story: old, options, save_branch: visible };
+      expect(sources[0]).toBe(storySourceDigest(source));
+      if (mode === "same") {
+        expect(cursors).toEqual([undefined, "-1"]);
+        expect(ui.command.status).toBe("succeeded");
+        expect(useGameStore.getState().currentEvent).toMatchObject({ story: body, save_branch: visible });
+      } else {
+        expect(cursors).toEqual([undefined]);
+        expect(ui.command.failure?.code).toBe("STORY_VERSION_CONFLICT");
+        expect(useGameStore.getState().currentEvent).toEqual(snapshot.event);
+        expect(sessionStorage.getItem("story101:regenerate-operation:17")).toBeNull();
+      }
+    } finally {
+      useSessionStore.getState().resetSession();
+    }
+  },
+);
+
+it("keeps the branch from an explicit read and from the next streamed chapter", async () => {
+  savedBranch = "b".repeat(32);
+  const { result, params } = reader();
+  try {
+    await act(() => result.current.generateEvent({ restoreOnly: true }));
+    expect(useGameStore.getState().currentEvent).toMatchObject({ story: body, save_branch: savedBranch });
+    useGameStore.getState().clearCurrentEvent();
+    params.phaseRef.current = "loading";
+    persisted = { ...saved, event_description: old };
+    await act(() => result.current.generateEvent());
+    expect(useGameStore.getState().currentEvent).toMatchObject({ story: old, save_branch: savedBranch });
+  } finally {
+    useSessionStore.getState().resetSession();
+  }
+});
 
 it.each(["repeat", "weekly", "gone", "switched"] as const)(
   "does not submit another replacement when recovery is unsafe (%s)", async mode => {
@@ -461,6 +542,41 @@ it.each(["same", "another-tab", "missing"])(
       }
     } finally {
       useSessionStore.getState().resetSession();
+    }
+  },
+);
+
+
+it.each(["event", "revision", "date", "partial", "matching", "legacy"])(
+  "checks explicit version fields when replacing a weekly chapter (%s)", async mode => {
+    const { params, ui } = reader();
+    const store = useGameStore.getState();
+    const original = { ...version, revision: 3, story_date: "", story: old, options };
+    store.setCurrentEvent(original);
+    persisted = {
+      ...saved,
+      story_date: mode === "date" ? saved.story_date : "",
+      revision: mode === "revision" ? 5 : 4,
+      event_id: mode === "event" ? "different" : original.event_id,
+    };
+    if (mode === "partial") delete persisted.revision;
+    if (mode === "legacy") persisted = { event_description: body, options };
+    const { result } = renderHook(() => useGameState({
+      ...params, isGameOver: false,
+      generateEventRef: { current: async () => { throw new Error("unexpected extra generation"); } },
+      syncPlayerState: async () => {},
+    }));
+    await act(() => result.current.handleDailyStoryAction());
+    expect(urls).toEqual(["/api/games/17/regenerate-stream"]);
+    const accepted = mode === "matching" || mode === "legacy";
+    expect(useGameStore.getState().storyText).toBe(accepted ? body : old);
+    if (accepted) {
+      expect(ui.command.status).toBe("succeeded");
+      expect(useGameStore.getState().currentEvent?.revision).toBe(persisted.revision);
+    } else {
+      expect(useGameStore.getState().currentEvent).toEqual(original);
+      expect(ui.command.failure?.code).toBe("STORY_VERSION_CONFLICT");
+      expect(ui.options).toEqual([]);
     }
   },
 );

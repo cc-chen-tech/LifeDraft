@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -43,6 +44,15 @@ def _is_api_contract_probe(request: Request) -> bool:
     if os.getenv("E2E_CONTRACT_PROBE_FAST") != "1":
         return False
     return request.headers.get("x-e2e-contract-probe") == "1"
+
+
+def _story_source(request: Request) -> Optional[str]:
+    values = request.headers.getlist("X-Story-Source-SHA256")
+    if not values:
+        return None
+    if len(values) != 1 or not re.fullmatch(r"[0-9a-fA-F]{64}", values[0].strip()):
+        raise HTTPException(status_code=400, detail="Invalid X-Story-Source-SHA256")
+    return values[0].strip().lower()
 
 
 def _regeneration_digest(request: Request, game_id: int, user_id: Optional[int]) -> Optional[str]:
@@ -103,7 +113,7 @@ async def regenerate_story(
     try:
         digest = _regeneration_digest(request, game_id, user_id)
         operation, _ = get_or_start_regeneration(
-            game_loop, game_id, session, regeneration_digest=digest
+            game_loop, game_id, session, regeneration_digest=digest, source_digest=_story_source(request)
         )
         snapshot = await wait_for_event_generation(operation)
         if snapshot.status == "failed" or snapshot.result is None:
@@ -182,6 +192,7 @@ async def regenerate_story_stream(
         stream_regenerate(
             game_loop, game_id, session, last_event_id,
             regeneration_digest=_regeneration_digest(request, game_id, user_id),
+            source_digest=_story_source(request),
         ),
         media_type="text/event-stream",
         headers={

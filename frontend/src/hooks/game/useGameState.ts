@@ -6,7 +6,8 @@ import { useSceneImageStore } from "@/stores/useSceneImageStore";
 import { fetchPersistedEventSnapshot } from "./eventRecovery";
 import { createSSEOperationId, streamRegenerate, type GenerationFailurePayload } from "@/lib/sse";
 import api from "@/lib/api";
-import type { EventOption, StoryDeliveryNotice } from "@/lib/types";
+import { storySourceDigest } from "@/lib/storySource";
+import type { EventOption, GameEvent, StoryDeliveryNotice } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import {
   INITIAL_DAILY_GENERATION_COMMAND,
@@ -15,16 +16,6 @@ import {
   type DailyGenerationCommandState,
   type DailyGenerationMode,
 } from "./dailyGenerationCommand";
-
-// SSE and a saved JSON snapshot may serialize keys in different orders.
-// Array order is significant because a choice is submitted by index.
-function optionSnapshot(options: EventOption[] | undefined) {
-  return JSON.stringify(options, (_, value: unknown) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-    const fields = value as Record<string, unknown>;
-    return Object.fromEntries(Object.keys(fields).sort().map(key => [key, fields[key]]));
-  });
-}
 
 interface ToastState {
   type: "success" | "error" | "loading";
@@ -37,7 +28,7 @@ interface UseGameStateParams {
   setPhase: (phase: Phase | ((prev: Phase) => Phase)) => void;
   setStoryText: (text: string) => void;
   appendStoryText: (text: string) => void;
-  setCurrentEvent: (event: { story: string; options: EventOption[]; event_id?: string; revision?: number; story_date?: string; delivery_notice?: StoryDeliveryNotice } | null) => void;
+  setCurrentEvent: (event: GameEvent | null) => void;
   setOptions: (options: EventOption[]) => void;
   setProcessing: (processing: boolean, message?: string) => void;
   generatingRef: React.MutableRefObject<boolean>;
@@ -187,15 +178,15 @@ export function useGameState({
 
   // Regenerate - now uses SSE streaming
   const performDailyReplacement = useCallback(async () => {
-    if (!gameId) return;
+    const previousEvent = useGameStore.getState().currentEvent;
+    if (!gameId || !isCompleteClientEvent(previousEvent)) return;
     console.log("[handleRegenerate] Starting SSE regeneration...");
 
     // Show loading toast
     setRegenerateToast({ type: "loading", message: "正在重新生成..." });
     setRegenerationFailure(null);
-    const previousEvent = useGameStore.getState().currentEvent;
     const resume = replacementResume(gameId);
-    const source = JSON.stringify([previousEvent?.event_id, previousEvent?.story_date, previousEvent?.revision]);
+    const source = storySourceDigest(previousEvent);
     const previousOperation = window.sessionStorage.getItem(resume.operationKey);
     const resumeRequested = previousOperation && window.sessionStorage.getItem(resume.sourceKey) === source;
     const operationId = resumeRequested ? previousOperation : createSSEOperationId();
@@ -251,12 +242,8 @@ export function useGameState({
     const isLive = () => !controller.signal.aborted && controller === regenerateAbortRef.current
       && useGameStore.getState().gameId === owner;
 
-    const sameSource = (event: typeof previousEvent) =>
-      event?.event_id === previousEvent?.event_id
-      && event?.revision === previousEvent?.revision
-      && event?.story_date === previousEvent?.story_date
-      && event?.story === previousEvent?.story
-      && optionSnapshot(event?.options) === optionSnapshot(previousEvent?.options);
+    const sameSource = (event: GameEvent | null) =>
+      isCompleteClientEvent(event) && storySourceDigest(event) === source;
     const requestSavedVersion = (summary = "章节版本未确认，请读取已保存的章节。") => {
       resume.clear();
       generatingRef.current = false;
@@ -345,17 +332,27 @@ export function useGameState({
               const receivedOptions = eventData.options || [];
               const finalStory = eventData.event_description || eventData.story || "";
               const current = useGameStore.getState().currentEvent;
-              const followsSource = !previousEvent?.story_date || (
-                previousEvent.story_date === eventData.story_date
-                && previousEvent.event_id === eventData.event_id
-                && (previousEvent.revision === undefined || previousEvent.revision + 1 === eventData.revision)
-              );
-              if (sameSource(current) && followsSource && receivedOptions.length > 0 && finalStory.trim()) {
+              const stillVisible = sameSource(current);
+              // Legacy weekly responses may lack both version fields. Once
+              // supplied, they must identify exactly the next revision.
+              const unversionedWeekly = !previousEvent.story_date
+                && eventData.event_id === undefined && eventData.revision === undefined;
+              const followsSource = (previousEvent.story_date ?? "") === (eventData.story_date ?? "")
+                && (unversionedWeekly || (
+                  previousEvent.event_id === eventData.event_id
+                  && previousEvent.revision + 1 === eventData.revision
+                ));
+              if (stillVisible && !followsSource) {
+                requestSavedVersion();
+                return resolve();
+              }
+              if (stillVisible && receivedOptions.length > 0 && finalStory.trim()) {
                 setStoryText(finalStory);
                 setOptions(receivedOptions);
                 setCurrentEvent({
                   story: finalStory,
                   options: receivedOptions,
+                  ...(previousEvent.save_branch ? { save_branch: previousEvent.save_branch } : {}),
                   ...(eventData.event_id ? { event_id: eventData.event_id } : {}),
                   ...(typeof eventData.revision === "number" ? { revision: eventData.revision } : {}),
                   ...(eventData.story_date ? { story_date: eventData.story_date } : {}),
@@ -453,6 +450,7 @@ export function useGameState({
           {
             signal: controller.signal,
             operationId,
+            sourceDigest: source,
             beforeReplay,
             ...(lastEventId === null
               ? ((isRetry || resumeRequested) ? { lastEventId: -1 } : {})

@@ -19,7 +19,7 @@ from src.game.daily_generation_intent import is_complete_daily_event
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
-from src.game.story_edit import StoryEditConflict, require_source_event
+from src.game.story_edit import StoryEditConflict, require_source_event, story_source_digest
 
 STALE = "故事版本已更新，请重新读取已保存的章节。"
 
@@ -244,11 +244,18 @@ class GenerationSnapshot:
 
 
 def private_generation(
-    loop: Any, game_id: int, session: Any, *, regeneration_receipt_id: Optional[int] = None
+    loop: Any, game_id: int, session: Any, *, regeneration_receipt_id: Optional[int] = None,
+    source_digest: Optional[str] = None,
 ) -> tuple[Any, Optional[GenerationSnapshot]]:
     """Bound game sessions publish through a detached generation candidate."""
     if not isinstance(loop, GameLoop):
         return loop, None
     transaction = GenerationSnapshot.start(loop, game_id, session)
+    # Compare with the detached source, never with a live pointer before the
+    # snapshot. A replay has already been verified against its committed result.
+    if source_digest:
+        event = transaction.draft.current_event
+        if event is None or story_source_digest(event, transaction.source.save_branch) != source_digest:
+            raise EventGenerationConflict(STALE)
     transaction.regeneration_receipt_id = regeneration_receipt_id
     return transaction.draft, transaction

@@ -6,7 +6,7 @@ import { useSessionStore } from "@/stores/useSessionStore";
 import { useSceneImageStore } from "@/stores/useSceneImageStore";
 import { streamGameEvent } from "@/lib/sse";
 import type { GenerationFailurePayload, StreamActivityKind } from "@/lib/sse";
-import type { EventOption, GameEvent, StoryDeliveryNotice } from "@/lib/types";
+import type { EventOption, GameEvent } from "@/lib/types";
 import type { Phase, ConnectionStatus } from "./usePhaseManager";
 import type {
   NarrativeLoadingOperation,
@@ -44,7 +44,7 @@ interface UseEventGeneratorParams {
   setOptions: (options: EventOption[]) => void;
   setStoryText: (text: string) => void;
   appendStoryText: (text: string) => void;
-  setCurrentEvent: (event: { story: string; options: EventOption[]; event_id?: string; revision?: number; story_date?: string; delivery_notice?: StoryDeliveryNotice } | null) => void;
+  setCurrentEvent: (event: GameEvent | null) => void;
   setGameOver: (gameOver: boolean) => void;
   setRoundSummary: (summary: string | null) => void;
   setRegenerationFailure?: (failure: GenerationFailurePayload | null) => void;
@@ -195,6 +195,9 @@ export function useEventGenerator({
 
     const currentPhase = phaseRef.current;
     const currentEvent = state.currentEvent;
+    // The event stream contains the chapter only. Freeze its branch when
+    // the request starts, before a background player sync can replace it.
+    const branch = currentEvent ? currentEvent.save_branch : state.playerState?.save_branch;
     if (!resume && !restoreOnly) {
       clearDurableResume();
       if (
@@ -274,6 +277,7 @@ export function useEventGenerator({
 
     const canResume = (snapshot: PersistedEventSnapshot) => {
       const { storyText, currentEvent } = useGameStore.getState();
+      if (currentEvent && currentEvent.save_branch !== snapshot.save_branch) return false;
       return matchesStoryVersion(storyText, snapshot.story, currentEvent, snapshot);
     };
 
@@ -285,8 +289,8 @@ export function useEventGenerator({
       clearWatchdog();
       if (story.trim()) setStoryText(story);
       setOptions(snapshot.options);
-      const { event_id, revision, story_date, delivery_notice } = snapshot;
-      setCurrentEvent({ story, options: snapshot.options, event_id, revision, story_date, delivery_notice });
+      const { event_id, revision, story_date, delivery_notice, save_branch } = snapshot;
+      setCurrentEvent({ story, options: snapshot.options, event_id, revision, story_date, delivery_notice, save_branch });
       setProcessing(false);
       setConnectionStatus(null);
       setReconnectAttempt(null);
@@ -355,6 +359,7 @@ export function useEventGenerator({
             setStoryText(snapshot.story);
             setCurrentEvent({
               story: snapshot.story,
+              ...(snapshot.save_branch ? { save_branch: snapshot.save_branch } : {}),
               options: [],
               event_id: snapshot.event_id,
               revision: snapshot.revision,
@@ -484,7 +489,9 @@ export function useEventGenerator({
     const eventHandlers: EventHandlers = {
       setStoryText: guard(setStoryText),
       setOptions: guard(setOptions),
-      setCurrentEvent: guard(setCurrentEvent),
+      setCurrentEvent: guard(event => setCurrentEvent(
+        event && branch ? { ...event, save_branch: branch } : event,
+      )),
       setPhase: guard(setPhase as (phase: string) => void),
       setGameOver: guard(setGameOver),
       setRoundSummary: guard(setRoundSummary),

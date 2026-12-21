@@ -132,6 +132,7 @@ export async function fetchGameplayStateSnapshot(
         story,
         options,
         gameOver,
+        ...(playerState?.save_branch ? { save_branch: playerState.save_branch } : {}),
         ...(typeof event.event_id === "string" ? { event_id: event.event_id } : {}),
         ...(typeof event.revision === "number" ? { revision: event.revision } : {}),
         ...(typeof event.story_date === "string" ? { story_date: event.story_date } : {}),
