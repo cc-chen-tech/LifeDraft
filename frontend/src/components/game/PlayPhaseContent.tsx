@@ -47,6 +47,7 @@ export interface PlayPhaseContentProps {
   media?: ReactNode;
   roundSummary?: string | null;
   options: EventOption[];
+  choiceSourceKey?: string;
   onSelectChoice: (index: number) => void | Promise<void>;
   onCustomChoice?: (text: string) => void | Promise<void>;
   isDailyTimeline?: boolean;
@@ -116,6 +117,7 @@ export const PlayPhaseContent = memo(function PlayPhaseContent({
   media,
   roundSummary,
   options,
+  choiceSourceKey,
   onSelectChoice,
   onCustomChoice,
   isDailyTimeline = false,
@@ -207,6 +209,7 @@ export const PlayPhaseContent = memo(function PlayPhaseContent({
           className="mt-10 border-t border-[var(--border-default)] pt-7"
         >
           <OptionCards
+            key={choiceSourceKey}
             options={options}
             onSelect={onSelectChoice}
             onCustomChoice={onCustomChoice}

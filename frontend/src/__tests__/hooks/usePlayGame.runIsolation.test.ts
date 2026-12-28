@@ -143,6 +143,11 @@ describe("usePlayGame shared gameplay run", () => {
         options: [{ text: "choose B" }],
       });
       result.current.setPhase("options");
+    });
+    // Submit from the render that actually displayed this option. The
+    // previous render still belongs to the pending event with no choices.
+    expect(result.current.currentEvent?.options?.[0]?.text).toBe("choose B");
+    act(() => {
       void result.current.handleChoice(0);
     });
     await waitFor(() => expect(mockChoiceCallbacks).toHaveLength(1));

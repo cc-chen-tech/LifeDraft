@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, Suspense, useCallback, useMemo, useRef } from "react";
+import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import {
   Sheet,
@@ -203,8 +204,14 @@ export default function PlayPage() {
     phase === "error" && gameplayTransport === "failed";
   const hasInlineStoryError =
     phase === "error" && !isUnifiedGameplayFailure;
+  const unconfirmedChoiceGameId = useEventStore(state => state.unconfirmedChoiceGameId);
+  const missingChoiceSource = !currentEvent && gameId !== null && unconfirmedChoiceGameId === gameId;
+  const showStoryConflict = !isViewingHistory && (
+    dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" ||
+    (phase === "options" && missingChoiceSource)
+  );
   const shouldRenderGameplayLoading =
-    isCurrentStoryBusy || isUnifiedGameplayFailure;
+    isCurrentStoryBusy || isUnifiedGameplayFailure || showStoryConflict;
   const hasCompetingSurfaceOpen =
     assistantSurfaceOpen ||
     toolsSurfaceOpen ||
@@ -903,12 +910,18 @@ export default function PlayPage() {
             </div>
           </section>
         )}
-        {dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" && !isViewingHistory ? (
+        {showStoryConflict ? (
           <section role="alert" className="space-y-4 py-6">
-            <p>当前正文和已保存的章节不一致，已暂停选择。重新读取不会生成新故事。</p>
+            <p>
+              {missingChoiceSource ? "暂时无法确认当前章节的选项" : "当前正文和已保存的章节不一致"}
+              ，已暂停选择。重新读取不会生成新故事。
+            </p>
             <Button variant="outline" onClick={() => void generateEvent({ restoreOnly: true })}>
               读取已保存的章节
             </Button>
+            <Link href="/saves" prefetch={false} className="inline-flex min-h-11 items-center px-4 text-sm underline underline-offset-4">
+              查看存档
+            </Link>
             <p className="whitespace-pre-wrap leading-8">{storyText}</p>
           </section>
         ) : dailyTransition.active && !isViewingHistory ? (
@@ -1009,6 +1022,9 @@ export default function PlayPage() {
           media={sceneMedia}
           roundSummary={roundSummary}
           options={options}
+          choiceSourceKey={JSON.stringify([
+            gameId, currentEvent?.save_branch, currentEvent?.event_id, currentEvent?.revision,
+          ])}
           onSelectChoice={handleChoice}
           onCustomChoice={isDailyTimeline ? undefined : handleCustomChoice}
           isDailyTimeline={isDailyTimeline}

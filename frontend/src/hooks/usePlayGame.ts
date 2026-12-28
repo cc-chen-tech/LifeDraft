@@ -86,8 +86,7 @@ export function usePlayGame() {
 
   const hydrated = useHydration();
 
-  // Options state (local, not in sub-hooks)
-  const [options, setOptions] = useState<EventOption[]>([]);
+  const [transientOptions, setOptions] = useState<EventOption[]>([]);
   const [isPrefetching, setIsPrefetching] = useState(false);
   const [loadingOperation, setLoadingOperation] = useState<NarrativeLoadingOperation>("event");
   const [loadingIdentity, setLoadingIdentity] = useState(0);
@@ -242,6 +241,15 @@ export function usePlayGame() {
     recoverChoiceGeneration,
   } = useChoiceHandler({
     gameId,
+    visibleEvent: currentEvent,
+    onStoryConflict: () => {
+      const message = "章节版本已变化，请读取已保存的章节。";
+      setDailyGenerationCommand({
+        ...INITIAL_DAILY_GENERATION_COMMAND,
+        status: "failed",
+        failure: { code: "STORY_VERSION_CONFLICT", summary: message, message, retryable: true },
+      });
+    },
     runTokenRef,
     abortRef,
     generatingRef,
@@ -602,6 +610,12 @@ export function usePlayGame() {
     isGameOver,
     currentRound,
   };
+
+  // A session refresh can replace the event without going through setOptions.
+  // Render the exact list whose indices the choice handler will submit.
+  const options = phase === "options" && !isViewingHistory
+    ? currentEvent?.options ?? []
+    : transientOptions;
 
   const events = {
     phase,

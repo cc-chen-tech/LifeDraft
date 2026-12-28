@@ -1,6 +1,19 @@
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
-import type { GameEvent } from "./types";
+import type { EventOption, GameEvent } from "./types";
+
+// Weekly saves can have a single option. Never drop individual invalid
+// entries because the server consumes the original array index.
+export function hasReadableOptions(options: unknown): options is EventOption[] {
+  return Array.isArray(options) && options.length > 0 &&
+    options.every(option => typeof option?.text === "string" && option.text.trim().length > 0);
+}
+
+// Omission is reserved for legacy clients. An original save and a confirmed
+// rewind may have the exact same event and revision.
+export function storyBranchHeaders(saveBranch?: string) {
+  return { "X-Story-Source-Branch": saveBranch ?? "original" };
+}
 
 // Match story_source_digest on the server. Preserve the original line breaks
 // and choice order. Maps become pairs so even numeric names stay sorted.
