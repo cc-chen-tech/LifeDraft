@@ -211,3 +211,40 @@ it("unlocks the same source only after a successful fresh game load", async () =
   expect(await state().fetchCollection(game)).toBe(true);
   expect(calls.filter(c => c.url.endsWith("/details"))).toHaveLength(2);
 });
+
+it.each(["before", "after"])("keeps a pre-conflict load out when it returns %s the valid reload", async order => {
+  const start = gate(), release = gate();
+  const state = collection.getState;
+  const newer = "c".repeat(32);
+  let loads = 0;
+  serve = async c => {
+    if (c.url.endsWith("/games/17")) {
+      const early = ++loads === 1;
+      if (early) {
+        start.open();
+        await release.wait;
+      }
+      return { game_id: game, player_state: { week: 2, save_branch: early ? restored : newer } };
+    }
+    if (loads < 2) return { detail: { code: "stale_collection_source", message: "存档已更新" } };
+    return details(false);
+  };
+  const earlier = session.getState().loadGameState(game);
+  await start.wait;
+  try {
+    expect(await state().fetchCollection(game)).toBe(false);
+    if (order === "after") await session.getState().loadGameState(game);
+    release.open();
+    await earlier;
+    if (order === "before") {
+      expect(await state().fetchCollection(game)).toBe(false);
+      expect(calls.filter(c => c.url.endsWith("/details"))).toHaveLength(1);
+      await session.getState().loadGameState(game);
+    }
+    expect(await state().fetchCollection(game)).toBe(true);
+    expect(calls.at(-1)?.source).toBe(newer);
+    expect(session.getState().playerState?.save_branch).toBe(newer);
+  } finally {
+    release.open();
+  }
+});

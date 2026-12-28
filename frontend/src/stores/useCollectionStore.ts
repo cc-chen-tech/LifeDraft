@@ -6,7 +6,7 @@
 import { create } from "zustand";
 import type { CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem, CollectionResponse, RecognizedEntity, EntityRecognitionResponse } from "@/lib/types";
 import api from "@/lib/api";
-import { sessionLoadRequest, useSessionStore, type SessionState } from "./useSessionStore";
+import { rejectPendingLoad, useSessionStore, type SessionState } from "./useSessionStore";
 import { createSSEOperationId } from "@/lib/sse";
 
 type DeletingEntity = { type: "character" | "item" | "landmark"; name: string };
@@ -242,8 +242,9 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
     _fetchInFlight = null;
     _autoCollectInFlight = null;
     _collectionCache = null;
-    if (conflict !== undefined) {
-      set({ ...store.getInitialState(), rejectedAtLoad: sessionLoadRequest, error: conflict });
+    const gameId = get().gameId;
+    if (conflict !== undefined && gameId !== null) {
+      set({ ...store.getInitialState(), rejectedAtLoad: rejectPendingLoad(gameId), error: conflict });
     } else if (get().gameId !== null || get().rejectedAtLoad !== null) {
       set(store.getInitialState());
     }
