@@ -22,6 +22,7 @@ from src.services.image import ImageProviderServiceError as ImageProviderService
 from src.services.image import ImageServiceError as ImageServiceError
 from src.services.image import scene_references
 from src.services.image.character_service import CharacterImageService
+from src.services.image.collection_keys import LANDMARK_PREFIX, active_named_image
 from src.services.image.ownership import ImageWriteOrigin, StoredImage
 from src.services.image.scene_service import SceneImageService
 from src.services.image.scene_prefetch import DailyScene, PreparedScene
@@ -555,17 +556,7 @@ class ImageService:
         entity_name: str,
     ) -> Optional[ImageModel]:
         """获取活跃的图片记录"""
-        return (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                ImageModel.image_type == image_type,
-                ImageModel.entity_name == entity_name,
-                ImageModel.is_active == True,  # noqa: E712
-            )
-            .order_by(ImageModel.version.desc())
-            .first()
-        )
+        return active_named_image(self.db, game_id, image_type, entity_name)
 
     def get_all_images_for_game(
         self,
@@ -608,6 +599,7 @@ class ImageService:
         metadata: Optional[Dict[str, Any]] = None,
         *,
         defer_activation: bool = False,
+        collection_landmark: bool = False,
     ) -> ImageModel:
         """生成地点图片"""
         logger.info(f"Generating location image: {name} for game {game_id}")
@@ -630,7 +622,7 @@ class ImageService:
                 game_id=game_id,
                 image_type="location",
                 entity_name=name,
-                entity_key=f"location_{name}",
+                entity_key=LANDMARK_PREFIX + name if collection_landmark else f"location_{name}",
                 prompt_text=prompt,
                 storage_path=storage_path,
                 storage_type=storage_type,

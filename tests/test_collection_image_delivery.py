@@ -92,7 +92,7 @@ def test_portrait_does_not_block_delete_or_run_twice(panel, monkeypatch):
         assert db.query(Image).filter_by(game_id=game_id, is_active=True).count() == 1
 
 
-def test_landmark_uses_real_location_image_and_removes_both_historical_types(panel):
+def test_landmark_removes_dedicated_location_and_legacy_landmark_only(panel):
     client, base, _, game_id = panel
     with SessionLocal() as db:
         for image_type in ("landmark", "location", "item"):
@@ -101,6 +101,7 @@ def test_landmark_uses_real_location_image_and_removes_both_historical_types(pan
                     game_id=game_id,
                     image_type=image_type,
                     entity_name="旧桥",
+                    entity_key="landmark_旧桥" if image_type == "location" else None,
                     prompt_text="bridge",
                     storage_path=f"{game_id}/{image_type}/bridge.jpg",
                 )
