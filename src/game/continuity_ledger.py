@@ -55,7 +55,7 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 _QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"')
 _DOCUMENT_ATTRIBUTION = re.compile(
     r"(?:卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记)"
-    r"[^。！？\n]*(?:写|记|字迹|笔迹|落款|标|刻|字(?=[：:—\s]*$))[^。！？\n，,；;]*$"
+    r"[^。！？\n]*(?:写|记|字|笔迹|落款|标|刻)[^。！？\n，,；;]*$"
 )
 
 
@@ -63,9 +63,12 @@ def _inside_document_quote(text: str, position: int) -> bool:
     for quote in _QUOTED_TEXT.finditer(text):
         if quote.start() < position < quote.end():
             introduction = re.split(r"[。！？.!?\n]", text[:quote.start()].rstrip())[-1]
-            # The document can be introduced earlier, but the writing
-            # predicate must be in the clause directly introducing the quote.
-            return bool(_DOCUMENT_ATTRIBUTION.search(introduction.rstrip("，, \t")))
+            # Attribute the quote to the final predicate. A speaker can take
+            # over in the same clause as the description of a document.
+            introduction = introduction.rstrip("，,：:— \t")
+            if re.search(r"[说问答喊](?:道|着)?$", introduction):
+                return False
+            return bool(_DOCUMENT_ATTRIBUTION.search(introduction))
     return False
 
 
