@@ -170,7 +170,7 @@ class LifeSummaryJob:
             value = await summary_step(
                 self.generate_part, generator, part, True, 1 if one_shot else 2, current, language,
             )
-            if not current():
+            if not await asyncio.to_thread(current):
                 return
             if value is None:
                 if not one_shot:
@@ -191,14 +191,18 @@ class LifeSummaryJob:
         except Exception as exc:
             logger.error("Could not generate life summary (%s)", type(exc).__name__)
         finally:
-            if self.user_id is not None and self.checkpoints and current():
-                await asyncio.to_thread(
-                    prune_summaries, self.game_id, self.user_id, set(self.checkpoints)
-                )
-            if result is None or not current():
-                self.status = "failed"
-            else:
-                self.result = result
+            try:
+                if self.user_id is not None and self.checkpoints and await asyncio.to_thread(current):
+                    await asyncio.to_thread(
+                        prune_summaries, self.game_id, self.user_id, set(self.checkpoints)
+                    )
+                if result is not None and await asyncio.to_thread(current):
+                    self.result = result
+            except Exception as exc:
+                logger.warning("Life summary source unavailable (%s)", type(exc).__name__)
+            finally:
+                if self.result is None:
+                    self.status = "failed"
 
 
 @dataclass

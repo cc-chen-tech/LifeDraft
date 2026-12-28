@@ -10,9 +10,10 @@ from typing import TYPE_CHECKING, Any, Optional
 from sqlalchemy.orm import Session
 
 from src.api.services.generation_snapshot import _saved_state
+from src.api.services.life_summary_source import SaveVersion, discard_stale_session, save_version
 from src.database.db import GameDatabase
 from src.database.life_summary_repository import prune_summaries
-from src.database.models import Game, GameState, SessionLocal
+from src.database.models import SessionLocal
 from src.database.state_repository import StaleGameState
 from src.game.ending_history import archived_text, ending_parts, review_history, weekly_rewards
 from src.game.endings import EndingEvaluator
@@ -50,20 +51,20 @@ def ending_signature(player: PlayerState, language: str) -> str:
 @dataclass
 class EndingReview(LifeSummaryJob):
     error_status: int = 503
-    checked_head: Optional[int] = None
+    checked_head: Optional[SaveVersion] = None
 
-    def _head(self, transaction: Session) -> int:
-        row = (
-            transaction.query(Game.user_id, GameState.state_id)
-            .outerjoin(GameState, GameState.game_id == Game.game_id)
-            .filter(Game.game_id == self.game_id).order_by(GameState.state_id.desc()).first()
-        )
-        if row is None or row[0] != self.user_id:
-            raise StaleGameState("stale_ending")
-        return int(row[1] or 0)
+    def discard_if_stale(self, session: GameLoopSession, loop: Any) -> None:
+        if session.ending_review is not self:
+            return
+        language = session.language
+
+        def matches(player: PlayerState) -> bool:
+            return player.is_game_over() and ending_signature(player, language) == self.signature
+
+        discard_stale_session(session, loop, matches)
 
     def _verified(self, transaction: Session, language: str) -> PlayerState:
-        head = self._head(transaction)
+        head = save_version(transaction, self.game_id, self.user_id)
         saved = _saved_state(transaction, self.game_id)
         if not saved.is_game_over() or ending_signature(saved, language) != self.signature:
             raise StaleGameState("stale_ending")
@@ -101,6 +102,7 @@ class EndingReview(LifeSummaryJob):
         try:
             return self._read_or_publish(session, loop, db, poll=poll)
         except StaleGameState:
+            self.discard_if_stale(session, loop)
             return None
 
     async def _evaluate(
@@ -130,7 +132,7 @@ class EndingReview(LifeSummaryJob):
             # Do not reload a large archive between every pair of requests.
             if self.checked_head is not None:
                 with SessionLocal() as transaction:
-                    if self._head(transaction) != self.checked_head:
+                    if save_version(transaction, self.game_id, self.user_id) != self.checked_head:
                         self._verified(transaction, language)
             return True
 

@@ -7,7 +7,7 @@ from src.game.daily_timeline import is_daily_timeline, legacy_position_day_index
 from src.game.effects import normalize_resource_effects
 from src.game.period_summaries import summary_text
 from src.game.state import PlayerState
-from src.services.life_history import life_history
+from src.services.life_history import completed_days, life_history
 from src.services.life_summary_parts import Evidence, chapter, pack
 from src.utils.financial_narrative import sanitize_authoritative_financial_clauses
 
@@ -30,10 +30,8 @@ def review_days(player: PlayerState) -> int:
     if not is_daily_timeline(player) and not player.day_history:
         return player.week * 7
     elapsed = int((player.timeline or {}).get("day_index", 0))
-    return max(elapsed, max((
-        day["day_index"] + 1 for day in player.day_history
-        if isinstance(day, dict) and type(day.get("day_index")) is int
-    ), default=0))
+    days = completed_days(player)
+    return max(elapsed, days[-1]["day_index"] + 1 if days else 0)
 
 
 def review_state(player: PlayerState) -> PlayerState:
@@ -66,9 +64,8 @@ def review_state(player: PlayerState) -> PlayerState:
 def weekly_rewards(player: PlayerState) -> dict[int, dict[str, int]]:
     """Only RoundFinalizer awards the stored bonus, before end-of-week decay."""
     first_native = min((
-        entry["day_index"] // 7 for entry in player.day_history
-        if isinstance(entry, dict) and type(entry.get("day_index")) is int
-        and "legacy_week" not in entry and "legacy_event_description" not in entry
+        entry["day_index"] // 7 for entry in completed_days(player)
+        if "legacy_week" not in entry and "legacy_event_description" not in entry
     ), default=None)
     return {
         entry["week"] + 1: normalize_resource_effects(entry.get("bonus_effects"))

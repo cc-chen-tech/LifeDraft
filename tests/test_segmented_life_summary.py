@@ -9,7 +9,9 @@ from src.api.deps import create_token
 from src.api.main import app
 from src.api.session_store import session_store
 from src.database.singletons import get_game_db
+from src.game.daily_timeline import build_daily_timeline
 from tests.story_commit_fixture import isolated_story_settings, saved_story  # noqa: F401
+from tests.story_snapshot_fixture import db_engine  # noqa: F401
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("isolated_story_settings")]
 
@@ -23,6 +25,14 @@ def archive():
         }
         for day in [14, 0, 7]
     ]
+
+
+def save_archive(game, loop):
+    state = loop.player_state
+    state.timeline = build_daily_timeline(
+        start_date="1421-04-10", day_index=max(row["day_index"] for row in state.day_history) + 1,
+    )
+    assert get_game_db().save_game_progress(game, state)
 
 
 def client_for(user_id):
@@ -55,7 +65,7 @@ async def test_full_life_summary_uses_owned_jobs_and_reuses_only_matching_histor
         url = f"/api/games/{game}/summary"
         records = archive()
         loop.player_state.day_history = records
-        assert get_game_db().save_game_progress(game, loop.player_state)
+        save_archive(game, loop)
         async with client_for(user) as client, client_for(user + 10) as stranger:
             first = await client.post(url, json={"weeks": None})
             assert first.status_code == 202
@@ -86,12 +96,14 @@ async def test_full_life_summary_uses_owned_jobs_and_reuses_only_matching_histor
             assert again == result
             assert len(requests) == 4
             records[2]["choice"] = "改寄给父母。"
+            save_archive(game, loop)
             await finish(client, url, await client.post(url, json={"weeks": None}))
             assert len(requests) == 6
             assert "改寄给父母。" in requests[4][0]["messages"][-1]["content"]
             records[2]["event_description"] = records[2]["event_description"].replace(
                 "期初", "回溯"
             )
+            save_archive(game, loop)
             await finish(client, url, await client.post(url, json={"weeks": None}))
             assert len(requests) == 8
             assert "回溯" in requests[6][0]["messages"][-1]["content"]
@@ -112,6 +124,7 @@ async def test_bad_segment_is_retried_but_never_published_as_a_complete_summary(
         requests,
     ):
         loop.player_state.day_history = archive()
+        save_archive(game, loop)
         url = f"/api/games/{game}/summary"
         async with client_for(user) as client:
             failed = await finish(client, url, await client.post(url, json={"weeks": None}))
@@ -129,6 +142,7 @@ async def test_bad_segment_is_retried_but_never_published_as_a_complete_summary(
 async def test_concurrent_requests_share_a_job_and_changed_history_invalidates_publication():
     with saved_story(*[("她翻开旧信。", "stop")] * 5) as (game, user, loop, requests):
         loop.player_state.day_history = archive()
+        save_archive(game, loop)
         url = f"/api/games/{game}/summary"
         async with client_for(user) as client:
             starts = await asyncio.gather(
@@ -149,6 +163,7 @@ async def test_failed_final_resumes_from_all_valid_intermediates():
     bad = ("账户余额为50000元。", "stop")
     with saved_story(good, good, good, bad, bad, good) as (game, user, loop, requests):
         loop.player_state.day_history = archive()
+        save_archive(game, loop)
         url = f"/api/games/{game}/summary"
         async with client_for(user) as client:
             result = await finish(client, url, await client.post(url, json={"weeks": None}))
@@ -170,6 +185,7 @@ async def test_repeated_fragments_of_a_single_day_keep_their_positions():
                 "choice": "带上伞。",
             }
         ]
+        save_archive(game, loop)
         url = f"/api/games/{game}/summary"
         async with client_for(user) as client:
             result = await finish(client, url, await client.post(url, json={"weeks": None}))
@@ -202,6 +218,7 @@ async def test_stop_without_summary_is_not_cached_at_any_level(leaf):
     replies = refusal + [ok] * 4 if leaf else [ok] * 3 + refusal + [ok]
     with saved_story(*replies) as (game, user, loop, requests):
         loop.player_state.day_history = archive()
+        save_archive(game, loop)
         url = f"/api/games/{game}/summary"
         async with client_for(user) as client:
             failed = await finish(client, url, await client.post(url, json={"weeks": None}))
@@ -219,6 +236,7 @@ async def test_retry_protects_all_parts_of_the_current_snapshot_from_cache_evict
     good, invalid = ("她寄出家书。", "stop"), ("资料不足，无法生成总结。", "stop")
     with saved_story(good, good, invalid, invalid, good, good) as (game, user, loop, requests):
         loop.player_state.day_history = archive()
+        save_archive(game, loop)
         url = f"/api/games/{game}/summary"
         async with client_for(user) as client:
             assert (await finish(client, url, await client.post(url, json={"weeks": None})))[
@@ -248,6 +266,7 @@ async def test_change_during_poll_validation_cannot_publish_an_old_result(monkey
 
     with saved_story(("信收到了。", "stop")) as (game, user, loop, requests):
         loop.player_state.day_history = archive()[:1]
+        save_archive(game, loop)
         url = f"/api/games/{game}/summary"
         async with client_for(user) as client:
             first = await client.post(url, json={"weeks": None})

@@ -4,7 +4,9 @@ from copy import deepcopy
 from typing import Any, Optional
 
 from src.ai.summary_quality import usable_summary
+from src.game.daily_timeline import is_daily_timeline, narrative_week
 from src.game.state import PlayerState
+from src.services.life_history import is_completed_day, weekly_originals
 
 Record = dict[str, Any]
 
@@ -28,10 +30,65 @@ def summary_text(entry: Any) -> str:
     return summary_text(combined)
 
 
-def end_week(entry: Record) -> int:
-    if type(entry.get("end_day")) is int:
-        return int(entry["end_day"]) // 7
-    return int(entry.get("end_week", entry.get("week", 0)) or 0)
+def end_week(entry: Any) -> int:
+    """Inclusive end week, or -1 when the archive has no usable date."""
+    if not isinstance(entry, dict):
+        return -1
+    if "end_day" in entry:
+        day = entry["end_day"]
+        return day // 7 if type(day) is int and day >= 0 else -1
+    week = entry.get("end_week", entry.get("week"))
+    if type(week) is not int or week < 0:
+        return -1
+    # RoundFinalizer records the next week on nested monthly and annual rows.
+    if "end_week" not in entry and ("summaries" in entry or "combined_summary" in entry):
+        return week - 1
+    return week
+
+
+def year_boundary(entry: Any) -> int:
+    """Week containing the first day after an archived year."""
+    if isinstance(entry, dict) and type(day := entry.get("end_day")) is int and day >= 0:
+        return (day + 1) // 7
+    return end_week(entry) + 1
+
+
+def historical_distance(state: PlayerState, entry: Record) -> int:
+    """An annual review can be complete before the next week rolls over."""
+    week = end_week(entry)
+    if week < 0:
+        return 0
+    if "end_day" in entry and is_daily_timeline(state):
+        today = (state.timeline or {}).get("day_index")
+        if type(today) is not int or today <= entry["end_day"]:
+            return 0
+        return max(1, today // 7 - week)
+    return max(0, narrative_week(state) - week)
+
+
+def latest_summary(state: PlayerState, entries: list[Any]) -> Optional[str]:
+    for entry in reversed(entries):
+        # Undated prose was valid in the original weekly format.
+        if isinstance(entry, dict) and any(key in entry for key in ("end_day", "end_week", "week")):
+            if not historical_distance(state, entry):
+                continue
+        if text := summary_text(entry):
+            return text
+    return None
+
+
+def weekly_year_material(entries: list[Any], start: int, stop: int) -> list[Record]:
+    """Read both explicit ranges and closed four-week groups in a v1 year."""
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "end_day" in entry:
+            continue
+        first = entry.get("start_week", end_week(entry) - 3)
+        if type(first) is not int or not start <= first < stop or end_week(entry) >= stop:
+            continue
+        if text := summary_text(entry):
+            result.append({**entry, "start_week": first, "summary": text})
+    return sorted(result, key=lambda item: item["start_week"])
 
 
 def stored_period(history: list[Record], end: int, yearly: bool) -> Optional[Record]:
@@ -56,7 +113,7 @@ def stored_period(history: list[Record], end: int, yearly: bool) -> Optional[Rec
 def needs_period_repair(state: PlayerState, record: Record) -> bool:
     milestones = record.get("summary_milestones") or []
     end = record.get("day_index")
-    if type(end) is not int or end < 0:
+    if type(end) is not int or not is_completed_day(state, record):
         return False
     yearly = "yearly" in milestones
     if not yearly and "long_term" not in milestones:
@@ -91,12 +148,10 @@ def decision_material(decisions: list[Record], language: str) -> list[str]:
     label = "选择" if language == "zh" else "Choice"
     rows = []
     for decision in decisions:
-        story = decision.get("event_description") or decision.get("event") or decision.get("story")
-        continuation = decision.get("story_continuation") or decision.get("continuation")
-        choice = decision.get("choice")
+        story, continuation, choice = weekly_originals(decision)
         line = "\n".join(
             str(item)
-            for item in (story, continuation, f"{label}: {choice}" if choice else "",
+            for item in (story or decision.get("event"), continuation, f"{label}: {choice}" if choice else "",
                          decision.get("transition_text"))
             if item
         )

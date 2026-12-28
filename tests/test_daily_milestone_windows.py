@@ -359,3 +359,50 @@ def test_period_completes_sparse_migrated_evidence_without_repeating_the_mirror(
     (prompt,) = loop.ai_generator.prompts
     for item in ("林岚登上城墙。", "城门还开着。", "继续守门", "她收到飞鸽传书。", "展开信纸", "story[28]"):
         assert prompt.count(item) == 1
+
+
+@pytest.mark.parametrize("unsettled", ["superseded", "future"])
+def test_unsettled_milestone_neither_schedules_nor_generates_a_summary(unsettled):
+    from src.game.period_summaries import needs_period_repair
+
+    loop = _loop(28, "zh")
+    state = loop.player_state
+    last = state.day_history[-1]
+    last["summary_milestones"] = ["long_term"]
+    if unsettled == "future":
+        state.timeline = build_daily_timeline(start_date="2025-01-01", day_index=27)
+    else:
+        last["status"] = "superseded"
+    assert not needs_period_repair(state, last)
+    assert not loop._generate_daily_milestone_summaries(last)
+    assert not loop.ai_generator.prompts and not state.four_week_summaries
+
+
+def test_legacy_summary_inputs_keep_full_text_before_the_clipped_event():
+    from src.game.period_summaries import decision_material
+
+    assert decision_material([{
+        "story_text": "她打开信封，见到久违的笔迹。", "event": "她打开信封",
+        "choice_text": "回信。", "continuation": "她取来信纸。",
+    }], "zh") == ["她打开信封，见到久违的笔迹。\n她取来信纸。\n选择: 回信。"]
+
+
+@pytest.mark.parametrize(("length", "milestone"), [(28, "long_term"), (365, "yearly")])
+def test_legacy_rounds_without_turn_numbers_do_not_overwrite_each_other(length, milestone):
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    loop = _loop(length, "zh")
+    state = loop.player_state
+    state.round_history = [
+        {"week": 0, "event_description": "她登上城楼。", "choice": "守门。"},
+        {"week": 0, "event_description": "她看见一骑飞驰。", "choice": "取信。"},
+    ]
+    last = state.day_history[-1]
+    last["summary_milestones"] = [milestone]
+    state.day_history = migrate_legacy_state({"round_history": state.round_history})["day_history"] + [last]
+    assert len(life_history(state)) == 3
+    assert loop._generate_daily_milestone_summaries(last)
+    (prompt,) = loop.ai_generator.prompts
+    for text in ("她登上城楼。", "守门。", "她看见一骑飞驰。", "取信。"):
+        assert prompt.count(text) == 1
