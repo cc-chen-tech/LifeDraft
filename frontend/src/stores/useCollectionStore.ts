@@ -6,6 +6,7 @@
 import { create } from "zustand";
 import type { CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem, CollectionResponse, RecognizedEntity, EntityRecognitionResponse } from "@/lib/types";
 import api from "@/lib/api";
+import { useSessionStore, type SessionState } from "./useSessionStore";
 import { createSSEOperationId } from "@/lib/sse";
 
 type DeletingEntity = { type: "character" | "item" | "landmark"; name: string };
@@ -226,31 +227,59 @@ interface CollectionState {
   clearError: () => void;
 }
 
+export function collectionSource({ gameId, playerState }: SessionState) {
+  const revision = playerState?.character_settings?.story_origin?.revision ?? 1;
+  return [gameId, playerState?.save_branch ?? "original", revision].join(":");
+}
+
 export const useCollectionStore = create<CollectionState>((set, get, store) => {
   let generation = 0;
   let latestRead = 0;
 
+  function invalidate() {
+    generation++;
+    _fetchInFlight = null;
+    _autoCollectInFlight = null;
+    _collectionCache = null;
+    if (get().gameId !== null) set(store.getInitialState());
+  }
+
+  // A confirmed rewind keeps the game ID and may restore the very same
+  // names. Invalidate synchronously even when the panel is closed, before
+  // any pending list, edit or image receipt can update this store.
+  useSessionStore.subscribe((next, previous) => {
+    if (collectionSource(next) !== collectionSource(previous)) invalidate();
+  });
+
   function enterGame(gameId: number, replaced = false) {
     if (replaced || get().gameId !== gameId) {
-      generation++;
-      _fetchInFlight = null;
-      _autoCollectInFlight = null;
-      _collectionCache = null;
-      if (get().gameId !== null) set(store.getInitialState());
+      invalidate();
       set({ gameId });
     }
     const scope = generation;
-    return () => generation === scope && get().gameId === gameId;
+    const session = useSessionStore.getState();
+    const branch = session.gameId === gameId ? session.playerState?.save_branch : undefined;
+    return { current: () => generation === scope && get().gameId === gameId, branch };
   }
 
-  async function load(gameId: number, refresh: boolean, current: () => boolean) {
+  function superseded(current: () => boolean, error: unknown) {
+    if (!current()) return true;
+    // Another tab may have restored the game without updating this session.
+    // Never turn that conflict into a retry or a successful local edit.
+    if ((error as { code?: string } | null)?.code !== "stale_collection_source") return false;
+    invalidate();
+    set({ error: readableError(error, "存档已更新，请重新载入游戏。") });
+    return true;
+  }
+
+  async function load(gameId: number, refresh: boolean, current: () => boolean, branch?: string) {
     const read = ++latestRead;
     set({
       isLoading: !refresh, isRefreshing: refresh,
       ...(!refresh || !get().errorTarget ? { error: null, errorTarget: null } : {}),
     });
     try {
-      const result: CollectionResponse = await api.collection.get(gameId);
+      const result: CollectionResponse = await api.collection.get(gameId, branch);
       if (!current()) return false;
       if (read !== latestRead) return _fetchInFlight?.promise ?? !!_collectionCache;
       // An interrupted write can only be confirmed by a complete list from this save.
@@ -277,7 +306,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
       }
       return true;
     } catch (err) {
-      if (!current()) return false;
+      if (superseded(current, err)) return false;
       if (read !== latestRead) return _fetchInFlight?.promise ?? !!_collectionCache;
       _collectionCache = null;
       set({ error: readableError(err, "获取收集数据失败"), errorTarget: null, isLoading: false, isRefreshing: false });
@@ -292,7 +321,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
     options: { feedback?: string; imageId?: number; resume?: string; redraw?: boolean; batch?: boolean } = {},
   ): Promise<boolean> {
     if (!gameId || !name || (options.redraw && !options.resume && !options.feedback?.trim())) return false;
-    const current = enterGame(gameId);
+    const { current, branch } = enterGame(gameId);
     const task = { type, name, redraw: !!options.redraw };
     if (get().imageTasks.some(other => sameEntity(other, task))) return false;
     const active = () => current() && get().imageTasks.includes(task);
@@ -311,13 +340,13 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
         const operationId = createSSEOperationId();
         const { feedback, imageId } = options;
         const submit = () => {
-          if (type === "landmark") return api.collection.generateLandmarkImage(gameId, name, operationId);
+          if (type === "landmark") return api.collection.generateLandmarkImage(gameId, name, operationId, branch);
           if (type === "item") return feedback
-            ? api.collection.regenerateItemImage(gameId, name, feedback, operationId)
-            : api.collection.generateItemImage(gameId, name, operationId);
+            ? api.collection.regenerateItemImage(gameId, name, feedback, operationId, branch)
+            : api.collection.generateItemImage(gameId, name, operationId, branch);
           return feedback
-            ? api.collection.regenerateCharacterImage(gameId, name, feedback, imageId, operationId)
-            : api.collection.generateCharacterImage(gameId, name, operationId);
+            ? api.collection.regenerateCharacterImage(gameId, name, feedback, imageId, operationId, branch)
+            : api.collection.generateCharacterImage(gameId, name, operationId, branch);
         };
         try {
           const result = await submit();
@@ -334,7 +363,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
       let failures = 0;
       while (jobId && active()) {
         try {
-          const result = await api.collection.getImageJob(gameId, jobId);
+          const result = await api.collection.getImageJob(gameId, jobId, branch);
           if (!active()) return false;
           if ((result.name && result.name !== name) || (result.entity_type && result.entity_type !== type)) {
             throw new Error("图片任务不匹配");
@@ -358,7 +387,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
           failures = 0;
         } catch (err) {
           if (!active()) return false;
-          if (httpStatus(err) === 401 || httpStatus(err) === 403) throw err;
+          if (httpStatus(err) === 401 || httpStatus(err) === 403 || httpStatus(err) === 409) throw err;
           if (++failures >= 3) {
             const refreshed = await get().fetchCollection(gameId, true);
             if (!active()) return false;
@@ -388,9 +417,9 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
       if (!options.batch && !await get().fetchCollection(gameId, true) && active()) {
         report("图片已生成，但列表同步失败。请重新打开收集查看，无需重复生成。");
       }
-      return true;
+      return active();
     } catch (err) {
-      report(readableError(err, "图片生成失败，请稍后重试。"));
+      if (!superseded(active, err)) report(readableError(err, "图片生成失败，请稍后重试。"));
       return false;
     } finally {
       if (active()) set(imageState(get().imageTasks.filter(other => other !== task)));
@@ -399,13 +428,13 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
 
   async function remove(gameId: number, type: Kind, name: string): Promise<boolean> {
     if (!gameId || !name || get().isDeleting) return false;
-    const current = enterGame(gameId);
+    const { current, branch } = enterGame(gameId);
     const target = { type, name };
     set({ isDeleting: true, deletingEntity: target, error: null, errorTarget: null });
     const request = { character: api.collection.deleteCharacter, item: api.collection.deleteItem,
       landmark: api.collection.deleteLandmark }[type];
     try {
-      const response = await request(gameId, name);
+      const response = await request(gameId, name, branch);
       if (response?.success === false) throw new Error(response.message || "删除失败");
       if (!current()) return false;
       set(state => ({
@@ -418,9 +447,9 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
       if (!await get().fetchCollection(gameId, true) && current()) {
         set({ error: mutationSyncWarning("删除", get().error) });
       }
-      return true;
+      return current();
     } catch (err) {
-      if (!current()) return false;
+      if (superseded(current, err)) return false;
       if (ambiguousResponse(err) || httpStatus(err) === 404) {
         const refreshed = await get().fetchCollection(gameId, true);
         if (!current()) return false;
@@ -441,7 +470,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
 
   async function describe(gameId: number, type: Kind, name: string) {
     if (!gameId || !name || get().generatingDescriptionFor) return;
-    const current = enterGame(gameId);
+    const { current, branch } = enterGame(gameId);
     set({ generatingDescriptionFor: name, error: null, errorTarget: null });
     try {
       const request = {
@@ -449,10 +478,10 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
         item: api.collection.generateItemDescription,
         landmark: api.collection.generateLandmarkDescription,
       }[type];
-      await request(gameId, name);
+      await request(gameId, name, branch);
       if (current()) await get().fetchCollection(gameId, true);
     } catch (error) {
-      if (current()) set({ error: readableError(error, "描述生成失败"), errorTarget: { type, name } });
+      if (!superseded(current, error)) set({ error: readableError(error, "描述生成失败"), errorTarget: { type, name } });
     } finally {
       if (current()) set({ generatingDescriptionFor: null });
     }
@@ -460,15 +489,15 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
 
   async function createEntity(gameId: number, type: Kind, name: string, generateDescription = true) {
     if (!gameId || !name.trim()) return false;
-    const current = enterGame(gameId);
+    const { current, branch } = enterGame(gameId);
     const exists = () => get()[collectionKey[type]].some(row => row.name === name.trim());
     const known = exists();
     set({ isLoading: true, error: null, errorTarget: null });
     try {
       const result = type === "character"
-        ? await api.collection.createCharacter(gameId, { name })
-        : type === "item" ? await api.collection.createItem(gameId, { name, generate_description: generateDescription })
-        : await api.collection.createLandmark(gameId, { name });
+        ? await api.collection.createCharacter(gameId, { name }, branch)
+        : type === "item" ? await api.collection.createItem(gameId, { name, generate_description: generateDescription }, branch)
+        : await api.collection.createLandmark(gameId, { name }, branch);
       if (!current()) return false;
       const refreshed = await get().fetchCollection(gameId, true);
       if (!current()) return false;
@@ -493,7 +522,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
       }
       return true;
     } catch (error) {
-      if (!current()) return false;
+      if (superseded(current, error)) return false;
       if (!known && ambiguousResponse(error)) {
         const refreshed = await get().fetchCollection(gameId, true);
         if (!current()) return false;
@@ -548,13 +577,13 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
         set({ error: "游戏ID不存在" });
         return false;
       }
-      const current = enterGame(gameId);
+      const { current, branch } = enterGame(gameId);
       if (!refresh && _fetchInFlight?.gameId === gameId) return _fetchInFlight.promise;
       const state = get();
       if (!refresh && _collectionCache?.gameId === gameId &&
           Date.now() - _collectionCache.timestamp < CACHE_TTL_MS &&
           (state.characters.length || state.items.length || state.landmarks.length)) return true;
-      const promise = load(gameId, refresh, current);
+      const promise = load(gameId, refresh, current, branch);
       _fetchInFlight = { gameId, promise };
       return promise;
     },
@@ -588,7 +617,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
 
     batchGenerateLandmarkImages: async (gameId) => {
       if (!gameId || get().batchRunning) return;
-      const current = enterGame(gameId);
+      const { current } = enterGame(gameId);
       const pending = get().landmarks.filter(l => !l.image_generated);
       if (!pending.length) return;
       set({ batchRunning: true, error: null });
@@ -618,30 +647,30 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
 
     // 识别实体
     recognizeEntities: async (gameId: number, minAppearances: number = 3) => {
-      const current = enterGame(gameId);
+      const { current, branch } = enterGame(gameId);
       set({ isRecognizing: true, error: null, errorTarget: null });
 
       try {
         const result = await api.collection.recognizeEntities(gameId, {
           entity_types: ["item", "character", "landmark"],
           min_appearances: minAppearances,
-        });
+        }, branch);
 
         if (!current()) return null;
         set({ recognizedEntities: result, isRecognizing: false });
         return result;
       } catch (err) {
-        if (current()) set({ error: readableError(err, "实体识别失败"), isRecognizing: false });
+        if (!superseded(current, err)) set({ error: readableError(err, "实体识别失败"), isRecognizing: false });
         return null;
       }
     },
 
     // 添加识别出的实体
     addRecognizedEntities: async (gameId, entities, automatic = false) => {
-      const stillCurrent = enterGame(gameId);
+      const { current: stillCurrent, branch } = enterGame(gameId);
       set({ isLoading: true, error: null, errorTarget: null });
       try {
-        const result = await api.collection.addEntities(gameId, automatic ? { ...entities, automatic } : entities);
+        const result = await api.collection.addEntities(gameId, automatic ? { ...entities, automatic } : entities, branch);
         if (!stillCurrent()) return false;
         const accepted = (rows: RecognizedEntity[], names: string[]) =>
           rows.filter(row => !Array.isArray(names) || names.includes(row.name));
@@ -668,7 +697,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
         void get().fetchCollection(gameId, true);
         return true;
       } catch (err) {
-        if (stillCurrent()) set({ error: readableError(err, "添加实体失败"), isLoading: false });
+        if (!superseded(stillCurrent, err)) set({ error: readableError(err, "添加实体失败"), isLoading: false });
         return false;
       }
     },
@@ -676,7 +705,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
     autoCollectRecognizedEntities: async (gameId: number) => {
       if (!gameId) return;
 
-      const stillCurrent = enterGame(gameId);
+      const { current: stillCurrent } = enterGame(gameId);
       if (_autoCollectInFlight?.gameId === gameId) {
         return _autoCollectInFlight.promise;
       }

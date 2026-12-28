@@ -478,11 +478,12 @@ async function generateSummary(
 function requestCollectionImage(
   url: string,
   operationId = createSSEOperationId(),
+  saveBranch?: string,
   edits?: { feedback?: string; image_id?: number },
 ) {
   return fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(url, {
     method: 'POST',
-    headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+    headers: { ...storyBranchHeaders(saveBranch), Prefer: 'respond-async', 'X-Operation-ID': operationId },
     timeout: 12_000,
     body: edits ? JSON.stringify(edits) : undefined,
   });
@@ -1023,9 +1024,11 @@ export const api = {
 
   // Collection
   collection: {
-    get: (gameId: number) =>
-      fetchJson<CollectionResponse>(`/collection/${gameId}/details`, { timeout: 12000, cache: 'no-store' }),
-    getStatus: (gameId: number) =>
+    get: (gameId: number, saveBranch?: string) =>
+      fetchJson<CollectionResponse>(`/collection/${gameId}/details`, {
+        headers: storyBranchHeaders(saveBranch), timeout: 12000, cache: 'no-store',
+      }),
+    getStatus: (gameId: number, saveBranch?: string) =>
       fetchJson<{
         characters: Array<{
           character_id: number;
@@ -1039,13 +1042,14 @@ export const api = {
         }>;
         total: number;
         collected: number;
-      }>(`/collection/${gameId}`),
-    updateCharacterImage: (characterId: number, data: { image_url: string }) =>
+      }>(`/collection/${gameId}`, { headers: storyBranchHeaders(saveBranch), cache: 'no-store' }),
+    updateCharacterImage: (characterId: number, data: { image_url: string }, saveBranch?: string) =>
       fetchJson<{ success: boolean }>(`/collection/characters/${characterId}/image`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'PUT',
         body: JSON.stringify(data),
       }),
-    getCharacterDetail: (characterId: number) =>
+    getCharacterDetail: (characterId: number, saveBranch?: string) =>
       fetchJson<{
         character_id: number;
         character_name: string;
@@ -1061,41 +1065,45 @@ export const api = {
           round: number;
           description: string;
         }>;
-      }>(`/collection/characters/${characterId}`),
-    getImageJob: (gameId: number, jobId: string) =>
+      }>(`/collection/characters/${characterId}`, { headers: storyBranchHeaders(saveBranch), cache: 'no-store' }),
+    getImageJob: (gameId: number, jobId: string, saveBranch?: string) =>
       fetchJson<CollectionImageStatus>(`/collection/${gameId}/image-jobs/${encodeURIComponent(jobId)}`, {
+        headers: storyBranchHeaders(saveBranch),
         timeout: 12000, cache: 'no-store',
       }),
     // Character image generation
-    generateCharacterImage: (gameId: number, name: string, operationId?: string) =>
-      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, operationId),
-    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string) =>
-      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, { feedback, image_id: imageId }),
+    generateCharacterImage: (gameId: number, name: string, operationId?: string, saveBranch?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, operationId, saveBranch),
+    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string, saveBranch?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, saveBranch, { feedback, image_id: imageId }),
     // Character description generation
-    generateCharacterDescription: (gameId: number, name: string) =>
+    generateCharacterDescription: (gameId: number, name: string, saveBranch?: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-description`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST', timeout: 120_000,
       }),
     // Item image generation
-    generateItemImage: (gameId: number, itemName: string, operationId?: string) =>
-      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, operationId),
-    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string) =>
-      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, { feedback }),
+    generateItemImage: (gameId: number, itemName: string, operationId?: string, saveBranch?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, operationId, saveBranch),
+    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string, saveBranch?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, saveBranch, { feedback }),
     // Item description generation
-    generateItemDescription: (gameId: number, itemName: string) =>
+    generateItemDescription: (gameId: number, itemName: string, saveBranch?: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-description`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST', timeout: 120_000,
       }),
     // Landmark image generation
-    generateLandmarkImage: (gameId: number, landmarkName: string, operationId?: string) =>
-      requestCollectionImage(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, operationId),
+    generateLandmarkImage: (gameId: number, landmarkName: string, operationId?: string, saveBranch?: string) =>
+      requestCollectionImage(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, operationId, saveBranch),
     // Landmark description generation
-    generateLandmarkDescription: (gameId: number, landmarkName: string) =>
+    generateLandmarkDescription: (gameId: number, landmarkName: string, saveBranch?: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-description`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST', timeout: 120_000,
       }),
     // Entity recognition
-    recognizeEntities: (gameId: number, data: { entity_types?: string[]; min_appearances?: number }) =>
+    recognizeEntities: (gameId: number, data: { entity_types?: string[]; min_appearances?: number }, saveBranch?: string) =>
       fetchJson<{
         items: Array<{
           name: string;
@@ -1122,6 +1130,7 @@ export const api = {
           appear_contexts: string[];
         }>;
       }>(`/collection/${gameId}/recognize-entities`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST',
         body: JSON.stringify(data),
         timeout: 180000, // 3分钟超时，实体识别可能需要较长时间
@@ -1132,18 +1141,19 @@ export const api = {
       items?: Array<{ name: string; description: string; category: string; importance: string }>;
       characters?: Array<{ name: string; description: string; category: string; importance: string }>;
       landmarks?: Array<{ name: string; description: string; category: string; importance: string }>;
-    }) =>
+    }, saveBranch?: string) =>
       fetchJson<{
         message: string;
         added_items: string[];
         added_characters: string[];
         added_landmarks: string[];
       }>(`/collection/${gameId}/add-entities`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Create character manually
-    createCharacter: (gameId: number, data: { name: string }) =>
+    createCharacter: (gameId: number, data: { name: string }, saveBranch?: string) =>
       fetchJson<{
         success: boolean;
         character: {
@@ -1154,11 +1164,12 @@ export const api = {
           image_generated: boolean;
         };
       }>(`/collection/${gameId}/characters/create`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Create item manually
-    createItem: (gameId: number, data: { name: string; generate_description?: boolean }) =>
+    createItem: (gameId: number, data: { name: string; generate_description?: boolean }, saveBranch?: string) =>
       fetchJson<{
         message: string;
         item: {
@@ -1175,11 +1186,12 @@ export const api = {
           metadata?: Record<string, unknown>; // Intentionally flexible for item metadata
         };
       }>(`/collection/${gameId}/items/create`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST', timeout: 120_000,
         body: JSON.stringify(data),
       }),
     // Create landmark manually
-    createLandmark: (gameId: number, data: { name: string }) =>
+    createLandmark: (gameId: number, data: { name: string }, saveBranch?: string) =>
       fetchJson<{
         success: boolean;
         landmark: {
@@ -1195,20 +1207,24 @@ export const api = {
           image_generated: boolean;
         };
       }>(`/collection/${gameId}/landmarks/create`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Delete entities
-    deleteItem: (gameId: number, itemName: string) =>
+    deleteItem: (gameId: number, itemName: string, saveBranch?: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'DELETE', timeout: 12000,
       }),
-    deleteCharacter: (gameId: number, characterName: string) =>
+    deleteCharacter: (gameId: number, characterName: string, saveBranch?: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(characterName)}`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'DELETE', timeout: 12000,
       }),
-    deleteLandmark: (gameId: number, landmarkName: string) =>
+    deleteLandmark: (gameId: number, landmarkName: string, saveBranch?: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}`, {
+        headers: storyBranchHeaders(saveBranch),
         method: 'DELETE', timeout: 12000,
       }),
   },
