@@ -142,7 +142,10 @@ export function ChatBar({
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
   const [isSummaryOpen, setIsSummaryOpen] = useState(false);
   const [lifeSummary, setLifeSummary] = useState<LifeSummaryData | null>(null);
-  const [lifeSummaryError, setLifeSummaryError] = useState<string | null>(null);
+  const [lifeSummaryError, setLifeSummaryError] = useState<{
+    message: string;
+    action: "reload" | "retry";
+  } | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [summaryProgress, setSummaryProgress] = useState<LifeSummaryProgress | null>(null);
   const summaryRequest = useRef<AbortController | null>(null);
@@ -333,7 +336,13 @@ export function ChatBar({
     } catch (err) {
       if (request.signal.aborted) return;
       console.error("Generate summary failed:", err);
-      setLifeSummaryError("生成总结时出了点问题，请稍后再试。");
+      const detail = err instanceof Error ? err.message : "";
+      if (detail === "stale_life_summary" || detail === "life_summary_not_found") {
+        const reason = detail === "stale_life_summary" ? "存档进度已更新" : "总结任务已失效";
+        setLifeSummaryError({ message: reason + "，请重新读取存档后再生成总结。", action: "reload" });
+      } else {
+        setLifeSummaryError({ message: "生成总结时出了点问题，请稍后再试。", action: "retry" });
+      }
     } finally {
       if (summaryRequest.current === request) {
         summaryRequest.current = null;
@@ -752,8 +761,9 @@ export function ChatBar({
     <LifeSummaryPanel
       summary={lifeSummary}
       isLoading={isGeneratingSummary}
-      error={lifeSummaryError}
+      error={lifeSummaryError?.message ?? null}
       progress={summaryProgress}
+      onReload={lifeSummaryError?.action === "reload" ? () => window.location.reload() : undefined}
       onRetry={() => void handleGenerateSummary()}
       onClose={() => {
         setIsSummaryOpen(false);

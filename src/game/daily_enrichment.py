@@ -1,5 +1,6 @@
 """Apply a single day's derived story data without rewinding later days."""
 
+from collections import defaultdict
 from copy import deepcopy
 from typing import Any
 
@@ -11,7 +12,7 @@ from src.game.period_summaries import stored_period
 from src.game.state import PlayerState
 from src.game.world_model_updater import WorldModelUpdater
 from src.services.entity_recognition_materializer import materialize_recognized_entities
-from src.services.life_history import life_history
+from src.services.life_history import completed_days, life_history
 
 
 def settled_record_identity(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -27,35 +28,38 @@ def settled_record_identity(record: dict[str, Any]) -> tuple[Any, ...]:
 def summary_window(
     state: PlayerState, start: int, end: int, yearly: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    days = sorted(
-        (
-            row for row in state.day_history
-            if isinstance(row, dict) and type(row.get("day_index")) is int
-            and start <= row["day_index"] <= end
-        ),
-        key=lambda row: row["day_index"],
-    )
+    days = [row for row in completed_days(state) if start <= row["day_index"] <= end]
     if state.story_history or state.round_history or state.decision_history:
         # V1 migration projects only round_history. Reuse the same authoritative
         # merge as the manual review, retaining effects and extraction receipts.
-        by_day = {row["day_index"]: row for row in days}
+        # Older saves may omit round numbers. Several separate rounds then
+        # share a projected date, so match their occurrences in stored order.
+        by_day: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for row in days:
+            by_day[row["day_index"]].append(row)
+        seen: dict[int, int] = defaultdict(int)
         for entry in life_history(state):
             index = entry.get("day_index")
             if index is None:
                 index = legacy_position_day_index(entry["week"], entry["round"])
             if not start <= index <= end:
                 continue
-            original = by_day.get(index, {})
+            same_day = by_day[index]
+            position = seen[index]
+            seen[index] += 1
+            if position == len(same_day):
+                same_day.append({})
+            original = same_day[position]
             if original and "legacy_week" not in original and "legacy_event_description" not in original:
                 continue
-            by_day[index] = {
+            same_day[position] = {
                 **original,
                 "day_index": index,
                 "event_description": entry["story_text"],
                 "story_continuation": "",
                 "choice": entry.get("choice_text", ""),
             }
-        days = [by_day[index] for index in sorted(by_day)]
+        days = [row for index in sorted(by_day) for row in by_day[index]]
     periods: list[dict[str, Any]] = []
     if yearly:
         ends = sorted({

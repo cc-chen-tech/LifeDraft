@@ -10,6 +10,7 @@ from src.api.services.daily_worker_save import bind_daily_worker
 from src.api.session_store import session_store
 from src.database.models import Base
 from src.database.singletons import get_game_db
+from src.game.daily_timeline import build_daily_timeline
 from src.services.entity_recognition_service import clear_entity_recognition_cache
 from tests.story_commit_fixture import GENERATION, ORIGINAL, PROSE, saved_story
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
@@ -219,6 +220,7 @@ async def test_summary_only_accepts_the_window_seen_by_the_model(kind, change):
     async with loaded_story() as (_id, _user, loop, calls, _):
         state = loop.player_state
         end = 27 if kind == "long_term" else 364
+        state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=end + 1)
         state.day_history = [
             {**pending(), "effects_applied": {"mood": 1}},
             {
@@ -244,6 +246,7 @@ async def test_summary_only_accepts_the_window_seen_by_the_model(kind, change):
                 state.four_week_summaries[0]["summary"] = "粮道断绝。"
             else:
                 state.day_history.append({**pending(), "event_id": "later", "day_index": end + 1})
+                state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=end + 2)
 
         with before_provider_reply(loop, switch):
             loop._generate_daily_milestone_summaries(record, source_state=state)
@@ -255,6 +258,7 @@ async def test_summary_only_accepts_the_window_seen_by_the_model(kind, change):
 async def test_worker_must_not_save_a_yearly_summary_of_an_older_stored_period():
     async with loaded_story() as (game_id, _user, loop, _calls, _):
         state = loop.player_state
+        state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=365)
         state.day_history = [{**pending(), "day_index": 364, "summary_milestones": ["yearly"]}]
         period = {"timeline_version": 2, "start_day": 0, "end_day": 27, "summary": "守城。"}
         state.four_week_summaries = [period]
@@ -379,6 +383,7 @@ async def test_next_generation_failure_keeps_an_independent_summary(mode):
 async def test_repair_of_completed_milestone_replaces_only_its_invalid_database_row():
     async with loaded_story() as (game_id, _user, loop, calls, _):
         state = loop.player_state
+        state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=28)
         state.day_history = [{**pending(), "day_index": 27, "summary_milestones": ["long_term"],
                               "postprocessing_status": "complete"}]
         state.four_week_summaries = [
@@ -471,6 +476,7 @@ async def test_competing_milestone_worker_cannot_downgrade_a_day_or_block_the_ne
 async def test_retired_period_worker_stops_before_another_segment(action):
     with saved_story(*([REPLY] * 5)) as (game_id, user, loop, calls):
         state = loop.player_state
+        state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=28)
         state.day_history = [
             {**pending(), "day_index": i, "event_id": f"settled-{i}", "postprocessing_status": "complete",
              "event_description": "门楼传来一阵响动。" * 200}

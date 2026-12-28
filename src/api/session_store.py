@@ -71,7 +71,7 @@ class GameLoopSession:
         self._cached_options_key: Optional[str] = None  # "week_round" format
         self._is_prefetching_options: bool = False
 
-    def touch(self):
+    def touch(self) -> None:
         """Update last access timestamp."""
         self.last_access = time.time()
 
@@ -190,7 +190,7 @@ class SessionStore:
     Session key format: "user_{user_id}_game_{game_id}" or "anon_game_{game_id}"
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._sessions: Dict[str, GameLoopSession] = {}
         self._lock = threading.Lock()
         self._cleanup_interval = 300  # 5 minutes
@@ -293,6 +293,13 @@ class SessionStore:
                 return True
         return False
 
+    def discard_if_current(self, session: GameLoopSession, loop: GameLoop) -> None:
+        """Do not evict a newer load, even when put() reused the wrapper."""
+        key = self.make_key(session.game_id, session.user_id)
+        with self._lock:
+            if self._sessions.get(key) is session and session.game_loop is loop and session.preview is None:
+                self._retire_locked(key)
+
     def remove_game_sessions(self, game_id: int) -> int:
         """Invalidate every in-process owner session for one restored game."""
 
@@ -307,7 +314,7 @@ class SessionStore:
                 logger.info(f"Session removed after game restore: {key}")
             return len(keys)
 
-    def get_user_sessions(self, user_id: int) -> list:
+    def get_user_sessions(self, user_id: int) -> list[GameLoopSession]:
         """List all active sessions for a user."""
         prefix = f"user_{user_id}_game_"
         with self._lock:
@@ -341,7 +348,7 @@ class SessionStore:
         if isinstance(session.game_loop, GameLoop):
             session.game_loop.cancel_period_summaries()
 
-    def _maybe_cleanup(self):
+    def _maybe_cleanup(self) -> None:
         """Periodically remove expired sessions."""
         now = time.time()
         if now - self._last_cleanup < self._cleanup_interval:

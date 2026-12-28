@@ -5,6 +5,7 @@ from typing import Any, Optional
 
 from src.ai.summary_quality import usable_summary
 from src.game.state import PlayerState
+from src.services.life_history import is_completed_day, weekly_originals
 
 Record = dict[str, Any]
 
@@ -56,7 +57,7 @@ def stored_period(history: list[Record], end: int, yearly: bool) -> Optional[Rec
 def needs_period_repair(state: PlayerState, record: Record) -> bool:
     milestones = record.get("summary_milestones") or []
     end = record.get("day_index")
-    if type(end) is not int or end < 0:
+    if type(end) is not int or not is_completed_day(state, record):
         return False
     yearly = "yearly" in milestones
     if not yearly and "long_term" not in milestones:
@@ -91,12 +92,10 @@ def decision_material(decisions: list[Record], language: str) -> list[str]:
     label = "选择" if language == "zh" else "Choice"
     rows = []
     for decision in decisions:
-        story = decision.get("event_description") or decision.get("event") or decision.get("story")
-        continuation = decision.get("story_continuation") or decision.get("continuation")
-        choice = decision.get("choice")
+        story, continuation, choice = weekly_originals(decision)
         line = "\n".join(
             str(item)
-            for item in (story, continuation, f"{label}: {choice}" if choice else "",
+            for item in (story or decision.get("event"), continuation, f"{label}: {choice}" if choice else "",
                          decision.get("transition_text"))
             if item
         )

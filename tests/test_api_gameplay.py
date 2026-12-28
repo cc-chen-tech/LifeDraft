@@ -171,6 +171,20 @@ class TestCustomChoice:
         assert response.status_code == 422
 
 
+def save_summary_fixture(session):
+    """The API compares the session's selected chapters to an owned SQLite save."""
+    from src.database.singletons import get_game_db
+
+    player = session.game_loop.player_state
+    player.save_branch = None
+    saved = {
+        field: value for field in ("day_history", "round_history", "story_history", "decision_history")
+        if isinstance(value := getattr(player, field), list)
+    }
+    assert get_game_db().create_game(user_id=1, language="zh", initial_state=saved) == 1
+
+
+@pytest.mark.usefixtures("story_edit_db")
 class TestGenerateSummary:
     """Tests for POST /api/gameplay/{game_id}/summary."""
 
@@ -178,18 +192,20 @@ class TestGenerateSummary:
         self, client, auth_headers, mock_auth, mock_session_service, mock_session
     ):
         """Test generating summary."""
-        mock_session.game_loop.generate_summary.return_value = {
-            "summary_text": "Your journey so far...",
-            "start_week": 1,
-            "end_week": 10,
-        }
+        mock_session.game_loop.player_state.round_history = [
+            {"week": 0, "event_description": "她来到书局。", "choice": "进门"}
+        ]
+        mock_session.game_loop.ai_generator.generate_completion.return_value = "她来到书局。"
         mock_session_service.return_value = mock_session
+        save_summary_fixture(mock_session)
 
         response = client.post("/api/games/1/summary", json={"weeks": 10}, headers=auth_headers)
 
         assert response.status_code == 200
         data = response.json()
         # Schema validation: summary response
+        mock_session.game_loop.ai_generator.generate_completion.assert_called_once()
+        assert data["summary_text"] == "她来到书局。"
         assert "summary_text" in data
         assert isinstance(data["summary_text"], str)
         assert len(data["summary_text"]) > 0
@@ -221,15 +237,11 @@ class TestGenerateSummary:
         mock_session.game_loop.player_state = mock_player
         mock_session_service.return_value = mock_session
 
-        # Mock db to return some story history
-        with patch("src.api.routers.gameplay.summary.get_db") as mock_get_db:
-            mock_db = MagicMock()
-            mock_db.get_story_history.return_value = [
-                {"week": 1, "story_text": "A story.", "choice_text": "A choice."}
-            ]
-            mock_get_db.return_value = mock_db
-
-            response = client.post("/api/games/1/summary", json={"weeks": 10}, headers=auth_headers)
+        mock_player.round_history = [{"week": 1, "event_description": "她在书局翻阅旧信。"}]
+        save_summary_fixture(mock_session)
+        response = client.post("/api/games/1/summary", json={"weeks": 10}, headers=auth_headers)
+        mock_session.game_loop.ai_generator.generate_completion.assert_called_once()
+        assert "旧信" in response.json()["summary_text"]
         # Should return 200 with fallback summary
         assert response.status_code == 200
         data = response.json()
@@ -432,6 +444,7 @@ def _assert_retryable_choice_failure(client, route, payload):
         assert get_game_db().load_saved_game(game_id, user_id)["current_event_data"] == before
 
 
+@pytest.mark.usefixtures("story_edit_db")
 class TestSummaryWeekRange:
     """验证总结周期范围使用 min/max 而非首尾元素。
 
@@ -480,6 +493,7 @@ class TestSummaryWeekRange:
         mock_session.game_loop.player_state = mock_player
         mock_session.game_loop.ai_generator.generate_completion.return_value = "这是一段总结。"
         mock_session_service.return_value = mock_session
+        save_summary_fixture(mock_session)
 
         response = client.post("/api/games/1/summary", json={}, headers=auth_headers)
 
@@ -527,6 +541,7 @@ class TestSummaryWeekRange:
         mock_session.game_loop.player_state = mock_player
         mock_session.game_loop.ai_generator.generate_completion.return_value = "总结。"
         mock_session_service.return_value = mock_session
+        save_summary_fixture(mock_session)
 
         response = client.post("/api/games/1/summary", json={}, headers=auth_headers)
 
@@ -552,6 +567,7 @@ class TestSummaryWeekRange:
         mock_player.decision_history = []
         mock_session.game_loop.player_state = mock_player
         mock_session_service.return_value = mock_session
+        save_summary_fixture(mock_session)
 
         response = client.post("/api/games/1/summary", json={}, headers=auth_headers)
 
@@ -599,6 +615,7 @@ class TestSummaryWeekRange:
             "第1-3周，孙悟空持续完成历练，并选择继续前行。"
         )
         mock_session_service.return_value = mock_session
+        save_summary_fixture(mock_session)
 
         response = client.post("/api/games/1/summary", json={}, headers=auth_headers)
 
@@ -645,6 +662,7 @@ class TestSummaryWeekRange:
             "第3周，孙悟空重返花果山并与群猴重聚。"
         )
         mock_session_service.return_value = mock_session
+        save_summary_fixture(mock_session)
 
         response = client.post("/api/games/1/summary", json={}, headers=auth_headers)
 
@@ -690,6 +708,7 @@ class TestSummaryWeekRange:
             "第3周，孙悟空完成历练并继续西行。"
         )
         mock_session_service.return_value = mock_session
+        save_summary_fixture(mock_session)
 
         response = client.post(
             "/api/games/1/summary", json={"weeks": 1}, headers=auth_headers

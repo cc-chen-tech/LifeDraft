@@ -13,6 +13,7 @@ from typing import Annotated, Any, Optional, Union
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.ai.narrative.style_manifest import get_style
 from src.api.deps import (
@@ -27,10 +28,11 @@ from src.api.schemas import (
     LifeSummaryResult,
 )
 from src.api.services.ending_review import EndingReview
+from src.api.services.life_summary_source import LifeSummarySource, discard_stale_session
 from src.api.services.save_point_preview import resume_committed_session
 from src.api.session_store import GameLoopSession, session_store
 from src.game.endings import EndingEvaluator
-from src.services.life_history import life_history
+from src.game.game_loop import GameLoop
 from src.services.life_summary import LifeSummaryJob, fingerprint
 from src.services.life_summary_grounding import build_grounded_fallback
 from src.services.life_summary_parts import Evidence, split_history
@@ -130,6 +132,23 @@ def _language(session: GameLoopSession) -> str:
     return "en" if getattr(session, "language", None) == "en" else "zh"
 
 
+def _verified_signature(
+    source: LifeSummarySource, language: str, session: GameLoopSession, loop: GameLoop,
+    job: Optional[LifeSummaryJob] = None,
+) -> str:
+    signature = fingerprint((language, source.branch, source.history))
+    if job is not None and (session.life_summary is not job or signature != job.signature):
+        raise HTTPException(status_code=409, detail="stale_life_summary")
+    try:
+        if not source.saved(fresh=True):
+            discard_stale_session(session, loop, source.matches)
+            raise HTTPException(status_code=409, detail="stale_life_summary")
+    except (SQLAlchemyError, ValueError, TypeError, OverflowError) as exc:
+        logger.warning("Cannot check saved summary source (%s)", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="life_summary_unavailable") from None
+    return signature
+
+
 def _progress(job: LifeSummaryJob) -> JSONResponse:
     return JSONResponse(
         job.progress(),
@@ -155,7 +174,23 @@ async def generate_summary(
     game_loop = session.game_loop
     player = game_loop.player_state
     language = _language(session)
-    history = life_history(player, req.weeks)
+    source = LifeSummarySource.capture(game_id, user_id, req.weeks, player)
+    history = source.history
+
+    def prepare() -> tuple[str, list[Evidence]]:
+        return _verified_signature(source, language, session, game_loop), split_history(history)
+
+    def attached() -> bool:
+        return (
+            session.game_loop is game_loop
+            and _language(session) == language
+            and getattr(session, "retired", False) is not True
+            and source.matches(game_loop.player_state)
+        )
+
+    signature, parts = await asyncio.to_thread(prepare)
+    if not attached():
+        raise HTTPException(status_code=409, detail="stale_life_summary")
     if not history:
         return {
             "start_week": 1,
@@ -168,17 +203,6 @@ async def generate_summary(
 
     asynchronous = prefer == "respond-async"
 
-    def prepare() -> tuple[str, list[Evidence]]:
-        return fingerprint((language, history)), split_history(history)
-
-    signature, parts = await asyncio.to_thread(prepare)
-    if (
-        session.game_loop is not game_loop
-        or _language(session) != language
-        or getattr(session, "retired", False) is True
-        or life_history(game_loop.player_state, req.weeks) != history
-    ):
-        raise HTTPException(status_code=409, detail="stale_life_summary")
     # No await between checking and installing a job. Concurrent identical
     # requests in this session observe a single in-flight generation.
     job = getattr(session, "life_summary", None)
@@ -201,13 +225,7 @@ async def generate_summary(
         session.life_summary = job
 
         def current() -> bool:
-            return (
-                session.life_summary is job
-                and session.game_loop is game_loop
-                and _language(session) == language
-                and getattr(session, "retired", False) is not True
-                and life_history(game_loop.player_state, req.weeks) == history
-            )
+            return session.life_summary is job and attached() and source.saved()
 
         job.task = asyncio.create_task(
             job.run(
@@ -224,13 +242,8 @@ async def generate_summary(
             # Keep the same task available for the next request without waiting
             # beyond the original browser's 30-second request deadline.
             raise HTTPException(status_code=409, detail="life_summary_still_running") from None
-    if (
-        session.life_summary is not job
-        or session.game_loop is not game_loop
-        or _language(session) != language
-        or getattr(session, "retired", False) is True
-        or life_history(game_loop.player_state, req.weeks) != history
-    ):
+    await asyncio.to_thread(_verified_signature, source, language, session, game_loop, job)
+    if session.life_summary is not job or not attached():
         raise HTTPException(status_code=409, detail="stale_life_summary")
     if job.result is None:
         raise HTTPException(status_code=503, detail="life_summary_incomplete")
@@ -255,19 +268,22 @@ async def life_summary_progress(
         raise HTTPException(status_code=404, detail="life_summary_not_found")
     if job.fallback:
         raise HTTPException(status_code=503, detail="life_summary_incomplete")
-    if job.result is None:
+    if job.result is None and job.status != "failed":
         return _progress(job)
-    history = life_history(session.game_loop.player_state, job.weeks)
+    loop = session.game_loop
+    source = LifeSummarySource.capture(game_id, user_id, job.weeks, loop.player_state)
     language = _language(session)
-    signature = await asyncio.to_thread(fingerprint, (language, history))
+    await asyncio.to_thread(_verified_signature, source, language, session, loop, job)
     if (
         session.retired
         or session.life_summary is not job
+        or session.game_loop is not loop
         or _language(session) != language
-        or signature != job.signature
-        or life_history(session.game_loop.player_state, job.weeks) != history
+        or not source.matches(loop.player_state)
     ):
         raise HTTPException(status_code=409, detail="stale_life_summary")
+    if job.result is None:
+        return _progress(job)
     return JSONResponse(job.result, headers={"Cache-Control": "no-store"})
 
 
@@ -322,6 +338,8 @@ async def get_ending(
     if session.game_loop is not loop or session.retired is True:
         raise HTTPException(status_code=409, detail="stale_ending")
     if job.result is None:
+        if job.error_status == 409:
+            await asyncio.to_thread(job.discard_if_stale, session, loop)
         raise HTTPException(
             status_code=job.error_status,
             detail="stale_ending" if job.error_status == 409 else "incomplete_ending",

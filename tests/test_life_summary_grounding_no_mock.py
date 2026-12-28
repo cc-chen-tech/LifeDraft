@@ -354,6 +354,7 @@ def test_migration_preserves_non_mirrored_chapters_and_missing_continuations():
     }
     state = migrate_legacy_state(legacy)
     state["day_history"].append({"day_index": 8, "event_description": "共同回家。"})
+    state["timeline"]["day_index"] = 9
     entries = life_history(state)
     assert [e["story_text"] for e in entries] == [
         "旧城告别。",
@@ -375,6 +376,7 @@ def test_first_new_daily_choice_keeps_old_unmirrored_story_only_save():
         }
     )
     state["day_history"].append({"day_index": 14, "event_description": "李红离开了。"})
+    state["timeline"]["day_index"] = 15
     assert [e["story_text"] for e in life_history(state)] == ["她结识了李红。", "李红离开了。"]
 
 
@@ -520,3 +522,28 @@ def test_metric_values_remain_forbidden_even_when_the_number_is_in_the_story(met
     from src.services.life_summary_parts import Evidence
 
     assert validated_summary(metric, Evidence(1, 1, "他在80号门牌前停下。")) is None
+
+
+def test_invalidated_day_cannot_reappear_through_a_weekly_mirror():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    state = migrate_legacy_state({
+        "round_history": [{"week": 0, "round": 0, "event_description": "旧城相会。", "choice": "留下"}],
+    })
+    state["day_history"][0]["status"] = "superseded"
+    assert life_history(state) == life_history(state, for_review=True) == []
+
+
+def test_native_import_and_weekly_mirrors_prefer_full_prose_over_an_event_excerpt():
+    from src.services.life_history import life_history
+
+    story = "她带上旧琴，踏上渡船。"
+    player = {
+        "round_history": [{"week": 0, "event": "她带上旧琴"}],
+        "story_history": [{"week": 0, "story_text": story, "choice_text": "走水路"}],
+        "day_history": [{"day_index": 9, "story_text": "她在船头弹琴。", "choice_text": "再弹一曲"}],
+    }
+    assert [(row["story_text"], row["choice_text"]) for row in life_history(player)] == [
+        (story, "走水路"), ("她在船头弹琴。", "再弹一曲"),
+    ]

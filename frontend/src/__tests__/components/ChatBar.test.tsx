@@ -1291,6 +1291,27 @@ describe('ChatBar', () => {
       await waitFor(() => expect(trigger).toHaveFocus());
     });
 
+    it.each([
+      [409, 'stale_life_summary', '存档进度已更新'],
+      [404, 'life_summary_not_found', '总结任务已失效'],
+    ] as const)('offers to reload the save after a %s without resubmitting', async (status, detail, message) => {
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(jsonResponse({
+          job_id: 'life', completed_parts: 4, total_parts: 9, status: 'summarizing',
+        }, 202))
+        .mockResolvedValueOnce(jsonResponse({ detail }, status));
+      render(<ChatBar gameId={1} showLauncher={false} command={{ id: 1, action: 'summary' }} />);
+      expect(await screen.findByText(/已整理 4 \/ 9 段/)).toBeVisible();
+      expect(await screen.findByRole('button', { name: '重新读取存档' }, { timeout: 3500 })).toBeVisible();
+      expect(screen.getByText(new RegExp(message))).toBeVisible();
+      expect(screen.queryByText(/重试时会复用/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '重试总结' })).not.toBeInTheDocument();
+      const requests = (global.fetch as jest.Mock).mock.calls
+        .filter(([url]) => String(url).includes('/games/1/summary'))
+        .map(([url, options]) => [url, options.method]);
+      expect(requests).toEqual([['/api/games/1/summary', 'POST'], ['/api/games/1/summary/life', 'GET']]);
+    }, 8000);
+
     it('shows progress and only retries an incomplete life summary on explicit action', async () => {
       const job = { job_id: 'life', completed_parts: 4, total_parts: 9 };
       (global.fetch as jest.Mock)

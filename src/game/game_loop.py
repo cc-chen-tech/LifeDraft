@@ -650,6 +650,7 @@ class GameLoop(RoundSystemMixin):
         from src.game.daily_enrichment import (
             daily_prose, settled_record_identity, summary_source, summary_window,
         )
+        from src.services.life_history import is_completed_day
 
         milestones = record.get("summary_milestones") or []
         yearly = "yearly" in milestones
@@ -684,7 +685,8 @@ class GameLoop(RoundSystemMixin):
             records, periods = deepcopy(summary_window(state, start, end, yearly))
             source = summary_source(records, periods, yearly)
             if not any(
-                isinstance(day, dict) and settled_record_identity(day) == settled_record_identity(record)
+                isinstance(day, dict) and is_completed_day(state, day)
+                and settled_record_identity(day) == settled_record_identity(record)
                 for day in state.day_history
             ):
                 return False
@@ -739,7 +741,6 @@ class GameLoop(RoundSystemMixin):
                             ))),
                         }
                     )
-                    covered.add(day)
             summaries.sort(key=lambda item: item["start_day"])
             summary_text = self.ai_generator.generate_yearly_summary(
                 summaries,

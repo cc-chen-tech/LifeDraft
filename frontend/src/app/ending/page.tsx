@@ -33,7 +33,7 @@ interface EndingData {
 
 type EndingRequestState =
   | { status: "idle"; gameId: null; requestId: 0; data: null }
-  | { status: "loading" | "failed"; gameId: number; requestId: number; data: null }
+  | { status: "loading" | "failed" | "stale"; gameId: number; requestId: number; data: null }
   | {
       status: "ready";
       gameId: number;
@@ -306,13 +306,15 @@ export default function EndingPage() {
         requestId,
         data: endingData,
       });
-    } catch {
+    } catch (error) {
       if (
         requestId === requestIdRef.current &&
         useGameStore.getState().gameId === targetGameId
       ) {
+        const stale = error instanceof Error &&
+          ["stale_ending", "Game is not over yet"].includes(error.message);
         setRequestState({
-          status: "failed",
+          status: stale ? "stale" : "failed",
           gameId: targetGameId,
           requestId,
           data: null,
@@ -350,6 +352,22 @@ export default function EndingPage() {
   };
 
   if (!gameId) return null;
+
+  if (isCurrentRequest && requestState.status === "stale") {
+    return (
+      <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--surface-canvas)] px-4">
+        <Surface variant="reading" className="max-w-md space-y-4 p-6 text-center">
+          <h1 className="font-serif text-xl">存档进度已更新</h1>
+          <p role="status" className="text-sm text-[var(--text-secondary)]">
+            这份结局已不适用于当前进度，请重新读取存档。
+          </p>
+          <Button asChild>
+            <a href={`/play?gameId=${gameId}`}>重新读取存档</a>
+          </Button>
+        </Surface>
+      </main>
+    );
+  }
 
   if (isCurrentRequest && requestState.status === "failed") {
     return (

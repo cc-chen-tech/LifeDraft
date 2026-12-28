@@ -3,7 +3,7 @@
 from collections import defaultdict
 from typing import Any, Optional
 
-from src.game.daily_timeline import legacy_position_day_index
+from src.game.daily_timeline import DAILY_TIMELINE_VERSION, legacy_position_day_index
 from src.game.effects import normalize_resource_effects
 
 
@@ -18,8 +18,31 @@ def _records(player: Any, name: str) -> list[dict[str, Any]]:
     )
 
 
+def is_completed_day(player: Any, record: dict[str, Any]) -> bool:
+    """The clock points at the next choice. Enrichment can still be pending."""
+    index = record.get("day_index")
+    if type(index) is not int or index < 0 or record.get("status", "committed") != "committed":
+        return False
+    timeline = player.get("timeline") if isinstance(player, dict) else getattr(player, "timeline", None)
+    if isinstance(timeline, dict) and timeline.get("version") == DAILY_TIMELINE_VERSION:
+        limit = timeline.get("day_index")
+        if type(limit) is int and limit >= 0:
+            return index < limit
+    return True
+
+
 def completed_days(player: Any) -> list[dict[str, Any]]:
-    days = (r for r in _records(player, "day_history") if _index(r.get("day_index")))
+    days = []
+    for record in _records(player, "day_history"):
+        if not is_completed_day(player, record):
+            continue
+        if "story_text" in record or "choice_text" in record:
+            record = {
+                **record,
+                "event_description": _original(record, "event_description", "story_text"),
+                "choice": _original(record, "choice", "choice_text"),
+            }
+        days.append(record)
     return sorted(days, key=lambda r: r["day_index"])
 
 
@@ -29,6 +52,15 @@ def _original(record: dict[str, Any], *keys: str) -> str:
         if isinstance(value, str) and value.strip():
             return value
     return ""
+
+
+def weekly_originals(record: dict[str, Any]) -> tuple[str, str, str]:
+    """Read the full originals. The legacy event field can be a short excerpt."""
+    return (
+        _original(record, "event_description", "story", "story_text"),
+        _original(record, "story_continuation", "continuation"),
+        _original(record, "choice", "choice_text"),
+    )
 
 
 def _review_fields(record: dict[str, Any], item: dict[str, Any]) -> None:
@@ -52,23 +84,23 @@ def _weekly_history(player: Any, for_review: bool) -> list[dict[str, Any]]:
                 continue
             position = week, turn, seen[week, turn]
             seen[week, turn] += 1
+            if record.get("status", "committed") != "committed":
+                continue
             item = rounds.setdefault(position, {"week": week, "round": turn})
             if for_review:
                 _review_fields(record, item)
                 if record.get("summary"):
                     item.setdefault("legacy_summary", record["summary"])
-            # decision_history.event is only the first 200 characters.
-            for key, text in (
-                ("story_text", _original(record, "event_description", "story", "event")),
-                ("continuation", _original(record, "story_continuation", "continuation")),
-                ("choice_text", _original(record, "choice")),
-            ):
+            if excerpt := _original(record, "event"):
+                item.setdefault("event", excerpt)
+            for key, text in zip(("story_text", "continuation", "choice_text"), weekly_originals(record)):
                 if text:
                     item.setdefault(key, text)
     entries = []
     for _, item in sorted(rounds.items()):
         continuation = item.pop("continuation", "")
-        item["story_text"] = "\n".join(filter(None, (item.get("story_text"), continuation)))
+        excerpt = item.pop("event", "")
+        item["story_text"] = "\n".join(filter(None, (item.get("story_text", excerpt), continuation)))
         if item["story_text"] or item.get("choice_text") or item.get("legacy_summary"):
             entries.append(item)
     return entries
@@ -79,6 +111,17 @@ def life_history(
 ) -> list[dict[str, Any]]:
     """Daily records supersede the mirrored weekly history of migrated saves."""
     weekly = _weekly_history(player, for_review)
+    if weekly:
+        # A rejected day must not reappear via the weekly copy when no daily
+        # chapters remain. Preserve older chapters that never had a daily copy.
+        excluded = {
+            row["day_index"] for row in _records(player, "day_history")
+            if _index(row.get("day_index")) and not is_completed_day(player, row)
+        }
+        weekly = [
+            item for item in weekly
+            if legacy_position_day_index(item["week"], item["round"]) not in excluded
+        ]
     entries = []
     # Migration only projects round_history. Older story-only chapters and
     # missing choices/continuations can survive exclusively in the v1 lists.

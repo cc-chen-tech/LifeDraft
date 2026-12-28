@@ -20,6 +20,7 @@ interface LifeSummaryPanelProps {
   error: string | null;
   progress?: LifeSummaryProgress | null;
   onRetry?: () => void;
+  onReload?: () => void;
   onClose: () => void;
   className?: string;
 }
@@ -34,6 +35,7 @@ export function LifeSummaryPanel({
   error,
   progress,
   onRetry,
+  onReload,
   onClose,
   className,
 }: LifeSummaryPanelProps) {
@@ -82,8 +84,14 @@ export function LifeSummaryPanel({
         ) : error ? (
           <div className="space-y-2">
             <FeedbackNotice tone="danger">{error}</FeedbackNotice>
-            {progress && <p className="text-xs">重试时会复用已完成且内容未变的段落。</p>}
-            {onRetry && <Button type="button" variant="quiet" onClick={onRetry}>重试总结</Button>}
+            {onReload ? (
+              <Button type="button" variant="quiet" onClick={onReload}>重新读取存档</Button>
+            ) : (
+              <>
+                {progress && <p className="text-xs">重试时会复用已完成且内容未变的段落。</p>}
+                {onRetry && <Button type="button" variant="quiet" onClick={onRetry}>重试总结</Button>}
+              </>
+            )}
           </div>
         ) : summary ? (
           <div className="space-y-2">
