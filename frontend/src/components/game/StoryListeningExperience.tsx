@@ -232,6 +232,7 @@ function StoryListeningSession({
   const mediaIsChapterRef = useRef(true);
   const recoveryProgressRef = useRef(new Map<number, number>());
   const [preloadFrom, setPreloadFrom] = useState<{ source: string; paragraph: number; target: string } | null>(null);
+  const [playerRevision, setPlayerRevision] = useState(0);
 
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [textHash, setTextHash] = useState("");
@@ -967,9 +968,13 @@ function StoryListeningSession({
       if (playRequestRef.current?.id === request.id) playRequestRef.current = null;
       setStatus("ready");
       if ((error instanceof DOMException || error instanceof Error) && error.name === "NotAllowedError") {
-        audioSession.requireGesture(audio);
         setPreloadFrom(null);
         clearRecoveryWatchdog();
+        if (audioSession.recoverDeniedPlay(audio)) {
+          preserveMediaPosition(audio);
+          setPlayerRevision(revision => revision + 1);
+          return;
+        }
         autoPlayRequestedRef.current = false;
         blockedPreloadRef.current = audio;
         setErrorMessage("语音已就绪，点播放继续朗读");
@@ -1073,7 +1078,7 @@ function StoryListeningSession({
       if (metadataSeekRef.current?.audio === audio) metadataSeekRef.current = null;
       audio.pause();
     };
-  }, [activeAudioSource]);
+  }, [activeAudioSource, playerRevision]);
 
   // Two consecutive independent scenes can reuse the same audio element.
   // A chapter cue, in contrast, must never restart the chapter clock.
@@ -1081,7 +1086,7 @@ function StoryListeningSession({
   useEffect(() => {
     const audio = audioRef.current;
     if (audio && activeAudioSource) activateBufferedAudio(audio, activeAudioSource);
-  }, [activeAudioSource, sceneIndex]);
+  }, [activeAudioSource, sceneIndex, playerRevision]);
 
   useEffect(() => {
     if (!queueAdvancePending) return;
@@ -1100,6 +1105,9 @@ function StoryListeningSession({
 
   const chooseParagraph = (index: number) => {
     const targetSegment = segments.find((segment) => segment.paragraph_index === index);
+    if (!browserFallback && !autoPlayRequestedRef.current) {
+      audioSession.prepareManualPlay(targetSegment?.audio_url === activeAudioSource ? audioRef.current : null, sceneQueueMode);
+    }
     const targetPositionMs = !targetSegment?.audio_url ? null
       : sceneQueueMode && targetSegment.audio_url !== providerChapterSource ? 0 : targetSegment.start_ms;
     requestedParagraphRef.current = browserFallback || targetSegment?.audio_url ? null : index;
@@ -1184,14 +1192,18 @@ function StoryListeningSession({
     notifyChapterComplete();
   };
 
-  const reloadPreservingPosition = (audio: HTMLAudioElement) => {
-    // load() resets the clock even if metadata already restored our cue.
+  const preserveMediaPosition = (audio: HTMLAudioElement) => {
+    // Reloading or replacing a player resets its clock even after metadata.
     // A seek requested before metadata still takes precedence.
     if (!pendingSavedProgressRef.current) {
       const seek = metadataSeekRef.current;
       pendingResumePositionRef.current ??= seek?.audio === audio && audio.currentTime === 0
         ? seek.positionMs : Math.max(0, audio.currentTime * 1000);
     }
+  };
+
+  const reloadPreservingPosition = (audio: HTMLAudioElement) => {
+    preserveMediaPosition(audio);
     audio.load();
   };
 
@@ -1360,8 +1372,8 @@ function StoryListeningSession({
       pauseNarration(audio);
       return;
     }
-    if (sceneQueueMode && (audioSession.singlePlayer || !autoReadRef.current)) {
-      audioSession.prepareNext(audio);
+    if (audioSession.singlePlayer || !autoPlayRequestedRef.current) {
+      audioSession.prepareManualPlay(audio, sceneQueueMode);
     }
     autoPlayRequestedRef.current = true;
     if (finalSegmentEndedRef.current) {
@@ -1432,7 +1444,7 @@ function StoryListeningSession({
       audio.removeEventListener("ended", onEnded, true);
       release();
     };
-  }, [activeAudioSource, previewingVoice, queueAdvancePending]);
+  }, [activeAudioSource, playerRevision, previewingVoice, queueAdvancePending]);
 
   const handleRestart = () => {
     if (browserFallback) {
@@ -1565,17 +1577,7 @@ function StoryListeningSession({
     setAutoReadSave(audioSession.setAutoRead(value));
   };
 
-  const prepareNextChapter = () => {
-    // Options can be ready before settings. Only prepare empty players here.
-    // The next chapter still waits for its settings before loading narration.
-    if (!autoReadRef.current) return;
-    const neverStarted = status === "ready" && !autoPlayRequestedRef.current && !finalSegmentEndedRef.current;
-    if (!audioRef.current || blockedPreloadRef.current || neverStarted) {
-      audioSession.prepareNext();
-    } else if (audioSession.singlePlayer) {
-      audioSession.prepareNext(audioRef.current);
-    }
-  };
+  const { prepareNextChapter } = audioSession;
 
   const handleChoice = (index: number) => {
     prepareNextChapter();
@@ -1635,6 +1637,7 @@ function StoryListeningSession({
       audio.pause();
       return;
     }
+    audioSession.playing(audio);
     const firstStart = !playingAudioRef.current && bufferedRetryRef.current !== "retried";
     playRequestRef.current = null;
     playingAudioRef.current = {
@@ -1696,6 +1699,11 @@ function StoryListeningSession({
     : allSegmentsPlayable ? "整章音频暂未合成，仍可分段播放。"
     : "部分段落暂时无法朗读，可重试或点选已有语音的段落。";
   const notice = errorMessage || generationNotice;
+  const autoReadWarning = autoReadSaveFailed && (
+    <p role="alert" className="mt-2 text-sm text-[var(--danger-foreground)]">
+      自动播放设置未保存，仅在当前页面生效。请检查网络后重新设置。
+    </p>
+  );
 
   function playbackLabel() {
     if (preparing) return "准备中";
@@ -1728,7 +1736,7 @@ function StoryListeningSession({
         )}
         {activeAudioSource ? [
           <StoryAudio
-            key={activeAudioSource}
+            key={`${playerRevision}:${activeAudioSource}`}
             session={audioSession}
             activeRef={audioRef}
             source={activeAudioSource}
@@ -1746,7 +1754,7 @@ function StoryListeningSession({
             }}
           />,
           nextSource && nextSource !== activeAudioSource
-            ? <StoryAudio key={nextSource} source={nextSource} session={audioSession}
+            ? <StoryAudio key={`${playerRevision}:${nextSource}`} source={nextSource} session={audioSession}
                 handlers={{
                   loadedmetadata: audio => {
                     // A finished chapter can replace the as-yet-unpublished
@@ -1839,13 +1847,12 @@ function StoryListeningSession({
                   </label>
                   <BinarySettingRow label="下一章自动播放" description="选完剧情后自动朗读下一章，回顾时连续播放"
                     checked={autoRead} onChange={handleAutoReadChange} />
-                  {autoReadSaveFailed && <p role="alert" className="text-sm text-[var(--danger-foreground)]">
-                    自动播放设置未保存，仅在当前页面生效。请检查网络后重新设置。
-                  </p>}
+                  {settingsOpen && autoReadWarning}
                 </SheetContent>
               </Sheet>
             </div>
           </div>
+          {!settingsOpen && autoReadWarning}
           {notice ? (
             <p role="status" className={cn("mt-4 text-center text-sm", status === "failed" ? "text-[var(--danger-foreground)]" : "text-[var(--text-secondary)]")}>{notice}</p>
           ) : null}

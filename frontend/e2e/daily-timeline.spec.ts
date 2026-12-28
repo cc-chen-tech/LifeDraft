@@ -282,12 +282,13 @@ async function installDailyChoiceFixture(page: Page) {
   };
 }
 
-for (const listenFirst of [true, false]) {
-  test(`a choice starts the next day's audio without another tap (played today: ${listenFirst})`, async ({ page }) => {
+for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
+  test(`a choice starts the next day's audio without another tap (${scenario})`, async ({ page }) => {
+    const listenFirst = scenario !== 'skipped';
     const { gameId } = await installDailyChoiceFixture(page);
     // Only simulate per-element permission. Decode, play, timeupdate and end
     // each WAV with the native player, through the real transition screen.
-    await page.addInitScript(() => {
+    await page.addInitScript((requiresSource: boolean) => {
       const allowed = new WeakSet<HTMLMediaElement>();
       const play = HTMLMediaElement.prototype.play;
       let inClick = false;
@@ -299,7 +300,7 @@ for (const listenFirst of [true, false]) {
       // Next.js can delegate React handlers to document itself.
       window.addEventListener('click', () => { inClick = false; });
       HTMLMediaElement.prototype.play = function () {
-        if (inClick) allowed.add(this);
+        if (inClick && (!requiresSource || this.hasAttribute('src'))) allowed.add(this);
         return allowed.has(this) ? play.call(this) : Promise.reject(new DOMException('Tap required', 'NotAllowedError'));
       };
       const heard = new Set<string>();
@@ -310,7 +311,7 @@ for (const listenFirst of [true, false]) {
           document.documentElement.dataset.played = Array.from(heard).join(',');
         }
       }, true);
-    });
+    }, scenario === 'requires a source');
     await page.goto(`/play?gameId=${gameId}`);
     await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeVisible();
     const sheet = page.getByRole('dialog', { name: '你的选择' });

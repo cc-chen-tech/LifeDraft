@@ -2284,7 +2284,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
     play.mockClear();
     view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
-      storyText="清晨。\n\n他下了楼。" options={[]} onSelectChoice={jest.fn()} />);
+      storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(2));
     expect(voiceApi.requestReading).toHaveBeenLastCalledWith(expect.objectContaining({
       auto_play: enabled,
@@ -2341,6 +2341,61 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(2));
     fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("reports a failed autoplay save outside the closed sheet even across chapters", async () => {
+    const saving = deferred<Awaited<ReturnType<typeof voiceApi.updateSettings>>>();
+    voiceApi.updateSettings.mockReturnValueOnce(saving.promise);
+    const view = renderExperience();
+    await waitFor(() => expect(document.querySelector("audio")).not.toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "下一章自动播放" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭朗读设置" }));
+    await act(async () => saving.reject(new Error("offline")));
+    expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未保存");
+    play.mockClear();
+    view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
+      storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未保存");
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("carries manual playback into a multi-file chapter (enable before play: %s)", async enableFirst => {
+    const defaults = await voiceApi.getSettings();
+    voiceApi.getSettings.mockResolvedValueOnce({ ...defaults, auto_read_enabled: false });
+    const view = renderExperience();
+    await waitFor(() => expect(document.querySelector("audio")).not.toBeNull());
+    const enable = () => {
+      fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "下一章自动播放" }));
+      fireEvent.click(screen.getByRole("button", { name: "关闭朗读设置" }));
+    };
+    if (enableFirst) enable();
+    fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+    const today = document.querySelector("audio")!;
+    fireEvent.playing(today);
+    if (!enableFirst) enable();
+    fireEvent.ended(today);
+    fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
+    const allowed = new Set(play.mock.instances);
+    play.mockClear();
+    voiceApi.getJob.mockResolvedValueOnce({ job_id: 20, status: "ready",
+      segments: [0, 1].map(i => ({ ...segments[0], paragraph_index: i, audio_url: `/next-${i}.mp3` })),
+    } as never);
+    view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
+      storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const first = document.querySelector("audio")!;
+    expect(first).toHaveAttribute("src", "/next-0.mp3");
+    markFirstSceneBuffered(first);
+    fireEvent.playing(first);
+    const next = document.querySelector("audio:not([data-active])");
+    expect(next).toHaveAttribute("src", "/next-1.mp3");
+    expect(allowed.has(next)).toBe(true);
+    fireEvent.ended(first);
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
+    expect(play.mock.instances.every(player => allowed.has(player))).toBe(true);
   });
 
   it.each(["current_story", "history_round"] as const)(
@@ -2404,6 +2459,37 @@ describe("StoryListeningExperience", () => {
     expect(play.mock.instances).toEqual([buffered, first]);
   });
 
+  it.each([true, false])("tries the last working player once when a preloaded player is denied (still allowed: %s)", async allowed => {
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "ready",
+      segments: [0, 1].map(i => ({ ...segments[0], paragraph_index: i, audio_url: `/scene-${i}.mp3` })),
+    } as never);
+    const denied = new DOMException("Tap required", "NotAllowedError");
+    play.mockRejectedValueOnce(denied);
+    renderExperience();
+    await screen.findByText("语音已就绪，点播放继续朗读");
+    const first = document.querySelector("audio")!;
+    fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+    markFirstSceneBuffered(first);
+    fireEvent.playing(first);
+    const next = document.querySelector("audio:not([data-active])")!;
+    play.mockClear();
+    play.mockRejectedValueOnce(denied);
+    if (!allowed) play.mockRejectedValueOnce(denied);
+    await act(async () => { fireEvent.ended(first); });
+    expect(play.mock.instances).toEqual([next, first]);
+    expect(document.querySelector("audio[data-active]")).toBe(first);
+    expect(first).toHaveAttribute("src", "/scene-1.mp3");
+    if (allowed) {
+      fireEvent.playing(first);
+      expect(screen.getByRole("button", { name: "暂停朗读" })).toBeEnabled();
+      expect(screen.queryByText("语音已就绪，点播放继续朗读")).toBeNull();
+    } else {
+      fireEvent.canPlay(first);
+      expect(play).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("语音已就绪，点播放继续朗读")).toBeVisible();
+    }
+  });
+
   it("never plays a story if an early choice is followed by disabled settings", async () => {
     const off = { ...await voiceApi.getSettings(), auto_read_enabled: false };
     const loading = deferred<typeof off>();
@@ -2413,7 +2499,7 @@ describe("StoryListeningExperience", () => {
     expect(play.mock.instances.every(player => !player.hasAttribute("src"))).toBe(true);
     play.mockClear();
     view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
-      storyText="清晨。\n\n他下了楼。" options={[]} onSelectChoice={jest.fn()} />);
+      storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
     await act(async () => loading.resolve(off));
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(1));
     expect(play).not.toHaveBeenCalled();
@@ -2447,7 +2533,7 @@ describe("StoryListeningExperience", () => {
         expect(navigate).toHaveBeenCalledTimes(1);
         if (previous) expect(allowed.has(previous)).toBe(false);
         view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
-          storyText="清晨。\n\n他下了楼。" options={[]} onSelectChoice={jest.fn()} />);
+          storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
         if (loading) await act(async () => settings.resolve(await voiceApi.getSettings()));
         await screen.findByRole("button", { name: "暂停朗读" });
         expect(screen.queryByText("语音已就绪，点播放继续朗读")).toBeNull();
@@ -2466,7 +2552,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.playing(first);
     fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
     view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
-      storyText="清晨。\n\n他下了楼。" options={[]} onSelectChoice={jest.fn()} />);
+      storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
     await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
     const next = document.querySelector("audio")!;
     expect(next).toBe(first);
@@ -2998,13 +3084,15 @@ describe("StoryListeningExperience", () => {
     await act(async () => {
       choicePlay.resolve();
     });
-    expect(play).toHaveBeenCalledTimes(1);
+    // The chapter was skipped before a playing event. Preparing empty
+    // players for the next chapter must not restart this pending source.
+    expect(play.mock.instances.filter(player => player.hasAttribute("src"))).toEqual([audio]);
     expect(pause).toHaveBeenCalledTimes(1);
 
     const unmountPlay = deferred<void>();
     play.mockImplementationOnce(() => unmountPlay.promise);
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
-    expect(play).toHaveBeenCalledTimes(2);
+    expect(play.mock.instances.filter(player => player.hasAttribute("src"))).toEqual([audio, audio]);
     unmount();
     pause.mockClear();
     await act(async () => {

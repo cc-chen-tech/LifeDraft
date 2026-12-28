@@ -1781,6 +1781,47 @@ describe('PlayPage', () => {
   });
 
   describe('RoundHistoryDrawer interactions', () => {
+    it.each([false, true])('uses the drawer click for the next narration after autoplay was blocked (return: %s)', async returning => {
+      const round = { week: 0, round: 1, day_index: 1, story_date: '2026-08-09', event_description: '往事。' };
+      const state = {
+        ...mockUsePlayGame,
+        showHistory: false,
+        isViewingHistory: returning,
+        currentHistoryRound: round,
+        roundHistory: [round],
+        displayText: returning ? '往事。' : '今天。',
+        playerState: { ...mockUsePlayGame.playerState, timeline: {
+          version: 2, current_date: '2026-08-10', day_index: 2, day_number: 3,
+        } },
+      };
+      jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => state;
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes('/voice-reading/settings')) return Promise.resolve(jsonResponse({ auto_read_enabled: true }));
+        if (url.includes('/voice-reading/progress')) return Promise.resolve(jsonResponse({}, 404));
+        if (url.includes('/voice-reading/read')) return Promise.resolve(jsonResponse({
+          job_id: 9, status: 'ready', playback_mode: 'audio',
+          segments: [{ paragraph_index: 0, status: 'ready', audio_url: '/story.mp3', duration_ms: 4000 }],
+        }));
+        return Promise.resolve(jsonResponse({}));
+      });
+      const play = jest.mocked(window.HTMLMediaElement.prototype.play);
+      play.mockRejectedValueOnce(new DOMException('Tap required', 'NotAllowedError'));
+      const view = render(<PlayPage />);
+      await screen.findByText('语音已就绪，点播放继续朗读');
+      state.showHistory = true;
+      view.rerender(<PlayPage />);
+      play.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: returning ? '返回当前轮次' : /阅读正文/ }));
+      const allowed = new Set(play.mock.instances);
+      state.showHistory = false;
+      state.isViewingHistory = !returning;
+      state.displayText = returning ? '今天。' : '往事。';
+      play.mockClear();
+      view.rerender(<PlayPage />);
+      await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+      expect(allowed.has(play.mock.instances[0])).toBe(true);
+    });
+
     it('renders history drawer with correct props', () => {
       const mockSetShowHistory = jest.fn();
       const originalHook = jest.requireMock('@/hooks/usePlayGame');

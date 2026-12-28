@@ -1098,8 +1098,12 @@ export default function PlayPage() {
         }}
         roundHistory={roundHistory}
         selectedIndex={historyRoundIndex}
-        onSelect={handleSelectHistoryRound}
+        onSelect={index => {
+          audioSession.prepareNextChapter();
+          void handleSelectHistoryRound(index);
+        }}
         onBackToCurrent={() => {
+          audioSession.prepareNextChapter();
           handleBackToCurrent();
           handleHistoryOpenChange(false);
         }}

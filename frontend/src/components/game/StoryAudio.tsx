@@ -18,9 +18,18 @@ function preparePlayer() {
 export function createStoryAudioSession(gameId: number) {
   let players: HTMLAudioElement[] = [];
   let needsGesture = false;
+  let lastPlaying: HTMLAudioElement | null = null;
+  let singlePlayerOnly = false;
   let autoRead = true;
   let latestSave: Promise<boolean> | null = null;
   let confirmedSave: Promise<boolean> | null = null;
+  function preparePlayers(current: HTMLAudioElement | null, buffer: boolean) {
+    // A user can start a single-file chapter manually without a prior denial.
+    // This element may still be the only one allowed to play on the next day.
+    needsGesture = true;
+    if (!current || !players.includes(current)) players = [current ?? preparePlayer()];
+    if (buffer && !singlePlayerOnly && players.length < 2) players.push(preparePlayer());
+  }
   return {
     gameId,
     get autoRead() {
@@ -51,19 +60,35 @@ export function createStoryAudioSession(gameId: number) {
     acquire() {
       return players.find(audio => !audio.isConnected) ?? document.createElement("audio");
     },
-    prepareNext(current?: HTMLAudioElement) {
-      // At most two players: one reads, one buffers. A warmed element can
-      // become active without a new network request or another gesture.
-      needsGesture = true;
-      if (!current || !players.includes(current)) players = [current ?? preparePlayer()];
-      if (players.length < 2) players.push(preparePlayer());
+    prepareManualPlay(current: HTMLAudioElement | null, buffer: boolean) {
+      // Resume an already working player without disturbing its preload.
+      if (current && current === lastPlaying) return;
+      preparePlayers(current, buffer);
+    },
+    prepareNextChapter() {
+      // Called synchronously by both chapter controls and the history drawer.
+      // If settings are pending this only prepares empty, silent elements.
+      if (!autoRead) return;
+      if (!lastPlaying || (needsGesture && players.length === 1)) preparePlayers(lastPlaying, true);
+    },
+    playing(audio: HTMLAudioElement) {
+      lastPlaying = audio;
     },
     retain(audio: HTMLAudioElement) {
       if (!needsGesture) players = [audio];
     },
-    requireGesture(audio: HTMLAudioElement) {
+    recoverDeniedPlay(audio: HTMLAudioElement) {
       needsGesture = true;
+      // Some browsers won't authorize an empty standby element. Try the one
+      // that actually played, once, then keep using only that player.
+      if (lastPlaying && lastPlaying !== audio && !lastPlaying.isConnected) {
+        players = [lastPlaying];
+        singlePlayerOnly = true;
+        return true;
+      }
       players = [audio];
+      lastPlaying = null;
+      return false;
     },
     get singlePlayer() {
       return needsGesture && players.length === 1;
