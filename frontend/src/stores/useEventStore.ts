@@ -71,9 +71,9 @@ export const useEventStore = create<EventState>((set, get) => ({
 
   clearCurrentEvent: () => set({ currentEvent: null, storyText: "" }),
 
-  generateSummary: async (gameId: number, weeks = 52) => {
+  generateSummary: async (gameId: number, weeks?: number) => {
     try {
-      const result = await api.gameplay.generateSummary(gameId, { weeks });
+      const result = await api.gameplay.generateSummary(gameId, { weeks: weeks ?? null });
       set({ lastSummary: result as unknown as Record<string, unknown> });
     } catch (err) {
       console.error("[generateSummary] Failed:", err);

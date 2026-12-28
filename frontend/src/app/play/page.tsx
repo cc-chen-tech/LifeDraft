@@ -81,6 +81,7 @@ export default function PlayPage() {
   const [narrativeStyleId, setNarrativeStyleId] = useState<string>("");
   const [narrativeStyleOptions, setNarrativeStyleOptions] = useState<Array<{ style_id: string; style_name: string; description: string }>>([]);
   const [styleLoading, setStyleLoading] = useState(false);
+  const assistantCommandId = useRef(0);
   const [assistantCommand, setAssistantCommand] = useState<ChatBarCommand | null>(null);
   const [assistantSurfaceOpen, setAssistantSurfaceOpen] = useState(false);
   const [toolsSurfaceOpen, setToolsSurfaceOpen] = useState(false);
@@ -373,10 +374,12 @@ export default function PlayPage() {
   }, [gameId, hydrated, phase, router]);
 
   const requestAssistantAction = useCallback((action: ChatBarAction) => {
-    setAssistantCommand((current) => ({
-      id: (current?.id ?? 0) + 1,
-      action,
-    }));
+    setAssistantCommand({ id: ++assistantCommandId.current, action });
+  }, []);
+
+  // The chat bar unmounts between chapters. Do not replay a consumed action on remount.
+  const consumeAssistantCommand = useCallback((id: number) => {
+    setAssistantCommand((current) => current?.id === id ? null : current);
   }, []);
 
   const closeAssistantAndSound = useCallback(() => {
@@ -1075,6 +1078,7 @@ export default function PlayPage() {
         isViewingHistory={isViewingHistory}
         showLauncher={false}
         command={assistantCommand}
+        onCommandHandled={consumeAssistantCommand}
         onSurfaceOpenChange={setAssistantSurfaceOpen}
         isDailyTimeline={isDailyTimeline}
         className="play-chat-surface"

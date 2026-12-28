@@ -554,7 +554,7 @@ describe('ChatBar', () => {
         const summaryCall = calls.find((c: unknown[]) => (c[0] as string).includes('/summary'));
         expect(summaryCall).toBeDefined();
         expect(summaryCall[0]).toBe('/api/games/1/summary');
-        expect(JSON.parse(summaryCall[1].body)).toEqual({ weeks: 52 });
+        expect(JSON.parse(summaryCall[1].body)).toEqual({ weeks: null });
       });
     });
   });

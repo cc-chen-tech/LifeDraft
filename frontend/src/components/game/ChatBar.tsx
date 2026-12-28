@@ -99,6 +99,7 @@ interface ChatBarProps {
   isViewingHistory?: boolean;  // ★ 是否在历史回顾模式
   showLauncher?: boolean;
   command?: ChatBarCommand | null;
+  onCommandHandled?: (id: number) => void;
   onSurfaceOpenChange?: (open: boolean) => void;
   isDailyTimeline?: boolean;
   className?: string;
@@ -128,6 +129,7 @@ export function ChatBar({
   isViewingHistory = false,
   showLauncher = true,
   command = null,
+  onCommandHandled,
   onSurfaceOpenChange,
   isDailyTimeline = false,
   className,
@@ -293,7 +295,7 @@ export function ChatBar({
     setIsGeneratingSummary(true);
     
     try {
-      const result = await api.gameplay.generateSummary(gameId, { weeks: 52 });
+      const result = await api.gameplay.generateSummary(gameId, { weeks: null });
       const summaryData = result as { summary_text?: string; summary?: string; start_week?: number; end_week?: number };
       const summaryText = summaryData.summary_text || summaryData.summary || "暂无总结内容";
       const { startWeek, endWeek } = normalizeSummaryWeeks(
@@ -314,6 +316,7 @@ export function ChatBar({
     if (!command || handledCommandIdRef.current === command.id) return;
 
     handledCommandIdRef.current = command.id;
+    onCommandHandled?.(command.id);
     if (command.action === "close") {
       closeAssistantSurfaces();
       return;
@@ -345,6 +348,7 @@ export function ChatBar({
     captureSurfaceReturnFocus,
     closeAssistantSurfaces,
     command,
+    onCommandHandled,
     handleGenerateSummary,
     openRewrite,
     isStoryBusy,

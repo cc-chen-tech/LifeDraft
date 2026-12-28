@@ -34,76 +34,76 @@ def _as_text(item: StoryItem, key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _excerpt(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    # Mark incomplete evidence and never turn the prefix of a number into a fact.
+    prefix = re.sub(r"[\d.,，]+$", "", text[: max(0, limit - 1)])
+    return prefix + "…" if limit else ""
+
+
+def _story_excerpt(story: str, choice: str, limit: int) -> str:
+    """Prefer complete original sentences related to the choice, in reading order."""
+    if len(story) <= limit:
+        return story
+    sentences = list(dict.fromkeys(
+        part.strip() for part in re.split(r"(?<=[。！？!?])|\n+", story) if part.strip()
+    ))
+    pairs = set(zip(choice, choice[1:]))
+
+    def relevance(index: int) -> int:
+        sentence = sentences[index]
+        return len(pairs.intersection(zip(sentence, sentence[1:]))) if pairs else 0
+
+    selected: list[int] = []
+    remaining = limit
+    for index in sorted(range(len(sentences)), key=relevance, reverse=True):
+        size = len(sentences[index]) + bool(selected)
+        if size <= remaining:
+            selected.append(index)
+            remaining -= size
+    if not selected:
+        return _excerpt(story, limit)
+    return "…".join(sentences[index] for index in sorted(selected))
+
+
 def _source_text(story_history: Sequence[StoryItem]) -> str:
-    parts: List[str] = []
+    entries: list[tuple[str, str, str]] = []
     for item in story_history:
-        story = _as_text(item, "story_text")
-        choice = _as_text(item, "choice_text")
-        week = item.get("week")
-        week_label = f"第{int(week) + 1}周" if isinstance(week, int) else "未标注周次"
-        entry_parts = [week_label]
-        if story:
-            entry_parts.append(f"事件：{story}")
-        if choice:
-            entry_parts.append(f"选择：{choice}")
-        if len(entry_parts) > 1:
-            parts.append("；".join(entry_parts))
-    source = "\n".join(parts)
-    if len(source) <= _LIFE_SUMMARY_EVIDENCE_MAX_CHARS:
-        return source
-
-    entries = [
-        item
-        for item in story_history
-        if _as_text(item, "story_text").strip() or _as_text(item, "choice_text").strip()
-    ]
-    if not entries:
-        return ""
-
-    max_entries = max(1, _LIFE_SUMMARY_EVIDENCE_MAX_CHARS // 520)
-    selected_count = min(len(entries), max_entries)
-    if selected_count == 1:
-        selected_entries = [entries[0]]
-    else:
-        selected_entries = [
-            entries[round(index * (len(entries) - 1) / (selected_count - 1))]
-            for index in range(selected_count)
-        ]
-
-    per_entry_limit = max(
-        1,
-        (_LIFE_SUMMARY_EVIDENCE_MAX_CHARS - max(0, selected_count - 1))
-        // selected_count,
-    )
-    compact_entries: List[str] = []
-    for item in selected_entries:
-        week = item.get("week")
-        week_label = f"第{int(week) + 1}周" if isinstance(week, int) else "未标注周次"
         story = _as_text(item, "story_text").strip()
         choice = _as_text(item, "choice_text").strip()
-        full_parts = [week_label]
-        if story:
-            full_parts.append(f"事件：{story}")
-        if choice:
-            full_parts.append(f"选择：{choice}")
-        full_entry = "；".join(full_parts)
-        if len(full_entry) <= per_entry_limit:
-            compact_entries.append(full_entry)
+        if not story and not choice:
             continue
+        week = item.get("week")
+        label = f"第{int(week) + 1}周" if isinstance(week, int) else "未标注周次"
+        entries.append((label, story, choice))
 
-        structured_parts = [week_label, f"事件：{week_label}完整事件正文保存在原始记录中。"]
-        choice_part = f"选择：{choice}"
-        if choice and len("；".join([*structured_parts, choice_part])) <= per_entry_limit:
-            structured_parts.append(choice_part)
-        elif choice:
-            structured_parts.append(f"选择：{week_label}完整选择保存在原始记录中。")
-        compact_entries.append("；".join(structured_parts))
+    # Reserve room for every completed chapter before spending any on long prose.
+    def render(label: str, story: str, choice: str, limit: int) -> str:
+        event_tag = "；事件：" if story else ""
+        choice_tag = "；选择：" if choice else ""
+        space = max(0, limit - len(label + event_tag + choice_tag))
+        choice_limit = min(len(choice), max(space // 2, space - len(story)))
+        event = _story_excerpt(story, choice, space - choice_limit)
+        return label + event_tag + event + choice_tag + _excerpt(choice, space - len(event))
 
-    return "\n".join(compact_entries)
+    if not entries:
+        return ""
+    available = _LIFE_SUMMARY_EVIDENCE_MAX_CHARS - (len(entries) - 1)
+    # Short entries give their unused space to longer ones, irrespective of date.
+    ordered = sorted(range(len(entries)), key=lambda i: len(entries[i][1]) + len(entries[i][2]))
+    lines = [""] * len(entries)
+    for count, index in enumerate(ordered):
+        limit = available // (len(entries) - count)
+        lines[index] = render(*entries[index], limit)
+        available -= len(lines[index])
+    return "\n".join(lines)
 
 
 def _sanitize_fallback_evidence(text: str) -> str:
     """Remove exact or tracked money-state clauses before fallback quoting."""
+    if not text.strip():
+        return ""
     return sanitize_authoritative_financial_clauses(text) or "相关经济处境有所变化"
 
 
@@ -126,6 +126,7 @@ def build_life_summary_prompt(
     return f"""请为{label}的人生故事生成一段总结。{length_requirement}
 
 【事实与时间硬约束】
+- 按时间梳理从开端到最近一章的主线，联系各阶段的重要选择与后续变化。省略号表示摘录，不要推断缺失的内容。
 - 只使用下方故事证据和选择，不得补写未出现的人物身份、事件、数字、法律结论或资源状态。
 - 时间范围只能写成“{label}”或等价的{end_week - start_week + 1}周，不得夸大为半年、数月或更长时期。
 - 如果不同回合对身份、病情、招标、注册或其他事实存在冲突，必须明确保留为冲突或未决，不得自行合并成确定事实。
@@ -143,32 +144,35 @@ def build_grounded_fallback(
     story_history: Sequence[StoryItem], start_week: int, end_week: int
 ) -> str:
     """Create a deterministic summary from complete representative event sentences."""
-    excerpts: List[tuple[str, str, str]] = []
-    seen_stories: set[str] = set()
-    for item in story_history:
-        story = _sanitize_fallback_evidence(_as_text(item, "story_text"))
-        if story and story not in seen_stories:
-            seen_stories.add(story)
-            choice = _sanitize_fallback_evidence(_as_text(item, "choice_text"))
-            week = item.get("week")
-            week_label = f"第{int(week) + 1}周" if isinstance(week, int) else "某一周"
-            excerpt = story
-            if choice:
-                excerpt += f" 相应选择是“{choice}”。"
-            excerpts.append((week_label, excerpt, choice))
-
-    source = _source_text(story_history)
+    entries = list(dict.fromkeys(
+        (item.get("week"), _as_text(item, "story_text"), _as_text(item, "choice_text"))
+        for item in story_history
+        if _as_text(item, "story_text").strip() or _as_text(item, "choice_text").strip()
+    ))
     caution = ""
-    if any(marker in source for marker in ("规避竞业", "亲属名义", "母亲名义")):
+    if any(
+        marker in story or marker in choice
+        for _, story, choice in entries
+        for marker in ("规避竞业", "亲属名义", "母亲名义")
+    ):
         caution = " 相关做法存在争议与风险，不能据此认定法律或合规问题已经解决。"
 
-    if len(excerpts) > 4:
-        excerpts = [
-            excerpts[round(index * (len(excerpts) - 1) / 3)]
-            for index in range(4)
-        ]
+    partial = len(entries) > 4
+    if partial:
+        entries = [entries[round(index * (len(entries) - 1) / 3)] for index in range(4)]
+
+    excerpts: List[tuple[str, str, str]] = []
+    for week, story, raw_choice in entries:
+        week_label = f"第{int(week) + 1}周" if isinstance(week, int) else "某一周"
+        excerpt = _sanitize_fallback_evidence(story)
+        choice = _sanitize_fallback_evidence(raw_choice)
+        if choice:
+            excerpt = f"{excerpt} 相应选择是“{choice}”。".strip()
+        excerpts.append((week_label, excerpt, choice))
 
     prefix = f"{_range_label(start_week, end_week)}："
+    if partial:
+        prefix += "（历史摘录）"
     body_limit = max(1, _summary_output_limit(story_history) - len(prefix) - len(caution))
     if excerpts:
         excerpt_limit = max(1, body_limit // len(excerpts))

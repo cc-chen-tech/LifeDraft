@@ -95,6 +95,9 @@ describe('PlayPage', () => {
       configurable: true,
     });
     (global.fetch as jest.Mock).mockImplementation((url: string) => {
+      if (url.includes('/voice-reading/progress')) {
+        return Promise.resolve(jsonResponse({ completed: false, paragraph_index: 0, position_ms: 0 }));
+      }
       if (url.includes('/voice-reading/settings')) {
         return Promise.resolve(jsonResponse({
           auto_read_enabled: false,
@@ -239,6 +242,42 @@ describe('PlayPage', () => {
       expect(screen.getByText(/RETRY_EXHAUSTED/)).toHaveTextContent('已尝试 2 次');
       fireEvent.click(screen.getByRole('button', { name: '再次生成' }));
       expect(retry).toHaveBeenCalledTimes(1);
+    });
+
+    it('only generates a life summary on a fresh click across daily transitions', async () => {
+      jest.useFakeTimers();
+      const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+      const generate = jest.spyOn(api.gameplay, 'generateSummary').mockResolvedValue({
+        summary_text: '林晓在社区图书馆工作。', start_week: 1, end_week: 2,
+      });
+      let day = 8;
+      jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => ({
+        ...mockUsePlayGame,
+        storyText: `第${day}天的故事`,
+        playerState: {
+          ...mockUsePlayGame.playerState,
+          timeline: { version: 2, day_index: day - 1, day_number: day, total_days: 672, current_date: `2026-08-${day + 10}` },
+        },
+      });
+      const rendered = render(<PlayPage />);
+      const requestSummary = async () => {
+        await user.click(screen.getByRole('button', { name: '打开工具' }));
+        await user.click(screen.getByRole('button', { name: '生成人生总结' }));
+        expect(await screen.findByText('林晓在社区图书馆工作。')).toBeVisible();
+      };
+      await requestSummary();
+      await user.click(screen.getByRole('button', { name: '关闭人生总结' }));
+      for (day = 9; day <= 10; day++) {
+        act(() => { window.dispatchEvent(new CustomEvent('story2:daily-settlement')); });
+        expect(screen.getByTestId('daily-transition-layer')).toBeInTheDocument();
+        rendered.rerender(<PlayPage />);
+        await act(async () => { jest.advanceTimersByTime(1100); });
+        expect(screen.queryByTestId('daily-transition-layer')).not.toBeInTheDocument();
+        expect(generate).toHaveBeenCalledTimes(1);
+        expect(screen.queryByRole('dialog', { name: '人生总结' })).not.toBeInTheDocument();
+      }
+      await requestSummary();
+      expect(generate).toHaveBeenCalledTimes(2);
     });
 
     it('hides the advanced daily progress while the next-day transition is active', async () => {
