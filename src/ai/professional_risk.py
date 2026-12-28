@@ -154,7 +154,7 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
             guarded.append(sentence)
             continue
         cursor = 0
-        parts_to_keep = []
+        parts_to_keep: list[str] = []
         for start, end, replacement in _corrections(sentence):
             parts_to_keep.extend((sentence[cursor:start], replacement))
             cursor = end
