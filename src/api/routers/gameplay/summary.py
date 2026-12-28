@@ -224,10 +224,13 @@ async def generate_summary(
         max_week = max(all_week_values)
         start_week = min_week + 1
         end_week = max_week + 1
-        prompt = build_life_summary_prompt(story_history, start_week, end_week)
+        # Long saves can contain hundreds of chapters. Keep extraction and validation
+        # off the event loop as well as the synchronous provider request.
+        prompt = await asyncio.to_thread(
+            build_life_summary_prompt, story_history, start_week, end_week
+        )
 
         try:
-            # P2-性能修复：人生总结是同步 LLM 调用，移到线程执行避免阻塞事件循环。
             summary_text = await asyncio.to_thread(
                 game_loop.ai_generator.generate_completion,
                 prompt=prompt,
@@ -238,9 +241,10 @@ async def generate_summary(
             )
         except Exception as e:
             logger.warning(f"AI summary generation failed: {e}")
-            summary_text = build_grounded_fallback(story_history, start_week, end_week)
+            summary_text = ""  # The validator supplies the same grounded fallback.
 
-        summary_text = validate_or_fallback_life_summary(
+        summary_text = await asyncio.to_thread(
+            validate_or_fallback_life_summary,
             summary_text,
             story_history,
             start_week,

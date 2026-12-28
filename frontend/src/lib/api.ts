@@ -550,7 +550,7 @@ export const api = {
         achievements: { list: string[] };
         final_stats: { energy: number; mood: number };
       }>(`/games/${gameId}/ending`),
-    generateSummary: (gameId: number, data: { weeks?: number }) =>
+    generateSummary: (gameId: number, data: { weeks?: number | null }) =>
       fetchJson<{
         summary_text: string;
         start_week: number;

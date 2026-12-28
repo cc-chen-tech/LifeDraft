@@ -401,7 +401,7 @@ export const useGameStore = create<GameState>()(
       set({ isGameOver: over });
     },
 
-    generateSummary: async (weeks = 52) => {
+    generateSummary: async (weeks?: number) => {
       const gameId = useSessionStore.getState().gameId;
       if (!gameId) return;
       await useEventStore.getState().generateSummary(gameId, weeks);
