@@ -10,12 +10,16 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
+from sqlalchemy import case, select
 from sqlalchemy.orm import Session
+
+from config.prompts._helpers import scene_era_label
 
 from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
-from src.database.models import Game
+from src.database.models import CollectionImageJob, Game, PortraitSelection
+from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
 from src.game.state.character_state import CharacterState
@@ -26,6 +30,11 @@ from src.services.image_service import (ImageProviderServiceError,
 from src.services.image_storage import ImageStorageService
 
 logger = logging.getLogger(__name__)
+
+
+def collection_image_types(entity_type: str) -> Tuple[str, ...]:
+    # The image generator writes "location". Old imports used "landmark".
+    return ("location", "landmark") if entity_type == "landmark" else (entity_type,)
 
 
 class CollectionError(Exception):
@@ -60,12 +69,13 @@ class CollectionService:
     处理人物、物品、标志物的收集和管理业务逻辑。
     """
 
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, *, defer_activation: bool = False):
         """
         Args:
             db: SQLAlchemy 数据库会话
         """
         self.db = db
+        self.defer_activation = defer_activation
         self.image_service = ImageService(db)
         self.storage_service = ImageStorageService()
 
@@ -191,7 +201,7 @@ class CollectionService:
         if isinstance(relationships, list):
             return [person for person in relationships if isinstance(person, dict)]
         if isinstance(relationships, dict):
-            key_people = relationships.get("key_people", [])
+            key_people = relationships.get("key_people") or []
             return [person for person in key_people if isinstance(person, dict)]
         return []
 
@@ -226,7 +236,7 @@ class CollectionService:
         game_id: int,
         player_state: PlayerState,
         character_settings: Dict[str, Any],
-        added_names: set,
+        added_names: set[str],
         image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建主角信息。"""
@@ -276,7 +286,7 @@ class CollectionService:
         self,
         game_id: int,
         person: Dict[str, Any],
-        added_names: set,
+        added_names: set[str],
         image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建关键人物信息。"""
@@ -311,7 +321,7 @@ class CollectionService:
         self,
         game_id: int,
         member: Dict[str, Any],
-        added_names: set,
+        added_names: set[str],
         image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建家庭成员信息。"""
@@ -414,14 +424,28 @@ class CollectionService:
         Returns:
             Dict[entity_name, (image_url, image_generated)]
         """
+        order: list[Any] = [ImageModel.created_at.desc(), ImageModel.image_id.desc()]
+        if image_type == "character":
+            # A selected protagonist can be older than the other ready candidates.
+            selected = select(PortraitSelection.image_id).where(
+                PortraitSelection.game_id == game_id
+            ).scalar_subquery()
+            order.insert(
+                0,
+                case(
+                    (ImageModel.image_id == selected, 2),
+                    ((ImageModel.entity_key == "player_main") & ImageModel.is_primary.is_(True), 1),
+                    else_=0,
+                ).desc(),
+            )
         images = (
             self.db.query(ImageModel)
             .filter(
                 ImageModel.game_id == game_id,
-                ImageModel.image_type == image_type,
+                ImageModel.image_type.in_(collection_image_types(image_type)),
                 ImageModel.is_active.is_(True),
             )
-            .order_by(ImageModel.created_at.desc())
+            .order_by(*order)
             .all()
         )
 
@@ -450,11 +474,11 @@ class CollectionService:
             self.db.query(ImageModel)
             .filter(
                 ImageModel.game_id == game_id,
-                ImageModel.image_type == image_type,
+                ImageModel.image_type.in_(collection_image_types(image_type)),
                 ImageModel.entity_name == entity_name,
                 ImageModel.is_active.is_(True),
             )
-            .order_by(ImageModel.created_at.desc())
+            .order_by(ImageModel.created_at.desc(), ImageModel.image_id.desc())
             .all()
         )
         if images:
@@ -470,8 +494,8 @@ class CollectionService:
     def _get_era_from_settings(self, character_settings: Dict[str, Any]) -> str:
         """从角色设定中获取时代背景。"""
         era_setting = character_settings.get("era", {})
-        if isinstance(era_setting, dict):
-            return era_setting.get("era_name") or era_setting.get("era_description") or "现代"
+        if isinstance(era_setting, dict) or character_settings.get("story_origin"):
+            return scene_era_label(character_settings).strip() or "现代"
         return "现代"
 
     # ==================== 生成图片 ====================
@@ -508,30 +532,25 @@ class CollectionService:
             if life_vision and isinstance(life_vision, str):
                 description_parts.append(life_vision[:50])
         else:
-            # 从 key_people 中查找
-            key_people = character_settings.get("relationships", {}).get("key_people", [])
-            for person in key_people:
-                if isinstance(person, dict) and person.get("name") == name:
-                    if person.get("age"):
-                        description_parts.append(f"{person['age']}岁")
-                    if person.get("gender"):
-                        description_parts.append(str(person["gender"]))
-                    if person.get("relationship"):
-                        description_parts.append(person["relationship"])
+            # Keep the same precedence as the list, including manually added NPCs.
+            people = [
+                player_state.characters.get(name, {}),
+                *self._extract_key_people(character_settings.get("relationships")),
+                *self._extract_family_members(character_settings),
+            ]
+            for index, person in enumerate(people):
+                if index and person.get("name") != name:
+                    continue
+                if person.get("age"):
+                    description_parts.append(f"{person['age']}岁")
+                for value in (
+                    person.get("gender"), person.get("role"), person.get("occupation"),
+                    person.get("relationship_desc") or person.get("relationship"),
+                ):
+                    if isinstance(value, str) and value and value not in description_parts:
+                        description_parts.append(value)
+                if description_parts:
                     break
-
-            # 从 family_members 中查找
-            if not description_parts:
-                family_members = character_settings.get("family", {}).get("family_members", [])
-                for member in family_members:
-                    if isinstance(member, dict) and member.get("name") == name:
-                        if member.get("age"):
-                            description_parts.append(f"{member['age']}岁")
-                        if member.get("gender"):
-                            description_parts.append(str(member["gender"]))
-                        if member.get("relationship"):
-                            description_parts.append(member["relationship"])
-                        break
 
         description = "，".join(description_parts) if description_parts else f"一个叫{name}的人"
         era = self._get_era_from_settings(character_settings)
@@ -542,6 +561,13 @@ class CollectionService:
             is_player=is_player,
             era=era,
         )
+
+    def require_character(self, name: str, player_state: PlayerState) -> None:
+        settings = player_state.character_settings or {}
+        if (name != (player_state.player_name or settings.get("player_name"))
+                and name not in player_state.characters
+                and name not in self._protected_character_names(settings)):
+            raise EntityNotFoundError(f"人物 {name} 不存在")
 
     def generate_character_image(
         self,
@@ -554,6 +580,7 @@ class CollectionService:
         Returns:
             生成的图片ID
         """
+        self.require_character(name, player_state)
         char_info = self.get_character_info_for_image(name, player_state)
 
         image_models = self.image_service.generate_character_image(
@@ -561,11 +588,12 @@ class CollectionService:
             name=name,
             description=char_info.description,
             era=char_info.era,
-            entity_key=f"npc_{name}",
+            entity_key="player_main" if char_info.is_player else f"npc_{name}",
             num_images=1,
+            defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None  # type: ignore[return-value]
+        return int(image_models[0].image_id) if image_models else None
 
     def generate_item_image(
         self,
@@ -591,9 +619,11 @@ class CollectionService:
             name=item_name,
             description=description,
             era=era,
+            defer_activation=self.defer_activation,
         )
 
-        player_state.update_item(item_name, image_generated=True)
+        if not self.defer_activation:
+            player_state.update_item(item_name, image_generated=True)
         return int(image_model.image_id)
 
     def generate_landmark_image(
@@ -620,9 +650,11 @@ class CollectionService:
             name=landmark_name,
             description=description,
             era=era,
+            defer_activation=self.defer_activation,
         )
 
-        player_state.update_landmark(landmark_name, image_generated=True)
+        if not self.defer_activation:
+            player_state.update_landmark(landmark_name, image_generated=True)
         return int(image_model.image_id)
 
     # ==================== 重新生成图片 ====================
@@ -653,17 +685,8 @@ class CollectionService:
                 raise PermissionDeniedError("亲密度不足50，无法修改画像")
             return
 
-        # 在 key_people 中查找
-        key_people = character_settings.get("relationships", {}).get("key_people", [])
-        for person in key_people:
-            if isinstance(person, dict) and person.get("name") == name:
-                return  # key_people 中的人物没有亲密度限制
-
-        # 在 family_members 中查找
-        family_members = character_settings.get("family", {}).get("family_members", [])
-        for member in family_members:
-            if isinstance(member, dict) and member.get("name") == name:
-                return  # family_members 中的人物没有亲密度限制
+        if name in self._protected_character_names(character_settings):
+            return
 
         raise EntityNotFoundError(f"人物 {name} 不存在")
 
@@ -673,6 +696,9 @@ class CollectionService:
         name: str,
         feedback: str,
         image_id: Optional[int] = None,
+        *,
+        player_state: Optional[PlayerState] = None,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> Optional[int]:
         """重新生成人物图片。
 
@@ -684,6 +710,8 @@ class CollectionService:
                 self.db.query(ImageModel)
                 .filter(
                     ImageModel.image_id == image_id,
+                    ImageModel.entity_name == name,
+                    ImageModel.is_active.is_(True),
                     ImageModel.game_id == game_id,
                     ImageModel.image_type == "character",
                 )
@@ -700,19 +728,32 @@ class CollectionService:
                     ImageModel.entity_name == name,
                     ImageModel.is_active.is_(True),
                 )
-                .order_by(ImageModel.created_at.desc())
+                .order_by(ImageModel.created_at.desc(), ImageModel.image_id.desc())
                 .first()
             )
 
         if not current_image:
             raise EntityNotFoundError(f"人物 {name} 暂无图片，请先生成图片")
 
+        # Legacy collection portraits do not store characterSettings. The old
+        # fallback would redraw every such NPC as a modern-day stranger.
+        info = self.get_character_info_for_image(name, player_state) if player_state else None
+        metadata = current_image.metadata_json
+        use_stored_profile = (
+            info and info.is_player and isinstance(metadata, dict) and metadata.get("characterSettings")
+        )
+        settings = (player_state.character_settings or {}) if player_state else {}
+        has_era = settings.get("story_origin") or settings.get("era")
         image_models = self.image_service.regenerate_image(
             image_id=int(current_image.image_id),
             feedback=feedback,
+            new_description=info.description if info and not use_stored_profile else None,
+            era_override=info.era if info and has_era else None,
+            expected_origin=expected_origin,
+            defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None  # type: ignore[return-value]
+        return int(image_models[0].image_id) if image_models else None
 
     def regenerate_item_image(
         self,
@@ -720,6 +761,8 @@ class CollectionService:
         item_name: str,
         feedback: str,
         player_state: PlayerState,
+        *,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> int:
         """重新生成物品图片。
 
@@ -738,12 +781,18 @@ class CollectionService:
                 ImageModel.entity_name == item_name,
                 ImageModel.is_active.is_(True),
             )
-            .order_by(ImageModel.created_at.desc())
+            .order_by(ImageModel.created_at.desc(), ImageModel.image_id.desc())
             .first()
         )
 
         if not current_image:
             raise EntityNotFoundError(f"物品 {item_name} 暂无图片，请先生成图片")
+
+        if expected_origin and (
+            StoredImage.capture(current_image) != expected_origin.image
+            or not expected_origin.matches_game(self.db)
+        ):
+            raise ImageWriteConflict()
 
         # 获取参考图片数据
         reference_url = self._get_image_reference_url(current_image)
@@ -752,17 +801,13 @@ class CollectionService:
 
         description = item_data.get("description", "") or f"一个叫{item_name}的物品"
 
-        from src.ai.image_client import ImageClient
-
-        image_client = ImageClient()
-
         edit_prompt = f"""基于参考图片，重新绘制物品：
 {description}
 用户修改意见：{feedback}
 保持物品的基本特征，根据修改意见调整外观。"""
 
         try:
-            results = image_client.edit_image(
+            results = self.image_service.image_client.edit_image(
                 reference_image=reference_url,
                 prompt=edit_prompt,
                 size="1024*1024",
@@ -784,21 +829,13 @@ class CollectionService:
             entity_name=item_name,
         )
 
-        # 停用旧图片（先取出旧行，提交后再删除文件）
-        old_images = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                ImageModel.image_type == "item",
-                ImageModel.entity_name == item_name,
-            )
-            .all()
-        )
-        self.db.query(ImageModel).filter(
-            ImageModel.game_id == game_id,
-            ImageModel.image_type == "item",
-            ImageModel.entity_name == item_name,
-        ).update({"is_active": False})
+        old_images = []
+        if not self.defer_activation:
+            old_images = self.db.query(ImageModel).filter_by(
+                game_id=game_id, image_type="item", entity_name=item_name, is_active=True
+            ).all()
+            for image in old_images:
+                image.is_active = False
 
         # 创建新图片记录
         new_image = ImageModel(
@@ -809,11 +846,14 @@ class CollectionService:
             prompt_text=prompt,
             storage_path=storage_path,
             storage_type=storage_type,
-            is_active=True,
+            is_active=not self.defer_activation,
         )
         self.db.add(new_image)
+        self.db.flush()
+        asset = StoredImage.capture(new_image)
         self.db.commit()
-        self.db.refresh(new_image)
+        if asset.reload(self.db) is None:
+            raise ImageGenerationError("图片已变更，请刷新后重试")
 
         # P3-存储修复：停用的旧物品图片不再被引用，删除其磁盘/OSS 文件；
         # 单文件删除失败只记日志，不影响重生成结果。
@@ -855,6 +895,8 @@ class CollectionService:
         items: List[Dict[str, Any]],
         landmarks: List[Dict[str, Any]],
         characters: Optional[List[Dict[str, Any]]] = None,
+        *,
+        automatic: bool = False,
     ) -> Dict[str, List[str]]:
         """批量添加实体到收集系统。
 
@@ -868,6 +910,7 @@ class CollectionService:
         result = materialize_recognized_entities(
             player_state,
             {"items": items, "characters": characters or [], "landmarks": landmarks},
+            allow_restore=not automatic,
         )
         for entity_type, names in (
             ("item", result["added_items"]),
@@ -878,11 +921,11 @@ class CollectionService:
                 logger.info("Added %s from recognition: %s", entity_type, name)
         return result
 
+    @staticmethod
     def create_item(
-        self,
         player_state: PlayerState,
         item_name: str,
-        ai_client=None,
+        ai_client: Any = None,
         language: str = "zh",
         generate_description: bool = False,
     ) -> Dict[str, Any]:
@@ -958,7 +1001,10 @@ class CollectionService:
         if clean_name == player_name:
             raise ValueError("不能创建与主角同名的人物")
         visible_names = set(player_state.characters)
-        visible_names.update(player_state.relationships)
+        # A later story choice may restore a score without re-adding the
+        # deleted NPC. The reader can deliberately collect them again.
+        if clean_name not in player_state.collection_exclusions.get("characters", []):
+            visible_names.update(player_state.relationships)
         visible_names.update(
             str(person.get("name", "")).strip()
             for person in self._extract_key_people(
@@ -975,7 +1021,7 @@ class CollectionService:
         if clean_name in visible_names:
             raise ValueError(f"人物 '{clean_name}' 已存在")
 
-        character = CharacterState(name=clean_name)
+        character = CharacterState(name=clean_name, affinity=player_state.relationships.get(clean_name, 50))
         player_state.add_character(character)
         return {
             "name": character.name,
@@ -1020,31 +1066,22 @@ class CollectionService:
         P3-存储修复：此前只删 DB 记录，文件永久泄漏；
         单文件删除失败只记日志，不影响删除主流程。
         """
-        rows = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                ImageModel.image_type == image_type,
-                ImageModel.entity_name == entity_name,
-            )
-            .all()
+        if not lock_image_game(self.db, game_id):
+            return
+        self.db.query(CollectionImageJob).filter_by(
+            game_id=game_id, entity_type=image_type, name=entity_name,
+        ).filter(CollectionImageJob.active_key.isnot(None)).update(
+            {"active_key": None, "status": "cancelled"}, synchronize_session=False
         )
-        self.db.query(ImageModel).filter(
+        rows = self.db.query(ImageModel).filter(
             ImageModel.game_id == game_id,
-            ImageModel.image_type == image_type,
+            ImageModel.image_type.in_(collection_image_types(image_type)),
             ImageModel.entity_name == entity_name,
-        ).delete()
+        )
+        assets = [StoredImage.capture(image) for image in rows.all()]
+        rows.delete(synchronize_session="fetch")
         self.db.commit()
-        for img in rows:
-            try:
-                self.storage_service.delete_image(
-                    str(img.storage_path), str(img.storage_type or "local")
-                )
-                logger.info(f"Deleted entity image file: {img.storage_path}")
-            except Exception as exc:
-                logger.warning(
-                    f"Failed to delete entity image file {img.storage_path}: {exc}"
-                )
+        self.image_service.delete_image_files(assets)
 
     def delete_item(
         self,
@@ -1053,9 +1090,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         delete_images: bool = True,
+        decode_name: bool = True,
     ) -> bool:
         """删除物品。"""
-        item_name = unquote(item_name)
+        if decode_name:
+            item_name = unquote(item_name)
         if item_name not in player_state.items:
             raise EntityNotFoundError(f"物品 '{item_name}' 不存在")
 
@@ -1074,9 +1113,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         delete_images: bool = True,
+        decode_name: bool = True,
     ) -> bool:
         """删除人物。"""
-        character_name = unquote(character_name)
+        if decode_name:
+            character_name = unquote(character_name)
 
         # 检查是否是主角
         character_settings = player_state.character_settings or {}
@@ -1104,9 +1145,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         delete_images: bool = True,
+        decode_name: bool = True,
     ) -> bool:
         """删除标志物。"""
-        landmark_name = unquote(landmark_name)
+        if decode_name:
+            landmark_name = unquote(landmark_name)
         if landmark_name not in player_state.landmarks:
             raise EntityNotFoundError(f"地点 '{landmark_name}' 不存在")
 

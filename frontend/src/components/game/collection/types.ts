@@ -49,6 +49,7 @@ export interface CharacterListProps {
   onCharacterClick: (character: CharacterCollectionItem) => void;
   onOpenDeleteConfirm?: (type: "character", name: string) => void;
   deletingEntity?: EntityToDelete | null;
+  pendingImages?: ReadonlySet<string>;
 }
 
 // 物品列表 Props
@@ -58,6 +59,7 @@ export interface ItemListProps {
   onItemClick: (item: ItemCollectionItem) => void;
   onOpenDeleteConfirm?: (type: "item", name: string) => void;
   deletingEntity?: EntityToDelete | null;
+  pendingImages?: ReadonlySet<string>;
 }
 
 // 地标列表 Props
@@ -67,6 +69,7 @@ export interface LandmarkListProps {
   onLandmarkClick: (landmark: LandmarkCollectionItem) => void;
   onOpenDeleteConfirm?: (type: "landmark", name: string) => void;
   deletingEntity?: EntityToDelete | null;
+  pendingImages?: ReadonlySet<string>;
 }
 
 // 人物详情 Props
@@ -86,6 +89,7 @@ export interface CharacterDetailProps {
   regenerateFeedback: string;
   onRegenerateFeedbackChange: (value: string) => void;
   isDeleting: boolean;
+  error?: string | null;
 }
 
 // 物品详情 Props
@@ -107,6 +111,7 @@ export interface ItemDetailProps {
   regenerateFeedback: string;
   onRegenerateFeedbackChange: (value: string) => void;
   isDeleting: boolean;
+  error?: string | null;
 }
 
 // 地标详情 Props
@@ -120,6 +125,7 @@ export interface LandmarkDetailProps {
   generatingImageFor: string | null;
   generatingDescriptionFor: string | null;
   isDeleting: boolean;
+  error?: string | null;
 }
 
 // 识别对话框 Props
@@ -129,6 +135,7 @@ export interface RecognizeDialogProps {
   onCloseAutoFocus?: (event: Event) => void;
   onSubmit: () => Promise<void>;
   isRecognizing: boolean;
+  error?: string | null;
   isLoading: boolean;
   recognizedEntities: {
     items?: RecognizedEntity[];

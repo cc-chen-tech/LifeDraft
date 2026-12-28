@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, aliased
 
 from src.database.game_repository import saved_story_settings
 from src.database.models import Game, GameState, SessionLocal
+from src.observability.diagnostics import exception_metadata
 
 if TYPE_CHECKING:
     from src.game.state import PlayerState
@@ -113,7 +114,10 @@ class SavePointRepository:
             db.rollback()
             raise
         except Exception as e:
-            logger.error(f"create_save_point: Failed to create save point, error={e}")
+            logger.error(
+                "Failed to create save point game_id=%s error_type=%s",
+                game_id, type(e).__name__, extra=exception_metadata(e),
+            )
             db.rollback()
             return None
         finally:

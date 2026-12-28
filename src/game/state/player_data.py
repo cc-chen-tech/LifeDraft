@@ -158,6 +158,9 @@ class PlayerDataMixin:
     # 重要地点/场景状态系统: {landmark_name: LandmarkState.model_dump()}
     landmarks: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
 
+    # User removals must survive automatic collection from later chapters.
+    collection_exclusions: Dict[str, list[str]] = Field(default_factory=dict)
+
     # Time tracking
     age: int = Field(default=settings.STARTING_AGE, ge=0)  # No upper age limit
     week: int = Field(default=0, ge=0)
@@ -408,6 +411,8 @@ class PlayerDataMixin:
         data["world_model_data"] = sanitize_world_model_financial_authority(
             data.get("world_model_data")
         )
+        if not data.get("collection_exclusions"):
+            data.pop("collection_exclusions", None)
         if not data.get("save_branch"):
             data.pop("save_branch", None)
         ledger = data.get("continuity_ledger")
@@ -435,6 +440,7 @@ class PlayerDataMixin:
         ]
         for key in (
             "save_branch",
+            "collection_exclusions",
             "scene_versions",
             "story_history",
             "four_week_summaries",

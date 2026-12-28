@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import {
   StoryListeningExperience,
 } from "@/components/game/StoryListeningExperience";
+import { createStoryAudioSession } from "@/components/game/StoryAudioBuffer";
 import { api } from "@/lib/api";
 import { reportDiagnostic } from "@/lib/remote-log";
 jest.mock("@/lib/remote-log", () => ({ reportDiagnostic: jest.fn() }));
@@ -253,7 +254,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "恢复自动匹配" }));
     await waitFor(() => expect(voiceApi.updateCast).toHaveBeenLastCalledWith(42, { revision: 2, actor_id: "father", voice_id: null }));
     await waitFor(() => expect(voiceApi.getProgress).toHaveBeenLastCalledWith(
-      expect.objectContaining({ text_hash: "chapter-text-hash-cast-3" })));
+      expect.objectContaining({ text_hash: "chapter-text-hash-cast-3" }), expect.any(AbortSignal)));
   });
 
   it("keeps the current mode and explains a failed settings update", async () => {
@@ -297,6 +298,77 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(within(choices).getByRole("button", { name: /留在原地/ }));
     expect(onSelectChoice).toHaveBeenCalledWith(1);
     expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ completed: true }));
+  });
+
+  it.each(["resolve", "reject"])("ignores a previous chapter's late play %s on the reused player", async outcome => {
+    const audioSession = createStoryAudioSession(context.game_id);
+    audioSession.prepare();
+    play.mockClear();
+    const previous = deferred<void>();
+    play.mockReturnValueOnce(previous.promise);
+    const props = { audioSession, context: { ...context, source_type: "history_round" as const, stage: "history" } };
+    const view = renderExperience(jest.fn(), props);
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    view.rerender(<StoryListeningExperience {...props}
+      context={{ ...props.context, day_index: 9 }} storyText="另一章故事。" options={[]} onSelectChoice={jest.fn()} />);
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
+    expect(document.querySelector("audio")).toBe(audio);
+    fireEvent.playing(audio);
+    pause.mockClear();
+    await act(async () => {
+      if (outcome === "reject") previous.reject(new DOMException("Old request", "NotAllowedError"));
+      else previous.resolve();
+    });
+    expect(pause).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "暂停朗读" })).toBeVisible();
+    view.unmount();
+    expect(audio.hasAttribute("src")).toBe(false);
+  });
+
+  it("shows only the latest autoplay save failure after quick switches", async () => {
+    const first = deferred<Awaited<ReturnType<typeof api.voice_reading.updateSettings>>>();
+    voiceApi.updateSettings.mockReturnValueOnce(first.promise);
+    renderExperience(jest.fn(), { audioSession: createStoryAudioSession(context.game_id) });
+    await waitFor(() => expect(play).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    const toggle = screen.getByRole("checkbox", { name: "下一章自动播放" });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await act(async () => first.reject(new Error("first save failed")));
+    expect(voiceApi.updateSettings.mock.calls.map(([setting]) => setting.auto_read_enabled)).toEqual([false, true, false]);
+    expect(toggle).not.toBeChecked();
+    expect(screen.queryByText(/自动播放设置未能保存/)).toBeNull();
+
+    voiceApi.updateSettings.mockRejectedValueOnce(new Error("latest save failed"));
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/自动播放设置未能保存/)).toBeVisible();
+  });
+
+  it("does not autoplay a new history chapter from a stale settings read after switching off", async () => {
+    const audioSession = createStoryAudioSession(context.game_id);
+    const write = deferred<Awaited<ReturnType<typeof api.voice_reading.updateSettings>>>();
+    voiceApi.updateSettings.mockReturnValueOnce(write.promise);
+    const { rerender } = renderExperience(jest.fn(), { audioSession });
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "下一章自动播放" }));
+    await waitFor(() => expect(voiceApi.updateSettings).toHaveBeenCalledWith({ auto_read_enabled: false }));
+    const stale = deferred<Awaited<ReturnType<typeof api.voice_reading.getSettings>>>();
+    const settings = await voiceApi.getSettings();
+    voiceApi.getSettings.mockReturnValueOnce(stale.promise);
+    rerender(<StoryListeningExperience audioSession={audioSession}
+      context={{ ...context, source_type: "history_round", stage: "history", day_index: 3 }}
+      storyText="历史故事。" options={[]} onSelectChoice={jest.fn()} />);
+    await act(async () => {
+      write.resolve({ ...settings, auto_read_enabled: false });
+      await write.promise;
+      stale.resolve(settings);
+    });
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(2));
+    expect(voiceApi.requestReading).toHaveBeenLastCalledWith(expect.objectContaining({ auto_play: false }), expect.any(AbortSignal));
+    expect(play).toHaveBeenCalledTimes(1);
   });
 
   it("notifies the history reader once when an automatically-read chapter finishes", async () => {
@@ -2204,6 +2276,17 @@ describe("StoryListeningExperience", () => {
     expect(audio.currentTime).toBe(4.5);
   });
 
+  it("keeps the resume target if canplay precedes a dropped seek while autoplay is blocked", async () => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    fireEvent.canPlay(audio);
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    fireEvent.seeked(audio);
+    expect(audio.currentTime).toBe(4.5);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("4500");
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
   it("does not loop or replace saved progress if the second metadata seek also fails", async () => {
     const audio = await restoreWhileAutoplayIsBlocked();
     audio.currentTime = 0;
@@ -2237,6 +2320,20 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(
       expect.objectContaining({ paragraph_index: 0, position_ms: 0 }),
     ));
+  });
+
+  it("repairs a zero timeupdate even when WebKit first reports the requested seeked time", async () => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    audio.currentTime = 0;
+    fireEvent.seeking(audio);
+    audio.currentTime = 4.5;
+    fireEvent.timeUpdate(audio);
+    fireEvent.seeked(audio);
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    expect(audio.currentTime).toBe(4.5);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("4500");
+    expect(play).toHaveBeenCalledTimes(1);
   });
 
   it("lets the media clock move after a confirmed seek", async () => {
@@ -2361,6 +2458,8 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(document.querySelector("audio")).not.toBeNull());
     fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "下一章自动播放" }));
+    expect(play.mock.instances.every(player => !player.hasAttribute("src"))).toBe(true);
+    play.mockClear();
     const chapter = (day_index: number) => (
       <StoryListeningExperience context={{ ...context, day_index }} storyText={context.text}
         options={[]} onSelectChoice={jest.fn()} />
@@ -2392,7 +2491,7 @@ describe("StoryListeningExperience", () => {
     voiceApi.updateSettings.mockRejectedValueOnce(new Error("offline"));
     await act(async () => first.resolve({ ...await voiceApi.getSettings(), auto_read_enabled: false }));
     expect(voiceApi.updateSettings).toHaveBeenLastCalledWith({ auto_read_enabled: true });
-    expect(await screen.findByRole("alert")).toHaveTextContent("自动播放设置未保存");
+    expect(await screen.findByRole("alert")).toHaveTextContent("自动播放设置未能保存");
     view.rerender(<StoryListeningExperience context={{ ...context, game_id: 100 }}
       storyText={context.text} options={[]} onSelectChoice={jest.fn()} />);
     await screen.findByText("已就绪");
@@ -2409,12 +2508,12 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: "下一章自动播放" }));
     fireEvent.click(screen.getByRole("button", { name: "关闭朗读设置" }));
     await act(async () => saving.reject(new Error("offline")));
-    expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未保存");
+    expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未能保存");
     play.mockClear();
     view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
       storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
     await screen.findByText("已就绪");
-    expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未保存");
+    expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未能保存");
     expect(play).not.toHaveBeenCalled();
   });
 

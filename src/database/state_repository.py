@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from src.database.game_repository import saved_story_settings
 from src.database.models import (
+    CollectionImageJob,
     DailyWorldProjection,
     Game,
     GameState,
@@ -209,6 +210,10 @@ class StateRepository:
             payload = player_state.to_dict()
             if restore is not None:
                 payload["save_branch"] = uuid4().hex
+                self._cancel_collection_images(
+                    db, game_id, restore.user_id, "save_branch_superseded",
+                    "已恢复存档，旧分支的收集图片任务已取消。",
+                )
             self._protect_reused_scene_slot(db, game_id, payload)
             state = GameState(
                 game_id=game_id,
@@ -662,7 +667,30 @@ class StateRepository:
             },
             synchronize_session=False,
         )
+        StateRepository._cancel_collection_images(
+            db, game_id, user_id, "story_origin_superseded",
+            "故事起点已更新，已取消旧的收集图片任务。",
+        )
         db.commit()
+
+    @staticmethod
+    def _cancel_collection_images(
+        db: Session, game_id: int, user_id: int, code: str, message: str
+    ) -> None:
+        # Release old work in the same transaction as the new story head.
+        db.query(CollectionImageJob).filter(
+            CollectionImageJob.game_id == game_id,
+            CollectionImageJob.user_id == user_id,
+            CollectionImageJob.active_key.isnot(None),
+        ).update(
+            {
+                "active_key": None,
+                "status": "cancelled",
+                "error_code": code,
+                "error_message": message,
+            },
+            synchronize_session=False,
+        )
 
     def save_story_origin_progress(
         self,
@@ -685,7 +713,9 @@ class StateRepository:
             db.rollback()
             raise
         except Exception as exc:
-            logger.error("Failed to save story origin for game_id=%s: %s", game_id, exc)
+            logger.error(
+                "Failed to save story origin game_id=%s error_type=%s", game_id, type(exc).__name__
+            )
             db.rollback()
             return False
         finally:

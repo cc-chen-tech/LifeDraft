@@ -1,6 +1,7 @@
 "use client";
 
-import { memo, useState, useCallback } from "react";
+import { memo } from "react";
+import { CollectionImage } from "./CollectionImage";
 import { Package, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { CATEGORY_LABELS } from "./types";
@@ -15,12 +16,8 @@ export const ItemList = memo(function ItemList({
   onItemClick,
   onOpenDeleteConfirm,
   deletingEntity,
+  pendingImages,
 }: ItemListProps) {
-  const [imageErrors, setImageErrors] = useState<Set<string>>(new Set());
-
-  const handleImageError = useCallback((name: string) => {
-    setImageErrors((prev) => new Set(prev).add(name));
-  }, []);
   if (isLoading) {
     return (
       <div
@@ -55,12 +52,12 @@ export const ItemList = memo(function ItemList({
             className="grid min-h-11 w-full min-w-0 flex-1 grid-cols-[3.5rem_minmax(0,1fr)] items-center gap-3 rounded-none py-3 text-left transition-colors hover:bg-[var(--surface-subtle)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--text-primary)]"
           >
             <div className="flex h-14 w-14 items-center justify-center overflow-hidden bg-[var(--surface-subtle)]">
-              {item.image_url && !imageErrors.has(item.name) ? (
-                <img
+              {item.image_url ? (
+                <CollectionImage
+                  key={item.image_url}
                   src={item.image_url}
-                  alt={item.name}
-                  loading="lazy"
-                  onError={() => handleImageError(item.name)}
+                  name={item.name}
+                  fallback={<Package className="h-6 w-6 text-[var(--text-muted)]" />}
                   className="h-full w-full object-cover"
                 />
               ) : (
@@ -83,10 +80,10 @@ export const ItemList = memo(function ItemList({
                 <span className="truncate">
                   {CATEGORY_LABELS[item.category] || item.category}
                 </span>
-                {!item.image_generated && (
+                {(!item.image_generated || pendingImages?.has(item.name)) && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="shrink-0">待生成</span>
+                    <span className="shrink-0">{pendingImages?.has(item.name) ? "生成中" : "待生成"}</span>
                   </>
                 )}
               </div>

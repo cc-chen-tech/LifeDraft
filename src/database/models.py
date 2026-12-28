@@ -147,6 +147,7 @@ class Game(Base):
     ending = relationship(
         "Ending", back_populates="game", cascade="all, delete-orphan", uselist=False
     )
+    collection_image_jobs = relationship("CollectionImageJob", cascade="all, delete-orphan")
     images = relationship("Image", back_populates="game", cascade="all, delete-orphan")
     scene_images = relationship(
         "SceneImage", back_populates="game", cascade="all, delete-orphan"
@@ -352,10 +353,10 @@ class Image(Base):
 
     # 版本控制（支持重新生成）
     version = Column(Integer, default=1)
-    is_active = Column(Boolean, default=True)  # 是否为当前版本
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=True)  # 是否为当前版本
 
     # 主图/变体关系
-    is_primary = Column(Boolean, default=False)  # 是否为主图（第一张）
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=False, nullable=True)  # 是否为主图（第一张）
     primary_image_id = Column(
         Integer, ForeignKey("images.image_id"), nullable=True
     )  # 关联的主图ID
@@ -370,6 +371,27 @@ class Image(Base):
         Index("ix_images_game_type_entity", "game_id", "image_type", "entity_name"),
         Index("idx_image_lookup", "game_id", "image_type", "entity_name", "is_active"),
     )
+
+
+class CollectionImageJob(Base):
+    """One collection image operation. Provider input stays out of the receipt."""
+
+    __tablename__ = "collection_image_jobs"
+
+    job_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    game_id: Mapped[int] = mapped_column(ForeignKey("games.game_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(Integer)
+    entity_type: Mapped[str] = mapped_column(String(20))
+    name: Mapped[str] = mapped_column(Text)
+    redraw: Mapped[bool] = mapped_column(Boolean)
+    request_digest: Mapped[str] = mapped_column(String(64))
+    active_key: Mapped[Optional[str]] = mapped_column(Text, unique=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    image_id: Mapped[Optional[int]] = mapped_column(Integer)
+    error_code: Mapped[Optional[str]] = mapped_column(String(80))
+    error_message: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class PortraitImageGenerationJob(Base):

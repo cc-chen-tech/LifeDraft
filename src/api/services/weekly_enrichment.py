@@ -36,6 +36,8 @@ def _merge_results(before: PlayerState, worker: PlayerState, target: PlayerState
         old = getattr(before, field)
         current = getattr(target, field)
         for key, value in getattr(worker, field).items():
+            if key in target.collection_exclusions.get(field, []):
+                continue
             if old.get(key) != value and current.get(key) == old.get(key):
                 current[key] = value
                 changed = True

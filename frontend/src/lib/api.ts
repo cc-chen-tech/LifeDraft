@@ -21,6 +21,8 @@ import type {
   VoiceUploadConsentRequest,
   VoicePreviewResponse,
   GameStateResponse,
+  CollectionImageStatus,
+  CollectionResponse,
   OwnedPublicStory,
   PublicStory,
   PublicStoryList,
@@ -180,6 +182,10 @@ async function fetchWithRetry(
   // A lost response can follow a committed save. Replaying these POSTs
   // would create another game or preset, whereas their list GETs are safe.
   const creatingSave = fetchOptions.method === 'POST' && (url === '/games' || url === '/presets');
+  // Both DELETE and paid collection operations can finish after the client disconnects.
+  // Reconcile by reading the receipt or list, never by replaying a write.
+  const singleAttempt = creatingSave || (url.startsWith('/collection/') &&
+    !!fetchOptions.method && fetchOptions.method !== 'GET');
   let lastError: Error | null = null;
   
   for (let i = 0; i < retries; i++) {
@@ -209,7 +215,7 @@ async function fetchWithRetry(
         credentials: 'include',
       });
       
-      if (response.ok || creatingSave || !shouldRetryApiResponse(response.status, url, i)) {
+      if (response.ok || singleAttempt || !shouldRetryApiResponse(response.status, url, i)) {
         // Keep the timeout and caller signal linked until fetchJson finishes
         // consuming the body. Aborting only the header fetch is insufficient.
         return { response, cleanup };
@@ -231,7 +237,7 @@ async function fetchWithRetry(
       console.warn(`[API] Request failed, attempt ${i + 1}/${retries}:`, error);
       
       // On last retry, or for endpoints that need immediate fallback, throw immediately.
-      if (creatingSave || !shouldRetryApiError(url, i, retries)) {
+      if (singleAttempt || !shouldRetryApiError(url, i, retries)) {
         throw lastError;
       }
     }
@@ -348,6 +354,22 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
   }
 }
 
+// Only idempotent reads needed to start a chapter share this policy. Keep
+// synthesis, preferences writes, and job polling on their own retry paths.
+async function fetchVoicePlaybackInput<T>(url: string, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetchJson<T>(url, { signal, timeout: 10_000 });
+    } catch (error) {
+      const failure = error as { status?: number; retryAfterMs?: number } | null;
+      const transient = failure?.status === 502 || failure?.status === 503 || failure?.status === 504 ||
+        error instanceof TypeError || (error instanceof Error && error.name === 'AbortError');
+      if (signal?.aborted || !transient || attempt >= 2) throw error;
+      await sleepWithSignal(Math.max(1000 * 2 ** attempt, failure?.retryAfterMs ?? 0), signal);
+    }
+  }
+}
+
 interface SceneReadOptions {
   signal?: AbortSignal;
   retry?: boolean;
@@ -446,6 +468,19 @@ async function generateSummary(
   const text = result?.summary_text || (result as { summary?: string })?.summary;
   if (typeof text !== 'string' || !text.trim()) throw new Error('life_summary_incomplete');
   return { ...result, summary_text: text };
+}
+
+function requestCollectionImage(
+  url: string,
+  operationId = createSSEOperationId(),
+  edits?: { feedback?: string; image_id?: number },
+) {
+  return fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(url, {
+    method: 'POST',
+    headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+    timeout: 12_000,
+    body: edits ? JSON.stringify(edits) : undefined,
+  });
 }
 
 export const api = {
@@ -737,10 +772,10 @@ export const api = {
 
   // Story voice reading
   voice_reading: {
-    getSettings: () =>
-      fetchJson<VoiceReadingSettingsResponse>('/voice-reading/settings'),
-    getCast: (gameId: number) =>
-      fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`),
+    getSettings: (signal?: AbortSignal) =>
+      fetchVoicePlaybackInput<VoiceReadingSettingsResponse>('/voice-reading/settings', signal),
+    getCast: (gameId: number, signal?: AbortSignal) =>
+      fetchVoicePlaybackInput<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`, signal),
     updateCast: (gameId: number, data: components["schemas"]["StoryCastUpdate"]) =>
       fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`, {
         method: 'PATCH',
@@ -769,7 +804,7 @@ export const api = {
       }),
     getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'> & {
       legacy_text_hash?: string;
-    }) => {
+    }, signal?: AbortSignal) => {
       const query = new URLSearchParams({
         game_id: String(identity.game_id),
         day_index: String(identity.day_index),
@@ -778,7 +813,7 @@ export const api = {
         speed: String(identity.speed),
       });
       if (identity.legacy_text_hash) query.set('legacy_text_hash', identity.legacy_text_hash);
-      return fetchJson<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`);
+      return fetchVoicePlaybackInput<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`, signal);
     },
     updateProgress: (data: VoiceReadingProgress) =>
       fetchJson<VoiceReadingProgress>('/voice-reading/progress', {
@@ -978,48 +1013,7 @@ export const api = {
   // Collection
   collection: {
     get: (gameId: number) =>
-      fetchJson<{
-        characters: Array<{
-          name: string;
-          role: string;
-          description: string;
-          affinity: number;
-          age: number | null;
-          gender: string | null;
-          occupation: string | null;
-          personality_traits: string[];
-          image_url: string | null;
-          image_generated: boolean;
-          description_generated: boolean;
-        }>;
-        items: Array<{
-          name: string;
-          description: string;
-          importance: "critical" | "important" | "normal";
-          category: "weapon" | "tool" | "keepsake" | "treasure" | "document" | "other";
-          acquired_week: number;
-          acquired_context: string;
-          is_key_item: boolean;
-          image_url: string | null;
-          image_generated: boolean;
-          description_generated: boolean;
-          metadata: Record<string, unknown>; // Intentionally flexible for item metadata
-        }>;
-        landmarks: Array<{
-          name: string;
-          description: string;
-          category: "building" | "nature" | "room" | "area" | "other";
-          importance: "critical" | "important" | "normal";
-          first_appear_week: number;
-          appear_count: number;
-          last_appear_week: number;
-          context: string;
-          is_key_location: boolean;
-          image_url: string | null;
-          image_generated: boolean;
-          metadata: Record<string, unknown>; // Intentionally flexible for item metadata
-        }>;
-      }>(`/collection/${gameId}/details`),
+      fetchJson<CollectionResponse>(`/collection/${gameId}/details`, { timeout: 12000, cache: 'no-store' }),
     getStatus: (gameId: number) =>
       fetchJson<{
         characters: Array<{
@@ -1057,45 +1051,37 @@ export const api = {
           description: string;
         }>;
       }>(`/collection/characters/${characterId}`),
+    getImageJob: (gameId: number, jobId: string) =>
+      fetchJson<CollectionImageStatus>(`/collection/${gameId}/image-jobs/${encodeURIComponent(jobId)}`, {
+        timeout: 12000, cache: 'no-store',
+      }),
     // Character image generation
-    generateCharacterImage: (gameId: number, name: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, {
-        method: 'POST',
-      }),
-    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, {
-        method: 'POST',
-        body: JSON.stringify({ feedback, image_id: imageId }),
-      }),
+    generateCharacterImage: (gameId: number, name: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, operationId),
+    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, { feedback, image_id: imageId }),
     // Character description generation
     generateCharacterDescription: (gameId: number, name: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-description`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
       }),
     // Item image generation
-    generateItemImage: (gameId: number, itemName: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, {
-        method: 'POST',
-      }),
-    regenerateItemImage: (gameId: number, itemName: string, feedback?: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, {
-        method: 'POST',
-        body: JSON.stringify({ feedback }),
-      }),
+    generateItemImage: (gameId: number, itemName: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, operationId),
+    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, { feedback }),
     // Item description generation
     generateItemDescription: (gameId: number, itemName: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-description`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
       }),
     // Landmark image generation
-    generateLandmarkImage: (gameId: number, landmarkName: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, {
-        method: 'POST',
-      }),
+    generateLandmarkImage: (gameId: number, landmarkName: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, operationId),
     // Landmark description generation
     generateLandmarkDescription: (gameId: number, landmarkName: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-description`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
       }),
     // Entity recognition
     recognizeEntities: (gameId: number, data: { entity_types?: string[]; min_appearances?: number }) =>
@@ -1131,6 +1117,7 @@ export const api = {
       }),
     // Add recognized entities
     addEntities: (gameId: number, data: {
+      automatic?: boolean;
       items?: Array<{ name: string; description: string; category: string; importance: string }>;
       characters?: Array<{ name: string; description: string; category: string; importance: string }>;
       landmarks?: Array<{ name: string; description: string; category: string; importance: string }>;
@@ -1141,7 +1128,7 @@ export const api = {
         added_characters: string[];
         added_landmarks: string[];
       }>(`/collection/${gameId}/add-entities`, {
-        method: 'POST',
+        method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Create character manually
@@ -1156,7 +1143,7 @@ export const api = {
           image_generated: boolean;
         };
       }>(`/collection/${gameId}/characters/create`, {
-        method: 'POST',
+        method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Create item manually
@@ -1177,7 +1164,7 @@ export const api = {
           metadata?: Record<string, unknown>; // Intentionally flexible for item metadata
         };
       }>(`/collection/${gameId}/items/create`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
         body: JSON.stringify(data),
       }),
     // Create landmark manually
@@ -1197,21 +1184,21 @@ export const api = {
           image_generated: boolean;
         };
       }>(`/collection/${gameId}/landmarks/create`, {
-        method: 'POST',
+        method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Delete entities
     deleteItem: (gameId: number, itemName: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}`, {
-        method: 'DELETE',
+        method: 'DELETE', timeout: 12000,
       }),
     deleteCharacter: (gameId: number, characterName: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(characterName)}`, {
-        method: 'DELETE',
+        method: 'DELETE', timeout: 12000,
       }),
     deleteLandmark: (gameId: number, landmarkName: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}`, {
-        method: 'DELETE',
+        method: 'DELETE', timeout: 12000,
       }),
   },
 };

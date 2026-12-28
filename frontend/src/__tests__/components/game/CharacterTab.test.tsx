@@ -30,6 +30,7 @@ function setupDefaultState() {
     selectedCharacter: null,
     selectedItem: null,
     selectedLandmark: null,
+    imageTasks: [],
     generatingImageFor: null,
     generatingDescriptionFor: null,
     regeneratingImageFor: null,
@@ -165,13 +166,13 @@ describe('CharacterTab', () => {
 
   describe('Loading States', () => {
     it('shows loading indicator while generating image', () => {
-      useCollectionStore.setState({ selectedCharacter: mockCharacters[1], generatingImageFor: '王芳' });
+      useCollectionStore.setState({ selectedCharacter: mockCharacters[1], imageTasks: [{ type: 'character', name: '王芳', redraw: false }] });
       render(<CollectionPanel gameId={1} />);
       expect(screen.getByText('生成中...')).toBeInTheDocument();
     });
 
     it('disables button while generating', () => {
-      useCollectionStore.setState({ selectedCharacter: mockCharacters[1], generatingImageFor: '王芳' });
+      useCollectionStore.setState({ selectedCharacter: mockCharacters[1], imageTasks: [{ type: 'character', name: '王芳', redraw: false }] });
       render(<CollectionPanel gameId={1} />);
       const button = screen.getByText('生成中...').closest('button');
       expect(button).toBeDisabled();

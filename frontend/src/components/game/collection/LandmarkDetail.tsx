@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { CollectionImage } from "./CollectionImage";
+import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -33,10 +34,8 @@ export function LandmarkDetail({
   generatingImageFor,
   generatingDescriptionFor,
   isDeleting,
+  error,
 }: LandmarkDetailProps) {
-  const [imageError, setImageError] = useState(false);
-  const handleImageError = useCallback(() => setImageError(true), []);
-
   if (!landmark) return null;
 
   return (
@@ -46,9 +45,9 @@ export function LandmarkDetail({
         overlayClassName="z-[80]"
         onCloseAutoFocus={onCloseAutoFocus}
       >
-        <DialogHeader className="px-6 pt-6 pb-2 flex-shrink-0">
-          <div className="flex items-start justify-between">
-            <div>
+        <DialogHeader className="pl-6 pr-14 pt-5 pb-2 flex-shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 [overflow-wrap:anywhere]">
               <DialogTitle className="flex items-center gap-2">
                 <MapPin className="w-5 h-5" />
                 {landmark.name}
@@ -65,7 +64,8 @@ export function LandmarkDetail({
             <Button
               variant="ghost"
               size="icon"
-              className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
+              className="h-9 w-9 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+              aria-label={`删除标志物${landmark.name}`}
               onClick={() => onOpenDeleteConfirm(landmark.name)}
               disabled={isDeleting}
             >
@@ -78,13 +78,12 @@ export function LandmarkDetail({
           <div className="space-y-4">
             {/* 图片 */}
             <div className="aspect-video rounded-lg bg-muted overflow-hidden">
-              {landmark.image_url && !imageError ? (
-                <img
+              {landmark.image_url ? (
+                <CollectionImage
+                  key={landmark.image_url}
                   src={landmark.image_url}
-                  alt={landmark.name}
+                  name={landmark.name}
                   className="w-full h-full object-cover"
-                  loading="lazy"
-                  onError={handleImageError}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
@@ -95,6 +94,8 @@ export function LandmarkDetail({
                 </div>
               )}
             </div>
+
+            {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
 
             {/* 生成按钮 */}
             <div className="flex gap-2">

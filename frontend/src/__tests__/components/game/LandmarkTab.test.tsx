@@ -30,6 +30,7 @@ function setupDefaultState() {
     selectedCharacter: null,
     selectedItem: null,
     selectedLandmark: null,
+    imageTasks: [],
     generatingImageFor: null,
     generatingDescriptionFor: null,
     regeneratingImageFor: null,
@@ -153,7 +154,7 @@ describe('LandmarkTab', () => {
 
   describe('Loading States', () => {
     it('shows loading indicator while generating image', () => {
-      useCollectionStore.setState({ selectedLandmark: mockLandmarks[1], generatingImageFor: '神秘森林' });
+      useCollectionStore.setState({ selectedLandmark: mockLandmarks[1], imageTasks: [{ type: 'landmark', name: '神秘森林', redraw: false }] });
       render(<CollectionPanel gameId={1} />);
       expect(screen.getByText('生成中...')).toBeInTheDocument();
     });
@@ -171,8 +172,7 @@ describe('LandmarkTab', () => {
     it('shows delete button in landmark detail', () => {
       useCollectionStore.setState({ selectedLandmark: mockLandmarks[0] });
       render(<CollectionPanel gameId={1} />);
-      const deleteButtons = screen.getAllByRole('button');
-      expect(deleteButtons.length).toBeGreaterThan(0);
+      expect(screen.getByRole('button', { name: '删除标志物古老的城堡' })).toBeVisible();
     });
   });
 });

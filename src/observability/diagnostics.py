@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -68,6 +69,12 @@ def exception_metadata(error: Optional[BaseException]) -> Dict[str, Any]:
         }.items():
             for attr in attrs:
                 value = _safe(getattr(current, attr, None))
+                # The text SDK copies arbitrary response JSON into .code. It
+                # is optional in diagnostic tools. Never import it to log errors.
+                if attr == "code" and isinstance(
+                    current, getattr(sys.modules.get("openai"), "APIError", ())
+                ):
+                    continue
                 if value is not None:
                     result.setdefault(key, value)
                     break

@@ -304,9 +304,7 @@ class SummaryGenerator:
                 summary, budget, intermediate=intermediate, allow_envelope=True,
             )
         except Exception as exc:
-            logger.warning(
-                "Display summary generation failed for %s: %s", summary_kind, exc
-            )
+            logger.warning("Display summary failed error_type=%s", type(exc).__name__)
             return fallback
 
     # -------------------- Story Compression --------------------
@@ -384,7 +382,7 @@ class SummaryGenerator:
                         f"Compressed to {len(summary)} chars with "
                         f"{len(storyline_updates)} storyline updates, "
                         f"{len(fact_updates)} fact updates, "
-                        f"event_concluded={event_concluded}, "
+                        f"event_concluded={bool(event_concluded)}, "
                         f"{len(foreshadowing_seeds)} foreshadowing seeds, "
                         f"{len(habit_updates)} habit updates"
                     )
@@ -399,13 +397,11 @@ class SummaryGenerator:
 
                 # JSON parsed but missing 'summary' field
                 last_error = f"JSON缺少summary字段，返回keys: {list(data.keys()) if data else 'None'}"
-                logger.warning(f"Attempt {attempt + 1}/2: {last_error}")
+                logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
                 # On last attempt, try fallback extraction
                 if attempt == 1:
-                    logger.warning(
-                        f"Attempting summary-only extraction from: {content[:200]}..."
-                    )
+                    logger.warning("Attempting summary-only extraction")
                     summary_text = self._extract_summary_from_raw(
                         content, story, language
                     )
@@ -424,7 +420,7 @@ class SummaryGenerator:
 
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1}/2 failed: {e}")
+                logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error("compress_story failed after 2 attempts, using sentence fallback")
         fallback = self._safe_fallback(story, language)
@@ -500,7 +496,7 @@ class SummaryGenerator:
                     logger.info(
                         f"[Narrative] Compressed to {len(summary)} chars, "
                         f"{len(storyline_updates)} storyline updates, "
-                        f"event_concluded={event_concluded}"
+                        f"event_concluded={bool(event_concluded)}"
                     )
                     memory = normalize_narrative_memory(
                         data.get("narrative_memory"), f"{story}\n{choice}", pending_causes or []
@@ -513,7 +509,7 @@ class SummaryGenerator:
                     }
 
                 last_error = f"JSON缺少summary字段，返回keys: {list(data.keys()) if data else 'None'}"
-                logger.warning(f"[Narrative] Attempt {attempt + 1}/2: {last_error}")
+                logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
                 if attempt == 1:
                     summary_text = self._extract_summary_from_raw(
@@ -531,7 +527,7 @@ class SummaryGenerator:
 
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"[Narrative] Attempt {attempt + 1}/2 failed: {e}")
+                logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
             "[Narrative] compress_narrative failed after 2 attempts, using sentence fallback"
@@ -618,11 +614,11 @@ class SummaryGenerator:
                     return result
 
                 last_error = f"JSON解析失败，返回类型: {type(data).__name__}"
-                logger.warning(f"[WorldExtract] Attempt {attempt + 1}/2: {last_error}")
+                logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"[WorldExtract] Attempt {attempt + 1}/2 failed: {e}")
+                logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
             "[WorldExtract] extract_world_updates failed after 2 attempts, returning empty"
@@ -683,10 +679,8 @@ class SummaryGenerator:
                     code="provider_error",
                 )
             logger.warning(
-                "[DailyWorldProjection] attempt %s/%s failed: %s",
-                attempt + 1,
-                attempts,
-                last_error,
+                "[DailyWorldProjection] attempt %s/%s failed error_type=%s",
+                attempt + 1, attempts, type(last_error).__name__,
             )
 
         assert last_error is not None
@@ -769,15 +763,11 @@ class SummaryGenerator:
                     return result
 
                 last_error = f"JSON缺少summary字段，返回keys: {list(data.keys()) if data else 'None'}"
-                logger.warning(
-                    f"[CombinedPostprocess] Attempt {attempt + 1}/2: {last_error}"
-                )
+                logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
             except Exception as e:
                 last_error = str(e)
-                logger.warning(
-                    f"[CombinedPostprocess] Attempt {attempt + 1}/2 failed: {e}"
-                )
+                logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
             "[CombinedPostprocess] failed after 2 attempts; returning deterministic fallback"
@@ -861,7 +851,7 @@ class SummaryGenerator:
                     return {"summary": summary, "bonus_effects": valid_bonus}
 
                 last_error = "JSON解析失败，未能提取有效结果"
-                logger.warning(f"Attempt {attempt + 1}/2: {last_error}")
+                logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
             except Exception as e:
                 last_error = type(e).__name__

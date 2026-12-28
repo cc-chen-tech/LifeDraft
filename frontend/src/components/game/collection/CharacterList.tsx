@@ -1,6 +1,7 @@
 "use client";
 
-import { memo, useState, useCallback } from "react";
+import { memo } from "react";
+import { CollectionImage } from "./CollectionImage";
 import { User, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { CharacterListProps } from "./types";
@@ -14,12 +15,8 @@ export const CharacterList = memo(function CharacterList({
   onCharacterClick,
   onOpenDeleteConfirm,
   deletingEntity,
+  pendingImages,
 }: CharacterListProps) {
-  const [imageErrors, setImageErrors] = useState<Set<string>>(new Set());
-
-  const handleImageError = useCallback((name: string) => {
-    setImageErrors((prev) => new Set(prev).add(name));
-  }, []);
   if (isLoading) {
     return (
       <div
@@ -54,13 +51,13 @@ export const CharacterList = memo(function CharacterList({
             className="grid min-h-11 w-full min-w-0 flex-1 grid-cols-[3.5rem_minmax(0,1fr)] items-center gap-3 rounded-none py-3 text-left transition-colors hover:bg-[var(--surface-subtle)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--text-primary)]"
           >
             <div className="flex h-14 w-14 items-center justify-center overflow-hidden bg-[var(--surface-subtle)]">
-              {character.image_url && !imageErrors.has(character.name) ? (
-                <img
+              {character.image_url ? (
+                <CollectionImage
+                  key={character.image_url}
                   src={character.image_url}
-                  alt={character.name}
+                  name={character.name}
                   className="h-full w-full object-contain"
-                  loading="lazy"
-                  onError={() => handleImageError(character.name)}
+                  fallback={<User className="h-6 w-6 text-[var(--text-muted)]" />}
                 />
               ) : (
                 <User className="h-6 w-6 text-[var(--text-muted)]" />
@@ -73,7 +70,7 @@ export const CharacterList = memo(function CharacterList({
                   {character.name}
                 </span>
                 <span className="shrink-0 text-xs text-[var(--text-secondary)]">
-                  {character.image_generated ? "有图" : "待生成"}
+                  {pendingImages?.has(character.name) ? "生成中" : character.image_generated ? "有图" : "待生成"}
                 </span>
               </div>
               {character.role && (

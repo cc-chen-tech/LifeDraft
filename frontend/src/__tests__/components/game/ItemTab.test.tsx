@@ -30,6 +30,7 @@ function setupDefaultState() {
     selectedCharacter: null,
     selectedItem: null,
     selectedLandmark: null,
+    imageTasks: [],
     generatingImageFor: null,
     generatingDescriptionFor: null,
     regeneratingImageFor: null,
@@ -158,7 +159,7 @@ describe('ItemTab', () => {
 
   describe('Loading States', () => {
     it('shows loading indicator while generating image', () => {
-      useCollectionStore.setState({ selectedItem: mockItems[1], generatingImageFor: '药草' });
+      useCollectionStore.setState({ selectedItem: mockItems[1], imageTasks: [{ type: 'item', name: '药草', redraw: false }] });
       render(<CollectionPanel gameId={1} />);
       expect(screen.getByText('生成中...')).toBeInTheDocument();
     });
@@ -176,7 +177,7 @@ describe('ItemTab', () => {
     it('shows delete button in item detail', () => {
       useCollectionStore.setState({ selectedItem: mockItems[0] });
       render(<CollectionPanel gameId={1} />);
-      const deleteButton = screen.getByRole('button', { name: '' });
+      const deleteButton = screen.getByRole('button', { name: '删除物品古老的钥匙' });
       expect(deleteButton).toBeInTheDocument();
     });
   });

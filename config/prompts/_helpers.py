@@ -1508,7 +1508,7 @@ def _build_world_model_constraints(
         result: str = world_model.build_constraints_text(language)
         return f"{CONSTRAINT_MUST} {result}" if result else ""
     except Exception as e:
-        logger.error(f"World model constraint build failed: {e}")
+        logger.error("World model constraints failed error_type=%s", type(e).__name__)
         return _build_fallback_constraints(established_facts, language)
 
 
@@ -2114,7 +2114,7 @@ def _build_style_constraints_text(style_prompt_builder, language: str) -> str:
             parts.append(ending)
         return "\n".join(parts)
     except Exception as e:
-        logger.warning("_build_style_constraints_text failed: %s", e)
+        logger.warning("Style constraints failed error_type=%s", type(e).__name__)
         return ""
 
 
@@ -2134,5 +2134,5 @@ def _build_arc_context(character_arc_engine, player_name: str) -> str:
         arc = character_arc_engine.arcs.get(player_name)
         return character_arc_engine.generate_constraint(arc)  # type: ignore[no-any-return]
     except Exception as e:
-        logger.warning("_build_arc_context failed: %s", e)
+        logger.warning("Arc context failed error_type=%s", type(e).__name__)
         return ""

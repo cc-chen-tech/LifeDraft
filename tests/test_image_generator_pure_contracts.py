@@ -10,7 +10,6 @@ from src.ai.image_generator import ImageGenerator
 pytestmark = [pytest.mark.unit]
 
 
-
 def _generator(base_url: str = "https://images.example/v1") -> ImageGenerator:
     return ImageGenerator(api_key="test-key", base_url=base_url, model="image-01")
 
@@ -165,3 +164,16 @@ def test_minimax_capacity_and_content_safety_errors_keep_typed_semantics() -> No
     assert capacity.value.category == "capacity"
     assert capacity.value.retryable is False
     assert capacity.value.provider_trace_id == "trace-1"
+
+
+@pytest.mark.parametrize("field", ["id", "trace_id"])
+def test_provider_response_cannot_use_an_echoed_prompt_as_a_trace(field: str) -> None:
+    marker = "PrivateScene721"
+    with pytest.raises(ImageProviderError) as capacity:
+        _generator()._raise_for_minimax_error(
+            {"base_resp": {"status_code": 2056, "status_msg": "quota"}, field: marker},
+            prompt=f"Draw the town of {marker}.",
+        )
+
+    assert capacity.value.code == "minimax_2056"
+    assert capacity.value.provider_trace_id is None
