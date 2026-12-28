@@ -134,7 +134,7 @@ def test_non_answers_cannot_be_served_as_ending_stories(answer):
 
 
 def test_migrated_story_turns_are_counted_once_and_only_actual_decisions_count():
-    from src.game.daily_timeline import migrate_legacy_state
+    from src.game.daily_timeline import build_daily_timeline, migrate_legacy_state
 
     old = _state()
     old.round_history = [{"week": 0, "round": 0, "event_description": "开门。", "choice": "出门"}]
@@ -143,6 +143,7 @@ def test_migrated_story_turns_are_counted_once_and_only_actual_decisions_count()
     player = PlayerState.from_dict(migrate_legacy_state(old.to_dict()))
     player.day_history.append({"day_index": 27, "event_description": "回家。"})
     player.day_history.append({"day_index": 28, "event_description": "接信。", "choice": "回信"})
+    player.timeline = build_daily_timeline(start_date=player.timeline["start_date"], day_index=29)
     generator = _RecordingGenerator()
     result = EndingEvaluator(generator).evaluate_ending(player, "zh")
     assert result["life_review"]["total_decisions"] == 3

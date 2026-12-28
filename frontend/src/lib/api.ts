@@ -447,10 +447,11 @@ async function awaitReview<T extends object>(
   return result;
 }
 
-async function getEnding(gameId: number, signal?: AbortSignal): Promise<EndingResult> {
+async function getEnding(gameId: number, signal?: AbortSignal, saveBranch?: string): Promise<EndingResult> {
   const url = `/games/${gameId}/ending`;
   const initial = await fetchJson<EndingResult | LifeSummaryProgress>(url, {
-    signal, timeout: LIFE_SUMMARY_REQUEST_TIMEOUT_MS, cache: 'no-store', headers: { Prefer: 'respond-async' },
+    signal, timeout: LIFE_SUMMARY_REQUEST_TIMEOUT_MS, cache: 'no-store',
+    headers: { Prefer: 'respond-async', ...(saveBranch ? storyBranchHeaders(saveBranch) : {}) },
   });
   return awaitReview<EndingResult>(initial, job => `${url}?job_id=${job}`, signal);
 }
@@ -458,12 +459,13 @@ async function getEnding(gameId: number, signal?: AbortSignal): Promise<EndingRe
 async function generateSummary(
   gameId: number,
   data: { weeks?: number | null },
-  options: { signal?: AbortSignal; onProgress?: (progress: LifeSummaryProgress) => void } = {},
+  options: { signal?: AbortSignal; saveBranch?: string; onProgress?: (progress: LifeSummaryProgress) => void } = {},
 ): Promise<LifeSummaryResult> {
   const url = `/games/${gameId}/summary`;
   const request = { timeout: LIFE_SUMMARY_REQUEST_TIMEOUT_MS, signal: options.signal };
   const initial = await fetchJson<LifeSummaryResponse>(url, {
-    ...request, method: 'POST', body: JSON.stringify(data), headers: { Prefer: 'respond-async' },
+    ...request, method: 'POST', body: JSON.stringify(data),
+    headers: { Prefer: 'respond-async', ...(options.saveBranch ? storyBranchHeaders(options.saveBranch) : {}) },
   });
   const result = await awaitReview<LifeSummaryResult>(
     initial, job => `${url}/${job}`, options.signal, options.onProgress,

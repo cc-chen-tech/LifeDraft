@@ -418,6 +418,26 @@ describe('EndingPage', () => {
   });
 
   describe('Request ownership', () => {
+    it('keeps an old branch response out of the same saved game after a rewind', async () => {
+      const old = deferred<Response>();
+      const nextBranch = 'c'.repeat(32);
+      (global.fetch as jest.Mock)
+        .mockReturnValueOnce(old.promise)
+        .mockResolvedValueOnce(jsonResponse({ ending_name: '回溯后的结局', summary: '新的故事' }));
+      const snapshots: string[] = [];
+      renderWithCommitSnapshots(snapshots);
+      await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        useGameStore.setState({ playerState: { player_name: 'TestHero', save_branch: nextBranch } });
+        old.resolve(jsonResponse({ ending_name: '原分支的结局', summary: '旧的故事' }));
+      });
+      expect(await screen.findByText('回溯后的结局')).toBeVisible();
+      expect(snapshots.join('')).not.toContain('原分支的结局');
+      expect((global.fetch as jest.Mock).mock.calls.map(([, options]) =>
+        new Headers(options.headers).get('X-Story-Source-Branch')
+      )).toEqual(['original', nextBranch]);
+    });
+
     it('stops polling when the ending page is closed', async () => {
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({
         status: 'summarizing', job_id: 'old', total_parts: 5, completed_parts: 0,
@@ -559,6 +579,21 @@ describe('EndingPage', () => {
   });
 
   describe('API error', () => {
+    it.each([
+      [409, 'stale_ending', '存档进度已更新', '重新读取存档'],
+      [400, 'Game is not over yet', '故事还没有结束', '继续故事'],
+    ] as const)(
+      'links back to this save when the requested ending is no longer current (%s)',
+      async (status, detail, title, action) => {
+        (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ detail }, status));
+        render(<EndingPage />);
+        expect(await screen.findByRole('heading', { name: title })).toBeVisible();
+        expect(screen.getByRole('link', { name: action })).toHaveAttribute('href', '/play?gameId=123');
+        expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
+        expect(screen.queryByText(/人生旅程到此结束/)).not.toBeInTheDocument();
+      },
+    );
+
     it('shows an explicit failed state when the ending request rejects', async () => {
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ message: 'API Error' }, 400));
       render(<EndingPage />);

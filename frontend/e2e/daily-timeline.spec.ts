@@ -72,6 +72,7 @@ async function installDailyChoiceFixture(page: Page) {
   const summaryRequests: unknown[] = [];
   let polls = 0;
   await page.route(`**/api/games/${gameId}/summary`, async route => {
+    expect(route.request().headers()['x-story-source-branch']).toBe('original');
     summaryRequests.push(route.request().postDataJSON());
     await route.fulfill({ status: 202, json: {
       job_id: 'life', status: 'summarizing', completed_parts: 1, total_parts: 3,
@@ -79,6 +80,15 @@ async function installDailyChoiceFixture(page: Page) {
   });
   await page.route(`**/api/games/${gameId}/summary/life`, async route => {
     polls += 1;
+    if (polls === 2) {
+      currentEvent = {
+        ...currentEvent,
+        event_id: 'daily-reloaded',
+        event_description: '林舟收到另一封信，转身走向车站。',
+        options: [{ text: '前往车站', effects: {} }, { text: '回家', effects: {} }],
+      };
+      return route.fulfill({ status: 409, json: { detail: 'stale_life_summary' } });
+    }
     await route.fulfill({ json: { summary_text: '信封与仓库的故事。', start_week: 1, end_week: 96 } });
   });
   await page.route(`**/api/story-video/${gameId}`, (route) =>
@@ -423,13 +433,24 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(page.getByRole('button', { name: /进入周中|进入周末|确认并继续/ })).toHaveCount(0);
   await expect.poll(() => fixture.narrationCalls).toBe(2);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __storyAudioEvents: { pause: number } }).__storyAudioEvents.pause)).toBeGreaterThan(pausesBeforeChoice);
-  const { choiceCalls, polls, musicCalls } = fixture;
-  expect(choiceCalls).toBe(1);
+  expect(fixture.choiceCalls).toBe(1);
   await expect(summary).toBeHidden();
   expect(summaryRequests).toEqual([{ weeks: null }]);
-  expect(polls).toBe(1);
-  expect(musicCalls).toBe(0);
+  expect(fixture.polls).toBe(1);
+  expect(fixture.musicCalls).toBe(0);
   expect(narratedTexts).not.toContain('信封尚未拆尽沉默，时间已携着余韵走向明日。');
+
+  // Another session changes this save during the second explicit review.
+  await page.getByRole('button', { name: /^(打开工具|更多)$/ }).first().click();
+  await page.getByRole('button', { name: '生成人生总结' }).click();
+  await expect(summary).toContainText('存档进度已更新');
+  await expect(summary).not.toContainText('信封与仓库的故事。');
+  await summary.getByRole('button', { name: '重新读取存档' }).click();
+  await expect(page.getByRole('button', { name: '前往车站' })).toBeVisible();
+  await expect(summary).toBeHidden();
+  expect(summaryRequests).toEqual([{ weeks: null }, { weeks: null }]);
+  expect(fixture.polls).toBe(2);
+  expect(fixture.choiceCalls).toBe(1);
 });
 
 test('migrated save resumes on its mapped calendar date without legacy controls', async ({ page }) => {

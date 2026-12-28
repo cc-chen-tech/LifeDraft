@@ -142,3 +142,26 @@ def test_structured_memory_flag_stops_display_prose_from_becoming_model_memory(
         assert loop._select_display_summary_context() == (None, None)
     finally:
         reset_features()
+
+
+def test_display_context_ignores_future_and_failed_periods(monkeypatch):
+    from src.game.daily_timeline import build_daily_timeline
+
+    loop = object.__new__(GameLoop)
+    loop.player_state = PlayerState(
+        timeline=build_daily_timeline(start_date="2026-01-01", day_index=365),
+        four_week_summaries=[
+            {"end_day": 27, "summary": "书店开张。"},
+            {"end_day": 55, "summary": "这4周平静地度过了。"},
+        ],
+        yearly_summaries=[
+            {"end_day": 364, "summary": "回到旧城。"},
+            {"end_day": 365, "summary": "搬到新城。"},
+        ],
+    )
+    monkeypatch.setattr("src.game.game_loop.random.random", lambda: 0.0)
+    try:
+        set_feature("structured_story_memory", False)
+        assert loop._select_display_summary_context() == ("书店开张。", "回到旧城。")
+    finally:
+        reset_features()

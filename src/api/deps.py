@@ -21,6 +21,16 @@ logger = logging.getLogger(__name__)
 _STORY_BRANCH = "X-Story-Source-Branch"
 
 
+def requested_story_branch(request: Request) -> Optional[str]:
+    """An event ID, its prose and its options can survive a rewind unchanged."""
+    values = request.headers.getlist(_STORY_BRANCH)
+    if not values:
+        return None
+    if len(values) != 1 or not re.fullmatch(r"original|[0-9a-f]{32}", values[0]):
+        raise HTTPException(status_code=400, detail="Invalid X-Story-Source-Branch")
+    return values[0]
+
+
 def require_session(
     game_id: int, user_id: Optional[int], *, story_request: Optional[Request] = None
 ) -> GameLoopSession:
@@ -29,14 +39,10 @@ def require_session(
     P4-去重：此前 events/choices/summary/story 四个路由各自复制了一份
     完全相同的实现，统一收敛到这里。
     """
-    # A rewind may restore the same event ID, revision, prose and options.
-    values = story_request.headers.getlist(_STORY_BRANCH) if story_request is not None else []
-    if not values:
+    branch = requested_story_branch(story_request) if story_request is not None else None
+    if branch is None:
         return session_service.get_or_restore(game_id, user_id)
-    if len(values) != 1 or not re.fullmatch(r"original|[0-9a-f]{32}", values[0]):
-        raise HTTPException(status_code=400, detail="Invalid X-Story-Source-Branch")
-
-    return session_service.get_or_restore(game_id, user_id, source_branch=values[0])
+    return session_service.get_or_restore(game_id, user_id, source_branch=branch)
 
 
 def story_action_loop(session: GameLoopSession, request: Request) -> tuple[GameLoop, Optional[str]]:

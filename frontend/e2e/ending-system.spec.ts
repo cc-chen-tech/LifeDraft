@@ -253,7 +253,11 @@ test.describe('Ending System - Error Handling', () => {
 
     await page.goto(`${BASE_URL}/ending`, { waitUntil: 'domcontentloaded' });
 
-    await expect(page.getByTestId('narrative-loading-screen')).toContainText('这一生，正在收束');
-    await expect(page.getByRole('button', { name: '重试' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '故事还没有结束' })).toBeVisible();
+    const resume = page.getByRole('link', { name: '继续故事' });
+    await expect(resume).toHaveAttribute('href', `/play?gameId=${gameId}`);
+    await expect(page.getByRole('button', { name: '重试' })).toHaveCount(0);
+    await resume.click();
+    await expect(page).toHaveURL(`${BASE_URL}/play?gameId=${gameId}`);
   });
 });

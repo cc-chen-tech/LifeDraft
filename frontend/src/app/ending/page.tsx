@@ -31,15 +31,16 @@ interface EndingData {
   };
 }
 
-type EndingRequestState =
+type EndingRequestState = { saveBranch?: string } & (
   | { status: "idle"; gameId: null; requestId: 0; data: null }
-  | { status: "loading" | "failed"; gameId: number; requestId: number; data: null }
+  | { status: "loading" | "failed" | "stale" | "unfinished"; gameId: number; requestId: number; data: null }
   | {
       status: "ready";
       gameId: number;
       requestId: number;
       data: EndingData;
-    };
+    }
+);
 
 function isNonBlankString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -254,6 +255,8 @@ function normalizeEndingResponse(value: unknown): EndingData | null {
 export default function EndingPage() {
   const router = useRouter();
   const { gameId, playerState, resetGame } = useGameStore();
+  // A full page reload may restore just the game ID, with no known branch.
+  const saveBranch = playerState ? playerState.save_branch ?? "original" : undefined;
   const [requestState, setRequestState] = useState<EndingRequestState>({
     status: "idle",
     gameId: null,
@@ -268,23 +271,22 @@ export default function EndingPage() {
   const loadEnding = useCallback(async () => {
     if (!gameId) return;
 
-    const targetGameId = gameId;
     requestController.current?.abort();
     const controller = new AbortController();
     requestController.current = controller;
     const requestId = ++requestIdRef.current;
+    const target = { gameId, saveBranch, requestId };
     setRequestState({
       status: "loading",
-      gameId: targetGameId,
-      requestId,
+      ...target,
       data: null,
     });
 
     try {
-      const response = await api.gameplay.getEnding(targetGameId, controller.signal);
+      const response = await api.gameplay.getEnding(gameId, controller.signal, saveBranch);
       if (
         requestId !== requestIdRef.current ||
-        useGameStore.getState().gameId !== targetGameId
+        useGameStore.getState().gameId !== gameId
       ) {
         return;
       }
@@ -293,8 +295,7 @@ export default function EndingPage() {
       if (!endingData) {
         setRequestState({
           status: "failed",
-          gameId: targetGameId,
-          requestId,
+          ...target,
           data: null,
         });
         return;
@@ -302,26 +303,26 @@ export default function EndingPage() {
 
       setRequestState({
         status: "ready",
-        gameId: targetGameId,
-        requestId,
+        ...target,
         data: endingData,
       });
-    } catch {
+    } catch (error) {
       if (
         requestId === requestIdRef.current &&
-        useGameStore.getState().gameId === targetGameId
+        useGameStore.getState().gameId === gameId
       ) {
+        const detail = error instanceof Error ? error.message : "";
         setRequestState({
-          status: "failed",
-          gameId: targetGameId,
-          requestId,
+          status: detail === "stale_ending" ? "stale" :
+            detail === "Game is not over yet" ? "unfinished" : "failed",
+          ...target,
           data: null,
         });
       }
     }
-  }, [gameId]);
+  }, [gameId, saveBranch]);
 
-  const isCurrentRequest = requestState.gameId === gameId;
+  const isCurrentRequest = requestState.gameId === gameId && requestState.saveBranch === saveBranch;
   const isEndingDelayed = useDelayedLoading({
     isLoading: isCurrentRequest && requestState.status === "loading",
     delay: getNarrativeLoadingDelay("ending"),
@@ -350,6 +351,23 @@ export default function EndingPage() {
   };
 
   if (!gameId) return null;
+
+  if (isCurrentRequest && (requestState.status === "stale" || requestState.status === "unfinished")) {
+    const unfinished = requestState.status === "unfinished";
+    return (
+      <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--surface-canvas)] px-4">
+        <Surface variant="reading" className="max-w-md space-y-4 p-6 text-center">
+          <h1 className="font-serif text-xl">{unfinished ? "故事还没有结束" : "存档进度已更新"}</h1>
+          <p role="status" className="text-sm text-[var(--text-secondary)]">
+            {unfinished ? "回到当前章节，继续你的人生故事。" : "这份结局已不适用于当前进度，请重新读取存档。"}
+          </p>
+          <Button asChild>
+            <a href={`/play?gameId=${gameId}`}>{unfinished ? "继续故事" : "重新读取存档"}</a>
+          </Button>
+        </Surface>
+      </main>
+    );
+  }
 
   if (isCurrentRequest && requestState.status === "failed") {
     return (

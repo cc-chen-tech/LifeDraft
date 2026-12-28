@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from scripts.model_smoke import _create_owned_fixture
+from src.database.singletons import get_game_db
+
 from src.ai.models import EventOption, GameEvent
 from src.api.routers.gameplay.summary import generate_summary, get_game_state
 from src.api.schemas import GenerateSummaryRequest
@@ -63,9 +66,8 @@ async def test_game_state_preserves_active_event_progress_and_narrative_style() 
 
 
 @pytest.mark.asyncio
-async def test_summary_bounds_recent_weeks_and_uses_grounded_fallback() -> None:
-    game_id = 781_002
-    user_id = 761_002
+async def test_summary_bounds_recent_weeks_and_uses_grounded_fallback(story_edit_db) -> None:
+    user_id, game_id = _create_owned_fixture(language="zh")
     history = [
         {
             "week": 0,
@@ -90,6 +92,7 @@ async def test_summary_bounds_recent_weeks_and_uses_grounded_fallback() -> None:
         },
     ]
     game_loop = _loop(week=2, current_round=2, round_history=history)
+    assert get_game_db().save_game_progress(game_id, game_loop.player_state)
     session_service.put(game_id, game_loop, user_id=user_id, language="zh")
 
     try:
@@ -107,10 +110,10 @@ async def test_summary_bounds_recent_weeks_and_uses_grounded_fallback() -> None:
 
 
 @pytest.mark.asyncio
-async def test_summary_empty_history_returns_just_started_response() -> None:
-    game_id = 781_003
-    user_id = 761_003
+async def test_summary_empty_history_returns_just_started_response(story_edit_db) -> None:
+    user_id, game_id = _create_owned_fixture(language="zh")
     game_loop = _loop(week=4, current_round=0)
+    assert get_game_db().save_game_progress(game_id, game_loop.player_state)
     session_service.put(game_id, game_loop, user_id=user_id, language="zh")
 
     try:

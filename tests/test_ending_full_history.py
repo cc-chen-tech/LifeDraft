@@ -123,8 +123,14 @@ async def test_same_slot_new_story_replaces_an_old_ending_but_stale_worker_canno
             assert stale.status_code == 409
             assert database.get_active_game(user) == game
             assert saved_endings(game)[0].summary == REPLY[0]
-            loop.player_state.day_history[0]["event_description"] = "这次他选择了留下。"
-            assert (await api.get(url)).json()["summary"] == FRAGMENT[0]
+            assert (await api.get(f"/api/games/{game}")).status_code == 200
+            restored = session_store.get(game, user).game_loop
+            try:
+                assert restored.player_state.day_history[0]["event_description"] == "这次他选择了留下。"
+                restored.set_quality_level("expert", ai_generator=loop.ai_generator)
+                assert (await api.get(url)).json()["summary"] == FRAGMENT[0]
+            finally:
+                restored.shutdown()
             (latest,) = saved_endings(game)
             assert latest.summary == FRAGMENT[0] and len(calls) == 3
             with SessionLocal() as db:
@@ -165,6 +171,7 @@ async def test_completed_poll_never_publishes_after_a_different_saved_branch_win
             assert get_game_db().save_game_progress(game, updated)
             response = await api.get(url, params={"job_id": first.json()["job_id"]})
             assert response.status_code == 409
+            assert session_store.get(game, user) is None
             assert len(requests) == 1
 
 
@@ -228,6 +235,7 @@ async def test_rewind_in_another_worker_stops_long_review_after_current_part():
             async with client(user) as api:
                 response = await api.get(f"/api/games/{game}/ending")
         assert response.status_code == 409 and not saved_endings(game)
+        assert session_store.get(game, user) is None
         assert len(calls) == 1
 
 

@@ -10,12 +10,13 @@ import pytest
 from src.api.routers.gameplay import summary
 from src.api import deps as _deps
 from src.api.schemas import GenerateSummaryRequest
+from src.database.singletons import get_game_db
 from src.utils.financial_narrative import (
     contains_precise_financial_fact,
     contains_tracked_wealth_state,
 )
 
-pytestmark = [pytest.mark.unit]
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("story_edit_db")]
 
 
 class RecordingSummaryGenerator:
@@ -57,6 +58,7 @@ def test_life_summary_uses_a_short_provider_deadline(monkeypatch) -> None:
         decision_history=[],
     )
     game_loop = SimpleNamespace(player_state=player, ai_generator=generator)
+    assert get_game_db().create_game(language="zh", initial_state=vars(player)) == 1
     monkeypatch.setattr(
         _deps.session_service,
         "get_or_restore",
@@ -85,6 +87,7 @@ def test_life_summary_timeout_returns_grounded_fallback_without_mutating_history
     ]
     player = SimpleNamespace(week=0, round_history=history, decision_history=[])
     game_loop = SimpleNamespace(player_state=player, ai_generator=TimedOutSummaryGenerator())
+    assert get_game_db().create_game(language="zh", initial_state=vars(player)) == 1
     monkeypatch.setattr(
         _deps.session_service,
         "get_or_restore",
@@ -126,6 +129,7 @@ def test_rejected_provider_money_state_returns_safe_generated_summary(
         player_state=player,
         ai_generator=UnsafeSummaryGenerator(provider_summary),
     )
+    assert get_game_db().create_game(language="zh", initial_state=vars(player)) == 1
     monkeypatch.setattr(
         _deps.session_service,
         "get_or_restore",
@@ -178,6 +182,7 @@ def test_all_history_includes_every_character_before_reduction(monkeypatch) -> N
     ]
     player = SimpleNamespace(week=95, day_history=history)
     game_loop = SimpleNamespace(player_state=player, ai_generator=generator)
+    assert get_game_db().create_game(language="zh", initial_state=vars(player)) == 1
     monkeypatch.setattr(
         _deps.session_service,
         "get_or_restore",
@@ -223,6 +228,7 @@ def test_legacy_story_history_precedes_clipped_decisions_and_keeps_continuations
         ],
     )
     game_loop = SimpleNamespace(player_state=player, ai_generator=generator)
+    assert get_game_db().create_game(language="zh", initial_state=vars(player)) == 1
     monkeypatch.setattr(
         _deps.session_service,
         "get_or_restore",
@@ -263,6 +269,7 @@ def test_oversize_chapter_uses_every_fragment_and_recursively_combines(monkeypat
         ],
     )
     game_loop = SimpleNamespace(player_state=player, ai_generator=generator)
+    assert get_game_db().create_game(language="zh", initial_state=vars(player)) == 1
     monkeypatch.setattr(
         _deps.session_service,
         "get_or_restore",

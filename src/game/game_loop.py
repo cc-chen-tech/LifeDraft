@@ -22,7 +22,8 @@ from src.game.historical_summary_selector import HistoricalSummarySelector
 from src.game.narrative_manager import NarrativeManager
 from src.game.parallel_postprocessor import ParallelPostProcessor
 from src.game.period_summaries import (
-    needs_period_repair, stored_period, store_period, summary_text as period_text,
+    latest_summary, needs_period_repair, stored_period, store_period, weekly_year_material,
+    year_boundary,
 )
 from src.game.round.system_mixin import RoundSystemMixin
 from src.game.state import PlayerState
@@ -47,8 +48,7 @@ class GameLoop(RoundSystemMixin):
 
         four_week_summary = None
         if self.player_state and self.player_state.four_week_summaries:
-            latest = self.player_state.four_week_summaries[-1]
-            four_week_summary = period_text(latest) or None
+            four_week_summary = latest_summary(self.player_state, self.player_state.four_week_summaries)
 
         yearly_summary = None
         if (
@@ -56,9 +56,9 @@ class GameLoop(RoundSystemMixin):
             and self.player_state.yearly_summaries
             and random.random() < 0.5
         ):
-            latest = self.player_state.yearly_summaries[-1]
-            yearly_summary = period_text(latest) or None
-            logger.info("Including yearly summary in event generation context")
+            yearly_summary = latest_summary(self.player_state, self.player_state.yearly_summaries)
+            if yearly_summary:
+                logger.info("Including yearly summary in event generation context")
         return four_week_summary, yearly_summary
 
     def __init__(
@@ -315,11 +315,11 @@ class GameLoop(RoundSystemMixin):
             self.resume_daily_workers(state_dict)
 
         # Initialize year tracking based on loaded state
-        if self.player_state.yearly_summaries:
-            last_year = self.player_state.yearly_summaries[-1]
-            self.last_year_start_week = last_year.get("end_week", 0) + 1
-        else:
-            self.last_year_start_week = 0
+        # Older annual archives can end in a plain-text review with no date.
+        self.last_year_start_week = max(
+            (year_boundary(item) for item in self.player_state.yearly_summaries),
+            default=0,
+        )
 
         self.last_year_start_state = self.player_state.to_dict()  # type: ignore[assignment]
 
@@ -650,6 +650,7 @@ class GameLoop(RoundSystemMixin):
         from src.game.daily_enrichment import (
             daily_prose, settled_record_identity, summary_source, summary_window,
         )
+        from src.services.life_history import is_completed_day
 
         milestones = record.get("summary_milestones") or []
         yearly = "yearly" in milestones
@@ -684,7 +685,8 @@ class GameLoop(RoundSystemMixin):
             records, periods = deepcopy(summary_window(state, start, end, yearly))
             source = summary_source(records, periods, yearly)
             if not any(
-                isinstance(day, dict) and settled_record_identity(day) == settled_record_identity(record)
+                isinstance(day, dict) and is_completed_day(state, day)
+                and settled_record_identity(day) == settled_record_identity(record)
                 for day in state.day_history
             ):
                 return False
@@ -739,7 +741,6 @@ class GameLoop(RoundSystemMixin):
                             ))),
                         }
                     )
-                    covered.add(day)
             summaries.sort(key=lambda item: item["start_day"])
             summary_text = self.ai_generator.generate_yearly_summary(
                 summaries,
@@ -986,22 +987,20 @@ class GameLoop(RoundSystemMixin):
         if not self.player_state:
             return
 
-        # Get stories from the past 4 weeks
+        from src.services.life_history import life_history
+
         start_week = current_week - 4
-        stories = [
-            "\n".join(filter(None, (entry.get("story"), entry.get("continuation"))))
-            for entry in self.player_state.story_history
-            if start_week <= entry.get("week", -1) < current_week
+        records = [
+            entry for entry in life_history(self.player_state, for_review=True)
+            if start_week <= entry["week"] < current_week
         ]
-
-        # Get decisions from the past 4 weeks
+        stories = [entry["story_text"] for entry in records if entry["story_text"]]
         decisions = [
-            d
-            for d in self.player_state.decision_history
-            if start_week <= d.get("week", -1) < current_week
+            {"week": entry["week"], "choice": entry["choice_text"], "effects": entry.get("effects", {})}
+            for entry in records if entry.get("choice_text")
         ]
 
-        if not stories:
+        if not stories and not decisions:
             return
 
         try:
@@ -1044,11 +1043,9 @@ class GameLoop(RoundSystemMixin):
 
         # Get 4-week summaries from the past 48 weeks (up to 12 summaries)
         start_week = current_week - 48
-        relevant_summaries = [
-            s
-            for s in self.player_state.four_week_summaries
-            if start_week <= s.get("start_week", -1) < current_week
-        ]
+        relevant_summaries = weekly_year_material(
+            self.player_state.four_week_summaries, start_week, current_week,
+        )
 
         if not relevant_summaries:
             return
