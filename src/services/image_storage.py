@@ -9,8 +9,9 @@ import os
 import re
 import uuid
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from config.settings import settings
 from src.utils.image_compressor import compress_image
@@ -338,16 +339,45 @@ class ImageStorageService:
 
     def references_key(self, path: str, key: str, storage_type: str) -> bool:
         """Compare the paths a reader can use, including legacy installation roots."""
+        return self.reference_matcher(key, storage_type)(path)
+
+    def reference_matcher(self, key: str, storage_type: str) -> Callable[[str], bool]:
+        """Reuse the target stat and repeated references for one deletion check only."""
         if storage_type == "oss":
-            return path == key or (
+            return lambda path: path == key or (
                 path.startswith("oss://") and path[6:].partition("/")[2] == key
             )
-        if self.get_image_url(path, "local") == self.get_image_url(key, "local"):
-            return True
         try:
-            return self.get_full_path(path).samefile(self.get_full_path(key))
+            target = self.get_full_path(key).stat()
         except FileNotFoundError:
+            target = None
+
+        @lru_cache(maxsize=256)
+        def matches(path: str) -> bool:
+            relative = self._local_url_path(path)
+            if relative == key:
+                return True
+            if target is None:
+                return False
+            # Check both the current reader path and an old absolute path.
+            for candidate in (relative,) if relative == path else (relative, path):
+                try:
+                    if os.path.samestat(self.get_full_path(candidate).stat(), target):
+                        return True
+                except FileNotFoundError:
+                    continue
             return False
+
+        return matches
+
+    def _local_url_path(self, path: str) -> str:
+        """Map both current and legacy absolute paths to the local file route."""
+        if not os.path.isabs(path):
+            return path
+        if path.startswith(str(self.local_path)):
+            return os.path.relpath(path, self.local_path)
+        _, marker, relative = path.partition("data/images/")
+        return relative if marker else path
 
     def get_image_url(self, storage_path: str, storage_type: Optional[str] = None) -> str:
         """
@@ -363,25 +393,7 @@ class ImageStorageService:
         storage_type = storage_type or self.storage_type
 
         if storage_type == "local":
-            # 本地存储返回API路径
-            # 判断是相对路径（新格式）还是绝对路径（旧格式，向后兼容）
-            if os.path.isabs(storage_path):
-                # 向后兼容：旧的绝对路径，需要提取相对路径
-                if storage_path.startswith(str(self.local_path)):
-                    relative_path = os.path.relpath(storage_path, self.local_path)
-                else:
-                    # 通过查找 "data/images/" 模式提取相对路径
-                    # 处理项目目录迁移（如从 /Users/luicy/story2 到 /Users/luicy/AI/story2）
-                    marker = "data/images/"
-                    marker_idx = storage_path.find(marker)
-                    if marker_idx != -1:
-                        relative_path = storage_path[marker_idx + len(marker) :]
-                    else:
-                        relative_path = storage_path
-            else:
-                # ★ 新格式：已经是相对路径，直接使用
-                relative_path = storage_path
-
+            relative_path = self._local_url_path(storage_path)
             # ★ URL 编码路径中的非ASCII字符（如中文）
             from urllib.parse import quote
 

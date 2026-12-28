@@ -838,12 +838,13 @@ class CollectionService:
             entity_name=item_name,
         )
 
-        old_images = []
+        retired: list[StoredImage] = []
         if not self.defer_activation:
             old_images = self.db.query(ImageModel).filter_by(
                 game_id=game_id, image_type="item", entity_name=item_name, is_active=True
             ).all()
             for image in old_images:
+                retired.append(StoredImage.capture(image))
                 image.is_active = False
 
         # 创建新图片记录
@@ -864,19 +865,8 @@ class CollectionService:
         if asset.reload(self.db) is None:
             raise ImageGenerationError("图片已变更，请刷新后重试")
 
-        # P3-存储修复：停用的旧物品图片不再被引用，删除其磁盘/OSS 文件；
-        # 单文件删除失败只记日志，不影响重生成结果。
-        for img in old_images:
-            try:
-                self.storage_service.delete_image(
-                    str(img.storage_path), str(img.storage_type or "local")
-                )
-                logger.info(f"Deleted deactivated item image: {img.storage_path}")
-            except Exception as exc:
-                logger.warning(
-                    f"Failed to delete deactivated item image {img.storage_path}: {exc}"
-                )
-
+        if retired:
+            self.image_service.delete_image_files(retired)
         return asset if self.defer_activation else asset.image_id
 
     def _get_image_reference_url(self, image: ImageModel) -> Optional[str]:

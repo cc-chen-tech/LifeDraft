@@ -4,6 +4,7 @@ import base64
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
+from sqlalchemy import String, cast
 from sqlalchemy.orm import Session
 
 from config.prompts._helpers import (
@@ -24,6 +25,7 @@ from src.services.image import (ImageContentError,
                                 ImageServiceError)
 from src.services.image import scene_references
 from src.services.image.appearance_anchor import CharacterAppearanceAnchor
+from src.services.image.ownership import ImageWriteConflict, StoredImage, delete_unreferenced_file
 from src.services.image.style_manager import style_manager
 from src.services.image_storage import ImageStorageService
 
@@ -681,11 +683,25 @@ class SceneImageService:
             ImageModel.is_active.is_(True),
         )
         selected = active.filter(ImageModel.image_id == current_illustration_id)
-        current_illustration = selected.first()
+        # Keep the stored timestamp spelling, including SQLite dates without microseconds.
+        stamp = cast(ImageModel.created_at, String)
+        found = selected.add_columns(stamp).populate_existing().first()
+        current_illustration: Optional[ImageModel] = found[0] if found else None
         if current_illustration is None and active.first() is not None:
             raise ValueError("开场插画已变更，请刷新后重试")
 
         # Read the displayed image before replacing its row or removing its file.
+        previous = StoredImage.capture(current_illustration) if current_illustration else None
+        if current_illustration is not None and found is not None:
+            # Bind before rendering. SQLite can reuse a deleted image ID.
+            selected = selected.filter(
+                ImageModel.entity_key == current_illustration.entity_key,
+                ImageModel.entity_name == current_illustration.entity_name,
+                ImageModel.storage_path == current_illustration.storage_path,
+                ImageModel.storage_type == current_illustration.storage_type,
+                ImageModel.version == current_illustration.version,
+                stamp == found[1],
+            )
         metadata = (current_illustration.metadata_json or {}) if current_illustration else {}
         scene_desc = str(metadata.get("scene_description") or "") if isinstance(metadata, dict) else ""
         reference_url = None
@@ -782,36 +798,31 @@ class SceneImageService:
                 is_primary=True,
             )
 
-            old_file = None
-            if current_illustration is not None:
-                old_file = (
-                    str(current_illustration.storage_path),
-                    str(current_illustration.storage_type or "local"),
-                )
-                superseded = selected.update({"is_active": False}) != 1
+            old_file = (previous.storage_path, previous.storage_type) if previous else None
+            if previous:
+                superseded = selected.update({"is_active": False}, synchronize_session=False) != 1
             else:
                 superseded = active.first() is not None
             if superseded:
-                # A concurrent replacement won while the provider was rendering.
-                # Only remove this attempt's unpublished, uniquely named file.
+                self.db.rollback()
+                # A concurrent winner may already point to this file.
                 if old_file != (storage_path, storage_type):
-                    try:
-                        self.storage_service.delete_image(storage_path, storage_type)
-                    except Exception:
-                        logger.warning("Could not clean up superseded opening image", exc_info=True)
-                raise ValueError("开场插画已变更，请刷新后重试")
+                    delete_unreferenced_file(self.db, self.storage_service, storage_path, storage_type)
+                raise ImageWriteConflict()
             self.db.add(image_model)
             self.db.commit()
             self.db.refresh(image_model)
 
-            if old_file and old_file != (storage_path, storage_type):
-                try:
-                    self.storage_service.delete_image(*old_file)
-                except Exception:
-                    logger.warning("Could not remove the previous opening image", exc_info=True)
+            if previous and old_file != (storage_path, storage_type):
+                delete_unreferenced_file(
+                    self.db, self.storage_service, previous.storage_path, previous.storage_type,
+                    retired=previous,
+                )
             logger.info(f"Opening illustration regenerated: image_id={image_model.image_id}")
             return image_model
 
+        except ImageWriteConflict:
+            raise
         except ContentInspectionError as e:
             logger.warning(f"Content inspection failed for illustration: {e}")
             raise ImageContentError(str(e), e.original_prompt or "")

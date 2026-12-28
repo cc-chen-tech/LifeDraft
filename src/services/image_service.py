@@ -8,6 +8,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Union
 
+from sqlalchemy import String, cast
 from sqlalchemy.orm import Session
 
 from config.prompts._helpers import scene_era_label, scene_redraw_prompt
@@ -23,7 +24,7 @@ from src.services.image import ImageServiceError as ImageServiceError
 from src.services.image import scene_references
 from src.services.image.character_service import CharacterImageService
 from src.services.image.collection_keys import LANDMARK_PREFIX, active_named_image
-from src.services.image.ownership import ImageWriteOrigin, StoredImage
+from src.services.image.ownership import ImageWriteOrigin, StoredImage, delete_unreferenced_file
 from src.services.image.scene_service import SceneImageService
 from src.services.image.scene_prefetch import DailyScene, PreparedScene
 from src.services.image.scene_source import (
@@ -319,9 +320,12 @@ class ImageService:
             SceneImage.game_id == game_id,
             SceneImage.round_number == round_number,
         )
-        current_scene = selected.populate_existing().first()
-        if current_scene is None:
+        # Compare the exact SQLite timestamp, even for older imports without microseconds.
+        stamp = cast(SceneImage.created_at, String)
+        found = selected.add_columns(stamp).populate_existing().first()
+        if found is None:
             raise ValueError("场景插画已变更，请刷新后重试")
+        current_scene: SceneImage = found[0]
         week = int(current_scene.week)
         source = scene_source(saved_scene_state(self.db, game_id), week, round_number)
         if guard is not None:
@@ -337,7 +341,14 @@ class ImageService:
         stale_text = not source.accepts_text(story_text, stage, redraw=True)
         if not source.includes(current_scene) or stale_text:
             raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
-        # Each render gets a unique path. Capture the version before the provider call.
+        # An imported or restored row can reuse both the ID and the original file.
+        selected = selected.filter(
+            SceneImage.week == week,
+            SceneImage.stage == current_scene.stage,
+            SceneImage.day_index == current_scene.day_index,
+            SceneImage.story_date == current_scene.story_date,
+            stamp == found[1],
+        )
         old_source_key = current_scene.source_key
         old_storage_path = current_scene.storage_path
         old_storage_type = current_scene.storage_type
@@ -466,25 +477,16 @@ class ImageService:
             except Exception:
                 self.db.rollback()
                 if (old_storage_path, old_storage_type) != (storage_path, storage_type):
-                    # A lost commit acknowledgement can leave the new file live.
-                    # If the DB is unavailable, keep the file rather than risk deleting it.
-                    try:
-                        published = selected.filter(SceneImage.storage_path == storage_path).first()
-                        if published is None:
-                            self.storage_service.delete_image(storage_path, storage_type)
-                    except Exception:
-                        logger.warning("Could not clean up unpublished scene file", exc_info=True)
+                    # A lost commit acknowledgement may have published this file.
+                    delete_unreferenced_file(self.db, self.storage_service, storage_path, storage_type)
                 raise
             self.db.refresh(current_scene)
 
             # Keep the original file until the new reference is committed.
             if old_storage_path and (old_storage_path, old_storage_type) != (storage_path, storage_type):
-                try:
-                    self.storage_service.delete_image(
-                        str(old_storage_path), str(old_storage_type) if old_storage_type else None,
-                    )
-                except Exception:
-                    logger.warning("Could not remove the previous scene file", exc_info=True)
+                delete_unreferenced_file(
+                    self.db, self.storage_service, str(old_storage_path), str(old_storage_type),
+                )
             return current_scene
 
         except (SceneRedrawConflict, SceneVersionConflict):

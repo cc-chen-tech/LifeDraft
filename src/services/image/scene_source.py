@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -16,9 +15,8 @@ from src.game.daily_timeline import is_daily_timeline
 from src.game.pending_weekly_scene import pending_weekly_scene
 from src.game.story_scene_version import scene_version_key, story_text, weekly_result_key
 from src.services.image import ImageServiceError
+from src.services.image.ownership import delete_unreferenced_file
 from src.services.image_storage import ImageStorageService
-
-logger = logging.getLogger(__name__)
 
 
 class SceneVersionConflict(ImageServiceError):
@@ -309,10 +307,7 @@ def commit_scene(
         # an absolute legacy path that might have been supplied by a custom store.
         if storage_type == "local" and not path.startswith(f"{game_id}/round_scene/"):
             return
-        try:
-            storage.delete_image(path, storage_type)
-        except Exception:
-            logger.warning("Could not remove unused scene asset game=%s", game_id)
+        delete_unreferenced_file(db, storage, path, storage_type)
 
     try:
         source = current_source()
@@ -358,13 +353,6 @@ def commit_scene(
         return row
     except Exception:
         db.rollback()
-        # A lost acknowledgement can leave this path live. Never remove a published file.
-        try:
-            if (
-                db.query(SceneImage.scene_id).filter_by(game_id=game_id, storage_path=path).first()
-                is None
-            ):
-                discard_unused()
-        except Exception:
-            logger.warning("Could not verify unused scene asset game=%s", game_id)
+        # A lost acknowledgement can leave this path live in another transaction.
+        discard_unused()
         raise

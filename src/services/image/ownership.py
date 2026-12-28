@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 import hashlib
 import json
+import logging
 from pathlib import Path
 from typing import Optional, cast
 
@@ -15,6 +16,9 @@ from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSele
 from src.database.state_repository import StateRepository
 from src.services.image import ImageServiceError
 from src.services.image_storage import ImageStorageService
+
+
+logger = logging.getLogger(__name__)
 
 
 def lock_image_game(db: Session, game_id: int) -> bool:
@@ -66,30 +70,62 @@ class StoredImage:
 
     def can_remove_file(self, db: Session, storage: ImageStorageService) -> bool:
         """Keep a file if any other row or active image may still use it."""
-        key = storage.deletion_key(self.storage_path, self.storage_type)
-        if not key:
-            return False
-        # Narrow results by the filename without interpreting SQL wildcards.
-        # The path prefix may refer to another installation of this store.
+        return _unreferenced(db, storage, self.storage_path, self.storage_type, self)
+
+
+def delete_unreferenced_file(
+    db: Session,
+    storage: ImageStorageService,
+    path: str,
+    storage_type: str,
+    *,
+    retired: Optional[StoredImage] = None,
+) -> None:
+    """Best-effort cleanup of an old image or an unpublished render."""
+    try:
+        if _unreferenced(db, storage, path, storage_type, retired):
+            storage.delete_image(path, storage_type)
+    except Exception as exc:
+        logger.warning("Could not clean up image file: %s", type(exc).__name__)
+
+
+def _unreferenced(
+    db: Session,
+    storage: ImageStorageService,
+    path: str,
+    storage_type: str,
+    retired: Optional[StoredImage],
+) -> bool:
+    key = storage.deletion_key(path, storage_type)
+    if not key:
+        return False
+    # A file may be shared by a different game, a migrated path or another
+    # kind of record. Never exempt a row just because the path matches.
+    matches = storage.reference_matcher(key, storage_type)
+    references = db.query(Image.image_id, Image.storage_path)
+    scenes = db.query(SceneImage.storage_path)
+    if storage_type == "oss":
+        # An object key always retains its filename. A local symbolic link
+        # can have any name. Stream only IDs and paths for the local check.
         filename = Path(key).name
-        references = db.query(Image).filter(
-            Image.storage_path.endswith(filename, autoescape=True)
-        ).populate_existing()
-        for row in references:
-            if not row.is_active and self.capture(row) == self:
+        references = references.filter(Image.storage_path.endswith(filename, autoescape=True))
+        scenes = scenes.filter(SceneImage.storage_path.endswith(filename, autoescape=True))
+    for image_id, reference in references.yield_per(256):
+        if retired is not None and image_id == retired.image_id:
+            current = retired.reload(db)
+            if current is not None and not current.is_active:
                 continue
-            if storage.references_key(str(row.storage_path), key, self.storage_type):
-                return False
-        if db.query(PortraitCandidateSlot).filter_by(image_id=self.image_id).first():
+        if matches(str(reference)):
             return False
-        if db.query(PortraitSelection).filter_by(image_id=self.image_id).first():
+    if retired is not None and retired.image_id is not None:
+        if db.query(PortraitCandidateSlot).filter_by(image_id=retired.image_id).first():
             return False
-        scenes = db.query(SceneImage.storage_path).filter(
-            SceneImage.storage_path.endswith(filename, autoescape=True)
-        )
-        return not any(
-            storage.references_key(str(path), key, self.storage_type) for (path,) in scenes
-        )
+        if db.query(PortraitSelection).filter_by(image_id=retired.image_id).first():
+            return False
+    return not any(
+        matches(str(reference))
+        for (reference,) in scenes.yield_per(256)
+    )
 
 
 @dataclass(frozen=True)
