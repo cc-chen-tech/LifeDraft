@@ -322,3 +322,68 @@ def test_absolute_week_is_not_a_duration_and_dates_are_not_quantities():
         "借来2026本书。",
     ):
         assert validate_or_fallback_life_summary(value, history, 9, 9) != value
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "资料不足，无法生成总结。",
+        "请提供完整的故事内容。",
+        "...",
+        "历时一百天。",
+        "这4周平静地度过了。",
+    ),
+)
+def test_refusals_and_other_invalid_completions_are_not_valid_summaries(value):
+    history = [{"week": 0, "story_text": "她恢复上课。"}]
+    assert validate_or_fallback_life_summary(value, history, 1, 1) != value
+
+
+def test_migration_preserves_non_mirrored_chapters_and_missing_continuations():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    legacy = {
+        "week": 2,
+        "round_history": [{"week": 1, "round": 0, "event_description": "重逢。"}],
+        "story_history": [
+            {"week": 0, "round": 2, "story": "旧城告别。", "choice": "寄信"},
+            {"week": 1, "round": 0, "story": "重逢。", "continuation": "去公园散步。"},
+        ],
+        "decision_history": [{"week": 1, "round": 0, "event": "重逢...", "choice": "拥抱"}],
+    }
+    state = migrate_legacy_state(legacy)
+    state["day_history"].append({"day_index": 8, "event_description": "共同回家。"})
+    entries = life_history(state)
+    assert [e["story_text"] for e in entries] == [
+        "旧城告别。",
+        "重逢。\n去公园散步。",
+        "共同回家。",
+    ]
+    assert [e["choice_text"] for e in entries] == ["寄信", "拥抱", ""]
+    assert life_history(state, 1) == entries[1:]
+
+
+def test_first_new_daily_choice_keeps_old_unmirrored_story_only_save():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    state = migrate_legacy_state(
+        {
+            "week": 2,
+            "story_history": [{"week": 0, "round": 0, "story": "她结识了李红。"}],
+        }
+    )
+    state["day_history"].append({"day_index": 14, "event_description": "李红离开了。"})
+    assert [e["story_text"] for e in life_history(state)] == ["她结识了李红。", "李红离开了。"]
+
+
+@pytest.mark.parametrize("quantity", (1, 2026, 9, 18))
+def test_parent_does_not_turn_calendar_labels_or_transitions_into_facts(quantity):
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    child = Evidence(
+        1, 1, "第1周：第1周，2026年9月1日，她收到了来信。；转场：18点，夜幕降临。", ("child",)
+    )
+    assert validated_summary(f"她收到了{quantity}封信。", child) is None

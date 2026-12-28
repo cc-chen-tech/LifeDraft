@@ -2134,7 +2134,13 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Clear Session For Debug Api Games  Game Id  Session Debug Delete"
+                }
               }
             }
           },

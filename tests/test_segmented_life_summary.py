@@ -192,3 +192,73 @@ async def test_async_summary_preflight_allows_frontend_header():
             },
         )
         assert response.status_code == 200
+
+
+@pytest.mark.parametrize("leaf", [True, False])
+@pytest.mark.asyncio
+async def test_stop_without_summary_is_not_cached_at_any_level(leaf):
+    ok = ("收到一封信。", "stop")
+    refusal = [("抱歉，我无法为您完成这个请求。", "stop"), ("{}", "stop")]
+    replies = refusal + [ok] * 4 if leaf else [ok] * 3 + refusal + [ok]
+    with saved_story(*replies) as (game, user, loop, requests):
+        loop.player_state.day_history = archive()
+        url = f"/api/games/{game}/summary"
+        async with client_for(user) as client:
+            failed = await finish(client, url, await client.post(url, json={"weeks": None}))
+            assert failed.get("status") == "failed"
+            assert len(requests) == (2 if leaf else 5)
+            final = await finish(client, url, await client.post(url, json={"weeks": None}))
+            assert final["summary_text"] == ok[0] and len(requests) == 6
+
+
+@pytest.mark.asyncio
+async def test_retry_protects_all_parts_of_the_current_snapshot_from_cache_eviction(monkeypatch):
+    import src.database.life_summary_repository as cache
+
+    monkeypatch.setattr(cache, "_MAX_MEMOS", 1)
+    good, invalid = ("她寄出家书。", "stop"), ("资料不足，无法生成总结。", "stop")
+    with saved_story(good, good, invalid, invalid, good, good) as (game, user, loop, requests):
+        loop.player_state.day_history = archive()
+        url = f"/api/games/{game}/summary"
+        async with client_for(user) as client:
+            assert (await finish(client, url, await client.post(url, json={"weeks": None})))[
+                "status"
+            ] == "failed"
+            session_store.remove(game, user)
+            session_store.put(game, loop, user_id=user)
+            summary = await finish(client, url, await client.post(url, json={"weeks": None}))
+            assert summary.get("summary_text") == good[0]
+            assert len(requests) == 6
+
+
+def test_summary_workers_can_be_stopped_and_restarted():
+    from src.services.life_summary import summary_workers, shutdown_summary_workers
+
+    pool = summary_workers()
+    shutdown_summary_workers()
+    shutdown_summary_workers()
+    assert pool is not summary_workers()
+    with pytest.raises(RuntimeError):
+        pool.submit(str, "no more jobs")
+
+
+@pytest.mark.asyncio
+async def test_change_during_poll_validation_cannot_publish_an_old_result(monkeypatch):
+    from src.api.routers.gameplay import summary as route
+
+    with saved_story(("信收到了。", "stop")) as (game, user, loop, requests):
+        loop.player_state.day_history = archive()[:1]
+        url = f"/api/games/{game}/summary"
+        async with client_for(user) as client:
+            first = await client.post(url, json={"weeks": None})
+            await finish(client, url, first)
+            original = route.fingerprint
+
+            def settle_during_validation(history):
+                loop.player_state.day_history.append(archive()[1])
+                return original(history)
+
+            monkeypatch.setattr(route, "fingerprint", settle_during_validation)
+            response = await client.get(url + "/" + first.json()["job_id"])
+            assert response.status_code == 409
+            assert len(requests) == 1

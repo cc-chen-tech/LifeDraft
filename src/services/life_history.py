@@ -1,7 +1,9 @@
 """Read completed story records without modifying the game's live state."""
 
 from collections import defaultdict
-from typing import Any
+from typing import Any, Optional
+
+from src.game.daily_timeline import legacy_position_day_index
 
 
 def _index(value: object) -> bool:
@@ -58,9 +60,16 @@ def _weekly_history(player: Any) -> list[dict[str, Any]]:
     return entries
 
 
-def life_history(player: Any, weeks: int | None = None) -> list[dict[str, Any]]:
+def life_history(player: Any, weeks: Optional[int] = None) -> list[dict[str, Any]]:
     """Daily records supersede the mirrored weekly history of migrated saves."""
+    weekly = _weekly_history(player)
     entries = []
+    # Migration only projects round_history. Older story-only chapters and
+    # missing choices/continuations can survive exclusively in the v1 lists.
+    legacy: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for item in weekly:
+        legacy[legacy_position_day_index(item["week"], item["round"])].append(item)
+    first_native: Optional[int] = None
     for day in completed_days(player):
         story = _original(day, "event_description")
         if not story:
@@ -75,9 +84,20 @@ def life_history(player: Any, weeks: int | None = None) -> list[dict[str, Any]]:
             )
         choice = _original(day, "choice")
         continuation = _original(day, "story_continuation")
+        index = day["day_index"]
+        if "legacy_week" in day or "legacy_event_description" in day:
+            if legacy.get(index):
+                mirror = legacy[index].pop(0)
+                if not story or (
+                    story == day.get("legacy_event_description")
+                    and mirror["story_text"].startswith(story + "\n")
+                ):
+                    story = mirror["story_text"]
+                choice = choice or mirror.get("choice_text", "")
+        elif story or choice or continuation:
+            first_native = index if first_native is None else first_native
         if not (story or choice or continuation):
             continue
-        index = day["day_index"]
         entries.append(
             {
                 "week": index // 7,
@@ -89,7 +109,20 @@ def life_history(player: Any, weeks: int | None = None) -> list[dict[str, Any]]:
             }
         )
     if not entries:
-        entries = _weekly_history(player)
+        entries = weekly
+    elif legacy:
+        # An unmarked native day supersedes any stale weekly snapshot at or
+        # beyond that position (for example a branch opened after rewinding).
+        for index, missing in legacy.items():
+            if first_native is None or index < first_native:
+                entries.extend(missing)
+        entries.sort(
+            key=lambda item: (
+                item["day_index"]
+                if "day_index" in item
+                else legacy_position_day_index(item["week"], item["round"])
+            )
+        )
     if weeks:
         distinct = list(dict.fromkeys(item["week"] for item in entries))
         if len(distinct) > weeks:

@@ -321,6 +321,13 @@ describe('API Error Handling', () => {
       }
     });
 
+    it('rejects a missing summary even when the server returns 200', async () => {
+      for (const body of [{}, { summary_text: '  ' }, { summary_text: null }]) {
+        (global.fetch as jest.Mock).mockReturnValueOnce(mockFetchResponse(body));
+        await expect(api.gameplay.generateSummary(1, { weeks: null })).rejects.toThrow();
+      }
+    });
+
     it('aborts a stalled life-summary request instead of waiting indefinitely', async () => {
       jest.useFakeTimers();
       global.fetch = jest.fn((_url: string, options?: RequestInit) => new Promise((_resolve, reject) => {

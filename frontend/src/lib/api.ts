@@ -411,7 +411,9 @@ async function generateSummary(
       ...request, method: 'GET', cache: 'no-store',
     });
   }
-  return result;
+  const text = result?.summary_text || (result as { summary?: string })?.summary;
+  if (typeof text !== 'string' || !text.trim()) throw new Error('life_summary_incomplete');
+  return { ...result, summary_text: text };
 }
 
 export const api = {

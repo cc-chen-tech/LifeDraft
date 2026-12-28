@@ -9,7 +9,7 @@ This module provides endpoints for:
 
 import asyncio
 import logging
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Optional, Union
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import JSONResponse
@@ -80,7 +80,7 @@ async def get_game_state(
     # ★ 关键修复：不再主动从 round_history 恢复故事
     # 原因：前端在 result 阶段已经有完整故事（原故事+续写），不应该被旧故事覆盖
     # 故事恢复应该只在特定场景下进行（如页面刷新后重新加载）
-    current_event: dict[str, Any] | None = None
+    current_event: Optional[dict[str, Any]] = None
     logger.info(
         f"[GetGameState] game_loop.current_event exists: {game_loop.current_event is not None}"
     )
@@ -144,7 +144,7 @@ async def generate_summary(
     req: GenerateSummaryRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
     prefer: Annotated[Optional[str], Header()] = None,
-) -> JSONResponse | dict[str, Any]:
+) -> Union[JSONResponse, dict[str, Any]]:
     """Start only on explicit request. Older clients can still await one response."""
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
@@ -179,7 +179,15 @@ async def generate_summary(
         or job.status == "failed"
         or job.fallback
     ):
-        job = LifeSummaryJob(game_id, user_id, req.weeks, signature, len(parts))
+        # Failed synchronous and anonymous requests may have no durable cache.
+        previous = (
+            job.checkpoints
+            if isinstance(job, LifeSummaryJob) and job.signature == signature
+            else {}
+        )
+        job = LifeSummaryJob(
+            game_id, user_id, req.weeks, signature, len(parts), checkpoints=previous.copy()
+        )
         session.life_summary = job
 
         def current() -> bool:
@@ -196,7 +204,19 @@ async def generate_summary(
     if asynchronous:
         return _progress(job)
     if job.task:
-        await asyncio.shield(job.task)
+        try:
+            await asyncio.wait_for(asyncio.shield(job.task), timeout=27)
+        except asyncio.TimeoutError:
+            # Keep the same task available for the next request without waiting
+            # beyond the original browser's 30-second request deadline.
+            raise HTTPException(status_code=409, detail="life_summary_still_running") from None
+    if (
+        session.life_summary is not job
+        or session.game_loop is not game_loop
+        or getattr(session, "retired", False) is True
+        or life_history(game_loop.player_state, req.weeks) != history
+    ):
+        raise HTTPException(status_code=409, detail="stale_life_summary")
     if job.result is None:
         raise HTTPException(status_code=503, detail="life_summary_incomplete")
     return job.result
@@ -204,7 +224,7 @@ async def generate_summary(
 
 @router.get(
     "/{game_id}/summary/{job_id}",
-    response_model=LifeSummaryResult | LifeSummaryProgress,
+    response_model=Union[LifeSummaryResult, LifeSummaryProgress],
     response_model_exclude_none=True,
     responses={202: {"model": LifeSummaryProgress}},
 )
@@ -224,7 +244,12 @@ async def life_summary_progress(
         return _progress(job)
     history = life_history(session.game_loop.player_state, job.weeks)
     signature = await asyncio.to_thread(fingerprint, history)
-    if session.retired or session.life_summary is not job or signature != job.signature:
+    if (
+        session.retired
+        or session.life_summary is not job
+        or signature != job.signature
+        or life_history(session.game_loop.player_state, job.weeks) != history
+    ):
         raise HTTPException(status_code=409, detail="stale_life_summary")
     return JSONResponse(job.result, headers={"Cache-Control": "no-store"})
 

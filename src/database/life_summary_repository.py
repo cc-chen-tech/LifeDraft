@@ -1,6 +1,7 @@
 """Bounded per-save checkpoints. Never keep a DB session open across AI calls."""
 
 import logging
+from typing import Optional
 
 from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,7 +12,7 @@ logger = logging.getLogger(__name__)
 _MAX_MEMOS = 512
 
 
-def read_summary(game_id: int, user_id: int, digest: str) -> str | None:
+def read_summary(game_id: int, user_id: int, digest: str) -> Optional[str]:
     try:
         with SessionLocal() as db:
             return db.scalar(
@@ -36,21 +37,29 @@ def remember_summary(game_id: int, user_id: int, digest: str, summary: str) -> N
             ):
                 return
             db.merge(LifeSummaryMemo(game_id=game_id, digest=digest, summary=summary))
-            db.flush()
-            oldest = (
-                select(LifeSummaryMemo.digest)
-                .where(LifeSummaryMemo.game_id == game_id)
-                .order_by(LifeSummaryMemo.created_at.desc(), LifeSummaryMemo.digest)
-                .offset(_MAX_MEMOS)
-            )
-            db.execute(
-                delete(LifeSummaryMemo)
-                .where(
-                    LifeSummaryMemo.game_id == game_id,
-                    LifeSummaryMemo.digest.in_(oldest),
-                )
-                .execution_options(synchronize_session=False)
-            )
     except SQLAlchemyError as exc:
         # A concurrent delete, duplicate writer or busy cache must not discard a valid result.
         logger.warning("Could not checkpoint life summary (%s)", type(exc).__name__)
+
+
+def prune_summaries(game_id: int, user_id: int, active: set[str]) -> None:
+    """Evict only after the reduction, never a sibling it has yet to read."""
+    try:
+        with SessionLocal.begin() as db:
+            oldest = db.scalars(
+                select(LifeSummaryMemo.digest)
+                .join(Game)
+                .where(Game.game_id == game_id, Game.user_id == user_id)
+                .order_by(LifeSummaryMemo.created_at.desc(), LifeSummaryMemo.digest)
+                .offset(_MAX_MEMOS)
+            )
+            expired = [key for key in oldest if key not in active]
+            for offset in range(0, len(expired), 400):
+                db.execute(
+                    delete(LifeSummaryMemo).where(
+                        LifeSummaryMemo.game_id == game_id,
+                        LifeSummaryMemo.digest.in_(expired[offset : offset + 400]),
+                    )
+                )
+    except SQLAlchemyError as exc:
+        logger.warning("Life summary cache pruning deferred (%s)", type(exc).__name__)

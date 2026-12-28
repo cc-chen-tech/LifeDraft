@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 import re
-from typing import List, Mapping, Sequence
+from typing import List, Mapping, Optional, Sequence
 
 from src.ai.budgets import format_information_budget_requirement, resolve_information_budget
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.summary_generator import compact_display_summary, display_summary_overflow_fallback
+from src.ai.summary_quality import usable_summary
 from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, chapter, range_label
 from src.utils.financial_narrative import (
     contains_authoritative_financial_state,
@@ -28,7 +29,7 @@ _WEEK_NUMBER = r"[一二两三四五六七八九十\d]+"
 _WEEKS = re.compile(rf"第({_WEEK_NUMBER})(?:[-至到]第?({_WEEK_NUMBER}))?周")
 _DATE = re.compile(r"(\d{1,4})[年-](\d{1,2})[月-](\d{1,2})日?")
 _DURATION = re.compile(
-    r"(?:半|数|几|[零〇一二两三四五六七八九十百\d]+)个?(?:星期|周|月|年)|"
+    r"(?:半|数|几|[零〇一二两三四五六七八九十百\d]+)个?(?:星期|周|月|年|天)|"
     r"half a year|one year|several years",
     re.I,
 )
@@ -186,17 +187,29 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
         ):
             return True
     # Ordinals are metadata. "第1周" must never support "寄出1封信".
-    facts = _LABEL.sub("", part.text)
+    # Parent prompts include time labels inside child prose as well. Neither
+    # those ordinals nor generated transition copy is evidence of a quantity.
+    evidence = re.sub(r"；转场：[^\n]*", "", part.text)
+    facts = _WEEKS.sub("", _LABEL.sub("", evidence))
+    facts = re.sub(r"第\d+(?:天|回合)|\d{4}年|\d{1,2}月\d{1,2}日", "", _DATE.sub("", facts))
     body = _WEEKS.sub("", summary)
-    for date in _DATE.finditer(summary):
-        year, month, day = map(int, date.groups())
-        if f"{year:04}-{month:02}-{day:02}" in part.text or date[0] in part.text:
-            body = body.replace(date[0], "")
     body = re.sub(rf"(?<![\d.]){span}周", "", body)
     for ordinal in re.findall(r"第\d+(?:天|回合)", body):
-        if ordinal not in part.text:
+        if ordinal not in evidence:
             return True
         body = body.replace(ordinal, "")
+    for date in _DATE.finditer(evidence):
+        year, month, day = map(int, date.groups())
+        for value in (
+            f"{year:04}-{month:02}-{day:02}",
+            f"{year}年{month}月{day}日",
+            f"{year}年",
+            f"{month}月{day}日",
+        ):
+            body = re.sub(rf"(?<!\d){value}(?!\d)", "", body)
+    for date in re.findall(r"\d{4}年|\d{1,2}月\d{1,2}日", body):
+        if date in evidence:
+            body = body.replace(date, "")
     for duration in _DURATION.findall(body):
         if duration in facts:
             continue
@@ -206,7 +219,7 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     return bool(set(_NUMBER_PATTERN.findall(body)) - set(_NUMBER_PATTERN.findall(facts)))
 
 
-def validated_summary(summary: str, part: Evidence) -> str | None:
+def validated_summary(summary: str, part: Evidence) -> Optional[str]:
     """Only a valid provider result may be cached or used by a parent stage."""
     if not isinstance(summary, str):
         return None
@@ -214,9 +227,8 @@ def validated_summary(summary: str, part: Evidence) -> str | None:
     if (
         not summary
         or len(summary) > _LIFE_SUMMARY_OUTPUT_MAX_CHARS
-        or summary in {display_summary_overflow_fallback("zh"), "None", "null"}
+        or not usable_summary(summary)
         or _unsafe_claim(summary)
-        or contains_authoritative_financial_state(summary)
         or _unsupported_fact(summary, part)
     ):
         return None

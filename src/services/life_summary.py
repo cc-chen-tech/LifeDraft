@@ -9,12 +9,13 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
+from threading import Lock
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Optional, Union
 from uuid import uuid4
 
 from config.settings import settings
-from src.database.life_summary_repository import read_summary, remember_summary
+from src.database.life_summary_repository import prune_summaries, read_summary, remember_summary
 from src.services.life_summary_grounding import (
     build_grounded_fallback,
     evidence_prompt,
@@ -29,7 +30,24 @@ _SYSTEM = (
 )
 # Schedule one window per job at a time. Long saves share capacity fairly and
 # cannot fill the default thread pool used for interactive story requests.
-_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="life-summary")
+_workers: Optional[ThreadPoolExecutor] = None
+_lock = Lock()
+
+
+def summary_workers() -> ThreadPoolExecutor:
+    global _workers
+    with _lock:
+        if _workers is None:
+            _workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="life-summary")
+        return _workers
+
+
+def shutdown_summary_workers(wait: bool = True) -> None:
+    global _workers
+    with _lock:
+        pool, _workers = _workers, None
+    if pool:
+        pool.shutdown(wait=wait, cancel_futures=True)
 
 
 def fingerprint(*values: object) -> str:
@@ -40,18 +58,19 @@ def fingerprint(*values: object) -> str:
 @dataclass
 class LifeSummaryJob:
     game_id: int
-    user_id: int | None
-    weeks: int | None
+    user_id: Optional[int]
+    weeks: Optional[int]
     signature: str
     total_parts: int
     job_id: str = field(default_factory=lambda: uuid4().hex)
+    checkpoints: dict[str, str] = field(default_factory=dict)
     fallback: bool = False
     completed_parts: int = 0
     status: str = "summarizing"
-    result: dict[str, Any] | None = None
-    task: asyncio.Task[None] | None = None
+    result: Optional[dict[str, Any]] = None
+    task: Optional[asyncio.Task[None]] = None
 
-    def progress(self) -> dict[str, str | int]:
+    def progress(self) -> dict[str, Union[str, int]]:
         return {
             "job_id": self.job_id,
             "status": self.status,
@@ -66,7 +85,7 @@ class LifeSummaryJob:
         final: bool,
         attempts: int,
         current: Callable[[], bool],
-    ) -> tuple[str, str] | None:
+    ) -> Optional[tuple[str, str]]:
         prompt = evidence_prompt(part, final=final)
         model = getattr(getattr(generator, "ai_client", None), "model", None)
         key = fingerprint(
@@ -78,10 +97,11 @@ class LifeSummaryJob:
             prompt,
             part.sources,
         )
-        if self.user_id is not None:
+        cached = self.checkpoints.get(key)
+        if not cached and self.user_id is not None:
             cached = read_summary(self.game_id, self.user_id, key)
-            if cached and validated_summary(cached, part) == cached:
-                return key, cached
+        if cached and validated_summary(cached, part) == cached:
+            return key, cached
 
         for _ in range(attempts):
             if not current():
@@ -118,6 +138,8 @@ class LifeSummaryJob:
         legacy: bool,
     ) -> None:
         """A parent consumes every validated child, or no result is published."""
+        workers = summary_workers()
+        result = None
         one_shot = legacy and len(parts) == 1
         try:
             while parts:
@@ -126,7 +148,7 @@ class LifeSummaryJob:
                 summaries: list[Evidence] = []
                 for part in parts:
                     value = await asyncio.get_running_loop().run_in_executor(
-                        _WORKERS,
+                        workers,
                         copy_context().run,
                         self._generate,
                         generator,
@@ -145,6 +167,7 @@ class LifeSummaryJob:
                         text = build_grounded_fallback(history, part.start_week, part.end_week)
                     else:
                         key, text = value
+                        self.checkpoints[key] = text
                         if not final:
                             label = range_label(part.start_week, part.end_week)
                             summaries.append(
@@ -157,7 +180,7 @@ class LifeSummaryJob:
                             )
                     self.completed_parts += 1
                     if final:
-                        self.result = {
+                        result = {
                             "start_week": part.start_week,
                             "end_week": part.end_week,
                             "story_count": len(history),
@@ -171,5 +194,11 @@ class LifeSummaryJob:
         except Exception as exc:
             logger.error("Could not generate life summary (%s)", type(exc).__name__)
         finally:
-            if self.result is None:
+            if self.user_id is not None and self.checkpoints and current():
+                await asyncio.to_thread(
+                    prune_summaries, self.game_id, self.user_id, set(self.checkpoints)
+                )
+            if result is None or not current():
                 self.status = "failed"
+            else:
+                self.result = result
