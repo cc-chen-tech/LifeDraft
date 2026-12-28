@@ -57,3 +57,40 @@ def qualify_generated_world_facts(
         if _needs_qualification(value):
             qualified[field] = f"{qualifier}{value}"
     return qualified
+
+
+def concise_generated_world(
+    world_setting: Mapping[str, object], language: str = "zh"
+) -> Dict[str, object]:
+    """Trim verbose model output at sentence boundaries before initial persistence.
+
+    Keep a qualification on every affected field: fields may be read separately
+    from the grouped world view. Never truncate a sentence containing a caveat.
+    """
+    concise = dict(world_setting)
+    label = _ZH_QUALIFIER if language == "zh" else _EN_QUALIFIER
+    for key in ("world_description", "technology_level", "social_system", "economy"):
+        value = world_setting.get(key)
+        if not isinstance(value, str):
+            continue
+        marked = _ZH_QUALIFIER in value or _EN_QUALIFIER in value
+        body = value.replace(_ZH_QUALIFIER, "").replace(_EN_QUALIFIER, "").strip()
+        if marked:
+            body = re.sub(r"(?:以上|上述|生成)?内容不构成现实法律、合规或经济建议。?$", "", body)
+        # Keep the first complete sentence even when it exceeds the target.
+        budget = 120 if key == "world_description" else 65
+        if language != "zh":
+            budget *= 4
+        sentences = re.split(r"(?<=[。！？])(?![”」])|(?<=[.!?])\s+", body)
+        kept: list[str] = []
+        for segment in sentences:
+            sentence = segment.strip()
+            if not sentence or sentence in kept:
+                continue
+            if kept and len(sentence) > budget:
+                break
+            kept.append(sentence)
+            budget -= len(sentence)
+        text = ("" if language == "zh" else " ").join(kept)
+        concise[key] = (label if marked and text else "") + text
+    return qualify_generated_world_facts(concise, language=language)

@@ -13,7 +13,7 @@ interface GameListState {
   presets: PresetInfo[];
 
   // Actions
-  fetchSavedGames: () => Promise<void>;
+  fetchSavedGames: () => Promise<GameListItem[]>;
   fetchPresets: () => Promise<void>;
   deleteGame: (gameId: number) => Promise<void>;
   deletePreset: (presetId: number) => Promise<void>;
@@ -28,6 +28,7 @@ export const useGameListStore = create<GameListState>((set) => ({
   fetchSavedGames: async () => {
     const savedGames = await api.games.list();
     set({ savedGames });
+    return savedGames;
   },
 
   fetchPresets: async () => {

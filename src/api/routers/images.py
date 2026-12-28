@@ -6,12 +6,14 @@ import json
 import logging
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.params import Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -38,10 +40,15 @@ from src.services.portrait_candidate_jobs import (
 from src.database.models import PortraitCandidateBatch
 from src.database.models import Game
 from src.database.models import Image as ImageModel
-from src.database.models import PortraitImageGenerationJob, User
+from src.database.models import PortraitImageGenerationJob, SceneImage, User
+from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene
+from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
+from src.services.image.scene_source import (
+    SceneSource, SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_history, scene_source,
+)
 from src.services.image_service import (ImageContentError,
                                         ImageProviderServiceError, ImageService,
-                                        ImageServiceError)
+                                        ImageServiceError, SceneRedrawConflict)
 from src.services.image_storage import ImageStorageError, ImageStorageService
 from src.services.portrait_image_jobs import (PortraitImageJobService,
                                               schedule_portrait_image_job)
@@ -60,9 +67,12 @@ SCENE_EVENT_CACHE_TTL = 3600.0  # 1 小时
 SCENE_EVENT_CACHE_MAX_ENTRIES = 1000
 
 
-def _get_event_key(game_id: int, week: int, round_number: int, stage: str) -> str:
+def _get_event_key(
+    game_id: int, week: int, round_number: int, stage: str, source_key: Optional[str] = None
+) -> str:
     """Return the stable SSE cache key for a scene image event."""
-    return f"{game_id}:{week}:{round_number}:{stage}"
+    slot = f"{game_id}:{week}:{round_number}:{stage}"
+    return f"{slot}:{source_key}" if source_key else slot
 
 
 def _scene_input_digest(
@@ -101,6 +111,7 @@ def _publish_scene_image_event(event: Dict[str, Any]) -> None:
         int(event.get("week") or 0),
         int(event.get("round_number") or 0),
         str(event.get("stage") or "result"),
+        event.get("_source_key"),
     )
     with _scene_image_state_lock:
         _scene_image_latest[key] = event
@@ -155,6 +166,67 @@ async def _drain_pending_events() -> None:
         await asyncio.sleep(60)
 
 
+class _SceneReadView:
+    """Intersect the durable story with the owner's in-process view after a rewind."""
+
+    def __init__(self, db: Session, game_id: int, user_id: int):
+        from src.api.session_store import session_store
+
+        self.saved = saved_scene_state(db, game_id)
+        self.history = scene_history(self.saved)
+        session = session_store.get(game_id, user_id)
+        state = session.game_loop.player_state if session else None
+        # Only read existing fields. Never restore a loop or serialize its entire history.
+        self.active = vars(state).copy() if state is not None else None
+        self.active_history = scene_history(self.active) if self.active is not None else {}
+        self.pending = pending_weekly_scene(self.saved)
+        self.active_pending = pending_weekly_scene(self.active or {})
+        self.first_load = self.active_pending is not None and self.active_pending.loaded_from(
+            state, self.saved
+        )
+        if self.first_load:
+            self.pending = self.active_pending
+
+    def physical_slot(self, week: int, number: int) -> tuple[int, int]:
+        if self.pending and (week, number) == self.pending.public:
+            return self.pending.physical
+        return week, number
+
+    def public_fields(
+        self, week: int, number: int, story_date: Any, day_index: Any
+    ) -> dict[str, Any]:
+        if self.pending and (week, number) == self.pending.physical:
+            week, number = self.pending.public
+            story_date, day_index = self.pending.story_date, self.pending.day_index
+        return dict(week=week, round_number=number, story_date=story_date, day_index=day_index)
+
+    def source(self, week: int, number: int) -> Optional[SceneSource]:
+        saved = scene_source(self.saved, week, number, self.history)
+        if self.active is not None:
+            active = scene_source(self.active, week, number, self.active_history)
+            if self.active_pending and (week, number) == self.active_pending.physical:
+                if self.pending != self.active_pending:
+                    return None
+                if self.first_load:
+                    weekly = replace(active, day_index=None, story_date=None)
+                    return saved if weekly == saved else None
+            if active != saved:
+                return active if active.migrated_from(saved) else None
+        return saved
+
+    def read_source(self, week: int, number: int) -> Optional[SceneSource]:
+        # The service still sees a weekly snapshot on first load. Even then,
+        # a row with an explicit conflicting calendar date cannot be displayed.
+        source = self.source(week, number)
+        if source and self.first_load and self.pending and (week, number) == self.pending.physical:
+            return replace(source, day_index=self.pending.day_index, story_date=self.pending.story_date)
+        return source
+
+    def includes(self, row: SceneImage) -> bool:
+        source = self.read_source(int(row.week), int(row.round_number))
+        return source is not None and source.includes(row)
+
+
 @router.get("/scene/events/{game_id}")
 async def scene_image_events(
     request: Request,
@@ -165,6 +237,7 @@ async def scene_image_events(
 ):
     """Stream the latest scene image generation event for a game."""
     verify_game_ownership(db, game_id, user)
+    bind = db.get_bind()
 
     async def event_stream():
         emitted_at: Dict[str, str] = {}
@@ -173,13 +246,42 @@ async def scene_image_events(
             emitted_this_tick = False
             with _scene_image_state_lock:
                 snapshot = list(_scene_image_latest.items())
+            pending = []
             for key, event in snapshot:
                 timestamp = str(event.get("timestamp", ""))
                 if int(event.get("game_id", -1)) != game_id or emitted_at.get(key) == timestamp:
                     continue
-                emitted_this_tick = True
                 emitted_at[key] = timestamp
-                public_event = {k: v for k, v in event.items() if k != "_input_digest"}
+                pending.append(event)
+            if pending:
+                # The request session closes before the first SSE frame. Query once per
+                # pending batch, never for a heartbeat or while awaiting a subscriber.
+                with Session(bind) as reader:
+                    paths = {
+                        event["scene_id"] for event in pending if "_storage_path" in event
+                    }
+                    published = {
+                        row.scene_id: row for row in reader.query(
+                            SceneImage.scene_id, SceneImage.storage_path,
+                            SceneImage.story_date, SceneImage.day_index,
+                        ).filter(SceneImage.game_id == game_id, SceneImage.scene_id.in_(paths))
+                    } if paths else {}
+                    view = _SceneReadView(reader, game_id, user)
+            for event in pending:
+                source = view.read_source(event["week"], event["round_number"])
+                if source is None or not source.matches(event.get("_source_key"), event["stage"]):
+                    continue
+                if "_storage_path" in event:
+                    row = published.get(event["scene_id"])
+                    if (
+                        row is None or row.storage_path != event["_storage_path"]
+                        or not source.matches_date(row.story_date, row.day_index)
+                    ):
+                        continue
+                emitted_this_tick = True
+                public_event = {k: v for k, v in event.items() if not k.startswith("_")}
+                if view.pending and (event["week"], event["round_number"]) == view.pending.physical:
+                    public_event.update(view.public_fields(*view.pending.physical, None, None))
                 yield f"data: {json.dumps(public_event, ensure_ascii=False)}\n\n"
                 emitted_events += 1
 
@@ -252,15 +354,24 @@ def verify_image_ownership(db: Session, image_id: int, user_id: int) -> ImageMod
     Raises:
         HTTPException: 如果图片不存在或不属于该用户
     """
+    return _owned_image(db, image_id, user_id)[0]
+
+
+def _owned_image(db: Session, image_id: int, user_id: int) -> tuple[ImageModel, Game]:
     image = db.query(ImageModel).filter(ImageModel.image_id == image_id).first()
 
     if not image:
         raise HTTPException(status_code=404, detail="图片不存在")
 
-    # 验证游戏归属权
-    verify_game_ownership(db, int(image.game_id), user_id)  # type: ignore[arg-type]
+    game = verify_game_ownership(db, int(image.game_id), user_id)  # type: ignore[arg-type]
+    return image, game
 
-    return image
+
+def _image_write_origin(db: Session, image_id: int, user_id: Optional[int]) -> ImageWriteOrigin:
+    if not user_id:
+        raise HTTPException(status_code=401, detail="未登录")
+    image, game = _owned_image(db, image_id, user_id)
+    return ImageWriteOrigin.capture(image, game)
 
 
 @router.post("/generate", response_model=ImageListResponse)
@@ -506,6 +617,7 @@ def _enqueue_main_portrait_regeneration(
             "entity_key": "player_main",
             "operation": operation,
             "source_image_id": int(source.image_id),
+            "source_fingerprint": StoredImage.capture(source).fingerprint(),
             "feedback": feedback,
             "new_description": new_description,
             "use_deepseek_prompt": use_deepseek_prompt,
@@ -933,7 +1045,7 @@ async def regenerate_opening_illustration(
 async def regenerate_image(
     req: RegenerateImageRequest,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     重新生成图片（保持人物一致性）
@@ -942,12 +1054,7 @@ async def regenerate_image(
     """
     logger.info(f"Regenerating image: id={req.image_id}, feedback={req.feedback}")
 
-    # ★ 权限验证：必须登录
-    if not user:
-        raise HTTPException(status_code=401, detail="未登录")
-
-    # ★ 权限验证：验证图片归属（会自动验证游戏归属）
-    verify_image_ownership(db, req.image_id, user)  # user 已经是 user_id (int)
+    origin = _image_write_origin(db, req.image_id, user)
 
     try:
         service = ImageService(db)
@@ -956,6 +1063,7 @@ async def regenerate_image(
             image_id=req.image_id,
             feedback=req.feedback,
             new_description=req.new_description,
+            expected_origin=origin,
         )
 
         return ImageListResponse(
@@ -991,6 +1099,8 @@ async def regenerate_image(
             status_code=400,
             detail="您的修改描述可能包含敏感内容，无法生成图片。请尝试使用其他描述方式，如：穿着简洁的衣服、换一套服装等。",
         )
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Image regeneration failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1006,7 +1116,7 @@ async def regenerate_image(
 async def regenerate_fresh_image(
     req: RegenerateFreshImageRequest,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     完全重新生成图片（抛弃历史修改）
@@ -1018,12 +1128,7 @@ async def regenerate_fresh_image(
         f"Fresh regenerating image: id={req.image_id}, use_deepseek={req.use_deepseek_prompt}"
     )
 
-    # ★ 权限验证：必须登录
-    if not user:
-        raise HTTPException(status_code=401, detail="未登录")
-
-    # ★ 权限验证：验证图片归属
-    verify_image_ownership(db, req.image_id, user)
+    origin = _image_write_origin(db, req.image_id, user)
 
     try:
         service = ImageService(db)
@@ -1031,6 +1136,7 @@ async def regenerate_fresh_image(
             service.regenerate_fresh_image,
             image_id=req.image_id,
             use_deepseek_prompt=req.use_deepseek_prompt,
+            expected_origin=origin,
         )
 
         return ImageListResponse(
@@ -1066,6 +1172,8 @@ async def regenerate_fresh_image(
             status_code=400,
             detail="生成图片时触发了内容安全审核。请稍后重试，或尝试完全重新生成。",
         )
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Fresh image regeneration failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1147,6 +1255,29 @@ async def get_image_file(
             raise HTTPException(status_code=403, detail="Access denied")
 
         storage_path = str(requested_path)
+        if image_type == "round_scene":
+            # A browser may retain the URL after an edit or rewind. Check the
+            # current row even if cleanup could not remove the old local file.
+            relative = str(requested_path.relative_to(base_path))
+            # Old installations kept absolute paths under a previous data/images
+            # root. Treat the suffix only as a candidate; require the same URL
+            # that the gallery would publish and never open a stored path here.
+            candidates = db.query(SceneImage).filter(
+                SceneImage.game_id == game_id,
+                SceneImage.storage_type == "local",
+                or_(
+                    SceneImage.storage_path.in_((relative, storage_path)),
+                    SceneImage.storage_path.endswith("/data/images/" + relative, autoescape=True),
+                ),
+            ).populate_existing().all()
+            expected_url = storage_service.get_image_url(relative, "local")
+            view = _SceneReadView(db, game_id, user)
+            if not any(
+                storage_service.get_image_url(str(scene.storage_path), "local") == expected_url
+                and view.includes(scene)
+                for scene in candidates
+            ):
+                raise HTTPException(status_code=404, detail="该版本暂无场景插画")
 
         # 检查文件是否存在
         if not storage_service.image_exists(storage_path, "local"):
@@ -1164,6 +1295,10 @@ async def get_image_file(
         elif filename.endswith(".gif"):
             content_type = "image/gif"
 
+        if image_type == "round_scene":
+            return Response(
+                content=image_data, media_type=content_type, headers={"Cache-Control": "private, no-store"},
+            )
         expires_at = datetime.utcnow() + timedelta(hours=1)
         return Response(
             content=image_data,
@@ -1174,6 +1309,8 @@ async def get_image_file(
             },
         )
 
+    except HTTPException:
+        raise
     except ImageStorageError as e:
         logger.error(f"Failed to get image file: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1201,7 +1338,7 @@ async def get_round_scene_image(
     retry: bool = False,  # 仅显式用户操作可清除终态失败并重试
     lookup_only: bool = False,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     获取指定轮次的场景插画
@@ -1214,7 +1351,6 @@ async def get_round_scene_image(
 
     默认在缺图时自动触发生成并返回 202 Accepted，前端可以轮询查询
     """
-    from src.database.models import Game, GameState, SceneImage
 
     # ★ 调试日志：检查认证信息
     cookie_token = request.cookies.get("auth_token") if request else None
@@ -1232,16 +1368,25 @@ async def get_round_scene_image(
     # 查询场景插画 - week 现在是必需参数，总是加入过滤条件
     query = db.query(SceneImage).filter(
         SceneImage.game_id == game_id,
-        SceneImage.round_number == round_number,
+        SceneImage.round_number.in_(lookup_numbers(week, round_number)),
         SceneImage.week == week,  # ★ 必需：总是按周数过滤
     )
 
     if stage:
-        # ★ 指定了阶段，精确查询
-        scene_image = query.filter(SceneImage.stage == stage).first()
-    else:
-        # ★ 未指定阶段，优先返回 result，其次 event
-        scene_image = query.order_by(SceneImage.created_at.desc()).first()
+        query = query.filter(SceneImage.stage == stage)
+    candidates = query.order_by(SceneImage.created_at.desc()).populate_existing().all()
+    view = _SceneReadView(db, game_id, user)
+    game_state = view.saved
+    requested = week, round_number
+    week, round_number = view.physical_slot(*requested)
+    if view.pending and requested == view.pending.physical != view.pending.public:
+        raise HTTPException(status_code=404, detail="该版本暂无场景插画")
+    source = view.read_source(week, round_number)
+    if source is None:
+        raise HTTPException(status_code=404, detail="该版本暂无场景插画")
+    scene_image = next(
+        (row for row in candidates if row.round_number == round_number and source.includes(row)), None
+    )
 
     if scene_image:
         # 构建图片URL
@@ -1253,10 +1398,7 @@ async def get_round_scene_image(
         return {
             "scene_id": scene_image.scene_id,
             "game_id": scene_image.game_id,
-            "week": scene_image.week,  # ★ 返回 week
-            "round_number": scene_image.round_number,
-            "story_date": scene_image.story_date,
-            "day_index": scene_image.day_index,
+            **view.public_fields(week, round_number, scene_image.story_date, scene_image.day_index),
             "stage": scene_image.stage,  # ★ 返回 stage
             "image_url": image_url,
             "scene_description": scene_image.scene_description,
@@ -1269,7 +1411,8 @@ async def get_round_scene_image(
         raise HTTPException(status_code=404, detail="该轮次暂无场景插画")
 
     event_stage = stage or "result"
-    event_key = _get_event_key(game_id, week, round_number, event_stage)
+    source_key = source.key_for(event_stage)
+    event_key = _get_event_key(game_id, week, round_number, event_stage, source_key)
     cached_failure: Optional[Dict[str, Any]] = None
     with _scene_image_state_lock:
         _prune_scene_image_cache_locked()
@@ -1290,24 +1433,6 @@ async def get_round_scene_image(
         f"round={round_number}, stage={stage}. Triggering generation..."
     )
 
-    # 获取游戏信息
-    game = db.query(Game).filter(Game.game_id == game_id).first()
-    if not game:
-        raise HTTPException(status_code=404, detail="游戏不存在")
-
-    latest_state = (
-        db.query(GameState)
-        .filter(GameState.game_id == game_id)
-        .order_by(GameState.state_id.desc())
-        .first()
-    )
-    game_state = (
-        latest_state.state_json if latest_state and latest_state.state_json else game.initial_state
-    )
-    if not isinstance(game_state, dict):
-        logger.warning("[get_round_scene_image] Latest game state is not a dict")
-        game_state = {}
-
     current_event_data = game_state.get("current_event_data") or {}
     if not isinstance(current_event_data, dict):
         current_event_data = {}
@@ -1319,8 +1444,28 @@ async def get_round_scene_image(
     )
     timeline = game_state.get("timeline") or {}
     is_daily = isinstance(timeline, dict) and timeline.get("version") == 2
+    if is_daily:
+        story_text = source.story_text
+    elif source.weekly:
+        # The result view requests the just-completed round, after the
+        # choice has advanced the counter and cleared current_event_data.
+        slot: Optional[tuple[Any, Any]]
+        if current_event_data:
+            slot = (game_state.get("week"), game_state.get("current_round"))
+        else:
+            previous = (game_state.get("round_history") or [{}])[-1]
+            slot = (previous.get("week"), previous.get("round")) if isinstance(previous, dict) else None
+        if slot != (week, round_number):
+            raise HTTPException(status_code=404, detail="该轮次暂无场景插画")
+        story_text = source.text_for(event_stage)
     story_date = timeline.get("current_date") if is_daily else None
     day_index = timeline.get("day_index") if is_daily else None
+    # A delayed request can arrive after a choice advances the day. Only the
+    # current slot may be filled with the current event's text.
+    if is_daily and (
+        not isinstance(day_index, int) or requested != (day_index // 7, day_index)
+    ):
+        raise HTTPException(status_code=404, detail="该日期暂无场景插画")
     character_settings = game_state.get("character_settings") or {}
     if not isinstance(character_settings, dict):
         character_settings = {}
@@ -1368,7 +1513,9 @@ async def get_round_scene_image(
             generation_kwargs["player_image_id"] = player_image_id
         if is_daily:
             generation_kwargs.update(story_date=story_date, day_index=day_index)
-        _trigger_scene_generation_in_background(**generation_kwargs)
+        if source_key is not None:
+            generation_kwargs["source_key"] = source_key
+        _trigger_scene_generation_in_background(**generation_kwargs, owner_id=user)
         logger.info(
             f"[get_round_scene_image] Background generation triggered for "
             f"game={game_id}, week={week}, round={round_number}, stage={event_stage}"
@@ -1387,12 +1534,11 @@ async def get_all_round_scene_images(
     request: Request,
     game_id: int,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     获取游戏的所有场景插画
     """
-    from src.database.models import SceneImage
 
     # ★ 调试日志：检查认证信息
     cookie_token = request.cookies.get("auth_token") if request else None
@@ -1412,8 +1558,11 @@ async def get_all_round_scene_images(
         db.query(SceneImage)
         .filter(SceneImage.game_id == game_id)
         .order_by(SceneImage.week, SceneImage.round_number)
+        .populate_existing()
         .all()
     )
+    view = _SceneReadView(db, game_id, user)
+    scene_images = [row for row in scene_images if view.includes(row)]
 
     storage_service = ImageStorageService()
 
@@ -1421,10 +1570,9 @@ async def get_all_round_scene_images(
         "scenes": [
             {
                 "scene_id": scene.scene_id,
-                "week": scene.week,  # ★ 返回 week
-                "round_number": scene.round_number,
-                "story_date": scene.story_date,
-                "day_index": scene.day_index,
+                **view.public_fields(
+                    int(scene.week), int(scene.round_number), scene.story_date, scene.day_index
+                ),
                 "stage": scene.stage,  # ★ 返回 stage
                 "image_url": storage_service.get_image_url(
                     str(scene.storage_path), str(scene.storage_type)  # type: ignore[arg-type]
@@ -1439,11 +1587,58 @@ async def get_all_round_scene_images(
     }
 
 
+def _scene_guard(db: Session, game_id: int, user_id: int) -> SceneSourceGuard:
+    """Re-read the owner session on each check. Loading a save replaces the loop."""
+    def check(week: int, number: int, expected: SceneSource) -> SceneSource:
+        visible = _SceneReadView(db, game_id, user_id).read_source(week, number)
+        if visible is None or (visible != expected and not visible.migrated_from(expected)):
+            raise SceneVersionConflict()
+        return visible
+
+    return check
+
+
+def _resolve_scene_slot(
+    view: _SceneReadView, week: Optional[int], number: int, date: Optional[str], index: Optional[int],
+) -> tuple[Optional[int], int, Optional[str], Optional[int]]:
+    """Translate the pending day only. Other entries keep their public slot."""
+    pending = view.pending
+    if pending and (week if week is not None else number // 7, number) == pending.public:
+        if date not in (None, pending.story_date) or index not in (None, pending.day_index):
+            raise SceneVersionConflict()
+        return pending.physical[0], pending.physical[1], pending.story_date, pending.day_index
+    if pending and (week, number) == pending.physical:
+        raise SceneVersionConflict()
+    return week, number, date, index
+
+
+def _scene_response(
+    view: _SceneReadView, service: ImageService, row: SceneImage,
+    requested_week: Optional[int], requested_number: int,
+) -> RoundSceneResponse:
+    if not view.includes(row):
+        raise SceneVersionConflict()
+    fields = view.public_fields(
+        int(row.week), int(row.round_number), getattr(row, "story_date", None), getattr(row, "day_index", None)
+    )
+    if fields["round_number"] != requested_number or requested_week not in (None, fields["week"]):
+        raise SceneVersionConflict()
+    return RoundSceneResponse(
+        scene_id=int(row.scene_id),
+        game_id=int(row.game_id),
+        **fields,
+        stage=row.stage,
+        image_url=service.storage_service.get_image_url(str(row.storage_path), str(row.storage_type)),
+        scene_description=row.scene_description or "",
+        created_at=row.created_at.isoformat() if row.created_at else None,
+    )
+
+
 @router.post("/scene/generate", response_model=RoundSceneResponse)
 async def generate_round_scene_image(
     req: GenerateRoundSceneRequest,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     自动生成每轮场景插画
@@ -1466,36 +1661,26 @@ async def generate_round_scene_image(
     service = ImageService(db)
 
     try:
+        week, number, story_date, day_index = _resolve_scene_slot(
+            _SceneReadView(db, req.game_id, user), req.week, req.round_number, req.story_date, req.day_index
+        )
         scene_model = await run_in_threadpool(
             service.generate_round_scene_image,
             game_id=req.game_id,
-            round_number=req.round_number,
+            guard=_scene_guard(db, req.game_id, user),
+            round_number=number,
             story_text=req.story_text,
             character_settings=req.character_settings,
             player_name=req.player_name,
             player_image_id=req.player_image_id,
             stage=req.stage,  # ★ 传递 stage 参数
-            week=req.week,  # ★ 传递 week 参数
-            story_date=req.story_date,
-            day_index=req.day_index,
+            week=week,  # ★ 传递 week 参数
+            story_date=story_date,
+            day_index=day_index,
         )
 
-        # 构建图片URL
-        image_url = service.storage_service.get_image_url(
-            str(scene_model.storage_path), str(scene_model.storage_type)  # type: ignore[arg-type]
-        )
-
-        return RoundSceneResponse(
-            scene_id=int(scene_model.scene_id),  # type: ignore[arg-type]
-            game_id=int(scene_model.game_id),  # type: ignore[arg-type]
-            week=scene_model.week,  # ★ 返回 week
-            round_number=scene_model.round_number,
-            story_date=scene_model.story_date,
-            day_index=scene_model.day_index,
-            stage=scene_model.stage,  # ★ 返回 stage
-            image_url=image_url,
-            scene_description=scene_model.scene_description or "",
-            created_at=(scene_model.created_at.isoformat() if scene_model.created_at else None),
+        return _scene_response(
+            _SceneReadView(db, req.game_id, user), service, scene_model, req.week, req.round_number,
         )
 
     except ImageProviderServiceError as e:
@@ -1509,6 +1694,8 @@ async def generate_round_scene_image(
     except ImageContentError as e:
         logger.warning(f"Content inspection failed: {e}")
         raise HTTPException(status_code=400, detail=f"内容审核未通过: {e}")
+    except SceneVersionConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Image service error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1524,7 +1711,7 @@ async def generate_round_scene_image(
 async def regenerate_round_scene_image(
     req: RegenerateRoundSceneRequest,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """
     基于用户输入重新生成每轮场景插画
@@ -1546,33 +1733,26 @@ async def regenerate_round_scene_image(
     service = ImageService(db)
 
     try:
+        week, number, story_date, day_index = _resolve_scene_slot(
+            _SceneReadView(db, req.game_id, user), None, req.round_number, req.story_date, req.day_index
+        )
         scene_model = await run_in_threadpool(
             service.regenerate_round_scene_image,
             game_id=req.game_id,
-            round_number=req.round_number,
+            guard=_scene_guard(db, req.game_id, user),
+            round_number=number,
             story_text=req.story_text,
             character_settings=req.character_settings,
             player_name=req.player_name,
             user_prompt=req.user_prompt,
             current_scene_id=req.current_scene_id,
+            day_index=day_index,
+            story_date=story_date,
             player_image_id=req.player_image_id,
         )
 
-        # 构建图片URL
-        image_url = service.storage_service.get_image_url(
-            str(scene_model.storage_path), str(scene_model.storage_type)  # type: ignore[arg-type]
-        )
-
-        # ★ 返回 RoundSceneResponse，包含 week 和 stage
-        return RoundSceneResponse(
-            scene_id=int(scene_model.scene_id),  # type: ignore[arg-type]
-            game_id=int(scene_model.game_id),  # type: ignore[arg-type]
-            week=scene_model.week,
-            round_number=scene_model.round_number,
-            stage=scene_model.stage,
-            image_url=image_url,
-            scene_description=scene_model.scene_description or "",
-            created_at=(scene_model.created_at.isoformat() if scene_model.created_at else None),
+        return _scene_response(
+            _SceneReadView(db, req.game_id, user), service, scene_model, None, req.round_number,
         )
 
     except ImageProviderServiceError as e:
@@ -1586,6 +1766,8 @@ async def regenerate_round_scene_image(
     except ImageContentError as e:
         logger.warning(f"Content inspection failed: {e}")
         raise HTTPException(status_code=400, detail=f"内容审核未通过: {e}")
+    except (SceneRedrawConflict, SceneVersionConflict) as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Image service error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1628,14 +1810,15 @@ async def get_image(
 async def delete_image(
     image_id: int,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: Optional[int] = Depends(get_current_user_optional),
 ):
     """删除图片（软删除，标记为不活跃）"""
-    service = ImageService(db)
-    image_model = service.get_image(image_id)
-
-    if not image_model:
-        raise HTTPException(status_code=404, detail="图片不存在")
+    origin = _image_write_origin(db, image_id, user)
+    locked = lock_image_game(db, origin.image.game_id)
+    image_model = origin.reload(db, for_update=True) if locked else None
+    if image_model is None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(ImageWriteConflict()))
 
     # 软删除
     image_model.is_active = False  # type: ignore[assignment]
@@ -1658,6 +1841,8 @@ def _trigger_scene_generation_in_background(
     story_date: Optional[str] = None,
     day_index: Optional[int] = None,
     player_image_id: Optional[int] = None,
+    source_key: Optional[str] = None,
+    owner_id: Optional[int] = None,
 ) -> None:
     """
     在后台线程中触发场景插画生成
@@ -1671,14 +1856,16 @@ def _trigger_scene_generation_in_background(
         character_settings: 角色设定
         player_name: 玩家名称
     """
-    key = _get_event_key(game_id, week, round_number, stage)
+    key = _get_event_key(game_id, week, round_number, stage, source_key)
+    source_fields = {"_source_key": source_key} if source_key is not None else {}
+    with _scene_image_state_lock:
+        if key in _scene_image_inflight:
+            return
+        _scene_image_inflight.add(key)
 
-    if key in _scene_image_inflight:
-        logger.info(
-            "[Background Generation] Skip duplicate scene generation request: "
-            f"game={game_id}, week={week}, round={round_number}, stage={stage}"
-        )
-        return
+    def release() -> None:
+        with _scene_image_state_lock:
+            _scene_image_inflight.discard(key)
 
     def generate_in_thread():
         try:
@@ -1708,6 +1895,10 @@ def _trigger_scene_generation_in_background(
                     generation_kwargs["player_image_id"] = player_image_id
                 if story_date is not None or day_index is not None:
                     generation_kwargs.update(story_date=story_date, day_index=day_index)
+                if source_key is not None:
+                    generation_kwargs["source_key"] = source_key
+                if owner_id is not None:
+                    generation_kwargs["guard"] = _scene_guard(db, game_id, owner_id)
                 scene_image = service.generate_round_scene_image(**generation_kwargs)
 
                 if scene_image:
@@ -1717,6 +1908,8 @@ def _trigger_scene_generation_in_background(
                     )
                     _publish_scene_image_event(
                         {
+                            **source_fields,
+                            "_storage_path": str(scene_image.storage_path),
                             "type": "scene_image_ready",
                             "game_id": game_id,
                             "round_number": round_number,
@@ -1739,6 +1932,8 @@ def _trigger_scene_generation_in_background(
                         f"game={game_id}, {week_display}, round={round_number}, stage={stage}"
                     )
 
+            except SceneVersionConflict:
+                logger.info("Scene generation superseded game=%s week=%s round=%s", game_id, week, round_number)
             except ImageProviderServiceError as e:
                 failure = public_image_failure(e)
                 if e.code == "image_content_rejected":
@@ -1748,6 +1943,7 @@ def _trigger_scene_generation_in_background(
                     )
                 _publish_scene_image_event(
                     {
+                        **source_fields,
                         "type": "scene_image_failed",
                         "game_id": game_id,
                         "round_number": round_number,
@@ -1771,6 +1967,7 @@ def _trigger_scene_generation_in_background(
             except Exception:
                 _publish_scene_image_event(
                     {
+                        **source_fields,
                         "type": "scene_image_failed",
                         "game_id": game_id,
                         "round_number": round_number,
@@ -1791,29 +1988,25 @@ def _trigger_scene_generation_in_background(
                     stage,
                 )
             finally:
-                try:
-                    db.close()
-                finally:
-                    _scene_image_inflight.discard(key)
-
+                db.close()
         except Exception as e:
             logger.exception(f"[Background Generation] Failed to setup generation: {e}")
-            _scene_image_inflight.discard(key)
+        finally:
+            release()
 
     # 启动后台线程
-    thread = threading.Thread(
-        target=bind_current_context(generate_in_thread),
-        name=f"scene-gen-{game_id}-{week}-{round_number}-{stage}",
-        daemon=True,
-    )
-    _scene_image_inflight.add(key)
     try:
+        thread = threading.Thread(
+            target=bind_current_context(generate_in_thread),
+            name=f"scene-gen-{game_id}-{week}-{round_number}-{stage}",
+            daemon=True,
+        )
         thread.start()
         logger.info(
             f"[Background Generation] Thread started for game={game_id}, week={week}, "
             f"round={round_number}, stage={stage}"
         )
     except Exception as e:
-        _scene_image_inflight.discard(key)
+        release()
         logger.exception(f"[Background Generation] Failed to start thread: {e}")
         raise

@@ -22,7 +22,7 @@ export function resolveRecoveredGenerationFailure(
 ): GenerationFailurePayload | null {
   const failure = playerState?.resume_view?.failure;
   if (!failure || !failure.code) return null;
-  const summary = failure.summary || playerState?.resume_view?.error || "故事生成未能完成";
+  const summary = failure.summary || "故事生成未能完成";
   return {
     message: summary,
     ...failure,

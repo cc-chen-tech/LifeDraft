@@ -216,3 +216,41 @@ def test_fast_story_generation_still_retries_authoritative_conflict() -> None:
     assert len(client.calls) == 1
     assert "权威事实账本冲突" in client.calls[0]["user_prompt"]
     assert "摄影师苏晚晴" in result
+
+
+@pytest.mark.parametrize("source_as_dict", [False, True])
+def test_projected_ledger_conflict_preserves_the_complete_save(source_as_dict, monkeypatch):
+    from src.game.daily_timeline import build_daily_timeline
+    from src.game.world_projection_resolver import resolve_world_context
+
+    state = PlayerState(
+        player_name="林见微", age=28, character_settings=_settings(),
+        timeline_version=2,
+        timeline=build_daily_timeline(start_date="2026-01-05", day_index=15),
+    )
+    ledger = ContinuityLedger.from_player_state(state)
+    ledger.mutable_states["health"]["林见微"] = {"fact": "左腿受伤"}
+    ledger.persist(state)
+    monkeypatch.setattr("src.game.world_projection_resolver.get_feature", lambda name: True)
+    model = resolve_world_context(state).hard_world_model
+    assert not model.continuity_ledger.mutable_states["health"]
+    source = state.to_dict() if source_as_dict else state
+    model.continuity_source_state = source
+    # A separate diagnostic may have arrived after the read view was built.
+    original = source["continuity_ledger"] if source_as_dict else source.continuity_ledger
+    original["conflicts"].append({"code": "previous_conflict"})
+    result = ConsistencyValidator(None).validate_story(
+        story_text="苏晚晴作为小学副校长主持全校大会。",
+        world_model=model,
+        player_state_dict=state.to_dict(),
+        character_settings=state.character_settings,
+        language="zh",
+        run_ai_validation=False,
+    )
+    saved = source["continuity_ledger"] if source_as_dict else source.continuity_ledger
+    assert not result.passed
+    assert saved["immutable_identities"]["林见微"]["roles"] == ["纪录片剪辑师"]
+    assert saved["mutable_states"]["health"]["林见微"]["fact"] == "左腿受伤"
+    assert [item["code"] for item in saved["conflicts"]] == [
+        "previous_conflict", "identity_role_conflict"
+    ]

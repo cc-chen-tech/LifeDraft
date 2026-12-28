@@ -69,7 +69,15 @@ class TestAsyncTaskLifecycle:
 class TestGameplayProbeContract:
     """轻量 API 探测契约，避免端点存在性测试触发错误业务状态。"""
 
-    def test_anonymous_choice_sync_without_current_event_returns_validation_status(self):
+    @pytest.mark.parametrize(("route", "payload", "expected"), [
+        ("choice-sync", {"option_index": 0}, 422),
+        ("custom-choice-sync", {"custom_text": "Retry later"}, 422),
+        ("choice", {"option_index": 0}, 400),
+        ("custom-choice", {"custom_text": "Retry later"}, 400),
+    ])
+    def test_anonymous_choice_sync_without_current_event_returns_validation_status(
+        self, route, payload, expected,
+    ):
         create_response = client.post(
             "/api/games",
             json={
@@ -86,7 +94,7 @@ class TestGameplayProbeContract:
         assert create_response.status_code == 201
         game_id = create_response.json()["game_id"]
 
-        response = client.post(f"/api/games/{game_id}/choice-sync", json={"option_index": 0})
+        response = client.post(f"/api/games/{game_id}/{route}", json=payload)
 
-        assert response.status_code == 422
+        assert response.status_code == expected
         assert response.json()["detail"] == "No current event. Generate an event first."

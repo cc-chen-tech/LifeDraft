@@ -15,14 +15,22 @@ from typing import Any, Dict, Optional
 
 from fastapi import HTTPException
 
+from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import SessionLocal  # ★ 添加 SessionLocal 导入
 from src.database.singletons import get_game_db
+from src.game.daily_timeline import is_daily_timeline
 from src.game.game_loop import GameLoop
 from src.observability.request_context import bind_current_context
 from src.utils.language import detect_language_from_state
 
 logger = logging.getLogger(__name__)
+
+
+def require_confirmed_session(session: Optional[GameLoopSession]) -> None:
+    """A settings change may target a dormant game, never a temporary preview."""
+    if getattr(session, "preview", None) is not None:
+        raise HTTPException(status_code=409, detail="save_point_confirmation_required")
 
 
 class SessionService:
@@ -64,6 +72,7 @@ class SessionService:
             HTTPException: 404 如果游戏不存在
         """
         session = session_store.get(game_id, user_id)
+        require_confirmed_session(session)
         if session is not None:
             return session
 
@@ -102,10 +111,9 @@ class SessionService:
 
             # Create GameLoop and load state
             game_loop = GameLoop(language=language)
-            game_loop._daily_postprocess_persist_callback = lambda: get_game_db().save_game_progress(
-                game_id, game_loop.get_state()
-            )
+            bind_daily_worker(game_loop, game_id)
             game_loop.load_game(state_data)
+            recover_interrupted_generation(game_loop, game_id)
 
             # Store in session
             session = session_store.put(game_id, game_loop, user_id=user_id, language=language)
@@ -210,7 +218,8 @@ class SessionService:
                 # 如果有 current_event，说明正在显示事件，需要 event 阶段的插画
                 # 如果没有 current_event 但有上一轮记录，需要 result 阶段的插画
 
-                if game_loop.current_event:
+                # 日历存档由按日期查询的场景接口补图，旧轮次字段不会随日期推进。
+                if game_loop.current_event and not is_daily_timeline(player_state):
                     # 正在显示事件选项，检查 event 阶段插画
                     self._check_and_generate_illustration(
                         db=db,

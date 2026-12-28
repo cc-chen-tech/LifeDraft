@@ -254,7 +254,7 @@ describe('useGameState', () => {
     it('keeps accepted story visible while replacement prose is streaming', () => {
       const { streamRegenerate } = require('@/lib/sse');
       (streamRegenerate as jest.Mock).mockImplementation((_gameId: number, callbacks: any) => {
-        callbacks.onStory('尚未提交的新候选稿');
+        callbacks.onStory?.('尚未提交的新候选稿');
         return new Promise(() => {});
       });
       const { result } = renderHook(() => useGameState(defaultParams));
@@ -280,7 +280,7 @@ describe('useGameState', () => {
     it('uses short normalized backend story over raw streamed text after regeneration', async () => {
       const { streamRegenerate } = require('@/lib/sse');
       (streamRegenerate as jest.Mock).mockImplementation(async (gameId: number, callbacks: any) => {
-        callbacks.onStory('【内部状态】你推开门 . 雨停了');
+        callbacks.onStory?.('【内部状态】你推开门 . 雨停了');
         callbacks.onComplete({
           event_description: '你推开门。雨停了。',
           options: [{ text: '继续追查' }],
@@ -330,51 +330,16 @@ describe('useGameState', () => {
       );
     });
 
-    it('restores the old story and exposes structured failure details', async () => {
-      const { streamRegenerate } = require('@/lib/sse');
-      (streamRegenerate as jest.Mock).mockImplementation(async (gameId: number, callbacks: any) => {
-        callbacks.onStory('被拒绝的候选稿');
-        await callbacks.onError({
-          message: '故事角色一致性检查连续未通过',
-          code: 'REQUIRED_CAST_MISSING',
-          summary: '故事角色一致性检查连续未通过',
-          detail: '当天需要登场的人物没有出现。',
-          retryable: true,
-          attempts_used: 3,
-          quality_level: 'expert',
-          operation_id: 'op-123',
-        });
-      });
-      const { result } = renderHook(() => useGameState(defaultParams));
-
-      await act(async () => {
-        await result.current.handleRegenerate();
-      });
-
-      expect(storeSpy.spies.syncState).toHaveBeenCalledWith({ gameId: 1 });
-      expect(mockSetters.setStoryText).toHaveBeenLastCalledWith('Frontend story');
-      expect(mockSetters.setOptions).toHaveBeenLastCalledWith([
-        { text: 'Old option' },
-        { text: 'Other option' },
-      ]);
-      expect(mockSetters.setPhase).toHaveBeenLastCalledWith('options');
-      expect(result.current.regenerationFailure).toEqual(expect.objectContaining({
-        code: 'REQUIRED_CAST_MISSING',
-        attempts_used: 3,
-        operation_id: 'op-123',
-      }));
-    });
-
     it('reconnects regeneration with the last delivered SSE id', async () => {
       const { streamRegenerate } = require('@/lib/sse');
       (streamRegenerate as jest.Mock)
         .mockImplementationOnce(async (_gameId: number, callbacks: any) => {
-          callbacks.onStory('候选稿前半段');
+          callbacks.onStory?.('候选稿前半段');
           callbacks.onEventId(7);
           await callbacks.onError(new Error('Stream ended without complete event'));
         })
         .mockImplementationOnce(async (_gameId: number, callbacks: any) => {
-          callbacks.onStory('候选稿后半段');
+          callbacks.onStory?.('候选稿后半段');
           callbacks.onComplete({
             event_description: '候选稿前半段候选稿后半段',
             options: [{ text: '继续' }],

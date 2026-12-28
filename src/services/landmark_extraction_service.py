@@ -67,6 +67,7 @@ class LandmarkExtractionService(BaseExtractionService):
             sys_prompt = self._get_system_prompt("story_analyzer", language)
 
             response = self._call_ai(
+                language=language,
                 system_prompt=sys_prompt,
                 user_prompt=prompt,
                 temperature=0.3,
@@ -187,6 +188,7 @@ class LandmarkExtractionService(BaseExtractionService):
             sys_prompt = self._get_system_prompt("story_analyzer", language)
 
             response = self._call_ai(
+                language=language,
                 system_prompt=sys_prompt,
                 user_prompt=prompt,
                 temperature=0.7,

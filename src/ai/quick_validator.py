@@ -10,6 +10,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.ai.harness.era_validator import validate_era_consistency
+from src.ai.narrative_perspective import (
+    has_english_first_person_narration,
+    without_attributed_speech,
+)
+from src.ai.narrative_word_senses import is_ordinary_english_use
 from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_validation import (
     FindingSeverity,
@@ -17,6 +22,7 @@ from src.ai.story_validation import (
     findings_from_legacy,
 )
 from src.game.relationship_authority import extract_required_key_people
+from src.game.story_origin import dated_story_era
 
 logger = logging.getLogger(__name__)
 
@@ -93,19 +99,6 @@ class QuickValidator:
         "turn",
         "option",
         "storyline",
-    ]
-
-    # 故事中可能出现的合理词汇（避免误判）
-    ALLOWED_CONTEXTS = [
-        # "游戏" 在某些上下文中是合理的
-        "做游戏",
-        "玩游戏",
-        "游戏厅",
-        "游戏机",
-        "电子游戏",
-        "游乐园",
-        "游戏规则",
-        "游戏公司",
     ]
 
     COMMON_CHINESE_SURNAMES = (
@@ -256,15 +249,18 @@ class QuickValidator:
     )
     CHINESE_GOVERNANCE_ACTION_LOOKAHEAD = 32
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._forbidden_pattern_zh = self._build_forbidden_pattern("zh")
         self._forbidden_pattern_en = self._build_forbidden_pattern("en")
 
-    def _build_forbidden_pattern(self, language: str) -> re.Pattern:
+    def _build_forbidden_pattern(self, language: str) -> re.Pattern[str]:
         """Build regex pattern for forbidden words."""
         words = self.FORBIDDEN_WORDS_ZH if language == "zh" else self.FORBIDDEN_WORDS_EN
         # 匹配独立词汇，避免部分匹配
-        pattern = r"(?:^|[^\w])(" + "|".join(re.escape(w) for w in words) + r")(?:[^\w]|$)"
+        terms = "|".join(re.escape(w) for w in words)
+        # Matches consume no separator, so adjacent commands are checked
+        # independently. Chinese compounds such as 玩游戏 are not standalone.
+        pattern = rf"(?<!\w)({terms})(?!\w)"
         return re.compile(pattern, re.IGNORECASE)
 
     def validate(
@@ -339,7 +335,9 @@ class QuickValidator:
             warnings.extend(cast_drift_warnings)
 
         # 3. 检查人称一致性
-        perspective_issues = self._check_perspective_consistency(story_text, language)
+        perspective_issues = self._check_perspective_consistency(
+            story_text, language, available_people
+        )
         issues.extend(perspective_issues)
 
         # 4. 检查时代一致性，包括现代设定被漂移成古代叙事的反向错误。
@@ -389,7 +387,8 @@ class QuickValidator:
         if not isinstance(character_settings, dict):
             return {"era": "", "era_type": ""}
 
-        era_value = character_settings.get("era")
+        origin = character_settings.get("story_origin")
+        era_value = origin if isinstance(origin, dict) else character_settings.get("era")
         era_text = cls._first_text(
             era_value,
             [
@@ -414,7 +413,16 @@ class QuickValidator:
             ]
             if part
         )
-        era_type = cls._infer_era_type(combined)
+        # An old bridge or a person's hometown is not the date of the story.
+        # Preserve explicitly requested cyberpunk settings, including future dates.
+        era_type = cls._infer_era_type(f"{era_context_text} {world_context_text}")
+        if era_type != "cyberpunk":
+            era_type = (
+                dated_story_era(character_settings)
+                or cls._infer_era_type(era_text)
+                or era_type
+                or cls._infer_era_type(combined)
+            )
         # Generic relationship/occupation sections imply a modern default only
         # when no era was supplied. Regnal dates such as 明永乐十九年 may not
         # match our short keyword list; preserve them for the era validator
@@ -541,28 +549,12 @@ class QuickValidator:
         issues = []
         pattern = self._forbidden_pattern_zh if language == "zh" else self._forbidden_pattern_en
 
-        matches = pattern.findall(text)
-
-        # 过滤掉合理的上下文
-        for match in matches:
-            if isinstance(match, tuple):
-                match = match[0] if match[0] else match[1] if len(match) > 1 else ""
-
-            match.lower()
-
-            # 检查是否在允许的上下文中
-            is_allowed = False
-            for allowed in self.ALLOWED_CONTEXTS:
-                if allowed in text and match in allowed:
-                    is_allowed = True
-                    break
-
-            if not is_allowed:
-                if language == "zh":
-                    issues.append(f"检测到违禁词「{match}」，可能打破第四面墙")
-                else:
-                    issues.append(f"Forbidden word '{match}' detected, may break fourth wall")
-
+        for occurrence in pattern.finditer(text):
+            match = occurrence.group(1)
+            if language == "zh":
+                issues.append(f"检测到违禁词「{match}」，可能打破第四面墙")
+            elif not is_ordinary_english_use(text, occurrence):
+                issues.append(f"Forbidden word '{match}' detected, may break fourth wall")
         return issues
 
     def _check_character_names(
@@ -626,7 +618,20 @@ class QuickValidator:
         aliases = []
         for match in re.finditer(rf"([{surname_class}](?:{role_pattern}))", text):
             alias = match.group(1)
-            if alias not in available_people and alias not in aliases:
+            # The surname-like character may end an approved name (陈平医生)
+            # or the whole match may be inside it (李叔叔、小陈姐). Only
+            # exempt this occurrence, never a separate 平医生 or 陈姐.
+            if any(
+                (len(name) > 1 and text.endswith(name, 0, match.start() + 1))
+                or (
+                    (offset := name.find(alias)) >= 0
+                    and match.start() >= offset
+                    and text.startswith(name, match.start() - offset)
+                )
+                for name in available_people
+            ):
+                continue
+            if alias not in aliases:
                 aliases.append(alias)
 
         if not aliases:
@@ -1244,61 +1249,24 @@ class QuickValidator:
             return candidate[:-1]
         return candidate
 
-    def _check_perspective_consistency(self, text: str, language: str) -> List[str]:
-        """Check that narrative does not use first-person perspective.
-
-        The game uses second-person perspective ("你" / "you") for immersion,
-        so only first-person ("我" / "I") is prohibited in narrative text.
-        Dialogue inside quotes may use any perspective.
-        """
+    def _check_perspective_consistency(
+        self,
+        text: str,
+        language: str,
+        available_people: Optional[List[str]] = None,
+    ) -> List[str]:
+        """Reject first-person narration outside attributed character speech."""
         issues = []
 
         if language == "zh":
-            # 检查是否混用了第一人称
-            # 方法：在文本前后添加空格，然后匹配被空格/标点包围的"我"或"你"
-            # 这样可以避免字符串开头/结尾的特殊边界问题
-
-            # 先移除所有引号内的内容（对话允许使用任何人称）
-            text_without_quotes = text
-            text_without_quotes = re.sub(r'"[^"]*"', " ", text_without_quotes)
-            text_without_quotes = re.sub(r"'[^']*'", " ", text_without_quotes)
-            text_without_quotes = re.sub(r"「[^」]*」", " ", text_without_quotes)
-            text_without_quotes = re.sub(r"『[^』]*』", " ", text_without_quotes)
-            # 处理中文弯引号 \u201c \u201d 和 \u2018 \u2019
-            text_without_quotes = re.sub(r"\u201c[^\u201d]*\u201d", " ", text_without_quotes)
-            text_without_quotes = re.sub(r"\u2018[^\u2019]*\u2019", " ", text_without_quotes)
-
-            from src.ai.narrative_perspective import without_attributed_speech
-
-            text_without_quotes = without_attributed_speech(text_without_quotes)
-            # 在文本前后添加空格，简化边界检测
-            padded_text = " " + text_without_quotes + " "
-
-            # 匹配被空白或标点包围的"我"
-            # 使用简单的方法：找到所有"我"或"你"的位置，检查前后字符
-            # 边界字符：空白、标点、字符串开头/结尾
-            boundary_chars = set(" \t\n\r。，！？；：,;:!?\"'\"'()（）【】[]《》<>{}")
-
-            has_first_person = False
-
-            for i, char in enumerate(padded_text):
-                if char == "我":
-                    # 检查前一个字符是否是边界字符
-                    # "我"后面可以是任何字符（中文或标点），只要前面是边界即可
-                    prev_char = padded_text[i - 1] if i > 0 else " "
-                    if prev_char in boundary_chars:
-                        has_first_person = True
-
-            if has_first_person:
+            narrative = without_attributed_speech(text, available_people)
+            if re.search(
+                r"""(?:^|[\s。，！？；：…,.;:!?“”‘’「」『』"'()（）【】\[\]《》<>{}])我""",
+                narrative,
+            ):
                 issues.append("故事中使用了第一人称「我」，应使用第三人称")
-        else:
-            # 英文检查
-            text_without_quotes = re.sub(r'"[^"]*"', "", text)
-
-            first_person_pattern = re.compile(r"\bI\b")
-
-            if first_person_pattern.search(text_without_quotes):
-                issues.append("Story uses first-person 'I', should use third-person")
+        elif has_english_first_person_narration(text):
+            issues.append("Story uses first-person 'I', should use third-person")
 
         return issues
 

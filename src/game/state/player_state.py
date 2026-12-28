@@ -12,9 +12,9 @@ PlayerState 通过 Mixin 模式组合了多个职责明确的子模块：
 向后兼容：所有现有的导入和 API 保持不变。
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 from src.game.state.player_characters import PlayerCharactersMixin
 # 导入所有 Mixin
@@ -41,13 +41,17 @@ class PlayerState(
     所有业务方法分布在各个 Mixin 中。
     """
 
+    # Only a real load can authorize checking a v1 source against its v2
+    # projection. Never persist or accept this marker from request data.
+    _loaded_weekly_slot: Optional[tuple[int, int]] = PrivateAttr(default=None)
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "PlayerState":
         """Create state from dictionary."""
         # ★ 处理可能为 None 的字符串字段，避免 Pydantic 验证错误
         # 这是为了兼容旧数据，这些字段在之前的 bug 中可能被设为 None
         from config.feature_flags import get_feature
-        from src.game.daily_timeline import migrate_legacy_state
+        from src.game.daily_timeline import is_daily_timeline, migrate_legacy_state
         from src.utils.financial_narrative import (
             sanitize_authoritative_fact_records,
             sanitize_world_model_financial_authority,
@@ -68,6 +72,7 @@ class PlayerState(
         else:
             cleaned_data["world_model_data"] = wm_data
 
+        weekly_source = not is_daily_timeline(cleaned_data)
         if (
             isinstance(cleaned_data.get("timeline"), dict)
             or get_feature("daily_timeline_v2")
@@ -75,4 +80,7 @@ class PlayerState(
             cleaned_data = migrate_legacy_state(cleaned_data)
         if cleaned_data.get("last_round_full_story") is None:
             cleaned_data["last_round_full_story"] = ""
-        return cls(**cleaned_data)
+        player = cls(**cleaned_data)
+        if weekly_source and is_daily_timeline(player):
+            player._loaded_weekly_slot = (player.week, player.current_round)
+        return player

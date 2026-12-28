@@ -22,7 +22,6 @@ from src.game.round.event_generator import RoundEventGenerator
 pytestmark = [pytest.mark.unit]
 
 
-
 class SequenceClient:
     model = "test-model"
 
@@ -395,3 +394,171 @@ def test_scheduled_event_preserves_story_when_one_option_sibling_is_malformed() 
     assert event is not None
     assert event.event_description == story
     assert len(event.options) == 3
+
+
+@pytest.mark.parametrize("extra_flag", [True, False])
+def test_daily_repair_keeps_recommendation_and_valid_siblings(extra_flag):
+    client = SequenceClient(
+        [
+            _payload(
+                [
+                    {"text": "接起母亲的电话", "effects": {"mood": 3}, "likely_choice": True},
+                    {"text": "收起报告，改发短信", "effects": {"energy": -2}},
+                    {"text": "接起母亲的电话", "effects": {}},
+                ]
+            ),
+            _payload([{"text": "让铃声响完再回电", "effects": {}, "likely_choice": extra_flag}]),
+        ]
+    )
+    event = OptionGenerator(client).generate_options_only(
+        "桌上的体检报告还没收好，母亲的电话又响起了。",
+        {"timeline": {"version": 2, "day_index": 0}},
+    )
+    assert [opt.text for opt in event.options] == [
+        "接起母亲的电话",
+        "收起报告，改发短信",
+        "让铃声响完再回电",
+    ]
+    assert [opt.likely_choice for opt in event.options] == [True, False, False]
+    assert event.options[1].effects == {"energy": -2}
+    assert len(client.calls) == 2
+
+
+def test_fallback_preserves_real_choices_on_missing_flags_and_noncommercial_report():
+    client = SequenceClient(
+        [
+            _payload(
+                [
+                    {"text": "接起母亲的电话", "effects": {"mood": 3}},
+                    {"text": "收起报告，改发短信", "effects": {"energy": -2}},
+                ]
+            ),
+            "invalid",
+        ]
+    )
+    event = OptionGenerator(client).generate_options_only(
+        "桌上的体检报告还没收好，母亲的电话又响起了。",
+        {"timeline": {"version": 2, "day_index": 0}},
+    )
+    assert [opt.text for opt in event.options[:2]] == ["接起母亲的电话", "收起报告，改发短信"]
+    assert "回电" in event.options[-1].text
+    assert sum(opt.likely_choice for opt in event.options) == 1
+
+
+def test_daily_flag_retry_only_transfers_the_flag_from_a_matching_item():
+    valid = [
+        {"text": "接起母亲的电话", "effects": {"mood": 3}},
+        {"text": "收起报告，改发短信", "effects": {"energy": -2}},
+        {"text": "让铃声响完再回电", "effects": {"knowledge": 4}},
+    ]
+    client = SequenceClient(
+        [
+            _payload(valid),
+            _payload(
+                [
+                    {"text": "收起报告，改发短信", "effects": {"mood": 9}, "likely_choice": True},
+                    {"text": "全新的行动", "effects": {}},
+                ]
+            ),
+        ]
+    )
+    event = OptionGenerator(client).generate_options_only(
+        "桌上的体检报告还没收好，母亲的电话又响起了。",
+        {"timeline": {"version": 2, "day_index": 0}},
+    )
+    assert [opt.text for opt in event.options] == [entry["text"] for entry in valid]
+    assert [opt.effects for opt in event.options] == [entry["effects"] for entry in valid]
+    assert [opt.likely_choice for opt in event.options] == [False, True, False]
+
+
+def test_lease_context_does_not_turn_into_a_generic_partnership_on_timeout():
+    options = OptionGenerator.build_contextual_fallback_options(
+        "上午有来电显示。后来通话结束，走到街角的小店，房东把租约和合同放到桌上。"
+    )
+    assert "房东" in options[0].text
+    assert "退租" in options[1].text
+    assert all("合作" not in option.text for option in options)
+
+
+@pytest.mark.parametrize(
+    "language,text",
+    [
+        ("en", "Study the sealed letter"),
+        ("en", "Work with Mara on the damaged lens"),
+        ("en", "Restore the old lighthouse"),
+        ("en", "Inspect the forest path"),
+        ("en", "Check the network cable"),
+        ("en", "Continue reading the letter"),
+        ("en", "Think through the fuel shortage"),
+        ("en", "Find shelter in the workshop"),
+        ("en", "Rest the lamp on the table"),
+        ("en", "Question the arrested suspect"),
+        ("en", "Follow the river east"),
+        ("zh", "回到工作室核对星图"),
+        ("zh", "去休息室叫醒值班员"),
+        ("zh", "向导师学习修补镜头"),
+        ("zh", "继续前进到码头接应"),
+    ],
+)
+def test_specific_decisions_are_not_generic_because_they_contain_a_word(language, text):
+    other = "Compare the charts" if language == "en" else "核对门前留下的星图"
+    options = [EventOption(text=s, effects={}) for s in (text, other)]
+    event = GameEvent(event_description="Mara checked the sealed letter.", options=options)
+    OptionGenerator.ensure_options_consistency(event, event.event_description, language=language)
+
+
+@pytest.mark.parametrize(
+    "language,text",
+    [
+        ("en", "Rest!"),
+        ("en", "Study"),
+        ("en", "Work"),
+        ("en", "Continue..."),
+        ("en", "Think it over"),
+        ("en", "Keep the status quo"),
+        ("en", "Whatever."),
+        ("en", "Take a rest"),
+        ("en", "Rest for a while"),
+        ("en", "Continue to work"),
+        ("en", "Study harder"),
+        ("en", "Just continue"),
+        ("en", "Rest and study"),
+        ("zh", "休息"),
+        ("zh", "先休息一下。"),
+        ("zh", "学习"),
+        ("zh", "继续工作"),
+        ("zh", "保持平常心继续前进"),
+        ("zh", "思考一下"),
+        ("zh", "保持现状"),
+        ("zh", "随便"),
+    ],
+)
+def test_bare_or_padded_generic_choices_still_require_repair(language, text):
+    options = [EventOption(text=s, effects={}) for s in (text, "Compare the charts")]
+    event = GameEvent(event_description="Mara checked the sealed letter.", options=options)
+    with pytest.raises(ValueError, match="generic"):
+        OptionGenerator.ensure_options_consistency(
+            event, event.event_description, language=language
+        )
+
+
+def test_repair_only_the_generic_option_and_keep_the_concrete_siblings():
+    first = {"text": "Study the sealed letter", "effects": {"knowledge": 2}, "likely_choice": True}
+    second = {"text": "Restore the brass lock", "effects": {"energy": -1}}
+    replacement = {"text": "Check the star chart", "effects": {"mood": 1}}
+    client = SequenceClient(
+        [
+            _payload([first, second, {"text": "Take a rest", "effects": {}}]),
+            _payload([replacement]),
+        ]
+    )
+    event = OptionGenerator(client).generate_options_only(
+        "Mara has a sealed letter and a chart beside a brass lock.", {}, language="en"
+    )
+    assert [option.text for option in event.options] == [
+        first["text"],
+        second["text"],
+        replacement["text"],
+    ]
+    assert len(client.calls) == 2
+    assert event.options[0].likely_choice and event.options[0].effects["knowledge"] == 2

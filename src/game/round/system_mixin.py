@@ -239,6 +239,7 @@ class RoundSystemMixin:
         revision: Optional[int] = None,
         persist_callback: Optional[Callable[[Any], bool]] = None,
         prefetched_event: Optional[Any] = None,
+        settlement_source: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """Process round choice. Delegates to RoundChoiceProcessor."""
         if not hasattr(self, "_choice_processor"):
@@ -252,7 +253,15 @@ class RoundSystemMixin:
                 option_index=option_index,
                 persist_callback=persist_callback,
                 prefetched_event=prefetched_event,
+                settlement_source=settlement_source,
             )
+        # Both HTTP transports hold the game lock here. Legacy clients may
+        # omit both fields only while no replacement has changed the options.
+        current = self.current_event
+        if current is not None and (
+            event_id is not None or revision is not None or current.revision > 1
+        ) and (event_id, revision) != (current.event_id, current.revision):
+            raise ValueError("stale_event_revision")
         return self._choice_processor.make_round_choice(
             option_index=option_index,
             stream_callback=stream_callback,

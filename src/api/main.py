@@ -185,13 +185,17 @@ app.add_middleware(
     allow_credentials=True,  # ★ 必须为 True 才能发送 Cookie
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],  # H-01: 收紧 methods
     allow_headers=[
+        "X-Story-Source-SHA256",
+        "Last-Event-ID",
         "Content-Type",
         "Authorization",
         "X-Requested-With",
         "Accept",
         "X-Request-ID",
         "X-Operation-ID",
+        "If-Match",
     ],  # H-01: 收紧 headers
+    expose_headers=["ETag"],
 )
 
 

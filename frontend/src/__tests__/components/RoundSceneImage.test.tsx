@@ -6,6 +6,7 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { RoundSceneImageDisplay } from '@/components/game/RoundSceneImage';
+import { useSceneImageStore } from '@/stores/useSceneImageStore';
 import { useGameStore } from '@/stores/useGameStore';
 
 describe('RoundSceneImageDisplay', () => {
@@ -102,6 +103,29 @@ describe('RoundSceneImageDisplay', () => {
       created_at: '2024-01-01',
     };
 
+    it('stops after one failed image retry without invalidating the chapter or triggering generation', () => {
+      const scene = { ...mockSceneImage, week: 0 };
+      const store = useSceneImageStore;
+      store.setState({ eventSceneImage: scene });
+      const view = render(<RoundSceneImageDisplay {...defaultProps} sceneImage={scene} />);
+      fireEvent.click(screen.getByText('重新生成插画'));
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: '改成夜景' } });
+      fireEvent.error(screen.getByRole('img'));
+      expect(store.getState().eventSceneImage).toBe(scene);
+      const retry = screen.getByRole('img');
+      fireEvent.error(retry);
+      expect(screen.getByRole('img')).toBe(retry);
+      fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+      expect(screen.getByRole('img')).not.toBe(retry);
+      expect(screen.getByRole('textbox')).toHaveValue('改成夜景');
+      expect(mockOnRefresh).not.toHaveBeenCalled();
+      expect(store.getState().eventSceneImage).toBe(scene);
+      view.rerender(<RoundSceneImageDisplay {...defaultProps} sceneImage={{ ...scene, image_url: '/replacement' }} />);
+      expect(screen.queryByRole('textbox')).toBeNull();
+      expect(screen.queryByText('图片加载失败')).toBeNull();
+      store.setState({ eventSceneImage: null });
+    });
+
     it('keeps refresh and editing available inside the compact cover', () => {
       render(<RoundSceneImageDisplay {...defaultProps} compact sceneImage={mockSceneImage} />);
       const summary = screen.getByText('插画详情');
@@ -183,6 +207,15 @@ describe('RoundSceneImageDisplay', () => {
       );
     });
 
+    it('uses the story day even when the legacy round differs, and labels the pending edit', () => {
+      const image = { ...mockSceneImage, week: 0, day_index: 2 };
+      const { rerender } = render(<RoundSceneImageDisplay {...defaultProps} sceneImage={image} />);
+      expect(screen.getByText('第 3 天')).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '重新生成插画' }));
+      rerender(<RoundSceneImageDisplay {...defaultProps} sceneImage={image} isRegenerating />);
+      expect(screen.getByRole('button', { name: '正在重绘' })).toBeDisabled();
+    });
+
     it('displays scene image', () => {
       render(
         <RoundSceneImageDisplay {...defaultProps} sceneImage={mockSceneImage as any} />
@@ -255,10 +288,11 @@ describe('RoundSceneImageDisplay', () => {
       expect(screen.getByRole('button', { name: '取消' })).not.toHaveClass('text-xs');
     });
 
-    it('calls onRegenerate with prompt', async () => {
+    it('submits the visible scene rather than the live round and preserves the prompt until the image changes', async () => {
       mockOnRegenerate.mockResolvedValue(undefined);
-      render(
-        <RoundSceneImageDisplay {...defaultProps} sceneImage={mockSceneImage as any} />
+      const scene = { ...mockSceneImage, week: 1, round_number: 7, scene_id: 82 };
+      const { rerender } = render(
+        <RoundSceneImageDisplay {...defaultProps} sceneImage={scene} />
       );
 
       // Open regenerate input
@@ -272,8 +306,11 @@ describe('RoundSceneImageDisplay', () => {
       fireEvent.click(screen.getByText('确认生成'));
 
       await waitFor(() => {
-        expect(mockOnRegenerate).toHaveBeenCalledWith(1, 'Make it brighter');
+        expect(mockOnRegenerate).toHaveBeenCalledWith(7, 'Make it brighter', 82);
       });
+      expect(input).toHaveValue('Make it brighter');
+      rerender(<RoundSceneImageDisplay {...defaultProps} sceneImage={{ ...scene, created_at: '2024-01-02' }} />);
+      expect(screen.queryByRole('textbox', { name: '插画修改要求' })).not.toBeInTheDocument();
     });
 
     it('shows custom label', () => {

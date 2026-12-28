@@ -1,10 +1,12 @@
 """AI prompt helper functions for context building."""
 
 import logging
+import re
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
-from src.game.story_origin import canonical_story_settings
+from src.game.story_origin import canonical_story_settings, dated_story_era
 
 logger = logging.getLogger(__name__)
 
@@ -929,6 +931,11 @@ def _build_era_anachronism_constraints(
         for word in ["现代", "当代", "modern", "contemporary", "future", "科幻", "sci-fi", "赛博"]
     )
 
+    dated_era = dated_story_era(character_settings)
+    if dated_era:
+        is_historical = dated_era == "ancient"
+        is_modern = dated_era == "modern"
+
     if not is_historical and not is_modern:
         # 无法判断时代，返回通用约束
         if language == "zh":
@@ -969,7 +976,7 @@ The character is set in a historical/pre-modern era. The following modern concep
     # Modern era — explicitly prevent reverse drift into historical/classical settings.
     if language == "zh":
         return """\n【★ 反向时代漂移红线（违反即失败）★】
-角色设定为现代/当代现实主义背景，故事必须保留现代城市、现代职业、现代货币和2020年代生活方式。
+角色设定为现代/当代现实主义背景，故事必须保留现代城市、现代职业、现代货币和符合设定年份的生活方式。
 - 禁止古风漂移：不得把现代角色改写到唐朝、宋朝、明朝、清朝、长安、洛阳、汴京、临安、西市、东市等朝代/古城语境。
 - 禁止古代称谓和社会制度：郎君、娘子、将作监、科举、客栈、茶楼、木坊、胡商等只能在玩家明确要求历史背景时出现。
 - 禁止古代货币和器物替代现代设定：铜钱、三百文、贯钱、银两、绢帛等不得替代元、工资、投资款、合同、账户、工作室预算。
@@ -977,7 +984,7 @@ The character is set in a historical/pre-modern era. The following modern concep
 - 可以出现现代科技、交通工具和生活方式，但应符合具体时代（如2020年代不应出现过于超前的科技）。"""
     else:
         return """\n[★ REVERSE ERA DRIFT RED LINE (violation = failure) ★]
-The character is set in a modern/contemporary realistic era. Preserve modern cities, jobs, currency, and 2020s lifestyle.
+The character is set in a modern/contemporary realistic era. Preserve modern cities, jobs, currency, and a lifestyle appropriate for the story year.
 - Do not drift into dynasties, medieval cities, historical markets, inns, guild workshops, imperial exams, or archaic titles unless the player explicitly requested a historical setting.
 - Do not replace modern money, salary, investment, contracts, accounts, or studio budgets with coins, taels, silver, tribute, or scrolls.
 - If the character is a contemporary founder, indie game developer, product manager, worker, or student, scenes must stay grounded in modern offices, studios, schools, homes, or city life.
@@ -1055,6 +1062,58 @@ def _flatten_setting_text(value: object) -> str:
     return str(value) if value is not None else ""
 
 
+def _scene_date_hint(story_date: Optional[str]) -> str:
+    """Only the actual scene date can inform clothing. Never infer a hemisphere."""
+    prefix = ""
+    if isinstance(story_date, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", story_date):
+        try:
+            prefix = f"故事日期为{date.fromisoformat(story_date).isoformat()}。"
+        except ValueError:
+            pass
+    return prefix
+
+
+def scene_redraw_prompt(
+    excerpt: str, user_prompt: str, story_date: Optional[str], *, has_scene_reference: bool
+) -> str:
+    """Only carry forward the saved scene, never instructions from a previous edit."""
+    reference = (
+        "在原插画上做局部调整。除指定修改外，保留原图的构图、景别、人物位置、动作和背景。"
+        if has_scene_reference else
+        "按原场景绘制故事插画，人物参考照只用于还原人物长相。"
+    )
+    return (
+        f"{reference}保持面容和发型一致，保留未要求修改的服饰和配饰，不自行增减物品。\n"
+        f"{_scene_date_hint(story_date)}原场景摘录（仅作画面背景）：{excerpt[:300]}\n"
+        f"本次修改要求：{user_prompt}"
+    )
+
+
+def scene_wardrobe_guidance(story_date: Optional[str]) -> str:
+    return (
+        _scene_date_hint(story_date) + "保持人物面部特征一致。服装以正文和明确的修改要求为准，"
+        "其余结合当地季节、天气、时代与活动选择，避免照搬参考图的穿着。"
+        "炎热时穿轻薄衣物，严寒时注意保暖。"
+    )
+
+
+def scene_era_label(settings: Dict[str, Any]) -> str:
+    """Keep the story year when reducing the era to a short visual cue."""
+    origin = settings.get("story_origin")
+    if isinstance(origin, dict) and origin.get("start_date"):
+        name = str(origin.get("era_description") or "")
+        year = str(origin["start_date"]).split("-", 1)[0]
+    else:
+        era = settings.get("era") or {}
+        if not isinstance(era, dict):
+            return str(era)
+        name = str(era.get("era_name") or era.get("era_description") or "")
+        year = str(era.get("year") or "")
+    if year.isdigit() and not name.startswith((year, f"公元{year}")):
+        name = f"{year}年 {name}".strip()
+    return name
+
+
 def _build_image_era_constraints(
     character_settings: Optional[Dict[str, Any]], language: str
 ) -> str:
@@ -1065,22 +1124,36 @@ def _build_image_era_constraints(
     if not character_settings:
         return ""
 
-    era = character_settings.get("era", {})
-    era_desc = (era.get("era_description", "") + " " + era.get("world_context", "")).lower()
-    world = character_settings.get("world", {})
-    tech_level = (world.get("technology_level", "") + " " + world.get("world_description", "")).lower()
+    era = character_settings.get("era") or {}
+    if not isinstance(era, dict):
+        era = {"era_description": str(era)}
+    label = scene_era_label(character_settings).lower()
+    context = " ".join(
+        [
+            str(era.get("era_description") or ""),
+            str(era.get("world_context") or ""),
+            _flatten_setting_text(character_settings.get("world")),
+        ]
+    ).lower()
 
-    # 判断是否为古代/前现代背景
-    is_historical = any(
-        word in era_desc or word in tech_level
-        for word in ["古代", "ancient", "medieval", "中世纪", "宋朝", "唐朝", "明朝", "清朝", "southern song", "tang", "ming", "qing", "dynasty", "pre-modern"]
+    # A contemporary town can contain a Ming bridge. Prefer the story date and
+    # era over incidental references in the world description.
+    year_match = re.search(r"(?<!\d)(?:\d{4}(?!\d)|\d{3}(?=年)|^\d{1,2}(?=年))", label)
+    year = int(year_match.group()) if year_match else None
+    historical = (
+        r"古代|中世纪|北宋|南宋|[宋唐元明清秦汉][朝代]|"
+        r"\b(ancient|medieval|southern song|tang|ming|qing|dynasty|pre-modern)\b"
     )
-
-    # 判断是否为现代/当代背景
-    is_modern = any(
-        word in era_desc or word in tech_level
-        for word in ["现代", "当代", "modern", "contemporary", "future", "科幻", "sci-fi", "赛博"]
-    )
+    modern = r"现代|当代|未来|科幻|赛博|\b(modern|contemporary|future|sci-fi)\b"
+    if re.search(r"穿越|时空旅行|time travel", label):
+        # The current scene, not the traveller's origin, determines dress.
+        is_historical = is_modern = False
+    elif year is not None and year >= 1950:
+        is_historical, is_modern = False, True
+    else:
+        cues = label if re.search(f"{historical}|{modern}", label) else context
+        is_historical = bool(re.search(historical, cues)) or (year is not None and year < 1800)
+        is_modern = bool(re.search(modern, cues))
 
     if not is_historical and not is_modern:
         if language == "zh":
@@ -1119,7 +1192,8 @@ Character is set in a historical/pre-modern era. The image MUST NOT contain thes
     # Modern era — anti-sci-fi/fantasy + anti-brand constraints (QA found cyberpunk and brand logos invading realistic modern stories)
     if language == "zh":
         return """\n【★ 画面写实主义红线（违反即失败）★】
-角色设定为现代/当代背景，画面必须严格遵守写实主义原则，绝对禁止科幻、奇幻、超现实元素入侵：
+角色设定为现代/当代背景，画面必须严格遵守写实主义原则。
+【画面时代一致性】服饰、交通和器具以故事发生的具体年份为准。历史遗迹保留原貌，参观者仍按当年生活着装。
 
 【绝对禁止的科幻/未来/奇幻元素】
 - 禁止赛博朋克风格：金属质感夹克、电路纹理服装、发光线条装饰、机械义肢、电子眼
@@ -1153,7 +1227,8 @@ Character is set in a historical/pre-modern era. The image MUST NOT contain thes
 - 人物比例必须符合真实人类，禁止九头身、过大眼睛等非自然比例"""
     else:
         return """\n[★ VISUAL REALISM RED LINE (violation = failure) ★]
-Character is set in a modern/contemporary era. The image MUST strictly follow realism principles and ABSOLUTELY FORBID sci-fi, fantasy, or surreal elements from invading:
+Character is set in a modern/contemporary era. Keep the scene realistic.
+[Visual Era Consistency] Match clothing, transport and props to the specified year. Visitors at historic sites still wear clothes of their own time.
 
 [ABSOLUTELY FORBIDDEN sci-fi/future/fantasy elements]
 - NO cyberpunk style: metallic jackets, circuit-textured clothing, glowing line decorations, mechanical prosthetics, electronic eyes
@@ -1943,6 +2018,7 @@ def _build_critical_summary(
     established_facts: Optional[list] = None,
     world_model: Optional[Any] = None,
     language: str = "zh",
+    protagonist_name: Optional[str] = None,
 ) -> str:
     """
     构建红线约束摘要（约50-100 tokens），用于在 prompt 开头和结尾强化关键约束。
@@ -1988,17 +2064,13 @@ def _build_critical_summary(
             else:
                 parts.append(f"• Key commitments: {joined}")
 
-    # 3. 从 world_model 中提取 CRITICAL 位置约束
-    if world_model is not None:
-        try:
-            loc_text = world_model.get_protagonist_location(language) if hasattr(world_model, "get_protagonist_location") else None
-            if loc_text:
-                if language == "zh":
-                    parts.append(f"• 位置约束: {loc_text}")
-                else:
-                    parts.append(f"• Location: {loc_text}")
-        except Exception:
-            pass
+    # Use the same resolved view as the full constraints, including stale-data filtering.
+    reminder = getattr(world_model, "build_location_reminder", None)
+    if callable(reminder):
+        loc_text = reminder(protagonist_name or "", language)
+        if loc_text:
+            label = "位置约束" if language == "zh" else "Location"
+            parts.append(f"• {label}: {loc_text}")
 
     if not parts:
         return ""

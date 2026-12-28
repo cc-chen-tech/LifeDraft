@@ -699,6 +699,9 @@ run_e2e_browser_impl() {
     echo -e "${YELLOW}启动确定性 E2E 后端...${NC}"
     cd "$PROJECT_DIR"
     activate_python_env
+    # Deterministic prose does not cover optional entity and scene analysis.
+    # Keep both text providers offline here. Real model smoke starts separately.
+    OPENAI_API_KEY='' SCENE_ANALYZER_API_KEY='' \
     JWT_SECRET="${JWT_SECRET:-e2e-test-secret}" \
     API_HOST=127.0.0.1 API_PORT="$E2E_BACKEND_PORT" \
     E2E_BACKEND_HOST=127.0.0.1 E2E_BACKEND_PORT="$E2E_BACKEND_PORT" \

@@ -61,6 +61,30 @@ describe('SettingDisplay', () => {
       expect(screen.getByText('高科技')).toBeInTheDocument();
     });
 
+    it.each([
+      ['故事设定假设，不代表现实法规或统计', '：'],
+      ['Fictional story assumption, not real legal or statistical guidance', ': '],
+    ])('shows the grouped world warning once and preserves all saved fields (%s)', (warning, separator) => {
+      const prefix = warning + separator;
+      const data = Object.freeze({
+        world_description: prefix + '小镇老街',
+        technology_level: prefix + '机械钟表',
+        social_system: prefix + '作坊登记',
+        economy: prefix + '每月铺租两千元',
+      });
+      render(<SettingDisplay stepKey="world" data={data} />);
+      expect(screen.getAllByText(warning)).toHaveLength(1);
+      expect(screen.getByText('小镇老街')).toBeVisible();
+      expect(screen.getByText('每月铺租两千元')).toBeVisible();
+      expect(data.technology_level).toBe(prefix + '机械钟表');
+    });
+
+    it('omits the repeated heading inside a titled feedback section', () => {
+      render(<SettingDisplay stepKey="family" embedded data={{ family_description: '父亲开过修表铺' }} />);
+      expect(screen.queryByRole('heading')).toBeNull();
+      expect(screen.getByText('父亲开过修表铺')).toBeVisible();
+    });
+
     it('renders family setting correctly', () => {
       const familyData = {
         family_background: '普通家庭',

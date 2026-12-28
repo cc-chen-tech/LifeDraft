@@ -28,6 +28,22 @@ class DailyChoiceProjection:
     record: Dict[str, Any]
 
 
+def matches_daily_source(saved: Dict[str, Any], event: GameEvent, day_index: int) -> bool:
+    timeline = saved.get("timeline")
+    raw = saved.get("current_event_data")
+    if not isinstance(raw, dict) or not isinstance(timeline, dict) or timeline.get("day_index") != day_index:
+        return False
+    try:
+        current = GameEvent.model_validate(raw)
+    except (TypeError, ValueError):
+        return False
+    return (
+        current.event_id == event.event_id and current.revision == event.revision
+        and current.story_date == event.story_date == normalize_daily_timeline(timeline)["current_date"]
+        and current.event_description == event.event_description and current.options == event.options
+    )
+
+
 class DailyChoiceProcessor:
     """Validate and atomically settle one generated option for one story day."""
 
@@ -64,6 +80,7 @@ class DailyChoiceProcessor:
         option_index: int,
         persist_callback: Optional[Callable[[Any], bool]] = None,
         prefetched_event: Optional[GameEvent] = None,
+        settlement_source: Optional[Any] = None,
     ) -> Dict[str, Any]:
         # Serialize settlement for one live game loop. Without this lock two
         # concurrent requests could both validate the same revision and persist
@@ -75,6 +92,7 @@ class DailyChoiceProcessor:
                 option_index=option_index,
                 persist_callback=persist_callback,
                 prefetched_event=prefetched_event,
+                settlement_source=settlement_source,
             )
 
     def _make_choice_locked(
@@ -85,9 +103,11 @@ class DailyChoiceProcessor:
         option_index: int,
         persist_callback: Optional[Callable[[Any], bool]],
         prefetched_event: Optional[GameEvent],
+        settlement_source: Optional[Any],
     ) -> Dict[str, Any]:
-        state = self._get_player_state()
-        if state is None:
+        live = self._get_player_state()
+        state = live if settlement_source is None else settlement_source
+        if live is None:
             raise ValueError("Game not started.")
         if not event_id or revision < 1:
             raise ValueError("missing_event_version")
@@ -270,10 +290,10 @@ class DailyChoiceProcessor:
         # All validation and settlement happens on a deep copy. After the
         # durable write, this field swap publishes the same candidate in memory.
         for field_name in type(state).model_fields:
-            setattr(state, field_name, deepcopy(getattr(staged, field_name)))
+            setattr(live, field_name, deepcopy(getattr(staged, field_name)))
         self._set_current_event(promoted_event)
         if self.result_callback:
-            self.result_callback(result, state)
+            self.result_callback(result, live)
         if self.postprocess_callback:
             self.postprocess_callback(event_id)
         if self.projection_settled_callback:

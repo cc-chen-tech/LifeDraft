@@ -147,11 +147,15 @@ export function StepPortrait({
               )}
             </div>
           </div>
+        ) : playerImages.length === 0 && hasSlotFailures && portraitCandidates?.status === "failed" ? (
+          <p role="alert" className="text-sm text-[var(--text-secondary)]">
+            {imageGenerationError && !batchFailure ? imageGenerationError : "三张形象均未生成，请查看下方原因。"}
+          </p>
         ) : imageGenerationError && playerImages.length === 0 ? (
           <div className="mx-auto flex aspect-[9/17] w-full max-w-sm items-center justify-center overflow-hidden rounded-[var(--radius-surface)] border border-[var(--border-default)] bg-[var(--surface-subtle)] px-5">
             <div className="flex max-w-xs flex-col items-center gap-3 text-center text-[var(--text-secondary)]">
               <User className="h-10 w-10 opacity-60" />
-              <p className="text-sm leading-relaxed">{batchFailure ? "这次未能生成人物形象，具体原因见下方。" : imageGenerationError}</p>
+              <p className="text-sm leading-relaxed">{imageGenerationError}</p>
               {onRetryGeneration && !portraitCandidates && (
                 <Button
                   type="button"

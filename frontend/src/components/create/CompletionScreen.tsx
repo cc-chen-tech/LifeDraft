@@ -158,7 +158,7 @@ export function CompletionScreen({
             variant="quiet"
             size="touch"
             onClick={handleBack}
-            disabled={isGoingBack}
+            disabled={isGoingBack || isGenerating}
             data-testid="back-button"
           >
             {isGoingBack ? (
@@ -313,7 +313,7 @@ export function CompletionScreen({
           </section>
 
           <div className="mt-4 space-y-2">
-            <Button variant="narrative" size="touch" onClick={onBack}>选择人物形象</Button>
+            <Button variant="narrative" size="touch" disabled={isGenerating} onClick={onBack}>选择人物形象</Button>
             <p className="text-xs text-[var(--text-secondary)]">完全重生成会生成三张新形象，约进行三次图片生成。可返回选择，选中新图后才切换当前形象。</p>
           </div>
 
@@ -327,7 +327,7 @@ export function CompletionScreen({
                       修改后，世界观、人物背景和人物形象都需要重新生成。
                     </p>
                   </div>
-                  <Button variant="narrative" size="touch" onClick={onEditOrigin}>
+                  <Button variant="narrative" size="touch" disabled={isGenerating} onClick={onEditOrigin}>
                     <RefreshCw />
                     修改故事起点
                   </Button>

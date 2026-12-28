@@ -41,6 +41,7 @@ async def test_round_scene_generation_runs_outside_the_event_loop(
         story_date=None,
         day_index=None,
         stage="event",
+        source_key=None,
         storage_path="/tmp/scene.jpg",
         storage_type="local",
         scene_description="雨夜的咖啡馆",
@@ -281,6 +282,9 @@ async def test_round_scene_regeneration_wait_does_not_block_the_event_loop(
                 week=0,
                 round_number=1,
                 stage="event",
+                source_key=None,
+                day_index=None,
+                story_date=None,
                 storage_path="/tmp/scene-12.png",
                 storage_type="local",
                 scene_description="窗边的采访",
@@ -544,18 +548,8 @@ class TestGetImageEndpoint:
 class TestDeleteImageEndpoint:
     """Test DELETE /{image_id} endpoint."""
 
-    @patch("src.api.routers.images.ImageService")
-    def test_delete_image_not_found(self, mock_service_class, client):
-        """Test deleting non-existent image."""
-        mock_service = MagicMock()
-        mock_service.get_image.return_value = None
-        mock_service_class.return_value = mock_service
-
-        with patch("src.api.routers.images.get_session") as mock_session_gen:
-            mock_session_gen.return_value = iter([MagicMock()])
-            response = client.delete("/images/999")
-
-        assert response.status_code == 404
+    def test_delete_image_requires_login(self, client):
+        assert client.delete("/images/999").status_code == 401
 
 
 class TestImageMetadataEndpointsWithoutProviderConfig:
@@ -579,23 +573,20 @@ class TestImageMetadataEndpointsWithoutProviderConfig:
 
         assert response.status_code == 404
 
-    def test_delete_missing_image_returns_404_without_image_api_key(self, app, monkeypatch):
-        monkeypatch.setattr(Settings, "IMAGE_API_KEY", None)
-        monkeypatch.setattr(Settings, "OPENAI_API_KEY", None)
+    @pytest.mark.asyncio
+    async def test_delete_missing_image_returns_404_without_image_api_key(self, db_session):
+        from fastapi import HTTPException
+        from src.api.routers.images import delete_image
 
-        mock_db = MagicMock()
-        mock_db.query.return_value.filter.return_value.first.return_value = None
-
-        def override_get_session():
-            yield mock_db
-
-        app.dependency_overrides[get_session] = override_get_session
+        key, openai_key = Settings.IMAGE_API_KEY, Settings.OPENAI_API_KEY
+        Settings.IMAGE_API_KEY = Settings.OPENAI_API_KEY = None
         try:
-            response = TestClient(app, raise_server_exceptions=False).delete("/images/999999")
+            with pytest.raises(HTTPException) as error:
+                await delete_image(999999, db=db_session, user=1)
         finally:
-            app.dependency_overrides.clear()
+            Settings.IMAGE_API_KEY, Settings.OPENAI_API_KEY = key, openai_key
 
-        assert response.status_code == 404
+        assert error.value.status_code == 404
 
 
 # ==================== Path Traversal Security Tests ====================
@@ -907,3 +898,27 @@ class TestRoundSceneImage:
             "Week parameter should be required to prevent returning wrong week images. "
             "This prevents the bug where images from different weeks but same round were returned."
         )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_redraw_returns_a_conflict_instead_of_a_server_error(monkeypatch):
+    from fastapi import HTTPException
+    from src.api.routers import images
+    from src.api.schemas import RegenerateRoundSceneRequest
+    from src.services.image_service import SceneRedrawConflict
+
+    service = MagicMock()
+    service.regenerate_round_scene_image.side_effect = SceneRedrawConflict("场景插画已变更，请刷新后重试")
+    monkeypatch.setattr(images, "ImageService", lambda _db: service)
+    ownership = MagicMock()
+    monkeypatch.setattr(images, "verify_game_ownership", ownership)
+    db = MagicMock()
+    request = RegenerateRoundSceneRequest(
+        game_id=1, round_number=1, story_text="清晨", player_name="江蓝",
+        user_prompt="调亮", current_scene_id=2,
+    )
+    with pytest.raises(HTTPException) as error:
+        await images.regenerate_round_scene_image(request, db=db, user=1)
+    ownership.assert_called_once_with(db, 1, 1)
+    assert error.value.status_code == 409
+    assert error.value.detail == "场景插画已变更，请刷新后重试"

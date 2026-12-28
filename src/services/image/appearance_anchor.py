@@ -73,7 +73,7 @@ class CharacterAppearanceAnchor:
         known_fields = {item.name for item in fields(cls)}
         return cls(**{key: value for key, value in data.items() if key in known_fields})
 
-    def build_prompt_segment(self) -> str:
+    def build_prompt_segment(self, *, include_outfit: bool = True) -> str:
         """构建用于图片生成的描述片段.
 
         Returns:
@@ -132,7 +132,7 @@ class CharacterAppearanceAnchor:
             parts.append(f"【体态】{self.posture}")
 
         # 服装（场景生成时可能需要调整）
-        if self.typical_outfit:
+        if include_outfit and self.typical_outfit:
             parts.append(f"【典型服装】{self.typical_outfit}")
 
         # 配饰

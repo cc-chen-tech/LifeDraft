@@ -17,6 +17,7 @@
  */
 import { create } from "zustand";
 import type {
+  DayHistoryEntry,
   GameEvent,
   GameListItem,
   PresetInfo,
@@ -43,6 +44,11 @@ export { useGameListStore } from "./useGameListStore";
 export { useSceneImageStore } from "./useSceneImageStore";
 
 // ==================== Backward Compatible Combined Store ====================
+
+export type GenerateHistorySceneImage = (
+  week: number, round: number, storyText: string, stage?: string,
+  day?: Pick<DayHistoryEntry, "story_date" | "day_index">,
+) => Promise<void>;
 
 interface GameState {
   // Game session
@@ -109,7 +115,7 @@ interface GameState {
   clearSummary: () => void;
 
   // Actions — Lists
-  fetchSavedGames: () => Promise<void>;
+  fetchSavedGames: () => Promise<GameListItem[]>;
   fetchPresets: () => Promise<void>;
   deleteGame: (gameId: number) => Promise<void>;
   deletePreset: (presetId: number) => Promise<void>;
@@ -142,12 +148,12 @@ interface GameState {
   setEventSceneImage: (image: RoundSceneImage | null) => void;
   setResultSceneImage: (image: RoundSceneImage | null) => void;
   addRoundSceneImage: (image: RoundSceneImage) => void;
-  regenerateRoundSceneImage: (roundNumber: number, userPrompt: string) => Promise<void>;
+  regenerateRoundSceneImage: (roundNumber: number, userPrompt: string, sceneId?: number) => Promise<void>;
   clearImageCache: () => void;
 
   // Actions — History Scene Images
   fetchHistorySceneImage: (week: number, round: number, stage?: string) => Promise<void>;
-  generateHistorySceneImage: (week: number, round: number, storyText: string, stage?: string) => Promise<void>;
+  generateHistorySceneImage: GenerateHistorySceneImage;
   regenerateHistorySceneImage: (week: number, round: number, storyText: string, userPrompt: string, sceneId: number) => Promise<void>;
   setHistorySceneImage: (image: RoundSceneImage | null) => void;
 
@@ -320,31 +326,13 @@ export const useGameStore = create<GameState>()(
         const result = await useSessionStore.getState().syncState(options);
         if (!isCurrentRequest()) return;
         if (result && result.event) {
-          const newOptions = result.event.options || [];
-          const currentStoryText = useEventStore.getState().storyText;
-          const backendStory = result.event.story || result.eventStory || "";
-          const restoredStory = backendStory || currentStoryText;
-
-          if (newOptions.length > 0) {
-            if (backendStory && backendStory !== currentStoryText) {
-              useEventStore.getState().setStoryText(backendStory);
-            }
-            useEventStore.getState().setCurrentEvent({
-              ...result.event,
-              story: restoredStory,
-            });
-          }
-
-          if (!useEventStore.getState().storyText && restoredStory) {
-            useEventStore.getState().setStoryText(restoredStory);
-          }
-
-          const currentEvent = useEventStore.getState().currentEvent;
-          if (newOptions.length > 0 && restoredStory && currentEvent?.story !== restoredStory) {
-            useEventStore.getState().setCurrentEvent({
-              ...result.event,
-              story: restoredStory,
-            });
+          const story = result.event.story || result.eventStory || "";
+          if (result.event.options?.length && story.trim()) {
+            useEventStore.getState().setCurrentEvent({ ...result.event, story });
+          } else if (result.event.options?.length) {
+            useEventStore.getState().setCurrentEvent(null);
+          } else if (!useEventStore.getState().storyText && story.trim()) {
+            useEventStore.getState().setStoryText(story);
           }
         }
         if (isCurrentRequest()) get()._syncFromSubStores();
@@ -413,7 +401,7 @@ export const useGameStore = create<GameState>()(
       set({ isGameOver: over });
     },
 
-    generateSummary: async (weeks = 52) => {
+    generateSummary: async (weeks?: number) => {
       const gameId = useSessionStore.getState().gameId;
       if (!gameId) return;
       await useEventStore.getState().generateSummary(gameId, weeks);
@@ -427,8 +415,9 @@ export const useGameStore = create<GameState>()(
 
     // ==================== List Actions ====================
     fetchSavedGames: async () => {
-      await useGameListStore.getState().fetchSavedGames();
-      set({ savedGames: useGameListStore.getState().savedGames });
+      const savedGames = await useGameListStore.getState().fetchSavedGames();
+      set({ savedGames });
+      return savedGames;
     },
 
     fetchPresets: async () => {
@@ -582,7 +571,7 @@ export const useGameStore = create<GameState>()(
       get()._syncFromSubStores();
     },
 
-    regenerateRoundSceneImage: async (roundNumber, userPrompt) => {
+    regenerateRoundSceneImage: async (roundNumber, userPrompt, sceneId) => {
       const { gameId } = useSessionStore.getState();
       const { characterSettings, playerName } = useCharacterStore.getState();
       const storyText = useEventStore.getState().storyText;
@@ -591,6 +580,7 @@ export const useGameStore = create<GameState>()(
       await useSceneImageStore.getState().regenerateRoundSceneImage({
         gameId,
         roundNumber,
+        sceneId,
         storyText,
         characterSettings,
         playerName,
@@ -612,7 +602,7 @@ export const useGameStore = create<GameState>()(
       get()._syncFromSubStores();
     },
 
-    generateHistorySceneImage: async (week, round, storyText, stage = 'result') => {
+    generateHistorySceneImage: async (week, round, storyText, stage = 'result', day) => {
       const { gameId, enableSceneImage } = useSessionStore.getState();
       const { characterSettings, playerName } = useCharacterStore.getState();
 
@@ -626,6 +616,8 @@ export const useGameStore = create<GameState>()(
         playerName,
         enableSceneImage,
         stage,
+        storyDate: day?.story_date,
+        dayIndex: day?.day_index,
       });
       get()._syncFromSubStores();
     },
@@ -649,8 +641,8 @@ export const useGameStore = create<GameState>()(
     },
 
     setHistorySceneImage: (image) => {
+      // The scene store may prefer a newer redraw over the embedded file.
       useSceneImageStore.getState().setHistorySceneImage(image);
-      set({ historySceneImage: image });
     },
   })
 );

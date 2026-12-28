@@ -59,15 +59,16 @@ describe('eventUtils', () => {
   });
 
   describe('selectFinalStory', () => {
-    it('uses backend story when frontend is very short (< 10 chars)', () => {
-      const result = selectFinalStory('This is a longer backend story with more content', 'Short');
+    it('uses a complete response when nothing has streamed', () => {
+      const result = selectFinalStory('This is a longer backend story with more content', '');
       expect(result.useBackend).toBe(true);
       expect(result.finalStory).toBe('This is a longer backend story with more content');
     });
 
-    it('uses backend story when frontend is very short', () => {
+    it('keeps even a short divergent preview while waiting for a snapshot', () => {
       const result = selectFinalStory('Backend', 'Hi');
-      expect(result.useBackend).toBe(true);
+      expect(result.useBackend).toBe(false);
+      expect(result.finalStory).toBe('Hi');
     });
 
     it('uses frontend story when frontend is long enough (>= 10 chars)', () => {
@@ -263,10 +264,13 @@ describe('eventUtils', () => {
       expect(mockHandlers.generatingRef.current).toBe(false);
     });
 
-    it('uses backend story when longer', () => {
+    it('does not treat a longer response as a matching prefix', () => {
       setupDefaultState({ storyText: 'Short', currentEvent: null });
       handleEventComplete({ event_description: 'A very long backend story that is definitely longer', options: [{ text: 'Option' }] } as Record<string, unknown>, mockHandlers);
-      expect(mockHandlers.setStoryText).toHaveBeenCalledWith('A very long backend story that is definitely longer');
+      expect(mockHandlers.setStoryText).not.toHaveBeenCalled();
+      expect(mockHandlers.setCurrentEvent).not.toHaveBeenCalled();
+      expect(mockHandlers.setOptions).toHaveBeenCalledWith([]);
+      expect(mockHandlers.setPhase).toHaveBeenCalledWith('error');
     });
 
     it('prefers event_description over story', () => {
@@ -275,7 +279,7 @@ describe('eventUtils', () => {
       expect(mockHandlers.setStoryText).toHaveBeenCalledWith('Event description');
     });
 
-    it('keeps long streamed frontend text when complete payload is short summary', () => {
+    it('does not attach options from an unrelated short summary to displayed prose', () => {
       const data: EventData = {
         event_description: '你推开门。雨声停了。',
         options: [{ text: '继续追查' }],
@@ -288,17 +292,10 @@ describe('eventUtils', () => {
 
       handleEventComplete(data as Record<string, unknown>, mockHandlers);
 
-      expect(mockHandlers.setStoryText).not.toHaveBeenCalledWith('你推开门。雨声停了。');
-      expect(mockHandlers.setCurrentEvent).toHaveBeenCalledWith({
-        story: '【内部状态】energy -5\n你推开门 . 雨声停了\n窗外阴云低压，街灯发出的黄光在墙上拉出细长阴影。你站在原地回想那晚听到的最后一句。',
-        options: [{ text: '继续追查' }],
-      });
-      expect(mockHandlers.setPhase).not.toHaveBeenCalledWith('options');
-      expect(mockHandlers.setOptions).toHaveBeenCalledWith([{ text: '继续追查' }]);
-      act(() => {
-        jest.advanceTimersByTime(600);
-      });
-      expect(mockHandlers.setPhase).toHaveBeenCalledWith('options');
+      expect(mockHandlers.setStoryText).not.toHaveBeenCalled();
+      expect(mockHandlers.setCurrentEvent).not.toHaveBeenCalled();
+      expect(mockHandlers.setOptions).toHaveBeenCalledWith([]);
+      expect(mockHandlers.setPhase).toHaveBeenCalledWith('error');
     });
 
     it('does not let a delayed completion phase override a newer run even when it is no longer generating', () => {
@@ -388,10 +385,9 @@ describe('eventUtils', () => {
       }, localHandlers);
 
       expect(localHandlers.setStoryText).not.toHaveBeenCalledWith('旧 run 留下的摘要'.repeat(8));
-      expect(localHandlers.setCurrentEvent).toHaveBeenCalledWith({
-        story: frontendStory,
-        options: [{ text: '继续' }],
-      });
+      expect(localHandlers.setCurrentEvent).not.toHaveBeenCalled();
+      expect(localHandlers.setOptions).toHaveBeenCalledWith([]);
+      expect(localHandlers.hadRetryRef.current).toBe(false);
     });
 
     it('does not replace long accumulated story with short retry fallback unless required', () => {
@@ -407,15 +403,10 @@ describe('eventUtils', () => {
 
       handleEventComplete(data as Record<string, unknown>, mockHandlers);
 
-      expect(mockHandlers.setStoryText).not.toHaveBeenCalledWith('事件简报：角色做出了关键决策。');
-      expect(mockHandlers.setCurrentEvent).toHaveBeenCalledWith({
-        story: '这是一次完整且较长的生成片段，已经有超过一百字符，足以覆盖后端重试时可能返回的简短汇总文本。',
-        options: [{ text: '继续前行' }, { text: '停下来回想' }],
-      });
-      act(() => {
-        jest.advanceTimersByTime(600);
-      });
-      expect(mockHandlers.setPhase).toHaveBeenCalledWith('options');
+      expect(mockHandlers.setStoryText).not.toHaveBeenCalled();
+      expect(mockHandlers.setCurrentEvent).not.toHaveBeenCalled();
+      expect(mockHandlers.setOptions).toHaveBeenCalledWith([]);
+      expect(mockHandlers.setPhase).toHaveBeenCalledWith('error');
     });
   });
 
@@ -464,20 +455,22 @@ describe('eventUtils', () => {
     });
 
     it('handles null current event', () => {
-      setupDefaultState({ storyText: 'Frontend', currentEvent: null });
+      setupDefaultState({ storyText: '', currentEvent: null });
       handleEventComplete({ event_description: 'Story', options: [{ text: 'Option' }] } as Record<string, unknown>, mockHandlers);
-      expect(mockHandlers.setOptions).toHaveBeenCalled();
+      expect(mockHandlers.setOptions).toHaveBeenCalledWith([{ text: 'Option' }]);
     });
 
     it('handles streaming remaining text', () => {
       setupDefaultState({ storyText: 'Full backend story', currentEvent: null });
       handleEventComplete({ event_description: 'Full backend story that is longer than frontend', options: [{ text: 'Option' }] } as Record<string, unknown>, mockHandlers);
-      expect(mockHandlers.setOptions).toHaveBeenCalled();
+      expect(mockHandlers.setOptions).not.toHaveBeenCalled();
+      jest.runAllTimers();
+      expect(mockHandlers.setOptions).toHaveBeenCalledWith([{ text: 'Option' }]);
     });
 
     it('handles optionsChanged and storyChanged', () => {
       setupDefaultState({
-        storyText: 'Old story',
+        storyText: '',
         currentEvent: { story: 'Old story', options: [{ text: 'Old Option' }] },
         enableSceneImage: false,
       });
@@ -498,9 +491,9 @@ describe('eventUtils', () => {
       expect(mockHandlers.setPhase).toHaveBeenCalledWith('options');
     });
 
-    it('triggers scene image generation when enabled', () => {
+    it('can install a complete story with the image feature enabled', () => {
       storeSpy.spies.generateRoundSceneImage.mockResolvedValue(undefined);
-      setupDefaultState({ storyText: 'Old story', currentEvent: null, enableSceneImage: true });
+      setupDefaultState({ storyText: '', currentEvent: null, enableSceneImage: true });
       handleEventComplete({ event_description: 'New story', options: [{ text: 'Option' }] } as Record<string, unknown>, mockHandlers);
       expect(mockHandlers.setPhase).toHaveBeenCalledWith('options');
     });
@@ -511,7 +504,9 @@ describe('eventUtils', () => {
         event_description: 'A very long backend story that exceeds the frontend story length by a significant amount',
         options: [{ text: 'Option' }],
       } as Record<string, unknown>, mockHandlers);
-      expect(mockHandlers.setOptions).toHaveBeenCalled();
+      expect(mockHandlers.setOptions).not.toHaveBeenCalled();
+      jest.runAllTimers();
+      expect(mockHandlers.setOptions).toHaveBeenCalledWith([{ text: 'Option' }]);
     });
 
     it('handles scene image generation with no roundInfo', () => {
@@ -535,10 +530,10 @@ describe('eventUtils', () => {
       expect(result.remainingText).toBe(' story that is longer');
     });
 
-    it('uses backend when frontend is not a prefix of backend (divergence)', () => {
+    it('preserves visible text when frontend is not a prefix of backend (divergence)', () => {
       const result = selectFinalStory('This is a backend story that is longer than the frontend story', 'This is a frontend');
-      expect(result.useBackend).toBe(true);
-      expect(result.finalStory).toBe('This is a backend story that is longer than the frontend story');
+      expect(result.useBackend).toBe(false);
+      expect(result.finalStory).toBe('This is a frontend');
       expect(result.remainingText).toBeUndefined();
     });
 
@@ -555,18 +550,19 @@ describe('eventUtils', () => {
       expect(result.remainingText).toBeUndefined();
     });
 
-    it('uses backend when frontend is very short', () => {
+    it('preserves visible text when frontend is very short', () => {
       const result = selectFinalStory('Backend story here', 'Short');
-      expect(result.useBackend).toBe(true);
-      expect(result.finalStory).toBe('Backend story here');
+      expect(result.useBackend).toBe(false);
+      expect(result.finalStory).toBe('Short');
+      expect(result.remainingText).toBeUndefined();
     });
   });
 
   describe('handleEventComplete with retry', () => {
-    it('uses backend story when retry was detected and frontend is short', () => {
+    it('uses backend story when retry was detected after a matching short preview', () => {
       jest.isolateModules(() => {
         const { useGameStore } = require('@/stores/useGameStore');
-        useGameStore.setState({ storyText: 'Short', currentEvent: null } as never);
+        useGameStore.setState({ storyText: 'Backend', currentEvent: null } as never);
 
         const { handleEventComplete: localHandleEventComplete } = require('@/hooks/game/eventUtils');
         jest.spyOn(console, 'log').mockImplementation();
@@ -610,9 +606,10 @@ describe('eventUtils', () => {
           options: [{ text: '继续前进' }, { text: '思考一下' }],
         } as Record<string, unknown>, localHandlers);
 
-        expect(localHandlers.setProcessing).toHaveBeenCalledWith(false);
-        expect(localHandlers.setStoryText).toHaveBeenCalledWith('A'.repeat(200));
-        expect(localHandlers.setPhase).toHaveBeenCalledWith('options');
+        expect(localHandlers.setStoryText).not.toHaveBeenCalled();
+        expect(localHandlers.setCurrentEvent).not.toHaveBeenCalled();
+        expect(localHandlers.setOptions).toHaveBeenCalledWith([]);
+        expect(localHandlers.setPhase).toHaveBeenCalledWith('error');
       });
     });
 
@@ -650,9 +647,10 @@ describe('eventUtils', () => {
           options,
         } as Record<string, unknown>, localHandlers);
 
-        expect(localHandlers.setStoryText).toHaveBeenCalledWith(streamedStory);
-        expect(localHandlers.setCurrentEvent).toHaveBeenCalledWith({ story: streamedStory, options });
-        expect(localHandlers.setPhase).toHaveBeenCalledWith('options');
+        expect(localHandlers.setStoryText).not.toHaveBeenCalled();
+        expect(localHandlers.setCurrentEvent).not.toHaveBeenCalled();
+        expect(localHandlers.setOptions).toHaveBeenCalledWith([]);
+        expect(localHandlers.setPhase).toHaveBeenCalledWith('error');
       });
     });
   });

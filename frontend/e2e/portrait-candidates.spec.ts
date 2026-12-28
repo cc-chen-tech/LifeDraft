@@ -19,7 +19,7 @@ const origin = {
 };
 
 async function installPortraitRoutes(page: Page, options: {
-  enqueueDisconnects?: boolean; slots: SlotStatus[]; selectedImageId: number;
+  enqueueDisconnects?: boolean; slots: SlotStatus[]; selectedImageId: number | null;
 }) {
   let settings: Record<string, unknown> = {};
   let imageBase = 41;
@@ -32,6 +32,7 @@ async function installPortraitRoutes(page: Page, options: {
     advance(slots, status) {
       if (!fixture.batch) throw new Error('No accepted batch');
       fixture.batch.status = status;
+      fixture.batch.error_message = status === 'failed' ? '这次未能生成人物形象' : null;
       fixture.batch.slots = slots.map((slotStatus, slot_index) => ({
         slot_index, status: slotStatus, image_id: slotStatus === 'ready' ? imageBase + slot_index : null,
         error_code: slotStatus === 'failed'
@@ -77,8 +78,9 @@ async function installPortraitRoutes(page: Page, options: {
           origin_revision: 1, mode: body.mode, status: 'running', completed_count: 0,
           selected_image_id: fixture.selectedImageId, slots: [],
         };
-        fixture.advance(fresh ? ['queued', 'queued', 'queued'] : options.slots,
-          !fresh && options.slots.every(slot => slot === 'ready') ? 'succeeded' : 'running');
+        const slots: SlotStatus[] = fresh ? ['queued', 'queued', 'queued'] : options.slots;
+        fixture.advance(slots, slots.every(slot => slot === 'ready') ? 'succeeded'
+          : slots.every(slot => slot === 'failed') ? 'failed' : 'running');
         if (options.enqueueDisconnects && !fresh) return route.abort('connectionreset');
       } else fixture.reads += 1;
       return json(fixture.batch);
@@ -96,11 +98,12 @@ async function installPortraitRoutes(page: Page, options: {
         fixture.selectedImageId = body.image_id;
         if (fixture.batch) fixture.batch.selected_image_id = body.image_id;
       }
-      return json({ game_id: 701, image_id: fixture.selectedImageId });
+      return json(fixture.selectedImageId === null ? null : { game_id: 701, image_id: fixture.selectedImageId });
     }
     if (path === '/api/images/character/jobs/latest') return json(null);
     if (path === '/api/images/game/701') {
-      const ids = new Set([options.selectedImageId, ...(fixture.batch?.slots.flatMap(slot => slot.image_id ? [slot.image_id] : []) ?? [])]);
+      const ids = new Set(fixture.batch?.slots.flatMap(slot => slot.image_id ? [slot.image_id] : []) ?? []);
+      if (options.selectedImageId !== null) ids.add(options.selectedImageId);
       return json({ images: [...ids].sort((a, b) => b - a).map(image_id => ({ image_id, image_url: `/portrait-fixture/${image_id}.svg`, image_type: 'character', entity_key: 'player_main', entity_name: '阿衡' })), total: ids.size });
     }
     if (path.startsWith('/api/auth/')) return json({ user: null });
@@ -124,6 +127,21 @@ async function reachPortraitStep(page: Page) {
 }
 
 async function portraitEnqueueCount(page: Page) { return fixtures.get(page)!.enqueueCount; }
+
+test('shows all failed portraits and a single retry action on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = await installPortraitRoutes(page, { slots: ['failed', 'failed', 'failed'], selectedImageId: null });
+  await page.goto('/create');
+  await reachPortraitStep(page);
+  await expect(page.getByText('未通过内容审核', { exact: true })).toBeInViewport();
+  await expect(page.getByText(/生成超时/)).toHaveCount(2);
+  await expect(page.getByRole('button', { name: '重试生成人物形象' })).toHaveCount(0);
+  const retry = page.getByRole('button', { name: '重试未完成的形象' });
+  await expect(retry).toBeInViewport({ ratio: 1 });
+  await retry.click();
+  await expect.poll(() => fixture.retryBodies).toEqual([11]);
+  expect(fixture.enqueueCount).toBe(1);
+});
 
 test('restores three candidates after a disconnected enqueue and reload, then retries only missing slots', async ({ page }) => {
   const fixture = await installPortraitRoutes(page, { enqueueDisconnects: true, slots: ['ready', 'running', 'failed'], selectedImageId: 41 });

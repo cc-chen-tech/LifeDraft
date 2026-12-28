@@ -12,6 +12,7 @@ import copy
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,8 +20,8 @@ import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 from urllib.request import Request, urlopen
 
@@ -166,6 +167,89 @@ def _configure_safe_logging(event_log_path: Optional[Path] = None) -> ModelEvent
     return collector
 
 
+def _english_words(text: str) -> int:
+    from src.ai.budgets import measure_narrative_length
+
+    return measure_narrative_length(text, "en")
+
+
+# Evaluate the rendered sentence boundaries without changing the text
+# supplied to the follow-up request. An unmatched marker is not a closer.
+_EMPHASIS = re.compile(
+    r"(?<![\w*_\\])(?P<marker>\*{1,2}|_{1,2})(?![\s*_])"
+    r"(?P<content>[^*_\r\n]+?)(?<!\s)(?P=marker)(?![\w*_])"
+)
+_SENTENCE_END = re.compile(r"""[.!?]+["”’')\]]*(?=\s|$)""")
+
+
+def _english_fixture_issue(text: str, *, opening: bool) -> str:
+    """Check the fixed release fixture only. Never put generated text in the report."""
+    size = _english_words(text)
+    text = _EMPHASIS.sub(r"\g<content>", text)
+    if opening:
+        # A sealed letter beside an open observatory would miss the assignment.
+        first = _SENTENCE_END.split(text, maxsplit=1)[0]
+        if not re.search(r"\btravell?er\b", first, re.I) or not re.search(
+            r"\bsealed\s+observatory\b", first, re.I
+        ):
+            return "opening_topic"
+        if not 60 <= size <= 90:
+            return "opening_length"
+    elif not 1 <= size <= 40:
+        return "continuation_length"
+    ends = list(_SENTENCE_END.finditer(text))
+    if not ends or ends[-1].end() != len(text):
+        return "opening_incomplete" if opening else "continuation_incomplete"
+    if not opening and len(ends) != 2:
+        return "continuation_sentences"
+    return ""
+
+
+def _generate_english_fixture(generator: Any, retries: list[str], *, story: str = "") -> str:
+    opening = not story
+    if opening:
+        prompt = (
+            "Write a fictional opening in 60-90 words about a traveler finding a sealed observatory. "
+            'Include both "traveler" and "sealed observatory" in the first sentence. Aim for 75 words. '
+            "End on a complete sentence. Return only the story text."
+        )
+        system = "You are a production story writer. Do not mention this test."
+    else:
+        prompt = (
+            "Continue this opening in two complete sentences, using at most 40 words in total. "
+            "Aim for 12 words per sentence. Keep the observatory setting. Return only the continuation.\n\n" + story
+        )
+        system = "You are continuing a production story."
+
+    def sample(request: str) -> str:
+        result = generator.generate_completion(
+            request,
+            system_prompt=system,
+            language="en",
+            retry_count=1,
+            max_tokens=512 if opening else 256,
+            thinking=False,
+        )
+        return str(result or "").strip()
+
+    text = sample(prompt)
+    issue = _english_fixture_issue(text, opening=opening)
+    if not issue:
+        return text
+    # Retry just this stage once, keeping the accepted opening for a continuation.
+    retries.append(issue)
+    correction = (
+        'Start with the traveler discovering a "sealed observatory". '
+        'Write five sentences of about 15 words each (70 to 80 words total).'
+        if opening else "Write exactly two short sentences of about 12 words each."
+    )
+    text = sample(f"Try again. {correction} Finish each sentence with punctuation.\n\n{prompt}")
+    issue = _english_fixture_issue(text, opening=opening)
+    if issue:
+        raise ValueError(issue)
+    return text
+
+
 def _run_text_checks(generator: Any) -> Dict[str, Any]:
     from src.observability.request_context import RequestContext, request_context
 
@@ -175,27 +259,9 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
         feature="release_model_smoke",
     )
     with request_context(context):
-        story = generator.generate_completion(
-            "Write a short fictional opening about a traveler finding a sealed observatory."
-            " Return only the story text.",
-            system_prompt="You are a production story writer. Do not mention this test.",
-            language="en",
-            retry_count=1,
-            max_tokens=240,
-            thinking=False,
-        )
-        if not story or not story.strip():
-            raise ValueError("empty story output")
-        continuation = generator.generate_completion(
-            "Continue the fictional story in two concise sentences, preserving the observatory setting.",
-            system_prompt="You are continuing a production story.",
-            language="en",
-            retry_count=1,
-            max_tokens=180,
-            thinking=False,
-        )
-        if not continuation or not continuation.strip():
-            raise ValueError("empty continuation output")
+        retries: list[str] = []
+        story = _generate_english_fixture(generator, retries)
+        continuation = _generate_english_fixture(generator, retries, story=story)
         options = generator.generate_options_only(
             story_description=story,
             player_state={"week": 0, "age": 22, "energy": 70, "mood": 60, "knowledge": 50},
@@ -216,7 +282,16 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
         )
         if not isinstance(parsed, dict) or parsed.get("ok") is not True:
             raise ValueError("invalid JSON output")
-    return {"story_nonempty": True, "continuation_nonempty": True, "options": len(options.options), "json_ok": True}
+    return {
+        "story_nonempty": True,
+        "opening_words": _english_words(story),
+        "opening_topic_matched": True,
+        "quality_retries": retries,
+        "continuation_nonempty": True,
+        "continuation_words": _english_words(continuation),
+        "options": len(options.options),
+        "json_ok": True,
+    }
 
 
 def _run_story_origin_check(generator: Any, collector: ModelEventCollector) -> Dict[str, Any]:
@@ -265,6 +340,7 @@ def _run_story_origin_check(generator: Any, collector: ModelEventCollector) -> D
 
 def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optional[str]) -> Dict[str, Any]:
     """Exercise the real daily generator and durable save/reload used by play."""
+    from src.ai.budgets import measure_narrative_length, resolve_narrative_budget
     from src.ai.story_generator import StoryGenerator
     from src.ai.harness.quality_level import QualityLevel
     from src.api.deps import create_token
@@ -327,6 +403,10 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
             paragraphs = [p for p in event.event_description.split("\n\n") if p.strip()]
             if not paragraphs:
                 raise ValueError("daily_opening_body_missing")
+            limit = resolve_narrative_budget("round", "generate", "master", "zh").length.target_max
+            units = measure_narrative_length(event.event_description, "zh")
+            if units > limit:
+                raise ValueError("daily_opening_too_long")
             if not database.save_game_progress(game_id, loop.player_state):
                 raise RuntimeError("daily_opening_save_failed")
             reloaded = database.load_saved_game(game_id, user_id)
@@ -350,7 +430,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
             return {"game_id": game_id, "event_id": event.event_id, "persisted": True,
                     "options": len(event.options), "paragraphs": len(paragraphs), "provider_calls": calls,
                     "quality_level": generator.story_gen.quality_level.value, "story_date": event.story_date,
-                    "delivery_mode": delivery_mode}
+                    "story_units": units, "story_limit": limit, "delivery_mode": delivery_mode}
     finally:
         generator.ai_client.call = original_call
         loop.shutdown()
@@ -464,92 +544,152 @@ def _run_tts_check(provider: Any, base_url: Optional[str] = None) -> Dict[str, A
     return {"duration_ms": duration_ms, "persisted": True, "playable": True, "job_status": "ready"}
 
 
-def _run_projection_check(generator: Any) -> Dict[str, Any]:
-    from src.database.models import (
-        DailyWorldProjection,
-        DailyWorldProjectionAttempt,
-        Game,
-        SessionLocal,
-        init_db,
-    )
+def _run_projection_check(generator: Any, collector: ModelEventCollector) -> Dict[str, Any]:
+    """Settle one day before extraction, then require its projection in the saved game."""
+    from src.ai.models import EventOption, GameEvent
+    from src.database.models import DailyWorldProjection, DailyWorldProjectionAttempt, SessionLocal
+    from src.database.singletons import get_game_db
+    from src.game.daily_timeline import build_daily_timeline
+    from src.game.round.daily_choice_processor import DailyChoiceProcessor
+    from src.game.state import PlayerState
+    from src.game.world_projection_schema import compute_projection_source_hash
+    from src.game.world_projection_state import apply_world_projection_patch
     from src.services.daily_world_projection import DailyWorldProjectionService
 
-    init_db()
-    session = SessionLocal()
-    game: Optional[Game] = None
-    try:
-        story = "The traveler opens the observatory and records a new star map."
-        options = [
-            {"text": "Record the map", "effects": {}},
-            {"text": "Leave the observatory", "effects": {}},
-        ]
-        event = SimpleNamespace(
-            event_id="release-smoke-event",
-            revision=1,
-            day_index=0,
-            story_date="2099-01-01",
-            event_description=story,
-            options=options,
-        )
-        state = SimpleNamespace(
-            timeline={"version": 2, "day_index": 0, "current_date": "2099-01-01"}
-        )
-        game = Game(
-            user_id=None,
-            language="en",
-            initial_state={
-                "player_name": "Release Smoke Traveler",
-                "timeline": state.timeline,
-                "current_event_data": {
-                    "event_id": event.event_id,
-                    "revision": event.revision,
-                    "event_description": story,
-                    "options": options,
-                },
-            },
-        )
-        session.add(game)
-        session.commit()
-        game_id = int(game.game_id)
-    finally:
-        session.close()
+    database = get_game_db()
+    user_id, game_id = _create_owned_fixture()
+    timeline = build_daily_timeline(start_date="2099-01-01", day_index=0)
+    event = GameEvent(
+        story_date=timeline["current_date"],
+        event_description="The traveler opens the observatory and records a new star map.",
+        options=[
+            EventOption(text="Record the map", effects={}),
+            EventOption(text="Leave the observatory", effects={}),
+        ],
+    )
+    state = PlayerState.from_dict(
+        {
+            "player_name": "Release Smoke Traveler",
+            "timeline": timeline,
+            "timeline_version": 2,
+            "current_event_data": event.model_dump(),
+        }
+    )
+    if not database.save_game_progress(game_id, state):
+        raise RuntimeError("daily_projection_source_save_failed")
 
-    source = {"revision": 1, "story": story, "options": options, "tracked_state": {"player_name": "Release Smoke Traveler"}}
+    # A single reservation must cover exactly one physical request, including
+    # SDK retries. Keep the deadline local to this smoke check.
+    bounded = copy.copy(generator)
+    bounded.summary_gen = copy.copy(generator.summary_gen)
+    bounded.summary_gen.client = copy.copy(generator.ai_client)
+    bounded.summary_gen.client.call_json = partial(
+        generator.ai_client.call_json, request_deadline=time.monotonic() + 60
+    )
     service = DailyWorldProjectionService(
-        extractor=lambda source_story, source_options, tracked_state: generator.extract_daily_world_projection(
-            source_story, list(source_options), tracked_state, language="en", retry_count=1
+        extractor=lambda story, options, tracked: bounded.extract_daily_world_projection(
+            story, list(options), tracked, language="en", retry_count=1
         ),
-        canonical_loader=lambda _game_id, _event_id, _revision: source,
-        scan_seconds=0.01,
+        claim_limit=1,
     )
     service.ensure_world_projection(game_id, event, state)
+    processor = DailyChoiceProcessor(
+        player_state_getter=lambda: state,
+        current_event_getter=lambda: GameEvent.model_validate(state.current_event_data),
+        current_event_setter=lambda value: setattr(
+            state, "current_event_data", value.model_dump() if value else None
+        ),
+        game_id_getter=lambda: game_id,
+        language_getter=lambda: "en",
+        projection_lookup=service.lookup_choice_projection,
+    )
+    processor.make_choice(
+        event_id=event.event_id,
+        revision=event.revision,
+        option_index=0,
+        persist_callback=lambda candidate: database.save_game_progress(game_id, candidate),
+    )
     if service.run_once() != 1:
-        raise RuntimeError("daily projection claim was not processed")
+        raise RuntimeError("daily_projection_claim_failed")
 
-    session = SessionLocal()
-    try:
-        projection = (
-            session.query(DailyWorldProjection)
-            .filter(DailyWorldProjection.game_id == game_id)
-            .one()
-        )
-        attempt = (
-            session.query(DailyWorldProjectionAttempt)
-            .filter(DailyWorldProjectionAttempt.game_id == game_id)
-            .order_by(DailyWorldProjectionAttempt.attempt_id.desc())
-            .first()
-        )
-        if projection.status not in {"ready", "ready_no_change"}:
-            raise RuntimeError("daily projection was not persisted as ready")
-        if attempt is None or attempt.outcome != "success":
-            raise RuntimeError("daily projection attempt did not finish successfully")
-        if not isinstance(projection.story_patch_json, dict) or not isinstance(
-            projection.option_patches_json, dict
+    with SessionLocal() as session:
+        projection = session.query(DailyWorldProjection).filter_by(game_id=game_id).one()
+        attempt = session.query(DailyWorldProjectionAttempt).filter_by(game_id=game_id).one()
+        if (
+            attempt.projection_id != projection.projection_id
+            or attempt.outcome != "success"
+            or attempt.finished_at is None
+            or projection.attempt_count != 1
         ):
-            raise ValueError("daily projection payload was not persisted")
-    finally:
-        session.close()
-    return {"projection_status": projection.status, "attempt_outcome": attempt.outcome}
+            raise RuntimeError("daily_projection_attempt_failed")
+        operation = (
+            f"daily-world-projection:{game_id}:{projection.projection_id}:{attempt.attempt_id}"
+        )
+        calls = [
+            entry
+            for entry in collector.events
+            if entry.get("operation_id") == operation and entry.get("phase") == "provider"
+        ]
+        if (
+            len(calls) != 1
+            or calls[0].get("outcome") != "success"
+            or calls[0].get("finish_reason") != "stop"
+        ):
+            raise RuntimeError("daily_projection_provider_attempt_invalid")
+        if (
+            projection.status != "applied"
+            or projection.applied_at is None
+            or not isinstance(projection.story_patch_json, dict)
+            or not isinstance(projection.option_patches_json, dict)
+        ):
+            raise RuntimeError("daily_projection_not_applied")
+
+        saved = database.load_saved_game(game_id, user_id)
+        if not saved:
+            raise RuntimeError("daily_projection_readback_missing")
+        restored = PlayerState.from_dict(saved)
+        identity = {
+            "event_id": event.event_id,
+            "revision": event.revision,
+            "day_index": 0,
+            "source_hash": compute_projection_source_hash(event.event_description, event.options),
+        }
+        (record,) = restored.day_history
+        layer = restored.world_projection_state
+        next_day = build_daily_timeline(start_date=event.story_date, day_index=1)
+        expected_record = {
+            "event_id": event.event_id,
+            "revision": event.revision,
+            "day_index": 0,
+            "story_date": event.story_date,
+            "event_description": event.event_description,
+            "options": [option.model_dump() for option in event.options],
+            "choice_option_index": 0,
+            "choice": event.options[0].text,
+            "world_projection_id": projection.projection_id,
+            "world_projection_status": "applied",
+            "world_projection_identity": identity,
+        }
+        if (
+            restored.timeline != next_day
+            or any(record.get(key) != value for key, value in expected_record.items())
+            or layer["applied_through_day_index"] != 0
+            or layer["applied_sources"] != [{**identity, "option_index": 0}]
+        ):
+            raise RuntimeError("daily_projection_readback_mismatch")
+
+        # Replay on an isolated copy only as an oracle for the materialized
+        # fields. Never repair the persisted state on behalf of the worker.
+        expected = state.model_copy(deep=True)
+        apply_world_projection_patch(expected, projection, 0)
+        if layer["world"] != expected.world_projection_state["world"]:
+            raise RuntimeError("daily_projection_world_mismatch")
+        return {
+            "projection_status": projection.status,
+            "attempt_outcome": attempt.outcome,
+            "provider_calls": len(calls),
+            "state_reloaded": True,
+        }
 
 
 def _build_report(
@@ -624,7 +764,7 @@ def run(
     _check(checks, "story_origin_generation", "openai-compatible", generator.ai_client.model, lambda: _run_story_origin_check(generator, collector))
     _check(checks, "image_generation_persistence_and_resource", "minimax", image_generator.model, lambda: _run_image_check(image_generator, artifact_dir / "images", base_url))
     _check(checks, "tts_generation_persistence_and_playability", "minimax", tts_provider.model, lambda: _run_tts_check(tts_provider, base_url))
-    _check(checks, "daily_world_projection_persistence", "openai-compatible", generator.ai_client.model, lambda: _run_projection_check(generator))
+    _check(checks, "daily_world_projection_persistence", "openai-compatible", generator.ai_client.model, lambda: _run_projection_check(generator, collector))
 
     report = _build_report(checks, collector.events, started_at)
     status = report["status"]

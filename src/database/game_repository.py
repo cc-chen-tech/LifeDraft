@@ -5,9 +5,29 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import case, func
 
-from src.database.models import Game, GameState, SessionLocal, get_db
+from src.database.models import (
+    DailyRecommendedPrefetch,
+    DailyWorldProjection,
+    Game,
+    GameState,
+    SessionLocal,
+    User,
+    get_db,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def saved_story_settings(game: Game) -> Dict[str, str]:
+    """Apply the same authoritative overrides to a resume and a historical preview."""
+    fields = {"constraint_level": str(game.constraint_level or "expert")}
+    if game.language in ("en", "zh"):
+        fields["language"] = str(game.language)
+    initial = game.initial_state if isinstance(game.initial_state, dict) else {}
+    style = game.narrative_style_id or initial.get("narrative_style_id")
+    if style:
+        fields["narrative_style_id"] = str(style)
+    return fields
 
 
 class GameRepository:
@@ -151,6 +171,21 @@ class GameRepository:
                 initial_legacy_week,
             )
 
+            # Changing a draft's origin also writes a GameState. Only advertise
+            # a daily save as playable after a first event, a recoverable
+            # generation, or a committed choice. Legacy rounds keep their rule.
+            has_progress = case(
+                (
+                    func.json_extract(latest_state_json, "$.timeline.version") == 2,
+                    (func.json_extract(latest_state_json, "$.timeline.day_index") > 0)
+                    | func.json_extract(latest_state_json, "$.current_event_data.event_id").isnot(None)
+                    | func.json_extract(latest_state_json, "$.resume_view.phase").in_(
+                        ("generating", "failed", "options", "result", "summary", "ending")
+                    ),
+                ),
+                else_=GameState.state_id.isnot(None),
+            )
+
             results = (
                 db.query(
                     Game.game_id,
@@ -173,7 +208,7 @@ class GameRepository:
                         func.json_extract(initial_state_json, "$.age"),
                         22,
                     ).label("age"),
-                    (GameState.state_id.isnot(None)).label("has_progress"),
+                    has_progress.label("has_progress"),
                 )
                 .outerjoin(
                     latest_state_subquery,
@@ -185,7 +220,7 @@ class GameRepository:
                 )
                 .filter(Game.user_id == user_id)
                 .filter(Game.ending_type.is_(None))
-                .order_by(Game.updated_at.desc())
+                .order_by(Game.updated_at.desc(), Game.game_id.desc())
                 .limit(limit)
                 .all()
             )
@@ -219,13 +254,43 @@ class GameRepository:
         """
         db = SessionLocal()
         try:
-            game = db.query(Game).filter(Game.game_id == game_id, Game.user_id == user_id).first()
+            owned = db.query(Game).filter(Game.game_id == game_id, Game.user_id == user_id)
+            if db.get_bind().dialect.name == "sqlite":
+                # Obtain the writer before loading children or revoking leases.
+                if not owned.update({Game.updated_at: Game.updated_at}, synchronize_session=False):
+                    return False
+            game = owned.with_for_update().one_or_none()
+            if game is None:
+                return False
 
-            if game:
-                db.delete(game)  # cascade 会自动删除关联的 states 和 decisions
-                db.commit()
-                return True
-            return False
+            # Withdraw only the deleted game's outstanding work. Retain the
+            # historical projection and attempt rows for audit.
+            db.query(DailyWorldProjection).filter(
+                DailyWorldProjection.game_id == game_id,
+                DailyWorldProjection.status.in_(
+                    ("pending", "running", "failed_retryable", "ready", "ready_no_change")
+                ),
+            ).update(
+                {"status": "superseded", "lease_owner": None, "lease_expires_at": None},
+                synchronize_session=False,
+            )
+            db.query(DailyRecommendedPrefetch).filter(
+                DailyRecommendedPrefetch.game_id == game_id,
+                DailyRecommendedPrefetch.status.notin_(("failed", "invalidated", "consumed")),
+            ).update(
+                {
+                    DailyRecommendedPrefetch.status: "invalidated",
+                    DailyRecommendedPrefetch.lease_token: None,
+                    DailyRecommendedPrefetch.lease_expires_at: None,
+                },
+                synchronize_session=False,
+            )
+            db.query(User).filter(
+                User.user_id == user_id, User.last_active_game_id == game_id
+            ).update({"last_active_game_id": None}, synchronize_session=False)
+            db.delete(game)
+            db.commit()
+            return True
         finally:
             db.close()
 

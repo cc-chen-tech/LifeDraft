@@ -222,6 +222,9 @@ test("keeps local visual fixture actions in place without API requests or naviga
   };
 
   await page.goto(FOUNDATION_URL);
+  // The router can replace the initial history entry after the load event.
+  // Start observing actions once React has attached the fixture's handlers.
+  await expect(fixture(page)).toHaveAttribute("data-hydrated", "true");
   const beforeUrl = page.url();
   const navigationEntries = await page.evaluate(
     () => performance.getEntriesByType("navigation").length,

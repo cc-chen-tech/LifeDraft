@@ -4,10 +4,14 @@ import base64
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from config.prompts._helpers import _build_image_era_constraints
+from config.prompts._helpers import (
+    _build_image_era_constraints,
+    scene_era_label,
+    scene_redraw_prompt,
+    scene_wardrobe_guidance,
+)
 from src.ai.image_client import ImageClient
 from src.ai.image_config import DEFAULT_EDIT_NEGATIVE_PROMPT
 from src.ai.image_exceptions import (ContentInspectionError,
@@ -24,9 +28,21 @@ from src.services.image_storage import ImageStorageService
 
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 from src.services.image.scene_prefetch import DailyScene, RenderedScene, scene_prefetch
+from src.services.image.scene_source import (SceneSourceGuard, SceneVersionConflict, commit_scene, saved_scene_state,
+                                             scene_source)
 from src.services.portrait_selection import selected_portrait
 
 logger = logging.getLogger(__name__)
+
+
+def _opening_date(settings: Dict[str, Any]) -> Optional[str]:
+    origin = settings.get("story_origin")
+    start = (origin.get("start_date") if isinstance(origin, dict) else None) or settings.get("start_date")
+    return start if isinstance(start, str) else None
+
+
+def _opening_constraints(settings: Dict[str, Any]) -> str:
+    return scene_wardrobe_guidance(_opening_date(settings)) + "\n" + _build_image_era_constraints(settings, "zh")
 
 
 class SceneImageService:
@@ -42,12 +58,12 @@ class SceneImageService:
     # 场景插画提示词模板 - 优化版本（更细致的描述）
     SCENE_PROMPT_TEMPLATE = """电影感故事场景插画，高质量，细节丰富。
 
+【场景描述】
+{scene_desc}
+
 【时代背景】
 {era}
 {era_constraints}
-
-【场景描述】
-{scene_desc}
 
 【人物清单 - 以下所有人物必须在场景中同时出现】
 {character_manifest}
@@ -80,7 +96,7 @@ class SceneImageService:
 - 禁止奇幻元素：精灵耳朵、魔法光环、异色瞳（非自然色）、翅膀、角、鳞片
 - 禁止超现实：多重曝光、surrealist变形、非自然比例、抽象几何入侵
 - 禁止品牌Logo：不得出现星巴克（绿色美人鱼）、麦当劳（金色M）、苹果（被咬苹果）、耐克（对勾）、阿迪达斯（三道杠）、可口可乐（红色波浪）、肯德基（KFC）、华为、小米等任何真实商业品牌标识或标志性配色
-- 人物服装：日常便装（衬衫、T恤、外套、牛仔裤/休闲裤、运动鞋/皮鞋），符合角色设定的时代背景
+- 人物服装：服装、鞋履与配饰符合所选场景的时代、职业和活动
 - 背景环境：真实城市/街道/室内/自然场景，自然光线，禁止科幻城市天际线、禁止全息投影叠加、禁止悬浮建筑
 - 人物比例：必须符合真实人类比例，禁止九头身、过大眼睛等非自然比例
 
@@ -97,7 +113,7 @@ class SceneImageService:
 - 光影自然，过渡柔和，避免过度后期感，禁止彩色霓虹光效
 - 色彩饱和度适中，整体色调统一协调
 - 电影质感，故事感强，氛围渲染到位
-- 人物面部特征必须与参考形象绝对保持一致：相同脸型、相同五官比例、相同发型、相同肤色，仅姿势和环境可变
+- 人物面部特征必须与参考形象绝对保持一致：相同脸型、相同五官比例、相同发型、相同肤色，服装、姿势和环境可随剧情变化
 - 同一人物在多张图片中必须是同一个人，禁止换脸或改变面部特征
 - 多人物场景：确保所有人物都完整出现在画面中，不得遗漏或部分裁剪任何人物"""
 
@@ -116,6 +132,7 @@ class SceneImageService:
         player_name: str, player_image_id: Optional[int], week: Optional[int],
         get_player_image_func: Optional[Callable[[int, Optional[int]], tuple[Optional[str], Optional[int]]]],
         speculative: bool = False,
+        story_date: Optional[str] = None,
     ) -> RenderedScene:
         """Render without writing a file or making the branch visible."""
         char_info = self._build_char_info(character_settings, player_name)
@@ -136,8 +153,8 @@ class SceneImageService:
 
         # ★ 应用时序色彩变化（如果有周数信息）
         temporal_hint = ""
-        if week is not None:
-            # 假设总共52周（一年）
+        if week is not None and not story_date:
+            # 旧版按周推演。日历故事可以在任意季节开局。
             total_weeks = 52
             temporal_palette = style_manager.apply_temporal_progression(game_id, week, total_weeks)
             temporal_hint = temporal_palette.atmosphere
@@ -149,8 +166,6 @@ class SceneImageService:
                 story_text=story_text[:2000],
                 character_info=char_info,
             )
-
-            logger.info(f"Selected scene: {scene_desc[:50]}...")
 
             # Step 2: 获取玩家形象图片作为参考
             reference_url = None
@@ -173,7 +188,7 @@ class SceneImageService:
             # ★ 使用锚点构建更详细的角色描述
             if appearance_anchor:
                 # 使用锚点数据构建详细的角色外貌描述
-                anchor_desc = appearance_anchor.build_prompt_segment()
+                anchor_desc = appearance_anchor.build_prompt_segment(include_outfit=False)
                 logger.info(f"Using appearance anchor for scene generation: {anchor_desc[:100]}...")
 
                 # 将锚点描述融入场景提示词 - 使用强一致性语言
@@ -193,11 +208,12 @@ class SceneImageService:
                 logger.warning("No appearance anchor found, using basic character info")
 
             # ★ 构建时代约束
-            era_constraints = _build_image_era_constraints(character_settings, "zh")
+            wardrobe = scene_wardrobe_guidance(story_date)
+            era_constraints = wardrobe + "\n" + _build_image_era_constraints(character_settings, "zh")
 
-            # ★ 提取故事中的角色并构建人物清单
+            # 只要求当前片段里的人物入镜，不把全天各处见过的人拼在一起。
             story_characters = self._extract_story_characters(
-                story_text, character_settings, player_name
+                scene_desc, character_settings, player_name
             )
             character_manifest = self._build_character_manifest(
                 story_characters,
@@ -224,10 +240,10 @@ class SceneImageService:
                 if reference_url:
                     # ★ 使用锚点构建更精确的编辑提示词
                     if appearance_anchor:
-                        anchor_desc = appearance_anchor.build_prompt_segment()
                         facial_sig = appearance_anchor.facial_signature or ""
                         return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
+时代背景：{char_info["era"]}
 {era_constraints}
 
 【人物清单 - 以下所有人物必须在场景中同时出现】
@@ -256,6 +272,7 @@ class SceneImageService:
 - 色调要与场景整体调性协调"""
                     return f"""将参考图片中的同一个人物（IDENTICAL PERSON）融入以下新场景：{scene_desc}。
 
+时代背景：{char_info["era"]}
 {era_constraints}
 
 【人物清单 - 以下所有人物必须在场景中同时出现】
@@ -319,6 +336,8 @@ class SceneImageService:
                 )
                 if not revised_prompt.strip() or revised_prompt.strip() == prompt.strip():
                     raise
+                if story_date and wardrobe not in revised_prompt:
+                    revised_prompt = f"{wardrobe}\n{revised_prompt}"
                 image_data, used_prompt = generate_image(revised_prompt, use_reference)
 
             return RenderedScene(image_data, scene_desc, used_prompt, referenced_image_ids)
@@ -337,6 +356,8 @@ class SceneImageService:
         get_player_image_func: Optional[Callable[[int, Optional[int]], tuple]] = None,
         story_date: Optional[str] = None,
         day_index: Optional[int] = None,
+        source_key: Optional[str] = None,
+        guard: Optional[SceneSourceGuard] = None,
     ) -> "SceneImage":
         """
         自动生成每轮场景插画
@@ -366,7 +387,7 @@ class SceneImageService:
         if week is None and get_week_func:
             week = get_week_func()
 
-        # 检查是否已存在
+        week = week or 0
         existing = (
             self.db.query(SceneImage)
             .filter(
@@ -375,27 +396,33 @@ class SceneImageService:
                 SceneImage.round_number == round_number,
                 SceneImage.stage == stage,
             )
+            .populate_existing()
             .first()
         )
-        if existing:
-            # ★ 验证文件是否真实存在，如果不存在则删除记录并重新生成
-            if existing.storage_path and self.storage_service.image_exists(
-                str(existing.storage_path),  # type: ignore[arg-type]
-                str(existing.storage_type) if existing.storage_type else None,  # type: ignore[arg-type]
-            ):
+        exists = bool(
+            existing and existing.storage_path and self.storage_service.image_exists(
+                str(existing.storage_path),
+                str(existing.storage_type) if existing.storage_type else None,
+            )
+        )
+        # Resolve the committed version after both the cache lookup and any remote storage
+        # check. Another process can replace the story while either operation is in flight.
+        source = scene_source(saved_scene_state(self.db, game_id), week, round_number)
+        if guard is not None:
+            source = guard(week, round_number, source)
+        source.validate(story_text, stage, story_date, day_index, source_key)
+        if source.day_index is not None:
+            story_date, day_index = source.story_date, source.day_index
+        missing_path = None
+        if existing and source.includes(existing):
+            if exists:
                 week_display = f"第{week + 1}周" if week is not None else "未知周"
                 logger.info(
                     f"场景插画已存在: {week_display}, round {round_number}, stage={stage}, 跳过"
                 )
                 return existing
-            else:
-                # 文件不存在，删除数据库记录并重新生成
-                week_display = f"第{week + 1}周" if week is not None else "未知周"
-                logger.warning(
-                    f"场景插画记录存在但文件丢失: {week_display}, round {round_number}, stage={stage}, 重新生成"
-                )
-                self.db.delete(existing)
-                self.db.commit()
+            # Replace only this path, after rendering. A concurrent redraw can repair it first.
+            missing_path = str(existing.storage_path)
 
         diagnostic_phase = "generation"
         try:
@@ -418,6 +445,7 @@ class SceneImageService:
                     game_id=game_id, story_text=story_text, character_settings=character_settings,
                     player_name=player_name, player_image_id=player_image_id, week=week,
                     get_player_image_func=get_player_image_func,
+                    story_date=story_date,
                 )
             image_data, scene_desc, used_prompt, referenced_image_ids = rendered
 
@@ -436,13 +464,12 @@ class SceneImageService:
             )
 
             diagnostic_phase = "persistence"
-            # Step 5: 创建 SceneImage 记录
-            # ★ 使用 try/except 处理 IntegrityError，防止并发请求重复写入
             new_scene = SceneImage(
                 game_id=game_id,
                 week=week,
                 round_number=round_number,
                 stage=stage,
+                source_key=source.key_for(stage),
                 scene_description=scene_desc,
                 final_prompt=used_prompt,
                 storage_path=storage_path,
@@ -452,43 +479,14 @@ class SceneImageService:
                 story_date=story_date,
                 day_index=day_index,
             )
-            self.db.add(new_scene)
-            try:
-                self.db.commit()
-                self.db.refresh(new_scene)
-                week_display = f"第{week + 1}周" if week is not None else "未知周"
-                logger.info(f"场景插画创建完成: scene_id={new_scene.scene_id}, {week_display}")
-                emit_diagnostic("image_delivery_finished", phase="persistence", outcome="succeeded",
-                                game_id=game_id, asset_id=new_scene.scene_id, persisted=True)
-                return new_scene
-            except IntegrityError as exc:
-                self.db.rollback()
-                # ★ 只处理唯一约束冲突，其他 IntegrityError（外键、NOT NULL等）应重新抛出
-                error_msg = str(exc.orig) if exc.orig else str(exc)
-                is_unique_violation = (
-                    "unique" in error_msg.lower() or "duplicate" in error_msg.lower()
-                )
-                if not is_unique_violation:
-                    logger.error(f"数据库完整性错误（非唯一约束）: {error_msg}")
-                    raise ImageServiceError(f"数据库完整性错误: {error_msg}") from exc
-                logger.warning(
-                    f"场景插画唯一约束冲突: game={game_id}, week={week}, "
-                    f"round={round_number}, stage={stage}，返回已有记录"
-                )
-                existing = (
-                    self.db.query(SceneImage)
-                    .filter(
-                        SceneImage.game_id == game_id,
-                        SceneImage.week == week,
-                        SceneImage.round_number == round_number,
-                        SceneImage.stage == stage,
-                    )
-                    .first()
-                )
-                if existing:
-                    return existing
-                raise ImageServiceError("场景插画创建失败：无法获取或创建记录")
-
+            saved = commit_scene(
+                self.db, self.storage_service, new_scene, missing_path=missing_path, guard=guard,
+            )
+            emit_diagnostic("image_delivery_finished", phase="persistence", outcome="succeeded",
+                            game_id=game_id, asset_id=saved.scene_id, persisted=True)
+            return saved
+        except SceneVersionConflict:
+            raise
         except ContentInspectionError as e:
             raise ImageProviderServiceError.from_provider(ImageProviderError(
                 code="image_content_rejected",
@@ -534,17 +532,10 @@ class SceneImageService:
         """
         logger.info(f"Generating opening illustration for game {game_id}")
 
-        # 停用该游戏的旧开场插画
-        self.db.query(ImageModel).filter(
-            ImageModel.game_id == game_id,
-            ImageModel.image_type == "opening_illustration",
-        ).update({"is_active": False})
-        self.db.commit()
-
         char_info = self._build_char_info(character_settings, player_name)
 
         # ★ 构建时代约束（防止画面出现时代错位元素）
-        era_constraints = _build_image_era_constraints(character_settings, "zh")
+        era_constraints = _opening_constraints(character_settings)
 
         # 获取参考图片URL
         reference_url = None
@@ -589,6 +580,12 @@ class SceneImageService:
             )
 
             diagnostic_phase = "persistence"
+            # A failed replacement must leave the previous cover active.
+            self.db.query(ImageModel).filter(
+                ImageModel.game_id == game_id,
+                ImageModel.image_type == "opening_illustration",
+                ImageModel.is_active.is_(True),
+            ).update({"is_active": False})
             self.db.add(image_model)
             self.db.commit()
             self.db.refresh(image_model)
@@ -645,44 +642,19 @@ class SceneImageService:
         """
         logger.info(f"Regenerating opening illustration for game {game_id}")
 
-        # 停用旧开场插画（先取出旧行，提交后再删除文件）
-        old_illustrations = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                ImageModel.image_type == "opening_illustration",
-            )
-            .all()
-        )
-        self.db.query(ImageModel).filter(
+        active = self.db.query(ImageModel).filter(
             ImageModel.game_id == game_id,
             ImageModel.image_type == "opening_illustration",
-        ).update({"is_active": False})
-        self.db.commit()
-
-        # P3-存储修复：停用的旧插画不再被引用，删除其磁盘/OSS 文件。
-        for img in old_illustrations:
-            try:
-                self.storage_service.delete_image(
-                    str(img.storage_path),
-                    str(img.storage_type or "local"),
-                )
-                logger.info(f"Deleted deactivated opening illustration: {img.storage_path}")
-            except Exception as exc:
-                logger.warning(
-                    f"Failed to delete deactivated opening illustration {img.storage_path}: {exc}"
-                )
-
-        char_info = self._build_char_info(character_settings, player_name)
-
-        # ★ 构建时代约束（防止画面出现时代错位元素）
-        era_constraints = _build_image_era_constraints(character_settings, "zh")
-
-        # 获取当前插画作为参考
-        current_illustration = (
-            self.db.query(ImageModel).filter(ImageModel.image_id == current_illustration_id).first()
+            ImageModel.is_active.is_(True),
         )
+        selected = active.filter(ImageModel.image_id == current_illustration_id)
+        current_illustration = selected.first()
+        if current_illustration is None and active.first() is not None:
+            raise ValueError("开场插画已变更，请刷新后重试")
 
+        # Read the displayed image before replacing its row or removing its file.
+        metadata = (current_illustration.metadata_json or {}) if current_illustration else {}
+        scene_desc = str(metadata.get("scene_description") or "") if isinstance(metadata, dict) else ""
         reference_url = None
         if current_illustration and get_image_data_func:
             try:
@@ -697,24 +669,20 @@ class SceneImageService:
             except Exception as e:
                 logger.warning(f"Failed to get current illustration: {e}")
 
-        # 如果当前插画不可用，尝试使用玩家形象图片
+        has_scene_reference = bool(reference_url)
         if not reference_url and player_image_id and get_player_image_func:
             reference_url, _ = get_player_image_func(game_id, player_image_id)
 
         try:
-            scene_desc, illustration_prompt = self.image_client.analyze_story_for_illustration(
-                story_text,
-                char_info,
-            )
+            if not scene_desc.strip():
+                scene_desc, _ = self.image_client.analyze_story_for_illustration(
+                    story_text, self._build_char_info(character_settings, player_name)
+                )
 
-            combined_prompt = f"""{user_prompt}
-
-场景：{scene_desc}
-{illustration_prompt}
-
-{era_constraints}"""
-
-            logger.debug(f"Combined prompt: {combined_prompt[:100]}...")
+            combined_prompt = scene_redraw_prompt(
+                scene_desc, user_prompt, _opening_date(character_settings),
+                has_scene_reference=has_scene_reference,
+            ) + "\n" + _build_image_era_constraints(character_settings, "zh")
 
             if reference_url:
                 results = self.image_client.edit_image(
@@ -722,7 +690,10 @@ class SceneImageService:
                     prompt=combined_prompt,
                     size="1664*928",
                     num_images=1,
-                    extra_params={"negative_prompt": self.SCENE_EDIT_NEGATIVE_PROMPT},
+                    extra_params={
+                        "negative_prompt": self.SCENE_EDIT_NEGATIVE_PROMPT,
+                        "prompt_optimizer": False,
+                    },
                 )
 
                 if results:
@@ -734,7 +705,7 @@ class SceneImageService:
                 image_data, prompt_used = self.image_client.generate_image(
                     prompt=combined_prompt,
                     size="1664*928",
-                    extra_params={"prompt_extend": True},
+                    extra_params={"prompt_optimizer": False},
                 )
 
             storage_path, storage_type = self.storage_service.save_image(
@@ -765,10 +736,33 @@ class SceneImageService:
                 is_primary=True,
             )
 
+            old_file = None
+            if current_illustration is not None:
+                old_file = (
+                    str(current_illustration.storage_path),
+                    str(current_illustration.storage_type or "local"),
+                )
+                superseded = selected.update({"is_active": False}) != 1
+            else:
+                superseded = active.first() is not None
+            if superseded:
+                # A concurrent replacement won while the provider was rendering.
+                # Only remove this attempt's unpublished, uniquely named file.
+                if old_file != (storage_path, storage_type):
+                    try:
+                        self.storage_service.delete_image(storage_path, storage_type)
+                    except Exception:
+                        logger.warning("Could not clean up superseded opening image", exc_info=True)
+                raise ValueError("开场插画已变更，请刷新后重试")
             self.db.add(image_model)
             self.db.commit()
             self.db.refresh(image_model)
 
+            if old_file and old_file != (storage_path, storage_type):
+                try:
+                    self.storage_service.delete_image(*old_file)
+                except Exception:
+                    logger.warning("Could not remove the previous opening image", exc_info=True)
             logger.info(f"Opening illustration regenerated: image_id={image_model.image_id}")
             return image_model
 
@@ -908,7 +902,7 @@ class SceneImageService:
 
             # 如果是玩家角色且有外貌锚点，使用锚点描述
             if name == player_name and appearance_anchor:
-                anchor_desc = appearance_anchor.build_prompt_segment()
+                anchor_desc = appearance_anchor.build_prompt_segment(include_outfit=False)
                 lines.append(
                     f"- {name}（{position}）：{desc}。" f"【外貌锚点 - 绝对不可改变】{anchor_desc}"
                 )
@@ -951,18 +945,7 @@ class SceneImageService:
         self, character_settings: Dict[str, Any], player_name: str
     ) -> Dict[str, Any]:
         """构建角色信息字典"""
-        char_info = {"name": player_name, "era": "现代"}
-
-        # 提取时代
-        era = character_settings.get("era")
-        if era:
-            if isinstance(era, dict):
-                era_name = era.get("era_name") or era.get("era_description", "现代")
-                if isinstance(era_name, str) and len(era_name) > 30:
-                    era_name = era_name[:30]
-                char_info["era"] = era_name or "现代"
-            elif isinstance(era, str):
-                char_info["era"] = era[:30] if len(era) > 30 else era
+        char_info = {"name": player_name, "era": scene_era_label(character_settings)[:30] or "现代"}
 
         # 提取性别
         gender = character_settings.get("gender")

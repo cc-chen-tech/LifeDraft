@@ -10,8 +10,12 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.api
 
 from src.api.main import app
-from src.api.services.event_generation_operation import EventGenerationCoordinator
-from src.game.daily_timeline import build_daily_timeline
+from src.api.deps import create_token
+from src.api.session_store import session_store
+from src.database.singletons import get_game_db
+from tests.story_commit_fixture import GENERATION, OPTIONS_REPLY as GENERATED_OPTIONS_REPLY, PROSE, saved_story
+from tests.story_edit_case import EDIT, OPTIONS_REPLY, ORIGINAL, UPDATED, editing, snapshots
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 
 
 @pytest.fixture
@@ -62,355 +66,103 @@ def mock_session_service():
         yield mock
 
 
+@pytest.mark.usefixtures("story_edit_db")
 class TestRewriteStory:
-    """Tests for POST /api/story/{game_id}/rewrite."""
+    """Weekly compatibility contracts for POST /api/games/{game_id}/rewrite."""
 
-    def test_rewrite_story_success(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test rewriting a story segment."""
-        mock_session.game_loop.ai_generator.rewrite_story_segment.return_value = (
-            "Rewritten story content"
-        )
-        mock_session.game_loop.current_event.model_dump.return_value = {
-            "event_description": "Rewritten story content",
-            "options": [],
-        }
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_rewrite_story_success(self, client):
+        with editing(UPDATED, OPTIONS_REPLY, daily=False) as (loop, calls, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["rewritten_story"] == UPDATED
+            assert response.json()["event"]["event_description"] == UPDATED
+            assert len(calls) == 2
+            assert response.json()["persisted"] is True
 
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "This is the original story. Some text here.",
-                "segment_to_replace": "Some text here",
-                "user_instruction": "Make it more exciting",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
+    def test_rewrite_story_updates_current_event_data(self, client):
+        with editing(UPDATED, OPTIONS_REPLY, daily=False, legacy=True) as (loop, _, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 200
+            saved = snapshots(loop.game_id)
+            assert len(saved) == 2
+            event = saved[-1]["current_event_data"]
+            assert event == loop.player_state.current_event_data
+            assert event["story_text"] == event["event_description"] == UPDATED
+            assert event["scene_id"] == "legacy-scene"
 
-        assert response.status_code == 200
-        data = response.json()
-        assert "rewritten_story" in data
-        assert "event" in data
+    def test_rewrite_story_no_event(self, client):
+        with editing(UPDATED, daily=False) as (loop, calls, headers):
+            loop.current_event = None
+            loop.player_state.current_event_data = None
+            url = f"/api/games/{loop.game_id}/rewrite"
+            assert client.post(url, json=EDIT, headers=headers).status_code == 409
+            assert not calls
+            preview = {"full_story": ORIGINAL, "user_instruction": "改写故事"}
+            response = client.post(url, json=preview, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["new_story"] == UPDATED
+            assert response.json()["event"] is None
+            assert response.json()["persisted"] is False
+            assert len(snapshots(loop.game_id)) == 1
 
-    def test_rewrite_story_updates_current_event_data(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Non-streaming rewrite should update persisted current_event_data."""
-        mock_session.game_loop.player_state.current_event_data = {
-            "event_description": "Original story",
-            "story_text": "Original story",
-            "options": [{"text": "Continue"}],
-        }
-        mock_session.game_loop.ai_generator.rewrite_story_segment.return_value = (
-            "Rewritten story content"
-        )
-        mock_session.game_loop.current_event.model_dump.return_value = {
-            "event_description": "Rewritten story content",
-            "story_text": "Rewritten story content",
-            "options": [{"text": "Continue"}],
-        }
-        mock_session.game_loop.get_state.return_value = mock_session.game_loop.player_state
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_rewrite_story_no_session(self, client):
+        with editing() as (loop, calls, headers):
+            response = client.post(f"/api/games/{loop.game_id + 1}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 404
+            assert not calls
 
-        mock_db = MagicMock()
-        with patch("src.api.routers.gameplay.sse_helpers.get_db", return_value=mock_db):
-            response = client.post(
-                "/api/games/1/rewrite",
-                json={
-                    "full_story": "Original story",
-                    "segment_to_replace": "Original",
-                    "user_instruction": "Make it warmer",
-                    "language": "zh",
-                },
-                headers=auth_headers,
-            )
-
-        assert response.status_code == 200
-        assert (
-            mock_session.game_loop.player_state.current_event_data["event_description"]
-            == "Rewritten story content"
-        )
-        assert (
-            mock_session.game_loop.player_state.current_event_data["story_text"]
-            == "Rewritten story content"
-        )
-        mock_db.save_game_progress.assert_called_once_with(1, mock_session.game_loop.player_state)
-
-    def test_rewrite_story_no_event(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test rewriting when no current event - should still work using full_story param.
-
-        ★ 新行为：改写不再强制依赖 current_event，使用前端传来的 full_story
-        """
-        mock_session.game_loop.current_event = None
-        mock_session.game_loop.ai_generator.rewrite_story_segment.return_value = "Rewritten story"
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "Story",
-                "segment_to_replace": "Story",
-                "user_instruction": "Change it",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        # ★ 新行为：即使没有 current_event，也能成功改写
-        assert response.status_code == 200
-        assert response.json()["new_story"] == "Rewritten story"
-
-    def test_rewrite_story_no_session(self, client, auth_headers, mock_auth, mock_session_service):
-        """Test rewriting without active session."""
-        from fastapi import HTTPException
-
-        mock_session_service.get_or_restore.side_effect = HTTPException(
-            status_code=404, detail="Game not found"
-        )
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "Story",
-                "segment_to_replace": "Story",
-                "user_instruction": "Change it",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        assert response.status_code == 404
-
-    def test_rewrite_story_error(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test rewrite error handling."""
-        mock_session.game_loop.ai_generator.rewrite_story_segment.side_effect = Exception(
-            "AI error"
-        )
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": "Story",
-                "segment_to_replace": "Story",
-                "user_instruction": "Change it",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        assert response.status_code == 500
-
-    def test_rewrite_story_provider_failure_preserves_original_story(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Provider failure must be visible and must not persist a fake rewrite."""
-        from src.ai.story_exceptions import StoryRewriteFailure
-
-        original_story = "原始故事"
-        mock_session.game_loop.player_state.current_event_data = {
-            "event_description": original_story,
-            "story_text": original_story,
-        }
-        mock_session.game_loop.ai_generator.rewrite_story_segment.side_effect = (
-            StoryRewriteFailure("provider unavailable")
-        )
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/rewrite",
-            json={
-                "full_story": original_story,
-                "segment_to_replace": original_story,
-                "user_instruction": "改写成八个自然段",
-                "language": "zh",
-            },
-            headers=auth_headers,
-        )
-
-        assert response.status_code == 503
-        assert "original story was not changed" in response.json()["detail"]
-        assert mock_session.game_loop.player_state.current_event_data["story_text"] == original_story
+    def test_rewrite_story_provider_failure_preserves_original_story(self, client):
+        with editing(ORIGINAL, daily=False, legacy=True) as (loop, calls, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
+            assert response.status_code == 503
+            assert "original story was not changed" in response.json()["detail"]
+            assert loop.player_state.current_event_data["story_text"] == ORIGINAL
+            assert len(calls) == len(snapshots(loop.game_id)) == 1
 
 
+@pytest.mark.usefixtures("isolated_story_settings")
 class TestRegenerateStory:
-    """Tests for POST /api/story/{game_id}/regenerate.
+    """Regenerate through the complete SDK, HTTP, session and save path."""
 
-    ★ 现在使用完整的 generate_round_event 流程，
-    确保一致性校验、关系事件、世界模型等都正常工作。
-    """
+    @pytest.mark.parametrize("current", [True, False], ids=["replace", "empty"])
+    def test_regenerate_story_success(self, client, current):
+        from src.api.deps import create_token
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import GENERATION, PROSE, saved_story
 
-    def test_regenerate_story_success(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test regenerating the entire story using full generate_round_event flow."""
-        # Mock the full generate_round_event method
-        mock_new_event = MagicMock()
-        mock_new_event.event_description = "New regenerated story"
-        mock_new_event.model_dump.return_value = {
-            "event_description": "New regenerated story",
-            "options": [{"text": "Option 1"}],
-        }
-        mock_session.game_loop.generate_round_event.return_value = mock_new_event
-        mock_session_service.get_or_restore.return_value = mock_session
+        with saved_story(*GENERATION, daily=False, current=current) as (game_id, user_id, loop, requests):
+            assert (loop.current_event is not None) is current
+            response = client.post(
+                f"/api/games/{game_id}/regenerate",
+                json={"language": "zh"},
+                headers={"Authorization": f"Bearer {create_token(user_id)}"},
+            )
+            assert response.status_code == 200
+            assert len(requests) == 3
+            data = response.json()
+            assert data["new_story"] == data["event"]["event_description"] == PROSE
+            assert data["event"]["options"] and all(o["text"] for o in data["event"]["options"])
+            stored = get_game_db().load_saved_game(game_id, user_id)["current_event_data"]
+            assert stored == data["event"] == loop.current_event.model_dump()
 
-        response = client.post(
-            "/api/games/1/regenerate", json={"language": "zh"}, headers=auth_headers
-        )
+    def test_regenerate_story_no_session(self, client):
+        assert client.post("/api/games/99999/regenerate", json={"language": "zh"}).status_code == 404
 
-        assert response.status_code == 200
-        data = response.json()
-        assert "new_story" in data
-        assert "event" in data
-        # Verify generate_round_event was called (full flow)
-        mock_session.game_loop.generate_round_event.assert_called_once()
+    def test_regenerate_story_error(self, client):
+        import httpx
 
-    def test_regenerate_returns_new_story_and_options(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that regenerate API returns both new_story and event with options."""
-        new_story_text = "This is a brand new regenerated story"
+        from src.api.deps import create_token
+        from tests.story_commit_fixture import ORIGINAL, saved_story
 
-        mock_new_event = MagicMock()
-        mock_new_event.event_description = new_story_text
-        mock_new_event.model_dump.return_value = {
-            "event_description": new_story_text,
-            "story": new_story_text,
-            "options": [
-                {"text": "Choice A", "description": "Option A desc"},
-                {"text": "Choice B", "description": "Option B desc"},
-            ],
-        }
-        mock_session.game_loop.generate_round_event.return_value = mock_new_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/regenerate", json={"language": "zh"}, headers=auth_headers
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-
-        # ★ 关键验证：返回格式必须包含 new_story 和 event
-        assert "new_story" in data, "Response must contain 'new_story'"
-        assert "event" in data, "Response must contain 'event'"
-
-        # 验证 new_story 是字符串
-        assert isinstance(data["new_story"], str), "new_story must be a string"
-
-        # 验证 event 包含正确的字段
-        event = data["event"]
-        assert "event_description" in event or "story" in event, "event must contain story content"
-        assert "options" in event, "event must contain options"
-        assert isinstance(event["options"], list), "options must be a list"
-        assert len(event["options"]) > 0, "options must not be empty"
-
-        # 验证选项格式
-        for option in event["options"]:
-            assert "text" in option, "Each option must have 'text'"
-
-    def test_regenerate_updates_current_event(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that regenerate API clears old event and generates new one via generate_round_event."""
-        new_story = "Updated story content"
-
-        mock_new_event = MagicMock()
-        mock_new_event.event_description = new_story
-        mock_new_event.model_dump.return_value = {
-            "event_description": new_story,
-            "options": [{"text": "New Option"}],
-        }
-        mock_session.game_loop.generate_round_event.return_value = mock_new_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/regenerate", json={"language": "zh"}, headers=auth_headers
-        )
-
-        assert response.status_code == 200
-        # 验证 generate_round_event 被调用（完整流程）
-        mock_session.game_loop.generate_round_event.assert_called_once()
-
-    def test_regenerate_story_no_event(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test regenerating when no current event - should still work now.
-
-        ★ 新行为：不再要求 current_event 存在，
-        因为重新生成会使用完整的 generate_round_event 流程。
-        """
-        mock_new_event = MagicMock()
-        mock_new_event.event_description = "Generated without existing event"
-        mock_new_event.model_dump.return_value = {
-            "event_description": "Generated without existing event",
-            "options": [{"text": "Option 1"}],
-        }
-        mock_session.game_loop.current_event = None
-        mock_session.game_loop.generate_round_event.return_value = mock_new_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/regenerate", json={"language": "zh"}, headers=auth_headers
-        )
-
-        # ★ 新行为：即使没有 current_event，也能成功重新生成
-        assert response.status_code == 200
-        mock_session.game_loop.generate_round_event.assert_called_once()
-
-    def test_regenerate_story_no_session(
-        self, client, auth_headers, mock_auth, mock_session_service
-    ):
-        """Test regenerating without session."""
-        from fastapi import HTTPException
-
-        mock_session_service.get_or_restore.side_effect = HTTPException(
-            status_code=404, detail="Game not found"
-        )
-        response = client.post(
-            "/api/games/1/regenerate", json={"language": "zh"}, headers=auth_headers
-        )
-
-        assert response.status_code == 404
-
-    def test_regenerate_story_error(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test regenerate error handling."""
-        mock_session.game_loop.generate_round_event.side_effect = Exception("AI error")
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/regenerate", json={"language": "zh"}, headers=auth_headers
-        )
-
-        assert response.status_code == 500
-
-    def test_regenerate_clears_current_event_before_generation(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that regenerate clears current_event before calling generate_round_event."""
-        mock_new_event = MagicMock()
-        mock_new_event.event_description = "Fresh generated story"
-        mock_new_event.model_dump.return_value = {
-            "event_description": "Fresh generated story",
-            "options": [{"text": "Option 1"}],
-        }
-        mock_session.game_loop.generate_round_event.return_value = mock_new_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/regenerate", json={"language": "zh"}, headers=auth_headers
-        )
-
-        assert response.status_code == 200
-        # Verify that generate_round_event was called (which means current_event was cleared)
-        mock_session.game_loop.generate_round_event.assert_called_once()
+        error = httpx.Response(400, json={"error": {"message": "rejected", "code": "invalid"}})
+        with saved_story(*([error] * 6), daily=False) as (game_id, user_id, loop, requests):
+            response = client.post(
+                f"/api/games/{game_id}/regenerate",
+                json={"language": "zh"},
+                headers={"Authorization": f"Bearer {create_token(user_id)}"},
+            )
+            assert response.status_code == 500
+            assert requests and loop.current_event.event_description == ORIGINAL
 
 
 class TestStoryChat:
@@ -667,199 +419,90 @@ class TestStoryChat:
         mock_session.game_loop.ai_generator.generate_completion_json.assert_not_called()
 
 
+def _regenerate(client, game_id, user_id):
+    response = client.get(
+        f"/api/games/{game_id}/regenerate-stream",
+        headers={"Authorization": f"Bearer {create_token(user_id)}"},
+    )
+    assert response.status_code == 200
+    return response.text
+
+
+@pytest.mark.usefixtures("isolated_story_settings")
 class TestRegenerateStreamSSE:
-    """Tests for GET /api/story/{game_id}/regenerate-stream (SSE).
-
-    ★ 这些测试验证流式重新生成使用完整的 generate_round_event 流程。
-    """
-
-    def test_regenerate_stream_uses_generate_round_event(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that regenerate-stream calls generate_round_event (完整流程)."""
-        # ★ 模拟 generate_round_event 返回有效事件
-        mock_event = MagicMock()
-        mock_event.event_description = "Regenerated story via full flow"
-        mock_event.options = [MagicMock(text="Option 1"), MagicMock(text="Option 2")]
-        mock_event.model_dump.return_value = {
-            "event_description": "Regenerated story via full flow",
-            "options": [{"text": "Option 1"}, {"text": "Option 2"}],
-        }
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        # SSE 端点应该返回 200
-        assert response.status_code == 200
-        # ★ 关键验证：应该调用 generate_round_event，而不是 regenerate_story
-        mock_session.game_loop.generate_round_event.assert_called_once()
-
-    def test_daily_regenerate_without_current_event_generates_missing_story(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """A mistaken replacement call must repair a missing daily event."""
-        from src.ai.models import EventOption, GameEvent
-
-        generated = GameEvent(
-            event_description="补生成的当天故事",
-            options=[
-                EventOption(text="继续前进", effects={}),
-                EventOption(text="停下观察", effects={}),
-            ],
-        )
-        from src.game.state import PlayerState
-        mock_session.game_loop.player_state = PlayerState(player_name="测试人物")
-        mock_session.user_id = 1
-        mock_session.game_loop.current_event = None
-        mock_session.game_loop.player_state.timeline = build_daily_timeline(
-            start_date="2026-08-16",
-            day_index=0,
-        )
-        mock_session.game_loop.player_state.current_event_data = None
-        mock_session.game_loop.generate_round_event.return_value = generated
-        mock_session.event_generation = EventGenerationCoordinator()
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        with (
-            patch(
-                "src.api.routers.gameplay.sse_helpers._set_generation_resume_view", return_value=True
-            ),
-            patch(
-                "src.api.routers.gameplay.sse_helpers._trigger_round_illustration_generation"
-            ),
-            patch(
-                "src.services.daily_recommended_prefetch.ensure_daily_recommended_prefetch"
-            ),
-        ):
-            response = client.get(
-                "/api/games/1/regenerate-stream",
-                headers=auth_headers,
+    def test_regenerate_stream_uses_generate_round_event(self, client):
+        with saved_story(*GENERATION, daily=False) as (game_id, user, loop, calls):
+            result = _regenerate(client, game_id, user)
+            assert "event: complete" in result
+            assert len(calls) == 3 and loop.current_event.event_description == PROSE
+            assert get_game_db().load_saved_game(game_id, user)["current_event_data"] == (
+                loop.current_event.model_dump()
             )
 
-        assert response.status_code == 200
-        assert "event: complete" in response.text
-        assert "补生成的当天故事" in response.text
-        assert "No current daily event" not in response.text
-        mock_session.game_loop.generate_round_event.assert_called_once()
+    def test_daily_regenerate_without_current_event_generates_missing_story(self, client):
+        with saved_story(*GENERATION, current=False) as (game_id, user, loop, calls):
+            result = _regenerate(client, game_id, user)
+            assert "generate_missing" in result and "event: complete" in result
+            assert len(calls) == 3 and loop.current_event.event_description == PROSE
 
-    def test_regenerate_stream_handles_empty_result(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test handling when generate_round_event returns None."""
-        # ★ 模拟空结果
-        mock_session.game_loop.generate_round_event.return_value = None
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_regenerate_stream_handles_empty_result(self, client):
+        with saved_story(*([("", "stop")] * 6), daily=False) as (game_id, user, loop, calls):
+            original = loop.current_event.model_dump()
+            result = _regenerate(client, game_id, user)
+            assert "event: error" in result and "EMPTY_OUTPUT" in result
+            assert calls and loop.current_event.model_dump() == original
 
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
+    def test_regenerate_stream_handles_no_options(self, client):
+        responses = [*GENERATION[:2], ('{"options":[]}', "stop"), GENERATED_OPTIONS_REPLY]
+        with saved_story(*responses, daily=False) as (game_id, user, loop, calls):
+            result = _regenerate(client, game_id, user)
+            assert "event: complete" in result and len(calls) == 4
+            assert loop.current_event.event_description == PROSE and loop.current_event.options
 
-        assert response.status_code == 200
-        # 应该返回 SSE 流
-        assert "text/event-stream" in response.headers.get("content-type", "")
+    def test_regenerate_stream_handles_exception(self, client):
+        import httpx
 
-    def test_regenerate_stream_handles_no_options(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test handling when event has no options."""
-        # ★ 模拟没有选项的事件
-        mock_event = MagicMock()
-        mock_event.event_description = "Story without options"
-        mock_event.options = []  # 空选项
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-
-    def test_regenerate_stream_handles_exception(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test handling when generate_round_event raises exception."""
-        # ★ 模拟异常
-        mock_session.game_loop.generate_round_event.side_effect = Exception("Generation failed")
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-        # SSE 流应该包含错误事件
+        error = httpx.Response(400, json={"error": {"message": "rejected", "code": "invalid"}})
+        with saved_story(*([error] * 6), daily=False) as (game_id, user, loop, calls):
+            original = loop.current_event.model_dump()
+            result = _regenerate(client, game_id, user)
+            assert calls and "event: error" in result and "event: complete" not in result
+            assert loop.current_event.model_dump() == original
 
 
+@pytest.mark.usefixtures("isolated_story_settings")
 class TestRegenerateEdgeCases:
-    """Tests for edge cases in story regeneration.
-
-    ★ 这些测试覆盖之前遗漏的边界情况。
-    """
-
-    def test_regenerate_with_consistency_retry(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test regenerate when consistency validation triggers retry."""
-        # ★ 这个测试验证一致性校验重试在重新生成中也能工作
-        from src.ai.models import EventOption, GameEvent
-
-        mock_event = GameEvent(
-            event_description="Story after consistency fix",
-            options=[
-                EventOption(text="Choice A", effects={"energy": 0}),
-                EventOption(text="Choice B", effects={"energy": 0}),
-            ],
+    def test_regenerate_with_consistency_retry(self, client):
+        judge = (
+            '{"issues":[{"severity":"CRITICAL","dimension":"geographic",'
+            '"description":"地点冲突","fix_suggestion":"改写地点。"}],'
+            '"should_retry":true,"retry_reason":"地点冲突"}',
+            "stop",
         )
+        rejected = PROSE.replace("北城门", "南城门")
+        with saved_story((rejected, "stop"), judge, *GENERATION, daily=False) as (
+            game_id, user, loop, calls
+        ):
+            result = _regenerate(client, game_id, user)
+            assert len(calls) == 5 and "南城门" not in result and "北城门" in result
+            assert loop.current_event.event_description == PROSE
 
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
+    def test_regenerate_with_world_model(self, client):
+        with saved_story(*GENERATION, daily=False) as (game_id, user, loop, calls):
+            commitment = {"description": "明早见守卫"}
+            loop.player_state.world_model_data = {"active_commitments": [commitment]}
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+            result = _regenerate(client, game_id, user)
+            assert len(calls) == 3 and "event: complete" in result
+            saved = get_game_db().load_saved_game(game_id, user)
+            assert saved["world_model_data"]["active_commitments"] == [commitment]
 
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-
-    def test_regenerate_with_world_model(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that regenerate uses world model for consistency."""
-        # ★ 设置 player_state 有 world_model_data
-        mock_session.game_loop.player_state.world_model_data = {
-            "active_commitments": [{"description": "承诺内容"}],
-            "causal_chains": [{"cause": "A", "effect": "B"}],
-        }
-
-        mock_event = MagicMock()
-        mock_event.event_description = "Story respecting commitments"
-        mock_event.options = [MagicMock(text="Option")]
-        mock_event.model_dump.return_value = {
-            "event_description": "Story",
-            "options": [{"text": "Option"}],
-        }
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-
-    def test_regenerate_session_cleared_cache(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test that SSE cache is cleared before regeneration."""
-        mock_event = MagicMock()
-        mock_event.event_description = "Fresh story"
-        mock_event.options = [MagicMock(text="Option")]
-        mock_event.model_dump.return_value = {
-            "event_description": "Fresh story",
-            "options": [{"text": "Option"}],
-        }
-
-        mock_session.game_loop.generate_round_event.return_value = mock_event
-        mock_session.sse_cache = ["old_chunk_1", "old_chunk_2"]
-        mock_session.clear_sse_cache = MagicMock()
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        response = client.get("/api/games/1/regenerate-stream", headers=auth_headers)
-
-        assert response.status_code == 200
-        # ★ 缓存应该在生成前被清理（可能在 session 和 event_generator_service 中各清理一次）
-        assert mock_session.clear_sse_cache.call_count >= 1
+    @pytest.mark.parametrize("daily", [True, False])
+    def test_regenerate_session_cleared_cache(self, client, daily):
+        with saved_story(*GENERATION, daily=daily) as (game_id, user, _loop, _calls):
+            session = session_store.get(game_id, user)
+            session.cache_sse_chunk("stale")
+            session.set_cached_options(1, 1, [{"text": "旧选项"}], "stale")
+            assert "event: complete" in _regenerate(client, game_id, user)
+            assert session.sse_cache == []
+            assert session.get_cached_options(1, 1, "stale") is None

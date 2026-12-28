@@ -29,8 +29,11 @@ _ZH_SENTENCE_PATTERN = _re.compile(r"[^。！？!?]+[。！？!?](?:[”’\"']*
 _EN_SENTENCE_PATTERN = _re.compile(r"[^.!?]+[.!?](?:[”’\"']*)(?=\s|$)", _re.UNICODE)
 
 
-def normalize_narrative_memory(raw: Any, source: str) -> Dict[str, Any]:
+def normalize_narrative_memory(
+    raw: Any, source: str, pending_causes: Optional[list[Any]] = None,
+) -> Dict[str, Any]:
     """Keep optional, bounded story cues separate from authoritative world facts."""
+    from config.prompts.summary_prompts import numbered_causes
     from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
 
     if not isinstance(raw, dict):
@@ -60,30 +63,74 @@ def normalize_narrative_memory(raw: Any, source: str) -> Dict[str, Any]:
         turn = clean(item.get("turn"))
         if turn and len(turn) <= 40 and turn in source:
             profile["turn"] = turn
+            if item.get("change") in ("growth", "setback", "new_goal"):
+                profile["change"] = item["change"]
         if profile:
             characters.append({"name": name, **profile})
 
-    consequences = []
+    # Only an ID shown in this branch's compression request can be updated.
+    offered = {
+        row["consequence_id"]: row for row in (pending_causes or [])[:6]
+        if isinstance(row, dict) and isinstance(row.get("consequence_id"), str)
+    }
+    references = numbered_causes(pending_causes)
+    updated: set[str] = set()
+    consequences: list[Dict[str, Any]] = []
     for item in entries("consequences"):
-        if not isinstance(item, dict) or item.get("status") not in ("pending", "resolved"):
+        if not isinstance(item, dict):
             continue
+        status = item.get("status")
         cause = clean(item.get("cause"))
         effect = clean(item.get("possible_effect"))
-        if not cause or (item["status"] == "pending" and not effect):
+        cid = item.get("consequence_id")
+        ref = item.get("cause_id")
+        if ref is not None and ref != "":
+            if status != "resolved" or cid or not isinstance(ref, str) or ref not in references:
+                continue
+            if cause in references.values() and cause != references[ref]:
+                continue
+            cause = references[ref]
+        if status in ("resolved", "continues") and (cid or offered or status == "continues"):
+            evidence = clean(item.get("evidence"))
+            if (
+                not isinstance(cid, str) or cid not in offered or cid in updated
+                or not evidence or evidence not in source
+                or (cause != offered[cid]["cause"] and any(cause == r["cause"] for r in offered.values()))
+            ):
+                continue
+            updated.add(cid)
+            consequences.append({
+                "consequence_id": cid, "cause": offered[cid]["cause"],
+                "status": status, "evidence": evidence,
+            })
+            continue
+        if status not in ("pending", "resolved") or not cause or cid:
+            continue
+        if status == "pending" and not effect:
+            continue
+        if status == "resolved" and pending_causes is not None and cause not in references.values():
             continue
         names = item.get("involved")
         involved = [
             name for n in names[:4] if (name := clean(n)) and name in source
         ] if isinstance(names, list) else []
         consequences.append({
-            "cause": cause,
-            "possible_effect": effect,
-            "involved": involved,
-            "status": item["status"],
+            "cause": cause, "possible_effect": effect,
+            "involved": involved, "status": status,
         })
-    if not characters and not consequences:
-        return {}
-    return {"characters": characters, "consequences": consequences}
+    result: Dict[str, Any] = {}
+    if characters or consequences:
+        result.update(characters=characters, consequences=consequences)
+    landmark = raw.get("landmark")
+    if isinstance(landmark, dict):
+        category = landmark.get("kind")
+        quote = clean(landmark.get("evidence"))
+        if (
+            category in ("promise", "betrayal", "sacrifice", "secret", "irreversible")
+            and quote and len(quote) <= 60 and quote in source
+        ):
+            result["landmark"] = {"kind": category, "evidence": quote}
+    return result
 
 
 def display_summary_overflow_fallback(language: str) -> str:
@@ -334,7 +381,7 @@ class SummaryGenerator:
         choice: str,
         language: str,
         pending_storylines: Optional[list[Any]] = None,
-        pending_causes: Optional[list[str]] = None,
+        pending_causes: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """
         Narrative compression only: summary + event_concluded + storyline_updates.
@@ -376,12 +423,18 @@ class SummaryGenerator:
                 )
 
                 data = extract_json(content)
-                if data and "summary" in data:
+                if isinstance(data, dict) and isinstance(data.get("summary"), str):
                     summary = self._clean_summary_text(data["summary"])
+                    if not summary.strip():
+                        raise ValueError("empty narrative summary")
                     summary = compact_display_summary(
                         summary, resolve_information_budget("week", language)
                     )
                     storyline_updates = data.get("storyline_updates", [])
+                    if not isinstance(storyline_updates, list) or not all(
+                        isinstance(item, dict) for item in storyline_updates
+                    ):
+                        raise ValueError("invalid storyline updates")
                     event_concluded = data.get("event_concluded", True)
                     logger.info(
                         f"[Narrative] Compressed to {len(summary)} chars, "
@@ -389,7 +442,7 @@ class SummaryGenerator:
                         f"event_concluded={event_concluded}"
                     )
                     memory = normalize_narrative_memory(
-                        data.get("narrative_memory"), f"{story}\n{choice}"
+                        data.get("narrative_memory"), f"{story}\n{choice}", pending_causes or []
                     )
                     return {
                         "summary": summary,
@@ -410,6 +463,7 @@ class SummaryGenerator:
                         summary_text, resolve_information_budget("week", language)
                     )
                     return {
+                        "extraction_failed": True,
                         "summary": summary_text,
                         "event_concluded": True,
                         "storyline_updates": [],
@@ -426,6 +480,7 @@ class SummaryGenerator:
             story, resolve_information_budget("week", language)
         )
         return {
+            "extraction_failed": True,
             "summary": fallback,
             "event_concluded": True,
             "storyline_updates": [],
@@ -491,13 +546,14 @@ class SummaryGenerator:
                 )
 
                 data = extract_json(content)
-                if data and isinstance(data, dict):
-                    result = {}
-                    for key in _empty_result:
-                        result[key] = data.get(key, [])
-                    total_items = sum(
-                        len(v) for v in result.values() if isinstance(v, list)
-                    )
+                if isinstance(data, dict) and _empty_result.keys() & data.keys():
+                    result = {key: data.get(key, []) for key in _empty_result}
+                    for key, updates in result.items():
+                        if not isinstance(updates, list) or not all(
+                            isinstance(item, dict) for item in updates
+                        ):
+                            raise ValueError(f"invalid world update list: {key}")
+                    total_items = sum(len(v) for v in result.values())
                     logger.info(
                         f"[WorldExtract] Extracted {total_items} total items across {len(result)} categories"
                     )
@@ -513,7 +569,7 @@ class SummaryGenerator:
         logger.error(
             "[WorldExtract] extract_world_updates failed after 2 attempts, returning empty"
         )
-        return dict(_empty_result)
+        return {**_empty_result, "extraction_failed": True}
 
     def extract_daily_world_projection(
         self,

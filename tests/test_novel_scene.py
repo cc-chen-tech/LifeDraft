@@ -208,3 +208,56 @@ def test_narrative_structure_follows_aftermath_and_legacy_is_unchanged():
     assert hints["three_act_hint"] and "余波" in hints["pacing_intervention"]
     assert "余波" in get_round_event_prompt(s, "zh", 0, "", s["character_settings"], **hints)
     assert generator._gather_narrative_hints({"timeline": None}) == {}
+
+
+def test_daily_inflow_keeps_oldest_risk_visible_and_closable():
+    from src.ai.daily_scene import _memory, _risks, pending_causes
+
+    days = state(99)["day_history"]
+    for i, day in enumerate(days[6:], 7):
+        risk = {"cause": f"选择{i}号", "possible_effect": "错过", "status": "pending"}
+        day.update(
+            postprocessing_status="complete",
+            postprocessing={"narrative": {"narrative_memory": {"consequences": [risk]}}},
+        )
+    last_seen = 7
+    for count in range(7, 100):
+        history = days[:count]
+        _, pending = _memory(history, None)
+        selected = [risk["cause"] for risk in _risks(pending, count)]
+        causes = pending_causes(history)
+        assert selected[0] == f"选择{count}号"
+        assert len(selected) == len(set(selected)) == min(2, count - 6)
+        assert len(causes) <= 6 and set(selected) <= set(causes)
+        if "选择7号" in selected:
+            last_seen = count
+        assert count - last_seen < 7
+        assert "选择7号" in causes
+
+
+def test_continuous_arrivals_revisit_more_than_the_single_oldest_entry():
+    from src.ai.daily_scene import _risks
+
+    queue = []
+    seen = set()
+    for count in range(1, 100):
+        queue.insert(0, {"cause": count})
+        if count >= 60:
+            seen.update(r["cause"] for r in _risks(queue, count))
+    assert set(range(1, 21)) <= seen
+
+
+def test_selected_risk_recalls_its_choice_when_older_days_have_equal_weight():
+    s = state(99)
+    day = s["day_history"][6]
+    day["choice"] = "把父亲的铜怀表交给房东抵租"
+    risk = {"cause": "抵押旧表", "possible_effect": "母亲找不到表", "status": "pending"}
+    day.update(
+        postprocessing_status="complete",
+        postprocessing={"narrative": {"narrative_memory": {"consequences": [risk]}}},
+    )
+    prompt = prose(s)
+    assert day["choice"] in prompt and "母亲找不到表" in prompt
+    assert '"day":1,' in prompt and '"day":99,' in prompt
+    day["postprocessing_status"] = "pending"
+    assert day["choice"] not in prose(s)

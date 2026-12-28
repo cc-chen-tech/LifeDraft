@@ -1,0 +1,128 @@
+"""Persist only settled-day enrichment and recovery markers from delayed workers."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from functools import partial
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from src.api.services.event_generation_operation import EventGenerationConflict
+from src.api.services.generation_snapshot import GenerationSnapshot, _same_chapter, _saved_state
+from src.database.singletons import get_game_db
+from src.database.state_repository import StaleGameState
+from src.game.daily_enrichment import apply_daily_enrichment, summary_source, summary_window
+from src.game.daily_timeline import is_daily_timeline
+from src.game.game_loop import GameLoop
+from src.game.state import PlayerState
+
+
+def _merge_worker_results(saved: PlayerState, worker: PlayerState) -> None:
+    """Apply the recorded extraction to the locked state, preserving concurrent facts."""
+    for target, record in zip(saved.day_history, worker.day_history):
+        status = record.get("postprocessing_status")
+        if (
+            status not in ("complete", "failed")
+            or target.get("postprocessing_status") == "complete"
+        ):
+            continue
+        receipt = record.get("postprocessing")
+        existing = target.get("postprocessing")
+        if existing and existing != receipt:
+            raise StaleGameState("conflicting_daily_enrichment")
+        if not existing and isinstance(receipt, dict) and "entities_materialized" in receipt:
+            apply_daily_enrichment(
+                saved,
+                target,
+                deepcopy(receipt["narrative"]),
+                deepcopy(receipt["world"]),
+                deepcopy(receipt["entities"]),
+            )
+        target["postprocessing_status"] = status
+        if status == "failed":
+            target["postprocessing_error"] = record.get("postprocessing_error", "")
+        else:
+            target.pop("postprocessing_error", None)
+        for field in ("four_week_summaries", "yearly_summaries"):
+            history = getattr(saved, field)
+            end = record.get("day_index")
+            if type(end) is not int or any(item.get("end_day") == end for item in history):
+                continue
+            for item in getattr(worker, field):
+                if item.get("timeline_version") == 2 and item.get("end_day") == end:
+                    index = next(
+                        (i for i, row in enumerate(history) if row.get("end_day", -1) > end),
+                        len(history),
+                    )
+                    if field == "yearly_summaries":
+                        start = max(0, end + 1 - 365)
+                        current = summary_source(*summary_window(saved, start, end, True), True)
+                        source = summary_source(*summary_window(worker, start, end, True), True)
+                        if current != source:
+                            raise StaleGameState("changed_yearly_summary_source")
+                    history.insert(index, deepcopy(item))
+                    break
+
+
+def save_daily_enrichment(loop: GameLoop, game_id: int) -> bool:
+    """Never replace a player's current chapter with a detached worker's state."""
+    with loop._daily_mutation_lock:
+        state = loop.player_state
+        if state is None or loop.game_id != game_id or not is_daily_timeline(state):
+            return False
+        candidate = state.model_copy(deep=True)
+
+        def guard(db: Session) -> bool:
+            saved = _saved_state(db, game_id)
+            if not _same_chapter(candidate, saved):
+                return False
+            _merge_worker_results(saved, candidate)
+            for field in type(candidate).model_fields:
+                setattr(candidate, field, getattr(saved, field))
+            return True
+
+        try:
+            if not get_game_db().save_game_progress(game_id, candidate, snapshot_guard=guard):
+                return False
+        except StaleGameState:
+            return False
+        # Deserialization drops derived values such as game_over=False.
+        # Save the database's canonical date, but leave the live calendar
+        # untouched: changing its shape aborts an in-flight daily generation.
+        for field in type(candidate).model_fields:
+            if field != "timeline":
+                setattr(state, field, getattr(candidate, field))
+        return True
+
+
+def bind_daily_worker(loop: GameLoop, game_id: int) -> None:
+    loop._daily_postprocess_persist_callback = partial(save_daily_enrichment, loop, game_id)
+
+
+def _mark_orphaned_generation_interrupted(game_loop: Any) -> None:
+    """A persisted running marker without an attachable worker is retryable."""
+    player_state = game_loop.get_state()
+    marker = getattr(player_state, "resume_view", None)
+    if not isinstance(marker, dict) or marker.get("phase") != "generating":
+        return
+    player_state.resume_view = {
+        **marker,
+        "phase": "failed",
+        "error": "上次生成会话已中断，请点击恢复当前进度后重试。",
+    }
+
+
+def recover_interrupted_generation(loop: GameLoop, game_id: int) -> None:
+    marker = getattr(loop.player_state, "resume_view", None)
+    if not isinstance(marker, dict) or marker.get("phase") != "generating":
+        return
+    try:
+        transaction = GenerationSnapshot.start(loop, game_id)
+        _mark_orphaned_generation_interrupted(transaction.draft)
+        state = transaction.draft.player_state
+        if state is None or not transaction.save(state):
+            raise HTTPException(status_code=503, detail="Could not persist interrupted generation")
+    except EventGenerationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -20,7 +20,6 @@ from src.game.story_service import StoryService
 pytestmark = [pytest.mark.unit]
 
 
-
 class FailingClient:
     def call(self, **_kwargs):
         raise RuntimeError("provider unavailable")
@@ -214,6 +213,7 @@ def test_rewrite_rejects_output_without_a_player_visible_change(provider_story: 
             "",
             language="zh",
         )
+
 
 def test_round_generation_retries_when_provider_repeats_committed_story(
     monkeypatch,

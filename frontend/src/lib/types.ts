@@ -213,6 +213,7 @@ export interface CharacterSettings {
  * This reflects the PlayerDataMixin structure
  */
 export interface PlayerState {
+  save_branch?: string;
   // Player identity
   player_name: string;
   life_vision: string;
@@ -469,6 +470,8 @@ export interface StoryDeliveryNotice {
 }
 
 export interface GameEvent {
+  // Captured with the displayed story, independent of later player-only syncs.
+  save_branch?: string;
   story: string;
   options: EventOption[];
   event_id?: string;

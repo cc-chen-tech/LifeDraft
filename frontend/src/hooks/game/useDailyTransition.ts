@@ -14,11 +14,13 @@ import type { Phase } from "./usePhaseManager";
 const MINIMUM_TRANSITION_MS = 1000;
 
 type DailySettlementDetail = {
+  choiceText?: string;
   transitionText?: string;
   nextTimeline?: Partial<DailyTimeline>;
 };
 
 type ActiveDailyTransition = {
+  choiceText?: string;
   transitionText: string;
   nextDate: string;
 };
@@ -28,11 +30,13 @@ export type DailyTransitionView = ActiveDailyTransition;
 
 export function useDailyTransition({
   isDailyTimeline,
+  hasCurrentOptions = false,
   phase,
   storyText,
   playerState,
 }: {
   isDailyTimeline: boolean;
+  hasCurrentOptions?: boolean;
   phase: Phase;
   storyText: string;
   playerState: PlayerState | null;
@@ -71,7 +75,11 @@ export function useDailyTransition({
           [],
           language,
         );
-      beginTransition({ transitionText, nextDate });
+      beginTransition({
+        transitionText,
+        nextDate,
+        choiceText: typeof detail.choiceText === "string" ? detail.choiceText.trim() : undefined,
+      });
     };
     window.addEventListener("story2:daily-settlement", handleSettlement);
     return () => window.removeEventListener("story2:daily-settlement", handleSettlement);
@@ -82,7 +90,9 @@ export function useDailyTransition({
       setActive(null);
       return;
     }
-    if (active || !["loading", "generating", "error"].includes(phase)) return;
+    // A failed choice can still have yesterday's history in memory. Keep
+    // its recovery action visible until the new settlement is confirmed.
+    if (active || hasCurrentOptions || !["loading", "generating", "error"].includes(phase)) return;
     const timeline = playerState?.timeline;
     const history = playerState?.day_history || [];
     const latest = history.at(-1);
@@ -93,10 +103,11 @@ export function useDailyTransition({
       || timeline.day_index !== latest.day_index + 1
     ) return;
     beginTransition({
+      choiceText: typeof latest.choice === "string" ? latest.choice.trim() : undefined,
       transitionText: transitionForHistoryEntry(latest, history, language),
       nextDate: timeline.current_date,
     });
-  }, [active, beginTransition, isDailyTimeline, language, phase, playerState]);
+  }, [active, beginTransition, hasCurrentOptions, isDailyTimeline, language, phase, playerState]);
 
   useEffect(() => {
     if (!active || !minimumElapsed) return;

@@ -518,3 +518,98 @@ def test_round_event_fails_closed_after_cast_and_world_validation_failures():
 
     assert mock_client.call.call_count == 2
     mock_option_gen.generate_options_only.assert_not_called()
+
+
+def test_unquoted_first_person_repair_preserves_direct_speech_and_rechecks():
+    generator, client = _make_generator(QualityLevel.EXPERT)
+    narrative = client.call.return_value
+    bad = "我走进屋。" + narrative
+    repaired = "林岚说：“我走错了。”" + narrative
+    client.call.side_effect = [bad, repaired]
+    options = MagicMock()
+    options.generate_options_only.return_value = MagicMock(
+        options=[MagicMock(text="继续核对")]
+    )
+    generator.generate_round_event(
+        player_state={"game_id": 17, "week": 2, "player_name": "林岚"},
+        language="zh",
+        round_number=0,
+        round_context="",
+        option_generator=options,
+    )
+    assert client.call.call_count == 2
+    retry = client.call.call_args_list[1].kwargs["user_prompt"]
+    assert "第一人称" in retry and "成对引号" in retry and bad in retry
+    assert options.generate_options_only.call_args.kwargs["story_description"] == repaired
+
+
+def test_required_cast_survives_a_rewrite_for_unlisted_titles():
+    gen, client = _make_generator(QualityLevel.EXPERT)
+    body = "他把桌上拆开的零件逐一装回纸盒，写下还要补的几样材料。" * 32
+    bad = "陈哥问李叔，沈师傅在吗？李哥朝窗外望了一眼。" + body
+    repaired = "老李从车站给陈澄打来电话，介绍了沈明堂。师傅在电话那头报出工钱。" + body
+    client.call.side_effect = [bad, repaired]
+    options = MagicMock()
+    options.generate_options_only.return_value = MagicMock(
+        options=[MagicMock(text="继续核对")]
+    )
+    newcomer = {"name": "沈明堂", "role": "师傅"}
+    settings = {"relationships": {"key_people": [
+        {"name": "周芸", "role": "母亲"}, {"name": "老李", "role": "邻居"}, newcomer,
+    ]}}
+    gen.generate_round_event(
+        player_state={"game_id": 17, "week": 2, "player_name": "陈澄"},
+        language="zh",
+        round_number=0,
+        round_context="",
+        character_settings=settings,
+        relationship_events=[{"character_name": "老李", "era_name": "来电", "description": "复访"}],
+        new_character=newcomer,
+        option_generator=options,
+    )
+    assert client.call.call_count == 2
+    first, retry = [call.kwargs["user_prompt"] for call in client.call.call_args_list]
+    assert "名单外命名角色" in retry and "缺少当天明确要求登场人物" in retry
+    for prompt in (first, retry.split("【上一稿结束】")[-1]):
+        assert "必须逐个登场" in prompt and "老李、沈明堂" in prompt
+        assert "姓氏" in prompt and "通话" in prompt
+    assert options.generate_options_only.call_args.kwargs["story_description"] == repaired
+
+
+@pytest.mark.parametrize(
+    "issue, expected",
+    [
+        ("故事中使用了第一人称「我」，应使用第三人称", "改用间接引语"),
+        ("daily_story_heading_forbidden", "直接从人物动作开篇"),
+        ("时间一致性违规: 当前为春季(第0周)", "依据当天日期"),
+        ("故事生成未能完成", "从今天的第一个动作写起"),
+    ],
+)
+def test_daily_manual_retry_turns_saved_failures_into_bounded_guidance(issue, expected):
+    client = MagicMock()
+    client.call.return_value = "江蓝把租约铺开，周志强指着其中一行，等她看清才接着讲。" * 38
+    generator = StoryGenerator(client, quality_level=QualityLevel.EXPERT)
+    options = MagicMock()
+    options.generate_options_only.return_value = MagicMock(options=[MagicMock(text="核对条款")])
+    state = {
+        "player_name": "江蓝", "week": 0, "current_round": 0,
+        "timeline": {"version": 2, "day_index": 2, "day_number": 3, "current_date": "2026-08-15"},
+        "day_history": [{
+            "day_index": 1, "choice": "明早先找周志强当面谈条件，再应付姐姐",
+            "event_description": "姐姐约江蓝第二天去她家。", "effects_applied": {},
+        }],
+        "resume_view": {"phase": "generating", "previous_failure": {
+            "code": "RETRY_EXHAUSTED", "summary": "故事生成未能完成",
+            "detail": f"上次未保存。详情：{issue}。额外的未采纳草稿内容",
+        }},
+    }
+    generator.generate_round_event(
+        player_state=state, language="zh", round_number=0, round_context="",
+        character_settings={"name": "江蓝", "relationships": {"key_people": [{"name": "周志强"}]}},
+        option_generator=options,
+    )
+    prompt = client.call.call_args_list[0].kwargs["user_prompt"]
+    assert expected in prompt and "明早先找周志强当面谈条件" in prompt
+    assert "额外的未采纳草稿内容" not in prompt
+    assert "当前为春季(第0周)" not in prompt
+    assert client.call.call_count == 1

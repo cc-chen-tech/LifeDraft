@@ -1,8 +1,10 @@
 """Summary generation prompts."""
 
+import json
 from typing import Any, Dict, List, Optional
 
 from config.prompts._helpers import _build_time_context, _format_people_names
+from config.prompts.world_prompts import _LOCATION_RULES_EN, _LOCATION_RULES_ZH
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
 
 
@@ -74,6 +76,24 @@ def get_four_week_summary_prompt(
     Returns:
         Formatted prompt string
     """
+    if game_date_info and game_date_info.get("timeline_version") == 2:
+        end_date = game_date_info.get("current_date", "")
+        label = "玩家选择" if language == "zh" else "Player choice"
+        days = []
+        for i, story in enumerate(stories):
+            decision = decisions[i] if i < len(decisions) else {}
+            days.append(
+                f"[{decision.get('story_date') or ''}] {story}\n"
+                f"{label}: {decision.get('choice', '')}"
+            )
+        request = (
+            f"请用100–150字总结截至{end_date}的28天，交代时间、主要经历、关键选择和影响。仅返回总结。"
+            if language == "zh"
+            else f"Summarize the 28 days ending {end_date} in 100–150 words. "
+            "Include dates, key events, decisions and their effects. Return only the summary."
+        )
+        return request + "\n\n" + "\n\n".join(days)
+
     stories_text = "\n\n".join([f"第{i+1}周：{s}" for i, s in enumerate(stories)])
     decisions_text = "\n".join(
         [f"- {d.get('choice', '')}（{d.get('event', '')[:30]}...）" for d in decisions]
@@ -125,6 +145,21 @@ def get_yearly_summary_prompt(
     Returns:
         Formatted prompt string
     """
+    if game_date_info and game_date_info.get("timeline_version") == 2:
+        end_date = game_date_info.get("current_date", "")
+        request = (
+            f"请用200–300字回顾截至{end_date}的365天，交代时间范围、关键转折、成就和成长。仅返回年度回顾。"
+            if language == "zh"
+            else f"Review the 365 days ending {end_date} in 200–300 words. "
+            "Include the time span, turning points, achievements and growth. Return only the review."
+        )
+        label = "天数" if language == "zh" else "Days"
+        periods = [
+            f"[{label} {item['start_day'] + 1}–{item['end_day'] + 1}] {item['summary']}"
+            for item in four_week_summaries
+        ]
+        return request + "\n\n" + "\n\n".join(periods)
+
     summaries_text = "\n\n".join(
         [
             f"第{i+1}个月：{s.get('summary', s) if isinstance(s, dict) else s}"
@@ -333,7 +368,7 @@ def get_story_compression_prompt(
       "from": "原位置（城市或区域）",
       "to": "新位置（城市或区域）",
       "reason": "移动原因（出差/搬家/旅行/回老家等）",
-      "mode": "resident/visiting/traveling"
+      "mode": "visiting"
     }},
     {{
       "character": "人物名",
@@ -456,11 +491,11 @@ def get_story_compression_prompt(
 1. action 类型：
    - move：人物从一个地点移动到另一个地点（出差、搬家、旅行、回老家等）
    - confirm：故事中明确提到某人在某个地点（无移动，但确认了位置信息）
-2. mode 类型（仅 move 时填写）：
+2. mode 类型（按实际情况填写）：
    - resident：长期居住（搬家、定居）
    - visiting：短期拜访或出差
    - traveling：旅行途中
-3. 只记录明确提到的位置变化，不要推测
+3. {_LOCATION_RULES_ZH}
 4. 如果没有位置变动，location_updates 为空数组
 
 【职业变动提取规则 - career_updates】
@@ -603,7 +638,7 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
       "from": "previous location (city or region)",
       "to": "new location (city or region)",
       "reason": "reason for move (business trip/relocation/travel/visiting hometown etc.)",
-      "mode": "resident/visiting/traveling"
+      "mode": "visiting"
     }},
     {{
       "character": "character name",
@@ -726,11 +761,11 @@ Identify geographic location changes or confirmations of characters in the story
 1. action types:
    - move: Character moved from one place to another (business trip, relocation, travel, visiting hometown etc.)
    - confirm: Story explicitly mentions someone being at a specific location (no movement, but position confirmed)
-2. mode types (only for move):
+2. mode types (when known):
    - resident: Long-term residence (relocation, settling down)
    - visiting: Short-term visit or business trip
    - traveling: In transit/traveling
-3. Only record explicitly mentioned location changes, do not speculate
+3. {_LOCATION_RULES_EN}
 4. If no location changes, location_updates should be an empty array
 
 [Career Update Extraction Rules - career_updates]
@@ -771,12 +806,17 @@ Identify actions or decisions that may cause chain reactions, and resolution of 
 7. Return ONLY JSON, no other text"""
 
 
+def numbered_causes(causes: Optional[list[Any]]) -> dict[str, str]:
+    """References are valid only for legacy text lists in this request."""
+    return {f"C{i}": cause for i, cause in enumerate((causes or [])[:6], 1) if isinstance(cause, str)}
+
+
 def get_narrative_compression_prompt(
     story: str,
     choice: str,
     language: str,
     pending_storylines: Optional[list[Any]] = None,
-    pending_causes: Optional[list[str]] = None,
+    pending_causes: Optional[list[Any]] = None,
 ) -> str:
     """
     Generate prompt for narrative compression only:
@@ -805,12 +845,16 @@ def get_narrative_compression_prompt(
 
     if pending_causes:
         label = (
-            "待确认的前因。仅当本次明确兑现或排除某项后果，原样复制对应 cause 并标为 resolved。未变化的省略。"
+            "待核对的假设，仅供比对。明确兑现或排除才标 resolved，仅有新进展标 continues。"
+            "逐项复制对应 consequence_id，evidence 必须摘录今日原文或已选行动。旧格式用 cause_id。省略无变化项。"
             if language == "zh"
-            else "Prior causes. Copy the exact cause with status resolved only if its effect is now realized or ruled out. Omit unchanged causes."
+            else "Prior hypotheses only. Use resolved only if realized or ruled out, continues for actual progress. "
+            "Copy the exact consequence_id and quote today's prose or selected action in evidence. "
+            "For legacy entries copy cause_id. Omit unchanged items."
         )
         pending_context += "\n" + label + "\n" + "\n".join(
-            f"- {cause}" for cause in pending_causes[:6]
+            [f"- [cause_id={key}] {cause}" for key, cause in numbered_causes(pending_causes).items()]
+            + ["- " + json.dumps(row, ensure_ascii=False) for row in pending_causes[:6] if isinstance(row, dict)]
         )
 
     if language == "zh":
@@ -826,8 +870,9 @@ def get_narrative_compression_prompt(
   "summary": "压缩后的500字摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
   "event_concluded": true,
   "narrative_memory": {{
-    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
-    "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":"","change":""}}],
+    "landmark": {{"kind":"","evidence":""}},
+    "consequences": [{{"consequence_id":"","cause":"","possible_effect":"","involved":[],"status":"pending","evidence":""}}]
   }},
   "storyline_updates": [
     {{
@@ -860,6 +905,8 @@ def get_narrative_compression_prompt(
 判断核心：读完故事后，读者是否会自然地想"然后呢？"。如果会，则 event_concluded 为 false。
 
 【叙事记忆】
+有 turn 才填 change，成长用 growth，重犯旧错用 setback，改变目标用 new_goal。landmark 仅记录改变后续可能性的承诺、背叛、牺牲、秘密、不可逆决定（kind 依次为 promise、betrayal、sacrifice、secret、irreversible），evidence 摘录原文或已选行动，最多60字。普通事件留空。
+同一原因的不同可能后果分开记录。新后果用 pending，编号留空。不要重建已列出的后果。
 仅当人物用行动推翻了自己先前的信念或做法时，turn 摘录原文中最短的证据（最多40字），普通决定留空。intention 仅记录尚待执行的个人打算，已经完成或放弃时填写 closed。
 只提取正文和已选行动有依据的变化。每类最多四项，没有则返回空数组。名字须来自原文，保留各人独有的认知和误解，未交代的动机、秘密留空。只记录已发生的原因。可能的后果属于假设，标记 pending，明确兑现或被排除时标记 resolved，不能将猜测作为事实。
 
@@ -885,8 +932,9 @@ Player's choice: "{choice}"{pending_context}
   "summary": "Compressed 500-char summary in third person, preserving core characters, key events, decisions and important dialogue",
   "event_concluded": true,
   "narrative_memory": {{
-    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":""}}],
-    "consequences": [{{"cause":"","possible_effect":"","involved":[],"status":"pending"}}]
+    "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":"","change":""}}],
+    "landmark": {{"kind":"","evidence":""}},
+    "consequences": [{{"consequence_id":"","cause":"","possible_effect":"","involved":[],"status":"pending","evidence":""}}]
   }},
   "storyline_updates": [
     {{
@@ -914,6 +962,8 @@ Player's choice: "{choice}"{pending_context}
 Core judgment: Would the reader naturally think "What happens next?" If yes, event_concluded is false.
 
 [Narrative memory]
+Only with a turn, set change to growth, setback (return to an old pattern), or new_goal. Only for a significant promise, betrayal, sacrifice, secret or irreversible decision use that English keyword as landmark.kind and quote up to 60 characters of prose or chosen action as evidence. Otherwise leave blank.
+Separate distinct effects of one cause. Leave consequence_id blank for new pending effects. Do not recreate listed risks.
 Only for an action overturning a prior belief or pattern, quote the shortest verbatim evidence in turn (up to 40 characters). Otherwise leave it empty. Use intention for an outstanding personal plan, or closed when carried out or abandoned.
 Extract only changes evidenced by the prose and selected action, up to four entries per category. Use empty arrays when absent. Copy names from the text. Distinguish individual beliefs and misconceptions. Leave unsupported motives and secrets blank. Use only established causes. A possible effect is hypothetical, pending until explicitly realized or ruled out (resolved). Never state speculation as fact.
 
@@ -1176,7 +1226,8 @@ def get_combined_choice_postprocess_prompt(
     {{"action": "new|strengthen|weaken|remove|change", "character": "角色名", "habit": "习惯描述", "category": "behavioral|speech|emotional|social|lifestyle", "strength": "strong|moderate|emerging", "origin": "习惯来源简述"}}
   ],
   "location_updates": [
-    {{"character": "人物名", "action": "move|confirm", "from": "原位置", "to": "新位置", "reason": "移动原因", "mode": "resident|visiting|traveling"}}
+    {{"character": "人物名", "action": "move", "from": "原位置", "to": "实际所在路段", "reason": "移动原因", "mode": "traveling"}},
+    {{"character": "另一人物", "action": "confirm", "location": "确认所在处", "mode": "visiting"}}
   ],
   "career_updates": [
     {{"character": "人物名", "action": "new|promote|transfer|quit|fired", "new_role": "新职位", "employer": "雇主", "level": "intern|junior|mid|senior|lead|executive"}}
@@ -1200,6 +1251,7 @@ def get_combined_choice_postprocess_prompt(
 - 伏笔种子：每次最多1-2个，只提取有回响潜力的元素，普通日常可为空
 - 人物习惯：只记录有叙事价值的习惯，主角和NPC均可
 - 位置/职业/承诺/因果：只记录明确提到的变化，不要推测
+- {_LOCATION_RULES_ZH}
 - 各字段无变化时返回空数组"""
     else:
         return f"""Complete both tasks in a single JSON object (return JSON only, no other text):
@@ -1229,7 +1281,8 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
     {{"action": "new|strengthen|weaken|remove|change", "character": "name", "habit": "habit description", "category": "behavioral|speech|emotional|social|lifestyle", "strength": "strong|moderate|emerging", "origin": "origin context"}}
   ],
   "location_updates": [
-    {{"character": "name", "action": "move|confirm", "from": "previous location", "to": "new location", "reason": "reason", "mode": "resident|visiting|traveling"}}
+    {{"character": "name", "action": "move", "from": "previous location", "to": "actual route", "reason": "reason", "mode": "traveling"}},
+    {{"character": "another name", "action": "confirm", "location": "confirmed location", "mode": "visiting"}}
   ],
   "career_updates": [
     {{"character": "name", "action": "new|promote|transfer|quit|fired", "new_role": "new position", "employer": "employer", "level": "intern|junior|mid|senior|lead|executive"}}
@@ -1253,4 +1306,5 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
 - Foreshadowing: at most 1-2 per round, only elements with echo potential
 - Habits: only narratively valuable habits, protagonist and NPCs alike
 - Location/career/commitment/causal: only explicitly stated changes, no speculation
+- {_LOCATION_RULES_EN}
 - Empty arrays when nothing changed"""

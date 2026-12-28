@@ -982,57 +982,74 @@ describe('useGameStore', () => {
       expect(useGameStore.getState().currentRoundSceneImage?.round_number).toBe(5);
     });
 
-    it('regenerateRoundSceneImage updates scene', async () => {
-      act(() => {
-        useGameStore.getState().setGameSession(42, 'session-42');
-        // ★ 使用 useImageStore 设置玩家形象
-        useImageStore.getState().setPlayerImages([{
-          image_id: 1,
-          image_url: 'url',
-          image_type: 'player'
-        }]);
-        useImageStore.getState().setSelectedImageIndex(0);
-        
-        // ★ useGameStore 只设置自己管理的状态
-        useGameStore.setState({
-          storyText: 'Test story',
-          characterSettings: { era: { era: 'modern' } },
-          playerName: 'Test',
-          currentRoundSceneImage: {
-            scene_id: 1,
-            week: 1,
-            round_number: 5,
-            stage: 'event',
-            image_url: 'old-url',
-            scene_description: 'Old',
-            referenced_images: [],
-            created_at: '2024-01-01T00:00:00Z',
-          },
-          roundSceneImages: [{
-            scene_id: 1,
-            week: 1,
-            round_number: 5,
-            stage: 'event',
-            image_url: 'old-url',
-            scene_description: 'Old',
-            referenced_images: [],
-            created_at: '2024-01-01T00:00:00Z',
-          }],
-        });
-      });
+    const firstScene = {
+      scene_id: 71, week: 1, round_number: 7, stage: 'event',
+      story_date: '2026-01-08', day_index: 7, image_url: 'first.png',
+      scene_description: '旧桥', referenced_images: [], created_at: '2026-01-01',
+    };
 
-      (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({
-          image_id: 2,
-          image_url: 'new-url',
-          scene_description: 'New scene',
-          created_at: '2024-01-02T00:00:00Z',
+    it('redraws a stage-only GET even without a gallery image, retaining the date and stage', async () => {
+      const store = useGameStore.getState();
+      store.setGameSession(42, 'session-42');
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(jsonResponse(firstScene))
+        .mockResolvedValueOnce(jsonResponse({
+          scene_id: 71, week: 1, round_number: 7, stage: 'event', image_url: 'changed.png',
         }));
-
-      await act(async () => {
-        await useGameStore.getState().regenerateRoundSceneImage(5, 'make it darker');
+      await useSceneImageStore.getState().fetchRoundSceneImage(42, 7, 1, 'event');
+      await store.regenerateRoundSceneImage(7, '添一盏灯', 71);
+      const calls = (global.fetch as jest.Mock).mock.calls;
+      expect(calls).toHaveLength(2);
+      expect(calls[1][0]).toBe('/api/images/scene/regenerate');
+      expect(JSON.parse(calls[1][1].body)).toMatchObject({
+        game_id: 42, current_scene_id: 71, round_number: 7, user_prompt: '添一盏灯',
       });
+      expect(useGameStore.getState().eventSceneImage).toMatchObject({
+        image_url: 'changed.png', day_index: 7, story_date: '2026-01-08', stage: 'event',
+      });
+    });
 
+    it('targets the displayed result when the gallery also has an event for the same round', async () => {
+      const store = useGameStore.getState();
+      store.setGameSession(42, 'session-42');
+      const result = { ...firstScene, stage: 'result', scene_id: 72 };
+      useSceneImageStore.setState({
+        eventSceneImage: firstScene, resultSceneImage: result, currentRoundSceneImage: firstScene,
+      });
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({ ...result, image_url: 'changed.png' }));
+      await store.regenerateRoundSceneImage(7, '日落', 72);
+      expect(JSON.parse((global.fetch as jest.Mock).mock.calls[0][1].body).current_scene_id).toBe(72);
+      expect(useGameStore.getState().resultSceneImage?.image_url).toBe('changed.png');
+      expect(useGameStore.getState().eventSceneImage).toEqual(firstScene);
+    });
+
+    it('rejects a redraw returned for the other stage without replacing the visible scene', async () => {
+      const store = useGameStore.getState();
+      store.setGameSession(42, 'session-42');
+      useSceneImageStore.setState({ eventSceneImage: firstScene });
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({ ...firstScene, stage: 'result' }));
+      await store.regenerateRoundSceneImage(7, '日落', 71);
+      expect(useGameStore.getState().eventSceneImage).toEqual(firstScene);
+      expect(useGameStore.getState().resultSceneImage).toBeNull();
+      expect(useGameStore.getState().roundSceneRegenerateError).toContain('场景不符');
+    });
+
+    it.each([true, false])('ignores a late redraw after a day change (success=%s)', async (success) => {
+      const store = useGameStore.getState();
+      store.setGameSession(42, 'session-42');
+      useSceneImageStore.setState({ eventSceneImage: firstScene, currentRoundSceneImage: firstScene });
+      let finish!: (response: Response) => void;
+      const next = { ...firstScene, scene_id: 81, round_number: 8, day_index: 8, story_date: '2026-01-09' };
+      (global.fetch as jest.Mock)
+        .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce(jsonResponse(next));
+      const pending = store.regenerateRoundSceneImage(7, '昨日', 71);
+      await useSceneImageStore.getState().fetchRoundSceneImage(42, 8, 1, 'event');
       expect(useGameStore.getState().isRegeneratingRoundScene).toBe(false);
+      finish(success ? jsonResponse({ ...firstScene, image_url: 'late.png' }) : errorResponse(422));
+      await pending;
+      expect(useGameStore.getState().eventSceneImage).toMatchObject(next);
+      expect(useGameStore.getState().roundSceneRegenerateError).toBeNull();
     });
 
     it('regenerateRoundSceneImage handles error', async () => {

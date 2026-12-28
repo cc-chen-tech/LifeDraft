@@ -815,7 +815,7 @@ class TestStoryRewriter:
         rewriter = StoryRewriter(mock_client)
         result = rewriter.rewrite_story_segment(
             "Original story",
-            "segment to replace",
+            "Original story",
             "Make it funnier",
             None,
             "",
@@ -832,7 +832,7 @@ class TestStoryRewriter:
         rewriter = StoryRewriter(mock_client)
         with pytest.raises(StoryRewriteFailure, match="fail"):
             rewriter.rewrite_story_segment(
-                "Original", "segment", "instruction", None, ""
+                "Original", "Original", "instruction", None, ""
             )
 
     @patch("src.ai.story_rewriter.get_story_only_prompt", return_value="prompt")

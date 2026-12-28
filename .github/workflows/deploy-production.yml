@@ -18,7 +18,9 @@ on:
         default: false
         type: boolean
   workflow_run:
-    workflows: ["E2E Tests", "Model Smoke"]
+    # Successful validation-only smoke must never imply permission to deploy.
+    # model-smoke.yml explicitly dispatches this workflow for an approved release.
+    workflows: ["E2E Tests"]
     types: [completed]
     branches: [main]
 
@@ -34,10 +36,10 @@ concurrency:
 jobs:
   verify-ci:
     name: Verify all main checks passed
-    # Scheduled E2E is observability only; it must never deploy production.
+    # Only the main push E2E may initiate the release chain.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.event != 'schedule' &&
+      (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     outputs:
@@ -216,7 +218,7 @@ jobs:
     name: Deploy to ECS host
     runs-on: ubuntu-latest
     needs: verify-ci
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.name == 'Model Smoke'
+    if: github.event_name == 'workflow_dispatch'
     environment:
       name: production
       url: ${{ vars.PRODUCTION_URL || 'https://story101.live' }}

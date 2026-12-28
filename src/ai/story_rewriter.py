@@ -5,21 +5,51 @@ Handles segment-level story rewriting and full story regeneration.
 
 import json
 import logging
-from typing import Any, Callable, Dict, Optional
+from dataclasses import replace
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
 from config.prompts import get_story_only_prompt
 from config.prompts.story_prompts import _build_zh_chapter_constraint
-from src.ai.budgets import (GenerationBudgetError, GenerationCallTracker,
+from src.ai.budgets import (GenerationCallTracker,
                             GenerationOperation, NarrativeBudget,
                             NarrativeKind, format_length_requirement,
                             measure_narrative_length, resolve_narrative_budget)
 from src.ai.client import AIClient
 from src.ai.professional_risk import apply_professional_risk_guardrail
-from src.ai.story_exceptions import StoryRewriteFailure
+from src.ai.prose_length import (
+    StoryTooLongError,
+    check_prose_limit,
+    generate_bounded_prose,
+    replacement_length_hint,
+)
+from src.ai.story_exceptions import StoryGenerationFailure, StoryRewriteFailure
 from src.ai.system_prompts import get_system_prompt
+from src.game.story_edit import selection_bounds
+
+if TYPE_CHECKING:
+    from src.ai.quick_validator import QuickValidationResult
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_selection(story: str, bounds: Optional[tuple[str, str]]) -> str:
+    if bounds is None:
+        return story
+    prefix, suffix = bounds
+    # Accept the legacy complete-draft response only with exact immutable edges.
+    start, end = "<replacement>", "</replacement>"
+    tagged = story.strip()
+    if tagged.startswith(start) and tagged.endswith(end):
+        replacement = tagged[len(start):-len(end)]
+    elif story.startswith(prefix) and story.endswith(suffix):
+        replacement = story[len(prefix):len(story) - len(suffix)]
+    else:
+        raise ValueError("rewrite_outside_selection")
+    if not replacement.strip() or start in replacement or end in replacement:
+        raise ValueError("invalid_replacement")
+    return prefix + replacement + suffix
 
 
 class StoryRewriter:
@@ -34,9 +64,12 @@ class StoryRewriter:
         operation: GenerationOperation,
         language: str,
         *,
+        player_state: Optional[Dict[str, Any]],
         original_story: Optional[str] = None,
     ) -> tuple[Optional[NarrativeBudget], Optional[GenerationCallTracker]]:
-        if not get_feature("unified_narrative_budgets"):
+        timeline = (player_state or {}).get("timeline")
+        daily = isinstance(timeline, dict) and timeline.get("version") == 2
+        if not daily and not get_feature("unified_narrative_budgets"):
             return None, None
         original_length = (
             measure_narrative_length(original_story, language)
@@ -50,22 +83,79 @@ class StoryRewriter:
             language,
             original_length=original_length,
         )
+        if daily and operation == GenerationOperation.REWRITE:
+            # The usual 20% rewrite margin cannot enlarge a daily chapter past
+            # its publication limit. The original save is never trimmed in place.
+            chapter = resolve_narrative_budget(
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level, language
+            )
+            limit = min(budget.length.target_max, chapter.length.target_max)
+            band = replace(
+                budget.length, target_min=min(budget.length.target_min, limit), target_max=limit
+            )
+            budget = replace(budget, length=band)
         return budget, GenerationCallTracker(budget)
 
     def _call_prose(
         self,
         generation_tracker: Optional[GenerationCallTracker],
+        *,
+        status_callback: Optional[Callable[[str], None]] = None,
+        selection: Optional[tuple[str, str]] = None,
         **call_kwargs: Any,
     ) -> str:
-        if generation_tracker is not None:
+        if generation_tracker is None:
+            return _merge_selection(self.client.call(generation_tracker=None, **call_kwargs), selection)
+        prompt = call_kwargs.pop("user_prompt")
+        timeout = call_kwargs.pop("request_timeout", None)
+        call_kwargs["stream_callback"] = None
+        call_kwargs.setdefault("thinking", False)
+
+        def generate(request: str) -> str:
             generation_tracker.consume("prose")
-            call_kwargs.setdefault(
-                "request_timeout", generation_tracker.cap_timeout()
+            story = self.client.call(
+                user_prompt=request,
+                request_timeout=generation_tracker.cap_timeout(timeout),
+                generation_tracker=generation_tracker,
+                **call_kwargs,
             )
-        return self.client.call(
-            generation_tracker=generation_tracker,
-            **call_kwargs,
+            if not story.strip():
+                raise ValueError("Empty story revision")
+            return _merge_selection(story, selection)
+
+        return generate_bounded_prose(
+            prompt, generation_tracker, generate, status_callback=status_callback, selection=selection
         )
+
+    @staticmethod
+    def _check_revision(
+        story: str, settings: Optional[Dict[str, Any]], language: str
+    ) -> "QuickValidationResult":
+        from config.prompts._helpers import _collect_available_people
+        from src.ai.quick_validator import quick_validate_story
+
+        return quick_validate_story(
+            story_text=story,
+            character_settings=settings or {},
+            available_people=[
+                person["name"]
+                for person in _collect_available_people(settings or {})
+                if person.get("name")
+            ],
+            language=language,
+        )
+
+    def _call_consistency_repair(
+        self, settings: Optional[Dict[str, Any]], **kwargs: Any
+    ) -> str:
+        """Check the actual edited draft locally before the consistency judge sees it."""
+        story = self._call_prose(**kwargs)
+        result = self._check_revision(story, settings, kwargs["language"])
+        if not result.passed:
+            raise StoryGenerationFailure(
+                "Story revision failed local validation", findings=result.hard_findings
+            )
+        return story
 
     @staticmethod
     def _normalize_story_for_rewrite_comparison(story: str) -> str:
@@ -97,6 +187,9 @@ class StoryRewriter:
             return ""
 
         state = player_state or {}
+        timeline = state.get("timeline")
+        if isinstance(timeline, dict) and timeline.get("version") == 2:
+            return "日期由界面统一展示。保留原有正文格式，不加标题或日期行。"
         raw_week = int(state.get("week", 0) or 0)
         current_round = int(state.get("current_round", 0) or 0)
         rounds_per_week = int(state.get("rounds_per_week", 3) or 3)
@@ -146,10 +239,14 @@ class StoryRewriter:
         Returns:
             Rewritten complete story
         """
+        segment_to_replace = segment_to_replace or full_story
+        bounds = selection_bounds(full_story, segment_to_replace)
+        selection = bounds if segment_to_replace != full_story else None
         logger.info(f"Rewriting story segment: {len(segment_to_replace)} chars")
         narrative_budget, generation_tracker = self._request_budget(
             GenerationOperation.REWRITE,
             language,
+            player_state=player_state,
             original_story=full_story,
         )
         title_constraint = self._build_rewrite_title_constraint(
@@ -158,7 +255,21 @@ class StoryRewriter:
             language,
         )
 
+        length_hint = format_length_requirement(narrative_budget) if narrative_budget else ""
+        if selection:
+            title_constraint = ""
+            if narrative_budget:
+                try:
+                    length_hint = replacement_length_hint(selection, segment_to_replace, narrative_budget)
+                except StoryTooLongError as exc:
+                    raise StoryRewriteFailure("no_space_for_replacement") from exc
         if language == "zh":
+            output_rule = (
+                "5. 仅返回 <replacement>改写后的选区</replacement>。不重复前后文。"
+                if selection else
+                "5. 保持或修正整篇故事的开头标题，使其符合上方标题/时间线约束\n"
+                "6. 只返回改写后的完整故事，不要任何解释或JSON格式"
+            )
             prompt = f"""你是一位才华横溢的小说家。请改写以下故事中的指定段落，同时保持故事的连贯性和逻辑一致性。
 
 【当前完整故事】
@@ -183,11 +294,16 @@ class StoryRewriter:
 2. 保持与前后文的逻辑一致性
 3. 保持与角色设定的一致性
 4. 保持故事的文学性和流畅性
-5. 保持或修正整篇故事的开头标题，使其符合上方标题/时间线约束
-6. 只返回改写后的完整故事，不要任何解释或JSON格式
-{format_length_requirement(narrative_budget) if narrative_budget else ''}
+{output_rule}
+{length_hint}
 """
         else:
+            output_rule = (
+                "5. Return ONLY <replacement>new selected passage</replacement>. Omit all "
+                "surrounding text."
+                if selection else
+                "5. Return ONLY the complete rewritten story, no explanations or JSON format"
+            )
             prompt = f"""You are a talented novelist. Please rewrite the specified segment of the following story while maintaining narrative coherence and logical consistency.
 
 [Current Full Story]
@@ -210,8 +326,8 @@ Please rewrite the specified segment according to the user's request:
 2. Maintain logical consistency with the surrounding text
 3. Maintain consistency with character settings
 4. Keep the story's literary quality and flow
-5. Return ONLY the complete rewritten story, no explanations or JSON format
-{format_length_requirement(narrative_budget) if narrative_budget else ''}
+{output_rule}
+{length_hint}
 """
 
         sys_prompt = get_system_prompt("story_rewriter", language)
@@ -219,13 +335,15 @@ Please rewrite the specified segment according to the user's request:
         try:
             rewritten_story = self._call_prose(
                 generation_tracker,
+                selection=selection,
+                language=language,
                 system_prompt=sys_prompt,
                 user_prompt=prompt,
                 temperature=0.8,
                 max_tokens=(
                     narrative_budget.max_output_tokens if narrative_budget is not None else 4096
                 ),
-                stream_callback=stream_callback,
+                stream_callback=None,
                 frequency_penalty=0.3,
                 presence_penalty=0.3,
                 thinking=False,
@@ -233,11 +351,11 @@ Please rewrite the specified segment according to the user's request:
 
             rewritten_story = self._quick_validate_and_retry_rewrite(
                 rewritten_story=rewritten_story,
+                selection=selection,
                 character_settings=character_settings or {},
                 original_prompt=prompt,
                 sys_prompt=sys_prompt,
                 language=language,
-                stream_callback=stream_callback,
                 status_callback=status_callback,
                 narrative_budget=narrative_budget,
                 generation_tracker=generation_tracker,
@@ -251,30 +369,48 @@ Please rewrite the specified segment according to the user's request:
                 temp_generator = StoryGenerator(self.client, quality_level=self.quality_level)
                 rewritten_story = temp_generator._validate_and_retry_story(
                     story_text=rewritten_story,
+                    selection_only=selection is not None,
                     world_model=world_model,
                     player_state=player_state,
                     character_settings=character_settings or {},
                     language=language,
                     original_prompt=prompt,
                     sys_prompt=sys_prompt,
-                    stream_callback=stream_callback,
+                    stream_callback=None,
                     status_callback=status_callback,
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
+                    story_call=(
+                        partial(
+                            self._call_consistency_repair, character_settings,
+                            status_callback=status_callback, selection=selection,
+                        )
+                        if generation_tracker is not None or selection
+                        else None
+                    ),
                 )
 
             rewritten_story = apply_professional_risk_guardrail(
                 rewritten_story,
                 language=language,
             )
+            # A consistency repair or guardrail can also change unselected text.
+            if selection:
+                rewritten_story = _merge_selection(rewritten_story, selection)
+            if not self._check_revision(rewritten_story, character_settings, language).passed:
+                raise ValueError("invalid_assembled_story")
             if self._normalize_story_for_rewrite_comparison(
                 rewritten_story
             ) == self._normalize_story_for_rewrite_comparison(full_story):
                 raise ValueError("Story rewrite did not change the submitted story")
+            if narrative_budget is not None:
+                check_prose_limit(rewritten_story, narrative_budget)
+            if stream_callback:
+                stream_callback(rewritten_story)
             return rewritten_story
 
         except Exception as e:
-            logger.error(f"Failed to rewrite story segment: {e}")
+            logger.warning("Story rewrite failed error_type=%s", type(e).__name__)
             raise StoryRewriteFailure(f"Story rewrite failed: {e}") from e
 
     def _quick_validate_and_retry_rewrite(
@@ -284,33 +420,20 @@ Please rewrite the specified segment according to the user's request:
         original_prompt: str,
         sys_prompt: str,
         language: str,
-        stream_callback: Optional[Callable[[str], None]] = None,
         status_callback: Optional[Callable[[str], None]] = None,
         narrative_budget: Optional[NarrativeBudget] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        selection: Optional[tuple[str, str]] = None,
     ) -> str:
         """Fast local validation for segment rewrite output."""
-        if not rewritten_story:
-            return rewritten_story
+        if not rewritten_story.strip():
+            raise ValueError("empty_rewrite")
 
-        from config.prompts._helpers import _collect_available_people
-        from src.ai.quick_validator import quick_validate_story
-
-        available_people_names = [
-            person.get("name", "")
-            for person in _collect_available_people(character_settings)
-            if person.get("name")
-        ]
-        result = quick_validate_story(
-            story_text=rewritten_story,
-            character_settings=character_settings,
-            available_people=available_people_names,
-            language=language,
-        )
+        result = self._check_revision(rewritten_story, character_settings, language)
         if result.passed:
             return rewritten_story
 
-        logger.warning("[StoryRewrite] Quick validation failed: %s", result.issues)
+        logger.warning("[StoryRewrite] Quick validation failed count=%d", len(result.issues))
         if status_callback:
             status_callback("retrying")
             status_callback("retry")
@@ -322,7 +445,7 @@ Please rewrite the specified segment according to the user's request:
                 + "\n\n【改写一致性修正 - 必须重写】\n"
                 + "上一版改写故事存在以下问题：\n"
                 + retry_lines
-                + "\n请重新改写完整故事，严格遵守角色设定、现实主义世界边界和预设关键人物关系。"
+                + "\n请按原定范围和格式重新改写，严格遵守角色设定、现实主义世界边界和预设关键人物关系。"
             )
         else:
             retry_prompt = (
@@ -330,32 +453,25 @@ Please rewrite the specified segment according to the user's request:
                 + "\n\n[Rewrite Consistency Fix - Rewrite Required]\n"
                 + "The previous rewritten story had these issues:\n"
                 + retry_lines
-                + "\nRewrite the complete story while strictly following the character setup, world boundary, and preset key people relationships."
+                + "\nKeep the requested scope and output format. Follow the character setup, world boundary, and preset key people relationships."
             )
 
-        try:
-            retry_story = self._call_prose(
-                generation_tracker,
-                system_prompt=sys_prompt,
-                user_prompt=retry_prompt,
-                temperature=0.65,
-                max_tokens=(
-                    narrative_budget.max_output_tokens if narrative_budget is not None else 4096
-                ),
-                stream_callback=stream_callback,
-                frequency_penalty=0.3,
-                presence_penalty=0.3,
-                thinking=False,
-            )
-        except GenerationBudgetError as exc:
-            logger.warning("Keeping complete rewrite after budget exhaustion: %s", exc)
-            return rewritten_story
-        retry_result = quick_validate_story(
-            story_text=retry_story,
-            character_settings=character_settings,
-            available_people=available_people_names,
+        retry_story = self._call_prose(
+            generation_tracker,
+            selection=selection,
             language=language,
+            system_prompt=sys_prompt,
+            user_prompt=retry_prompt,
+            temperature=0.65,
+            max_tokens=(
+                narrative_budget.max_output_tokens if narrative_budget is not None else 4096
+            ),
+            stream_callback=None,
+            frequency_penalty=0.3,
+            presence_penalty=0.3,
+            thinking=False,
         )
+        retry_result = self._check_revision(retry_story, character_settings, language)
         if retry_result.passed:
             return retry_story
 
@@ -363,8 +479,8 @@ Please rewrite the specified segment according to the user's request:
             return apply_professional_risk_guardrail(retry_story, language=language)
 
         logger.warning(
-            "[StoryRewrite] Quick validation retry still failed: %s",
-            retry_result.issues,
+            "[StoryRewrite] Quick validation retry failed count=%d",
+            len(retry_result.issues),
         )
         raise ValueError("Story rewrite quick validation failed: " + "; ".join(retry_result.issues))
 
@@ -401,6 +517,7 @@ Please rewrite the specified segment according to the user's request:
         narrative_budget, generation_tracker = self._request_budget(
             GenerationOperation.REGENERATE,
             language,
+            player_state=player_state,
         )
 
         # Determine life phase
@@ -456,6 +573,8 @@ Please generate a brand new story based on the above context, ensuring logical c
         try:
             regenerated_story = self._call_prose(
                 generation_tracker,
+                status_callback=status_callback,
+                language=language,
                 system_prompt=sys_prompt,
                 user_prompt=story_prompt,
                 temperature=0.75,  # 从 1.0 降至 0.75，减少幻觉
@@ -468,20 +587,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                 thinking=False,
             )
 
-            from config.prompts._helpers import _collect_available_people
-            from src.ai.quick_validator import quick_validate_story
-
-            available_people_names = [
-                person.get("name", "")
-                for person in _collect_available_people(character_settings)
-                if person.get("name")
-            ]
-            quick_result = quick_validate_story(
-                story_text=regenerated_story,
-                character_settings=character_settings,
-                available_people=available_people_names,
-                language=language,
-            )
+            quick_result = self._check_revision(regenerated_story, character_settings, language)
             if not quick_result.passed:
                 logger.warning(
                     "[StoryRegenerate] Quick validation failed: %s",
@@ -506,37 +612,24 @@ Please generate a brand new story based on the above context, ensuring logical c
                         + retry_lines
                         + "\nRegenerate the story while strictly following the character setup, realistic-world boundary, and preset key people relationships."
                     )
-                try:
-                    regenerated_story = self._call_prose(
-                        generation_tracker,
-                        system_prompt=sys_prompt,
-                        user_prompt=retry_prompt,
-                        temperature=0.65,
-                        max_tokens=(
-                            narrative_budget.max_output_tokens
-                            if narrative_budget is not None
-                            else 4096
-                        ),
-                        stream_callback=stream_callback,
-                        frequency_penalty=0.3,
-                        presence_penalty=0.3,
-                        thinking=False,
-                    )
-                except GenerationBudgetError as exc:
-                    logger.warning(
-                        "Keeping complete regeneration after budget exhaustion: %s",
-                        exc,
-                    )
-                    return apply_professional_risk_guardrail(
-                        regenerated_story,
-                        language=language,
-                    )
-                retry_result = quick_validate_story(
-                    story_text=regenerated_story,
-                    character_settings=character_settings,
-                    available_people=available_people_names,
+                regenerated_story = self._call_prose(
+                    generation_tracker,
+                    status_callback=status_callback,
                     language=language,
+                    system_prompt=sys_prompt,
+                    user_prompt=retry_prompt,
+                    temperature=0.65,
+                    max_tokens=(
+                        narrative_budget.max_output_tokens
+                        if narrative_budget is not None
+                        else 4096
+                    ),
+                    stream_callback=stream_callback,
+                    frequency_penalty=0.3,
+                    presence_penalty=0.3,
+                    thinking=False,
                 )
+                retry_result = self._check_revision(regenerated_story, character_settings, language)
                 if not retry_result.passed:
                     if retry_result.issues == ["unsafe_professional_guarantee"]:
                         regenerated_story = apply_professional_risk_guardrail(
@@ -567,12 +660,27 @@ Please generate a brand new story based on the above context, ensuring logical c
                     status_callback=status_callback,
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
+                    story_call=(
+                        partial(
+                            self._call_consistency_repair, character_settings,
+                            status_callback=status_callback,
+                        )
+                        if generation_tracker is not None
+                        else None
+                    ),
                 )
 
-            return apply_professional_risk_guardrail(regenerated_story, language=language)
+            regenerated_story = apply_professional_risk_guardrail(regenerated_story, language=language)
+            if narrative_budget is not None:
+                check_prose_limit(regenerated_story, narrative_budget)
+                if stream_callback:
+                    stream_callback(regenerated_story)
+            return regenerated_story
 
         except Exception as e:
             logger.error(f"Failed to regenerate story: {e}")
+            if narrative_budget is not None:
+                raise StoryRewriteFailure(f"Story regeneration failed: {e}") from e
             if language == "zh":
                 return "生成故事失败，请重试。"
             else:

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Sequence
 
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from src.database.models import (
     DailyRecommendedPrefetch,
@@ -461,6 +461,23 @@ class StoryVoiceReadingRepository:
                 segment.error_code = None
                 segment.error_message = None
         self.db.flush()
+
+    def prior_jobs_for_progress(
+        self, progress: VoiceReadingProgress, text_hash: str
+    ) -> list[VoiceReadingJob]:
+        """Only jobs predating the checkpoint can identify its layout and rendered tempo."""
+        return (
+            self.db.query(VoiceReadingJob)
+            .options(selectinload(VoiceReadingJob.segments), joinedload(VoiceReadingJob.asset))
+            .filter(
+                VoiceReadingJob.user_id == progress.user_id,
+                VoiceReadingJob.text_hash == text_hash,
+                VoiceReadingJob.voice_id == progress.voice_id,
+                VoiceReadingJob.speed == progress.speed,
+                VoiceReadingJob.created_at <= progress.updated_at,
+            )
+            .all()
+        )
 
     def get_progress(
         self,

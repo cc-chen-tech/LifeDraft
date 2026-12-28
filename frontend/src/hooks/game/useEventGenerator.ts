@@ -2,15 +2,17 @@
 
 import { useCallback, useEffect, useRef } from "react";
 import { useGameStore } from "@/stores/useGameStore";
+import { useSessionStore } from "@/stores/useSessionStore";
+import { useSceneImageStore } from "@/stores/useSceneImageStore";
 import { streamGameEvent } from "@/lib/sse";
 import type { GenerationFailurePayload, StreamActivityKind } from "@/lib/sse";
-import type { EventOption, StoryDeliveryNotice } from "@/lib/types";
+import type { EventOption, GameEvent } from "@/lib/types";
 import type { Phase, ConnectionStatus } from "./usePhaseManager";
 import type {
   NarrativeLoadingOperation,
   NarrativeTransportState,
 } from "@/components/narrative-loading/NarrativeLoadingState";
-import { handleEventComplete, handleStatusUpdate, type EventHandlers } from "./eventUtils";
+import { handleEventComplete, handleStatusUpdate, matchesStoryVersion, type EventData, type EventHandlers } from "./eventUtils";
 import { parseSSEError } from "./choiceUtils";
 import {
   fetchGameplayStateSnapshot,
@@ -23,7 +25,7 @@ import {
   invalidateGameplayRun,
   isAbortError,
 } from "./gameplayRun";
-import type { DailyGenerationCommandState } from "./dailyGenerationCommand";
+import { replacementResume, type DailyGenerationCommandState } from "./dailyGenerationCommand";
 
 export const EVENT_INACTIVITY_TIMEOUT_MS = 45_000;
 export const EVENT_POLL_INTERVAL_MS = 5_000;
@@ -42,7 +44,7 @@ interface UseEventGeneratorParams {
   setOptions: (options: EventOption[]) => void;
   setStoryText: (text: string) => void;
   appendStoryText: (text: string) => void;
-  setCurrentEvent: (event: { story: string; options: EventOption[]; event_id?: string; revision?: number; story_date?: string; delivery_notice?: StoryDeliveryNotice } | null) => void;
+  setCurrentEvent: (event: GameEvent | null) => void;
   setGameOver: (gameOver: boolean) => void;
   setRoundSummary: (summary: string | null) => void;
   setRegenerationFailure?: (failure: GenerationFailurePayload | null) => void;
@@ -55,7 +57,7 @@ interface UseEventGeneratorParams {
   prefetchResultRef: React.MutableRefObject<{
     story: string;
     options: EventOption[];
-    event: { story: string; options: EventOption[] } | null;
+    event: GameEvent | null;
   } | null>;
   prefetchingRef: React.MutableRefObject<boolean>;
   isRetryingRef: React.MutableRefObject<boolean>;
@@ -66,6 +68,7 @@ interface GenerateEventOptions {
   resume?: boolean;
   recoveryDepth?: 0 | 1;
   userInitiated?: boolean;
+  restoreOnly?: boolean;
 }
 
 function isRecoverableEventStreamError(errorMessage: string): boolean {
@@ -77,6 +80,9 @@ function isRecoverableEventStreamError(errorMessage: string): boolean {
     errorMessage === "undefined" ||
     normalized.includes("timeout waiting for event generation") ||
     normalized.includes("network error") ||
+    normalized.includes("networkerror") ||
+    normalized.includes("load failed") ||
+    normalized.includes("no response body") ||
     normalized.includes("failed to fetch") ||
     normalized.includes("empty_response") ||
     normalized.includes("incomplete_chunked_encoding") ||
@@ -146,7 +152,8 @@ export function useEventGenerator({
 
   const generateEvent = useCallback(async (options?: GenerateEventOptions) => {
     const resume = Boolean(options?.resume);
-    const userInitiated = Boolean(options?.userInitiated);
+    const restoreOnly = Boolean(options?.restoreOnly);
+    const userInitiated = Boolean(options?.userInitiated) || restoreOnly;
     const recoveryDepth: 0 | 1 = options?.recoveryDepth ?? (resume ? 1 : 0);
     const state = useGameStore.getState();
 
@@ -188,7 +195,10 @@ export function useEventGenerator({
 
     const currentPhase = phaseRef.current;
     const currentEvent = state.currentEvent;
-    if (!resume) {
+    // The event stream contains the chapter only. Freeze its branch when
+    // the request starts, before a background player sync can replace it.
+    const branch = currentEvent ? currentEvent.save_branch : state.playerState?.save_branch;
+    if (!resume && !restoreOnly) {
       clearDurableResume();
       if (
         userInitiated
@@ -205,7 +215,11 @@ export function useEventGenerator({
     let terminal = false;
     let errorHandlingPromise: Promise<void> | null = null;
     let errorHandled = false;
+    let conflicting = false;
     const hadRetryRef = { current: false };
+    // After a restart, cursor -1 means the server will replay the entire
+    // attempt. Never concatenate that replay with an already visible draft.
+    let holdReplay = resume && (lastEventIdRef.current ?? -1) < 0 && !!state.storyText;
 
     const clearWatchdog = () => {
       if (inactivityTimer !== null) {
@@ -248,23 +262,35 @@ export function useEventGenerator({
       }));
     };
 
-    const commitPersistedCompletion = (
-      snapshot: PersistedEventSnapshot,
-      completedStory?: string,
-    ) => {
+    const versionConflict = () => {
       if (!isLive()) return;
-      const story = completedStory || snapshot.story;
+      conflicting = true;
+      clearDurableResume();
+      setOptions([]);
+      finishAsFailed({
+        code: "STORY_VERSION_CONFLICT",
+        summary: "章节版本已变化，请读取已保存的章节。",
+        message: "章节版本已变化，请读取已保存的章节。",
+        retryable: true,
+      });
+    };
+
+    const canResume = (snapshot: PersistedEventSnapshot) => {
+      const { storyText, currentEvent } = useGameStore.getState();
+      if (currentEvent && currentEvent.save_branch !== snapshot.save_branch) return false;
+      return matchesStoryVersion(storyText, snapshot.story, currentEvent, snapshot);
+    };
+
+    const commitPersistedCompletion = (snapshot: PersistedEventSnapshot) => {
+      if (!isLive()) return;
+      if (!restoreOnly && !canResume(snapshot)) return versionConflict();
+      const { story } = snapshot;
       terminal = true;
       clearWatchdog();
       if (story.trim()) setStoryText(story);
       setOptions(snapshot.options);
-      setCurrentEvent({
-        story,
-        options: snapshot.options,
-        ...(snapshot.delivery_notice
-          ? { delivery_notice: snapshot.delivery_notice }
-          : {}),
-      });
+      const { event_id, revision, story_date, delivery_notice, save_branch } = snapshot;
+      setCurrentEvent({ story, options: snapshot.options, event_id, revision, story_date, delivery_notice, save_branch });
       setProcessing(false);
       setConnectionStatus(null);
       setReconnectAttempt(null);
@@ -310,7 +336,6 @@ export function useEventGenerator({
       setConnectionStatus(null);
 
       const deadline = Date.now() + EVENT_POLL_TIMEOUT_MS;
-      let recoveredPartialStory = "";
 
       while (isLive()) {
         const remainingRequestTime = deadline - Date.now();
@@ -328,25 +353,18 @@ export function useEventGenerator({
             return;
           }
 
-          if (snapshot?.options.length) {
-            const completedStory = snapshot.story.trim()
-              ? snapshot.story
-              : recoveredPartialStory || useGameStore.getState().storyText;
-            if (completedStory.trim()) {
-              commitPersistedCompletion(snapshot, completedStory);
-              return;
-            }
-          }
-
           if (snapshot?.story.trim()) {
-            recoveredPartialStory = snapshot.story;
+            if (snapshot.options.length) return commitPersistedCompletion(snapshot);
+            if (!canResume(snapshot)) return versionConflict();
             setStoryText(snapshot.story);
             setCurrentEvent({
               story: snapshot.story,
+              ...(snapshot.save_branch ? { save_branch: snapshot.save_branch } : {}),
               options: [],
-              ...(snapshot.delivery_notice
-                ? { delivery_notice: snapshot.delivery_notice }
-                : {}),
+              event_id: snapshot.event_id,
+              revision: snapshot.revision,
+              story_date: snapshot.story_date,
+              delivery_notice: snapshot.delivery_notice,
             });
           }
         } catch (pollError) {
@@ -367,10 +385,6 @@ export function useEventGenerator({
       }
 
       if (!isLive()) return;
-      if (recoveredPartialStory.trim()) {
-        setStoryText(recoveredPartialStory);
-        setCurrentEvent({ story: recoveredPartialStory, options: [] });
-      }
       finishAsFailed();
     };
 
@@ -417,14 +431,13 @@ export function useEventGenerator({
           return;
         }
         if (snapshot?.options.length) {
-          const completedStory = snapshot.story || useGameStore.getState().storyText;
-          if (completedStory.trim()) {
-            commitPersistedCompletion(snapshot, completedStory);
-            return;
-          }
+          if (!snapshot.story.trim()) return versionConflict();
+          return commitPersistedCompletion(snapshot);
         }
+        if (useGameStore.getState().storyText) return pollForCompletion();
         setProcessing(false);
         generatingRef.current = false;
+        isRetryingRef.current = false;
         phaseRef.current = "loading";
         setPhase("loading");
         await abortableSleep(100, controller.signal);
@@ -476,7 +489,9 @@ export function useEventGenerator({
     const eventHandlers: EventHandlers = {
       setStoryText: guard(setStoryText),
       setOptions: guard(setOptions),
-      setCurrentEvent: guard(setCurrentEvent),
+      setCurrentEvent: guard(event => setCurrentEvent(
+        event && branch ? { ...event, save_branch: branch } : event,
+      )),
       setPhase: guard(setPhase as (phase: string) => void),
       setGameOver: guard(setGameOver),
       setRoundSummary: guard(setRoundSummary),
@@ -487,8 +502,35 @@ export function useEventGenerator({
       isRetryingRef,
       hadRetryRef,
       isCurrentRun: isCurrent,
+      onVersionConflict: versionConflict,
       setTransport: guard(setTransport),
     };
+
+    if (restoreOnly) {
+      replacementResume(gameId).clear();
+      // Explicitly load one authoritative snapshot. Never enter the generate
+      // or replace paths, even when the saved response is incomplete.
+      try {
+        const saved = await fetchGameplayStateSnapshot(gameId, controller.signal, EVENT_INACTIVITY_TIMEOUT_MS);
+        if (!isLive()) return;
+        if (!saved.gameOver && (!saved.event?.story.trim() || !saved.event.options.length)) {
+          return versionConflict();
+        }
+        const fields = {
+          ...(saved.playerState ? { playerState: saved.playerState } : {}),
+          ...(saved.progress ? { progress: saved.progress } : {}),
+          ...(saved.roundInfo ? { roundInfo: saved.roundInfo } : {}),
+        };
+        useSessionStore.setState(fields);
+        useGameStore.setState(fields);
+        useSceneImageStore.getState().clearCurrentRoundImages();
+        if (saved.gameOver) return commitPersistedGameOver();
+        if (saved.event) commitPersistedCompletion(saved.event);
+      } catch {
+        if (isLive()) versionConflict();
+      }
+      return;
+    }
 
     armWatchdog();
     try {
@@ -504,10 +546,10 @@ export function useEventGenerator({
               mode: "generate_missing",
               failure: null,
             }));
-            appendStoryText(text);
+            if (!holdReplay) appendStoryText(text);
           },
           onEventId: (eventId) => {
-            if (!isLive() || terminal) return;
+            if (!isLive() || terminal || holdReplay) return;
             lastEventIdRef.current = eventId;
             if (eventCursorStorageKey) {
               window.sessionStorage.setItem(eventCursorStorageKey, String(eventId));
@@ -535,7 +577,12 @@ export function useEventGenerator({
             handleStatusUpdate(status, setProcessing, isRetryingRef, () => {
               hadRetryRef.current = true;
               clearDurableResume();
-              setStoryText("");
+              const visible = useGameStore.getState().storyText;
+              if (!visible) return;
+              holdReplay = true;
+              // Keep the rejected attempt only on screen until the reader
+              // can see the outcome. Never restore it from browser storage.
+              lastEventIdRef.current = -1;
             });
           },
           onActivity: (kind: StreamActivityKind) => {
@@ -558,7 +605,11 @@ export function useEventGenerator({
             terminal = true;
             clearWatchdog();
             const valid = handleEventComplete(data, eventHandlers);
-            if (valid && isCurrent()) {
+            if (!valid) {
+              if (!conflicting) finishAsFailed();
+              return;
+            }
+            if (isCurrent()) {
               clearDurableResume();
               setDailyGenerationCommand?.((current) => ({
                 ...current,
@@ -569,6 +620,7 @@ export function useEventGenerator({
             }
           },
           onError: (error) => {
+            if (!isLive() || terminal) return;
             if (!(error instanceof Error) && error.code) {
               setRegenerationFailure?.(error);
             }
@@ -660,7 +712,6 @@ export function useEventGenerator({
     prefetchAbortRef.current = controller;
     const isCurrentPrefetch = () =>
       prefetchAbortRef.current === controller && !controller.signal.aborted;
-    let prefetchedStory = "";
 
     try {
       // This probe is intentionally read-only. A superseded prefetch must not
@@ -674,17 +725,15 @@ export function useEventGenerator({
       await streamGameEvent(
         gameId,
         {
-          onStory: (chunk) => {
-            if (isCurrentPrefetch()) prefetchedStory += chunk;
-          },
           onComplete: (data) => {
             if (!isCurrentPrefetch()) return;
-            const prefetchedOptions = data.options as EventOption[] | undefined;
-            if (prefetchedOptions?.length) {
+            const { event_description, story, options, event_id, revision, story_date, delivery_notice } = data as EventData;
+            const saved = event_description || story || "";
+            if (saved.trim() && options?.length) {
               prefetchResultRef.current = {
-                story: prefetchedStory,
-                options: prefetchedOptions,
-                event: { story: prefetchedStory, options: prefetchedOptions },
+                story: saved,
+                options,
+                event: { story: saved, options, event_id, revision, story_date, delivery_notice },
               };
             }
           },

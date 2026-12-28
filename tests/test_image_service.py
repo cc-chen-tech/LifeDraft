@@ -13,7 +13,6 @@ from src.services.image_service import (ImageContentError, ImageService,
 pytestmark = [pytest.mark.unit]
 
 
-
 class MockImageClient:
     """Mock ImageClient"""
 
@@ -345,95 +344,35 @@ class TestKeepOldActive:
 class TestSceneImageFileMissing:
     """场景插画文件丢失重新生成测试"""
 
-    def test_scene_image_regenerates_when_file_missing(self):
-        """测试场景插画文件丢失时自动重新生成"""
+    @pytest.mark.parametrize("missing", [True, False])
+    def test_scene_image_repairs_only_missing_files(self, missing, db_session, tmp_path, monkeypatch):
+        from config.settings import settings
+        from src.ai.image_client import ImageClient
+        from src.database.models import Game, SceneImage
         from src.services.image.scene_service import SceneImageService
+        from src.services.image_storage import ImageStorageService
 
-        # Mock 数据库
-        db = MagicMock()
-
-        # Mock 存储服务 - 文件不存在
-        storage_service = MagicMock()
-        storage_service.image_exists.return_value = False
-        storage_service.save_image.return_value = ("/path/to/new_image.png", "local")
-
-        # Mock 图片客户端
-        image_client = MagicMock()
-        image_client.analyze_story_for_illustration.return_value = (
-            "场景描述",
-            "插画提示词",
-        )
-        # generate_image 返回 (image_data, image_url) 元组
-        image_client.generate_image.return_value = (
-            b"fake_image_data",
-            "https://example.com/image.png",
-        )
-
-        # Mock 已存在的数据库记录
-        existing_scene = MagicMock()
-        existing_scene.storage_path = "/path/to/missing_image.png"
-        existing_scene.storage_type = "local"
-
-        # Mock 查询返回已存在记录
-        mock_query = MagicMock()
-        mock_query.filter.return_value.first.return_value = existing_scene
-        db.query.return_value = mock_query
-
-        # 创建服务
-        service = SceneImageService(db, image_client=image_client, storage_service=storage_service)
-
-        # 调用生成方法
+        monkeypatch.setenv("MINIMAX_E2E_LOCAL_IMAGE", "true")
+        monkeypatch.setattr(settings, "SCENE_ANALYZER_API_KEY", None)
+        monkeypatch.setattr(settings, "OPENAI_API_KEY", None)
+        client = ImageClient(api_key="local-only", base_url="http://127.0.0.1:1")
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
+        db_session.add(Game(game_id=1, initial_state={}))
+        db_session.add(SceneImage(
+            game_id=1, week=0, round_number=0, stage="event", scene_description="旧场景",
+            final_prompt="原提示词", storage_path="current.png", storage_type="local",
+        ))
+        db_session.commit()
+        if not missing:
+            storage.get_full_path("current.png").write_bytes(b"previous")
+        service = SceneImageService(db_session, image_client=client, storage_service=storage)
         result = service.generate_round_scene_image(
-            game_id=1,
-            round_number=0,
-            story_text="测试故事",
-            character_settings={"时代": "现代", "姓名": "测试角色"},
-            player_name="测试角色",
-            stage="event",
-            week=0,
+            game_id=1, round_number=0, story_text="测试故事", character_settings={},
+            player_name="测试角色", stage="event", week=0,
         )
-
-        # 验证：文件丢失时应删除旧记录并重新生成
-        db.delete.assert_called_once_with(existing_scene)
-        db.commit.assert_called()
-        storage_service.save_image.assert_called_once()
-
-    def test_scene_image_skips_when_file_exists(self):
-        """测试场景插画文件存在时跳过生成"""
-        from src.services.image.scene_service import SceneImageService
-
-        # Mock 数据库
-        db = MagicMock()
-
-        # Mock 存储服务 - 文件存在
-        storage_service = MagicMock()
-        storage_service.image_exists.return_value = True
-
-        # Mock 已存在的数据库记录
-        existing_scene = MagicMock()
-        existing_scene.storage_path = "/path/to/existing_image.png"
-        existing_scene.storage_type = "local"
-
-        # Mock 查询返回已存在记录
-        mock_query = MagicMock()
-        mock_query.filter.return_value.first.return_value = existing_scene
-        db.query.return_value = mock_query
-
-        # 创建服务
-        service = SceneImageService(db, storage_service=storage_service)
-
-        # 调用生成方法
-        result = service.generate_round_scene_image(
-            game_id=1,
-            round_number=0,
-            story_text="测试故事",
-            character_settings={"时代": "现代", "姓名": "测试角色"},
-            player_name="测试角色",
-            stage="event",
-            week=0,
-        )
-
-        # 验证：文件存在时返回现有记录
-        assert result == existing_scene
-        db.delete.assert_not_called()
-        storage_service.save_image.assert_not_called()
+        saved = db_session.query(SceneImage).one()
+        assert result.storage_path == saved.storage_path
+        assert (saved.storage_path != "current.png") is missing
+        assert storage.image_exists(saved.storage_path, saved.storage_type)
+        if not missing:
+            assert storage.get_image_data(saved.storage_path, "local") == b"previous"

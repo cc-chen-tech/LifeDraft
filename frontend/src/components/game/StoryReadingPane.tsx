@@ -7,17 +7,19 @@ interface Props {
   id: string;
   paragraphs: string[];
   active: number;
+  paragraphProgress: number;
+  playback: "playing" | "paused" | "idle";
   open: boolean;
   onListen: (index: number) => void;
   onReadingEnd?: () => void;
 }
 
-export function StoryReadingPane({ id, paragraphs, active, open, onListen, onReadingEnd }: Props) {
+export function StoryReadingPane({
+  id, paragraphs, active, paragraphProgress, playback, open, onListen, onReadingEnd,
+}: Props) {
   const pane = useRef<HTMLElement>(null);
   const playing = useRef<HTMLButtonElement>(null);
-  const selection = useRef<HTMLButtonElement>(null);
   const [browsing, setBrowsing] = useState(false);
-  const [selected, setSelected] = useState<number | null>(null);
   const [atEnd, setAtEnd] = useState(false);
   const touchStartY = useRef(0);
 
@@ -35,18 +37,92 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen, onRea
     return () => window.clearTimeout(timer);
   }, [canReveal]);
 
+  const followLine = useEffectEvent(() => {
+    const container = pane.current;
+    const row = playing.current;
+    if (!open || browsing || !container || !row || container.scrollHeight <= container.clientHeight) return;
+
+    // The audio clock gives a position within the paragraph. Locate that
+    // character in the actual layout, including wraps and short dialogue lines.
+    const text = row.firstChild;
+    if (!(text instanceof Text) || !text.length) return;
+    const index = Math.max(0, Math.min(text.length - 1, Math.floor(paragraphProgress * text.length)));
+    const range = document.createRange();
+    range.setStart(text, index);
+    range.setEnd(text, index + 1);
+    const glyph = range.getBoundingClientRect();
+    if (!glyph.height) return;
+
+    // Use one grid for the whole transcript. Crossing a paragraph boundary
+    // shouldn't move the next paragraph all the way to the top.
+    const box = container.getBoundingClientRect();
+    const lineHeight = parseFloat(getComputedStyle(row).lineHeight) || glyph.height;
+    const visibleLines = box.height / lineHeight;
+    const step = lineHeight * (visibleLines >= 8 ? 3 : visibleLines >= 4 ? 2 : 1);
+    const center = container.scrollTop + glyph.top - box.top + glyph.height / 2;
+    const target = Math.round((center - box.height / 2) / step) * step;
+    const top = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, target));
+    const distance = top - container.scrollTop;
+    if (Math.abs(distance) < 1) return;
+    const smooth = playback === "playing" && distance > 0 && distance <= step + 1
+      && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    container.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
+  });
+
   useLayoutEffect(() => {
-    if (!open || browsing || !playing.current || !pane.current) return;
-    const box = pane.current.getBoundingClientRect();
-    const row = playing.current.getBoundingClientRect();
-    if (row.top < box.top || row.bottom > box.bottom) {
-      pane.current.scrollTo?.({ top: pane.current.scrollTop + row.top - box.top });
-    }
-  }, [active, browsing, open]);
+    followLine();
+  }, [active, browsing, open, paragraphProgress]);
+
+  const started = playback !== "idle";
+  useLayoutEffect(() => {
+    const container = pane.current;
+    const row = playing.current;
+    if (!open || browsing || !container || !row) return;
+    const cover = container.parentElement?.querySelector(".reader-cover");
+    const transport = container.parentElement?.querySelector(".reader-transport");
+    const viewport = window.visualViewport;
+    const revealPane = () => {
+      // A late illustration may push even the first line below the screen.
+      // Leave the page alone before playback or while inspecting the cover.
+      if (!started || cover?.querySelector("details[open]")) return;
+      const box = container.getBoundingClientRect();
+      const readerTop = cover?.getBoundingClientRect().top ?? box.top;
+      if (box.top < 0 || readerTop >= window.innerHeight) return;
+      // scrollIntoView handles the dock margin differently in Chrome and WebKit.
+      const clearance = parseFloat(getComputedStyle(container).scrollMarginBottom) || 0;
+      const bottom = (viewport ? viewport.offsetTop + viewport.height : window.innerHeight) - clearance;
+      if (box.bottom > bottom) window.scrollBy({ top: Math.ceil(box.bottom - bottom), behavior: "instant" });
+    };
+    revealPane();
+    const observer = new ResizeObserver(() => {
+      revealPane();
+      followLine();
+    });
+    observer.observe(container);
+    observer.observe(row);
+    if (cover) observer.observe(cover);
+    if (transport) observer.observe(transport);
+    // The pane can stay at its CSS minimum as the available screen shrinks.
+    window.addEventListener("resize", revealPane);
+    viewport?.addEventListener("resize", revealPane);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", revealPane);
+      viewport?.removeEventListener("resize", revealPane);
+    };
+  }, [active, browsing, open, started]);
 
   function follow(target: HTMLButtonElement | null) {
+    // Only an explicit return may pull the page back up. On an automatic
+    // paragraph change the reader may be about to tap a choice below the text.
+    const container = pane.current;
+    if (container) {
+      const transport = container.parentElement?.querySelector(".reader-transport");
+      const top = Math.max(window.visualViewport?.offsetTop ?? 0, transport?.getBoundingClientRect().bottom ?? 0);
+      const offset = container.getBoundingClientRect().top - top;
+      if (offset < 0) window.scrollBy({ top: Math.floor(offset), behavior: "instant" });
+    }
     target?.focus({ preventScroll: true });
-    setSelected(null);
     setBrowsing(false);
     setAtEnd(false);
   }
@@ -72,18 +148,14 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen, onRea
       }}>
       {paragraphs.map((paragraph, index) => (
         <button type="button" key={index} ref={index === active ? playing : undefined}
-          aria-current={index === active ? "true" : undefined} aria-pressed={selected === index}
+          aria-current={index === active ? "true" : undefined} title={`从第 ${index + 1} 段开始朗读`}
           onClick={event => {
-            selection.current = event.currentTarget;
-            setSelected(index);
-            setBrowsing(true);
+            onListen(index);
+            follow(event.currentTarget);
           }}>{paragraph}</button>
       ))}
     </section>
     {open && browsing && <div className="flex items-center justify-end gap-3">
-      {selected !== null && <Button type="button" variant="quiet" size="touch" className="mr-auto"
-        aria-label={`从第 ${selected + 1} 段开始朗读`}
-        onClick={() => { onListen(selected); follow(selection.current); }}>从这段听</Button>}
       <Button type="button" variant="quiet" size="touch" onClick={() => follow(playing.current)}>回到正在朗读</Button>
     </div>}
   </>;

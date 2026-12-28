@@ -57,6 +57,76 @@ describe("usePlayGame shared gameplay run", () => {
     } as never);
   });
 
+  it("restores a failed third day with details and retries only the story", async () => {
+    const failure = {
+      code: "RETRY_EXHAUSTED", attempts_used: 2, operation_id: "op-third",
+      summary: "故事生成未能完成", detail: "当天人物没有出现。", retryable: true,
+    };
+    useSessionStore.setState({ playerState: {
+      timeline: { version: 2, day_index: 2, current_date: "2026-08-15" },
+      day_history: [{ day_index: 1, choice: "去店铺" }],
+      resume_view: { phase: "failed", error: "provider secret", failure },
+    } } as never);
+    useGameStore.setState({ syncState: jest.fn().mockResolvedValue(undefined) });
+    const { result } = renderHook(() => usePlayGame());
+    await waitFor(() => expect(result.current.phase).toBe("error"));
+    expect(result.current.dailyGenerationCommand).toMatchObject({
+      status: "failed", mode: "generate_missing", failure, attempt: 2, operationId: "op-third",
+    });
+    expect(mockStreamGameEvent).not.toHaveBeenCalled();
+    act(() => { void result.current.handleDailyStoryAction(); });
+    expect(result.current.dailyGenerationCommand.failure).toBeNull();
+    expect(mockStreamGameEvent).toHaveBeenCalledTimes(1);
+    expect(mockStreamChoice).not.toHaveBeenCalled();
+    act(() => {
+      mockEventCallbacks[0].onComplete?.({
+        event_description: "第三天正文", event_id: "day:2", revision: 1, story_date: "2026-08-15",
+        options: [{ text: "留下" }, { text: "出门" }],
+      });
+    });
+    expect(result.current.phase).toBe("options");
+    expect(result.current.dailyGenerationCommand.status).toBe("succeeded");
+    expect(result.current.regenerationFailure).toBeNull();
+  });
+
+  it("leaves the previous success behind while syncing a saved choice after a retry", async () => {
+    const sync = createDeferred<Response>();
+    const today = { version: 2, day_index: 0, current_date: "2026-08-13" };
+    const tomorrow = { version: 2, day_index: 1, current_date: "2026-08-14" };
+    (global.fetch as jest.Mock).mockReturnValueOnce(sync.promise);
+    useSessionStore.setState({ playerState: { timeline: today } } as never);
+    const { result } = renderHook(() => usePlayGame());
+    act(() => { void result.current.generateEvent(); });
+    act(() => {
+      mockEventCallbacks[0].onStatus?.({ phase: "retry" });
+      mockEventCallbacks[0].onComplete?.({
+        event_description: "第一天正文", event_id: "day:0", revision: 2, story_date: today.current_date,
+        options: [{ text: "去菜场" }, { text: "去店铺" }],
+      });
+    });
+    expect(result.current.dailyGenerationCommand.status).toBe("succeeded");
+    act(() => { void result.current.handleChoice(1); });
+    act(() => { mockChoiceCallbacks[0].onComplete?.({ next_timeline: tomorrow }); });
+    expect(result.current.dailyGenerationCommand.status).toBe("starting");
+    expect(result.current.playerState?.timeline).toEqual(tomorrow);
+    expect(mockEventCallbacks).toHaveLength(1);
+    await act(async () => {
+      // A stale response may still describe the previous day.
+      sync.resolve(jsonResponse({ player_state: { timeline: today } }));
+    });
+    expect(mockEventCallbacks).toHaveLength(2);
+    act(() => {
+      mockEventCallbacks[1].onComplete?.({
+        event_description: "次日正文", event_id: "day:1", revision: 1, story_date: tomorrow.current_date,
+        options: [{ text: "出门" }, { text: "留下" }],
+      });
+    });
+    expect(result.current.phase).toBe("options");
+    expect(result.current.storyText).toBe("次日正文");
+    expect(result.current.playerState?.timeline).toEqual(tomorrow);
+    expect(mockStreamChoice).toHaveBeenCalledTimes(1);
+  });
+
   it("makes a new choice stale every callback owned by the pending event run", async () => {
     const { result, unmount } = renderHook(() => usePlayGame());
     await waitFor(() => expect(result.current.gameId).toBe(9));

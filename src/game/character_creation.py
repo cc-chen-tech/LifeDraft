@@ -5,23 +5,31 @@ import logging
 import random
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
-from config.feature_flags import get_feature
+import openai
+
 from config.prompts import (get_character_setting_prompt,
                             get_initial_attributes_prompt,
                             get_opening_story_prompt,
                             get_relationship_person_prompt,
                             get_relationships_summary_prompt,
                             get_story_origin_prompt)
-from src.ai.budgets import (GenerationCallTracker, GenerationOperation,
-                            NarrativeKind, format_length_requirement,
-                            resolve_narrative_budget)
+from src.ai.budgets import (
+    GenerationCallTracker,
+    NarrativeKind,
+    format_length_guard,
+    format_length_requirement,
+    measure_narrative_length,
+    resolve_scene_budget,
+)
+from src.ai.prose_length import generate_bounded_prose
 from src.ai.generator import EventGenerator
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
+from src.game.opening_profile import opening_person, opening_profile_text
 from src.game.story_origin import validate_story_origin
-from src.game.world_fact_safety import qualify_generated_world_facts
+from src.game.world_fact_safety import concise_generated_world
 
 logger = logging.getLogger(__name__)
 _STORY_ORIGIN_DEADLINE_SECONDS = 45.0
@@ -542,7 +550,7 @@ class CharacterCreator:
                     )
 
                 if setting_type == "world":
-                    result = qualify_generated_world_facts(result, language=self.language)
+                    result = concise_generated_world(result, language=self.language)
 
                 # Validate and calculate birth_year for age setting
                 if setting_type == "age":
@@ -567,6 +575,16 @@ class CharacterCreator:
                 if setting_type == "family":
                     result = _strip_placeholder_surname_from_family_members(result, player_name)
                     result = _preserve_explicit_family_member_names(result, life_vision)
+
+                if setting_type in ("family", "traits"):
+                    for key, value in result.items():
+                        if isinstance(value, str):
+                            result[key] = opening_profile_text(value)
+                    if isinstance(result.get("family_members"), list):
+                        result["family_members"] = [
+                            opening_person(member) if isinstance(member, dict) else member
+                            for member in result["family_members"]
+                        ]
 
                 return result
 
@@ -677,6 +695,7 @@ class CharacterCreator:
                 result = self.ai_generator.generate_completion_json(
                     prompt=prompt,
                     system_prompt=get_system_prompt("relationship_designer", "en"),
+                    language=self.language,
                     temperature=0.9,
                     max_tokens=4096,  # Increased for richer attributes
                 )
@@ -694,7 +713,7 @@ class CharacterCreator:
                 elif "relationship" in result and "relationship_desc" not in result:
                     result["relationship_desc"] = result["relationship"]
 
-                result = _preserve_title_only_relationship_names(result, life_vision)
+                result = opening_person(_preserve_title_only_relationship_names(result, life_vision))
 
                 # Set defaults for missing optional fields
                 result.setdefault("age", 25)
@@ -873,13 +892,22 @@ class CharacterCreator:
             result = self.ai_generator.generate_completion_json(
                 prompt=prompt,
                 system_prompt=get_system_prompt("narrative_writer", "en"),
+                language=self.language,
                 temperature=0.8,
                 max_tokens=4096,
             )
 
             if result:
-                return result.get("relationships_description", "")  # type: ignore[no-any-return]
-            raise ValueError("AI returned no valid JSON for relationships summary")
+                summary = str(result.get("relationships_description") or "")
+                profile = opening_profile_text(summary)
+                if profile and (
+                    profile == summary
+                    or all(person.get("name", "") in profile for person in key_people)
+                ):
+                    return profile
+                # Fall back to the cast without narrating unplayed scenes.
+            else:
+                raise ValueError("AI returned no valid JSON for relationships summary")
         except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
             logger.warning(f"Failed to generate relationships summary: {e}")
             # Fall through to generate fallback summary
@@ -889,16 +917,20 @@ class CharacterCreator:
         # Generate fallback summary from key_people
         if self.language == "zh":
             if key_people:
-                names = [p.get("name", "") for p in key_people if p.get("name")]
-                roles = [p.get("role", "") for p in key_people if p.get("role")]
-                return f"玩家与{len(key_people)}位关键人物建立了密切关系：{', '.join([f'{name}({role})' for name, role in zip(names[:3], roles[:3])])}等。这些关系对玩家的人生发展有重要影响。"
+                cast = "、".join(
+                    f"{p['name']}（{p.get('role') or '关键人物'}）"
+                    for p in key_people if p.get("name")
+                )
+                return f"{len(key_people)}位关键人物：{cast}。"
             else:
                 return "玩家在社会中建立了多种关系，这些关系对玩家的发展有重要影响。"
         else:
             if key_people:
-                names = [p.get("name", "") for p in key_people if p.get("name")]
-                roles = [p.get("role", "") for p in key_people if p.get("role")]
-                return f"The player has established close relationships with {len(key_people)} key people: {', '.join([f'{name}({role})' for name, role in zip(names[:3], roles[:3])])}, etc. These relationships have important impacts on the player's life development."
+                cast = ", ".join(
+                    f"{p['name']} ({p.get('role') or 'key person'})"
+                    for p in key_people if p.get("name")
+                )
+                return f"{len(key_people)} key people: {cast}."
             else:
                 return "The player has established various relationships in society, which have important impacts on development."
 
@@ -924,6 +956,7 @@ class CharacterCreator:
             result = self.ai_generator.generate_completion_json(
                 prompt=prompt,
                 system_prompt=get_system_prompt("attribute_generator", "en"),
+                language=language,
                 temperature=0.7,
                 max_tokens=4096,
             )
@@ -1177,8 +1210,13 @@ class CharacterCreator:
         return fallbacks.get(setting_type, {})  # type: ignore[return-value]
 
     def generate_opening_story(
-        self, character_settings: Dict[str, Any], player_name: str, life_vision: str
-    ) -> str:
+        self,
+        character_settings: Dict[str, Any],
+        player_name: str,
+        life_vision: str,
+        *,
+        stream_callback: Optional[Callable[[str], None]] = None,
+    ) -> Union[str, Iterator[Any]]:
         """
         Generate an opening story based on all character settings.
         Uses streaming to return story text progressively.
@@ -1189,7 +1227,8 @@ class CharacterCreator:
             life_vision: Player's life vision
 
         Returns:
-            Opening story text (will be streamed in UI)
+            With a callback, return the complete story after the provider stops.
+            Without a callback, preserve the raw iterator interface.
         """
         era = character_settings.get("era", {})
         age_info = character_settings.get("age", {})
@@ -1199,19 +1238,10 @@ class CharacterCreator:
         formatted_members = self._format_family_members(
             family.get("family_members", []), self.language
         )
-        narrative_budget = None
-        generation_tracker = None
-        length_requirement = None
-        if get_feature("unified_narrative_budgets"):
-            quality_level = str(getattr(self.ai_generator, "quality_level", None) or "expert")
-            narrative_budget = resolve_narrative_budget(
-                NarrativeKind.OPENING,
-                GenerationOperation.GENERATE,
-                quality_level,
-                self.language,
-            )
-            generation_tracker = GenerationCallTracker(narrative_budget)
-            length_requirement = format_length_requirement(narrative_budget)
+        quality = getattr(self.ai_generator, "quality_level", None) or "expert"
+        budget = resolve_scene_budget(NarrativeKind.OPENING, quality, self.language)
+        tracker = GenerationCallTracker(budget)
+        length_requirement = f"{format_length_requirement(budget)}. {format_length_guard(budget)}"
 
         prompt = get_opening_story_prompt(
             character_settings=character_settings,
@@ -1222,40 +1252,76 @@ class CharacterCreator:
             length_requirement=length_requirement,
         )
 
-        try:
-            # Use generate_stream for raw streaming (returns stream object to UI)
-            response = self.ai_generator.generate_stream(
-                prompt=prompt,
-                system_prompt="You are a skilled storyteller. Create engaging narrative openings based on character backgrounds.",
-                temperature=0.9,
-                max_tokens=(
-                    narrative_budget.max_output_tokens if narrative_budget is not None else 4096
-                ),
-                thinking=False,
-                generation_tracker=generation_tracker,
-                request_timeout=(
-                    generation_tracker.cap_timeout()
-                    if generation_tracker is not None
-                    else None
-                ),
-            )
+        request: Dict[str, Any] = {
+            "system_prompt": (
+                "You are a skilled storyteller. Create engaging narrative openings "
+                "based on character backgrounds."
+            ),
+            "temperature": 0.9,
+            "max_tokens": budget.max_output_tokens,
+            "thinking": False,
+            "generation_tracker": tracker,
+        }
+        preview = ""
+        hold = False
+        started = False
 
-            return response  # type: ignore[return-value, no-any-return]  # Return the stream object
-        except (ValueError, TypeError, KeyError) as e:
-            logger.warning(f"Failed to generate opening story: {e}")
-            # Fall through to fallback
-        except Exception as e:
-            logger.exception(f"Unexpected error generating opening story: {e}")
+        def forward(text: str) -> None:
+            nonlocal preview, hold, started
+            if not text or stream_callback is None:
+                return
+            started = True
+            if hold:
+                return
+            # Preview a short introduction immediately. Keep the rest private
+            # until the whole opening (including recovered prose) fits.
+            fragment = text if preview else text.lstrip()
+            if measure_narrative_length(preview + fragment, self.language) > budget.length.target_min // 4:
+                hold = True
+                return
+            hold = bool(re.search(r"[.!?。！？\n]", fragment))
+            if hold:
+                fragment = fragment.rstrip()
+            preview += fragment
+            if fragment:
+                stream_callback(fragment)
+
+        def generate(user_prompt: str) -> str:
+            nonlocal hold
+            story = self.ai_generator.generate_completion(
+                **request, prompt=user_prompt, language=self.language,
+                stream_callback=forward, request_timeout=tracker.cap_timeout(),
+            )
+            hold = True
+            return story
+
+        try:
+            if stream_callback is None:
+                return self.ai_generator.generate_stream(  # type: ignore[no-any-return]
+                    **request, prompt=prompt, request_timeout=tracker.cap_timeout()
+                )
+            story = generate_bounded_prose(prompt, tracker, generate, opening_preview=lambda: preview)
+            if len(story) > len(preview):
+                stream_callback(story[len(preview):])
+            return story
+        except Exception as exc:
+            # Preserve the local fallback for an initial provider outage. Never
+            # replace a streamed prefix, filtered text or failed recovery with it.
+            if stream_callback is not None and (
+                started or not isinstance(exc, openai.APIError)
+            ):
+                raise
+            logger.warning("Opening story unavailable (%s), using fallback", type(exc).__name__)
 
         # Return a fallback story
         if self.language == "zh":
-            return iter(  # type: ignore[return-value]
+            return iter(
                 [
                     f"在{era.get('year', '某个')}年的{era.get('era_description', '某个时代')}，{player_name}站在人生的十字路口。{age_info.get('age', '年轻')}岁的{gender.get('gender', 'TA')}，心中怀揣着{life_vision}的梦想，即将开启一段全新的人生旅程..."
                 ]
             )
         else:
-            return iter(  # type: ignore[return-value]
+            return iter(
                 [
                     f"In the year {era.get('year', 'of a certain era')}, {player_name} stands at a crossroads. At {age_info.get('age', 'young')} years old, with a dream of {life_vision}, {gender.get('gender', 'they')} are about to embark on a new life journey..."
                 ]

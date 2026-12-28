@@ -251,6 +251,23 @@ def db_engine():
 
 
 @pytest.fixture
+def story_edit_db(db_engine, monkeypatch):
+    """Serve worker threads and the calling test from one isolated in-memory DB."""
+    from src.database.models import SessionLocal
+
+    previous = SessionLocal.kw["bind"]
+    SessionLocal.configure(bind=db_engine)
+    monkeypatch.setenv("ENABLE_DAILY_RECOMMENDED_PREFETCH", "false")
+    monkeypatch.setenv("ENABLE_DAILY_WORLD_PROJECTION_V1", "false")
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    try:
+        yield
+    finally:
+        SessionLocal.configure(bind=previous)
+        db_engine.dispose()
+
+
+@pytest.fixture
 def db_session(db_engine):
     """Create a database session for testing.
 

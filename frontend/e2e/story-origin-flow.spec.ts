@@ -183,6 +183,13 @@ test('four-step origin flow replaces the complete chronology and invalidates old
 
   await expect(page.getByRole('heading', { name: '世界观' })).toBeVisible();
   await expect(page.getByText('旧州城世界')).toBeVisible();
+  await page.getByRole('button', { name: '前往性别' }).click();
+  await expect(page.getByRole('button', { name: '女', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByText('女性')).toBeVisible();
+  await expect(page.getByText('刚刚生成')).toHaveCount(0);
+  await page.getByRole('button', { name: '下一步' }).click();
+  await expect(page.getByText('旧州城世界')).toBeVisible();
+  expect(evidence.worldPreviousSettings).toHaveLength(1);
   await page.getByRole('button', { name: '下一步' }).click();
 
   await expect(page.getByRole('heading', { name: '人物形象' })).toBeVisible();

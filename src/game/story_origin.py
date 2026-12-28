@@ -232,6 +232,51 @@ def normalize_preset_story_origin(settings: Mapping[str, Any]) -> Dict[str, Any]
     return normalized
 
 
+def dated_story_era(settings: Mapping[str, Any]) -> str:
+    """Classify an explicit story date, never dates in biographies or prices."""
+    origin = settings.get("story_origin")
+    era = settings.get("era")
+    source = origin if isinstance(origin, Mapping) else era
+    if isinstance(source, Mapping):
+        label = str(source.get("era_description") or source.get("era_name") or "")
+    else:
+        label = str(source or "")
+    # A time traveller's origin can appear before the destination. Only
+    # infer a year from the label when the label describes one time period.
+    travel = re.search(r"穿越|时空旅行|time travel", label, re.IGNORECASE)
+    if travel:
+        target = re.sub(
+            r"^(?:回到|来到|回|到|至|to\s+)", "", label[travel.end():].lstrip(), flags=re.I
+        ).lstrip()
+        if re.match(r"(?:现代|当代|modern|present day)", target, re.I):
+            return "modern"
+        if re.match(r"(?:古代|[唐宋元明清汉秦周晋隋][代朝]|ancient|medieval)", target, re.I):
+            return "ancient"
+
+    start = origin.get("start_date") if isinstance(origin, Mapping) else settings.get("start_date")
+    try:
+        year = _parse_gregorian_date(start).year
+    except ValueError:
+        raw = str(era.get("year") or "").strip() if isinstance(era, Mapping) else ""
+        if re.fullmatch(r"[0-9]{1,4}", raw):
+            year = int(raw)
+        else:
+            if travel:
+                return ""
+            match = re.match(r"\s*(?:公元\s*)?([0-9]{3,4})\s*(?:年|$)", label)
+            if not match:
+                return ""
+            year = int(match.group(1))
+
+    # Match the historical and contemporary cutoffs used by scene generation.
+    # The transitional period still needs the explicit world description.
+    if year >= 1950:
+        return "modern"
+    if 0 < year < 1800:
+        return "ancient"
+    return ""
+
+
 def canonical_story_settings(settings: Mapping[str, Any]) -> Dict[str, Any]:
     """Use story_origin as the sole chronology source when it is present."""
     current = settings.get("story_origin")

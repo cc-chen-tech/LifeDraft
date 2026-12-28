@@ -3,13 +3,11 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sqlalchemy.exc import IntegrityError
 
 from src.ai.image_client import ContentInspectionError, ImageGenerationError
 from src.game.round.illustration_service import RoundIllustrationService
 
 pytestmark = [pytest.mark.unit]
-
 
 
 class TestRoundIllustrationServiceInit:
@@ -32,44 +30,48 @@ class TestRoundIllustrationServiceInit:
         assert service.db == mock_db
 
 
+@pytest.fixture
+def local_scene_dependencies(monkeypatch, tmp_path):
+    from config.settings import settings
+    from src.ai.image_client import ImageClient
+    from src.services.image_storage import ImageStorageService
+
+    monkeypatch.setenv("MINIMAX_E2E_LOCAL_IMAGE", "true")
+    monkeypatch.setattr(settings, "SCENE_ANALYZER_API_KEY", None)
+    monkeypatch.setattr(settings, "OPENAI_API_KEY", None)
+    client = ImageClient(api_key="local-only", base_url="http://127.0.0.1:1")
+    storage = ImageStorageService(storage_type="local", local_path=tmp_path)
+    return client, storage
+
+
 class TestRoundIllustrationIntegrity:
     """Round illustration persistence should be idempotent under duplicate triggers."""
 
-    def test_unique_scene_conflict_rolls_back_and_returns_existing_without_error(self):
-        mock_client = MagicMock()
-        mock_client.analyze_story_for_illustration.return_value = ("茶楼雅室", "林见微坐在窗边。")
-        mock_storage = MagicMock()
-        mock_storage.save_image.return_value = ("2/round_scene/week_2_round_0_event.jpg", "local")
-        mock_db = MagicMock()
-        mock_db.commit.side_effect = IntegrityError(
-            "(sqlite3.IntegrityError) UNIQUE constraint failed: "
-            "scene_images.game_id, scene_images.week, scene_images.round_number, scene_images.stage",
-            "",
-            "",
-        )
-        existing_scene = MagicMock(scene_id=9)
-        mock_db.query.return_value.filter.return_value.first.return_value = existing_scene
+    def test_unique_scene_conflict_keeps_existing_scene_and_file(
+        self, db_session, tmp_path, local_scene_dependencies
+    ):
+        from src.database.models import Game, SceneImage
 
-        service = RoundIllustrationService(
-            image_client=mock_client,
-            image_storage=mock_storage,
-            db_session=mock_db,
-        )
-        service._generate_scene_image = MagicMock(return_value=(b"image-bytes", "final prompt"))
-
-        service._generate_round_illustration_sync(
-            game_id=2,
-            round_number=0,
-            story_text="林见微在归云客栈后院准备出发。",
-            character_settings={"identity": {"name": "林见微"}},
-            player_name="林见微",
-            existing_images=[],
-            stage="event",
-            week=1,
-        )
-
-        mock_db.rollback.assert_called_once()
-        mock_db.query.assert_called()
+        client, storage = local_scene_dependencies
+        db_session.add(Game(game_id=2, initial_state={}))
+        db_session.commit()
+        service = RoundIllustrationService(client, storage, db_session)
+        for _ in range(2):
+            service._generate_round_illustration_sync(
+                game_id=2,
+                round_number=0,
+                story_text="林见微在归云客栈后院准备出发。",
+                character_settings={"identity": {"name": "林见微"}},
+                player_name="林见微",
+                existing_images=[],
+                stage="event",
+                week=1,
+            )
+            scene = db_session.query(SceneImage).one()
+            if _ == 0:
+                original_path = scene.storage_path
+        assert scene.storage_path == original_path
+        assert [p for p in tmp_path.rglob("*") if p.is_file()] == [storage.get_full_path(original_path)]
 
 
 class TestGetPlayerImage:
@@ -480,59 +482,35 @@ class TestGenerateRoundIllustrationAsync:
 class TestSyncGeneration:
     """Test _generate_round_illustration_sync method."""
 
-    def test_sync_generation_skips_missing_entity_image_backfill_by_default(self, monkeypatch):
+    def test_sync_generation_skips_missing_entity_image_backfill_by_default(
+        self, db_session, tmp_path, local_scene_dependencies, monkeypatch
+    ):
         """场景插画默认不应因缺少实体参考图而额外生成人物/物品图。"""
-        from src.game.round import illustration_service
+        from config.settings import settings
+        from src.database.models import Game, Image, SceneImage
 
-        monkeypatch.setattr(
-            illustration_service.settings,
-            "AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES",
-            False,
-        )
-
-        mock_client = MagicMock()
-        mock_client.analyze_story_for_illustration.return_value = (
-            "会议室讨论",
-            "陈晓雨在会议室里看向白板。",
-        )
-        mock_storage = MagicMock()
-        mock_storage.save_image.return_value = ("1/round_scene/week_1_round_0_event.jpg", "local")
-        mock_db = MagicMock()
-
-        service = RoundIllustrationService(
-            image_client=mock_client,
-            image_storage=mock_storage,
-            db_session=mock_db,
-        )
-        service._extract_involved_entities = MagicMock(
-            return_value=[
-                {
-                    "name": "陈晓雨",
-                    "type": "character",
-                    "description": "产品团队导师",
-                }
-            ]
-        )
-        service._find_entity_image = MagicMock(return_value=None)
-        service._generate_entity_image = MagicMock()
-        service._generate_scene_image = MagicMock(return_value=(b"image-bytes", "final prompt"))
-
+        monkeypatch.setattr(settings, "AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES", False)
+        db_session.add(Game(game_id=1, initial_state={}))
+        db_session.commit()
+        client, storage = local_scene_dependencies
+        service = RoundIllustrationService(client, storage, db_session)
         service._generate_round_illustration_sync(
             game_id=1,
             round_number=0,
             story_text="陈晓雨把 AI 项目的排期写在会议室白板上。",
-            character_settings={"era": {"era": "2020年代中国互联网"}},
+            character_settings={
+                "era": {"era": "2020年代中国互联网"},
+                "relationships": {"key_people": [{"name": "陈晓雨", "relationship": "导师"}]},
+            },
             player_name="林舟",
             existing_images=[],
             stage="event",
             week=0,
         )
-
-        service._generate_entity_image.assert_not_called()
-        service._generate_scene_image.assert_called_once()
-        mock_storage.save_image.assert_called_once()
-        mock_db.add.assert_called_once()
-        mock_db.commit.assert_called_once()
+        scene = db_session.query(SceneImage).one()
+        assert db_session.query(Image).count() == 0
+        files = [p for p in tmp_path.rglob("*") if p.is_file()]
+        assert files == [storage.get_full_path(scene.storage_path)]
 
     def test_sync_generation_discards_stale_daily_revision_before_storage(self):
         mock_client = MagicMock()

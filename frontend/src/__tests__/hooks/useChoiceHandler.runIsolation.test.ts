@@ -66,12 +66,135 @@ describe("useChoiceHandler run isolation", () => {
     generatingRef.current = false;
     runTokenRef.current = 0;
     useGameStore.setState({
+      playerState: null,
       storyText: "A base",
       currentEvent: { story: "A", options: [{ text: "A choice" }] },
       roundInfo: { current_round: 1 },
       generateRoundSceneImage: jest.fn().mockResolvedValue(undefined),
       syncPlayerState: jest.fn().mockResolvedValue(undefined),
     } as never);
+  });
+
+  describe("daily settlement", () => {
+    const version = { event_id: "day:0", revision: 3, story_date: "2026-08-13" };
+    const choice = "去菜场找顾师傅";
+    const day = { ...version, day_index: 0, choice_option_index: 1, choice, transition_text: "日历翻到明天。" };
+    const next = { version: 2, day_index: 1, current_date: "2026-08-14" };
+    const settlement = jest.fn();
+    const generate = jest.fn();
+    const callbacks: StreamCallbacks[] = [];
+
+    beforeEach(() => {
+      callbacks.length = 0;
+      mockStreamChoice.mockImplementation(pendingStream(callbacks));
+      window.addEventListener("story2:daily-settlement", settlement);
+      window.addEventListener("story2:generate-next-day", generate);
+      useGameStore.setState({
+        currentEvent: { ...version, story: "开场", options: [{ text: "看房" }, { text: choice }] },
+        playerState: { timeline: { version: 2, day_index: 0, current_date: version.story_date } },
+      } as never);
+    });
+
+    afterEach(() => {
+      window.removeEventListener("story2:daily-settlement", settlement);
+      window.removeEventListener("story2:generate-next-day", generate);
+    });
+
+    async function disconnect(playerState: Record<string, unknown>, event: unknown = null, message = "network error") {
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: true, json: async () => ({ player_state: playerState, current_event: event }),
+      });
+      const { result } = renderHook(() => useChoiceHandler(params));
+      act(() => { void result.current.handleChoice(1); });
+      await act(async () => { callbacks[0].onError?.(new Error(message)); });
+      return result;
+    }
+
+    it("shows the captured option on normal settlement and ignores a late sync after a game switch", async () => {
+      let release!: (response: unknown) => void;
+      (global.fetch as jest.Mock).mockReturnValue(new Promise(resolve => { release = resolve; }));
+      const { result, unmount } = renderHook(() => useChoiceHandler(params));
+      act(() => { void result.current.handleChoice(1); });
+      act(() => { callbacks[0].onComplete?.({ next_timeline: next }); });
+      expect(settlement.mock.calls[0][0].detail.choiceText).toBe(choice);
+      unmount();
+      await act(async () => { release({ ok: true, json: async () => ({}) }); });
+      expect(generate).not.toHaveBeenCalled();
+    });
+
+    it("uses one GET after a lost acknowledgement and never replays the choice", async () => {
+      const result = await disconnect({ timeline: next, day_history: [day], resume_view: null });
+      expect(settlement).toHaveBeenCalledTimes(1);
+      expect(settlement.mock.calls[0][0].detail).toMatchObject({ choiceText: choice, nextTimeline: next });
+      expect(generate).toHaveBeenCalledTimes(1);
+      expect(setters.setPhase).toHaveBeenLastCalledWith("loading");
+      expect(useGameStore.getState().playerState?.timeline).toEqual(next);
+      await act(async () => { await result.current.recoverChoiceGeneration(); });
+      expect(mockStreamChoice).toHaveBeenCalledTimes(1);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(generate).toHaveBeenCalledTimes(1);
+      expect(useGameStore.getState().syncPlayerState).not.toHaveBeenCalled();
+    });
+
+    it("uses the saved next event directly even after session expiration", async () => {
+      const nextEvent = {
+        event_id: "day:1", revision: 2, story_date: next.current_date,
+        event_description: "次日正文", options: [{ text: "回家" }, { text: "留下" }],
+      };
+      await disconnect({ timeline: next, day_history: [day] }, nextEvent, "HTTP error! status: 404");
+      expect(generate).not.toHaveBeenCalled();
+      expect(mockStreamChoice).toHaveBeenCalledTimes(1);
+      expect(setters.setCurrentEvent).toHaveBeenCalledWith(expect.objectContaining({
+        event_id: "day:1", revision: 2, story_date: next.current_date, story: "次日正文",
+      }));
+      expect(setters.setPhase).toHaveBeenLastCalledWith("options");
+    });
+
+    it("respects the final daily choice without requesting day 673", async () => {
+      const last = { ...version, event_id: "day:671", story_date: "2027-11-03" };
+      useGameStore.setState({
+        currentEvent: { ...last, story: "最后一天", options: [{ text: "看房" }, { text: choice }] },
+        playerState: { timeline: { version: 2, day_index: 671, current_date: last.story_date } },
+      } as never);
+      await disconnect({
+        timeline: { version: 2, day_index: 672, current_date: "2027-11-04", game_over: true },
+        day_history: [{ ...day, ...last, day_index: 671 }],
+      });
+      expect(setters.setGameOver).toHaveBeenCalledWith(true);
+      expect(setters.setPhase).toHaveBeenLastCalledWith("ending");
+      expect(generate).not.toHaveBeenCalled();
+    });
+
+    it("keeps reading while the save is pending and advances only on a matching day", async () => {
+      jest.useFakeTimers();
+      try {
+        (global.fetch as jest.Mock).mockResolvedValueOnce({
+          ok: true, json: async () => ({ player_state: { timeline: { version: 2, day_index: 0 }, day_history: [] } }),
+        });
+        await disconnect({ timeline: next, day_history: [day] }, null, "Load failed");
+        expect(settlement).not.toHaveBeenCalled();
+        await act(async () => { await jest.advanceTimersByTimeAsync(5000); });
+        expect(generate).toHaveBeenCalledTimes(1);
+        expect(mockStreamChoice).toHaveBeenCalledTimes(1);
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it.each([
+      { revision: 1 }, { event_id: "different" }, { choice_option_index: 0 },
+      { choice: "另一个决定" }, { story_date: "2026-08-12" },
+    ])("does not accept another settlement %j or fall back to stale round history", async (mismatch) => {
+      await disconnect({
+        timeline: next, day_history: [{ ...day, ...mismatch }],
+        round_history: [{ choice, story_continuation: "上一周" }],
+      });
+      expect(setters.setPhase).toHaveBeenLastCalledWith("error");
+      expect(settlement).not.toHaveBeenCalled();
+      expect(generate).not.toHaveBeenCalled();
+      expect(mockStreamChoice).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("silences every callback from choice A after custom choice B replaces it while B remains live", async () => {

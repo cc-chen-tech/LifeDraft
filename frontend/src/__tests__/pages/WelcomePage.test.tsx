@@ -597,45 +597,61 @@ describe('WelcomePage', () => {
       });
     });
 
-    it('shows continue button when there is an active game', () => {
-      useGameStore.setState({
-        gameId: 1,
-        sessionId: 'session-1',
-        playerState: {
-          player_name: 'Test Player',
-          energy: 100,
-          mood: 80,
-        },
-        progress: { week: 5 },
-        roundInfo: { current_round: 1, rounds_per_week: 3 },
-      });
+    const savedStory = { game_id: 7, player_name: '陈澄', has_progress: true };
 
-      render(<WelcomePage />);
-      expect(screen.getByRole('button', { name: /继续游戏/i })).toBeInTheDocument();
-    });
-
-    it('does not show continue button when there is no active game', () => {
-      render(<WelcomePage />);
-      expect(screen.queryByRole('button', { name: /继续游戏/i })).not.toBeInTheDocument();
-    });
-
-    it('navigates to /play when clicking continue game', async () => {
-      useGameStore.setState({
-        gameId: 1,
-        sessionId: 'session-1',
-        playerState: {
-          player_name: 'Test Player',
-          energy: 100,
-          mood: 80,
-        },
-        progress: { week: 5 },
-        roundInfo: { current_round: 1, rounds_per_week: 3 },
-      });
-
+    it('continues the most recently updated playable story on a fresh device', async () => {
+      userSpy.spies.fetchMe.mockResolvedValue(undefined);
+      gameSpy.spies.fetchSavedGames.mockResolvedValue([
+        { game_id: 8, player_name: '未开局', has_progress: false },
+        savedStory,
+        { game_id: 2, player_name: '旧故事', has_progress: true },
+      ]);
       const user = userEvent.setup();
       render(<WelcomePage />);
 
-      await user.click(screen.getByRole('button', { name: /继续游戏/i }));
+      const resume = await screen.findByRole('button', { name: /继续游戏.*陈澄/ });
+      expect(resume).toHaveAttribute('data-variant', 'default');
+      expect(gameSpy.spies.loadGameState).not.toHaveBeenCalled();
+      await user.click(resume);
+      expect(gameSpy.spies.loadGameState).toHaveBeenCalledWith(7);
+      expect(gameSpy.spies.setGameSession).toHaveBeenCalledWith(7, 'session_7');
+      expect(mockPush).toHaveBeenCalledWith('/play');
+    });
+
+    it('does not offer a cached ID or draft on a different account', async () => {
+      useGameStore.setState({ gameId: 7, savedGames: [savedStory] });
+      userSpy.spies.fetchMe.mockResolvedValue(undefined);
+      gameSpy.spies.fetchSavedGames.mockResolvedValue([
+        { game_id: 8, player_name: '未开局', has_progress: false },
+      ]);
+      render(<WelcomePage />);
+      expect(screen.queryByRole('button', { name: /继续游戏/ })).not.toBeInTheDocument();
+      await waitFor(() => expect(gameSpy.spies.fetchSavedGames).toHaveBeenCalled());
+      expect(screen.queryByRole('button', { name: /继续游戏/ })).not.toBeInTheDocument();
+    });
+
+    it('navigates directly for the current verified live session', async () => {
+      useGameStore.setState({ gameId: 7, sessionId: 'session_7', playerState: { player_name: '陈澄' } });
+      userSpy.spies.fetchMe.mockResolvedValue(undefined);
+      gameSpy.spies.fetchSavedGames.mockResolvedValue([savedStory]);
+      const user = userEvent.setup();
+      render(<WelcomePage />);
+      await user.click(await screen.findByRole('button', { name: /继续游戏/ }));
+      expect(gameSpy.spies.loadGameState).not.toHaveBeenCalled();
+      expect(mockPush).toHaveBeenCalledWith('/play');
+    });
+
+    it('stays on the home page with an actionable notice when the save fails to open', async () => {
+      userSpy.spies.fetchMe.mockResolvedValue(undefined);
+      gameSpy.spies.fetchSavedGames.mockResolvedValue([savedStory]);
+      gameSpy.spies.loadGameState.mockRejectedValueOnce(new Error('network error'));
+      const user = userEvent.setup();
+      render(<WelcomePage />);
+      await user.click(await screen.findByRole('button', { name: /继续游戏/ }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('加载存档');
+      expect(gameSpy.spies.setGameSession).not.toHaveBeenCalled();
+      expect(mockPush).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: /继续游戏/ }));
       expect(mockPush).toHaveBeenCalledWith('/play');
     });
   });

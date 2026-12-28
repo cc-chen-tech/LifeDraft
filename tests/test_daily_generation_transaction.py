@@ -380,3 +380,45 @@ def test_daily_generation_selects_projection_foreshadowing_not_legacy_seed(
         )
     finally:
         reset_features()
+
+
+@pytest.mark.parametrize(
+    "relations",
+    [
+        [{"name": "沙悟净", "role": "同行者", "history": ["流沙河"]}],
+        {"key_people": None, "notes": "旧存档"},
+        None,
+    ],
+)
+def test_legacy_cast_survives_reload_and_next_day(relations, monkeypatch):
+    from copy import deepcopy
+
+    payload = _daily_state().to_dict()
+    payload["character_settings"]["relationships"] = relations
+    payload["relationships"] = {"沙悟净": 83}
+    original = deepcopy(payload)
+    state = PlayerState.from_dict(payload)
+    state.initialize_characters_from_settings()
+    if isinstance(relations, list):
+        assert state.get_character("沙悟净").affinity == 83
+    ai = Mock()
+    ai.generate_round_event.return_value = GameEvent(
+        event_description="玄奘在山门前叫住孙悟空。",
+        options=[EventOption(text="同行", effects={}), EventOption(text="告辞", effects={})],
+    )
+    monkeypatch.setattr("src.game.round.character_introduction.random.random", lambda: 1.0)
+    _round_generator(state, ai).generate_round_event()
+    restored = PlayerState.from_dict(state.to_dict())
+    settings = restored.character_settings["relationships"]
+    expected = relations if isinstance(relations, list) else []
+    assert settings["key_people"] == [*expected, _pending_character()["character_data"]]
+    if isinstance(relations, dict):
+        assert settings["notes"] == "旧存档"
+    assert restored.relationships == {"沙悟净": 83, "玄奘": 60}
+    assert payload == original
+
+
+def test_daily_cast_snapshot_supports_unmigrated_settings():
+    state = _daily_state()
+    state.character_settings["relationships"] = [{"name": "沙悟净"}, {"name": " 玄奘 "}]
+    assert RoundEventGenerator._relationship_people_names(state) == {"沙悟净", "玄奘"}

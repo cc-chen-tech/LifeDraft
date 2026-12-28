@@ -6,6 +6,7 @@ jest.mock('@/lib/remote-log', () => ({ reportDiagnostic: jest.fn() }));
  * ★ 关键测试场景：跨周次同轮次图片不混淆
  */
 
+import { useSessionStore } from '@/stores/useSessionStore';
 import { useImageStore } from '@/stores/useImageStore';
 import { useSceneImageStore } from '@/stores/useSceneImageStore';
 import { jsonResponse, errorResponse } from '@/__tests__/helpers/fetch';
@@ -578,6 +579,169 @@ describe('useSceneImageStore', () => {
     await earlier;
     expect(useSceneImageStore.getState().reviewFailures['9-2-0-event']).toEqual({
       referenceId: 22, message: '新参考图审核失败',
+    });
+  });
+
+  describe('history image mutations', () => {
+    const original = {
+      scene_id: 11, week: 1, round_number: 0, stage: 'event', day_index: 7,
+      story_date: '2026-08-20', image_url: '/before', scene_description: '旧街',
+      referenced_images: [], created_at: '2026-08-20T00:00:00Z',
+    };
+    const next = { ...original, scene_id: 12, week: 2, image_url: '/next' };
+    const args = {
+      gameId: 9, week: 1, round: 0, storyText: '旧街', characterSettings: {},
+      playerName: '江蓝', sceneId: 11, userPrompt: '更亮一点', enableSceneImage: true,
+    };
+    const defer = () => {
+      let finish!: (response: Response) => void;
+      (global.fetch as jest.Mock).mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+      return finish;
+    };
+
+    it('updates only the saved image when a redraw completes on another week', async () => {
+      const store = useSceneImageStore.getState();
+      store.setHistorySceneImage(original);
+      const finish = defer();
+      const request = store.regenerateHistorySceneImage(args);
+      store.setHistorySceneImage(next);
+      expect(useSceneImageStore.getState().isRegeneratingHistoryImage).toBe(false);
+      const saved = { ...original, image_url: '/saved', created_at: '2026-08-21T00:00:00Z' };
+      finish(jsonResponse(saved));
+      await request;
+      expect(useSceneImageStore.getState().historySceneImage).toEqual(next);
+      expect(useSceneImageStore.getState().roundSceneImages).toEqual([saved, next]);
+    });
+
+    it.each(['before', 'after'])('keeps the replacement if the reopened chapter loads %s the redraw finishes', async order => {
+      const store = useSceneImageStore.getState();
+      store.setHistorySceneImage(original);
+      const finish = defer();
+      const request = store.regenerateHistorySceneImage(args);
+      store.setHistorySceneImage(next);
+      const completeRead = defer();
+      const reopen = store.fetchHistorySceneImage(9, 1, 0);
+      if (order === 'before') {
+        completeRead(jsonResponse(original));
+        await reopen;
+      }
+      const saved = { ...original, image_url: '/saved', created_at: '2026-08-21T00:00:00Z' };
+      finish(jsonResponse(saved));
+      await request;
+      if (order === 'after') {
+        completeRead(jsonResponse(original));
+        await reopen;
+      }
+      expect(useSceneImageStore.getState().historySceneImage).toEqual(saved);
+      expect(useSceneImageStore.getState().roundSceneImages).toEqual([saved, next]);
+    });
+
+    it('never replaces a newer edit or a different save with the same image coordinates', async () => {
+      const store = useSceneImageStore.getState();
+      const newer = { ...original, image_url: '/newer', created_at: '2026-08-23T00:00:00Z' };
+      for (const switchSave of [false, true]) {
+        store.clearImageCache();
+        store.setHistorySceneImage(original);
+        const finish = defer();
+        const request = store.regenerateHistorySceneImage(args);
+        if (switchSave) store.clearImageCache();
+        const expected = switchSave ? original : newer;
+        store.setHistorySceneImage(expected);
+        finish(jsonResponse({ ...original, image_url: '/late', created_at: '2026-08-21T00:00:00Z' }));
+        await request;
+        expect(useSceneImageStore.getState().historySceneImage).toEqual(expected);
+        expect(useSceneImageStore.getState().roundSceneImages).toEqual([expected]);
+      }
+    });
+
+    it('does not clear the new request or post a rejection after leaving and reopening a chapter', async () => {
+      const store = useSceneImageStore.getState();
+      const old = defer();
+      const request = store.generateHistorySceneImage(args);
+      store.setHistorySceneImage(null);
+      const fresh = defer();
+      const reopened = store.generateHistorySceneImage(args);
+      old(jsonResponse({ detail: { code: 'image_content_rejected', message: '旧请求' } }, 422));
+      await request;
+      expect(useSceneImageStore.getState()).toMatchObject({
+        isGeneratingHistoryImage: true, reviewFailures: {}, historySceneError: null,
+      });
+      fresh(jsonResponse({ ...original, stage: 'result' }));
+      await reopened;
+      expect(useSceneImageStore.getState().historySceneImage?.image_url).toBe('/before');
+    });
+
+    it.each(['fetch', 'generate', 'regenerate'])('discards pending %s on game change', async kind => {
+      useSessionStore.getState().setGameId(9);
+      try {
+        const store = useSceneImageStore.getState();
+        if (kind === 'regenerate') store.setHistorySceneImage(original);
+        const finish = defer();
+        const request = kind === 'regenerate' ? store.regenerateHistorySceneImage(args)
+          : kind === 'generate' ? store.generateHistorySceneImage(args)
+          : store.fetchHistorySceneImage(9, 1, 0);
+        useSessionStore.getState().setGameId(10);
+        useSessionStore.getState().setGameId(9);
+        finish(jsonResponse({ ...original, stage: kind === 'generate' ? 'result' : 'event' }));
+        await request;
+        expect(useSceneImageStore.getState()).toMatchObject({
+          roundSceneImages: [], historySceneImage: null, isLoadingHistoryImage: false,
+          isGeneratingHistoryImage: false, isRegeneratingHistoryImage: false,
+        });
+      } finally {
+        useSessionStore.getState().resetSession();
+      }
+    });
+
+    it('reports only the active redraw error and updates shared copies on successful retry', async () => {
+      const store = useSceneImageStore.getState();
+      store.setHistorySceneImage(original);
+      store.setCurrentRoundSceneImage(original);
+      store.setEventSceneImage(original);
+      store.setResultSceneImage(next);
+      (global.fetch as jest.Mock).mockResolvedValueOnce(errorResponse(503, '请稍后再试'));
+      await store.regenerateHistorySceneImage(args);
+      expect(useSceneImageStore.getState()).toMatchObject({
+        historySceneError: { kind: 'regenerate', gameId: 9, week: 1, round: 0, message: '请稍后再试' },
+        historySceneImage: original, isRegeneratingHistoryImage: false,
+      });
+      const finish = defer();
+      const retry = store.regenerateHistorySceneImage(args);
+      await store.regenerateHistorySceneImage(args);
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(useSceneImageStore.getState().historySceneError).toBeNull();
+      const updated = { ...original, image_url: '/after' };
+      finish(jsonResponse({ ...updated, story_date: undefined, day_index: undefined, stage: undefined }));
+      await retry;
+      expect(useSceneImageStore.getState()).toMatchObject({
+        historySceneImage: updated, currentRoundSceneImage: updated,
+        eventSceneImage: updated, resultSceneImage: next, roundSceneImages: [updated],
+      });
+    });
+
+    it('keeps a successful history redraw when an older gallery snapshot arrives', async () => {
+      const store = useSceneImageStore.getState();
+      store.setHistorySceneImage(original);
+      const finishGallery = defer();
+      const gallery = store.fetchAllRoundSceneImages(9, 0, 1);
+      const updated = { ...original, image_url: '/after', created_at: '2026-08-21T00:00:00Z' };
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse(updated));
+      await store.regenerateHistorySceneImage(args);
+      finishGallery(jsonResponse({ scenes: [original, next] }));
+      await gallery;
+      expect(useSceneImageStore.getState().roundSceneImages).toEqual([updated, next]);
+    });
+
+    it('rejects a mismatched game response and clears generation errors when leaving history', async () => {
+      const store = useSceneImageStore.getState();
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({ ...original, game_id: 10, stage: 'result' }));
+      await store.generateHistorySceneImage(args);
+      expect(useSceneImageStore.getState()).toMatchObject({
+        historySceneImage: null, roundSceneImages: [], isGeneratingHistoryImage: false,
+        historySceneError: { kind: 'generate', gameId: 9, week: 1, round: 0 },
+      });
+      store.setHistorySceneImage(null);
+      expect(useSceneImageStore.getState().historySceneError).toBeNull();
     });
   });
 

@@ -82,7 +82,7 @@ test.describe('Security E2E', () => {
     expect(body).not.toMatch(/File ".*\.py"/); // Python 文件路径
   });
 
-  test('logout actually invalidates session', async ({ page, context }) => {
+  test('logout actually invalidates session', async ({ page, context, browserName }) => {
     // 登录
     await ensureAuthenticated(page, context);
 
@@ -90,11 +90,31 @@ test.describe('Security E2E', () => {
     const meResponse1 = await context.request.get(`${API_URL}/api/auth/me`);
     expect(meResponse1.status()).toBe(200);
 
-    const logoutResponse = await context.request.post(`${API_URL}/api/auth/logout`);
-    expect([200, 204]).toContain(logoutResponse.status());
+    if (browserName === 'webkit') {
+      // WebKit's context.request can retain the cookie even after Max-Age=0.
+      // Let the browser apply the same-origin logout response itself.
+      const [logoutResponse] = await Promise.all([
+        page.waitForResponse(response =>
+          response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/auth/logout',
+        ),
+        page.getByRole('button', { name: '登出', exact: true }).click(),
+      ]);
+      expect([200, 204]).toContain(logoutResponse.status());
+      await logoutResponse.finished();
+    } else {
+      const logoutResponse = await context.request.post(`${API_URL}/api/auth/logout`);
+      expect([200, 204]).toContain(logoutResponse.status());
+    }
 
     const meResponseAfterLogout = await context.request.get(`${API_URL}/api/auth/me`);
     expect([401, 403]).toContain(meResponseAfterLogout.status());
+
+    const sessionCheck = page.waitForResponse(response =>
+      response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/auth/me',
+    );
+    await page.reload();
+    expect([401, 403]).toContain((await sessionCheck).status());
+    await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
   });
 
   test('XSS in story content is escaped', async ({ page, context }) => {

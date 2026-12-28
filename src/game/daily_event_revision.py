@@ -8,10 +8,12 @@ from threading import RLock
 from typing import Any, Optional
 
 from src.ai.models import GameEvent
+from src.game.story_edit import StoryEdit, StoryEditConflict, require_source_event
+from src.game.story_scene_version import mark_scene_replacement
 
 
 def _require_current(loop: Any) -> GameEvent:
-    current = getattr(loop, "current_event", None)
+    current: Optional[GameEvent] = getattr(loop, "current_event", None)
     if current is None:
         raise ValueError("No current daily event")
     return current
@@ -35,28 +37,49 @@ def _restore_state(loop: Any, original_state: Any, original: GameEvent) -> None:
     loop.current_event = original.model_copy(deep=True)
 
 
+def _invalidate_replaced_prefetch(loop: Any, original: GameEvent) -> None:
+    # Fence only the version we actually replaced. Failed replacements leave
+    # both the reader's event and its speculative job available for retry.
+    game_id = getattr(loop, "game_id", None)
+    if game_id is not None:
+        from src.services.daily_recommended_prefetch import (
+            invalidate_daily_recommended_prefetch_for_event,
+        )
+
+        invalidate_daily_recommended_prefetch_for_event(
+            game_id=game_id, event_id=original.event_id, revision=original.revision,
+        )
+
+
 def _commit_candidate(
     loop: Any,
     original: GameEvent,
     candidate: GameEvent,
+    edit: StoryEdit,
     persist_callback: Any = None,
 ) -> GameEvent:
     if not candidate.event_description or len(candidate.options) < 2:
         raise ValueError("invalid_daily_event_candidate")
-    current = _require_current(loop)
-    if current.event_id != original.event_id or current.revision != original.revision:
-        raise ValueError("stale_daily_event_replacement")
-    timeline = loop.player_state.timeline
-    if original.story_date and timeline.get("current_date") != original.story_date:
-        raise ValueError("stale_daily_event_replacement")
+    require_source_event(original, loop.player_state.current_event_data)
+    if loop.current_event != original or (
+        original.story_date and loop.player_state.timeline.get("current_date") != original.story_date
+    ):
+        raise StoryEditConflict("stale_story_edit")
     committed = candidate.model_copy(deep=True)
     committed.event_id = original.event_id
     committed.revision = original.revision + 1
     committed.story_date = original.story_date
-    loop.current_event = committed
-    loop.player_state.current_event_data = committed.model_dump()
-    if persist_callback is not None and not persist_callback(loop.player_state):
+    staged = loop.player_state.model_copy(deep=True)
+    staged.current_event_data = committed.model_dump()
+    mark_scene_replacement(staged)
+    staged.last_story_rewrite = edit.receipt(original, committed.event_description)
+    staged.resume_view = None
+    if persist_callback is not None and not persist_callback(staged):
         raise RuntimeError("daily_event_persistence_failed")
+    for field_name in type(staged).model_fields:
+        setattr(loop.player_state, field_name, getattr(staged, field_name))
+    loop.current_event = committed
+    _invalidate_replaced_prefetch(loop, original)
     return committed
 
 
@@ -71,10 +94,13 @@ def regenerate_daily_event_atomically(
     with _mutation_lock(loop):
         original = _require_current(loop).model_copy(deep=True)
         original_state = loop.player_state.model_copy(deep=True)
+        require_source_event(original, original_state.current_event_data)
+        if original.story_date and original_state.timeline.get("current_date") != original.story_date:
+            raise StoryEditConflict("stale_daily_event_replacement")
         replacement_operation_id = operation_id or uuid.uuid4().hex
         loop._active_daily_replacement_operation_id = replacement_operation_id
         try:
-            candidate = loop.generate_round_event(
+            candidate: Optional[GameEvent] = loop.generate_round_event(
                 force_regenerate=True,
                 operation_id=replacement_operation_id,
                 **generation_kwargs,
@@ -103,9 +129,11 @@ def regenerate_daily_event_atomically(
             committed.story_date = original.story_date
             loop.current_event = committed
             loop.player_state.current_event_data = committed.model_dump()
+            mark_scene_replacement(loop.player_state)
             loop.player_state.resume_view = None
             if persist_callback is not None and not persist_callback(loop.player_state):
                 raise RuntimeError("daily_event_persistence_failed")
+            _invalidate_replaced_prefetch(loop, original)
             return committed
         except Exception:
             _restore_state(loop, original_state, original)
@@ -122,45 +150,47 @@ def rewrite_daily_event_atomically(
     loop: Any,
     *,
     full_story: str,
-    segment_to_replace: str,
+    segment_to_replace: Optional[str],
     user_instruction: str,
     language: str,
+    event_id: Optional[str] = None,
+    revision: Optional[int] = None,
+    request_id: Optional[str] = None,
     persist_callback: Any = None,
 ) -> GameEvent:
     """Rewrite prose, regenerate matching options, then commit both together."""
     with _mutation_lock(loop):
-        original = _require_current(loop).model_copy(deep=True)
-        original_state = loop.player_state.model_copy(deep=True)
-        try:
-            rewritten = loop.ai_generator.rewrite_story_segment(
-                full_story=full_story,
-                segment_to_replace=segment_to_replace,
-                user_instruction=user_instruction,
-                character_settings=loop.player_state.character_settings,
-                story_context=_daily_story_context(loop.player_state),
-                language=language,
-            )
-            options_event = loop.ai_generator.generate_options_only(
-                story_description=rewritten,
-                player_state=loop.player_state.to_dict(),
-                character_settings=loop.player_state.character_settings,
-                language=language,
-            )
-            candidate = GameEvent(
-                event_description=rewritten,
-                options=[
-                    option.model_copy(deep=True) for option in options_event.options
-                ],
-            )
-            return _commit_candidate(
-                loop,
-                original,
-                candidate,
-                persist_callback=persist_callback,
-            )
-        except Exception:
-            _restore_state(loop, original_state, original)
-            raise
+        if loop.current_event is None:
+            raise StoryEditConflict("stale_story_edit")
+        original: GameEvent = loop.current_event.model_copy(deep=True)
+        state = loop.player_state
+        if original.story_date and state.timeline.get("current_date") != original.story_date:
+            raise StoryEditConflict("stale_story_edit")
+        edit = StoryEdit(
+            full_story, segment_to_replace, user_instruction, language, event_id, revision, request_id
+        )
+        if edit.is_replay(original, state):
+            return original
+        rewritten = loop.ai_generator.rewrite_story_segment(
+            full_story=original.event_description,
+            segment_to_replace=edit.target,
+            user_instruction=user_instruction,
+            character_settings=deepcopy(state.character_settings),
+            story_context=_daily_story_context(state),
+            player_state=state.to_dict(),
+            language=language,
+        )
+        options_event = loop.ai_generator.generate_options_only(
+            story_description=rewritten,
+            player_state=state.to_dict(),
+            character_settings=deepcopy(state.character_settings),
+            language=language,
+        )
+        candidate = GameEvent(
+            event_description=rewritten,
+            options=[option.model_copy(deep=True) for option in options_event.options],
+        )
+        return _commit_candidate(loop, original, candidate, edit, persist_callback=persist_callback)
 
 
 def _daily_story_context(player_state: Any) -> str:

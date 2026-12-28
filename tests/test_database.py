@@ -819,6 +819,34 @@ class TestActiveGameSession:
 class TestListSavedGamesPerformance:
     """list_saved_games 查询性能测试 - 对应 H-06"""
 
+    def test_daily_draft_snapshot_is_not_played_progress(self, db_session):
+        from src.database.game_repository import GameRepository
+        from src.database.models import Game, GameState, User
+
+        owner = User(private_id="progress-owner", public_id="prog001")
+        db_session.add(owner)
+        db_session.flush()
+        base = {"version": 2, "week_number": 1, "day_index": 0}
+        snapshots = {
+            "edited-draft": {"timeline": base, "character_settings": {"story_origin": {"revision": 2}}},
+            "reading": {"timeline": base, "current_event_data": {"event_id": "d1"}},
+            "retry": {"timeline": base, "resume_view": {"phase": "failed"}},
+            "settled": {"timeline": {**base, "day_index": 1}},
+            "legacy": {"current_round": 1},
+        }
+        for name, snapshot in snapshots.items():
+            game = Game(user_id=owner.user_id, language="zh", initial_state={"player_name": name})
+            db_session.add(game)
+            db_session.flush()
+            db_session.add(GameState(game_id=game.game_id, week=0, age=28, state_json=snapshot))
+        db_session.commit()
+
+        with patch("src.database.game_repository.SessionLocal", return_value=db_session):
+            games = GameRepository().list_saved_games(user_id=owner.user_id)
+        assert {game["player_name"]: game["has_progress"] for game in games} == {
+            name: name != "edited-draft" for name in snapshots
+        }
+
     def test_daily_timeline_uses_timeline_week_for_saved_game_display(self, db_session):
         """日历模式的存档列表应从 timeline 推导显示周数。"""
         from unittest.mock import patch

@@ -95,6 +95,9 @@ describe('PlayPage', () => {
       configurable: true,
     });
     (global.fetch as jest.Mock).mockImplementation((url: string) => {
+      if (url.includes('/voice-reading/progress')) {
+        return Promise.resolve(jsonResponse({ completed: false, paragraph_index: 0, position_ms: 0 }));
+      }
       if (url.includes('/voice-reading/settings')) {
         return Promise.resolve(jsonResponse({
           auto_read_enabled: false,
@@ -208,6 +211,73 @@ describe('PlayPage', () => {
 
       expect(screen.getAllByText('公元 2026 年 8 月 15 日 · 第 8 天 · 28 岁')).toHaveLength(1);
       expect(screen.queryByText(/第1周|周一|第1轮\/3|共 365 天/)).not.toBeInTheDocument();
+    });
+
+    it('restores a single failure and retry action for the next day after a saved choice', async () => {
+      const retry = jest.fn();
+      const failure = {
+        code: 'RETRY_EXHAUSTED', summary: '故事生成未能完成', detail: '本次故事未能通过完整检查。',
+        attempts_used: 2, retryable: true,
+      };
+      jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => ({
+        ...mockUsePlayGame,
+        phase: 'error', transport: 'failed', storyText: '', displayText: '', options: [],
+        playerState: {
+          ...mockUsePlayGame.playerState,
+          timeline: { version: 2, day_index: 2, current_date: '2026-08-15' },
+          day_history: [{ day_index: 1, choice: '去店铺' }],
+          resume_view: { phase: 'failed', failure },
+        },
+        regenerationFailure: failure,
+        dailyGenerationCommand: { status: 'failed', mode: 'generate_missing', failure },
+        handleDailyStoryAction: retry,
+      });
+
+      render(<PlayPage />);
+      expect(await screen.findByTestId('daily-transition-layer')).toHaveTextContent('去店铺');
+      expect(screen.getByText('选择已保存')).toBeVisible();
+      expect(screen.getByText('故事生成未能完成')).toBeVisible();
+      fireEvent.click(screen.getByText('查看失败详情'));
+      expect(screen.getByText(failure.detail)).toBeVisible();
+      expect(screen.getByText(/RETRY_EXHAUSTED/)).toHaveTextContent('已尝试 2 次');
+      fireEvent.click(screen.getByRole('button', { name: '再次生成' }));
+      expect(retry).toHaveBeenCalledTimes(1);
+    });
+
+    it('only generates a life summary on a fresh click across daily transitions', async () => {
+      jest.useFakeTimers();
+      const user = userEvent.setup({ advanceTimers: jest.advanceTimersByTime });
+      const generate = jest.spyOn(api.gameplay, 'generateSummary').mockResolvedValue({
+        summary_text: '林晓在社区图书馆工作。', start_week: 1, end_week: 2,
+      });
+      let day = 8;
+      jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => ({
+        ...mockUsePlayGame,
+        storyText: `第${day}天的故事`,
+        playerState: {
+          ...mockUsePlayGame.playerState,
+          timeline: { version: 2, day_index: day - 1, day_number: day, total_days: 672, current_date: `2026-08-${day + 10}` },
+        },
+      });
+      const rendered = render(<PlayPage />);
+      const requestSummary = async () => {
+        await user.click(screen.getByRole('button', { name: '打开工具' }));
+        await user.click(screen.getByRole('button', { name: '生成人生总结' }));
+        expect(await screen.findByText('林晓在社区图书馆工作。')).toBeVisible();
+      };
+      await requestSummary();
+      await user.click(screen.getByRole('button', { name: '关闭人生总结' }));
+      for (day = 9; day <= 10; day++) {
+        act(() => { window.dispatchEvent(new CustomEvent('story2:daily-settlement')); });
+        expect(screen.getByTestId('daily-transition-layer')).toBeInTheDocument();
+        rendered.rerender(<PlayPage />);
+        await act(async () => { jest.advanceTimersByTime(1100); });
+        expect(screen.queryByTestId('daily-transition-layer')).not.toBeInTheDocument();
+        expect(generate).toHaveBeenCalledTimes(1);
+        expect(screen.queryByRole('dialog', { name: '人生总结' })).not.toBeInTheDocument();
+      }
+      await requestSummary();
+      expect(generate).toHaveBeenCalledTimes(2);
     });
 
     it('hides the advanced daily progress while the next-day transition is active', async () => {
@@ -540,7 +610,7 @@ describe('PlayPage', () => {
         }
         if (url.includes('/rewrite-stream')) {
           return Promise.resolve(createSSEMockResponse([
-            `event: complete\ndata: {"new_story":"${rewrittenStory}","rewritten_story":"${rewrittenStory}","event":{"options":[{"text":"继续","brief_result":"继续推进"}],"delivery_notice":null}}\n\n`,
+            `event: complete\ndata: {"new_story":"${rewrittenStory}","rewritten_story":"${rewrittenStory}","event":{"event_description":"${rewrittenStory}","options":[{"text":"抬头看看"},{"text":"轻声询问"}],"delivery_notice":null}}\n\n`,
           ]));
         }
         return Promise.resolve(jsonResponse({}));
@@ -562,6 +632,7 @@ describe('PlayPage', () => {
         expect(useGameStore.getState().currentEvent?.story).toBe(rewrittenStory);
       });
       expect(useGameStore.getState().currentEvent?.delivery_notice).toBeUndefined();
+      expect(useGameStore.getState().currentEvent?.options.map(o => o.text)).toEqual(['抬头看看', '轻声询问']);
     });
   });
 
@@ -872,6 +943,10 @@ describe('PlayPage', () => {
 
       expect(screen.getByTestId('narrative-loading-inline')).toBeInTheDocument();
       expect(screen.queryByTestId('chat-bar-launcher')).not.toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent('暂时无法确认这次选择');
+      expect(screen.getByRole('status')).toHaveTextContent('重试只会核对存档，不会重复提交');
+      expect(screen.queryByText('下一页，正在展开')).not.toBeInTheDocument();
+      expect(screen.getByRole('link', { name: '查看存档' })).toHaveAttribute('href', '/saves');
       fireEvent.click(screen.getByRole('button', { name: '重试' }));
       expect(mockRecoverChoiceGeneration).toHaveBeenCalledTimes(1);
       expect(mockGenerateEvent).not.toHaveBeenCalled();

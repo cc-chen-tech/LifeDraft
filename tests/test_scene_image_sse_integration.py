@@ -171,6 +171,31 @@ class TestSceneImageSSEIntegration:
             _scene_image_latest.pop(key, None)
             _delete_game(game_id)
 
+    def test_only_current_daily_slot_can_use_current_story_to_fill_a_missing_image(self, monkeypatch):
+        from src.api.routers import images
+
+        game_id = 999963
+        starts = []
+        monkeypatch.setattr(
+            images, "_trigger_scene_generation_in_background", lambda **kw: starts.append(kw)
+        )
+        _create_game(game_id, initial_state={
+            "current_event_data": {"story_text": "江蓝推开书店的门。"},
+            "timeline": {"version": 2, "day_index": 9, "current_date": "2026-08-22"},
+        })
+        try:
+            with TestClient(app, headers=_auth_headers()) as client:
+                for week, index in ((0, 0), (1, 8), (0, 9)):
+                    path = f"/api/images/scene/{game_id}/{index}?week={week}&stage=event"
+                    assert client.get(path).status_code == 404
+                response = client.get(f"/api/images/scene/{game_id}/9?week=1&stage=event")
+                assert response.status_code == 202
+            assert len(starts) == 1
+            assert starts[0]["story_date"] == "2026-08-22"
+            assert starts[0]["day_index"] == starts[0]["round_number"] == 9
+        finally:
+            _delete_game(game_id)
+
     def test_history_lookup_never_generates_from_the_latest_story(self, monkeypatch):
         from src.api.routers import images
 
@@ -239,10 +264,15 @@ class TestSceneImageSSEIntegration:
     def test_explicit_scene_retry_clears_failure_and_starts_once(self, monkeypatch):
         from src.api.routers import images
 
+        from src.game.story_scene_version import scene_version_key
+
         game_id = 999985
-        key = images._get_event_key(game_id, 2, 1, "event")
+        story = {"event_description": "林见微在雨夜追查线索。"}
+        source_key = scene_version_key(story, None)
+        key = images._get_event_key(game_id, 2, 1, "event", source_key)
         images._scene_image_latest[key] = {
             "type": "scene_image_failed",
+            "_source_key": source_key,
             "game_id": game_id,
             "week": 2,
             "round_number": 1,
@@ -261,7 +291,8 @@ class TestSceneImageSSEIntegration:
             game_id,
             initial_state={
                 "player_name": "林见微",
-                "current_event_data": {"event_description": "林见微在雨夜追查线索。"},
+                "week": 2, "current_round": 1,
+                "current_event_data": story,
                 "character_settings": {"identity": {"name": "林见微"}},
             },
         )
@@ -274,7 +305,7 @@ class TestSceneImageSSEIntegration:
                 )
 
             assert response.status_code == 202
-            assert len(starts) == 1
+            assert len(starts) == 1 and starts[0]["source_key"] == source_key
             assert key not in images._scene_image_latest
         finally:
             images._scene_image_latest.pop(key, None)
@@ -378,7 +409,8 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
     monkeypatch.setattr(images, "selected_portrait", lambda *_: portrait)
     monkeypatch.setattr(images, "ImageService", RejectScene)
     monkeypatch.setattr(images, "_publish_scene_image_event", publish)
-    _create_game(game_id, initial_state={"current_event_data": {"story_text": "原场景"}})
+    slot = {"week": 2, "current_round": 1}
+    _create_game(game_id, initial_state={**slot, "current_event_data": {"story_text": "原场景"}})
     path = f"/api/images/scene/{game_id}/1?week=2&stage=event"
     try:
         with TestClient(app, headers=_auth_headers()) as client:
@@ -396,7 +428,9 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
 
             if changed == "story":
                 with SessionLocal() as db:
-                    db.get(Game, game_id).initial_state = {"current_event_data": {"story_text": "新的公园场景"}}
+                    db.get(Game, game_id).initial_state = {
+                        **slot, "current_event_data": {"story_text": "新的公园场景"}
+                    }
                     db.commit()
             else:
                 portrait.image_id = 11
@@ -404,8 +438,12 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
             assert client.get(path).status_code == 202
             assert published.wait(3)
             assert len(calls) == 2
+            assert (calls[-1]["source_key"] != calls[0]["source_key"]) == (changed == "story")
             assert calls[-1]["story_text"] != calls[0]["story_text"] or calls[-1]["player_image_id"] != calls[0]["player_image_id"]
     finally:
-        images._scene_image_latest.pop(key, None)
-        images._scene_image_published_at.pop(key, None)
+        with images._scene_image_state_lock:
+            for cached_key in list(images._scene_image_latest):
+                if cached_key == key or cached_key.startswith(key + ":"):
+                    images._scene_image_latest.pop(cached_key, None)
+                    images._scene_image_published_at.pop(cached_key, None)
         _delete_game(game_id)

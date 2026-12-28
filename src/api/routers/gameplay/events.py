@@ -4,12 +4,12 @@ import asyncio
 import logging
 import os
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from src.api.deps import get_current_user_optional, get_db, require_session as _require_session  # noqa: N813
+from src.api.deps import get_current_user_optional, require_session as _require_session  # noqa: N813
 from src.api.routers.gameplay.sse_helpers import (
     get_or_start_round_event_generation,
     replay_cached_then_complete,
@@ -19,6 +19,7 @@ from src.api.routers.gameplay.sse_helpers import (
     wait_for_event_generation,
 )
 from src.api.services.event_generation_operation import EventGenerationConflict
+from src.api.services.generation_snapshot import GenerationSnapshot, require_current_event
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -44,7 +45,13 @@ async def acknowledge_resume_view(
 ):
     """Clear an exact saved result only after the user explicitly continues."""
     session = _require_session(game_id, user_id)
-    player_state = session.game_loop.player_state
+    try:
+        transaction = await asyncio.to_thread(GenerationSnapshot.start, session.game_loop, game_id, session)
+    except EventGenerationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    player_state = transaction.draft.player_state
+    if player_state is None:
+        raise HTTPException(status_code=409, detail="Game state is unavailable")
     resume_view = getattr(player_state, "resume_view", None)
     phase = resume_view.get("phase") if isinstance(resume_view, dict) else None
     if phase not in {None, "result", "summary"}:
@@ -54,9 +61,19 @@ async def acknowledge_resume_view(
         )
 
     player_state.resume_view = None
-    db = get_db()
-    db.save_game_progress(game_id, player_state)
+    try:
+        if not await asyncio.to_thread(transaction.save, player_state):
+            raise HTTPException(status_code=503, detail="Could not save acknowledgement")
+    except EventGenerationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"acknowledged": True}
+
+
+async def _require_saved_event(game_loop: Any, game_id: int, session: Any, event: Any) -> None:
+    try:
+        await asyncio.to_thread(require_current_event, game_loop, game_id, session, event)
+    except EventGenerationConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 class SSEConnectionManager:
@@ -144,7 +161,9 @@ async def generate_event(
         if game_loop.is_game_over():
             raise HTTPException(status_code=400, detail="Game is already over")
 
-        if game_loop.current_event and game_loop.current_event.options:
+        event = game_loop.current_event
+        if event and event.options:
+            await _require_saved_event(game_loop, game_id, session, event)
             try:
                 from src.services.daily_recommended_prefetch import (
                     ensure_daily_recommended_prefetch,
@@ -159,10 +178,12 @@ async def generate_event(
                 logger.exception("Failed to resume daily recommended prefetch")
             if last_event_id is not None:
                 stream = replay_cached_then_complete(
-                    session, last_event_id, game_loop.current_event
+                    session, last_event_id, event, game_loop=game_loop, game_id=game_id
                 )
             else:
-                stream = return_existing_event(game_loop.current_event)
+                stream = return_existing_event(
+                    event, game_loop=game_loop, game_id=game_id, session=session
+                )
         else:
             stream = stream_round_event(
                 game_loop,
@@ -205,7 +226,9 @@ async def generate_event_sync(
     if game_loop.is_game_over():
         raise HTTPException(status_code=400, detail="Game is already over")
 
-    if game_loop.current_event and game_loop.current_event.options:
+    event = game_loop.current_event
+    if event and event.options:
+        await _require_saved_event(game_loop, game_id, session, event)
         try:
             from src.services.daily_recommended_prefetch import (
                 ensure_daily_recommended_prefetch,
@@ -218,7 +241,7 @@ async def generate_event_sync(
             )
         except Exception:
             logger.exception("Failed to resume daily recommended prefetch")
-        return game_loop.current_event.model_dump()
+        return event.model_dump()
 
     try:
         prefetched_event = await wait_for_demanded_daily_prefetch(game_loop, game_id)
@@ -228,6 +251,7 @@ async def generate_event_sync(
             detail="Recommended next-day generation is still running; reconnect to continue waiting",
         ) from exc
     if prefetched_event is not None:
+        await _require_saved_event(game_loop, game_id, session, prefetched_event)
         return prefetched_event.model_dump()
 
     try:
@@ -244,10 +268,12 @@ async def generate_event_sync(
         ) from exc
 
     if snapshot.status == "failed":
+        stale = (snapshot.failure or {}).get("code") == "STALE_EVENT_REVISION"
         raise HTTPException(
-            status_code=503,
+            status_code=409 if stale else 503,
             detail=snapshot.error or "Event generation failed",
         )
     if snapshot.result is None:
         raise HTTPException(status_code=503, detail="Event generation returned no result")
+    await _require_saved_event(game_loop, game_id, session, snapshot.result)
     return snapshot.result.model_dump()

@@ -32,6 +32,7 @@ class BaseExtractionService:
         user_prompt: str,
         temperature: float = 0.3,
         max_tokens: int = 2048,
+        language: str = "zh",
     ) -> str:
         """统一的 AI 调用逻辑。
 
@@ -40,6 +41,7 @@ class BaseExtractionService:
             user_prompt: 用户提示词
             temperature: 温度参数
             max_tokens: 最大 token 数
+            language: 续写时使用的语言
 
         Returns:
             AI 响应文本
@@ -49,6 +51,8 @@ class BaseExtractionService:
             user_prompt=user_prompt,
             temperature=temperature,
             max_tokens=max_tokens,
+            language=language,
+            thinking=False,
         )
 
     def _get_system_prompt(self, prompt_type: str, language: str) -> str:

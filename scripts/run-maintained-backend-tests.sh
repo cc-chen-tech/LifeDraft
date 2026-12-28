@@ -5,9 +5,27 @@ mode="${1:-test}"
 coverage_xml_path="${COVERAGE_XML_PATH:-coverage.xml}"
 
 maintained_tests=(
+  tests/test_daily_projection_enqueue.py
+  tests/test_regeneration_receipts.py
+  tests/test_story_absolute_ceiling.py
+  tests/test_safety_delivery.py
+  tests/test_consistency_parser_contracts.py
+  tests/test_daily_worker_fence.py
+  tests/test_save_point_branch.py
+  tests/test_opening_singleflight.py
+  tests/test_pending_weekly_scenes.py
+  tests/test_weekly_scene_versions.py
+  tests/test_story_commit_boundaries.py
+  tests/test_generation_snapshot_contract.py
+  tests/test_daily_worker_fence.py
+  tests/test_weekly_choice_authority.py
+  tests/test_weekly_choice_enrichment.py
+  tests/test_story_edit_contracts.py
   tests/test_story_origin_generation.py
   tests/test_ai_client_thinking_contract.py
   tests/test_daily_recommended_prefetch.py
+  tests/test_daily_prefetch_commit.py
+  tests/test_story_cache.py
   tests/test_entity_collection_reliability_no_mock.py
   tests/test_entity_collection_reliability_db_no_mock.py
   tests/test_collection_entity_lifecycle_db_contracts.py
@@ -15,6 +33,7 @@ maintained_tests=(
   tests/test_story_voice_recovery.py
   tests/test_story_voice_shutdown.py
   tests/test_minimax_tts_shutdown.py
+  tests/test_minimax_tts_protocol_parser_contracts.py
   tests/test_story_voice_io_isolation.py
   tests/test_minimax_tts_receive_deadlines.py
   tests/test_portrait_image_jobs.py
@@ -22,7 +41,9 @@ maintained_tests=(
   tests/test_api_portrait_candidates.py
   tests/test_portrait_candidates.py
   tests/test_portrait_origin_fence.py
+  tests/test_portrait_publication_ownership.py
   tests/test_round_illustration_contracts.py
+  tests/test_scene_analysis_preflight.py
   tests/test_image_service_persistence_contracts.py
   tests/test_diagnostic_lifecycle.py
   tests/test_validation_evidence.py
@@ -55,10 +76,12 @@ maintained_tests=(
   tests/test_choice_sse_stream_contracts.py
   tests/test_session_store_replay_contracts.py
   tests/test_active_game_owner_recovery_db_no_mock.py
+  tests/test_deleted_game_identity.py
   tests/test_round_event_sse_terminal_contracts.py
   tests/test_image_service_db_failure_contracts.py
   tests/test_story_voice_reading_contract.py
   tests/test_story_voice_chapter_contract.py
+  tests/test_story_voice_version.py
   tests/test_story_voice_routes_v2.py
   tests/test_music_runtime_removed.py
   tests/test_integration_real_db.py

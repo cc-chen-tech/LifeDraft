@@ -4,10 +4,13 @@ import logging
 import os
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from uuid import uuid4
 
 from sqlalchemy import or_, text
+from sqlalchemy.orm import Session
 
+from src.database.game_repository import saved_story_settings
 from src.database.models import (
     DailyWorldProjection,
     Game,
@@ -17,6 +20,8 @@ from src.database.models import (
     SessionLocal,
     get_db,
 )
+from src.game.story_edit import StoryEditConflict, require_source_snapshot
+from src.game.story_scene_version import mark_scene_replacement
 from src.game.story_origin import (
     StoryOriginLocked,
     StoryOriginRevisionConflict,
@@ -24,11 +29,17 @@ from src.game.story_origin import (
 )
 
 if TYPE_CHECKING:
+    from src.ai.models import GameEvent
+    from src.database.save_point_repository import SavePointSource
     from src.game.state import PlayerState
 
 from src.observability.diagnostics import emit_diagnostic
 
 logger = logging.getLogger(__name__)
+
+
+class StaleGameState(ValueError):
+    """Another transaction replaced the source or fenced the candidate."""
 
 
 class StateRepository:
@@ -42,6 +53,21 @@ class StateRepository:
         os.getenv("GAME_STATE_AUTO_SNAPSHOT_KEEP", "30")
     )
 
+    @staticmethod
+    def require_save_branch(
+        db: Session, game_id: int, player_state: "PlayerState"
+    ) -> Optional[GameState]:
+        """Compare under the game writer lock before copying or merging any saved state."""
+        latest = (
+            db.query(GameState).filter(GameState.game_id == game_id)
+            .order_by(GameState.state_id.desc()).first()
+        )
+        data = latest.state_json if latest is not None else None
+        branch = data.get("save_branch") if isinstance(data, dict) else None
+        if branch != player_state.save_branch:
+            raise StaleGameState("stale_save_branch")
+        return latest
+
     def save_state(self, game_id: int, player_state: "PlayerState") -> None:
         """
         Save a game state snapshot.
@@ -51,6 +77,8 @@ class StateRepository:
             player_state: Current player state
         """
         with get_db() as db:
+            self._lock_game_for_projection_merge(db, game_id)
+            self.require_save_branch(db, game_id, player_state)
             state = GameState(
                 game_id=game_id,
                 week=player_state.week,
@@ -89,13 +117,23 @@ class StateRepository:
 
             return None
 
-    def save_game_progress(self, game_id: int, player_state: "PlayerState") -> bool:
+    def save_game_progress(
+        self,
+        game_id: int,
+        player_state: "PlayerState",
+        *,
+        expected_event: Optional["GameEvent"] = None,
+        expected_state_id: Optional[int] = None,
+        snapshot_guard: Optional[Callable[[Session], bool]] = None,
+        restore: Optional["SavePointSource"] = None,
+    ) -> bool:
         """
         保存游戏进度（更新最新状态）。
 
         Args:
             game_id: 游戏ID
             player_state: 当前玩家状态
+            expected_state_id: 若指定，仅当最新存档版本仍一致时保存。
 
         Returns:
             是否成功
@@ -121,18 +159,62 @@ class StateRepository:
         # 它也是正常状态（下一事件可能尚未生成）。清除它会导致刷新后章节重新生成。
         db = SessionLocal()
         try:
-            game = None
-            if self._projection_merge_enabled(player_state):
-                game = self._lock_game_for_projection_merge(db, game_id)
-                self._merge_authoritative_projection_state(
-                    db, game_id, player_state, game
+            game = self._lock_game_for_projection_merge(db, game_id)
+            if restore is not None:
+                expected_state_id = restore.head_id
+            merge_projection = self._projection_merge_enabled(player_state)
+            if expected_state_id is not None:
+                # Check inside the write transaction so a detached worker
+                # cannot publish after a different loop has saved a new day.
+                latest_id = (
+                    db.query(GameState.state_id)
+                    .filter(GameState.game_id == game_id)
+                    .order_by(GameState.state_id.desc())
+                    .limit(1)
+                    .scalar()
                 )
-            # 保存新的状态快照
+                if game is None or latest_id != expected_state_id:
+                    raise StaleGameState("stale_event_revision")
+            if restore is not None and (
+                game is None
+                or restore.game_id != game_id
+                or game.user_id != restore.user_id
+                or not restore.matches(db, game)
+            ):
+                raise StaleGameState("stale_restore_source")
+            latest = self.require_save_branch(db, game_id, player_state) if restore is None else None
+            if expected_event is not None:
+                if game is None:
+                    raise StoryEditConflict("stale_story_edit")
+                snapshot = latest.state_json if latest else game.initial_state
+                require_source_snapshot(expected_event, snapshot, player_state)
+                # A manual edit owns only the event and its receipt. Another
+                # session may have finished enrichment during model inference.
+                if isinstance(snapshot, dict):
+                    latest_player = type(player_state).from_dict(snapshot)
+                    for field in type(player_state).model_fields:
+                        if field not in {"current_event_data", "last_story_rewrite", "resume_view"}:
+                            setattr(player_state, field, getattr(latest_player, field))
+                    # Keep all other slots from the locked snapshot, then bind
+                    # only this slot to the edited prose in the same commit.
+                    mark_scene_replacement(player_state)
+            if snapshot_guard is not None and (game is None or not snapshot_guard(db)):
+                raise StaleGameState("stale_event_prefetch")
+            if merge_projection:
+                self._merge_authoritative_projection_state(
+                    db, game_id, player_state, game, confirmed_rewind=restore is not None
+                )
+            # An alternative first draft after a rewind can reuse the same
+            # day without incrementing revision. Do not carry unkeyed art over.
+            payload = player_state.to_dict()
+            if restore is not None:
+                payload["save_branch"] = uuid4().hex
+            self._protect_reused_scene_slot(db, game_id, payload)
             state = GameState(
                 game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
-                state_json=player_state.to_dict(),
+                state_json=payload,
             )
             db.add(state)
 
@@ -148,6 +230,10 @@ class StateRepository:
                 )
 
             db.commit()
+            if restore is not None:
+                player_state.save_branch = payload["save_branch"]
+            if "scene_versions" in payload:
+                player_state.scene_versions = payload["scene_versions"]
             logger.info(f"save_game_progress: Successfully saved game_id={game_id}")
 
             # P3-存储优化：清理超出保留上限的旧自动快照。
@@ -158,23 +244,56 @@ class StateRepository:
                     logger.info(
                         f"save_game_progress: pruned {pruned} old auto snapshots for game_id={game_id}"
                     )
-            except Exception:
-                logger.warning(
-                    f"save_game_progress: failed to prune old snapshots for game_id={game_id}",
-                    exc_info=True,
-                )
+            except Exception as error:
+                logger.warning("Prune failed game_id=%s error_type=%s", game_id, type(error).__name__)
 
             return True
+        except (StaleGameState, StoryEditConflict):
+            db.rollback()
+            raise
         except Exception as e:
             emit_diagnostic("game_state_persistence", phase="save", outcome="failed", error=e,
                             game_id=game_id, persisted=False, error_code="PERSISTENCE_FAILED")
             logger.error(
-                f"save_game_progress: Failed to save game_id={game_id}, error={e}"
+                "save_game_progress: failed game_id=%s error_type=%s", game_id, type(e).__name__
             )
             db.rollback()
             return False
         finally:
             db.close()
+
+    @staticmethod
+    def _protect_reused_scene_slot(db: Session, game_id: int, payload: Dict[str, Any]) -> None:
+        """Retain legacy illustrations on an unchanged source, including plain re-saves."""
+        from src.database.models import SceneImage
+        from src.game.daily_timeline import is_daily_timeline
+
+        current = payload.get("current_event_data")
+        if not isinstance(current, dict) or not current:
+            return
+        if is_daily_timeline(payload):
+            number = payload["timeline"].get("day_index")
+            if type(number) is not int or number < 0:
+                return
+            week = number // 7
+        else:
+            week, number = payload.get("week", 0), payload.get("current_round", 0)
+        slot = f"{week}:{number}"
+        if slot in (payload.get("scene_versions") or {}):
+            return
+        legacy = db.query(SceneImage.scene_id).filter_by(
+            game_id=game_id, week=week, round_number=number, source_key=None
+        ).first()
+        if not legacy:
+            return
+
+        from src.services.image.scene_source import saved_scene_state, scene_source
+
+        saved = saved_scene_state(db, game_id, lock=True)
+        previous = scene_source(saved, week, number)
+        candidate = scene_source(payload, week, number)
+        if candidate.key and (previous.key != candidate.key or not previous.allow_legacy):
+            payload.setdefault("scene_versions", {})[slot] = candidate.key
 
     @staticmethod
     def _projection_merge_enabled(player_state: "PlayerState") -> bool:
@@ -212,6 +331,8 @@ class StateRepository:
         game_id: int,
         player_state: "PlayerState",
         game: Optional[Game],
+        *,
+        confirmed_rewind: bool = False,
     ) -> None:
         """Rebase a stale candidate onto the durable derived-state snapshot."""
 
@@ -242,7 +363,7 @@ class StateRepository:
                 )
                 .one_or_none()
             )
-        if rewind is not None:
+        if confirmed_rewind or rewind is not None:
             StateRepository._prepare_projection_rewind(db, game_id, player_state)
         else:
             latest = (
@@ -492,6 +613,8 @@ class StateRepository:
         current_state = latest.state_json if latest is not None else game.initial_state
         if not isinstance(current_state, dict):
             current_state = {}
+        if current_state.get("save_branch") != player_state.save_branch:
+            raise StaleGameState("stale_save_branch")
         if story_origin_is_locked(current_state):
             raise StoryOriginLocked("story_origin_locked")
 
@@ -600,19 +723,7 @@ class StateRepository:
 
             if state_data:
                 state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
-                # 注入 constraint_level，优先从 game 记录获取
-                state_data["constraint_level"] = (
-                    getattr(game, "constraint_level", "expert") or "expert"
-                )
-
-                # 注入 narrative_style_id，优先从 game 记录获取
-                style_id = getattr(game, "narrative_style_id", None)
-                if style_id:
-                    state_data["narrative_style_id"] = style_id
-                elif initial_data.get("narrative_style_id"):
-                    state_data["narrative_style_id"] = initial_data[
-                        "narrative_style_id"
-                    ]
+                state_data.update(saved_story_settings(game))
 
                 # 从 initial_state 补充 player_name 和 life_vision（旧存档可能没有这些字段）
                 if not state_data.get("player_name") and initial_data.get(

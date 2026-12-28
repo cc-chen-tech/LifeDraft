@@ -31,6 +31,7 @@ services:
       dockerfile: Dockerfile
     environment:
       - ENVIRONMENT=production
+      - ENABLE_SAVE_POINT_CONFIRMATION=${ENABLE_SAVE_POINT_CONFIRMATION-0}
       - API_HOST=0.0.0.0
       - API_PORT=8000
       - API_RELOAD=false

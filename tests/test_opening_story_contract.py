@@ -43,8 +43,12 @@ class TestOpeningStoryAPIContract:
         with patch("src.api.routers.character.CharacterCreator") as mock_creator_cls:
             # Mock CharacterCreator.generate_opening_story 返回生成器
             def mock_stream():
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="从前有"))])
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="一座山"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="从前有"), finish_reason=None)]
+                )
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="一座山"), finish_reason="stop")]
+                )
 
             mock_creator = MagicMock()
             mock_creator.generate_opening_story.return_value = mock_stream()
@@ -143,7 +147,9 @@ class TestOpeningStoryAPIContract:
         with patch("src.api.routers.character.CharacterCreator") as mock_creator_cls:
 
             def mock_stream():
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="超时后"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="超时后"), finish_reason="stop")]
+                )
 
             mock_creator = MagicMock()
             mock_creator.generate_opening_story.return_value = mock_stream()
@@ -175,7 +181,9 @@ class TestOpeningStoryAPIContract:
             # 用事件模拟仍在运行的后台生成器，不让测试真的等待心跳周期。
             def slow_stream():
                 release_generation.wait()
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="慢速故事"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="慢速故事"), finish_reason="stop")]
+                )
                 finish_generation.wait()
 
             wait_for_calls = {"count": 0}
@@ -227,45 +235,26 @@ class TestOpeningStoryAPIContract:
             # 验证最终仍有 complete 事件
             assert "complete" in body, "慢速生成最终应有 complete 事件"
 
-    def test_opening_story_timeout_does_not_emit_empty_complete(self, mock_auth):
-        """开场故事超时后不能再发送 full_story 为空的 complete 事件。"""
-        with patch("src.api.routers.character.CharacterCreator") as mock_creator_cls:
+    def test_opening_story_timeout_does_not_emit_empty_complete(self, monkeypatch):
+        """Use the real producer deadline. An empty response can finish before a fake read timeout."""
+        from src.api.routers import character as char_module
 
-            def empty_stream():
-                return
-                yield  # pragma: no cover
-
-            async def immediate_timeout(awaitable, *args, **kwargs):
-                if hasattr(awaitable, "close"):
-                    awaitable.close()
-                raise asyncio.TimeoutError()
-
-            mock_creator = MagicMock()
-            mock_creator.generate_opening_story.return_value = empty_stream()
-            mock_creator_cls.return_value = mock_creator
-
-            from src.api.routers import character as char_module
-
-            with char_module._cache_lock:
-                char_module._opening_story_cache.clear()
-
-            with patch("src.api.routers.character.asyncio.wait_for", immediate_timeout):
-                response = client.post(
-                    "/api/character/opening-story",
-                    json={
-                        "character_settings": {"era": "现代"},
-                        "player_name": "TestTimeoutNoEmptyComplete",
-                        "life_vision": "探索世界",
-                        "language": "zh",
-                    },
-                    headers={"Authorization": "Bearer test_token"},
-                )
-
-            assert response.status_code == 200
-            body = response.text
-            assert "Generation timeout" in body
-            assert '"full_story": ""' not in body
-            assert "event: complete" not in body
+        monkeypatch.setattr(char_module, "OPENING_STORY_HARD_TIMEOUT", 0.0)
+        monkeypatch.setattr(char_module, "_opening_story_cache", {})
+        response = client.post(
+            "/api/character/opening-story",
+            json={
+                "character_settings": {"era": "现代"},
+                "player_name": "TestTimeoutNoEmptyComplete",
+                "life_vision": "探索世界",
+                "language": "zh",
+            },
+        )
+        assert response.status_code == 200
+        assert "Generation timeout" in response.text
+        assert '"full_story": ""' not in response.text
+        assert "event: complete" not in response.text
+        assert char_module._opening_story_cache[_cache_key("TestTimeoutNoEmptyComplete")]["result"] is None
 
     def test_opening_story_truncated_text_does_not_emit_complete_or_cache(self, mock_auth):
         """开场故事疑似截断时不能被缓存或作为完整故事发送。"""
@@ -380,7 +369,9 @@ class TestOpeningStoryAPIContract:
 
             def slow_first_chunk_stream():
                 release_first_chunk.wait()
-                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="最终故事"))])
+                yield MagicMock(
+                    choices=[MagicMock(delta=MagicMock(content="最终故事"), finish_reason="stop")]
+                )
                 finish_after_heartbeat.wait()
 
             async def first_wait_times_out(awaitable, *args, **kwargs):

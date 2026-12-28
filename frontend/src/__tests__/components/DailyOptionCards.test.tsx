@@ -30,9 +30,9 @@ describe('daily option cards', () => {
       />
     );
 
-    expect(screen.getAllByText('推荐 · 更贴近愿景')).toHaveLength(1);
+    expect(screen.getAllByText('推荐')).toHaveLength(1);
     const recommended = screen.getByRole('button', {
-      name: '推荐，更贴近愿景，选择 2：返回客栈',
+      name: '推荐，选择 2：返回客栈',
     });
     expect(recommended).toBeVisible();
     expect(document.activeElement).not.toBe(recommended);

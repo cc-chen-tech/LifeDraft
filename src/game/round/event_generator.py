@@ -33,13 +33,16 @@ from src.ai.budgets import (
     GenerationCallTracker,
     GenerationOperation,
     NarrativeKind,
+    length_correction,
     resolve_narrative_budget,
     resolve_option_length_requirement,
+    resolve_prompt_length_requirement,
 )
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
 from src.ai.option_generator import OptionGenerator
 from src.ai.story_exceptions import StoryGenerationFailure
+from src.ai.story_validation import ValidationFinding
 from src.game.daily_timeline import narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
@@ -326,13 +329,7 @@ class RoundEventGenerator:
     @staticmethod
     def _relationship_people_names(player_state: Any) -> set[str]:
         settings = getattr(player_state, "character_settings", {}) or {}
-        relationships = settings.get("relationships") or {}
-        people = relationships.get("key_people") or []
-        return {
-            str(person.get("name") or "").strip()
-            for person in people
-            if isinstance(person, dict) and str(person.get("name") or "").strip()
-        }
+        return {person["name"] for person in extract_required_key_people(settings)}
 
     def _generate_round_event_impl(
         self,
@@ -1144,7 +1141,7 @@ class RoundEventGenerator:
             ]
             last_validation_error = ""
             last_rejected_story = ""
-            last_validation_findings = []
+            last_validation_findings: list[ValidationFinding] = []
             raw_quality_level = (
                 getattr(self.ai_generator, "quality_level", None) or "expert"
             )
@@ -1184,6 +1181,7 @@ class RoundEventGenerator:
                         prompt_for_attempt += (
                             "\n\n[Quick Consistency Fix - Regenerate Required]\n"
                             f"{last_validation_error}\n"
+                            f"[Previous draft]\n{last_rejected_story}\n[End draft]\n"
                             "Regenerate this scheduled event using the available people, preset cast, and existing setting."
                         )
                     if status_callback:
@@ -1199,6 +1197,7 @@ class RoundEventGenerator:
                 if generation_tracker is not None:
                     generation_tracker.consume("prose")
                 response = self.ai_generator.ai_client.call(
+                    language=self.language,
                     system_prompt=sys_prompt,
                     user_prompt=prompt_for_attempt,
                     temperature=0.85 if attempt == 0 else 0.65,
@@ -1207,7 +1206,7 @@ class RoundEventGenerator:
                         if narrative_budget is not None
                         else get_generation_budget(quality_level).max_tokens
                     ),
-                    stream_callback=stream_callback,
+                    stream_callback=None if narrative_budget else stream_callback,
                     thinking=False,
                     request_timeout=(
                         generation_tracker.cap_timeout()
@@ -1226,8 +1225,18 @@ class RoundEventGenerator:
                         if isinstance(raw_event_desc, str)
                         else ""
                     )
+                    if narrative_budget is not None:
+                        correction = length_correction(event_desc, narrative_budget)
+                        if correction:
+                            last_validation_error = correction
+                            last_rejected_story = event_desc
+                            last_validation_findings = []
+                            continue
+
                     options_data = data.get("options", [])
-                    options = OptionGenerator._parse_candidate_options(options_data)
+                    options = OptionGenerator._parse_candidate_options(
+                        options_data, daily_mode=daily_mode
+                    )
 
                     if event_desc:
                         options = OptionGenerator.complete_new_event_options(
@@ -1284,6 +1293,8 @@ class RoundEventGenerator:
                             event_description=event_desc,
                             options=options,
                         )
+                        if narrative_budget is not None and stream_callback:
+                            stream_callback(event_desc)
                         logger.info(f"成功生成预定事件: {event_desc[:60]}...")
                         return event
 
@@ -1438,11 +1449,10 @@ class RoundEventGenerator:
                     resolved_writing_context = (
                         label + "\n" + "\n\n".join(writing_sections)
                     )
-        quality_level = str(
-            getattr(self.ai_generator, "quality_level", None) or "expert"
-        )
-        length_requirement = get_generation_budget(quality_level).length_requirement(
-            language
+        raw_quality = getattr(self.ai_generator, "quality_level", None) or "expert"
+        quality_level = str(getattr(raw_quality, "value", raw_quality))
+        length_requirement = resolve_prompt_length_requirement(
+            NarrativeKind.ROUND, quality_level, language, daily=daily_mode
         )
         option_length_requirement = resolve_option_length_requirement(language)
 
@@ -1506,7 +1516,7 @@ class RoundEventGenerator:
                 else f"Current time: Week {week}, {round_name}"
             )
             transition_requirement = (
-                "\n7. Every option must include transition_text: one subtle 5-18 word sentence "
+                "\n7. Every option must include transition_text: one subtle 5-18 word sentence of at most 80 characters "
                 "carrying the choice toward tomorrow without stats, predictions, or new facts"
                 if daily_mode
                 else ""

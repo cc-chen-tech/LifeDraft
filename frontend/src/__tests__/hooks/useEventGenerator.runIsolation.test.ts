@@ -89,6 +89,60 @@ describe('useEventGenerator run isolation', () => {
     } as never);
   });
 
+  it.each(["retry", "retrying"])("releases %s ownership after success so the following day starts exactly once", async (phase) => {
+    const { result } = renderHook(() => useEventGenerator(params));
+    act(() => { void result.current.generateEvent(); });
+    const first = mockStreamGameEvent.mock.calls[0][1];
+    act(() => {
+      first.onStatus?.({ phase });
+      first.onComplete?.({
+        story_date: "2026-08-13", event_description: "第一天开场",
+        options: [{ text: "询问可信任的人" }, { text: "去找铺面" }],
+      });
+    });
+    expect(setters.setPhase).toHaveBeenCalledWith("options");
+    phaseRef.current = "loading";
+    act(() => {
+      void result.current.generateEvent();
+      void result.current.generateEvent();
+    });
+    expect(mockStreamGameEvent).toHaveBeenCalledTimes(2);
+    expect(isRetryingRef.current).toBe(false);
+    expect(setters.setPhase).toHaveBeenLastCalledWith("generating");
+  });
+
+  it("commits complete daily prose without replaying unseen characters behind a transition", () => {
+    const { result } = renderHook(() => useEventGenerator(params));
+    act(() => { void result.current.generateEvent(); });
+    const prefix = "清晨的雾气还没散尽，陈澄站在桥头。";
+    useGameStore.setState({ storyText: prefix });
+    const story = prefix + "他捏着一把钥匙，转头看见了母亲。";
+    act(() => {
+      mockStreamGameEvent.mock.calls[0][1].onComplete?.({
+        story_date: "2026-08-14", event_description: story, options: [{ text: "说实话" }, { text: "离开" }],
+      });
+    });
+    expect(setters.setStoryText).toHaveBeenLastCalledWith(story);
+    expect(setters.setPhase).toHaveBeenLastCalledWith("options");
+  });
+
+  it("keeps the next choice version when a persisted event replaces a disconnected stream", async () => {
+    const { result } = renderHook(() => useEventGenerator(params));
+    const version = { event_id: "daily-1", revision: 3, story_date: "2026-08-14" };
+    (global.fetch as jest.Mock).mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        current_event: { ...version, event_description: "第二天正文", options: [{ text: "问顾师傅" }] },
+      }),
+    });
+    act(() => { void result.current.generateEvent({ resume: true }); });
+    await act(async () => {
+      mockStreamGameEvent.mock.calls[0][1].onError?.(new Error("network error"));
+    });
+    expect(setters.setCurrentEvent).toHaveBeenCalledWith(expect.objectContaining(version));
+    expect(setters.setPhase).toHaveBeenLastCalledWith("options");
+  });
+
   it('records event ownership before entering the generation state', () => {
     const { result } = renderHook(() => useEventGenerator(params));
 

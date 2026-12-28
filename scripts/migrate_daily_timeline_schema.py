@@ -23,6 +23,8 @@ def pending_statements() -> list[str]:
         statements.append("ALTER TABLE scene_images ADD COLUMN story_date VARCHAR(10)")
     if "day_index" not in columns:
         statements.append("ALTER TABLE scene_images ADD COLUMN day_index INTEGER")
+    if "source_key" not in columns:
+        statements.append("ALTER TABLE scene_images ADD COLUMN source_key VARCHAR(64)")
     if "ix_scene_images_story_date" not in indexes:
         statements.append(
             "CREATE INDEX ix_scene_images_story_date ON scene_images (story_date)"

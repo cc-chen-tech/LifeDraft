@@ -1,7 +1,6 @@
 """Exact saved-phase recovery contracts for P1-4."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -12,10 +11,12 @@ from src.api.routers.gameplay.events import (
 )
 from src.api.routers.gameplay.sse_helpers import _set_generation_resume_view
 from src.api.routers.games import _mark_orphaned_generation_interrupted
+from src.database.singletons import get_game_db
 from src.game.state import PlayerState
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+from tests.story_commit_fixture import saved_story
 
 pytestmark = [pytest.mark.unit]
-
 
 
 def test_player_state_serializes_exact_resume_view() -> None:
@@ -48,42 +49,26 @@ def test_event_generation_is_blocked_while_saved_result_awaits_user() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_story_settings")
 async def test_acknowledge_clears_and_persists_saved_result() -> None:
-    player_state = PlayerState(resume_view={"phase": "result", "story_text": "结果"})
-    session = SimpleNamespace(game_loop=SimpleNamespace(player_state=player_state))
-    db = MagicMock()
-
-    with (
-        patch(
-            "src.api.deps.session_service.get_or_restore",
-            return_value=session,
-        ),
-        patch("src.api.routers.gameplay.events.get_db", return_value=db),
-    ):
-        response = await acknowledge_resume_view(7, user_id=9)
-
-    assert response == {"acknowledged": True}
-    assert player_state.resume_view is None
-    db.save_game_progress.assert_called_once_with(7, player_state)
+    with saved_story() as (game_id, user_id, loop, _):
+        loop.player_state.resume_view = {"phase": "result", "story_text": "结果"}
+        assert get_game_db().save_game_progress(game_id, loop.player_state)
+        response = await acknowledge_resume_view(game_id, user_id=user_id)
+        assert response == {"acknowledged": True}
+        assert loop.player_state.resume_view is None
+        assert get_game_db().load_saved_game(game_id, user_id)["resume_view"] is None
 
 
+@pytest.mark.usefixtures("isolated_story_settings")
 def test_generation_and_failure_markers_are_persisted() -> None:
-    player_state = PlayerState(week=2, current_round=1)
-    game_loop = SimpleNamespace(
-        player_state=player_state,
-        get_state=lambda: player_state,
-    )
-
-    with patch(
-        "src.api.routers.gameplay.sse_helpers._persist_generated_event_state"
-    ) as persist:
-        _set_generation_resume_view(game_loop, 11, "generating")
-        assert player_state.resume_view["phase"] == "generating"
-        _set_generation_resume_view(game_loop, 11, "failed", "provider timeout")
-
-    assert player_state.resume_view["phase"] == "failed"
-    assert player_state.resume_view["error"] == "provider timeout"
-    assert persist.call_count == 2
+    with saved_story(current=False) as (game_id, user_id, loop, _):
+        assert _set_generation_resume_view(loop, game_id, "generating")
+        assert get_game_db().load_saved_game(game_id, user_id)["resume_view"]["phase"] == "generating"
+        assert _set_generation_resume_view(loop, game_id, "failed", "provider timeout")
+        marker = get_game_db().load_saved_game(game_id, user_id)["resume_view"]
+        assert marker == loop.player_state.resume_view
+        assert marker["phase"] == "failed" and marker["error"] == "provider timeout"
 
 
 def test_orphaned_generating_marker_becomes_retryable_failure() -> None:

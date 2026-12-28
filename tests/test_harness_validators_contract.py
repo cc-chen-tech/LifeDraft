@@ -513,3 +513,22 @@ class TestValidateVectorContext:
         assert passed is True  # 仅统计，不判定失败
         assert details.get("has_vector_context") is True
         assert details.get("context_length") > 0
+
+
+@pytest.mark.parametrize("line", [
+    "于谦说：“我给你写一封荐书，你明日一早带去兵部。”",
+    "她低声道：“我来为你写封信。”",
+])
+def test_attributed_letter_offer_is_not_author_commentary(line):
+    assert validate_no_meta_narration(line, {})[0]
+
+
+@pytest.mark.parametrize("line", [
+    "于谦说：“我给你写一个故事。”",
+    "我给你写一封信。",
+    "她说：“我给你写一封信。作为AI，我可以帮忙。”",
+    "她说：“我给你写一封信。然后我给你写一个故事。”",
+    "她说：“我给你写一封信，明日送到。",
+])
+def test_letter_offer_does_not_exempt_other_meta_narration(line):
+    assert not validate_no_meta_narration(line, {})[0]

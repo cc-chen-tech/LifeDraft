@@ -66,7 +66,6 @@ export default function CreatePage() {
     retryMissingPortraitSlots,
     enqueuePortraitCandidates,
     setImageFeedback,
-    generatePlayerImage,
     refreshPortraitImageJob,
     regeneratePlayerImage,
     regenerateFreshPlayerImage,
@@ -85,6 +84,11 @@ export default function CreatePage() {
     presetSaveStatus,
     presetSaveMessage,
     generatedContent,
+    currentSetting,
+    selectGender,
+    isSavingStep,
+    autoGenError,
+    AUTO_ADVANCE_STEPS,
     toast,
     showToast,
     
@@ -92,6 +96,7 @@ export default function CreatePage() {
     autoGenPhase,
     setAutoGenPhase,
     autoGenLabel,
+    completedBackgroundSteps,
     showDetails,
     setShowDetails,
     isBackgroundGenerating,
@@ -127,12 +132,11 @@ export default function CreatePage() {
     loadingIdentity: autoGenPhase === "generating" ? "character-auto" : null,
   });
 
-  const canContinuePortrait = isPortraitStep && hasBasicInfo && gameId != null;
-  const isContinueDisabled =
-    isGenerating ||
-    (isPortraitStep
-      ? !canContinuePortrait
-      : !generatedContent && characterSettings[currentStepKey] == null);
+  const canContinuePortrait = isPortraitStep && hasBasicInfo && (gameId != null || isPresetLoaded);
+  const isGender = currentStepKey === "gender";
+  const selectedGender = String(currentSetting?.gender ?? "").trim().toLowerCase();
+  const isContinueDisabled = !hasBasicInfo || isSavingStep || isGenerating ||
+    (isPortraitStep ? !canContinuePortrait : !currentSetting || (isGender && !selectedGender));
   const isFeedbackOverLimit = !isWithinInputLimit(
     feedback,
     INPUT_LIMITS.feedback,
@@ -153,7 +157,15 @@ export default function CreatePage() {
         phase="generating"
         stepLabel={autoGenLabel || "剩余角色背景"}
         delayed={isAutoLoadingDelayed}
-      />
+      >
+        <p className="mt-4 text-sm">已完成 {completedBackgroundSteps}/{AUTO_ADVANCE_STEPS.length} 项设定</p>
+        <button
+          type="button" className="narrative-loading-action"
+          onClick={() => setAutoGenPhase("idle")}
+        >
+          返回查看形象，继续后台生成
+        </button>
+      </NarrativeLoadingState>
     );
   }
 
@@ -209,6 +221,7 @@ export default function CreatePage() {
           <Button
             variant="quiet"
             size="touch"
+            disabled={isSavingStep}
             onClick={() => {
               resetCreation();
               router.push("/");
@@ -259,7 +272,7 @@ export default function CreatePage() {
                       }`}
                       aria-label={`前往${label}`}
                       aria-current={isCurrent ? "step" : undefined}
-                      disabled={!isPrevious}
+                      disabled={!isPrevious || isSavingStep}
                       onClick={() => setCreationStep(index)}
                     >
                       <span className="truncate">{label}</span>
@@ -272,6 +285,7 @@ export default function CreatePage() {
 
           {isFirstStep && (
             <StepPlayerInfo
+              disabled={isSavingStep}
               playerName={playerName}
               lifeVision={lifeVision}
               onPlayerNameChange={setPlayerName}
@@ -280,7 +294,7 @@ export default function CreatePage() {
           )}
 
           <section className="min-w-0" aria-labelledby="creation-step-title">
-            {!isGenerating && (
+            {(!isGenerating || isGender) && (
               <div className="mb-6 min-w-0">
                 <h2
                   id="creation-step-title"
@@ -294,14 +308,36 @@ export default function CreatePage() {
               </div>
             )}
 
-            {characterSettings[currentStepKey] != null &&
-              !generatedContent &&
-              currentStepKey !== "portrait" && (
-                <SettingDisplay
-                  stepKey={currentStepKey}
-                  data={characterSettings[currentStepKey] as Record<string, unknown>}
-                />
-              )}
+            {isGender && (
+              <div role="group" aria-label="选择角色性别" className="mb-4 grid grid-cols-3 gap-2">
+                {[
+                  { value: "男", aliases: ["男", "男性", "male"] },
+                  { value: "女", aliases: ["女", "女性", "female"] },
+                  { value: "其他", aliases: ["其他", "other"] },
+                ].map(({ value, aliases }) => {
+                  const selected = aliases.includes(selectedGender);
+                  return (
+                    <Button
+                      key={value} type="button" size="touch"
+                      variant={selected ? "narrative" : "outline"}
+                      aria-pressed={selected}
+                      disabled={isSavingStep}
+                      onClick={() => { if (!selected || isGenerating) selectGender(value); }}
+                    >
+                      {value}
+                    </Button>
+                  );
+                })}
+              </div>
+            )}
+
+            {currentSetting && !isPortraitStep && (!isGender || Boolean(currentSetting.gender_description)) && (
+              <SettingDisplay
+                stepKey={currentStepKey}
+                data={currentSetting}
+                isNew={Boolean(generatedContent)}
+              />
+            )}
 
             {isPortraitStep && (
               <StepPortrait
@@ -330,15 +366,25 @@ export default function CreatePage() {
               />
             )}
 
-            {generatedContent && (
-              <SettingDisplay
-                stepKey={currentStepKey}
-                data={generatedContent}
-                isNew
-              />
+            {gameId && generatedContent && characterSettings.world != null && (
+              <p className="mt-3 text-sm text-[var(--text-secondary)]">
+                确认更改后，将重新生成人物背景和形象。
+              </p>
             )}
 
-            {isGenerating && (
+            {isPortraitStep && autoGenError && (
+              <p className="mt-4 text-sm text-[var(--danger-foreground)]" role="alert">
+                {autoGenError}
+              </p>
+            )}
+
+            {isGenerating && isGender && (
+              <p className="text-sm text-[var(--text-secondary)]" role="status">
+                正在根据故事推荐性别，你也可以直接选择。
+              </p>
+            )}
+
+            {isGenerating && !isGender && (
               <NarrativeLoadingState
                 context="character-step"
                 layout="section"
@@ -350,8 +396,7 @@ export default function CreatePage() {
 
             {!isPortraitStep &&
               !isGenerating &&
-              !generatedContent &&
-              characterSettings[currentStepKey] == null &&
+              !currentSetting &&
               !hasBasicInfo && (
                 <p className="border-l-2 border-[var(--border-default)] py-2 pl-3 text-sm text-[var(--text-secondary)]">
                   请先输入角色姓名
@@ -361,8 +406,7 @@ export default function CreatePage() {
             {!isPortraitStep &&
               !isGenerating &&
               generationError &&
-              !generatedContent &&
-              characterSettings[currentStepKey] == null && (
+              !currentSetting && (
                 <div className="mt-4 space-y-3 text-sm text-[var(--text-secondary)]">
                   <p>{generationError}</p>
                   <Button type="button" variant="narrative" size="touch" onClick={() => void handleGenerate()}>
@@ -372,8 +416,8 @@ export default function CreatePage() {
                 </div>
               )}
 
-            {(generatedContent || characterSettings[currentStepKey] != null) &&
-              !isGenerating &&
+            {currentSetting &&
+              !isGenerating && !isSavingStep &&
               !isPortraitStep && (
                 <div className="mt-6 border-t border-[var(--border-default)] pt-5">
                   <FormField
@@ -427,10 +471,8 @@ export default function CreatePage() {
                 type="button"
                 variant="narrative"
                 size="touch"
-                onClick={() => {
-                  setFeedback("");
-                  prevCreationStep();
-                }}
+                disabled={isSavingStep}
+                onClick={() => prevCreationStep()}
               >
                 <ArrowLeft />
                 上一步
@@ -445,7 +487,11 @@ export default function CreatePage() {
               onClick={handleAcceptAndNext}
               disabled={isContinueDisabled}
             >
-              {isPortraitStep && !canContinuePortrait ? (
+              {isSavingStep ? (
+                <><Loader2 className="animate-spin" />正在保存</>
+              ) : isPortraitStep && autoGenError ? (
+                <><RefreshCw />重试生成缺失设定</>
+              ) : isPortraitStep && !canContinuePortrait ? (
                 <>
                   <Loader2 className="animate-spin" />
                   正在准备

@@ -49,6 +49,7 @@ class RoundFinalizer:
         # （items/landmarks/world_model_data/four_week_summaries），
         # 此锁串行化所有富化任务的写阶段，并防止相邻两周的富化线程重叠。
         self._enrichment_lock = threading.Lock()
+        self.defer_post_week_enrichment = False
 
     @property
     def player_state(self):
@@ -102,7 +103,8 @@ class RoundFinalizer:
         logger.info(f"Advanced to 第{player_state.week + 1}周")
 
         new_week = player_state.week
-        self._start_post_week_enrichment(new_week)
+        if not self.defer_post_week_enrichment:
+            self._start_post_week_enrichment(new_week)
 
     def _start_post_week_enrichment(self, new_week: int) -> None:
         """Run non-critical week-end enrichment without blocking the choice response."""

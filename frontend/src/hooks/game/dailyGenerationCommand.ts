@@ -54,3 +54,20 @@ export function isCompleteClientEvent(
       && event.revision >= 1,
   );
 }
+
+/** A completed replacement must not be replayed against the newly loaded revision. */
+export function replacementResume(gameId: number) {
+  const sourceKey = `story101:regenerate-active:${gameId}`;
+  const operationKey = `story101:regenerate-operation:${gameId}`;
+  const cursorKey = `story101:regenerate-cursor:${gameId}`;
+  return {
+    sourceKey,
+    operationKey,
+    cursorKey,
+    clear() {
+      window.sessionStorage.removeItem(sourceKey);
+      window.sessionStorage.removeItem(operationKey);
+      window.sessionStorage.removeItem(cursorKey);
+    },
+  };
+}

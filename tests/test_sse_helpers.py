@@ -5,14 +5,16 @@
 
 from queue import Queue
 from threading import Event, current_thread
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from src.api.routers.gameplay.sse_helpers import (
     _ensure_entity_images_exist, _trigger_round_illustration_generation,
     clear_sse_cache_if_retry, make_sse_event, return_sse_error, stream_choice,
     stream_regenerate, stream_rewrite, stream_round_event)
+from tests.story_edit_case import EDIT, OPTIONS_REPLY, ORIGINAL, UPDATED, editing, snapshots, sse
 
 # Integration tests - SSE stream handling
 pytestmark = pytest.mark.integration
@@ -378,81 +380,41 @@ class TestSSEAsyncFunctions:
                 break
 
     @pytest.mark.asyncio
-    async def test_stream_choice_with_mock(self):
-        """测试流式选择处理"""
-        game_loop = MagicMock()
-        game_loop.process_choice = AsyncMock()
+    @pytest.mark.usefixtures("isolated_story_settings")
+    async def test_stream_choice_persists_state_before_complete_event(self):
+        from src.api.session_store import session_store
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import PROSE
+        from tests.test_weekly_choice_authority import weekly
 
-        mock_result = MagicMock()
-        mock_result.story_continuation = "故事继续..."
-        game_loop.process_choice.return_value = mock_result
-
-        results = []
-        try:
-            async for event in stream_choice(game_loop, 0, 1):
-                results.append(event)
-                if len(results) > 5:
-                    break
-        except Exception:
-            pass
-
-        assert True
+        with weekly("choice") as (game_id, user, loop, calls):
+            session = session_store.get(game_id, user)
+            delivered = []
+            async for frame in stream_choice(loop, 0, game_id, session):
+                if "event: story" in frame or "event: complete" in frame:
+                    latest = get_game_db().load_saved_game(game_id, user)
+                    assert latest["round_history"][-1]["story_continuation"] == PROSE
+                    assert latest["current_event_data"] is None
+                    delivered.append(frame)
+            assert len(delivered) == 2 and calls
 
     @pytest.mark.asyncio
-    async def test_stream_choice_persists_state_before_complete_event(self, monkeypatch):
-        """SSE choice complete must not be emitted before the choice result is persisted."""
-        from src.api.routers.gameplay import sse_helpers
+    @pytest.mark.usefixtures("isolated_story_settings")
+    async def test_stream_choice_failure_emits_no_complete_or_persistence(self):
+        import httpx
 
-        saved = {"called": False}
+        from src.api.session_store import session_store
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import saved_story
 
-        class FakeDb:
-            def save_game_progress(self, game_id, state):
-                saved["called"] = True
-                saved["game_id"] = game_id
-                saved["state"] = state
-
-        result = {
-            "story_continuation": "选择后的故事",
-            "summary": "小结",
-            "need_weekly_summary": False,
-            "game_over": False,
-        }
-        state = {"round_history": [{"story_continuation": "选择后的故事"}]}
-
-        game_loop = MagicMock()
-        game_loop.make_round_choice = MagicMock(return_value=result)
-        game_loop.get_state = MagicMock(return_value=state)
-
-        monkeypatch.setattr(sse_helpers, "get_db", lambda: FakeDb())
-
-        async for event in stream_choice(game_loop, 0, 456):
-            if "event: complete" in event:
-                assert saved["called"] is True
-                assert saved["game_id"] == 456
-                assert saved["state"] == state
-                break
-
-    @pytest.mark.asyncio
-    async def test_stream_choice_failure_emits_no_complete_or_persistence(self, monkeypatch):
-        """A rejected choice must not publish a new story for media consumers."""
-        from src.ai.story_exceptions import StoryContinuationFailure
-        from src.api.routers.gameplay import sse_helpers
-
-        class ImmediateExecutor:
-            def submit(self, callback):
-                callback()
-
-        game_loop = MagicMock()
-        game_loop.make_round_choice.side_effect = StoryContinuationFailure("provider unavailable")
-        persist = MagicMock()
-        monkeypatch.setattr(sse_helpers, "_get_sse_thread_pool", lambda: ImmediateExecutor())
-        monkeypatch.setattr(sse_helpers, "_persist_choice_state", persist)
-
-        events = [event async for event in stream_choice(game_loop, 0, 456)]
-
-        assert any("event: error" in event for event in events)
-        assert not any("event: complete" in event for event in events)
-        persist.assert_not_called()
+        error = httpx.Response(400, json={"error": {"code": "invalid", "message": "rejected"}})
+        with saved_story(*([error] * 10), daily=False) as (game_id, user, loop, calls):
+            before = get_game_db().load_game_state(game_id)
+            stream = stream_choice(loop, 0, game_id, session_store.get(game_id, user))
+            frames = [frame async for frame in stream]
+            assert "event: error" in frames[-1] and calls
+            assert all("event: complete" not in frame and "event: story" not in frame for frame in frames)
+            assert get_game_db().load_game_state(game_id) == before
 
 
 class TestSSEFunctionsExist:
@@ -487,288 +449,34 @@ class TestSSEFunctionsExist:
         assert callable(stream_rewrite)
 
 
+@pytest.mark.usefixtures("story_edit_db")
 class TestStreamRewrite:
-    """流式改写功能测试"""
+    """Only the committed weekly revision is visible to an SSE subscriber."""
 
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_basic(self):
-        """测试基本流式改写"""
-        game_loop = MagicMock()
-        game_loop.player_state = MagicMock()
-        game_loop.player_state.round_history = []
-        game_loop.player_state.character_settings = {}
-        game_loop.player_state.to_dict = MagicMock(return_value={})
-        game_loop.current_event = None
+    def test_stream_rewrite_persists_current_event_data(self, client):
+        verdict = '{"issues":[],"should_retry":false}'
+        with editing(UPDATED, verdict, OPTIONS_REPLY, daily=False, legacy=True) as (loop, calls, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite-stream", json=EDIT, headers=headers)
+            events = sse(response)
+            assert [kind for kind, _ in events] == ["status", "complete"]
+            assert events[-1][1]["new_story"] == UPDATED
+            assert events[-1][1]["event"] == loop.current_event.model_dump()
+            assert loop.current_event.event_description == UPDATED
+            saved = snapshots(loop.game_id)
+            assert len(saved) == 2
+            assert saved[-1]["current_event_data"] == loop.player_state.current_event_data
+            assert saved[-1]["current_event_data"]["story_text"] == UPDATED
+            assert len(calls) == 3
+            assert UPDATED in calls[2][0]["messages"][-1]["content"]
+            assert UPDATED in calls[1][0]["messages"][-1]["content"]
 
-        # Mock AI generator
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment = MagicMock(return_value="改写后的故事内容")
-
-        results = []
-        async for event in stream_rewrite(
-            game_loop=game_loop,
-            game_id=1,
-            full_story="原始故事",
-            segment_to_replace="故事",
-            user_instruction="让故事更精彩",
-            language="zh",
-        ):
-            results.append(event)
-            if len(results) > 10:  # 限制事件数量
-                break
-
-        # 验证生成了事件
-        assert len(results) >= 1
-        # 第一个事件应该是 status
-        assert "status" in results[0] or "rewriting" in results[0]
-
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_with_session(self):
-        """测试带 session 的流式改写"""
-        game_loop = MagicMock()
-        game_loop.player_state = MagicMock()
-        game_loop.player_state.round_history = []
-        game_loop.player_state.character_settings = {}
-        game_loop.player_state.to_dict = MagicMock(return_value={})
-        game_loop.current_event = None
-
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment = MagicMock(return_value="改写后的故事")
-
-        # Mock session with cache
-        session = MagicMock()
-        session.cache_sse_chunk = MagicMock(return_value=1)
-        session.clear_sse_cache = MagicMock()
-
-        results = []
-        async for event in stream_rewrite(
-            game_loop=game_loop,
-            game_id=1,
-            full_story="原始故事",
-            segment_to_replace="故事",
-            user_instruction="修改",
-            language="zh",
-            session=session,
-        ):
-            results.append(event)
-            if len(results) > 10:
-                break
-
-        # 验证 complete 事件
-        complete_events = [e for e in results if "complete" in e]
-        assert len(complete_events) >= 1
-
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_updates_current_event(self):
-        """测试改写后更新 current_event"""
-        game_loop = MagicMock()
-        game_loop.player_state = MagicMock()
-        game_loop.player_state.round_history = []
-        game_loop.player_state.character_settings = {}
-        game_loop.player_state.to_dict = MagicMock(return_value={})
-
-        # Mock current_event
-        mock_event = MagicMock()
-        mock_event.event_description = "原始事件描述"
-        mock_event.model_dump = MagicMock(return_value={"event_description": "原始事件描述"})
-        game_loop.current_event = mock_event
-
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment = MagicMock(return_value="新的事件描述")
-
-        results = []
-        async for event in stream_rewrite(
-            game_loop=game_loop,
-            game_id=1,
-            full_story="原始事件描述",
-            segment_to_replace="原始",
-            user_instruction="修改",
-            language="zh",
-        ):
-            results.append(event)
-            if len(results) > 10:
-                break
-
-        # 验证 current_event 被更新
-        assert game_loop.current_event.event_description == "新的事件描述"
-
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_persists_current_event_data(self):
-        """流式改写完成后必须持久化当前事件，避免刷新后回到旧故事。"""
-        game_loop = MagicMock()
-        game_loop.player_state = MagicMock()
-        game_loop.player_state.round_history = []
-        game_loop.player_state.character_settings = {}
-        game_loop.player_state.current_event_data = {
-            "event_description": "原始事件描述",
-            "options": [{"text": "继续"}],
-        }
-        game_loop.player_state.to_dict = MagicMock(
-            return_value={
-                "current_event_data": {
-                    "event_description": "新的事件描述",
-                    "options": [{"text": "继续"}],
-                }
-            }
-        )
-
-        mock_event = MagicMock()
-        mock_event.event_description = "原始事件描述"
-        mock_event.model_dump = MagicMock(
-            return_value={
-                "event_description": "新的事件描述",
-                "options": [{"text": "继续"}],
-            }
-        )
-        game_loop.current_event = mock_event
-
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment = MagicMock(return_value="新的事件描述")
-        game_loop.get_state = MagicMock(return_value=game_loop.player_state)
-
-        mock_db = MagicMock()
-        with patch("src.api.routers.gameplay.sse_helpers.get_db", return_value=mock_db):
-            results = []
-            async for event in stream_rewrite(
-                game_loop=game_loop,
-                game_id=1,
-                full_story="原始事件描述",
-                segment_to_replace="原始",
-                user_instruction="修改",
-                language="zh",
-            ):
-                results.append(event)
-                if len(results) > 10:
-                    break
-
-        assert game_loop.player_state.current_event_data["event_description"] == "新的事件描述"
-        mock_db.save_game_progress.assert_called_once_with(1, game_loop.player_state)
-
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_with_world_model(self):
-        """测试改写时构建 WorldModel"""
-        game_loop = MagicMock()
-        game_loop.player_state = MagicMock()
-        game_loop.player_state.round_history = [
-            {"summary": "第一轮故事"},
-            {"summary": "第二轮故事"},
-        ]
-        game_loop.player_state.character_settings = {"name": "主角"}
-        game_loop.player_state.to_dict = MagicMock(return_value={"name": "主角"})
-        game_loop.current_event = None
-
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment = MagicMock(return_value="改写后的故事")
-
-        results = []
-        async for event in stream_rewrite(
-            game_loop=game_loop,
-            game_id=1,
-            full_story="原始故事",
-            segment_to_replace="故事",
-            user_instruction="修改",
-            language="zh",
-        ):
-            results.append(event)
-            if len(results) > 10:
-                break
-
-        # 验证调用参数包含 world_model 和 player_state
-        call_args = game_loop.ai_generator.rewrite_story_segment.call_args
-        assert call_args is not None
-        # 验证传递了 character_settings
-        assert call_args[1].get("character_settings") == {"name": "主角"}
-
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_error_handling(self):
-        """测试改写错误处理"""
-        game_loop = MagicMock()
-        game_loop.player_state = None
-        game_loop.current_event = None
-
-        # Mock AI generator to raise error
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment = MagicMock(
-            side_effect=Exception("AI 服务不可用")
-        )
-
-        results = []
-        async for event in stream_rewrite(
-            game_loop=game_loop,
-            game_id=1,
-            full_story="原始故事",
-            segment_to_replace="故事",
-            user_instruction="修改",
-            language="zh",
-        ):
-            results.append(event)
-            if len(results) > 10:
-                break
-
-        # 验证生成了错误事件
-        error_events = [e for e in results if "error" in e.lower()]
-        assert len(error_events) >= 1
-
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_noop_failure_does_not_complete_or_persist(self):
-        """A rejected no-op rewrite must remain an error all the way through SSE."""
-        from src.ai.story_exceptions import StoryRewriteFailure
-
-        game_loop = MagicMock()
-        game_loop.player_state = None
-        game_loop.current_event = MagicMock()
-        game_loop.current_event.event_description = "原始故事"
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment.side_effect = StoryRewriteFailure(
-            "Story rewrite did not change the submitted story"
-        )
-
-        results = [
-            event
-            async for event in stream_rewrite(
-                game_loop=game_loop,
-                game_id=1,
-                full_story="原始故事",
-                segment_to_replace="原始故事",
-                user_instruction="把语气改得更紧张",
-                language="zh",
-            )
-        ]
-
-        assert any("error" in event.lower() for event in results)
-        assert not any('"new_story": "原始故事"' in event for event in results)
-        assert game_loop.current_event.event_description == "原始故事"
-
-    @pytest.mark.asyncio
-    async def test_stream_rewrite_empty_result(self):
-        """测试改写返回空结果时生成错误事件"""
-        game_loop = MagicMock()
-        game_loop.player_state = MagicMock()
-        game_loop.player_state.round_history = []
-        game_loop.player_state.character_settings = {}
-        game_loop.player_state.to_dict = MagicMock(return_value={})
-        game_loop.current_event = None
-
-        # Mock AI generator to return None - 这会触发错误
-        game_loop.ai_generator = MagicMock()
-        game_loop.ai_generator.rewrite_story_segment = MagicMock(return_value=None)
-
-        results = []
-        async for event in stream_rewrite(
-            game_loop=game_loop,
-            game_id=1,
-            full_story="原始故事",
-            segment_to_replace="故事",
-            user_instruction="修改",
-            language="zh",
-        ):
-            results.append(event)
-            if len(results) > 10:
-                break
-
-        # 验证生成了错误事件（因为返回 None 会被视为失败）
-        error_events = [e for e in results if "error" in e.lower()]
-        assert len(error_events) >= 1
+    @pytest.mark.parametrize("draft", [ORIGINAL, "", "超出选区的整篇故事。"])
+    def test_stream_rewrite_error_does_not_complete_or_persist(self, client, draft):
+        with editing(draft, daily=False) as (loop, _calls, headers):
+            response = client.post(f"/api/games/{loop.game_id}/rewrite-stream", json=EDIT, headers=headers)
+            assert [kind for kind, _ in sse(response)] == ["status", "error"]
+            assert loop.current_event.event_description == ORIGINAL
+            assert len(snapshots(loop.game_id)) == 1
 
 
 class TestSSEConnectionLimits:
@@ -990,63 +698,32 @@ class TestStreamRegenerateRegression:
     """Regression tests for stream_regenerate to prevent breaking fixes."""
 
     @pytest.mark.asyncio
-    async def test_last_round_full_story_cleared_to_empty_string_not_none(self, monkeypatch):
-        """
-        Regression test: Ensure last_round_full_story is cleared to empty string, not None.
+    @pytest.mark.usefixtures("isolated_story_settings")
+    async def test_last_round_full_story_cleared_to_empty_string_not_none(self):
+        from src.api.session_store import session_store
+        from src.database.singletons import get_game_db
+        from src.game.state import PlayerState
+        from tests.story_commit_fixture import GENERATION, PROSE, saved_story
 
-        Bug: Setting last_round_full_story to None caused Pydantic validation error
-        when session was auto-restored: "Input should be a valid string".
-        Fix: Set to empty string "" instead of None.
-        """
-        # Use a real PlayerState object to properly test the behavior
-        from src.game.state.player_state import PlayerState
-
-        # Create a real PlayerState with initial content
-        player_state = PlayerState(
-            character_settings={},
-            week=5,
-            current_round=2,
-            last_round_full_story="Previous story content",
-        )
-        player_state.round_history = [
-            {"week": 5, "round": 2, "summary": "Current round"},
-            {"week": 5, "round": 1, "summary": "Previous round"},
-        ]
-
-        # Mock game_loop with real player_state
-        mock_game_loop = MagicMock()
-        mock_game_loop.player_state = player_state
-        monkeypatch.setattr(
-            'src.api.routers.gameplay.sse_helpers._persist_generated_event_state',
-            lambda *args: True,
-        )
-
-        # Mock generate_round_event to return a valid event
-        from src.ai.models import GameEvent, EventOption
-        mock_event = GameEvent(event_description="Regenerated story", options=[
-            EventOption(text="Continue", effects={}),
-            EventOption(text="Wait", effects={}),
-        ])
-        mock_game_loop.generate_round_event = MagicMock(return_value=mock_event)
-
-        # Verify initial state
-        assert player_state.last_round_full_story == "Previous story content"
-
-        # Call stream_regenerate
-        generator = stream_regenerate(mock_game_loop, game_id=296)
-
-        # This is the successful persistence path; save failures deliberately
-        # restore the old state and have separate failure-injection coverage.
-        async for _ in generator:
-            pass
-
-        # Verify the fix: last_round_full_story should be "" (empty string), not None
-        assert (
-            player_state.last_round_full_story == ""
-        ), f"last_round_full_story should be empty string, got {player_state.last_round_full_story!r}"
-        assert isinstance(
-            player_state.last_round_full_story, str
-        ), f"last_round_full_story should be string type, got {type(player_state.last_round_full_story)}"
+        with saved_story(*GENERATION, daily=False) as (game_id, user_id, loop, calls):
+            state = loop.player_state
+            state.week, state.current_round = 5, 2
+            state.last_round_full_story = "Previous story content"
+            prior = {"week": 5, "round": 1, "summary": "Previous round"}
+            state.round_history = [
+                {"week": 5, "round": 2, "summary": "Current round"}, prior
+            ]
+            assert get_game_db().save_game_progress(game_id, state)
+            stream = stream_regenerate(loop, game_id, session_store.get(game_id, user_id))
+            result = "".join([frame async for frame in stream])
+            assert "event: complete" in result and len(calls) == 3
+            restored = PlayerState.from_dict(get_game_db().load_saved_game(game_id, user_id))
+            assert restored.last_round_full_story == state.last_round_full_story == ""
+            assert prior in restored.round_history
+            assert restored.current_event_data["event_description"] == PROSE
+            loop.load_game(get_game_db().load_saved_game(game_id, user_id))
+            assert loop.current_event.event_description == PROSE
+            assert loop.player_state.last_round_full_story == ""
 
     @pytest.mark.asyncio
     async def test_session_can_restore_after_regenerate(self):

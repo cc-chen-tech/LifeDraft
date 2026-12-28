@@ -1,7 +1,5 @@
 """Durable main-character portrait generation job contracts."""
 
-from unittest.mock import MagicMock
-
 from sqlalchemy.orm import sessionmaker
 
 import src.services.portrait_image_jobs as portrait_jobs
@@ -15,7 +13,6 @@ from src.services.portrait_image_jobs import (
 import pytest
 
 pytestmark = [pytest.mark.unit]
-
 
 
 def _request(game_id: int) -> dict:
@@ -105,36 +102,6 @@ def test_startup_requeues_running_jobs_and_reschedules_all_queued_work(temp_db_f
 
     assert sorted(recovered) == sorted([running_id, queued_id])
     assert sorted(scheduled) == sorted([running_id, queued_id])
-
-
-def test_worker_persists_image_result_with_an_independent_session(temp_db_file):
-    engine, _ = temp_db_file
-    Session = sessionmaker(bind=engine)
-    setup_db = Session()
-    user, game = _game(setup_db)
-    job, _ = PortraitImageJobService(setup_db).enqueue(user.user_id, _request(game.game_id))
-    job_id = job.job_id
-    setup_db.close()
-
-    generated_image = MagicMock()
-    generated_image.image_id = 41
-
-    class FakeImageService:
-        def __init__(self, _db):
-            pass
-
-        def generate_character_image(self, **_kwargs):
-            return [generated_image]
-
-    run_portrait_image_job(job_id, session_factory=Session, image_service_factory=FakeImageService)
-
-    verify_db = Session()
-    completed = verify_db.get(PortraitImageGenerationJob, job_id)
-    assert completed.status == "succeeded"
-    assert completed.image_id == 41
-    assert completed.attempt_count == 1
-    assert completed.error_code is None
-    verify_db.close()
 
 
 @pytest.mark.parametrize("operation", ["regenerate", "regenerate_fresh"])

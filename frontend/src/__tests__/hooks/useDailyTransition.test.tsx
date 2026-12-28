@@ -58,6 +58,7 @@ describe("useDailyTransition", () => {
     act(() => {
       window.dispatchEvent(new CustomEvent("story2:daily-settlement", {
         detail: {
+          choiceText: "去菜场找顾师傅",
           transitionText: "决定的余温仍在，时间却已把故事带向明日。",
           nextTimeline: playerState().timeline,
         },
@@ -67,6 +68,7 @@ describe("useDailyTransition", () => {
 
     act(() => jest.advanceTimersByTime(999));
     expect(result.current.active?.transitionText).toContain("时间");
+    expect(result.current.active?.choiceText).toBe("去菜场找顾师傅");
 
     act(() => jest.advanceTimersByTime(1));
     expect(result.current.active).toBeNull();
@@ -149,6 +151,17 @@ describe("useDailyTransition", () => {
       }),
     );
 
+    const failedChoice = renderHook(() =>
+      useDailyTransition({
+        isDailyTimeline: true,
+        hasCurrentOptions: true,
+        phase: "error",
+        storyText: "第二天故事",
+        playerState: state,
+      }),
+    );
+    expect(failedChoice.result.current.active).toBeNull();
+    expect(result.current.active?.choiceText).toBe("接受邀请");
     expect(result.current.active?.transitionText).toBe(
       "那份心意安静落定，时间随之走向新的一天。",
     );

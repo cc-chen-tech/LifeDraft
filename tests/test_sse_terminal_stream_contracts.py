@@ -3,6 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+from tests.story_commit_fixture import saved_story
+
 from src.api.routers.gameplay.sse_helpers import (
     _set_generation_resume_view,
     build_event_generation_key,
@@ -15,7 +18,6 @@ from src.api.services.event_generation_operation import (
 )
 
 pytestmark = [pytest.mark.unit]
-
 
 
 class _Event:
@@ -80,6 +82,7 @@ async def test_conflicting_active_operation_returns_an_sse_error():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_story_settings")
 async def test_terminal_wait_and_resume_view_are_deterministic():
     loop = _Loop(week=8, round_number=3)
     session = _Session()
@@ -90,15 +93,20 @@ async def test_terminal_wait_and_resume_view_are_deterministic():
     assert snapshot.status == "completed"
     assert snapshot.result.model_dump() == {"event_id": 74}
 
-    _set_generation_resume_view(loop, 74, "generating")
-    assert loop.player_state.resume_view == {
-        "phase": "generating",
-        "story_text": "",
-        "round_summary": "",
-        "summary_text": "",
-        "error": "",
-        "completed_week": 8,
-        "completed_round": 3,
-    }
-    _set_generation_resume_view(loop, 74, "options")
+    # With no state to save, even the in-process view must stay unchanged.
+    assert not _set_generation_resume_view(loop, 74, "generating")
     assert loop.player_state.resume_view is None
+
+    with saved_story(daily=False, current=False) as (game_id, _, saved_loop, _calls):
+        assert _set_generation_resume_view(saved_loop, game_id, "generating")
+        assert saved_loop.player_state.resume_view == {
+            "phase": "generating",
+            "story_text": "",
+            "round_summary": "",
+            "summary_text": "",
+            "error": "",
+            "completed_week": saved_loop.player_state.week,
+            "completed_round": saved_loop.player_state.current_round,
+        }
+        assert _set_generation_resume_view(saved_loop, game_id, "options")
+        assert saved_loop.player_state.resume_view is None

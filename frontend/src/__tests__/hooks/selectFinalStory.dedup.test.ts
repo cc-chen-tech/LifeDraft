@@ -27,22 +27,22 @@ describe("selectFinalStory — 防止文本重复", () => {
     expect(result.remainingText).toBeUndefined();
   });
 
-  it("前端不是后端的前缀时应直接使用后端故事", () => {
+  it("分叉时保留已读内容并停止拼接", () => {
     // 后端重写/ divergence 的情况
     const frontend = "第一章：开局。你走左边。";
     const backend = "第一章：开局。你走右边。第二章：发现宝藏。";
     const result = selectFinalStory(backend, frontend);
 
     // 前端不是后端的前缀，不应尝试切片追加
-    expect(result.useBackend).toBe(true);
-    expect(result.finalStory).toBe(backend);
+    expect(result.useBackend).toBe(false);
+    expect(result.finalStory).toBe(frontend);
     expect(result.remainingText).toBeUndefined();
   });
 
-  it("前端极短时应直接使用后端故事", () => {
+  it("一个字的分叉也不能覆盖", () => {
     const result = selectFinalStory("很长的后端故事", "短");
-    expect(result.useBackend).toBe(true);
-    expect(result.finalStory).toBe("很长的后端故事");
+    expect(result.useBackend).toBe(false);
+    expect(result.finalStory).toBe("短");
   });
 
   it("后端明显短于前端时应优先前端", () => {

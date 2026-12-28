@@ -50,20 +50,16 @@ def validate_third_person(story_text: str, context: dict) -> Tuple[bool, str, di
     from src.ai.narrative_perspective import without_attributed_speech
 
     first_person_count = 0
-    sentences = re.split(r"[。！？\n]", without_attributed_speech(story_text))
+    narrative = without_attributed_speech(story_text, context.get("available_people"))
+    sentences = re.split(r"[。！？\r\n]", narrative)
     total_sentences = len([s for s in sentences if s.strip()])
 
     for sentence in sentences:
         sentence = sentence.strip()
         if not sentence:
             continue
-        # 排除在引号内的句子（对话中的"我"是合理的）
-        if re.match(r'^[""「『]', sentence):
-            continue
-        # 检查以第一人称动词开头的非对话句
-        if re.match(
-            r"^[^"
-            "「『]*我(?:想|觉得|认为|决定|走|看|说|听|感到|发现|知道|明白|记得|需要|必须|应该|可以|能|会|要|把|被|在|从|向|对|给|跟|和)",
+        if re.search(
+            r"我(?:想|觉得|认为|决定|走|看|说|听|感到|发现|知道|明白|记得|需要|必须|应该|可以|能|会|要|把|被|在|从|向|对|给|跟|和)",
             sentence,
         ):
             first_person_count += 1
@@ -106,6 +102,15 @@ def validate_no_meta_narration(story_text: str, context: dict) -> Tuple[bool, st
     for pattern in meta_patterns:
         matches = re.finditer(pattern, story_text)
         for match in matches:
+            # A character can offer to write a letter. Exempt only that verb
+            # at the start of a closed line of dialogue, never the whole quote.
+            if (
+                match.group().endswith("写")
+                and re.search(r"[\u3400-\u9fff](?:说|道)[：:]“$", story_text[max(0, match.start() - 4):match.start()])
+                and re.match(r"(?:一?封)?(?:信|家书|荐书|推荐信)(?=[，。！？、])[^“”\n]*”",
+                             story_text[match.end():match.end() + 256])
+            ):
+                continue
             start = max(0, match.start() - 20)
             end = min(len(story_text), match.end() + 20)
             violations.append(story_text[start:end])

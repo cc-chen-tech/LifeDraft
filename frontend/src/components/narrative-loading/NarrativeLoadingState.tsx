@@ -26,6 +26,7 @@ interface NarrativeLoadingStateBaseProps {
   contextLabel?: string;
   delayed?: boolean;
   className?: string;
+  children?: React.ReactNode;
 }
 
 interface NarrativeLoadingStateActiveProps extends NarrativeLoadingStateBaseProps {
@@ -53,6 +54,7 @@ export function NarrativeLoadingState({
   transport,
   onAction,
   className,
+  children,
 }: NarrativeLoadingStateProps) {
   const copy = resolveNarrativeLoadingCopy({
     context,
@@ -80,6 +82,7 @@ export function NarrativeLoadingState({
           {copy.actionLabel}
         </button>
       )}
+      {children}
     </section>
   );
 }

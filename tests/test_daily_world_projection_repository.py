@@ -11,6 +11,7 @@ from src.database.models import (
     DailyWorldProjection,
     DailyWorldProjectionAttempt,
     DailyWorldProjectionRepairAudit,
+    Game,
 )
 from src.services.daily_world_projection_repository import (
     DailyWorldProjectionRepository,
@@ -25,9 +26,10 @@ REPAIR_SOURCE_HASH = "a" * 64
 
 
 @pytest.fixture
-def frozen_now() -> datetime:
-    """Use a near-future instant so newly enqueued work is due."""
-
+def frozen_now(db_session) -> datetime:
+    """Use a live game and a near-future instant so newly enqueued work is due."""
+    db_session.add(Game(game_id=73, initial_state={}))
+    db_session.flush()
     return datetime.utcnow() + timedelta(minutes=1)
 
 

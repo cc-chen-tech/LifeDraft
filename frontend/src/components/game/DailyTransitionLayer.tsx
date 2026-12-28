@@ -3,16 +3,19 @@
 import { RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { GenerationFailureDetails, generationFailureSummary } from "./GenerationFailureDetails";
 import type { DailyGenerationCommandState } from "@/hooks/game/dailyGenerationCommand";
 import { formatDailyDate } from "@/lib/dailyTransition";
 
 
 export function DailyTransitionLayer({
+  choiceText,
   transitionText,
   nextDate,
   generation,
   onRetry,
 }: {
+  choiceText?: string;
   transitionText: string;
   nextDate: string;
   generation: DailyGenerationCommandState;
@@ -38,9 +41,19 @@ export function DailyTransitionLayer({
         <span className="h-px flex-1 bg-gradient-to-l from-transparent to-[var(--border-default)]" />
       </div>
 
-      <p className="max-w-2xl font-serif text-[clamp(1.5rem,4vw,2.35rem)] font-medium leading-[1.65] tracking-[0.06em] text-[var(--text-primary)]">
-        {transitionText}
+      {(choiceText || isFailed) && (
+        <p className="mb-3 text-xs tracking-[0.16em] text-[var(--text-secondary)]">
+          选择已保存
+        </p>
+      )}
+      <p className="max-w-2xl break-words font-serif text-[clamp(1.5rem,4vw,2.35rem)] font-medium leading-[1.65] tracking-[0.06em] text-[var(--text-primary)]">
+        {choiceText || transitionText}
       </p>
+      {choiceText && (
+        <p className="mt-4 font-serif text-sm leading-relaxed text-[var(--text-secondary)]">
+          {transitionText}
+        </p>
+      )}
 
       <div className="mt-10 flex flex-col items-center gap-3">
         <p className="text-[0.68rem] font-medium uppercase tracking-[0.28em] text-[var(--text-secondary)]">
@@ -55,14 +68,13 @@ export function DailyTransitionLayer({
         <div className="mt-9 flex flex-col items-center gap-4">
           <div role="alert" className="space-y-2">
             <p className="text-sm font-medium text-[var(--text-primary)]">
-              {generation.failure?.summary
-                || generation.failure?.message
-                || "故事生成未能完成"}
+              {generationFailureSummary(generation.failure)}
             </p>
             <p className="text-xs text-[var(--text-secondary)]">
-              下一日故事暂未生成，可以再次尝试。
+              重试只会生成下一日的故事，无需重新选择。
             </p>
           </div>
+          <GenerationFailureDetails failure={generation.failure} attempt={generation.attempt} />
           <Button variant="outline" size="sm" onClick={onRetry}>
             <RefreshCw className="mr-2 h-3.5 w-3.5" />
             再次生成

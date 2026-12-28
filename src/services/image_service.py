@@ -6,21 +6,27 @@
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from sqlalchemy.orm import Session
 
+from config.prompts._helpers import scene_era_label, scene_redraw_prompt
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError,
                                      ImageProviderError)
 from src.database.models import Image as ImageModel
+from src.database.models import SceneImage
 from src.services.image import ImageContentError as ImageContentError
 from src.services.image import ImageProviderServiceError as ImageProviderServiceError
 from src.services.image import ImageServiceError as ImageServiceError
 from src.services.image.character_service import CharacterImageService
+from src.services.image.ownership import ImageWriteOrigin, StoredImage
 from src.services.image.scene_service import SceneImageService
 from src.services.image.scene_prefetch import DailyScene, PreparedScene
+from src.services.image.scene_source import (
+    SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_source,
+)
 from src.services.image_storage import ImageStorageService
 from src.services.portrait_selection import selected_portrait
 from src.game.story_origin import canonical_story_settings
@@ -49,6 +55,10 @@ def shutdown_image_thread_pool(wait: bool = True) -> None:
     if _image_thread_pool is not None:
         _image_thread_pool.shutdown(wait=wait)
         _image_thread_pool = None
+
+
+class SceneRedrawConflict(ImageServiceError):
+    """Another redraw already replaced the image that this request edited."""
 
 
 class ImageService:
@@ -114,6 +124,7 @@ class ImageService:
         feedback: Optional[str] = None,
         reference_image_url: Optional[str] = None,
         keep_old_active: bool = False,
+        defer_activation: bool = False,
     ) -> List[ImageModel]:
         """生成人物全身像图片"""
         return self._character_service.generate_character_image(
@@ -128,6 +139,7 @@ class ImageService:
             feedback=feedback,
             reference_image_url=reference_image_url,
             keep_old_active=keep_old_active,
+            candidate_only=defer_activation,
         )
 
     def regenerate_image(
@@ -136,6 +148,7 @@ class ImageService:
         feedback: Optional[str] = None,
         new_description: Optional[str] = None,
         defer_activation: bool = False,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> List[ImageModel]:
         """重新生成图片（保持人物一致性）"""
         return self._character_service.regenerate_image(
@@ -143,6 +156,7 @@ class ImageService:
             feedback=feedback,
             new_description=new_description,
             defer_activation=defer_activation,
+            expected_origin=expected_origin,
             build_description_func=self._build_description_from_settings,
             extract_era_func=self._extract_era_from_settings,
         )
@@ -152,17 +166,19 @@ class ImageService:
         image_id: int,
         use_deepseek_prompt: bool = True,
         defer_activation: bool = False,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> List[ImageModel]:
         """完全重新生成图片（抛弃历史修改）"""
         return self._character_service.regenerate_fresh_image(
             image_id=image_id,
             use_deepseek_prompt=use_deepseek_prompt,
             defer_activation=defer_activation,
+            expected_origin=expected_origin,
             build_description_func=self._build_description_from_settings,
             extract_era_func=self._extract_era_from_settings,
         )
 
-    def delete_image_files(self, images: List[ImageModel]) -> None:
+    def delete_image_files(self, images: Sequence[Union[ImageModel, StoredImage]]) -> None:
         """Remove files only after their database images have been deactivated."""
         self._character_service._delete_image_files(images)
 
@@ -181,7 +197,7 @@ class ImageService:
                 character_settings=scene.character_settings, player_name=scene.player_name,
                 player_image_id=portrait_id, week=scene.day_index // 7,
                 get_player_image_func=lambda *_: (reference, loaded_id),
-                speculative=True,
+                speculative=True, story_date=scene.story_date,
             )
         except (ContentInspectionError, ImageContentError):
             return PreparedScene(portrait_id, None)
@@ -199,6 +215,8 @@ class ImageService:
         week: Optional[int] = None,
         story_date: Optional[str] = None,
         day_index: Optional[int] = None,
+        source_key: Optional[str] = None,
+        guard: Optional[SceneSourceGuard] = None,
     ):
         """自动生成每轮场景插画"""
         return self._scene_service.generate_round_scene_image(
@@ -212,7 +230,9 @@ class ImageService:
             week=week,
             story_date=story_date,
             day_index=day_index,
-            get_week_func=self._get_current_week_from_db,  # type: ignore[arg-type]
+            source_key=source_key,
+            guard=guard,
+            get_week_func=lambda: self._get_current_week_from_db(game_id),
             get_player_image_func=self._get_player_image_base64,
         )
 
@@ -267,85 +287,104 @@ class ImageService:
         user_prompt: str,
         current_scene_id: int,
         player_image_id: Optional[int] = None,
-    ) -> ImageModel:
+        guard: Optional[SceneSourceGuard] = None,
+        day_index: Optional[int] = None,
+        story_date: Optional[str] = None,
+    ) -> SceneImage:
         """基于用户输入重新生成每轮场景插画"""
-        from src.database.models import SceneImage
+        from datetime import datetime
 
         logger.info(f"Regenerating round {round_number} scene for game {game_id}")
         logger.debug(f"User prompt: {user_prompt[:100]}...")
 
-        # 从数据库获取 character_settings
+        # A stale redraw must not create an unrelated scene in the current week.
+        selected = self.db.query(SceneImage).filter(
+            SceneImage.scene_id == current_scene_id,
+            SceneImage.game_id == game_id,
+            SceneImage.round_number == round_number,
+        )
+        current_scene = selected.populate_existing().first()
+        if current_scene is None:
+            raise ValueError("场景插画已变更，请刷新后重试")
+        week = int(current_scene.week)
+        source = scene_source(saved_scene_state(self.db, game_id), week, round_number)
+        if guard is not None:
+            source = guard(week, round_number, source)
+        if source.day_index is not None and (
+            day_index not in (None, source.day_index)
+            or story_date not in (None, source.story_date)
+        ):
+            raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
+        # A failed deletion can leave the replacement with the same scene_id. An old
+        # client must not redraw that newer image using a request for the prior prose.
+        stage = str(current_scene.stage)
+        stale_text = not source.accepts_text(story_text, stage, redraw=True)
+        if not source.includes(current_scene) or stale_text:
+            raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
+        # Each render gets a unique path. Capture the version before the provider call.
+        old_source_key = current_scene.source_key
+        old_storage_path = current_scene.storage_path
+        old_storage_type = current_scene.storage_type
+        story_date = source.story_date or self._scene_date(current_scene)
+
         db_character_settings, db_player_name = self._get_character_settings_from_db(game_id)
-        effective_character_settings = db_character_settings or character_settings
         effective_player_name = db_player_name or player_name
 
-        char_info = self._build_char_info(effective_character_settings, effective_player_name)
-
         try:
-            # 分析故事选择场景
-            scene_desc, illustration_prompt = self.image_client.analyze_story_for_illustration(
-                story_text=story_text[:2000],
-                character_info=char_info,
-            )
+            # The displayed quote is authoritative even beyond the analyzer's input window.
+            scene_desc = str(current_scene.scene_description or "")
+            if not scene_desc.strip():
+                # Legacy images may have no saved quote at all.
+                scene_desc, _ = self.image_client.analyze_story_for_illustration(
+                    story_text=(source.story_text or story_text)[:2000],
+                    character_info=self._build_char_info(
+                        db_character_settings or character_settings, effective_player_name
+                    ),
+                )
 
-            combined_prompt = f"""{user_prompt}
-
-场景：{scene_desc}
-{illustration_prompt}"""
-
-            logger.debug(f"Combined prompt: {combined_prompt[:100]}...")
-
-            # 获取参考图片
-            reference_urls = []
+            reference_url = None
             referenced_image_ids = []
 
-            # 获取当前场景插画作为参考
-            current_scene = (
-                self.db.query(SceneImage).filter(SceneImage.scene_id == current_scene_id).first()
-            )
+            try:
+                image_data = self.storage_service.get_image_data(
+                    str(current_scene.storage_path),  # type: ignore[arg-type]
+                    str(current_scene.storage_type) if current_scene.storage_type else None,  # type: ignore[arg-type]
+                )
+                if image_data:
+                    import base64
 
-            if current_scene:
-                try:
-                    image_data = self.storage_service.get_image_data(
-                        str(current_scene.storage_path),  # type: ignore[arg-type]
-                        str(current_scene.storage_type) if current_scene.storage_type else None,  # type: ignore[arg-type]
+                    ext = current_scene.storage_path.rsplit(".", 1)[-1].lower()
+                    mime_type = "image/png" if ext == "png" else "image/jpeg"
+                    base64_data = base64.b64encode(image_data).decode("utf-8")
+                    reference_url = f"data:{mime_type};base64,{base64_data}"
+                    referenced_image_ids.append(current_scene_id)
+                    logger.info(
+                        f"Using current scene as reference (base64, {len(image_data)} bytes)"
                     )
-                    if image_data:
-                        import base64
+            except (OSError, IOError) as e:
+                logger.warning(f"IO error getting current scene: {e}")
+            except Exception as e:
+                logger.exception(f"Unexpected error getting current scene: {e}")
 
-                        ext = current_scene.storage_path.rsplit(".", 1)[-1].lower()
-                        mime_type = "image/png" if ext == "png" else "image/jpeg"
-                        base64_data = base64.b64encode(image_data).decode("utf-8")
-                        reference_urls.append(f"data:{mime_type};base64,{base64_data}")
-                        referenced_image_ids.append(current_scene_id)
-                        logger.info(
-                            f"Using current scene as reference (base64, {len(image_data)} bytes)"
-                        )
-                except (OSError, IOError) as e:
-                    logger.warning(f"IO error getting current scene: {e}")
-                except Exception as e:
-                    logger.exception(f"Unexpected error getting current scene: {e}")
+            combined_prompt = scene_redraw_prompt(
+                scene_desc, user_prompt, story_date, has_scene_reference=bool(reference_url)
+            )
+            if not reference_url and not story_date:
+                era = scene_era_label(db_character_settings or character_settings)
+                if era:
+                    combined_prompt += f"\n时代背景：{era[:80]}"
+            if not reference_url and player_image_id:
+                reference_url, img_id = self._get_player_image_base64(game_id, player_image_id)
+                if reference_url and img_id:
+                    referenced_image_ids.append(img_id)
 
-            # 获取玩家形象图片
-            if player_image_id:
-                ref_url, img_id = self._get_player_image_base64(game_id, player_image_id)
-                if ref_url:
-                    reference_urls.append(ref_url)
-                    if img_id:
-                        referenced_image_ids.append(img_id)
-
-            # 生成场景插画
-            if reference_urls:
-                edit_prompt = f"""基于参考图片，重新绘制以下场景：
-{scene_desc}
-{combined_prompt}
-保持人物的外貌特征和服装不变，融入新的场景环境中。"""
-
+            if reference_url:
                 results = self.image_client.edit_image(
-                    reference_image=reference_urls[0],
-                    prompt=edit_prompt,
+                    reference_image=reference_url,
+                    prompt=combined_prompt,
                     size="1664*928",
                     num_images=1,
+                    extra_params={"prompt_optimizer": False},
                 )
 
                 if results:
@@ -356,82 +395,73 @@ class ImageService:
                 image_data, _ = self.image_client.generate_image(
                     prompt=combined_prompt,
                     size="1664*928",
-                    extra_params={"prompt_extend": True},
+                    extra_params={"prompt_optimizer": False},
                 )
-
-            # 保存图片 - ★ 传递 week 和 stage 参数，确保文件名格式一致
-            # ★ 使用当前场景的 week 和 stage，保持一致性
-            current_week = (
-                current_scene.week if current_scene else self._get_current_week_from_db(game_id)
-            )
-            current_stage = current_scene.stage if current_scene else "result"
 
             storage_path, storage_type = self.storage_service.save_image(
                 image_data=image_data,
                 game_id=game_id,
                 image_type="round_scene",
                 entity_name=f"{effective_player_name}_round_{round_number}",
-                week=int(current_week) if current_week else None,  # type: ignore[arg-type]
+                week=int(current_scene.week),  # type: ignore[arg-type]
                 round_number=round_number,
-                stage=str(current_stage) if current_stage else None,  # type: ignore[arg-type]
+                stage=str(current_scene.stage) if current_scene.stage else None,
             )
 
-            # 更新或创建 SceneImage 记录
-            if current_scene:
-                from datetime import datetime
-
-                # ★ 删除旧图片文件，避免磁盘空间浪费
-                old_storage_path = current_scene.storage_path
-                if old_storage_path:
+            try:
+                latest = scene_source(
+                    saved_scene_state(self.db, game_id, lock=True), week, round_number
+                )
+                if guard is not None:
+                    latest = guard(week, round_number, latest)
+                if latest.key_for(stage) != source.key_for(stage) or not latest.includes(current_scene):
+                    raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
+                replaced = selected.filter(
+                    SceneImage.source_key == old_source_key,
+                    SceneImage.storage_path == old_storage_path,
+                    SceneImage.storage_type == old_storage_type,
+                ).update(
+                    {
+                        "scene_description": scene_desc,
+                        "source_key": source.key_for(stage),
+                        "final_prompt": combined_prompt,
+                        "storage_path": storage_path,
+                        "storage_type": storage_type,
+                        "referenced_images": referenced_image_ids,
+                        "importance_score": "high",
+                        "created_at": datetime.utcnow(),
+                    },
+                    synchronize_session=False,
+                )
+                if replaced != 1:
+                    raise SceneRedrawConflict("场景插画已变更，请刷新后重试")
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                if (old_storage_path, old_storage_type) != (storage_path, storage_type):
+                    # A lost commit acknowledgement can leave the new file live.
+                    # If the DB is unavailable, keep the file rather than risk deleting it.
                     try:
-                        self.storage_service.delete_image(
-                            str(old_storage_path),  # type: ignore[arg-type]
-                            str(current_scene.storage_type) if current_scene.storage_type else None,  # type: ignore[arg-type]
-                        )
-                        logger.info(f"Deleted old scene image: {old_storage_path}")
-                    except (OSError, IOError) as e:
-                        logger.warning(f"IO error deleting old scene image: {e}")
-                    except Exception as e:
-                        logger.exception(f"Unexpected error deleting old scene image: {e}")
+                        published = selected.filter(SceneImage.storage_path == storage_path).first()
+                        if published is None:
+                            self.storage_service.delete_image(storage_path, storage_type)
+                    except Exception:
+                        logger.warning("Could not clean up unpublished scene file", exc_info=True)
+                raise
+            self.db.refresh(current_scene)
 
-                current_scene.scene_description = scene_desc  # type: ignore[assignment]
-                current_scene.final_prompt = combined_prompt  # type: ignore[assignment]
-                current_scene.storage_path = storage_path  # type: ignore[assignment]
-                current_scene.storage_type = storage_type  # type: ignore[assignment]
-                current_scene.referenced_images = referenced_image_ids  # type: ignore[assignment]
-                current_scene.importance_score = "high"  # type: ignore[assignment]
-                current_scene.created_at = datetime.utcnow()  # type: ignore[assignment]  # ★ 更新时间戳，用于缓存破坏
-                self.db.commit()
-                self.db.refresh(current_scene)
-                logger.info(
-                    f"Round scene updated: scene_id={current_scene.scene_id}, new_path={storage_path}"
-                )
+            # Keep the original file until the new reference is committed.
+            if old_storage_path and (old_storage_path, old_storage_type) != (storage_path, storage_type):
+                try:
+                    self.storage_service.delete_image(
+                        str(old_storage_path), str(old_storage_type) if old_storage_type else None,
+                    )
+                except Exception:
+                    logger.warning("Could not remove the previous scene file", exc_info=True)
+            return current_scene
 
-                # ★ 返回 SceneImage 对象
-                return current_scene
-            else:
-                # ★ 获取当前 week
-                week = self._get_current_week_from_db(game_id)
-
-                new_scene = SceneImage(
-                    game_id=game_id,
-                    week=week,
-                    round_number=round_number,
-                    scene_description=scene_desc,
-                    final_prompt=combined_prompt,
-                    storage_path=storage_path,
-                    storage_type=storage_type,
-                    referenced_images=referenced_image_ids,
-                    importance_score="high",
-                )
-                self.db.add(new_scene)
-                self.db.commit()
-                self.db.refresh(new_scene)
-                logger.info(f"Round scene created: scene_id={new_scene.scene_id}")
-
-                # ★ 返回 SceneImage 对象
-                return new_scene
-
+        except (SceneRedrawConflict, SceneVersionConflict):
+            raise
         except ContentInspectionError as e:
             logger.warning(f"Content inspection failed for round scene: {e}")
             raise ImageContentError(str(e), e.original_prompt)
@@ -449,6 +479,42 @@ class ImageService:
             logger.exception(f"Unexpected error in regenerate_round_scene_image: {e}")
             self.db.rollback()
             raise ImageServiceError(f"重新生成场景插画失败: {e}")
+
+    def _scene_date(self, scene: SceneImage) -> Optional[str]:
+        """Undated legacy illustrations may only inherit a matching calendar entry."""
+        if scene.story_date:
+            return str(scene.story_date)
+
+        from src.database.models import Game, GameState
+
+        latest = (
+            self.db.query(GameState).filter(GameState.game_id == scene.game_id)
+            .order_by(GameState.state_id.desc()).first()
+        )
+        if latest and latest.state_json:
+            state = latest.state_json
+        else:
+            game = self.db.query(Game).filter(Game.game_id == scene.game_id).first()
+            state = game.initial_state if game else None
+        if not isinstance(state, dict):
+            return None
+
+        slot = (scene.week, scene.round_number)
+        for day in state.get("day_history") or []:
+            if not isinstance(day, dict) or not isinstance(day.get("day_index"), int):
+                continue
+            index = day["day_index"]
+            coords = (day.get("legacy_week"), day.get("legacy_round"))
+            if None in coords:
+                coords = (index // 7, index)
+            if coords == slot:
+                return day.get("story_date")
+        timeline = state.get("timeline")
+        if isinstance(timeline, dict) and timeline.get("version") == 2:
+            index = timeline.get("day_index")
+            if isinstance(index, int) and (index // 7, index) == slot:
+                return timeline.get("current_date")
+        return None
 
     # ==================== 查询方法 ====================
 

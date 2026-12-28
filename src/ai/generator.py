@@ -78,7 +78,7 @@ class EventGenerator:
         self.story_gen = StoryGenerator(self.ai_client, quality_level=quality_level)
         self.option_gen = OptionGenerator(self.ai_client)
         self.summary_gen = SummaryGenerator(self.ai_client)
-        self.quality_level = str(quality_level or "expert")
+        self.quality_level = self.story_gen.quality_level.value
         self.rewriter = StoryRewriter(
             self.ai_client,
             quality_level=self.quality_level,
@@ -131,7 +131,7 @@ class EventGenerator:
             stream_callback: Optional streaming callback
             model: Optional model override
             retry_count: Number of attempts (1 = no retry, 2+ = retry with error feedback)
-            language: Language for error feedback messages
+            language: Language for error feedback and truncation recovery
             thinking: Disable thinking for DeepSeek V4 when False
         """
         if retry_count > 1:
@@ -151,6 +151,7 @@ class EventGenerator:
         if generation_tracker is not None:
             generation_tracker.consume("prose")
         return self.ai_client.call(
+            language=language,
             system_prompt=system_prompt,
             user_prompt=prompt,
             temperature=temperature,
@@ -174,6 +175,7 @@ class EventGenerator:
         allow_truncation_recovery: bool = True,
         request_timeout: Optional[float] = None,
         request_deadline: Optional[float] = None,
+        language: str = "zh",
     ) -> Optional[Dict[str, Any]]:
         """Public AI JSON generation interface."""
         if generation_tracker is not None:
@@ -187,6 +189,7 @@ class EventGenerator:
             thinking=thinking,
             generation_tracker=generation_tracker,
             allow_truncation_recovery=allow_truncation_recovery,
+            language=language,
             request_timeout=request_timeout,
             request_deadline=request_deadline,
         )
@@ -444,7 +447,7 @@ class EventGenerator:
         choice: str,
         language: str,
         pending_storylines: Optional[list[Any]] = None,
-        pending_causes: Optional[list[str]] = None,
+        pending_causes: Optional[list[Any]] = None,
     ) -> Dict[str, Any]:
         """Narrative compression only (parallel-friendly)."""
         return self.summary_gen.compress_narrative(

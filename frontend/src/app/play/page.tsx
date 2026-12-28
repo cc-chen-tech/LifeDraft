@@ -8,6 +8,7 @@ import {
   SheetContent,
   SheetTitle,
 } from "@/components/ui/sheet";
+import { GenerationFailureDetails, generationFailureSummary } from "@/components/game/GenerationFailureDetails";
 import { PlayPhaseContent } from "@/components/game/PlayPhaseContent";
 import { PlayReadingFrame } from "@/components/game/PlayReadingFrame";
 import { NarrativeLoadingState, getNarrativeLoadingDelay } from "@/components/narrative-loading/NarrativeLoadingState";
@@ -80,6 +81,7 @@ export default function PlayPage() {
   const [narrativeStyleId, setNarrativeStyleId] = useState<string>("");
   const [narrativeStyleOptions, setNarrativeStyleOptions] = useState<Array<{ style_id: string; style_name: string; description: string }>>([]);
   const [styleLoading, setStyleLoading] = useState(false);
+  const assistantCommandId = useRef(0);
   const [assistantCommand, setAssistantCommand] = useState<ChatBarCommand | null>(null);
   const [assistantSurfaceOpen, setAssistantSurfaceOpen] = useState(false);
   const [toolsSurfaceOpen, setToolsSurfaceOpen] = useState(false);
@@ -189,6 +191,7 @@ export default function PlayPage() {
   const roundSceneError = reviewFailure?.message || sceneError;
   const dailyTransition = useDailyTransition({
     isDailyTimeline,
+    hasCurrentOptions: Boolean(currentEvent?.options?.length),
     phase,
     storyText,
     playerState,
@@ -371,10 +374,12 @@ export default function PlayPage() {
   }, [gameId, hydrated, phase, router]);
 
   const requestAssistantAction = useCallback((action: ChatBarAction) => {
-    setAssistantCommand((current) => ({
-      id: (current?.id ?? 0) + 1,
-      action,
-    }));
+    setAssistantCommand({ id: ++assistantCommandId.current, action });
+  }, []);
+
+  // The chat bar unmounts between chapters. Do not replay a consumed action on remount.
+  const consumeAssistantCommand = useCallback((id: number) => {
+    setAssistantCommand((current) => current?.id === id ? null : current);
   }, []);
 
   const closeAssistantAndSound = useCallback(() => {
@@ -696,6 +701,7 @@ export default function PlayPage() {
         isGenerating={isGeneratingHistoryImage}
         isRegenerating={isRegeneratingHistoryImage}
         gameId={Number(gameId)}
+        dayIndex={currentHistoryRound.day_index}
         week={currentHistoryRound.week}
         round={currentHistoryRound.round}
         storyText={historyDisplayText || ""}
@@ -872,28 +878,14 @@ export default function PlayPage() {
               <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <div className="min-w-0 flex-1">
                 <p className="font-medium">
-                  {regenerationFailure.summary || regenerationFailure.message}
+                  {generationFailureSummary(regenerationFailure)}
                 </p>
                 <p className="mt-1 text-xs opacity-80">
                   失败稿没有保存，也没有改动人物关系；你仍可阅读旧故事。
                 </p>
-                <details className="mt-3">
-                  <summary className="cursor-pointer select-none text-xs font-medium">
-                    查看失败详情
-                  </summary>
-                  <div className="mt-2 space-y-1 text-xs opacity-85">
-                    {regenerationFailure.detail && <p>{regenerationFailure.detail}</p>}
-                    <p>
-                      {regenerationFailure.code || "RETRY_EXHAUSTED"}
-                      {typeof regenerationFailure.attempts_used === "number"
-                        ? ` · 已尝试 ${regenerationFailure.attempts_used} 次`
-                        : ""}
-                      {regenerationFailure.quality_level
-                        ? ` · ${regenerationFailure.quality_level}`
-                        : ""}
-                    </p>
-                  </div>
-                </details>
+                <div className="mt-3">
+                  <GenerationFailureDetails failure={regenerationFailure} />
+                </div>
                 {regenerationFailure.retryable !== false && (
                   <Button
                     type="button"
@@ -909,8 +901,17 @@ export default function PlayPage() {
             </div>
           </section>
         )}
-        {dailyTransition.active && !isViewingHistory ? (
+        {dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" && !isViewingHistory ? (
+          <section role="alert" className="space-y-4 py-6">
+            <p>当前正文和已保存的章节不一致，已暂停选择。重新读取不会生成新故事。</p>
+            <Button variant="outline" onClick={() => void generateEvent({ restoreOnly: true })}>
+              读取已保存的章节
+            </Button>
+            <p className="whitespace-pre-wrap leading-8">{storyText}</p>
+          </section>
+        ) : dailyTransition.active && !isViewingHistory ? (
           <DailyTransitionLayer
+            choiceText={dailyTransition.active.choiceText}
             transitionText={dailyTransition.active.transitionText}
             nextDate={dailyTransition.active.nextDate}
             generation={
@@ -1077,6 +1078,7 @@ export default function PlayPage() {
         isViewingHistory={isViewingHistory}
         showLauncher={false}
         command={assistantCommand}
+        onCommandHandled={consumeAssistantCommand}
         onSurfaceOpenChange={setAssistantSurfaceOpen}
         isDailyTimeline={isDailyTimeline}
         className="play-chat-surface"

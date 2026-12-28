@@ -34,8 +34,35 @@ OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS = 45.0
 
 
 def _normalize_option_text(text: str) -> str:
-    """Normalize option text for generic-option matching."""
+    """Normalize option text for deduplication and recommendation matching."""
     return re.sub(r"[\s，。！？、,.!?]+", "", text).lower()
+
+
+# Match generic choices as whole actions. "rest" inside "forest" and the
+# verb in "Study the sealed letter" do not make the choice generic.
+_GENERIC_EN = re.compile(
+    r"\b(?:" + "|".join(map(re.escape, GENERIC_OPTION_TEXTS["en"])) + r")\b"
+)
+_GENERIC_ZH = re.compile("|".join(map(re.escape, GENERIC_OPTION_TEXTS["zh"])))
+_FILLER_EN = frozenset(
+    "a an the to for some now just it this that about on over and or take have keep "
+    "maintain stay go do again more hard harder while little bit longer going doing "
+    "things as they are focus get back briefly quietly first then ahead further".split()
+)
+_FILLER_ZH = re.compile(
+    r"保持平常心|一会儿?|一下子?|好好|继续|努力|暂时|暂且|选择|原地|一点|一阵|再说"
+    r"|然后|或者|还是|先|再|去|多|下|吧|了|就|和|或"
+)
+
+
+def _is_generic_option(text: str, language: str) -> bool:
+    if language == "zh":
+        compact = re.sub(r"[\W_]+", "", text)
+        rest, count = _GENERIC_ZH.subn("", compact)
+        return count > 0 and not _FILLER_ZH.sub("", rest)
+    words = " ".join(re.findall(r"[^\W_]+", text.casefold()))
+    rest, count = _GENERIC_EN.subn(" ", words)
+    return count > 0 and all(word in _FILLER_EN for word in rest.split())
 
 
 class OptionGenerator:
@@ -120,11 +147,17 @@ class OptionGenerator:
 
                 user_prompt = prompt
                 if retained_options:
-                    retained_text = "\n".join(
-                        f"- {option.text}" for option in retained_options
-                    )
+                    retained_text = "\n".join(f"- {option.text}" for option in retained_options)
                     missing_count = display_budget.option_count - len(retained_options)
-                    if language == "zh":
+                    if not missing_count:
+                        # Text and effects are valid. A retry can only supply
+                        # the missing recommendation, never rewrite the choices.
+                        user_prompt += (
+                            f"\n请原样返回以下选项，只标记其中一个 likely_choice 为 true。\n{retained_text}"
+                            if language == "zh"
+                            else f"\nRepeat these options unchanged with exactly one likely_choice set to true.\n{retained_text}"
+                        )
+                    elif language == "zh":
                         user_prompt += (
                             "\n\n【只补充缺失选项】\n"
                             f"以下 {len(retained_options)} 个选项已经合格，必须原样保留且不得重复：\n"
@@ -135,6 +168,16 @@ class OptionGenerator:
                             "\n\n[Fill only the missing option slots]\n"
                             f"Keep these {len(retained_options)} valid options unchanged and do not repeat them:\n"
                             f"{retained_text}\nReturn only {missing_count} new replacement options."
+                        )
+                    if (
+                        daily_mode
+                        and missing_count
+                        and any(o.likely_choice for o in retained_options)
+                    ):
+                        user_prompt += (
+                            "\n已有推荐项，新增选项的 likely_choice 全部填 false。"
+                            if language == "zh"
+                            else "\nA recommendation is already retained. Set likely_choice to false on every new option."
                         )
                 elif attempt > 0 and last_error:
                     if language == "zh":
@@ -151,14 +194,13 @@ class OptionGenerator:
                 if generation_tracker is not None:
                     generation_tracker.consume("option")
                 content = self.client.call(
+                    language=language,
                     system_prompt=sys_prompt,
                     user_prompt=user_prompt,
                     temperature=0.7,  # 从 0.8 降至 0.7，减少选项幻觉
                     max_tokens=2000,  # 从 1000 增至 2000，防止截断
                     request_timeout=(
-                        generation_tracker.cap_timeout(
-                            OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS
-                        )
+                        generation_tracker.cap_timeout(OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS)
                         if generation_tracker is not None
                         else OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS
                     ),
@@ -173,24 +215,19 @@ class OptionGenerator:
                 data = extract_json(content)
                 if data:
                     parsed_options = self._parse_candidate_options(
-                        data.get("options", [])
+                        data.get("options", []), daily_mode=daily_mode
                     )
-                    if daily_mode and parsed_options:
-                        recommended_count = sum(
-                            bool(option.likely_choice) for option in parsed_options
-                        )
-                        if recommended_count != 1:
-                            last_error = (
-                                "每日模式必须恰好一个推荐选项"
-                                if language == "zh"
-                                else "daily mode requires exactly one recommended option"
-                            )
-                            retained_options = []
-                            logger.warning(
-                                "Attempt %d violated daily recommendation contract; retrying",
-                                attempt + 1,
-                            )
-                            continue
+                    if daily_mode and len(retained_options) == display_budget.option_count:
+                        flags = [
+                            _normalize_option_text(opt.text)
+                            for opt in parsed_options
+                            if opt.likely_choice
+                        ]
+                        if len(flags) == 1 and any(
+                            _normalize_option_text(opt.text) == flags[0] for opt in retained_options
+                        ):
+                            for opt in retained_options:
+                                opt.likely_choice = _normalize_option_text(opt.text) == flags[0]
                     retained_options = self._merge_usable_options(
                         retained_options,
                         parsed_options,
@@ -198,12 +235,17 @@ class OptionGenerator:
                         decision_history=recent_decisions(player_state),
                         language=language,
                     )
-                    logger.info(f"Retained {len(retained_options)} valid options:")
-                    for i, opt in enumerate(retained_options):
-                        logger.info(f"  Option {i+1}: {opt.text}")
-                        logger.info(f"    Effects: {opt.effects}")
+                    logger.info("Retained %d valid options", len(retained_options))
 
                     if len(retained_options) == display_budget.option_count:
+                        # The contract applies to the merged set. A supplement
+                        # to an already recommended pair should carry no flag.
+                        if (
+                            daily_mode
+                            and attempt + 1 < retry_count
+                            and sum(o.likely_choice for o in retained_options) != 1
+                        ):
+                            continue
                         logger.info("Options generated successfully!")
                         return GameEvent(
                             event_description=story_description,
@@ -221,7 +263,7 @@ class OptionGenerator:
 
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1} failed: {e}")
+                logger.warning("Option attempt=%d failed error_type=%s", attempt + 1, type(e).__name__)
                 break
 
         # Fallback fills only missing slots; a complete story is never discarded.
@@ -245,7 +287,9 @@ class OptionGenerator:
         )
 
     @staticmethod
-    def _parse_candidate_options(raw_options: Any) -> List[EventOption]:
+    def _parse_candidate_options(
+        raw_options: Any, *, daily_mode: bool = False
+    ) -> List[EventOption]:
         """Keep well-formed candidates even when a sibling item is malformed."""
         if not isinstance(raw_options, list):
             return []
@@ -253,10 +297,15 @@ class OptionGenerator:
         for raw_option in raw_options:
             if not isinstance(raw_option, dict):
                 continue
+            if daily_mode:
+                # Daily transitions are always assigned by prepare_daily_option_transitions.
+                # A discarded provider field must not reject a usable action and its effects.
+                raw_option = raw_option.copy()
+                raw_option.pop("transition_text", None)
             try:
                 parsed.append(EventOption(**raw_option))
             except Exception as exc:
-                logger.warning("Ignoring malformed option candidate: %s", exc)
+                logger.warning("Ignoring malformed option candidate error_type=%s", type(exc).__name__)
         return parsed
 
     @staticmethod
@@ -290,6 +339,9 @@ class OptionGenerator:
             if not text or not key or key in seen or key in recent:
                 continue
             if measure_option_length(text, language) > display_budget.repair_threshold:
+                continue
+            # Repair only this slot while sibling choices and prose are still available.
+            if _is_generic_option(text, language):
                 continue
             merged.append(option.model_copy(update={"text": text}))
             seen.add(key)
@@ -430,6 +482,30 @@ class OptionGenerator:
         text = story_description or ""
 
         if language == "zh":
+            # Prefer the live decision at the end over unrelated keywords
+            # in the backstory (e.g. a medical report is not customer data).
+            ending = text[-120:]
+            if re.search(r"接听键|来电显示|电话(?:又)?响|手机(?:又)?响", ending) and not re.search(
+                r"接通|挂断|接了电话|通话结束", ending
+            ):
+                return [
+                    EventOption(
+                        text="等铃声停下，想好措辞再回电", effects={"energy": 2, "mood": -2}
+                    ),
+                    EventOption(
+                        text="接起电话，先听对方怎么说", effects={"mood": -2, "knowledge": 4}
+                    ),
+                    EventOption(
+                        text="挂断后发消息，约个时间面谈", effects={"energy": -3, "mood": 2}
+                    ),
+                ]
+            if "房东" in ending and any(word in ending for word in ("定金", "租金", "租约")):
+                return [
+                    EventOption(text="和房东谈分期付款", effects={"energy": -3, "mood": 2}),
+                    EventOption(text="先问清提前退租的代价", effects={"mood": -2, "knowledge": 5}),
+                    EventOption(text="推迟答复，去附近比价", effects={"energy": -5, "knowledge": 4}),
+                ]
+
             if any(token in text for token in ("协议", "签约", "合作", "合同")):
                 return [
                     EventOption(
@@ -446,7 +522,10 @@ class OptionGenerator:
                     ),
                 ]
 
-            if any(token in text for token in ("报告", "数据", "调研", "用户", "反馈")):
+            if any(
+                token in text
+                for token in ("用户数据", "用户调研", "用户反馈", "市场调研", "数据分析")
+            ):
                 return [
                     EventOption(
                         text="整理用户数据",
@@ -691,9 +770,6 @@ class OptionGenerator:
         """
         issues = []
 
-        # 使用共享常量
-        generic_options = GENERIC_OPTION_TEXTS
-
         if not event.options or len(event.options) < 2:
             issues.append("Less than 2 options generated")
             return issues
@@ -713,14 +789,7 @@ class OptionGenerator:
                     )
 
             # 检查是否是通用选项（与故事无关）
-            normalized_option_text = _normalize_option_text(option.text)
-            normalized_generic_options = [
-                _normalize_option_text(g) for g in generic_options.get(language, [])
-            ]
-            if normalized_option_text in normalized_generic_options or any(
-                generic in normalized_option_text
-                for generic in normalized_generic_options
-            ):
+            if _is_generic_option(option.text, language):
                 if language == "zh":
                     issues.append(
                         f"选项{i+1}「{option.text}」过于通用，应与故事情境相关"

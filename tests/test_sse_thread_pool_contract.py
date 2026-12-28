@@ -47,6 +47,15 @@ class TestSSEThreadPoolLifecycle:
         assert background_pool._max_workers == 4
         assert story_pool._max_workers == 20
 
+    def test_daily_event_does_not_enqueue_legacy_round_zero_illustration(self):
+        state = SimpleNamespace(
+            timeline={"version": 2, "day_index": 9}, week=0, current_round=0,
+            character_settings={}, player_name="江蓝", world_model_data={},
+        )
+        event = SimpleNamespace(event_description="江蓝在书店签了租约。")
+        job = sse_helpers.build_round_illustration_job(SimpleNamespace(player_state=state), 41, event)
+        assert job is None
+
     def test_round_illustration_job_snapshots_current_state_before_queueing(self):
         """A delayed scene job must keep the event's original story and round identity."""
         player_state = SimpleNamespace(

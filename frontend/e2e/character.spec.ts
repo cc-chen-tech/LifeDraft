@@ -389,3 +389,53 @@ test.describe('Character Creation - Error Handling', () => {
     expect(interceptedRequests).toBe(1);
   });
 });
+
+test('keeps the name and vision typed before hydration in a single story origin request', async ({ page }) => {
+  // A new draft must never inherit the previous session during hydration.
+  await page.addInitScript(() => {
+    localStorage.setItem('game-store', JSON.stringify({ state: { gameId: 701 }, version: 1 }));
+  });
+  await page.route('**/api/images/character/candidates?game_id=701', route =>
+    route.fulfill({ status: 503, json: { detail: 'previous draft temporarily unavailable' } }),
+  );
+  const requests = await installStoryOriginGenerationFixture(page);
+  let heldScripts = 0;
+  let releaseScripts!: () => void;
+  const scriptsReady = new Promise<void>(resolve => { releaseScripts = resolve; });
+  await page.route('**/_next/static/**/*.js*', async route => {
+    heldScripts++;
+    await scriptsReady;
+    await route.continue();
+  });
+
+  const name = page.getByRole('textbox', { name: '角色姓名' });
+  const vision = page.getByRole('textbox', { name: '人生愿景（可选）' });
+  const originInputs: unknown[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/character/story-origin') {
+      originInputs.push(request.postDataJSON());
+    }
+  });
+  try {
+    await page.goto('/create', { waitUntil: 'commit' });
+    await name.fill('林澈');
+    await vision.fill('在海边开书店');
+    expect(heldScripts).toBeGreaterThan(0);
+    await expect(name).toHaveValue('林澈');
+    await expect(vision).toHaveValue('在海边开书店');
+    expect(requests).toHaveLength(0);
+  } finally {
+    releaseScripts();
+  }
+
+  await expect(page.getByText('刚刚生成')).toBeVisible();
+  await expect(name).toHaveValue('林澈');
+  await expect(vision).toHaveValue('在海边开书店');
+  expect(originInputs).toMatchObject([{
+    player_name: '林澈',
+    life_vision: '在海边开书店',
+  }]);
+  expectSingleStoryOriginRequest(requests);
+  const gameId = await page.evaluate(() => JSON.parse(localStorage.getItem('game-store')!).state.gameId);
+  expect(gameId).toBeNull();
+});

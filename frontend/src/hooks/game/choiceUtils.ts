@@ -2,7 +2,7 @@
 
 import { useGameStore } from "@/stores/useGameStore";
 import { gameplay } from "@/lib/api";
-import type { EventOption } from "@/lib/types";
+import type { DailyTimeline, EventOption } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import type { NarrativeTransportState } from "@/components/narrative-loading/NarrativeLoadingState";
 import {
@@ -19,6 +19,7 @@ export interface ChoiceErrorContext {
   isRetry: boolean;
   sseSucceeded: boolean;
   baseStoryText?: string;
+  source?: { event_id?: string; revision?: number };
   retryChoice?: () => Promise<void>;
   signal?: AbortSignal;
   allowSyncFallback?: boolean;
@@ -40,6 +41,8 @@ export interface ChoiceHandlers {
   isCurrentRun?: () => boolean;
   setTransport?: (transport: NarrativeTransportState) => void;
   gameId?: number;
+  choiceText?: string;
+  syncDailyProgress?: (nextTimeline: DailyTimeline) => Promise<void>;
   signal?: AbortSignal;
 }
 
@@ -76,6 +79,9 @@ export function isRecoverableChoiceStreamError(errorMsg: string): boolean {
     (Number.isFinite(httpStatus) && httpStatus >= 500) ||
     errorMsg === "Unknown error" ||
     normalized.includes("network error") ||
+    normalized.includes("networkerror") ||
+    normalized.includes("load failed") ||
+    normalized.includes("no response body") ||
     normalized.includes("failed to fetch") ||
     normalized.includes("timeout processing choice") ||
     normalized.includes("empty_response") ||
@@ -118,6 +124,20 @@ function formatResourceWarnings(result: Record<string, unknown>): string {
 }
 
 // ==================== Choice Completion ====================
+
+export function announceDailySettlement(
+  nextTimeline: unknown,
+  transitionText: unknown,
+  choiceText?: string,
+): void {
+  window.dispatchEvent(new CustomEvent("story2:daily-settlement", {
+    detail: {
+      nextTimeline,
+      transitionText: typeof transitionText === "string" ? transitionText : "",
+      ...(choiceText ? { choiceText } : {}),
+    },
+  }));
+}
 
 /**
  * 处理选择完成后的状态更新
@@ -170,15 +190,7 @@ export function handleChoiceComplete(
   const resourceWarningText = formatResourceWarnings(result);
   const isDaily = Boolean(result.next_timeline);
   if (isDaily && !result.game_over) {
-    window.dispatchEvent(
-      new CustomEvent("story2:daily-settlement", {
-        detail: {
-          transitionText:
-            typeof result.transition_text === "string" ? result.transition_text : "",
-          nextTimeline: result.next_timeline,
-        },
-      })
-    );
+    announceDailySettlement(result.next_timeline, result.transition_text, handlers.choiceText);
   }
   if (result.summary && typeof result.summary === "string") {
     setRoundSummary(`${result.summary}${resourceWarningText}`);
@@ -204,7 +216,10 @@ export function handleChoiceComplete(
 
   // ★ 同步 player_state 以获取最新的 week/round 等状态
   // 这确保前端显示的周数与后端一致
-  const syncPromise = useGameStore.getState().syncPlayerState().catch(err => {
+  const syncPromise = (isDaily && handlers.syncDailyProgress
+    ? handlers.syncDailyProgress(result.next_timeline as DailyTimeline)
+    : useGameStore.getState().syncPlayerState()
+  ).catch(err => {
     console.warn('[handleChoiceComplete] Failed to sync player state:', err);
   });
 
@@ -213,6 +228,7 @@ export function handleChoiceComplete(
     setStoryText("");
     setPhase("loading");
     void syncPromise.then(() => {
+      if (!isCurrentChoiceRun(handlers) || handlers.signal?.aborted) return;
       window.dispatchEvent(new CustomEvent("story2:generate-next-day"));
     });
     return true;
@@ -261,22 +277,8 @@ export async function recoverStoryFromRoundHistory(
       | undefined;
 
     if (roundHistory && roundHistory.length > 0) {
-      const normalizeChoice = (value?: string) => value?.trim().replace(/\s+/g, " ") ?? "";
-      const expectedChoice = normalizeChoice(choiceText);
-      const entriesWithChoice = roundHistory.filter((entry) => normalizeChoice(entry.choice));
-      const latestRound =
-        entriesWithChoice.length > 0
-          ? [...entriesWithChoice].reverse().find((entry) => normalizeChoice(entry.choice) === expectedChoice)
-          : roundHistory[roundHistory.length - 1];
-
-      if (!latestRound && entriesWithChoice.length > 0) {
-        console.warn("[recoverStory] No round history entry matched current choice; skipping stale recovery");
-        return false;
-      }
-
-      if (!latestRound) {
-        return false;
-      }
+      const latestRound = roundHistory.at(-1);
+      if (!latestRound || (latestRound.choice && latestRound.choice !== choiceText)) return false;
 
       if (latestRound.story_continuation) {
         if (!isCurrentRun()) return false;
@@ -395,6 +397,10 @@ export async function handleSessionExpired(
 
     // 如果有 currentEvent，可以重试
     if (snapshot?.options.length) {
+      const source = context.source;
+      if (source && (source.event_id !== snapshot.event_id || source.revision !== snapshot.revision)) {
+        return false;
+      }
       if (!context.retryChoice) return false;
       await context.retryChoice();
       if (!isCurrentChoiceRun(handlers)) return true;
@@ -441,10 +447,12 @@ export async function handleFallbackChoice(
       game_over?: boolean;
     };
 
+    const source = context.source ?? useGameStore.getState().currentEvent;
+    const version = { event_id: source?.event_id, revision: source?.revision };
     if (context.customText !== undefined) {
       result = await gameplay.makeCustomChoiceSync(
         gameId,
-        { custom_text: context.customText },
+        { custom_text: context.customText, ...version },
         context.signal,
       );
     } else if (context.optionIndex !== undefined) {
@@ -452,8 +460,7 @@ export async function handleFallbackChoice(
         gameId,
         {
           option_index: context.optionIndex,
-          event_id: useGameStore.getState().currentEvent?.event_id,
-          revision: useGameStore.getState().currentEvent?.revision,
+          ...version,
         },
         context.signal,
       );

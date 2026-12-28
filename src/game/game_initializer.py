@@ -7,6 +7,7 @@ from config.settings import settings
 from config.feature_flags import get_feature
 from src.database.db import GameDatabase
 from src.game.game_loop import GameLoop
+from src.game.relationship_authority import normalize_relationships_settings
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ class GameInitializer:
         character_settings = strip_retired_wealth_keys(character_settings)
         if get_feature("daily_timeline_v2"):
             character_settings = self._normalize_daily_start_date(character_settings)
-        character_settings["relationships"] = self._normalize_relationships_settings(
+        character_settings["relationships"] = normalize_relationships_settings(
             character_settings.get("relationships", {})
         )
 
@@ -223,17 +224,3 @@ class GameInitializer:
                         }
 
         logger.debug(f"Initialized {len(initial_state['relationships'])} relationships")
-
-    def _normalize_relationships_settings(self, relationships: Any) -> Dict[str, Any]:
-        """Normalize accepted relationship payload variants to the canonical dict shape."""
-        if isinstance(relationships, list):
-            return {"key_people": relationships}
-        if not isinstance(relationships, dict):
-            return {"key_people": []}
-
-        normalized = dict(relationships)
-        key_people = normalized.get("key_people", [])
-        if not isinstance(key_people, list):
-            key_people = []
-        normalized["key_people"] = key_people
-        return normalized

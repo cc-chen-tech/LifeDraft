@@ -74,14 +74,15 @@ describe("StepPortrait", () => {
     expect(document.body).not.toHaveTextContent(code);
   });
 
-  it("shows mixed failures when all three fail and offers only the missing-slot retry", () => {
-    render(<StepPortrait {...baseProps} imageGenerationError="部分候选形象未完成，请重试未完成的图片"
+  it.each(["部分候选形象未完成，请重试未完成的图片", null])("shows individual failures even with batch message %s", (message) => {
+    render(<StepPortrait {...baseProps} imageGenerationError={message}
       portraitCandidates={{ batch_id: 9, job_id: 8, game_id: 1, mode: "initial", status: "failed",
-        selected_image_id: null, completed_count: 0, error_message: "部分候选形象未完成，请重试未完成的图片",
+        selected_image_id: null, completed_count: 0, error_message: message,
         slots: ["image_content_rejected", "image_provider_timeout", "minimax_1024"].map(
           (error_code, slot_index) => ({ slot_index, image_id: null, status: "failed", error_code }),
         ) }} onRetryMissing={jest.fn()} />);
     expect(screen.queryByText(/部分候选形象未完成/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/正在准备生成/)).not.toBeInTheDocument();
     expect(screen.getByText(/未通过内容审核/)).toBeVisible();
     expect(screen.getByText(/生成超时/)).toBeVisible();
     expect(screen.getByText(/服务暂时不可用/)).toBeVisible();

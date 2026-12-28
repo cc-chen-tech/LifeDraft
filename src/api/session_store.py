@@ -4,10 +4,13 @@ import hashlib
 import logging
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from src.api.services.event_generation_operation import EventGenerationCoordinator
 from src.game.game_loop import GameLoop
+
+if TYPE_CHECKING:
+    from src.api.services.save_point_preview import SavePointPreview
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +29,8 @@ class GameLoopSession:
         "last_access",
         "language",
         "event_generation",
+        "retired",
+        "preview",
         "sse_cache",
         "_sse_event_id",
         # ★ Options cache for fast resume
@@ -50,6 +55,8 @@ class GameLoopSession:
         self.last_access = time.time()
         self.language = language
         self.event_generation = EventGenerationCoordinator()
+        self.retired = False
+        self.preview: Optional["SavePointPreview"] = None
         # SSE reconnection support: cache story chunks with event IDs
         self.sse_cache: list[str] = []
         self._sse_event_id: int = 0
@@ -97,7 +104,7 @@ class GameLoopSession:
                 result.append((event_id, self.sse_cache[cache_index]))
         return result
 
-    def clear_sse_cache(self):
+    def clear_sse_cache(self) -> None:
         """Clear SSE cache after generation complete."""
         self.sse_cache.clear()
         self._sse_event_id = 0
@@ -204,7 +211,7 @@ class SessionStore:
             if session is None:
                 return None
             if session.is_expired:
-                del self._sessions[key]
+                self._retire_locked(key)
                 logger.info(f"Session expired: {key}")
                 return None
             session.touch()
@@ -216,6 +223,8 @@ class SessionStore:
         game_loop: GameLoop,
         user_id: Optional[int] = None,
         language: str = "zh",
+        *,
+        preview: Optional["SavePointPreview"] = None,
     ) -> GameLoopSession:
         """Create or update a session.
 
@@ -231,8 +240,15 @@ class SessionStore:
 
         with self._lock:
             existing_session = self._sessions.get(key)
-            if existing_session is not None and not existing_session.is_expired:
+            if (
+                existing_session is not None
+                and not existing_session.is_expired
+                and existing_session.preview is None
+                and preview is None
+            ):
                 # ★ Preserve cache: Update game_loop reference but keep cached options
+                if existing_session.game_loop is not game_loop:
+                    existing_session.event_generation = EventGenerationCoordinator()
                 existing_session.game_loop = game_loop
                 existing_session.touch()
                 logger.info(
@@ -241,13 +257,15 @@ class SessionStore:
                 )
                 return existing_session
 
-            # Create new session
+            if existing_session is not None:
+                self._retire_locked(key)
             session = GameLoopSession(
                 game_loop=game_loop,
                 game_id=game_id,
                 user_id=user_id,
                 language=language,
             )
+            session.preview = preview
             self._sessions[key] = session
             logger.info(f"Session created: {key}")
             return session
@@ -257,7 +275,7 @@ class SessionStore:
         key = self.make_key(game_id, user_id)
         with self._lock:
             if key in self._sessions:
-                del self._sessions[key]
+                self._retire_locked(key)
                 logger.info(f"Session removed: {key}")
                 return True
         return False
@@ -272,7 +290,7 @@ class SessionStore:
                 if session.game_id == game_id
             ]
             for key in keys:
-                del self._sessions[key]
+                self._retire_locked(key)
                 logger.info(f"Session removed after game restore: {key}")
             return len(keys)
 
@@ -293,7 +311,7 @@ class SessionStore:
             return [
                 session
                 for session in self._sessions.values()
-                if session.game_id == game_id and not session.is_expired
+                if session.game_id == game_id and session.preview is None and not session.is_expired
             ]
 
     @property
@@ -302,6 +320,10 @@ class SessionStore:
             return sum(1 for s in self._sessions.values() if not s.is_expired)
 
     # ---- internal ----
+
+    def _retire_locked(self, key: str) -> None:
+        # A worker can hold the old wrapper after logout, restore or eviction.
+        self._sessions.pop(key).retired = True
 
     def _maybe_cleanup(self):
         """Periodically remove expired sessions."""
@@ -312,7 +334,7 @@ class SessionStore:
         with self._lock:
             expired = [k for k, s in self._sessions.items() if s.is_expired]
             for k in expired:
-                del self._sessions[k]
+                self._retire_locked(k)
             if expired:
                 logger.info(f"Cleaned up {len(expired)} expired sessions")
 

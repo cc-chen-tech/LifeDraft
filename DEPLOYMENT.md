@@ -1,6 +1,6 @@
 # 生产部署指南
 
-> 最后核对：2026-09-28。以 `.github/workflows/deploy-production.yml`、`.github/workflows/model-smoke.yml` 和 `scripts/deploy.sh` 的当前实现为准。
+> 更新于 2026-12-21。以 `.github/workflows/deploy-production.yml`、`.github/workflows/model-smoke.yml` 和 `scripts/deploy.sh` 的当前实现为准。
 
 ## 当前部署方式
 
@@ -13,7 +13,7 @@
 1. PR 的检查与评审通过后合并到 `main`。
 2. 当前 `main` 提交的九项工作流全部通过：Backend Tests、Python Code Quality、Frontend Build、Frontend Code Quality、Frontend Tests、Coverage Report、CI、Wiki Check、E2E Tests。
 3. 主干 E2E 完成后，发布链在受保护环境运行真实供应商 `Model Smoke`。它检查模型正文和选项、首日交付与授权读回、故事起源、图片、TTS、世界投影。首日交付必须是 `delivery_mode=model`；安全开场可玩，但会以 `daily_opening_used_safe_fallback` 阻止自动发布。
-4. Model Smoke 成功后自动请求 `Deploy Production`。工作流只接受当时仍是 `main` 顶端的精确 SHA，并在 ECS 部署后执行公开健康检查。
+4. 主干发布链显式设置 `deploy_after_success=true`。只有该请求通过 Model Smoke 后，才会自动派发一次 `Deploy Production`。工作流只接受当时仍是 `main` 顶端的精确 SHA，并在 ECS 部署后执行公开健康检查。
 
 主干 CI 通过、Model Smoke 通过、部署作业通过和线上功能可用是不同状态。不要把触发 Model Smoke 的 `Deploy Production` 准备作业当成已经部署；以带有 `Deploy to ECS host` 成功作业的运行记录为准。
 
@@ -26,6 +26,8 @@
 本地开发的变量示例见 [`.env.example`](.env.example)；不要把本地 `.env` 当作生产密钥来源。
 
 ## 手动重试和例外发布
+
+单独运行 Model Smoke 时，保留默认的 `deploy_after_success=false` 可仅做验收。此时 `Start candidate deployment after successful smoke` 应跳过。发布工作流只监听主干 push 的 E2E 完成事件，实际部署任务只接受明确的工作流派发。需要注意，重跑旧的发布任务会沿用那次任务的输入。若只想验证，请新建验收运行并核对参数。
 
 正常链路会自动部署，无需手动触发。若自动部署步骤因临时问题失败，先核对当前 `main` SHA 与全部门禁，再从 GitHub Actions 的 `Deploy Production` 手动重试，填写完整的 40 位 `candidate_sha`。提交已被新合并覆盖时，旧 SHA 不会被部署。
 

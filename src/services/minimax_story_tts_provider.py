@@ -13,6 +13,8 @@ import tarfile
 import tempfile
 import time
 from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, cast
@@ -629,6 +631,7 @@ class MiniMaxTTSProvider:
         if self.config.local_audio_enabled:
             return self.synthesize(context, voice_id, speed, on_progress=on_progress)
         scene_paths: list[Path] = []
+        scene_seconds: list[float] = []
         for storage_path in scene_storage_paths:
             _report_progress(on_progress)
             file_name = Path(urlparse(storage_path).path).name
@@ -636,7 +639,7 @@ class MiniMaxTTSProvider:
             path.relative_to(self.config.voice_asset_dir.resolve())
             if not path.is_file():
                 raise TTSProviderUnavailableError("MiniMax scene asset is missing")
-            _validated_audio_duration_ms(path, "mp3")
+            scene_seconds.append(_audio_seconds(path, "mp3"))
             scene_paths.append(path)
         if not scene_paths:
             raise TTSProviderUnavailableError("No MiniMax scenes to assemble")
@@ -699,12 +702,18 @@ class MiniMaxTTSProvider:
         if context.get("cast_join"):
             cues.append(ParagraphCue(0, 0, duration_ms))
         else:
+            # concat copies packets. Round chapter boundaries once, never each
+            # individual clip, and anchor the last cue to the finished file.
             cursor = 0
-            for index, path in enumerate(scene_paths):
+            elapsed = 0.0
+            for index, seconds in enumerate(scene_seconds):
                 _report_progress(on_progress)
-                scene_duration = _validated_audio_duration_ms(path, "mp3")
-                cues.append(ParagraphCue(index, cursor, cursor + scene_duration))
-                cursor += scene_duration
+                elapsed += seconds
+                end = duration_ms if index == len(scene_seconds) - 1 else round(elapsed * 1000)
+                if not cursor < end <= duration_ms:
+                    raise TTSProviderUnavailableError("Inconsistent MiniMax scene timeline")
+                cues.append(ParagraphCue(index, cursor, end))
+                cursor = end
         _report_progress(on_progress)
         return GeneratedSpeech(
             storage_path=f"/api/voice-reading/audio/{file_name}",
@@ -785,7 +794,27 @@ def _normalized_speed_token(speed: float) -> str:
     return f"float64-{struct.pack('!d', float(speed)).hex()}"
 
 
-def _validated_audio_duration_ms(audio_path: Path, extension: str) -> int:
+@lru_cache(maxsize=256)
+def _packet_seconds(audio_path: Path, file_identity: tuple[int, ...]) -> float:
+    """Count audio packets for streams whose Xing/Info frame count is unset.
+
+    The stat identity keeps an atomic replacement at the same path from
+    reusing old timing. Never include the stream header or ID3 tags as audio.
+    """
+    probe = shutil.which("ffprobe")
+    if not probe:
+        raise FileNotFoundError("ffprobe is required to time streamed MP3 audio")
+    raw = _run_ffmpeg(
+        [probe, "-v", "error", "-f", "mp3", "-select_streams", "a:0",
+         "-show_entries", "stream=time_base:packet=duration", "-of", "json", str(audio_path)],
+        timeout_seconds=5, on_progress=None, capture_stdout=True,
+    )
+    parsed = json.loads(raw)
+    ticks = sum(int(packet["duration"]) for packet in parsed["packets"])
+    return float(ticks * Fraction(parsed["streams"][0]["time_base"]))
+
+
+def _audio_seconds(audio_path: Path, extension: str) -> float:
     try:
         mutagen_file = cast(Any, getattr(mutagen, "File"))
         audio = mutagen_file(audio_path)
@@ -793,17 +822,20 @@ def _validated_audio_duration_ms(audio_path: Path, extension: str) -> int:
         if not isinstance(audio, expected_type):
             raise ValueError(f"expected valid {extension} audio")
         duration_seconds = getattr(audio.info, "length", None)
-        if duration_seconds is None or duration_seconds <= 0:
-            bitrate = getattr(audio.info, "bitrate", None)
-            if extension != "mp3" or not bitrate or audio_path.stat().st_size <= 0:
-                raise ValueError("audio duration is missing or invalid")
-            # Streaming MP3 responses can omit a usable frame-count header while
-            # still being parseable audio. Estimate duration from the bitrate so
-            # the asset can be validated and cached instead of discarded.
-            duration_seconds = audio_path.stat().st_size * 8 / float(bitrate)
+        if extension == "mp3" and not duration_seconds:
+            stat = audio_path.stat()
+            duration_seconds = _packet_seconds(
+                audio_path, (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            )
+        if not duration_seconds or duration_seconds <= 0:
+            raise ValueError("audio duration is missing or invalid")
+        return float(duration_seconds)
     except Exception as error:
         raise RuntimeError("MiniMax TTS generated invalid audio") from error
-    return max(1, int(round(float(duration_seconds) * 1000)))
+
+
+def _validated_audio_duration_ms(audio_path: Path, extension: str) -> int:
+    return max(1, round(_audio_seconds(audio_path, extension) * 1000))
 
 
 def _cast_gain(
@@ -880,13 +912,15 @@ def _cast_join_args(
 
 
 def _run_ffmpeg(
-    argv: list[str], *, timeout_seconds: float, on_progress: Optional[ProgressCallback]
+    argv: list[str], *, timeout_seconds: float, on_progress: Optional[ProgressCallback],
+    capture_stdout: bool = False,
 ) -> bytes:
     """Poll progress while owning, and always reap, the audio conversion child."""
     _report_progress(on_progress)
     deadline = time.monotonic() + timeout_seconds
     with subprocess.Popen(  # nosec B603 - fixed ffmpeg argv, no shell
-        argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        argv, stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     ) as process:
         try:
             while True:
@@ -895,13 +929,13 @@ def _run_ffmpeg(
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, timeout_seconds)
                 try:
-                    _, stderr = process.communicate(timeout=min(5.0, remaining))
+                    stdout, stderr = process.communicate(timeout=min(5.0, remaining))
                 except subprocess.TimeoutExpired:
                     continue
                 if process.returncode:
                     raise subprocess.CalledProcessError(process.returncode, argv, stderr=stderr)
                 _report_progress(on_progress)
-                return stderr
+                return stdout if capture_stdout else stderr
         finally:
             if process.poll() is None:
                 process.terminate()

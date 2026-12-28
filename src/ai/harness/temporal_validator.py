@@ -8,7 +8,7 @@
 
 import logging
 import re
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +167,17 @@ class TemporalConsistencyValidator:
             elif isinstance(player_state, dict):
                 current_week = player_state.get("week", 0)
 
+            # 日历制可以从任意月份开局，游戏周数不能推断实际季节。
+            calendar_season = None
+            date_info = context.get("game_date_info")
+            if context.get("daily_mode") and isinstance(date_info, dict):
+                season = date_info.get("season")
+                if isinstance(season, str) and season in SEASON_RANGES:
+                    calendar_season = season
+                total_week = date_info.get("total_week")
+                if isinstance(total_week, int) and total_week > 0:
+                    current_week = total_week
+
             violations = []
             details: Dict = {
                 "current_week": current_week,
@@ -180,7 +191,9 @@ class TemporalConsistencyValidator:
             details["time_references"] = time_refs
 
             # 2. 季节一致性检查
-            season_ok, season_info = self.check_season_consistency(story_text, current_week)
+            season_ok, season_info = self.check_season_consistency(
+                story_text, current_week, calendar_season=calendar_season
+            )
             details["season_check"] = season_info
             if not season_ok:
                 violations.append(season_info.get("violation", "季节描写与当前周数矛盾"))
@@ -203,7 +216,7 @@ class TemporalConsistencyValidator:
                         **details,
                         "violations": violations,
                         "correction_hint": f"当前游戏第{current_week}周，"
-                        f"季节为{self._get_season(current_week)}，"
+                        f"季节为{season_info['current_season']}，"
                         f"请确保时间描写与此一致",
                     },
                 )
@@ -228,9 +241,11 @@ class TemporalConsistencyValidator:
                 )
         return refs
 
-    def check_season_consistency(self, text: str, current_week: int) -> Tuple[bool, dict]:
-        """验证季节描写与游戏周数匹配。"""
-        current_season = self._get_season(current_week)
+    def check_season_consistency(
+        self, text: str, current_week: int, *, calendar_season: Optional[str] = None
+    ) -> Tuple[bool, dict]:
+        """按日历季节检查描写，旧档按游戏周数推算。"""
+        current_season = calendar_season or self._get_season(current_week)
         conflicts = SEASON_CONFLICT_KEYWORDS.get(current_season, [])
 
         # 检查是否整段都在回忆/梦境语境中

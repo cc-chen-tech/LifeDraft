@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 from pydantic import Field, field_validator
 
 from config.settings import settings
+from src.game.relationship_authority import normalize_relationships_settings
 
 # 在 TYPE_CHECKING 中声明 BaseModel 的方法
 if TYPE_CHECKING:
@@ -205,10 +206,18 @@ class PlayerDataMixin:
     # Structure: [{"week": 0, "summary": "周总结文本", "bonus_effects": {...}}]
     weekly_summaries: list = Field(default_factory=list)
 
+    # Rotates on every confirmed rewind, even when the same event is replayed.
+    save_branch: Optional[str] = None
+
+    # Only edited chapters need to reject unversioned illustrations from older workers.
+    scene_versions: Dict[str, str] = Field(default_factory=dict)
+
     # Current event state - saves the event being displayed (not yet chosen)
     # This allows resuming exactly where the player left off
     # Structure: {"event_description": "...", "options": [{"text": "...", "effects": {...}}], "story_text": "..."}
     current_event_data: Optional[Dict[str, Any]] = Field(default=None)
+    # Only digests of the most recent successful edit and its result survive a reload.
+    last_story_rewrite: Optional[Dict[str, str]] = Field(default=None)
 
     # Exact user-visible phase for states that are not represented by an
     # unchosen current_event_data object. This prevents save/load from treating
@@ -356,6 +365,20 @@ class PlayerDataMixin:
     # Structure: [{"event": "描述", "week": 0, "visibility": "background", "affected_npcs": [...]}]
     world_breathing_events: list = Field(default_factory=list)
 
+    @field_validator("character_settings")
+    @classmethod
+    def normalize_legacy_cast(cls, value: Dict[str, Any]) -> Dict[str, Any]:
+        """Old saves predate the nested key_people list used by story services."""
+        if "relationships" in value:
+            relationships = value["relationships"]
+            if (
+                relationships is None
+                or isinstance(relationships, list)
+                or (isinstance(relationships, dict) and relationships.get("key_people") is None)
+            ):
+                value["relationships"] = normalize_relationships_settings(relationships)
+        return value
+
     @field_validator("relationships")
     @classmethod
     def validate_relationships(cls, v: Dict[str, int]) -> Dict[str, int]:
@@ -385,6 +408,8 @@ class PlayerDataMixin:
         data["world_model_data"] = sanitize_world_model_financial_authority(
             data.get("world_model_data")
         )
+        if not data.get("save_branch"):
+            data.pop("save_branch", None)
         ledger = data.get("continuity_ledger")
         if isinstance(ledger, Mapping):
             data["continuity_ledger"] = ContinuityLedger(ledger).to_dict()
@@ -409,6 +434,8 @@ class PlayerDataMixin:
             -recent_decisions:
         ]
         for key in (
+            "save_branch",
+            "scene_versions",
             "story_history",
             "four_week_summaries",
             "yearly_summaries",

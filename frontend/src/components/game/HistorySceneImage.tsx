@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Loader2, ImageIcon, RefreshCw, Wand2 } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { SceneImageMedia } from "./SceneImageMedia";
 import { FormField } from "@/components/story101";
 import type { SceneImageInfo } from "./RoundHistoryDrawer";
 import { useGameStore } from "@/stores/useGameStore";
@@ -18,6 +18,7 @@ interface HistorySceneImageProps {
   isLoading: boolean;
   isGenerating?: boolean;
   isRegenerating?: boolean;
+  dayIndex?: number;
   week: number;
   round: number;
   storyText: string;
@@ -32,46 +33,32 @@ export function HistorySceneImage({
   isLoading,
   isGenerating = false,
   isRegenerating = false,
+  dayIndex,
   week,
   round,
   storyText,
   onGenerate,
   onRegenerate,
 }: HistorySceneImageProps) {
-  const [imageLoaded, setImageLoaded] = useState(false);
   const [showRegenerateInput, setShowRegenerateInput] = useState(false);
   const [regeneratePrompt, setRegeneratePrompt] = useState("");
-  const [retryCount, setRetryCount] = useState(0);
-  const [imageError, setImageError] = useState(false);
-
+  const enableSceneImage = useGameStore((s) => s.enableSceneImage);
   const reviewFailure = useSceneImageStore(s => gameId ? s.reviewFailures[historySceneKey(gameId, round, week)] : undefined);
   const referenceId = useImageStore(s => s.selectedImageId);
   const reviewMessage = reviewFailure?.referenceId === referenceId && reviewFailure.storyText === storyText
     ? reviewFailure.message
     : undefined;
-  const enableSceneImage = useGameStore((s) => s.enableSceneImage);
-  const clearImageCache = useGameStore((s) => s.clearImageCache);
+  const failure = useSceneImageStore(s => s.historySceneError);
+  const error = failure && failure.gameId === gameId && failure.week === week && failure.round === round
+    ? failure
+    : null;
+  const retryLookup = error?.kind === "lookup" && gameId != null;
+  const generationMessage = retryLookup ? error.message : reviewMessage || (error?.kind === "generate" ? error.message : null);
 
-  // 当场景变化时重置加载状态
   useEffect(() => {
-    setImageLoaded(false);
-    setImageError(false);
-    setRetryCount(0);
-  }, [sceneImage?.scene_id]);
-
-  // 图片加载失败时的处理
-  const handleImageError = useCallback(() => {
-    console.warn("[HistorySceneImage] Image load failed:", sceneImage?.image_url);
-    setImageError(true);
-    setImageLoaded(true);
-
-    // 如果是第一次失败，尝试清理缓存并重试
-    if (retryCount === 0) {
-      console.log("[HistorySceneImage] Clearing cache and retrying...");
-      clearImageCache();
-      setRetryCount(1);
-    }
-  }, [retryCount, clearImageCache, sceneImage?.image_url]);
+    setShowRegenerateInput(false);
+    setRegeneratePrompt("");
+  }, [gameId, week, round, dayIndex, sceneImage?.scene_id, sceneImage?.created_at, sceneImage?.image_url]);
 
   // 如果禁用自动生成，不显示组件
   if (!enableSceneImage) {
@@ -125,8 +112,18 @@ export function HistorySceneImage({
       >
         <div className="flex flex-col items-center justify-center gap-3 text-muted-foreground py-6">
           <ImageIcon className="w-8 h-8 opacity-50" />
-          <span className="text-sm" role={reviewMessage ? "status" : undefined}>{reviewMessage || "该轮次暂无场景插画"}</span>
-          {!reviewMessage && (
+          <span className="text-sm" role={generationMessage ? "status" : undefined}>{generationMessage || (dayIndex != null ? "当天暂无场景插画" : "该轮次暂无场景插画")}</span>
+          {retryLookup ? (
+            <Button
+              variant="narrative"
+              size="touch"
+              onClick={() => useSceneImageStore.getState().fetchHistorySceneImage(gameId, week, round)}
+              disabled={isLoading || isGenerating}
+            >
+              <RefreshCw className="w-4 h-4 mr-2" />
+              重新获取插画
+            </Button>
+          ) : !reviewMessage && (
             <Button
               variant="narrative"
               size="touch"
@@ -146,8 +143,6 @@ export function HistorySceneImage({
   const handleRegenerate = async () => {
     if (!onRegenerate || !regeneratePrompt.trim() || !sceneImage) return;
     await onRegenerate(week, round, storyText, regeneratePrompt.trim(), sceneImage.scene_id);
-    setShowRegenerateInput(false);
-    setRegeneratePrompt("");
   };
 
   const Caption = compact ? "details" : "div";
@@ -159,48 +154,7 @@ export function HistorySceneImage({
       data-slot="history-scene-figure"
       className="mb-6 overflow-hidden rounded-none border-y border-[var(--border-default)] bg-transparent shadow-none"
     >
-      {/* 图片区域 */}
-      <div data-reader-image={imageLoaded && !imageError ? "ready" : undefined} className="relative aspect-video bg-[var(--surface-subtle)]">
-        {!imageLoaded && (
-          <div className="absolute inset-0 flex items-center justify-center">
-            <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
-          </div>
-        )}
-        <img
-          key={`${sceneImage.image_url}-${sceneImage.created_at}-${retryCount}`}
-          src={sceneImage.created_at ? `${sceneImage.image_url}${sceneImage.image_url.includes('?') ? '&' : '?'}t=${new Date(sceneImage.created_at).getTime()}` : sceneImage.image_url}
-          alt={sceneImage.scene_description}
-          className={cn(
-            "w-full h-full object-cover transition-opacity duration-300",
-            imageLoaded ? "opacity-100" : "opacity-0"
-          )}
-          onLoad={() => {
-            setImageLoaded(true);
-            setImageError(false);
-          }}
-          onError={handleImageError}
-        />
-
-        {/* 图片加载错误提示 */}
-        {imageError && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-[var(--surface-reading)] gap-2">
-            <ImageIcon className="w-8 h-8 text-muted-foreground opacity-50" />
-            <span className="text-xs text-muted-foreground">图片加载失败</span>
-            <Button
-              variant="narrative"
-              size="touch"
-              onClick={() => {
-                clearImageCache();
-                setRetryCount((c) => c + 1);
-              }}
-              disabled={isLoading}
-            >
-              <RefreshCw className="w-3 h-3 mr-1" />
-              重新加载
-            </Button>
-          </div>
-        )}
-      </div>
+      <SceneImageMedia scene={sceneImage} busy={isLoading || isRegenerating} />
 
       {/* 描述区域 */}
       <figcaption className="border-t border-[var(--border-default)] py-3">
@@ -208,7 +162,7 @@ export function HistorySceneImage({
           {compact && <summary className="reader-image-details">插画详情</summary>}
           <div className="mb-2 flex items-center justify-between gap-4 text-xs text-[var(--text-secondary)]">
             <span>历史场景插画</span>
-            <span>第 {weekDisplay} 周 · 第 {roundDisplay} 轮</span>
+            <span>{dayIndex != null ? `第 ${dayIndex + 1} 天` : `第 ${weekDisplay} 周 · 第 ${roundDisplay} 轮`}</span>
           </div>
           <p className="whitespace-normal break-words text-sm text-muted-foreground">
             {sceneImage.scene_description}
@@ -236,15 +190,16 @@ export function HistorySceneImage({
                   />
                 )}
               </FormField>
+              {error?.kind === "regenerate" && <p role="alert" className="text-sm text-destructive">{error.message}</p>}
               <div className="flex gap-2">
                 <Button
                   variant="narrative"
                   size="touch"
                   onClick={handleRegenerate}
-                  disabled={isRegenerating || !regeneratePrompt.trim()}
+                  disabled={isLoading || isRegenerating || !regeneratePrompt.trim()}
                 >
                   {isRegenerating && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
-                  确认生成
+                  {isRegenerating ? "正在重绘" : "确认生成"}
                 </Button>
                 <Button
                   variant="quiet"

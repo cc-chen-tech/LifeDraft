@@ -144,3 +144,34 @@ def test_rejected_provider_money_state_returns_safe_generated_summary(
     assert "月薪8000" not in final_summary
     assert "财富并非人生目标" in final_summary
     assert "经济压力" in final_summary
+
+
+def test_all_history_includes_every_completed_day_in_one_bounded_call(monkeypatch) -> None:
+    generator = RecordingSummaryGenerator()
+    history = [
+        {
+            "day_index": day,
+            "event_description": f"事件{day}。廷安到了图书馆。" + "书架旁下起雨。" * 120,
+            "choice": f"选择{day}。",
+        }
+        for day in range(672)
+    ]
+    player = SimpleNamespace(week=95, day_history=history)
+    game_loop = SimpleNamespace(player_state=player, ai_generator=generator)
+    monkeypatch.setattr(
+        _deps.session_service,
+        "get_or_restore",
+        lambda _game_id, _user_id: SimpleNamespace(game_loop=game_loop),
+    )
+
+    result = asyncio.run(
+        summary.generate_summary(1, GenerateSummaryRequest(weeks=None), user_id=None)
+    )
+
+    assert (result["start_week"], result["end_week"], result["story_count"]) == (1, 96, 672)
+    assert len(generator.calls) == 1
+    prompt = str(generator.calls[0]["prompt"])
+    assert len(prompt) <= 25_000
+    for day in range(672):
+        assert f"事件{day}。" in prompt
+        assert f"选择{day}。" in prompt

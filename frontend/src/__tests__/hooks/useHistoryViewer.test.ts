@@ -4,6 +4,8 @@
  */
 
 import { renderHook, act } from '@testing-library/react';
+import { jsonResponse } from '@/__tests__/helpers/fetch';
+import { useGameStore } from '@/stores/useGameStore';
 import { useHistoryViewer } from '@/hooks/game/useHistoryViewer';
 
 describe('useHistoryViewer', () => {
@@ -92,6 +94,105 @@ describe('useHistoryViewer', () => {
         legacy_round: 1,
       });
     });
+  });
+
+  it.each([
+    { entry: { day_index: 0, story_date: '0960-01-01' }, week: 0, round: 0 },
+    { entry: { day_index: 9, story_date: '2026-01-14', legacy_week: 1, legacy_round: 1 }, week: 1, round: 1 },
+    { entry: null, week: 2, round: 1 },
+  ])('keeps the selected history date and original scene coordinates for $entry', async ({ entry, week, round }) => {
+    const playerState = entry
+      ? { day_history: [entry], timeline: { day_index: 21, current_date: '2026-01-26' } }
+      : { round_history: [{ week, round }] };
+    const store = useGameStore.getState();
+    store.setGameSession(1, 'history');
+    const originalFetch = global.fetch;
+    const request = jest.fn().mockResolvedValue(jsonResponse({ scene_id: 42, week, round_number: round }));
+    global.fetch = request;
+    try {
+      const { result } = renderHook(() => useHistoryViewer({
+        ...defaultParams, playerState, generateHistorySceneImage: store.generateHistorySceneImage,
+      }));
+      await act(async () => { await result.current.handleSelectHistoryRound(0); });
+      await act(async () => { await result.current.handleGenerateHistoryImage(week, round, '往事'); });
+      expect(request).toHaveBeenCalledTimes(1);
+      const payload = JSON.parse(request.mock.calls[0][1].body);
+      expect(payload).toMatchObject({ week, round_number: round, stage: 'result' });
+      expect(payload.story_date).toBe(entry?.story_date);
+      expect(payload.day_index).toBe(entry?.day_index);
+    } finally {
+      global.fetch = originalFetch;
+      store.resetGame();
+    }
+  });
+
+  it.each(['generate', 'regenerate'])('does not refetch the previous chapter when %s finishes', async kind => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const fetchHistorySceneImage = jest.fn().mockResolvedValue(undefined);
+    const mutate = jest.fn(() => pending);
+    const playerState = { round_history: [{ week: 0, round: 0 }, { week: 0, round: 1 }] };
+    const { result } = renderHook(() => useHistoryViewer({
+      ...defaultParams, playerState, fetchHistorySceneImage,
+      generateHistorySceneImage: mutate, regenerateHistorySceneImage: mutate,
+    }));
+    await act(async () => { await result.current.handleSelectHistoryRound(0); });
+    let request!: Promise<void>;
+    act(() => {
+      request = kind === 'generate' ? result.current.handleGenerateHistoryImage(0, 0, '往事')
+        : result.current.handleRegenerateHistoryImage(0, 0, '往事', '更亮', 11);
+    });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    await act(async () => { await result.current.handleNextHistoryRound(); });
+    await act(async () => { finish(); await request; });
+    expect(fetchHistorySceneImage.mock.calls).toEqual([[0, 0], [0, 1]]);
+  });
+
+  it('returns to live text on game change even when the saved games share chapter indices', async () => {
+    const playerState = { round_history: [{ week: 0, round: 0, event_description: '旧存档' }] };
+    const { result, rerender } = renderHook(({ gameId }) => useHistoryViewer({
+      ...defaultParams, playerState, gameId,
+    }), { initialProps: { gameId: 1 } });
+    await act(async () => { await result.current.handleSelectHistoryRound(0); });
+    expect(result.current.displayText).toBe('旧存档');
+    rerender({ gameId: 2 });
+    expect(result.current.displayText).toBe(defaultParams.storyText);
+    rerender({ gameId: 1 });
+    expect(result.current.isViewingHistory).toBe(false);
+  });
+
+  it('prefers the redrawn file when returning to a chapter with an embedded image', async () => {
+    const original = {
+      scene_id: 11, image_url: '/before', scene_description: '旧街', stage: 'event',
+      created_at: '2026-08-20T00:00:00Z',
+    };
+    const playerState = { day_history: [{
+      day_index: 7, story_date: '2026-08-20', scene_image: original, event_description: '旧街',
+    }] };
+    const store = useGameStore.getState();
+    store.setGameSession(9, 'history');
+    const originalFetch = global.fetch;
+    global.fetch = jest.fn().mockResolvedValue(jsonResponse({
+      ...original, game_id: 9, week: 1, round_number: 7, image_url: '/after',
+      created_at: '2026-08-20T00:00:01Z',
+    }));
+    try {
+      const { result } = renderHook(() => useHistoryViewer({
+        ...defaultParams, gameId: 9, playerState, setHistorySceneImage: store.setHistorySceneImage,
+        regenerateHistorySceneImage: store.regenerateHistorySceneImage,
+      }));
+      await act(async () => { await result.current.handleSelectHistoryRound(0); });
+      await act(async () => { await result.current.handleRegenerateHistoryImage(1, 7, '旧街', '更亮', 11); });
+      act(() => result.current.handleBackToCurrent());
+      await act(async () => { await result.current.handleSelectHistoryRound(0); });
+      expect(useGameStore.getState().historySceneImage).toMatchObject({
+        image_url: '/after', day_index: 7, story_date: '2026-08-20', stage: 'event',
+      });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      global.fetch = originalFetch;
+      store.resetGame();
+    }
   });
 
   describe('handleOpenHistory', () => {

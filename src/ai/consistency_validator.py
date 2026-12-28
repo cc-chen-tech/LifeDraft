@@ -1,15 +1,90 @@
 """AI-driven story consistency validator."""
 
+import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.ai.budgets import GenerationCallTracker
 from src.ai.generation_budget import get_generation_budget
 from src.ai.system_prompts import get_system_prompt
-from src.ai.utils import extract_json
 
 logger = logging.getLogger(__name__)
+
+
+def _review_fields(pairs: List[tuple[str, Any]]) -> Dict[str, Any]:
+    """A later field must never replace a decision or change an issue's severity."""
+    result: Dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result and name in {"issues", "dimension", "severity", "should_retry"}:
+            raise ValueError("Repeated consistency decision field")
+        result[name] = value
+    return result
+
+
+# Only locate possible starts. The JSON decoder owns the full value, including
+# escaped quotes, braces and examples in quoted commentary or evidence.
+_REVIEW_START = re.compile(r'"|\{\s*(?=["}])|\[\s*(?=[\[{"0-9-]|true\b|false\b|null\b)')
+
+
+# An ASCII field (including the start of an escape) attached directly
+# to the closing quote is ambiguous even if the key was cut short.
+_ATTACHED_FIELD = re.compile(r"[a-zA-Z0-9_\\]")
+
+
+def _check_quoted_boundary(decoder: json.JSONDecoder, text: str, start: int, end: int) -> None:
+    """A closing prose quote must not consume the opening quote of an object key."""
+    raw = text[start + 1:end - 1].rstrip()
+    if not raw.endswith("{"):
+        return
+    if _ATTACHED_FIELD.match(text, end):
+        raise ValueError("Ambiguous first key in consistency response")
+    # Check for a *complete* alternate object even with an unusual first
+    # key. Never pair quotes across independent symbols like "{" and ":".
+    try:
+        decoder.raw_decode(text, start + len(raw))
+    except json.JSONDecodeError:
+        return
+    raise ValueError("Overlapping prose and consistency object")
+
+
+def _review_object(response: str) -> Dict[str, Any]:
+    """Accept commentary around one decision, never unwrap or select among competing reviews."""
+    decoder = json.JSONDecoder(object_pairs_hook=_review_fields)
+    data = None
+    offset = 0
+    while True:
+        match = _REVIEW_START.search(response, offset)
+        if not match:
+            break
+        try:
+            value, offset = decoder.raw_decode(response, match.start())
+        except json.JSONDecodeError:
+            # A stray quote in prose consumes no following text. Once a
+            # container starts, never salvage an inner or later verdict.
+            if response[match.start()] != '"':
+                raise
+            offset = match.end()
+            continue
+        if isinstance(value, str):
+            _check_quoted_boundary(decoder, response, match.start(), offset)
+            continue
+        if isinstance(value, list) and not any(isinstance(i, (list, dict)) for i in value):
+            continue  # Numbered notes such as [1] contain no verdict.
+        if data is not None or not isinstance(value, dict):
+            raise ValueError("Expected one consistency object")
+        data = value
+    # The existing reviewer contract also permits a bare empty object.
+    if data == {}:
+        return {}
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("issues"), list)
+        or not isinstance(data.get("should_retry", False), bool)
+    ):
+        raise ValueError("Invalid consistency decision shape")
+    return data
 
 
 @dataclass
@@ -107,15 +182,25 @@ class ConsistencyValidator:
                     round_number=state.current_round,
                 )
                 if not authoritative.passed:
-                    ledger.record_validation_conflicts(
+                    # The validation view can intentionally omit mutable facts
+                    # and old jobs. Only append diagnostics to the full save.
+                    from src.game.continuity_ledger import ContinuityLedger
+
+                    source_state = getattr(world_model, "continuity_source_state", None)
+                    durable = (
+                        ContinuityLedger.from_player_state(source_state)
+                        if source_state is not None
+                        else ledger
+                    )
+                    durable.record_validation_conflicts(
                         authoritative.issues,
                         week=state.week,
                         round_number=state.current_round,
                         story_text=story_text,
                     )
-                    source_state = getattr(world_model, "continuity_source_state", None)
                     if source_state is not None:
-                        ledger.persist(source_state)
+                        durable.persist(source_state)
+                        ledger.conflicts = list(durable.conflicts)
                     logger.warning(
                         "Authoritative continuity ledger rejected candidate: codes=%s week=%s round=%s",
                         [issue.code for issue in authoritative.issues],
@@ -184,7 +269,7 @@ class ConsistencyValidator:
             return self._parse_validation_response(response, language)
 
         except Exception as e:
-            logger.error(f"Consistency validation failed: {e}")
+            logger.error("Consistency validation failed error_type=%s", type(e).__name__)
             # Expert/master validation is part of candidate acceptance. A
             # budget, deadline, provider, or parser failure cannot be converted
             # into a successful judgement for an unverified candidate.
@@ -220,7 +305,7 @@ class ConsistencyValidator:
     def _parse_validation_response(self, response: str, language: str) -> ValidationResult:
         """
         Parse the AI validation response into a ValidationResult.
-        ★ 已移除所有硬性判断逻辑，完全依赖 AI 的判断结果。
+        Explicit critical safety issues take precedence over the reviewer's retry advice.
 
         Args:
             response: Raw AI response text
@@ -230,22 +315,29 @@ class ConsistencyValidator:
             Parsed ValidationResult
         """
         try:
-            data = extract_json(response)
-            if not isinstance(data, dict):
-                logger.warning("Could not parse validation response as a JSON object; rejecting")
-                return self._invalid_response_result(language)
+            data = _review_object(response)
 
             issues = []
             raw_issues = data.get("issues", [])
+            safety_stop = False
 
             for raw in raw_issues:
                 dimension = raw.get("dimension", "unknown")
                 # ★ 直接使用 AI 返回的 severity，不做硬性升级
                 severity = raw.get("severity", "WARNING").upper()
-                if severity not in ("CRITICAL", "WARNING"):
+                description = raw.get("description", "")
+                # A safety stop requires both explicit fields on the same issue.
+                if (
+                    isinstance(dimension, str)
+                    and dimension.strip().casefold() == "safety"
+                    and severity.strip() == "CRITICAL"
+                ):
+                    safety_stop = True
+                    dimension, severity = "safety", "CRITICAL"
+                    description = description or ("内容安全问题" if language == "zh" else "Safety issue")
+                elif severity not in ("CRITICAL", "WARNING"):
                     severity = "WARNING"
 
-                description = raw.get("description", "")
                 fix_suggestion = raw.get("fix_suggestion", "")
                 evidence = str(
                     raw.get("evidence") or raw.get("source_excerpt") or ""
@@ -271,8 +363,7 @@ class ConsistencyValidator:
                         )
                     )
 
-            # ★ 使用 AI 返回的 should_retry 字段来判断是否通过
-            should_retry = data.get("should_retry", False)
+            should_retry = safety_stop or data.get("should_retry", False)
             retry_reason = data.get("retry_reason", "")
 
             # ★ 如果 AI 没有返回 should_retry，回退到传统逻辑：有 CRITICAL 就不通过
@@ -308,7 +399,7 @@ class ConsistencyValidator:
                                 fix_parts.append(f"  → 原文证据：{issue.evidence}")
                             fix_parts.append(f"  → 修正方案：{issue.fix_suggestion}")
                         fix_parts.append(
-                            "  提示：人物必须在其当前位置出现，如需移动必须先交代。可使用通讯方式（电话/信件/法术通讯）代替面对面交流。"
+                            "  在首次同场动作之前逐人交代从各自位置出发、抵达的过程。无法及时抵达时，改为符合时代的远程联络，并删除依赖同场的动作。"
                         )
                     else:
                         fix_parts.append("\n⛔[GEOGRAPHIC ERRORS - MOST CRITICAL]")
@@ -316,7 +407,7 @@ class ConsistencyValidator:
                             fix_parts.append(f"  ❗ {issue.description}")
                             fix_parts.append(f"  → Fix: {issue.fix_suggestion}")
                         fix_parts.append(
-                            "  Note: Characters MUST appear at their current location. For travel, narrate it first. Use communication (phone/letters/magic) instead of face-to-face."
+                            "  Show how each traveler leaves their own location and arrives before the first shared action. If travel is infeasible, use era-appropriate remote contact and remove all physical interaction."
                         )
 
                 # ★ 其他 CRITICAL 问题
@@ -414,20 +505,15 @@ class ConsistencyValidator:
                 warning_count = len([i for i in issues if i.severity == "WARNING"])
                 logger.info(
                     f"一致性校验结果: {'通过' if passed else '不通过(AI判断)'} "
-                    f"(CRITICAL: {critical_count}, WARNING: {warning_count}, should_retry: {should_retry})"
+                    f"(CRITICAL: {critical_count}, WARNING: {warning_count}, should_retry: {bool(should_retry)})"
                 )
-                if retry_reason:
-                    logger.info(f"  AI判断理由: {retry_reason}")
-                for issue in issues:
-                    # ★ 输出完整的问题描述，不再截断
-                    logger.info(f"  [{issue.severity}][{issue.dimension}] {issue.description}")
             else:
                 logger.info("一致性校验结果: 通过（无问题）")
 
             return result
 
         except Exception as e:
-            logger.error(f"Failed to parse validation response: {e}")
+            logger.error("Failed to parse validation response error_type=%s", type(e).__name__)
             return self._invalid_response_result(language)
 
     def validate_with_history(

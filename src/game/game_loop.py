@@ -4,11 +4,13 @@ import logging
 from threading import RLock
 import random
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from typing import Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
 from config.settings import settings
-from src.ai.daily_scene import pending_causes
+from config.prompts._helpers import _collect_available_people
+from src.ai.daily_scene import pending_consequences
 from src.ai.generator import EventGenerator
 from src.ai.harness.quality_level import QualityLevel
 from src.ai.models import EventOption, GameEvent
@@ -187,7 +189,9 @@ class GameLoop(RoundSystemMixin):
         )
         return self.player_state
 
-    def load_game(self, state_dict: Dict[str, Any]) -> PlayerState:
+    def load_game(
+        self, state_dict: Dict[str, Any], *, resume_workers: bool = True
+    ) -> PlayerState:
         """
         Load a game from saved state.
 
@@ -254,8 +258,8 @@ class GameLoop(RoundSystemMixin):
                         **self.player_state.current_event_data
                     )
                     logger.info(
-                        f"[LoadGame] Restored current event from saved state: "
-                        f"{self.current_event.event_description[:50]}..."
+                        "[LoadGame] Restored current event length=%d",
+                        len(self.current_event.event_description),
                     )
                 except Exception as e:
                     event_description = self.player_state.current_event_data.get(
@@ -272,20 +276,20 @@ class GameLoop(RoundSystemMixin):
                             )
                         except Exception as recoverable_error:
                             logger.warning(
-                                "[LoadGame] Dropping malformed partial event options: "
-                                f"{recoverable_error}"
+                                "[LoadGame] Dropping malformed partial event options error_type=%s",
+                                type(recoverable_error).__name__,
                             )
                             self.current_event = RecoverableGameEvent(
                                 event_description=event_description,
                                 options=[],
                             )
                         logger.info(
-                            "[LoadGame] Restored partial current event without options: "
-                            f"{event_description[:50]}..."
+                            "[LoadGame] Restored partial current event length=%d",
+                            len(event_description),
                         )
                     else:
                         logger.warning(
-                            f"[LoadGame] Failed to restore current event: {e}"
+                            "[LoadGame] Failed to restore current event error_type=%s", type(e).__name__
                         )
                         self.current_event = None
         else:
@@ -297,9 +301,8 @@ class GameLoop(RoundSystemMixin):
         # Daily settlement is never held hostage by enrichment. Preserve all
         # pending records and surface them to the normal background worker on
         # every restore.
-        if self.player_state.timeline_version == 2:
-            self._retry_pending_daily_postprocessing()
-            self._reconcile_daily_world_projections(state_dict)
+        if resume_workers:
+            self.resume_daily_workers(state_dict)
 
         # Initialize year tracking based on loaded state
         if self.player_state.yearly_summaries:
@@ -341,6 +344,12 @@ class GameLoop(RoundSystemMixin):
             f"Loaded game at age {self.player_state.age}, 第{self.player_state.week + 1}周"
         )
         return self.player_state
+
+    def resume_daily_workers(self, state_dict: Dict[str, Any]) -> None:
+        """A temporary save-point view must not submit work for an uncommitted branch."""
+        if self.player_state is not None and self.player_state.timeline_version == 2:
+            self._retry_pending_daily_postprocessing()
+            self._reconcile_daily_world_projections(state_dict)
 
     def _reconcile_daily_world_projections(self, state_dict: Dict[str, Any]) -> None:
         """Restore only explicitly recoverable projection work after a daily load."""
@@ -423,6 +432,49 @@ class GameLoop(RoundSystemMixin):
         """Submit non-blocking summary/world extraction for one committed day."""
         self._daily_postprocessor.submit(self._process_daily_record, event_id)
 
+    def _extract_daily_enrichment(
+        self, state: PlayerState, record: dict[str, Any], threads: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        story = str(record.get("event_description") or "")
+        choice = str(record.get("choice") or "")
+        day_index = record.get("day_index", 0)
+        cast = _collect_available_people(state.character_settings)
+        allowed = {str(p.get("name")) for p in cast}
+        allowed.add(state.player_name)
+        causes = pending_consequences(
+            [day for day in state.day_history
+             if isinstance(day, dict) and day.get("day_index", 0) < day_index],
+            scene=f"{story} {choice}",
+            allowed=allowed,
+        )
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            narrative_future = executor.submit(
+                self.story_service.compress_narrative,
+                story,
+                choice,
+                threads,
+                **({"pending_causes": causes} if causes else {}),
+            )
+            world_future = executor.submit(
+                self.story_service.extract_world_updates,
+                story,
+                choice,
+                state.established_facts,
+                state.character_habits,
+            )
+            entities_future = executor.submit(
+                self._recognize_daily_entities,
+                record,
+            )
+            narrative = narrative_future.result()
+            world = world_future.result()
+            entities = entities_future.result()
+        # Fallback prose and a failed extraction with seven empty categories
+        # must not be mistaken for a verified day with no world changes.
+        if narrative.get("extraction_failed") or world.get("extraction_failed"):
+            raise ValueError("daily narrative or world extraction failed")
+        return narrative, world, entities
+
     def _process_daily_record(self, event_id: str) -> None:
         state = self.player_state
         if state is None:
@@ -430,6 +482,10 @@ class GameLoop(RoundSystemMixin):
         # Daily settlements replace history entries while the model calls run.
         # Hold the settlement lock only while applying results, never during model I/O.
         lock = getattr(self, "_daily_mutation_lock", None) or RLock()
+
+        from src.game.daily_enrichment import settled_record_identity
+
+        source: Optional[tuple[Any, ...]] = None
 
         def find_record() -> Optional[dict[str, Any]]:
             if self.player_state is not state:
@@ -439,88 +495,34 @@ class GameLoop(RoundSystemMixin):
                     item
                     for item in state.day_history
                     if isinstance(item, dict) and item.get("event_id") == event_id
+                    and (source is None or settled_record_identity(item) == source)
                 ),
                 None,
             )
 
         with lock:
-            record = find_record()
+            record = deepcopy(find_record())
+            if record is not None:
+                source = settled_record_identity(record)
             threads = NarrativeManager.daily_storyline_snapshot(state)
         if record is None or record.get("postprocessing_status") == "complete":
             return
         try:
-            story = str(record.get("event_description") or "")
-            choice = str(record.get("choice") or "")
-            day_index = record.get("day_index", 0)
-            causes = pending_causes([
-                day for day in state.day_history
-                if isinstance(day, dict) and day.get("day_index", 0) < day_index
-            ])
-            with ThreadPoolExecutor(max_workers=3) as executor:
-                narrative_future = executor.submit(
-                    self.story_service.compress_narrative,
-                    story,
-                    choice,
-                    threads,
-                    **({"pending_causes": causes} if causes else {}),
-                )
-                world_future = executor.submit(
-                    self.story_service.extract_world_updates,
-                    story,
-                    choice,
-                    state.established_facts,
-                    state.character_habits,
-                )
-                entities_future = executor.submit(
-                    self._recognize_daily_entities,
-                    record,
-                )
-                narrative = narrative_future.result()
-                world = world_future.result()
-                entities = entities_future.result()
-            with lock:
-                record = find_record()
-                if record is None or record.get("postprocessing_status") == "complete":
-                    return
-                NarrativeManager.process_storyline_updates(
-                    state, narrative.get("storyline_updates", []), day_index=record.get("day_index")
-                )
-                NarrativeManager.process_fact_updates(state, world.get("fact_updates", []))
-                NarrativeManager.process_foreshadowing_seeds(
-                    state, world.get("foreshadowing_seeds", []), day_index=record.get("day_index")
-                )
-                NarrativeManager.process_habit_updates(
-                    state, world.get("habit_updates", [])
-                )
-                WorldModelUpdater.process_location_updates(
-                    state, world.get("location_updates", [])
-                )
-                WorldModelUpdater.process_career_updates(
-                    state, world.get("career_updates", [])
-                )
-                WorldModelUpdater.process_commitment_updates(
-                    state, world.get("commitment_updates", [])
-                )
-                WorldModelUpdater.process_causal_updates(
-                    state, world.get("causal_updates", [])
-                )
-                from src.services.entity_recognition_materializer import (
-                    materialize_recognized_entities,
-                )
+            # The daily patch and its receipt were saved together. A later
+            # milestone or persistence failure must not replay the patch.
+            receipt = record.get("postprocessing")
+            if not (isinstance(receipt, dict) and "entities_materialized" in receipt):
+                narrative, world, entities = self._extract_daily_enrichment(state, record, threads)
+                with lock:
+                    record = find_record()
+                    if record is None or record.get("postprocessing_status") == "complete":
+                        return
+                    from src.game.daily_enrichment import apply_daily_enrichment
 
-                entities_materialized = materialize_recognized_entities(
-                    state,
-                    entities,
-                    source_event_id=event_id,
-                )
-                record["summary"] = narrative.get("summary", "")
-                record["postprocessing"] = {
-                    "narrative": narrative,
-                    "world": world,
-                    "entities": entities,
-                    "entities_materialized": entities_materialized,
-                }
-            self._generate_daily_milestone_summaries(record)
+                    apply_daily_enrichment(state, record, narrative, world, entities)
+            if not self._generate_daily_milestone_summaries(record, source_state=state):
+                # The work no longer describes this window. Leave it retryable.
+                return
         except Exception as exc:
             with lock:
                 record = find_record()
@@ -591,21 +593,52 @@ class GameLoop(RoundSystemMixin):
             language=self.language,
         )
 
-    def _generate_daily_milestone_summaries(self, record: Dict[str, Any]) -> None:
-        """Generate 28-day and 365-day context summaries off the choice path."""
-        milestones = record.get("summary_milestones") or []
-        if not milestones or self.player_state is None:
-            return
+    def _generate_daily_milestone_summaries(
+        self, record: Dict[str, Any], *, source_state: Optional[PlayerState] = None
+    ) -> bool:
+        """Return False when an in-flight summary lost its source window."""
+        from src.game.daily_enrichment import settled_record_identity, summary_source, summary_window
 
+        milestones = record.get("summary_milestones") or []
+        yearly = "yearly" in milestones
         state = self.player_state
-        completed_days = int(record.get("day_index", -1)) + 1
+        if source_state is not None and source_state is not state:
+            return False
+        if state is None or not (yearly or "long_term" in milestones):
+            return True
+
+        # Queued work may run days later or be retried on load. Migrated games
+        # can have sparse day indexes, so a slice of the last N rows is unsafe.
+        end = int(record["day_index"])
+        start = max(0, end + 1 - (365 if yearly else 28))
+        lock = getattr(self, "_daily_mutation_lock", None) or RLock()
+
+        def target() -> list[dict[str, Any]]:
+            return state.yearly_summaries if yearly else state.four_week_summaries
+
+        def already_stored() -> bool:
+            return any(
+                isinstance(item, dict)
+                and item.get("timeline_version") == 2
+                and item.get("end_day") == end
+                for item in target()
+            )
+
+        with lock:
+            if already_stored():
+                return True
+            records, periods = deepcopy(summary_window(state, start, end, yearly))
+            source = summary_source(records, periods, yearly)
+            if not any(settled_record_identity(day) == settled_record_identity(record) for day in records):
+                return False
+
         date_info = {
-            "start_date": state.timeline.get("start_date"),
+            "start_date": (state.timeline or {}).get("start_date"),
             "current_date": record.get("story_date"),
-            "completed_days": completed_days,
+            "completed_days": end + 1,
+            "timeline_version": 2,
         }
-        if "long_term" in milestones:
-            records = state.day_history[-28:]
+        if not yearly:
             summary_text = self.ai_generator.generate_four_week_summary(
                 [str(item.get("event_description") or "") for item in records],
                 [
@@ -620,56 +653,66 @@ class GameLoop(RoundSystemMixin):
                 self.language,
                 game_date_info=date_info,
             )
-            state.four_week_summaries.append(
-                {
-                    "start_day": completed_days - len(records),
-                    "end_day": completed_days - 1,
-                    "summary": summary_text,
-                    "date_info": date_info,
-                    "timeline_version": 2,
-                }
-            )
-
-        if "yearly" in milestones:
-            year_start = max(0, completed_days - 365)
-            summaries = [
-                item
-                for item in state.four_week_summaries
-                if int(item.get("end_day", -1)) >= year_start
-            ]
-            if not summaries:
-                records = state.day_history[-365:]
-                summaries = [
-                    {
-                        "start_day": year_start,
-                        "end_day": completed_days - 1,
-                        "summary": "\n".join(
-                            str(
-                                item.get("summary")
-                                or item.get("event_description")
-                                or ""
-                            )
-                            for item in records
-                        ),
-                    }
-                ]
+        else:
+            # Thirteen 28-day summaries leave the last day uncovered. Include
+            # that day and any missing periods directly from accepted history.
+            covered: set[int] = set()
+            summaries = []
+            for item in periods:
+                first, last = item["start_day"], item["end_day"]
+                if covered.isdisjoint(range(first, last + 1)):
+                    summaries.append(item)
+                    covered.update(range(first, last + 1))
+            for item in records:
+                day = item["day_index"]
+                if day not in covered:
+                    summaries.append(
+                        {
+                            "start_day": day,
+                            "end_day": day,
+                            "summary": item.get("summary") or item.get("event_description") or "",
+                        }
+                    )
+                    covered.add(day)
+            summaries.sort(key=lambda item: item["start_day"])
             summary_text = self.ai_generator.generate_yearly_summary(
                 summaries,
                 state.character_settings,
-                start_week=year_start // 7,
-                end_week=(completed_days - 1) // 7,
+                start_week=start // 7,
+                end_week=end // 7,
                 language=self.language,
                 game_date_info=date_info,
             )
-            state.yearly_summaries.append(
+        # Settlement swaps lists during model I/O. Write to the current list
+        # in chronological order so an old retry cannot become the latest entry.
+        with lock:
+            if self.player_state is not state:
+                return False
+            if already_stored():
+                return True
+            if source != summary_source(*summary_window(state, start, end, yearly), yearly):
+                return False
+            history = target()
+            position = next(
+                (
+                    i for i, item in enumerate(history)
+                    if isinstance(item, dict)
+                    and type(item.get("end_day")) is int
+                    and item["end_day"] > end
+                ),
+                len(history),
+            )
+            history.insert(
+                position,
                 {
-                    "start_day": year_start,
-                    "end_day": completed_days - 1,
+                    "start_day": start,
+                    "end_day": end,
                     "summary": summary_text,
                     "date_info": date_info,
                     "timeline_version": 2,
-                }
+                },
             )
+            return True
 
     def generate_weekly_event(
         self,

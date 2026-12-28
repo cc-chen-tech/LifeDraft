@@ -6,13 +6,16 @@ GameDatabase without any changes to their import paths.
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from sqlalchemy.orm import Session
+
+from src.ai.models import GameEvent
 from src.database.character_preset_repository import CharacterPresetRepository
 from src.database.decision_repository import DecisionRepository
 from src.database.game_repository import GameRepository
 from src.database.models import CharacterPreset, Decision, Game, init_db
-from src.database.save_point_repository import SavePointRepository
+from src.database.save_point_repository import SavePointRepository, SavePointSource
 from src.database.session_repository import SessionRepository
 from src.database.state_repository import StateRepository
 from src.game.state import PlayerState
@@ -101,9 +104,21 @@ class GameDatabase:
         """Load the latest game state."""
         return self._state_repo.load_game_state(game_id)  # type: ignore[no-any-return]
 
-    def save_game_progress(self, game_id: int, player_state: "PlayerState") -> bool:
+    def save_game_progress(
+        self,
+        game_id: int,
+        player_state: "PlayerState",
+        *,
+        expected_event: Optional[GameEvent] = None,
+        expected_state_id: Optional[int] = None,
+        snapshot_guard: Optional[Callable[[Session], bool]] = None,
+        restore: Optional[SavePointSource] = None,
+    ) -> bool:
         """保存游戏进度（更新最新状态）。"""
-        return self._state_repo.save_game_progress(game_id, player_state)  # type: ignore[no-any-return]
+        return self._state_repo.save_game_progress(
+            game_id, player_state, expected_event=expected_event,
+            expected_state_id=expected_state_id, snapshot_guard=snapshot_guard, restore=restore,
+        )
 
     def save_story_origin_progress(
         self,
@@ -206,9 +221,13 @@ class GameDatabase:
         user_id: int,
         player_state: "PlayerState",
         save_name: Optional[str] = None,
+        *,
+        snapshot_guard: Optional[Callable[[Session], bool]] = None,
     ) -> Optional[int]:
         """创建存档点（手动存档）。"""
-        return self._save_point_repo.create_save_point(game_id, user_id, player_state, save_name)  # type: ignore[no-any-return]
+        return self._save_point_repo.create_save_point(
+            game_id, user_id, player_state, save_name, snapshot_guard=snapshot_guard
+        )
 
     def list_save_points(self, game_id: int, user_id: int) -> List[Dict[str, Any]]:
         """列出游戏的所有存档点。"""

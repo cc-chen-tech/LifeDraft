@@ -74,7 +74,7 @@ export function SettingFeedbackCard({
       </div>
 
       <div data-testid={`${stepKey}-content`}>
-        <SettingDisplay stepKey={stepKey} data={data} />
+        <SettingDisplay stepKey={stepKey} data={data} embedded />
       </div>
 
       {isEditing && (

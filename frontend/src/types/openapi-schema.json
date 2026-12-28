@@ -369,7 +369,7 @@
           "Games"
         ],
         "summary": "Save Game",
-        "description": "Save current game progress to database.\n\n使用 SessionService 统一处理 session 获取和恢复逻辑。",
+        "description": "Save only the currently committed game.",
         "operationId": "save_game_api_games__game_id__save_post",
         "security": [
           {
@@ -384,6 +384,63 @@
             "schema": {
               "type": "integer",
               "title": "Game Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveGameResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/games/{game_id}/confirm-save-point": {
+      "post": {
+        "tags": [
+          "Games"
+        ],
+        "summary": "Confirm Save Point",
+        "description": "Confirm an owned preview once. Older servers must fail closed on this URL.",
+        "operationId": "confirm_save_point_api_games__game_id__confirm_save_point_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "If-Match"
             }
           }
         ],
@@ -636,7 +693,7 @@
           "Games"
         ],
         "summary": "Load Save Point",
-        "description": "★ 加载特定存档点（时间回溯）。\n\n恢复到指定存档点的游戏状态。",
+        "description": "Preview an owned snapshot. Send its ETag as If-Match to POST /{game_id}/confirm-save-point.",
         "operationId": "load_save_point_api_games_load_save_point__state_id__get",
         "security": [
           {
@@ -661,6 +718,14 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GameStateResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Single-use preview token for the corresponding save request.",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -2242,7 +2307,7 @@
           "Story"
         ],
         "summary": "Rewrite Story",
-        "description": "Partially rewrite a segment of the current story.\n\n★ 使用前端传来的 full_story，不强制依赖 current_event",
+        "description": "Rewrite only the requested part of the current story.",
         "operationId": "rewrite_story_api_games__game_id__rewrite_post",
         "security": [
           {
@@ -2354,7 +2419,7 @@
           "Story"
         ],
         "summary": "Rewrite Story Stream",
-        "description": "Rewrite story segment via SSE streaming.\n\n流式改写故事段落，实时输出改写结果。\n\nYields:\n    - status: rewrite progress\n    - story: streamed story chunks\n    - complete: final rewritten story",
+        "description": "Send progress and one complete, durably saved edit over SSE.",
         "operationId": "rewrite_story_stream_api_games__game_id__rewrite_stream_post",
         "security": [
           {
@@ -5288,6 +5353,22 @@
               "default": 1.0,
               "title": "Speed"
             }
+          },
+          {
+            "name": "legacy_text_hash",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Legacy Text Hash"
+            }
           }
         ],
         "responses": {
@@ -6049,6 +6130,29 @@
             "maxLength": 500,
             "minLength": 1,
             "title": "Custom Text"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
           }
         },
         "type": "object",
@@ -6598,9 +6702,17 @@
       "GenerateSummaryRequest": {
         "properties": {
           "weeks": {
-            "type": "integer",
-            "minimum": 1.0,
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Weeks",
+            "description": "最近的周数，null 表示全部已完成历史",
             "default": 10
           }
         },
@@ -8057,6 +8169,43 @@
       },
       "RewriteStoryRequest": {
         "properties": {
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
           "full_story": {
             "type": "string",
             "maxLength": 32000,
@@ -8081,6 +8230,10 @@
           },
           "language": {
             "type": "string",
+            "enum": [
+              "zh",
+              "en"
+            ],
             "title": "Language",
             "default": "zh"
           }

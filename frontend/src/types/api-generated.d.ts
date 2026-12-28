@@ -170,11 +170,29 @@ export interface paths {
         put?: never;
         /**
          * Save Game
-         * @description Save current game progress to database.
-         *
-         *     使用 SessionService 统一处理 session 获取和恢复逻辑。
+         * @description Save only the currently committed game.
          */
         post: operations["save_game_api_games__game_id__save_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/games/{game_id}/confirm-save-point": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Save Point
+         * @description Confirm an owned preview once. Older servers must fail closed on this URL.
+         */
+        post: operations["confirm_save_point_api_games__game_id__confirm_save_point_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -274,9 +292,7 @@ export interface paths {
         };
         /**
          * Load Save Point
-         * @description ★ 加载特定存档点（时间回溯）。
-         *
-         *     恢复到指定存档点的游戏状态。
+         * @description Preview an owned snapshot. Send its ETag as If-Match to POST /{game_id}/confirm-save-point.
          */
         get: operations["load_save_point_api_games_load_save_point__state_id__get"];
         put?: never;
@@ -887,9 +903,7 @@ export interface paths {
         put?: never;
         /**
          * Rewrite Story
-         * @description Partially rewrite a segment of the current story.
-         *
-         *     ★ 使用前端传来的 full_story，不强制依赖 current_event
+         * @description Rewrite only the requested part of the current story.
          */
         post: operations["rewrite_story_api_games__game_id__rewrite_post"];
         delete?: never;
@@ -932,14 +946,7 @@ export interface paths {
         put?: never;
         /**
          * Rewrite Story Stream
-         * @description Rewrite story segment via SSE streaming.
-         *
-         *     流式改写故事段落，实时输出改写结果。
-         *
-         *     Yields:
-         *         - status: rewrite progress
-         *         - story: streamed story chunks
-         *         - complete: final rewritten story
+         * @description Send progress and one complete, durably saved edit over SSE.
          */
         post: operations["rewrite_story_stream_api_games__game_id__rewrite_stream_post"];
         delete?: never;
@@ -2279,6 +2286,10 @@ export interface components {
         CustomChoiceRequest: {
             /** Custom Text */
             custom_text: string;
+            /** Event Id */
+            event_id?: string | null;
+            /** Revision */
+            revision?: number | null;
         };
         /** GameListItem */
         GameListItem: {
@@ -2550,9 +2561,10 @@ export interface components {
         GenerateSummaryRequest: {
             /**
              * Weeks
+             * @description 最近的周数，null 表示全部已完成历史
              * @default 10
              */
-            weeks: number;
+            weeks: number | null;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -3218,6 +3230,12 @@ export interface components {
         };
         /** RewriteStoryRequest */
         RewriteStoryRequest: {
+            /** Event Id */
+            event_id?: string | null;
+            /** Revision */
+            revision?: number | null;
+            /** Request Id */
+            request_id?: string | null;
             /** Full Story */
             full_story: string;
             /** Segment To Replace */
@@ -3227,8 +3245,9 @@ export interface components {
             /**
              * Language
              * @default zh
+             * @enum {string}
              */
-            language: string;
+            language: "zh" | "en";
         };
         /**
          * RoundSceneResponse
@@ -4113,6 +4132,39 @@ export interface operations {
             };
         };
     };
+    confirm_save_point_api_games__game_id__confirm_save_point_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "If-Match": string;
+            };
+            path: {
+                game_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SaveGameResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     clear_game_cache_api_games__game_id__clear_cache_post: {
         parameters: {
             query?: never;
@@ -4257,6 +4309,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description Single-use preview token for the corresponding save request. */
+                    ETag?: string;
                     [name: string]: unknown;
                 };
                 content: {
@@ -7185,6 +7239,7 @@ export interface operations {
                 text_hash: string;
                 voice_id: string;
                 speed?: number;
+                legacy_text_hash?: string | null;
             };
             header?: never;
             path?: never;

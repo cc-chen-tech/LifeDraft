@@ -5,8 +5,10 @@
 import type {
   PlayerState,
   GameProgress,
+  GameListItem,
   RoundInfo,
   CurrentEventData,
+  GameEvent,
   CharacterSettings,
   StoryOrigin,
   EffectValues,
@@ -25,6 +27,8 @@ import type {
 } from './types';
 import type { components } from '@/types/api-generated';
 import { resolveApiBase } from './apiBase';
+import { storySourceDigest } from './storySource';
+import { createSSEOperationId } from './sse';
 import { reportDiagnostic } from './remote-log';
 
 const API_BASE = resolveApiBase();
@@ -85,7 +89,7 @@ function handle401Redirect() {
 export function shouldRetryApiResponse(status: number, url: string, attemptIndex: number): boolean {
   if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
-  if (isChoiceMutation(url)) return false;
+  if (isChoiceMutation(url) || isSnapshotWrite(url)) return false;
   if (isImageGenerationMutation(url)) return false;
   if (status === 502 || status === 504) return true;
   // P-修复：只重试可重试的 5xx（500/502/503/504），501 等无意义重试。
@@ -97,9 +101,14 @@ export function shouldRetryApiResponse(status: number, url: string, attemptIndex
 export function shouldRetryApiError(url: string, attemptIndex: number, retries: number): boolean {
   if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
-  if (isChoiceMutation(url)) return false;
+  if (isChoiceMutation(url) || isSnapshotWrite(url)) return false;
   if (isImageGenerationMutation(url)) return false;
   return attemptIndex < retries - 1;
+}
+
+// A response can be lost after the snapshot has already become the new head.
+function isSnapshotWrite(url: string): boolean {
+  return /^\/games\/\d+\/(?:save(?:-point)?|confirm-save-point)\/?(?:\?|$)/.test(url);
 }
 
 function isChoiceMutation(url: string): boolean {
@@ -168,6 +177,9 @@ async function fetchWithRetry(
 ): Promise<{ response: Response; cleanup: () => void }> {
   const { timeout, ...fetchOptions } = options;
   const externalSignal = fetchOptions.signal;
+  // A lost response can follow a committed save. Replaying these POSTs
+  // would create another game or preset, whereas their list GETs are safe.
+  const creatingSave = fetchOptions.method === 'POST' && (url === '/games' || url === '/presets');
   let lastError: Error | null = null;
   
   for (let i = 0; i < retries; i++) {
@@ -197,7 +209,7 @@ async function fetchWithRetry(
         credentials: 'include',
       });
       
-      if (response.ok || !shouldRetryApiResponse(response.status, url, i)) {
+      if (response.ok || creatingSave || !shouldRetryApiResponse(response.status, url, i)) {
         // Keep the timeout and caller signal linked until fetchJson finishes
         // consuming the body. Aborting only the header fetch is insufficient.
         return { response, cleanup };
@@ -219,7 +231,7 @@ async function fetchWithRetry(
       console.warn(`[API] Request failed, attempt ${i + 1}/${retries}:`, error);
       
       // On last retry, or for endpoints that need immediate fallback, throw immediately.
-      if (!shouldRetryApiError(url, i, retries)) {
+      if (creatingSave || !shouldRetryApiError(url, i, retries)) {
         throw lastError;
       }
     }
@@ -405,7 +417,7 @@ export const api = {
   // Games
   games: {
     list: () =>
-      fetchJson<Array<{ game_id: number; player_name: string; age: number; week: number; updated_at: string }>>('/games'),
+      fetchJson<GameListItem[]>('/games'),
     create: (data: { player_name: string; life_vision?: string; character_settings?: CharacterSettings; language?: string; constraint_level?: string }) =>
       fetchJson<GameStateResponse>('/games', {
         method: 'POST',
@@ -538,7 +550,7 @@ export const api = {
         achievements: { list: string[] };
         final_stats: { energy: number; mood: number };
       }>(`/games/${gameId}/ending`),
-    generateSummary: (gameId: number, data: { weeks?: number }) =>
+    generateSummary: (gameId: number, data: { weeks?: number | null }) =>
       fetchJson<{
         summary_text: string;
         start_week: number;
@@ -566,7 +578,7 @@ export const api = {
         body: JSON.stringify(data),
         signal,
       }),
-    makeCustomChoiceSync: (gameId: number, data: { custom_text: string }, signal?: AbortSignal) =>
+    makeCustomChoiceSync: (gameId: number, data: { custom_text: string; event_id?: string; revision?: number }, signal?: AbortSignal) =>
       fetchJson<{
         story_continuation: string;
         summary: string;
@@ -652,12 +664,12 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    rewrite: (gameId: number, data: { story_text: string; adjustment: string }) =>
-      fetchJson<{ data: { new_story: string } }>(`/games/${gameId}/rewrite`, {
+    rewrite: (gameId: number, data: components["schemas"]["RewriteStoryRequest"]) =>
+      fetchJson<{ new_story: string; rewritten_story: string; event: CurrentEventData | null; request_id?: string | null }>(`/games/${gameId}/rewrite`, {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    regenerate: (gameId: number, data: { story_context?: string; adjustment?: string }) =>
+    regenerate: (gameId: number, data: { story_context?: string; adjustment?: string }, source?: GameEvent) =>
       fetchJson<{
         data: {
           new_story: string;
@@ -668,6 +680,10 @@ export const api = {
         };
       }>(`/games/${gameId}/regenerate`, {
         method: 'POST',
+        headers: {
+          'X-Operation-ID': createSSEOperationId(),
+          ...(source ? { 'X-Story-Source-SHA256': storySourceDigest(source) } : {}),
+        },
         body: JSON.stringify(data),
       }),
   },
@@ -704,7 +720,9 @@ export const api = {
         timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
         signal,
       }),
-    getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'>) => {
+    getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'> & {
+      legacy_text_hash?: string;
+    }) => {
       const query = new URLSearchParams({
         game_id: String(identity.game_id),
         day_index: String(identity.day_index),
@@ -712,6 +730,7 @@ export const api = {
         voice_id: identity.voice_id,
         speed: String(identity.speed),
       });
+      if (identity.legacy_text_hash) query.set('legacy_text_hash', identity.legacy_text_hash);
       return fetchJson<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`);
     },
     updateProgress: (data: VoiceReadingProgress) =>

@@ -190,9 +190,9 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
         current_event = deepcopy(pending)
         current_event.setdefault("event_id", f"day:{current_index}")
         current_event.setdefault("revision", 1)
-        current_event.setdefault(
-            "story_date", (start + timedelta(days=current_index)).isoformat()
-        )
+        # A weekly GameEvent serialized its optional date as an empty string.
+        if not current_event.get("story_date"):
+            current_event["story_date"] = (start + timedelta(days=current_index)).isoformat()
         migrated["current_event_data"] = current_event
     elif latest_completed_index >= 0:
         current_index = latest_completed_index + 1
@@ -206,6 +206,10 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
     )
     migrated["timeline_version"] = DAILY_TIMELINE_VERSION
     migrated["day_history"] = day_history
+    if isinstance(pending, dict):
+        from src.game.pending_weekly_scene import remember_pending_scene
+
+        remember_pending_scene(migrated)
     for event in migrated.get("scheduled_events") or []:
         if not isinstance(event, dict) or event.get("scheduled_date"):
             continue

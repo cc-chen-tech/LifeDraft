@@ -4,11 +4,9 @@
 Layer 3: 契约测试。
 """
 
-from unittest.mock import MagicMock, patch
 import pytest
 
 pytestmark = [pytest.mark.unit]
-
 
 
 class TestSceneEditNegativePrompt:
@@ -34,63 +32,50 @@ class TestSceneEditNegativePrompt:
             DEFAULT_EDIT_NEGATIVE_PROMPT
         ), "场景 negative_prompt 应比默认更长"
 
-    def test_generate_round_scene_image_passes_scene_negative_prompt(self):
-        """generate_round_scene_image 调用 edit_image 时应传入场景专用 negative_prompt"""
-        from src.services.image.scene_service import SceneImageService
+    def test_generate_round_scene_image_passes_scene_negative_prompt(
+        self, db_session, tmp_path, monkeypatch
+    ):
+        """Verify the reference and scene constraints at the provider HTTP boundary."""
+        from config.settings import settings
+        from src.ai.image_client import ImageClient
+        from src.database.models import Game, Image
+        from src.services.image_service import ImageService
+        from src.services.image_storage import ImageStorageService
+        from tests.test_local_minimax_provider_contracts import PNG_BYTES, MiniMaxLoopbackServer
 
-        service = SceneImageService.__new__(SceneImageService)
-        service.db = MagicMock()
-        # 让 db.query().filter().first() 返回 None，确保继续生成
-        service.db.query.return_value.filter.return_value.first.return_value = None
-        service.storage_service = MagicMock()
-        service.storage_service.save_image.return_value = ("/tmp/test.png", "local")
-        service.image_client = MagicMock()
-
-        captured_calls = []
-
-        def capture_edit_image(reference_image, prompt, size, num_images, extra_params=None):
-            captured_calls.append(
-                {
-                    "reference_image": reference_image,
-                    "prompt": prompt,
-                    "size": size,
-                    "num_images": num_images,
-                    "extra_params": extra_params,
-                }
-            )
-            return [(b"fake_image", "fake_prompt")]
-
-        service.image_client.edit_image = capture_edit_image
-        service.image_client.analyze_story_for_illustration = MagicMock(
-            return_value=("scene desc", "illustration prompt")
+        monkeypatch.setenv("MINIMAX_E2E_LOCAL_IMAGE", "false")
+        monkeypatch.setattr(settings, "SCENE_ANALYZER_API_KEY", None)
+        monkeypatch.setattr(settings, "OPENAI_API_KEY", None)
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
+        storage.get_full_path("reference.png").write_bytes(PNG_BYTES)
+        db_session.add(Game(game_id=1, initial_state={}))
+        portrait = Image(
+            game_id=1,
+            image_type="character",
+            entity_key="player_main",
+            entity_name="测试玩家",
+            prompt_text="",
+            storage_path="reference.png",
+            storage_type="local",
         )
-        service.image_client.generate_image = MagicMock(return_value=(b"fake_image", "fake_prompt"))
-
-        # Mock _get_appearance_anchor to return None
-        service._get_appearance_anchor = MagicMock(return_value=None)
-
-        with patch.object(
-            service,
-            "_build_char_info",
-            return_value={
-                "era": "现代",
-                "character_desc": "测试角色",
-            },
-        ):
-            service.generate_round_scene_image(
+        db_session.add(portrait)
+        db_session.commit()
+        with MiniMaxLoopbackServer() as server:
+            client = ImageClient(api_key="local-only", base_url=server.base_url, model="image-01")
+            service = ImageService(db_session, image_client=client, storage_service=storage)
+            scene = service.generate_round_scene_image(
                 game_id=1,
                 round_number=1,
-                story_text="测试故事",
+                story_text="测试玩家在现代会议室发言。",
                 character_settings={},
                 player_name="测试玩家",
-                player_image_id=1,
+                player_image_id=portrait.image_id,
                 week=0,
-                get_player_image_func=lambda g, p: ("http://ref.png", 1),
             )
-
-        assert len(captured_calls) == 1, "应调用一次 edit_image"
-        actual_extra = captured_calls[0]["extra_params"]
-        assert actual_extra is not None, "应传入 extra_params"
-        assert "negative_prompt" in actual_extra, "extra_params 应包含 negative_prompt"
-        assert "赛博朋克" in actual_extra["negative_prompt"], "negative_prompt 应包含反 sci-fi 约束"
-        assert "多人重叠" in actual_extra["negative_prompt"], "negative_prompt 应包含场景特定约束"
+            assert scene.referenced_images == [portrait.image_id]
+            assert len(server.requests_seen) == 1
+            request = server.requests_seen[0]["body"]
+            assert request["subject_reference"][0]["type"] == "character"
+            _, separator, negative = request["prompt"].partition("\nAvoid: ")
+            assert separator
+            assert "赛博朋克" in negative and "多人重叠" in negative

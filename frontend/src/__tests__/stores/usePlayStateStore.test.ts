@@ -115,7 +115,7 @@ describe('usePlayStateStore (Gameplay State)', () => {
       expect(useGameStore.getState().storyText).toBe('');
     });
 
-    it('should preserve existing storyText when setting event', () => {
+    it('should restore matching storyText when installing complete choices', () => {
       act(() => {
         useGameStore.getState().setStoryText('Existing story');
         useGameStore.getState().setCurrentEvent({
@@ -123,8 +123,8 @@ describe('usePlayStateStore (Gameplay State)', () => {
           options: [{ text: 'Option' }],
         });
       });
-      // storyText should be preserved as existing
-      expect(useGameStore.getState().storyText).toBe('Existing story');
+      expect(useGameStore.getState().storyText).toBe('New event');
+      expect(useGameStore.getState().currentEvent).toEqual({ story: 'New event', options: [{ text: 'Option' }] });
     });
 
     it('should use event story when no existing storyText', () => {
@@ -298,6 +298,17 @@ describe('usePlayStateStore (Gameplay State)', () => {
       });
 
       expect(global.fetch).toHaveBeenCalledWith('/api/games/42/summary', expect.objectContaining({ method: 'POST' }));
+    });
+
+    it('requests all history when no summary window is selected', async () => {
+      useGameStore.getState().setGameSession(42, 'session-42');
+      (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({
+        summary_text: '一生的经历', start_week: 1, end_week: 96,
+      }));
+      await useGameStore.getState().generateSummary();
+      expect(global.fetch).toHaveBeenCalledWith('/api/games/42/summary', expect.objectContaining({
+        body: JSON.stringify({ weeks: null }),
+      }));
     });
 
     it('should not generate summary without gameId', async () => {

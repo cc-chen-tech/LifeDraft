@@ -336,7 +336,7 @@ def test_streaming_truncation_recovery_preserves_disabled_thinking() -> None:
         )
 
     assert result == "partial ending."
-    assert chunks == ["partial "]
+    assert chunks == ["partial ", "ending."]
     assert len(seen) == 2
     assert seen[0]["stream"] is True
     assert "stream" not in seen[1]

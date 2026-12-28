@@ -17,6 +17,14 @@ _DAILY_WORLD_PATCH_EXAMPLE = (
     '"causal_updates": []}'
 )
 
+_LOCATION_RULES_ZH = """location_updates 按 character 分别记录最后实际所在处，不能根据买票、计划或他人到达推断本人到达。
+- 已移动用 action="move"，from 写出发地，to 写最后实际所在处。仅确认位置用 action="confirm"，用 location 写实际所在处。
+- 尚在途中用 mode="traveling"，填写已知路段或在途状态，不填未到的目的地。明确抵达后更新位置和 mode，暂访用 visiting，明确常住才用 resident。"""
+
+_LOCATION_RULES_EN = """For each character, record the last actual position in location_updates. Tickets, plans or another person's arrival do not prove arrival.
+- For action="move", use from for the origin and to for the last actual position. For action="confirm", use location for the confirmed position.
+- While in transit use mode="traveling" and the known route or transit status, never the unreached destination. On confirmed arrival update the place and mode. Use visiting for a visit and resident only for established residence."""
+
 
 def _daily_option_patches_example(options: Sequence[Any]) -> str:
     return "{}" if not options else f'{{"0": {_DAILY_WORLD_PATCH_EXAMPLE}}}'
@@ -44,6 +52,8 @@ def get_daily_world_projection_prompt(
 已跟踪的派生状态（仅作识别参考）：
 {tracked_json}
 
+{_LOCATION_RULES_ZH}
+
 只返回 JSON：
 {{
   "schema_version": 1,
@@ -62,6 +72,8 @@ Options (JSON array, zero-based indexes):
 
 Tracked derived state (recognition reference only):
 {tracked_json}
+
+{_LOCATION_RULES_EN}
 
 Return JSON only:
 {{
@@ -207,11 +219,17 @@ def get_world_extraction_prompt(
   "location_updates": [
     {{
       "character": "人物名",
-      "action": "move/confirm",
+      "action": "move",
       "from": "原位置",
-      "to": "新位置",
+      "to": "移动后的实际位置或路段",
       "reason": "移动原因",
-      "mode": "resident/visiting/traveling"
+      "mode": "traveling"
+    }},
+    {{
+      "character": "人物名",
+      "action": "confirm",
+      "location": "确认的实际位置",
+      "mode": "visiting"
     }}
   ],
   "career_updates": [
@@ -247,6 +265,7 @@ def get_world_extraction_prompt(
 - 伏笔种子：每次最多1-2个，只提取有回响潜力的元素，普通日常可为空
 - 人物习惯：只记录有叙事价值的习惯，主角和NPC均可
 - 位置/职业/承诺/因果：只记录明确提到的变化，不要推测
+- {_LOCATION_RULES_ZH}
 - 各字段无变化时返回空数组
 
 只返回JSON，不要其他文本"""
@@ -291,11 +310,17 @@ Player's choice: "{choice}"{facts_context}{habits_context}
   "location_updates": [
     {{
       "character": "character name",
-      "action": "move/confirm",
+      "action": "move",
       "from": "previous location",
-      "to": "new location",
+      "to": "actual location or route after moving",
       "reason": "reason for move",
-      "mode": "resident/visiting/traveling"
+      "mode": "traveling"
+    }},
+    {{
+      "character": "character name",
+      "action": "confirm",
+      "location": "confirmed actual location",
+      "mode": "visiting"
     }}
   ],
   "career_updates": [
@@ -331,6 +356,7 @@ Player's choice: "{choice}"{facts_context}{habits_context}
 - Foreshadowing: At most 1-2 seeds per story, only elements with genuine echo potential
 - Habits: Only record narratively valuable habits, both protagonist and NPCs
 - Location/career/commitment/causal: Only record explicitly mentioned changes, do not speculate
+- {_LOCATION_RULES_EN}
 - Return empty arrays for unchanged fields
 
 Return ONLY JSON, no other text"""

@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol, Union
 
-from sqlalchemy import and_, or_, text
+from sqlalchemy import and_, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -281,6 +281,7 @@ class DailyWorldProjectionRepository:
         candidates = (
             self.db.query(DailyWorldProjection)
             .filter(
+                DailyWorldProjection.game_id.in_(self.db.query(Game.game_id)),
                 or_(
                     and_(
                         DailyWorldProjection.status.in_(CLAIMABLE_STATUSES),
@@ -746,14 +747,13 @@ class DailyWorldProjectionRepository:
 
         dialect = self.db.bind.dialect.name if self.db.bind is not None else ""
         if dialect == "sqlite":
-            self.db.execute(
-                text(
-                    "UPDATE games SET updated_at = updated_at WHERE game_id = :game_id"
-                ),
-                {"game_id": game_id},
+            locked = self.db.query(Game).filter(Game.game_id == game_id).update(
+                {Game.updated_at: Game.updated_at}, synchronize_session=False
             )
-        else:
-            self.db.query(Game).filter(Game.game_id == game_id).with_for_update().one()
+            if locked != 1:
+                return AttemptReservation(AttemptReservationStatus.FENCED)
+        elif self.db.query(Game).filter(Game.game_id == game_id).with_for_update().first() is None:
+            return AttemptReservation(AttemptReservationStatus.FENCED)
 
         projection = (
             self.db.query(DailyWorldProjection)
