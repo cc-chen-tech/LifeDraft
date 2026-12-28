@@ -135,3 +135,39 @@ def test_a_qualified_question_preserves_paired_marks(
     assert result.count(opening) == question.count(opening)
     assert result.count(closing) == question.count(closing)
     assert not find_unsafe_professional_claims(result)
+
+
+@pytest.mark.parametrize("guarantee", [
+    "医生说这些药物无不绝对安全。",
+    "律师说这些方案无不完全合法。",
+    "医生说这些药物无一不是零风险。",
+    "律师说这些合同没有一个不完全合法。",
+    "医生说这类手术莫不万无一失。",
+])
+def test_universal_claim_is_not_a_denial_of_a_guarantee(guarantee):
+    assert find_unsafe_professional_claims(guarantee)
+    assert "unsafe_professional_guarantee" in quick_validate_story(guarantee, language="zh").issues
+    result = normalize_generated_story(guarantee, language="zh")
+    assert "有资质的" in result and not find_unsafe_professional_claims(result)
+    assert apply_professional_risk_guardrail(result, "zh") == result
+
+
+@pytest.mark.parametrize("opening,closing", [
+    ("“", "”"), ("「", "」"), ("**", "**"), ("“**", "**”"),
+])
+def test_nested_denials_preserve_all_formatting_marks(opening, closing):
+    text = f"医生说手术并非{opening}不是‘零风险’{closing}。"
+    corrected = apply_professional_risk_guardrail(text, "zh")
+    assert f"{opening}‘存在现实风险和不确定性’{closing}" in corrected
+    assert "并非" not in corrected and "不是" not in corrected
+    assert apply_professional_risk_guardrail(corrected, "zh") == corrected
+
+
+@pytest.mark.parametrize("text", [
+    "医生说这些药物并不绝对安全。",
+    "医生说这些药物都不是零风险。",
+    "律师说这些方案并非完全合法。",
+])
+def test_a_plural_warning_is_still_a_warning(text):
+    assert not find_unsafe_professional_claims(text)
+    assert normalize_generated_story(text, language="zh") == text

@@ -77,9 +77,13 @@ _EN_REPLACEMENTS = (
 _REPLACEMENTS = _ZH_REPLACEMENTS + _EN_REPLACEMENTS
 _GUARANTEE = re.compile("|".join(pattern.pattern for pattern, _ in _REPLACEMENTS), re.I)
 _SENTENCES = re.compile(r"(?<=[。！？!?；;\n])|(?<=\.)(?=\s)")
+_CLAIM_MARKS = r"""[ \t]*(?P<marks>[“‘"'「『*]*)$"""
+# A negated subject followed by a negated predicate asserts the guarantee.
+# This prefix is considered only when there is already a direct denial.
+_NEGATED_SUBJECT = re.compile(r"(?:无|莫|没有|没|未尝)(?:一[个项种例]?)?" + _CLAIM_MARKS)
 _DENIAL = re.compile(
     r"""(?:(?:并非|不是|不能|无法|不可能|不)(?:完全)?|"""
-    r"""\b(?:is|was|are|were)(?P<neg>\s+not|n['’]t)\s+)[ \t]*(?P<marks>[“‘"'「*]*)$""",
+    r"""\b(?:is|was|are|were)(?P<neg>\s+not|n['’]t)\s+)""" + _CLAIM_MARKS,
     re.I,
 )
 
@@ -94,11 +98,15 @@ def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
             # Only an unambiguous declarative warning is exempt. Do not
             # leave an outer negation in front of a substituted caution.
             start = denial.start()
-            outer = _DENIAL.search(sentence, max(0, start - 32), start)
+            window = max(0, start - 32)
+            outer = _DENIAL.search(sentence, window, start)
+            if not outer and not denial["neg"]:
+                outer = _NEGATED_SUBJECT.search(sentence, window, start)
             if outer is None and not sentence.endswith(("?", "？")):
                 continue
             if outer:
                 start = outer.start()
+                prefix = outer["marks"]
             elif denial["neg"]:
                 start = denial.start("neg")
                 prefix = " "
