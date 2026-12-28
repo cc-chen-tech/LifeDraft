@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from threading import RLock
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from sqlalchemy.orm import Session
 
@@ -26,6 +27,20 @@ STALE = "故事版本已更新，请重新读取已保存的章节。"
 
 def _attached(loop: GameLoop, session: Any) -> bool:
     return getattr(session, "game_loop", loop) is loop and not getattr(session, "retired", False)
+
+
+@contextmanager
+def story_commit_owner(loop: GameLoop, session: Any, game_id: int) -> Iterator[None]:
+    """Serialize only the final commit with retirement or rebinding of this owner."""
+    # The session store takes its registry lock before the owner lock. Do not
+    # access the registry or wait for generation while holding the owner lock.
+    with getattr(session, "commit_lock", nullcontext()):
+        if (
+            not _attached(loop, session) or getattr(session, "preview", None) is not None
+            or getattr(session, "game_id", game_id) != game_id
+        ):
+            raise StaleGameState("stale_event_revision")
+        yield
 
 
 def _matches_event(loop: GameLoop) -> bool:
@@ -231,7 +246,8 @@ class GenerationSnapshot:
         with self.loop._daily_mutation_lock:
             try:
                 success = get_game_db().save_game_progress(
-                    self.game_id, candidate, snapshot_guard=guard
+                    self.game_id, candidate, snapshot_guard=guard,
+                    commit_guard=story_commit_owner(self.loop, self.session, self.game_id),
                 )
             except StaleGameState as exc:
                 raise EventGenerationConflict(STALE) from exc

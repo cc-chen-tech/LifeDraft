@@ -2,13 +2,23 @@
 
 import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 
+// Invoke play inside the original tap, even when a media implementation
+// returns void or throws synchronously. Callers can handle one result shape.
+export async function requestStoryPlayback(audio: HTMLAudioElement) {
+  await audio.play();
+}
+
 function prepareBuffer() {
   // Start inside the tap, before a URL exists. Reset the source-less request
   // so nothing can play before preferences are known. load() normally rejects
   // the pending play() with AbortError.
-  const audio = new Audio();
-  void audio.play().catch(() => {});
-  audio.load();
+  const audio = document.createElement("audio");
+  void requestStoryPlayback(audio).catch(() => {});
+  try {
+    audio.load();
+  } catch {
+    // A failed warm-up must never prevent a choice or chapter navigation.
+  }
   return audio;
 }
 

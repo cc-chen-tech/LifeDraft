@@ -2724,6 +2724,30 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByRole("slider")).toHaveValue("4712");
   });
 
+  it.each(["no promise", "play throws", "load throws"])(
+    "submits a story choice exactly once when audio preparation fails (%s)", async mode => {
+      voiceApi.getSettings.mockReturnValueOnce(new Promise(() => {}));
+      const choose = jest.fn();
+      renderExperience(choose);
+      if (mode === "no promise") play.mockReturnValueOnce(undefined);
+      if (mode === "play throws") play.mockImplementationOnce(() => { throw new Error("Unsupported"); });
+      if (mode === "load throws") load.mockImplementationOnce(() => { throw new Error("Unsupported"); });
+      fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
+      expect(choose).toHaveBeenCalledTimes(1);
+      expect(choose).toHaveBeenCalledWith(0);
+    },
+  );
+
+  it("keeps manual playback available after a synchronous policy refusal", async () => {
+    play.mockImplementationOnce(() => { throw new DOMException("Tap required", "NotAllowedError"); });
+    renderExperience();
+    await screen.findByText("语音已就绪，点播放继续朗读");
+    play.mockReturnValueOnce(undefined);
+    fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+    fireEvent.playing(document.querySelector("audio")!);
+    expect(screen.getByText("朗读中")).toBeVisible();
+  });
+
   it("never plays a story if an early choice is followed by disabled settings", async () => {
     const off = { ...await voiceApi.getSettings(), auto_read_enabled: false };
     const loading = deferred<typeof off>();

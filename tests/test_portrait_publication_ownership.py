@@ -426,6 +426,8 @@ def write_image(portraits):
         with TestClient(app) as client:
             def submit(operation, image_id, actor=1):
                 headers = {"Cookie": f"auth_token={create_token(actor)}"} if actor else {}
+                if operation == "read":
+                    return client.get(f"/images/{image_id}", headers=headers)
                 if operation == "delete":
                     return client.delete(f"/images/{image_id}", headers=headers)
                 return client.post(f"/images/{operation}", json={"image_id": image_id}, headers=headers)
@@ -540,3 +542,20 @@ def test_legacy_unowned_image_still_allows_authenticated_delete(portraits, write
         db.get(Game, game).user_id = None
     assert write_image("delete", image_id, actor=None).status_code == 401
     assert write_image("delete", image_id).status_code == 200
+
+
+def test_image_details_follow_the_current_gallery(portraits, write_image):
+    _, storage, requests, game, _, _ = portraits
+    image_id, _ = _portrait(storage, game)
+
+    def read(actor):
+        return write_image("read", image_id, actor=actor)
+
+    assert read(None).status_code == 401
+    assert read(2).status_code == 404
+    response = read(1)
+    assert response.status_code == 200
+    assert response.json()["image_id"] == image_id
+    assert write_image("delete", image_id).status_code == 200
+    assert read(1).status_code == 404
+    assert not requests
