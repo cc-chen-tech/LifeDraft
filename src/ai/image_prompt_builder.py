@@ -334,7 +334,7 @@ class ImagePromptBuilder:
             if word in simplified_scene:
                 simplified_scene = simplified_scene.replace(word, "室内")
 
-        logger.debug(f"Simplified prompt: {simplified_prompt[:100]}...")
+        logger.debug("Simplified image prompt length=%d", len(simplified_prompt))
         return simplified_scene, simplified_prompt
 
 
@@ -441,11 +441,11 @@ class DeepSeekPromptEnhancer:
                 model=model,
             )
 
-            logger.debug(f"DeepSeek generated prompt: {prompt[:100]}...")
+            logger.debug("Generated image prompt length=%d", len(prompt))
             return prompt
 
-        except Exception as e:
-            logger.error(f"DeepSeek prompt generation failed: {e}")
+        except Exception:
+            logger.exception("DeepSeek prompt generation failed, using fallback")
             return ImagePromptBuilder().build_fallback_prompt(character_info)
 
     def analyze_story_for_illustration(
@@ -546,8 +546,8 @@ class DeepSeekPromptEnhancer:
             prompt_parts.append("仅呈现上述片段中的人物、动作和环境。电影感，写实风格，光影自然。")
             return scene_desc, "\n".join(prompt_parts)
 
-        except Exception as e:
-            logger.error(f"DeepSeek scene analysis failed: {e}")
+        except Exception:
+            logger.exception("DeepSeek scene analysis failed, using fallback")
             return self._fallback_scene_selection(story_text, character_info)
 
     def _fallback_scene_selection(
@@ -673,10 +673,6 @@ class DeepSeekPromptEnhancer:
                 model=model,
             )
 
-            logger.debug(
-                f"DeepSeek prompt rewrite (api_error={bool(api_error_message)}): {result[:200]}..."
-            )
-
             # 解析结果
             new_scene_desc = scene_desc  # 默认保持原场景
             new_prompt = original_prompt  # 默认保持原 prompt
@@ -688,13 +684,15 @@ class DeepSeekPromptEnhancer:
                 elif line.startswith("【提示词】"):
                     new_prompt = line.replace("【提示词】", "").strip()
 
-            logger.info(f"Rewritten scene: {new_scene_desc}")
-            logger.debug(f"Rewritten prompt: {new_prompt[:100]}...")
+            logger.info(
+                "Scene rewrite received provider_feedback=%s prompt_length=%d",
+                bool(api_error_message), len(new_prompt),
+            )
 
             return new_scene_desc, new_prompt
 
-        except Exception as e:
-            logger.error(f"DeepSeek prompt rewrite failed: {e}")
+        except Exception:
+            logger.exception("DeepSeek prompt rewrite failed, using fallback")
             return ImagePromptBuilder().simplify_prompt(original_prompt, scene_desc)
 
     def generate_appearance_anchor(
@@ -812,9 +810,6 @@ class DeepSeekPromptEnhancer:
                 response_format={"type": "json_object"},
             )
 
-            logger.info(f"Generated appearance anchor for {name}")
-            logger.debug(f"Anchor content: {result[:300]}...")
-
             # 解析 JSON
             import json
 
@@ -826,10 +821,11 @@ class DeepSeekPromptEnhancer:
             anchor_data["generated_from"] = description[:200]  # 保存原始描述的前200字
             anchor_data["version"] = 1
 
+            logger.info("Generated appearance anchor")
             return anchor_data  # type: ignore[no-any-return]
 
-        except Exception as e:
-            logger.error(f"Failed to generate appearance anchor: {e}")
+        except Exception:
+            logger.exception("Failed to generate appearance anchor, using fallback")
             return self._fallback_appearance_anchor(name, description, era, character_settings)
 
     def _fallback_appearance_anchor(
@@ -840,8 +836,6 @@ class DeepSeekPromptEnhancer:
         character_settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """当API不可用时，从描述中提取基础锚点信息."""
-        logger.warning(f"Using fallback anchor generation for {name}")
-
         # 简单的关键词提取逻辑
         anchor = {
             "name": name,

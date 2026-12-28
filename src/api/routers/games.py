@@ -257,8 +257,8 @@ async def get_active_game(
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception(f"[get_active_game] Failed to load game: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to load game state: {str(e)}")
+        logger.exception("[get_active_game] Failed to load game")
+        raise HTTPException(status_code=500, detail="Failed to load game state") from e
 
     # 存储到会话
     session_store.put(active_game_id, game_loop, user_id=user_id, language=language)
@@ -268,8 +268,8 @@ async def get_active_game(
         player_state_dict = _public_player_state(state, game_loop)
         logger.info("[get_active_game] State converted to dict successfully")
     except Exception as e:
-        logger.exception(f"[get_active_game] Failed to convert state to dict: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to serialize game state: {str(e)}")
+        logger.exception("[get_active_game] Failed to convert state to dict")
+        raise HTTPException(status_code=500, detail="Failed to serialize game state") from e
 
     return GameStateResponse(
         game_id=active_game_id,

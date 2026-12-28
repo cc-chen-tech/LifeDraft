@@ -641,7 +641,7 @@ class ConsistencyValidator:
             return self._parse_validation_response(response, language)
 
         except Exception as e:
-            logger.error(f"History validation failed: {e}")
+            logger.error("History validation failed error_type=%s", type(e).__name__)
             return ValidationResult(passed=True)
 
     def _build_history_summary(self, story_history: List[Dict[str, Any]], language: str) -> str:

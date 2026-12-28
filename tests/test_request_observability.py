@@ -22,11 +22,13 @@ def test_request_id_is_generated_for_invalid_or_missing_value(client):
     assert " " not in request_id
 
 
+# These are formatter contracts. Standalone loggers do not replace or disable
+# the actual application handlers or bypass their filters for later requests.
 def test_json_log_formatter_keeps_extra_fields_machine_readable():
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonLogFormatter())
-    logger = logging.getLogger("request-observability-test")
+    logger = logging.Logger("request-observability-test")
     logger.handlers[:] = [handler]
     logger.propagate = False
 
@@ -52,7 +54,7 @@ def test_production_formatter_suppresses_model_payloads_and_sensitive_extras():
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonLogFormatter())
-    logger = logging.getLogger("src.api.routers.images")
+    logger = logging.Logger("src.api.routers.images")
     logger.handlers[:] = [handler]
     logger.propagate = False
 
@@ -74,7 +76,7 @@ def test_production_formatter_suppresses_gameplay_story_payloads():
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonLogFormatter())
-    logger = logging.getLogger("src.game.round.event_generator")
+    logger = logging.Logger("src.game.round.event_generator")
     logger.handlers[:] = [handler]
     logger.propagate = False
 

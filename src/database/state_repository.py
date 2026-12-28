@@ -685,7 +685,9 @@ class StateRepository:
             db.rollback()
             raise
         except Exception as exc:
-            logger.error("Failed to save story origin for game_id=%s: %s", game_id, exc)
+            logger.error(
+                "Failed to save story origin game_id=%s error_type=%s", game_id, type(exc).__name__
+            )
             db.rollback()
             return False
         finally:

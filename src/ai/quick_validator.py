@@ -372,9 +372,9 @@ class QuickValidator:
         )
 
         if issues:
-            logger.info(f"Quick validation found {len(issues)} issues: {issues}")
+            logger.info("Quick validation failed count=%d", len(issues))
         if warnings:
-            logger.info(f"Quick validation warnings: {warnings}")
+            logger.info("Quick validation warnings count=%d", len(warnings))
 
         return result
 

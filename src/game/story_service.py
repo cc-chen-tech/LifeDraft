@@ -155,12 +155,12 @@ class StoryService:
         except StoryContinuationFailure:
             raise
         except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
-            logger.warning(f"Failed to generate story continuation: {e}")
+            logger.warning("Story continuation failed error_type=%s", type(e).__name__)
             raise StoryContinuationFailure(
                 f"Story continuation generation failed: {e}"
             ) from e
         except Exception as e:
-            logger.exception(f"Unexpected error generating story continuation: {e}")
+            logger.exception("Unexpected story continuation error_type=%s", type(e).__name__)
             raise StoryContinuationFailure(
                 f"Story continuation generation failed: {e}"
             ) from e
@@ -200,7 +200,7 @@ class StoryService:
         if result.passed:
             return continuation
 
-        logger.warning("[StoryContinuation] Quick validation failed: %s", result.issues)
+        logger.warning("Continuation quick validation failed count=%d", len(result.issues))
         if not allow_retry:
             if self._has_only_perspective_issues(result.issues):
                 return continuation
@@ -241,10 +241,7 @@ class StoryService:
         if retry_result.passed:
             return retry_continuation
 
-        logger.warning(
-            "[StoryContinuation] Quick validation retry still failed: %s",
-            retry_result.issues,
-        )
+        logger.warning("Continuation quick retry failed count=%d", len(retry_result.issues))
         if self._has_only_perspective_issues(retry_result.issues):
             # A committed choice must not be stranded because the model used a
             # first-person sentence after an otherwise successful retry. Keep
@@ -346,7 +343,7 @@ class StoryService:
             state = PlayerState(**player_state) if isinstance(player_state, dict) else player_state
             world_model = WorldModel.from_player_state(state)
         except (ValueError, TypeError, KeyError) as exc:
-            logger.warning("[StoryContinuation] Failed to build WorldModel: %s", exc)
+            logger.warning("World model unavailable error_type=%s", type(exc).__name__)
             return continuation
         if not world_model:
             return continuation
@@ -549,16 +546,16 @@ class StoryService:
                         "JSON解析失败或缺少属性字段，"
                         f"返回keys: {list(result.keys()) if result else 'None'}"
                     )
-                logger.warning(f"Attempt {attempt + 1}/2: {last_error}")
+                logger.warning("Invalid choice effects on attempt %d/2", attempt + 1)
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1}/2 failed: {e}")
+                logger.warning("Choice attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1}/2 failed (unexpected): {e}")
+                logger.warning("Choice attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         message = "Failed to generate custom choice effects after 2 attempts"
-        logger.error("%s: %s", message, last_error)
+        logger.error(message)
         raise StoryContinuationFailure(f"{message}: {last_error}")
 
     def generate_custom_choice_result(
@@ -639,24 +636,20 @@ class StoryService:
                     )
                     if validation_error:
                         last_error = validation_error
-                        logger.warning(
-                            "Attempt %s/2 custom choice result failed consistency: %s",
-                            attempt + 1,
-                            validation_error,
-                        )
+                        logger.warning("Choice consistency failed on attempt %d/2", attempt + 1)
                         continue
                     return result
                 last_error = "JSON解析失败，未能提取有效结果"
-                logger.warning(f"Attempt {attempt + 1}/2: {last_error}")
+                logger.warning("Invalid choice result on attempt %d/2", attempt + 1)
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1}/2 failed: {e}")
+                logger.warning("Choice attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
             except Exception as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1}/2 failed (unexpected): {e}")
+                logger.warning("Choice attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         message = "Failed to generate custom choice result after 2 attempts"
-        logger.error("%s: %s", message, last_error)
+        logger.error(message)
         raise StoryContinuationFailure(f"{message}: {last_error}")
 
     def _validate_custom_choice_result_story(

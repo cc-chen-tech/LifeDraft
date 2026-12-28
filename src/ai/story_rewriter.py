@@ -590,8 +590,8 @@ Please generate a brand new story based on the above context, ensuring logical c
             quick_result = self._check_revision(regenerated_story, character_settings, language)
             if not quick_result.passed:
                 logger.warning(
-                    "[StoryRegenerate] Quick validation failed: %s",
-                    quick_result.issues,
+                    "[StoryRegenerate] Quick validation failed count=%d",
+                    len(quick_result.issues),
                 )
                 if status_callback:
                     status_callback("retry")
@@ -678,7 +678,7 @@ Please generate a brand new story based on the above context, ensuring logical c
             return regenerated_story
 
         except Exception as e:
-            logger.error(f"Failed to regenerate story: {e}")
+            logger.error("Regeneration failed error_type=%s", type(e).__name__)
             if narrative_budget is not None:
                 raise StoryRewriteFailure(f"Story regeneration failed: {e}") from e
             if language == "zh":

@@ -135,7 +135,7 @@ class RoundChoiceProcessor:
             knowledge=effects.get("knowledge", 0),
             relationships=effects.get("relationships"),
         )
-        logger.debug(f"Applied effects: {effects}")
+        logger.debug("Choice effects applied")
 
         # 3. Build full story and delegate to shared pipeline
         full_story = current_event.event_description
@@ -182,7 +182,7 @@ class RoundChoiceProcessor:
         if not current_event:
             raise ValueError("No current event. Generate a round event first.")
 
-        logger.info(f"Processing custom choice: {custom_text[:50]}...")
+        logger.info("Processing custom choice")
 
         # 1. 调用 AI 生成自定义选择的属性变化（快速 JSON 调用）
         effects_requested = self._generate_custom_choice_effects(
@@ -215,7 +215,7 @@ class RoundChoiceProcessor:
             knowledge=effects.get("knowledge", 0),
             relationships=effects.get("relationships"),
         )
-        logger.debug(f"Applied effects from custom choice: {effects}")
+        logger.debug("Custom choice effects applied")
 
         # 4. Build full story and delegate to shared pipeline
         full_story = current_event.event_description
@@ -288,9 +288,7 @@ class RoundChoiceProcessor:
             try:
                 compression_result = combined_future.result()
             except Exception as exc:
-                logger.warning(
-                    "Combined postprocess failed; using deterministic fallback: %s", exc
-                )
+                logger.warning("Combined postprocess fallback error_type=%s", type(exc).__name__)
                 compression_result = {
                     "summary": compact_display_summary(
                         full_story,
@@ -310,7 +308,7 @@ class RoundChoiceProcessor:
             try:
                 analyzer_future.result()  # side-effect only
             except Exception as exc:
-                logger.warning("Optional story analyzer failed after choice commit: %s", exc)
+                logger.warning("Optional analyzer failed error_type=%s", type(exc).__name__)
 
         summary = compression_result["summary"]
 
@@ -328,7 +326,7 @@ class RoundChoiceProcessor:
             )
             structured_full_story += choice_marker + story_continuation
         player_state.last_round_full_story = structured_full_story
-        logger.info(f"Event concluded: {event_concluded}, full story length: {len(full_story)}")
+        logger.info("Event concluded=%s story_length=%d", bool(event_concluded), len(full_story))
 
         # 4. Process narrative & world-model updates
         NarrativeManager.process_storyline_updates(

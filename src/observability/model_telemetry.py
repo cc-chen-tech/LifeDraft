@@ -251,6 +251,12 @@ def emit_model_call(
 ) -> Dict[str, Any]:
     """Emit and return one terminal event for a provider attempt."""
 
+    # Both raw streams and completions expose the SDK's untrusted finish_reason.
+    # Restrict only the logged value, never mutate the response or the caller's error.
+    if context.provider == "openai-compatible" and finish_reason not in (
+        None, "stop", "length", "content_filter", "tool_calls", "function_call",
+    ):
+        finish_reason = "unknown"
     status_code = _status_code(error) if error is not None else None
     event = ModelCallEvent(
         schema_version=1,
