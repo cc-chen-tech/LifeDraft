@@ -452,7 +452,9 @@ class GameLoop(RoundSystemMixin):
 
     def resume_period_summaries(self) -> None:
         """An old in-flight reduction keeps its cancelled token across reattachment."""
-        if self._period_cancelled.is_set():
+        # Projection recovery may attach a lightweight loop before any
+        # postprocessing workers have been initialized.
+        if not hasattr(self, "_period_cancelled") or self._period_cancelled.is_set():
             self._period_cancelled = Event()
 
     def _extract_daily_enrichment(
