@@ -335,7 +335,27 @@ def test_slow_period_does_not_block_later_world_extraction():
         assert started.wait(2)
         loop._queue_daily_postprocessing("day-28")
         assert following.wait(2)
+        release.set()
+        assert completed.wait(2)
     finally:
         release.set()
         loop.shutdown()
-    assert completed.wait(2)
+
+
+def test_period_completes_sparse_migrated_evidence_without_repeating_the_mirror():
+    from src.game.daily_timeline import migrate_legacy_state
+
+    loop = _loop(28, "zh")
+    state = loop.player_state
+    state.round_history = [{"week": 0, "round": 0, "event_description": "林岚登上城墙。"}]
+    state.story_history = [
+        {"week": 0, "round": 0, "story": "林岚登上城墙。", "continuation": "城门还开着。", "choice": "继续守门"},
+        {"week": 0, "round": 1, "story": "她收到飞鸽传书。", "choice": "展开信纸"},
+    ]
+    last = state.day_history[-1]
+    last["summary_milestones"] = ["long_term"]
+    state.day_history = migrate_legacy_state({"round_history": state.round_history})["day_history"] + [last]
+    assert loop._generate_daily_milestone_summaries(last)
+    (prompt,) = loop.ai_generator.prompts
+    for item in ("林岚登上城墙。", "城门还开着。", "继续守门", "她收到飞鸽传书。", "展开信纸", "story[28]"):
+        assert prompt.count(item) == 1

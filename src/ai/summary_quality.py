@@ -23,6 +23,7 @@ _PLACEHOLDERS = {
     "完整记录仍保存在事件账本中",
     "the complete record remains preserved in the event ledger",
 }
+_DATE_PREFIX = re.compile(r"^\[(?:\d{4}-\d{2}-\d{2}|(?:days|天数)\s+\d+[–-]\d+)\]\s*", re.I)
 _REFUSAL = re.compile(
     r"^(?:对不起|抱歉|很抱歉|作为(?:一个)?(?:ai|人工智能)|"
     r"请(?:先)?提供.{0,16}(?:材料|原文|故事|经历|内容)|"
@@ -35,7 +36,7 @@ _REFUSAL = re.compile(
 def usable_summary(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    text = value.strip().strip("*_#> ~\t\r\n")
+    text = _DATE_PREFIX.sub("", value.strip().strip("*_#> ~\t\r\n"))
     return (
         bool(re.search(r"[^\W\d_]", text))
         and not text.startswith(("{", "[", "```"))

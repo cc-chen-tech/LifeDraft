@@ -34,6 +34,9 @@ pytestmark = [pytest.mark.unit]
         "余额五千欧元",
         "她收到了五千元。",
         "他支付三百块钱。",
+        "他捐出了五千元。",
+        "她把五千元转给了妹妹。",
+        "他给了她五千美元。",
     ),
 )
 def test_precise_money_formats_are_classified(text: str) -> None:
@@ -79,6 +82,8 @@ def test_qualitative_economic_or_value_statements_are_preserved(text: str) -> No
         "她搬到广州三元里",
         "她掌握了一元二次方程",
         "她收到了一元二次方程的练习册。",
+        "她摸索中找回了平衡。",
+        "She found her balance.",
         "他研究三元组的性质",
         "他们讨论二元关系",
         "他们走过三元桥",

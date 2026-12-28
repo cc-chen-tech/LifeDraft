@@ -453,3 +453,16 @@ def test_reduction_passes_complete_intermediate_sentences_to_parent():
     )
     assert result == "她在搬家时遗失了钥匙。"
     assert len(prompts) == 3 and prompts[-1].count(full) == 2
+
+
+@pytest.mark.parametrize("text", [
+    "[2025-02-23] He delivered his manuscript.",
+    "[Days 1–28] She found her balance.",
+    "[天数 1–28] 她完成了作业。",
+])
+def test_date_labels_in_narrative_prose_are_not_json_arrays(text):
+    payload = json.dumps({"summary": text, "bonus_effects": {"mood": 2}})
+    result = SummaryGenerator(_DeterministicSummaryClient([payload])).generate_weekly_summary(
+        [{"story": "开学。"}], {}, "zh"
+    )
+    assert result == {"summary": text, "bonus_effects": {"mood": 2}}

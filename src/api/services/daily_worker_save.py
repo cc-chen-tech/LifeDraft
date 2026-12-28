@@ -29,23 +29,26 @@ def _merge_worker_results(saved: PlayerState, worker: PlayerState) -> None:
         completed = target.get("postprocessing_status") == "complete"
         if completed and not needs_period_repair(saved, target):
             continue
-        receipt = record.get("postprocessing")
-        existing = target.get("postprocessing")
-        if existing and existing != receipt:
-            raise StaleGameState("conflicting_daily_enrichment")
-        if not completed and not existing and isinstance(receipt, dict) and "entities_materialized" in receipt:
-            apply_daily_enrichment(
-                saved,
-                target,
-                deepcopy(receipt["narrative"]),
-                deepcopy(receipt["world"]),
-                deepcopy(receipt["entities"]),
-            )
-        target["postprocessing_status"] = status
-        if status == "failed":
-            target["postprocessing_error"] = record.get("postprocessing_error", "")
-        else:
-            target.pop("postprocessing_error", None)
+        if not completed:
+            receipt = record.get("postprocessing")
+            existing = target.get("postprocessing")
+            if existing and existing != receipt:
+                raise StaleGameState("conflicting_daily_enrichment")
+            if not existing and isinstance(receipt, dict) and "entities_materialized" in receipt:
+                apply_daily_enrichment(
+                    saved,
+                    target,
+                    deepcopy(receipt["narrative"]),
+                    deepcopy(receipt["world"]),
+                    deepcopy(receipt["entities"]),
+                )
+            target["postprocessing_status"] = status
+            if status == "failed":
+                target["postprocessing_error"] = record.get("postprocessing_error", "")
+            else:
+                target.pop("postprocessing_error", None)
+        # A missing period never authorizes replay or downgrade of an
+        # already accepted day from another session.
         for field in ("four_week_summaries", "yearly_summaries"):
             history = getattr(saved, field)
             end = record.get("day_index")

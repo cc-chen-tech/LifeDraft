@@ -7,7 +7,7 @@ and yearly summaries.
 import json
 import logging
 import re as _re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from src.ai.budgets import (
     InformationBudget,
@@ -225,7 +225,7 @@ class SummaryGenerator:
         if not isinstance(value, str):
             raise ValueError("invalid summary type")
         wrapped = _re.sub(r"^```(?:json)?\s*|\s*```$", "", value.strip(), flags=_re.I)
-        if wrapped.startswith(("{", "[")):
+        if wrapped.startswith("{") or (wrapped.startswith("[") and wrapped.endswith("]")):
             data = json.loads(wrapped)
             if (not isinstance(data, dict) or not isinstance(data.get("summary"), str)
                     or (not allow_envelope and set(data) != {"summary"})):
@@ -262,6 +262,7 @@ class SummaryGenerator:
         temperature: float = 0.7,
         evidence: Optional[list[str]] = None,
         intermediate: bool = False,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Generate recoverable display prose using the shared localized budget."""
         if evidence:
@@ -279,12 +280,15 @@ class SummaryGenerator:
                     child = self.generate_display_summary(
                         summary_kind="month", prompt=f"{instruction}\n\n{window.text}",
                         language=language, fallback="", temperature=temperature, intermediate=True,
+                        is_current=is_current,
                     )
                     if not child or len(child) >= EVIDENCE_MAX_CHARS // 2:
                         return fallback
                     children.append(Evidence(0, 0, child))
                 windows = pack(children)
             prompt = f"{prompt}\n\n{windows[0].text}"
+        if is_current and not is_current():
+            return fallback
         budget = resolve_information_budget(summary_kind, language)
         user_prompt = f"{prompt}\n\n{format_information_budget_requirement(summary_kind, language)}"
         try:
@@ -882,6 +886,7 @@ class SummaryGenerator:
         character_settings: Optional[Dict[str, Any]] = None,
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """
         Generate a summary for the past 4 weeks.
@@ -908,6 +913,7 @@ class SummaryGenerator:
         return self.generate_display_summary(
             summary_kind="month",
             evidence=evidence,
+            is_current=is_current,
             prompt=prompt,
             language=language,
             fallback=(
@@ -927,6 +933,7 @@ class SummaryGenerator:
         end_week: int = 47,
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """
         Generate a yearly summary based on 4-week summaries.
@@ -954,6 +961,7 @@ class SummaryGenerator:
         return self.generate_display_summary(
             summary_kind="year",
             evidence=evidence,
+            is_current=is_current,
             prompt=prompt,
             language=language,
             fallback=(

@@ -537,6 +537,7 @@ class EventGenerator:
         character_settings: Optional[Dict[str, Any]] = None,
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Generate a summary for the past 4 weeks."""
         return self.summary_gen.generate_four_week_summary(
@@ -545,6 +546,7 @@ class EventGenerator:
             character_settings=character_settings,
             language=language,
             game_date_info=game_date_info,
+            is_current=is_current,
         )
 
     def generate_yearly_summary(
@@ -555,6 +557,7 @@ class EventGenerator:
         end_week: int = 47,
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Generate a yearly summary based on 4-week summaries."""
         return self.summary_gen.generate_yearly_summary(
@@ -564,6 +567,7 @@ class EventGenerator:
             end_week=end_week,
             language=language,
             game_date_info=game_date_info,
+            is_current=is_current,
         )
 
     def rewrite_story_segment(

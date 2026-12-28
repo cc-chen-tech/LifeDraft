@@ -5,11 +5,13 @@ from typing import Any
 
 from src.ai.summary_quality import usable_summary
 from src.ai.daily_scene import assign_consequence_ids
+from src.game.daily_timeline import legacy_position_day_index
 from src.game.narrative_manager import NarrativeManager
 from src.game.period_summaries import stored_period
 from src.game.state import PlayerState
 from src.game.world_model_updater import WorldModelUpdater
 from src.services.entity_recognition_materializer import materialize_recognized_entities
+from src.services.life_history import life_history
 
 
 def settled_record_identity(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -33,6 +35,27 @@ def summary_window(
         ),
         key=lambda row: row["day_index"],
     )
+    if state.story_history or state.round_history or state.decision_history:
+        # V1 migration projects only round_history. Reuse the same authoritative
+        # merge as the manual review, retaining effects and extraction receipts.
+        by_day = {row["day_index"]: row for row in days}
+        for entry in life_history(state):
+            index = entry.get("day_index")
+            if index is None:
+                index = legacy_position_day_index(entry["week"], entry["round"])
+            if not start <= index <= end:
+                continue
+            original = by_day.get(index, {})
+            if original and "legacy_week" not in original and "legacy_event_description" not in original:
+                continue
+            by_day[index] = {
+                **original,
+                "day_index": index,
+                "event_description": entry["story_text"],
+                "story_continuation": "",
+                "choice": entry.get("choice_text", ""),
+            }
+        days = [by_day[index] for index in sorted(by_day)]
     periods: list[dict[str, Any]] = []
     if yearly:
         ends = sorted({

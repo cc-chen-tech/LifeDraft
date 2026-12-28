@@ -23,6 +23,15 @@ _CURRENCY_AMOUNT = re.compile(
 _ZH_CURRENCY_AMOUNT = re.compile(
     rf"{_ZH_NUMBER}\s*(?:{_CURRENCY_NAME}|{_CURRENCY_CODE})", re.IGNORECASE
 )
+_EXPLICIT_ZH_AMOUNT = re.compile(
+    rf"{_ZH_NUMBER}\s*(?:块钱|人民币|美元|美金|欧元|英镑|日元|港元|{_CURRENCY_CODE}|"
+    r"元(?=$|[钱整转给用于捐的]))|[十百千万亿][零〇一二两三四五六七八九十百千万亿]*元(?!年)",
+    re.IGNORECASE,
+)
+_PHYSICAL_BALANCE = re.compile(
+    r"\b(?:found|regained|lost|kept|find|regain|lose|keep) (?:his|her|their|my|your|our) balance[. ]*$",
+    re.IGNORECASE,
+)
 _RESOURCE_NUMBER = re.compile(rf"{_ARABIC_NUMBER}(?![\d年月周岁天日个%％])")
 _FINANCIAL_AMOUNT_CONTEXT = re.compile(
     r"(?:工资|薪资|月薪|年薪|奖金|收入|支出|花费|售价|价格|余额|存款|资产|财富|"
@@ -89,7 +98,7 @@ def is_structured_financial_category(value: Any) -> bool:
 def contains_precise_financial_fact(*values: Any) -> bool:
     """Return whether text encodes an exact monetary fact."""
     for clause in _clauses(*values):
-        if _CURRENCY_AMOUNT.search(clause):
+        if _CURRENCY_AMOUNT.search(clause) or _EXPLICIT_ZH_AMOUNT.search(clause):
             return True
         if _FINANCIAL_AMOUNT_CONTEXT.search(clause) and _ZH_CURRENCY_AMOUNT.search(clause):
             return True
@@ -117,6 +126,7 @@ def contains_tracked_wealth_state(*values: Any) -> bool:
     Explicit value statements about wealth are the narrow exception.
     """
     for clause in _clauses(*values):
+        clause = _PHYSICAL_BALANCE.sub("", clause)
         if _FINANCIAL_RESOURCE_HEAD.search(clause) and not _is_non_tracking_wealth_value(clause):
             return True
     return False

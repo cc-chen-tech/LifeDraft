@@ -1,7 +1,7 @@
 """Core game loop implementation."""
 
 import logging
-from threading import RLock
+from threading import Event, RLock
 import random
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -120,6 +120,7 @@ class GameLoop(RoundSystemMixin):
         self._period_postprocessor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="period-summary"
         )
+        self._period_cancelled = Event()
         self._daily_postprocess_persist_callback: Optional[Callable[[], bool]] = None
         # Choice settlement and current-day replacement share one commit lock so
         # a slow rewrite/regeneration cannot resurrect an already-settled day.
@@ -445,6 +446,15 @@ class GameLoop(RoundSystemMixin):
         """Submit non-blocking summary/world extraction for one committed day."""
         self._daily_postprocessor.submit(self._process_daily_record, event_id, defer_period=True)
 
+    def cancel_period_summaries(self) -> None:
+        """Prevent retired saves from calling the model for the next segment."""
+        self._period_cancelled.set()
+
+    def resume_period_summaries(self) -> None:
+        """An old in-flight reduction keeps its cancelled token across reattachment."""
+        if self._period_cancelled.is_set():
+            self._period_cancelled = Event()
+
     def _extract_daily_enrichment(
         self, state: PlayerState, record: dict[str, Any], threads: list[dict[str, Any]]
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -529,30 +539,29 @@ class GameLoop(RoundSystemMixin):
             # The daily patch and its receipt were saved together. A later
             # milestone or persistence failure must not replay the patch.
             receipt = record.get("postprocessing")
+            extraction = None
             if not repair and not (isinstance(receipt, dict) and "entities_materialized" in receipt):
-                narrative, world, entities = self._extract_daily_enrichment(state, record, threads)
-                with lock:
-                    record = find_record()
-                    if record is None or record.get("postprocessing_status") == "complete":
-                        return
+                extraction = self._extract_daily_enrichment(state, record, threads)
+            with lock:
+                record = find_record()
+                if record is None or (not repair and record.get("postprocessing_status") == "complete"):
+                    return
+                if extraction is not None:
                     from src.game.daily_enrichment import apply_daily_enrichment
 
-                    apply_daily_enrichment(state, record, narrative, world, entities)
+                    apply_daily_enrichment(state, record, *extraction)
+                # A period save can replace the entire day list as soon as
+                # this lock is released. Never expose a pending applied patch.
+                record["postprocessing_status"] = "complete"
+                record.pop("postprocessing_error", None)
         except Exception as exc:
             with lock:
                 record = find_record()
-                if record is None:
+                if record is None or record.get("postprocessing_status") == "complete":
                     return
                 record["postprocessing_status"] = "failed"
                 record["postprocessing_error"] = str(exc)
             logger.warning("Daily post-processing failed for %s: %s", event_id, exc)
-        else:
-            with lock:
-                record = find_record()
-                if record is None:
-                    return
-                record["postprocessing_status"] = "complete"
-                record.pop("postprocessing_error", None)
 
         # Daily world updates and pending consequences are useful immediately.
         # Commit them before potentially slow period generation. A missing
@@ -660,12 +669,22 @@ class GameLoop(RoundSystemMixin):
         def already_stored() -> bool:
             return stored_period(target(), end, yearly) is not None
 
+        cancelled = getattr(self, "_period_cancelled", None)
+
+        def current() -> bool:
+            return self.player_state is state and not (cancelled and cancelled.is_set())
+
         with lock:
+            if not current():
+                return False
             if already_stored():
                 return True
             records, periods = deepcopy(summary_window(state, start, end, yearly))
             source = summary_source(records, periods, yearly)
-            if not any(settled_record_identity(day) == settled_record_identity(record) for day in records):
+            if not any(
+                isinstance(day, dict) and settled_record_identity(day) == settled_record_identity(record)
+                for day in state.day_history
+            ):
                 return False
 
         date_info = {
@@ -674,6 +693,7 @@ class GameLoop(RoundSystemMixin):
             "completed_days": end + 1,
             "timeline_version": 2,
         }
+        guard = {"is_current": current} if isinstance(self.ai_generator, EventGenerator) else {}
         if not yearly:
             summary_text = self.ai_generator.generate_four_week_summary(
                 [daily_prose(item) for item in records],
@@ -689,6 +709,7 @@ class GameLoop(RoundSystemMixin):
                 state.character_settings,
                 self.language,
                 game_date_info=date_info,
+                **guard,
             )
         else:
             # Thirteen 28-day summaries leave the last day uncovered. Include
@@ -725,11 +746,12 @@ class GameLoop(RoundSystemMixin):
                 end_week=end // 7,
                 language=self.language,
                 game_date_info=date_info,
+                **guard,
             )
         # Settlement swaps lists during model I/O. Write to the current list
         # in chronological order so an old retry cannot become the latest entry.
         with lock:
-            if self.player_state is not state:
+            if not current():
                 return False
             if already_stored():
                 return True
@@ -1253,6 +1275,7 @@ class GameLoop(RoundSystemMixin):
 
     def shutdown(self) -> None:
         """Shutdown managed resources (e.g. thread pool)."""
+        self.cancel_period_summaries()
         if self._parallel_postprocessor is not None:
             self._parallel_postprocessor.shutdown()
             self._parallel_postprocessor = None
