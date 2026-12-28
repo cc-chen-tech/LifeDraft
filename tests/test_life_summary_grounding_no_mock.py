@@ -387,3 +387,55 @@ def test_parent_does_not_turn_calendar_labels_or_transitions_into_facts(quantity
         1, 1, "第1周：第1周，2026年9月1日，她收到了来信。；转场：18点，夜幕降临。", ("child",)
     )
     assert validated_summary(f"她收到了{quantity}封信。", child) is None
+
+
+def test_common_chinese_day_expressions_do_not_inflate_the_range():
+    history = [
+        {
+            "week": 0,
+            "day_index": 0,
+            "story_date": "2026-09-01",
+            "story_text": "她在车站与李明告别。",
+        }
+    ]
+    for time in ("这一天", "第一天", "九月一日", "2026年", "9月1日"):
+        text = f"{time}，她在车站与李明告别。"
+        assert validate_or_fallback_life_summary(text, history, 1, 1) == text
+    for text in ("**抱歉，我无法总结。**", "历时一百天。", "第八天，李明离开。"):
+        assert validate_or_fallback_life_summary(text, history, 1, 1) != text
+
+
+def test_migrated_continuation_only_record_recovers_the_original_unless_edited():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    state = migrate_legacy_state(
+        {
+            "round_history": [
+                {"week": 0, "round": 1, "story_continuation": "后来她走了。", "choice": "离开"}
+            ],
+            "story_history": [{"week": 0, "round": 1, "story": "她到达了车站。"}],
+        }
+    )
+    (entry,) = life_history(state)
+    assert entry["story_text"] == "她到达了车站。\n后来她走了。"
+    state["day_history"][0]["event_description"] = "她改乘了渡轮。"
+    assert life_history(state)[0]["story_text"] == "她改乘了渡轮。"
+
+
+def test_calendar_date_components_from_different_years_cannot_be_recombined():
+    history = [
+        {"week": 0, "day_index": 0, "story_date": "2026-12-31", "story_text": "抵达车站。"},
+        {"week": 0, "day_index": 1, "story_date": "2027-01-01", "story_text": "离开车站。"},
+    ]
+    text = "2027年12月31日，她离开了车站。"
+    assert validate_or_fallback_life_summary(text, history, 1, 1) != text
+
+
+def test_overflow_does_not_leave_the_model_a_single_punctuation_mark():
+    from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, pack
+
+    original = "书" * EVIDENCE_MAX_CHARS + "。"
+    parts = pack([Evidence(1, 1, original)])
+    assert "".join(p.text for p in parts) == original
+    assert all("书" in p.text and len(p.text) <= EVIDENCE_MAX_CHARS for p in parts)

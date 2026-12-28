@@ -55,8 +55,12 @@ def _fragments(entry: Evidence) -> Iterator[Evidence]:
         )
 
     while len(text) - start > EVIDENCE_MAX_CHARS:
-        stop = start + EVIDENCE_MAX_CHARS
-        floor = stop - EVIDENCE_MAX_CHARS // 4
+        # Balance the last two fragments when a hard cut would leave only a
+        # short tail (possibly just punctuation) with no usable context.
+        remaining = len(text) - start
+        size = remaining // 2 if remaining < EVIDENCE_MAX_CHARS * 5 // 4 else EVIDENCE_MAX_CHARS
+        stop = start + size
+        floor = stop - size // 4
         boundary = max(text.rfind(c, floor, stop) for c in "\n。！？!?")
         end = boundary + 1 if boundary >= floor else stop
         yield fragment(end)

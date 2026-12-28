@@ -29,7 +29,7 @@ _REFUSAL = re.compile(
 def usable_summary(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    text = value.strip()
+    text = value.strip().strip("*_#> ~\t\r\n")
     return (
         bool(re.search(r"[^\W\d_]", text))
         and not text.startswith(("{", "[{", "```"))

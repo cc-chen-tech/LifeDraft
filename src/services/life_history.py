@@ -72,27 +72,21 @@ def life_history(player: Any, weeks: Optional[int] = None) -> list[dict[str, Any
     first_native: Optional[int] = None
     for day in completed_days(player):
         story = _original(day, "event_description")
-        if not story:
-            story = "\n\n".join(
-                filter(
-                    None,
-                    (
-                        _original(day, "legacy_event_description"),
-                        _original(day, "legacy_story_continuation"),
-                    ),
-                )
-            )
+        original = _original(day, "legacy_event_description")
+        resumed = _original(day, "legacy_story_continuation")
+        migrated = "\n\n".join(filter(None, (original, resumed)))
+        story = story or migrated
         choice = _original(day, "choice")
         continuation = _original(day, "story_continuation")
         index = day["day_index"]
         if "legacy_week" in day or "legacy_event_description" in day:
             if legacy.get(index):
                 mirror = legacy[index].pop(0)
-                if not story or (
-                    story == day.get("legacy_event_description")
-                    and mirror["story_text"].startswith(story + "\n")
-                ):
-                    story = mirror["story_text"]
+                # Only fill gaps in the migration, never overwrite a later edit.
+                if story == migrated and not (original and resumed):
+                    full = mirror["story_text"]
+                    if not story or full.startswith(story + "\n") or full.endswith("\n" + story):
+                        story = full
                 choice = choice or mirror.get("choice_text", "")
         elif story or choice or continuation:
             first_native = index if first_native is None else first_native

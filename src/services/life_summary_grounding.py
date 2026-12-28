@@ -162,7 +162,7 @@ def build_grounded_fallback(
     return result
 
 
-def _week_number(label: str) -> int:
+def _ordinal_number(label: str) -> int:
     if label.isdecimal():
         return int(label)
     digits = {c: n for n, c in enumerate("零一二三四五六七八九")}
@@ -181,8 +181,8 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
         first, last = week.groups()
         if (
             not part.start_week
-            <= _week_number(first)
-            <= _week_number(last or first)
+            <= _ordinal_number(first)
+            <= _ordinal_number(last or first)
             <= part.end_week
         ):
             return True
@@ -194,26 +194,34 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     facts = re.sub(r"第\d+(?:天|回合)|\d{4}年|\d{1,2}月\d{1,2}日", "", _DATE.sub("", facts))
     body = _WEEKS.sub("", summary)
     body = re.sub(rf"(?<![\d.]){span}周", "", body)
-    for ordinal in re.findall(r"第\d+(?:天|回合)", body):
-        if ordinal not in evidence:
+    body = body.replace("这一天", "").replace("那一天", "")
+    for ordinal in re.finditer(rf"第({_WEEK_NUMBER})(天|回合)", body):
+        number = _ordinal_number(ordinal[1])
+        if ordinal[0] not in evidence and f"第{number}{ordinal[2]}" not in evidence:
             return True
-        body = body.replace(ordinal, "")
-    for date in _DATE.finditer(evidence):
-        year, month, day = map(int, date.groups())
-        for value in (
-            f"{year:04}-{month:02}-{day:02}",
-            f"{year}年{month}月{day}日",
-            f"{year}年",
-            f"{month}月{day}日",
-        ):
-            body = re.sub(rf"(?<!\d){value}(?!\d)", "", body)
+        body = body.replace(ordinal[0], "")
+    # Validate entire dates first. Independent year and month/day matches
+    # must not authorize moving an event to a different year.
+    dates = {tuple(map(int, date.groups())) for date in _DATE.finditer(evidence)}
+    for complete in _DATE.finditer(body):
+        if tuple(map(int, complete.groups())) not in dates:
+            return True
+    body = _DATE.sub("", body)
+    for written in re.finditer(rf"({_WEEK_NUMBER})月({_WEEK_NUMBER})日", body):
+        month, day = (_ordinal_number(label) for label in written.groups())
+        if any(date[1:] == (month, day) for date in dates) or written[0] in evidence:
+            body = body.replace(written[0], "")
+    for year, _, _ in dates:
+        body = re.sub(rf"(?<!\d){year}年", "", body)
     for date in re.findall(r"\d{4}年|\d{1,2}月\d{1,2}日", body):
         if date in evidence:
             body = body.replace(date, "")
     for duration in _DURATION.findall(body):
         if duration in facts:
             continue
-        if duration.endswith("周") and 0 < _week_number(duration[:-1]) <= span:
+        if duration.endswith("周") and 0 < _ordinal_number(duration[:-1]) <= span:
+            continue
+        if duration.endswith("天") and 0 < _ordinal_number(duration[:-1]) <= span * 7:
             continue
         return True
     return bool(set(_NUMBER_PATTERN.findall(body)) - set(_NUMBER_PATTERN.findall(facts)))
