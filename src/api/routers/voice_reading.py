@@ -28,7 +28,8 @@ from src.api.schemas import (
     VoicePreviewResponse,
     VoiceUploadConsentRequest,
 )
-from src.services import story_cast
+from src.services import story_cast, story_voice_design
+from src.services.character_timbre import active_recipe
 from src.services.minimax_config import build_minimax_config
 from src.services.minimax_voice_catalog import canonical_voice_id
 from src.services.story_tts_provider import generated_voice_file_path
@@ -86,6 +87,7 @@ def update_voice_reading_settings(
         selected_voice_color=request.selected_voice_color,
         auto_read_enabled=request.auto_read_enabled,
         selected_speed=request.selected_speed,
+        speech_controls=request.speech_controls,
     )
     db.commit()
     return response
@@ -98,7 +100,7 @@ def get_cast(
     db: Session = Depends(get_session),
 ) -> dict[str, Any]:
     _, row = story_cast.owned(db, user_id, game_id)
-    return story_cast.view(row)
+    return story_cast.view(row, story_voice_design.allowance(db, user_id))
 
 
 @router.patch("/cast/{game_id}", response_model=StoryCastResponse)
@@ -120,6 +122,7 @@ def preview_voice(
     db: Session = Depends(get_session),
 ) -> VoicePreviewResponse:
     service = get_service(db)
+    rate = 1.0
     if request.actor_id:
         if request.game_id is None:
             raise HTTPException(422, "缺少故事编号")
@@ -129,10 +132,25 @@ def preview_voice(
             raise HTTPException(404, "角色不存在")
         voice = canonical_voice_id(request.voice_id)
         pitch = story_cast.voice_pitch(row.actors, request.actor_id, voice)
-        if voice == (actor.get("manual") or actor["voice"]):
+        sound = None
+        if not request.as_preset and voice == (actor.get("manual") or actor["voice"]):
             pitch = actor.get("active_pitch", pitch)
+            sound = active_recipe(actor)
+        profile = story_cast.PROFILES.get(voice)
+        rate = min(1.03, max(0.97, profile.pace)) if profile else 1.0
+        if sound and "pace" in sound:
+            rate = sound["pace"]
+        custom = None
+        if sound and 0 < row.design_limit <= story_voice_design.allowance(db, user_id):
+            custom = story_voice_design.selected(actor, sound["phase"], preview=True)
+        controls = service.get_settings(user_id).speech_controls
         db.rollback()
-        result = service.preview_voice(voice, actor["sample"], pitch=pitch)
+        result = service.preview_voice(
+            voice, actor["sample"], pitch=pitch, actor_blend=(sound or {}).get("blend"), rate=rate,
+            speech_controls=controls, designed=custom,
+        )
+    elif request.speech_controls is not None:
+        result = service.preview_voice(request.voice_id, speech_controls=request.speech_controls)
     else:
         result = service.preview_voice(request.voice_id)
     # Preview bytes can be cached physically, but each listener gets an owned
@@ -144,7 +162,7 @@ def preview_voice(
         metadata = service.provider.metadata()
         StoryVoiceReadingRepository(db).create_asset(
             user_id=user_id, context={"source_type": "voice_preview", "text_hash": "preview:" + result["voice_id"]},
-            voice_id=result["voice_id"], speed=1.0, provider=metadata.provider, model=metadata.model,
+            voice_id=result["voice_id"], speed=rate, provider=metadata.provider, model=metadata.model,
             storage_path=result["audio_url"], duration_ms=result["duration_ms"], status="ready",
         )
         db.commit()

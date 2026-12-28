@@ -337,7 +337,8 @@ def delivery(cue: str) -> Optional[str]:
     return None
 
 
-def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) -> list[Record]:
+def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record,
+          *, separate_narrator: bool = False) -> list[Record]:
     output: list[Record] = []
     prefix = ""
     group = plan["groups"][index]
@@ -351,7 +352,9 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
         pitch = actor.get("pitch", 0) if actor else 0
         if output and (
             not re.search(r"\w", part["text"])
-            or (output[-1]["voice"] == voice and output[-1]["pitch"] == pitch and not actor)
+            or (output[-1]["voice"] == voice and output[-1]["pitch"] == pitch and not actor
+                and not output[-1].get("blend") and not output[-1].get("designed")
+                and (not separate_narrator or output[-1]["narrator"]))
         ):
             output[-1]["text"] += part["text"]
             continue
@@ -378,6 +381,12 @@ def clips(plan: Record, index: int, narrator: str, speed: float, entry: Record) 
                 pause_after_ms=0,
             )
         )
+        if actor and actor.get("blend"):
+            output[-1]["blend"] = actor["blend"]
+        if actor and actor.get("designed"):
+            output[-1]["designed"] = actor["designed"]
+        if separate_narrator:
+            output[-1]["narrator"] = not actor
         prefix = ""
     for i, clip in enumerate(output):
         if i == len(output) - 1:

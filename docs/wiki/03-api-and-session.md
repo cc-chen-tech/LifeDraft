@@ -49,6 +49,35 @@
 - 页面发送 `Prefer: respond-async`。服务端返回 202 和任务编号，页面通过 `GET /api/games/{id}/summary/{job_id}` 查询进度。轮询不会创建新任务。某一段未通过校验时，页面提供重试入口，不会把已完成的部分作为整篇总结返回。
 - 登录玩家可跨会话复用同一存档中内容和生成条件相同、再次通过校验的分段。匿名玩家可在同一会话中重试。旧客户端的单段同步请求失败时仍可获得最多四条代表性记录，部分摘录标注「历史摘录」。
 
+## 朗读设置
+
+`GET /api/voice-reading/settings` 返回当前账号的 `speech_controls`。以下请求体可直接用于 `PATCH /api/voice-reading/settings`。只更新语速等其他设置时，省略 `speech_controls` 即可保留现有配置。传入空对象 `{"speech_controls": {}}` 恢复默认。
+
+```json
+{
+  "speech_controls": {
+    "pronunciations": [{"word": "重庆", "pinyin": "chong2 qing4"}],
+    "mix_voice_id": "female-tianmei",
+    "mix_percent": 30,
+    "pauses": [{"after": "银行", "ms": 420}]
+  }
+}
+```
+
+- `POST /api/voice-reading/preview` 在上述请求体中另加顶层 `voice_id`。试听取前两条读音与第一处停顿的示例，不会保存设置或创建章节任务。
+- 最多 32 条读音，每词 1 至 12 个汉字，每字一个带 1 至 5 声调数字的拼音。个人读音优先于内置常用词。只有命中当前文本的读音会传给合成服务。
+- 混入比例为 1 至 99 的整数。副音色必须是可用的中文朗读音色，等于主音色或为 `null` 时不混音。多人模式中，该混音只用于旁白，自动配音的角色单独保存自己的声音组合。
+- 最多 8 条停顿规则，每条指定 1 至 24 个字符和 50 至 3000 毫秒，步长为 10 毫秒。同一合成片段最多插入 8 处，跳过片段首尾和指定读音的词内位置。停顿标记只发给合成服务，读者看到的正文不变。
+- 章节任务在入队时保存有效设置快照，后续改动不影响已排队的音频。音频缓存区分生效的配置，阅读进度继续使用原文定位。旧账号首次读取时使用默认设置。
+
+### 人物配音与音色设计
+
+`GET /api/voice-reading/cast/{game_id}` 返回存档的朗读模式、设置版本及已发言角色。角色的 `tone`、`pitch`、`mix_voice_id`、`mix_percent` 描述自动选声结果。客户端传给 `POST /api/voice-reading/preview` 的 `voice_id` 是目录中的原始音色。带上 `game_id` 和 `actor_id` 可试听角色；设置 `as_preset: true` 可单独比较未混合的基础音色。
+
+- `PATCH /api/voice-reading/cast/{game_id}` 携带当前 `revision`，每次只改模式、一个人物的手动音色或本存档的 `design_limit`。版本过期返回 409。无权访问的存档返回 404。
+- 设计默认关闭。服务端按账号返回允许的 `design_max`，读者明确确认后才接受 1 到该上限的整数，超限返回 403。传 0 停用。`design_count` 是占用的名额数，含未确认的请求。实际费用以供应商账单为准。
+- `design_status` 可能为 `reserved`（已占位）、`issued`（等待首次合成）、`ready`、`unsupported` 或 `unavailable`。服务端不会返回或接受自定义音色 ID。详见[多人配音](../story-cast.md)。
+
 ## 结局与人生回顾
 
 - 游戏结束后请求 `GET /api/games/{id}/ending`。页面同样使用异步请求头，收到 202 后通过 `GET /api/games/{id}/ending?job_id={job_id}` 只读查询。已有有效结局时可直接返回 200。

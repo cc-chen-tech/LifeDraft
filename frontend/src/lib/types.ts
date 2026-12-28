@@ -2,6 +2,10 @@
  * Common type definitions for the game
  */
 
+import type { components } from "@/types/api-generated";
+
+export type SpeechControls = Required<components["schemas"]["SpeechControls"]>;
+
 // User types
 export interface UserInfo {
   user_id: number;
@@ -16,6 +20,7 @@ export interface PhoneLoginRequest {
 }
 
 export interface VoiceReadingSettingsResponse {
+  speech_controls?: SpeechControls;
   member_required: boolean;
   enabled: boolean;
   available_voice_colors: string[];
@@ -47,6 +52,7 @@ export interface VoicePreviewResponse {
 }
 
 export interface VoiceReadingSettingsUpdateRequest {
+  speech_controls?: SpeechControls;
   selected_voice_color?: string | null;
   auto_read_enabled?: boolean | null;
   selected_speed?: number | null;
