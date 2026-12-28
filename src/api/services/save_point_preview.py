@@ -9,6 +9,7 @@ from secrets import token_hex
 from typing import Optional, Union
 
 from fastapi import HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.api.services.daily_worker_save import (
@@ -16,18 +17,19 @@ from src.api.services.daily_worker_save import (
     bind_daily_worker,
     recover_interrupted_generation,
 )
-from src.api.services.generation_snapshot import _same_chapter, _saved_state
+from src.api.services.generation_snapshot import STALE, _same_chapter, _saved_state
 from src.api.services.regeneration_receipts import supersede_receipt
+from src.api.services.session_service import require_confirmed_session
 from src.api.session_store import GameLoopSession, session_store
 from src.database.db import GameDatabase
-from src.database.models import Game, SceneImage, User
+from src.database.models import Game, SceneImage, SessionLocal, User
 from src.database.save_point_repository import (
     SavePointRepository,
     SavePointSource,
     snapshot_digest,
 )
 from src.database.singletons import get_game_db
-from src.database.state_repository import StaleGameState
+from src.database.state_repository import StaleGameState, latest_snapshot_branch
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
 from src.services.daily_recommended_prefetch_repository import (
@@ -81,11 +83,60 @@ def open_preview(state_id: int, user_id: int) -> GameLoopSession:
         raise
 
 
+def _read_current_session(session: GameLoopSession, loop: GameLoop) -> GameLoopSession:
+    """Another worker may have confirmed a rewind before this reader ever writes."""
+    game_id, user_id = session.game_id, session.user_id
+    with SessionLocal() as db:
+        branch = latest_snapshot_branch(db, game_id)
+
+    current = session_store.get(game_id, user_id)
+    require_confirmed_session(current)
+    if current is None:
+        raise HTTPException(status_code=409, detail=STALE)
+    if current is not session or current.game_loop is not loop:
+        return current
+    # An unpublished draft can have no snapshot. Keep its exact in-memory state.
+    state = loop.player_state
+    if branch is None or state is None or branch == (state.save_branch or "original"):
+        return current
+    if user_id is None:
+        raise HTTPException(status_code=409, detail=STALE)
+
+    # Keep the old owner registered during I/O. A hot read must never trigger
+    # cold recovery, which writes failure markers and restarts pending work.
+    data = get_game_db().load_saved_game(game_id, user_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Game not found")
+    language = detect_language_from_state(data)
+    fresh = GameLoop(language=language, quality_level=data.get("constraint_level", "expert"))
+    candidate = GameLoopSession(fresh, game_id, user_id, language)
+    winner = None
+    try:
+        bind_daily_worker(fresh, game_id)
+        fresh.load_game(data, resume_workers=False)
+        with SessionLocal() as db:
+            if latest_snapshot_branch(db, game_id) != (data.get("save_branch") or "original"):
+                raise HTTPException(status_code=409, detail=STALE)
+        winner = session_store.replace_if_current(session, loop, candidate)
+        require_confirmed_session(winner)
+        if winner is None:
+            raise HTTPException(status_code=409, detail=STALE)
+        return winner
+    finally:
+        if winner is not candidate:
+            fresh.shutdown()
+
+
 async def resume_committed_session(session: Optional[GameLoopSession]) -> Optional[GameLoopSession]:
     """Continue and polling in a normal tab must never adopt an API-only preview."""
-    preview = getattr(session, "preview", None)
-    if session is None or not isinstance(preview, SavePointPreview):
-        return session
+    if session is None:
+        return None
+    preview = session.preview
+    if not isinstance(preview, SavePointPreview):
+        try:
+            return await asyncio.to_thread(_read_current_session, session, session.game_loop)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=503, detail="Could not verify saved story branch") from exc
     from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
 
     game_id, user_id = preview.source.game_id, preview.source.user_id

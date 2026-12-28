@@ -308,6 +308,22 @@ class SessionStore:
                 return True
         return False
 
+    def replace_if_current(
+        self, session: GameLoopSession, loop: GameLoop, replacement: GameLoopSession,
+    ) -> Optional[GameLoopSession]:
+        """Swap a fully loaded branch without exposing a cache miss or copying old caches."""
+        key = self.make_key(replacement.game_id, replacement.user_id)
+        with self._lock:
+            current = self._sessions.get(key)
+            if current is None or current.is_expired or current.retired:
+                return None
+            # put() may already have rebound the same wrapper to a newer loop.
+            if current is not session or current.game_loop is not loop or current.preview is not None:
+                return current
+            self._retire_locked(key)
+            self._sessions[key] = replacement
+            return replacement
+
     def remove_if_current(self, session: GameLoopSession, game_loop: GameLoop) -> None:
         """Discard a stale owner without evicting a concurrent reload, even when put reused the wrapper."""
         key = self.make_key(session.game_id, session.user_id)
