@@ -11,11 +11,15 @@ pytestmark = pytest.mark.api
 
 from src.api.routers.collection import router  # noqa: E402
 from src.ai.image_client import ImageClient  # noqa: E402
-from tests.collection_panel import image_bytes, panel as panel  # noqa: E402
+from src.database.singletons import get_game_db  # noqa: E402
+from tests import collection_panel  # noqa: E402
 from src.game.state import PlayerState  # noqa: E402
 from src.game.state.item_state import ItemState  # noqa: E402
 from src.services.collection_service import (CollectionService,  # noqa: E402
                                              EntityNotFoundError)
+
+
+panel = collection_panel.panel
 
 
 @pytest.fixture
@@ -465,15 +469,16 @@ class TestRegenerateCharacterImageEndpoint:
     ])
     def test_redraw_checks_identity_and_affinity(self, panel, monkeypatch, name, affinity, preset, expected):
         """Use actual persisted sources so redraw tests cross the ownership boundary."""
-        client, base, state, _ = panel
+        client, base, state, game_id = panel
         if affinity is not None:
             state.characters[name] = {"name": name, "affinity": affinity}
         if preset:
             key = "family" if preset == "family_members" else "relationships"
             state.character_settings = {key: {preset: [{"name": name, "role": "好友"}]}}
+        assert get_game_db().save_game_progress(game_id, state)
         monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
         monkeypatch.setattr(
-            ImageClient, "generate_character_images", lambda *a, **kw: ([(image_bytes(), "portrait")], None)
+            ImageClient, "generate_character_images", lambda *a, **kw: ([(collection_panel.image_bytes(), "portrait")], None)
         )
         if expected != 404:
             original = client.post(f"{base}/characters/{name}/generate-image")

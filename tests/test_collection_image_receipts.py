@@ -1,0 +1,366 @@
+"""Exercise durable receipts with a real SQLite save and loopback image SDK."""
+
+import asyncio
+import base64
+import json
+import os
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Event, Thread
+from uuid import uuid4
+
+import httpx
+import pytest
+from sqlalchemy import create_engine, event
+
+from config.settings import Settings, settings
+from scripts.model_smoke import _create_owned_fixture
+from src.ai.image_generator import _LOCAL_E2E_IMAGE_BYTES, _image_cache
+from src.ai.image_prompt_builder import DeepSeekPromptEnhancer
+from src.api.deps import create_token
+from src.api.main import app
+from src.api.session_store import session_store
+from src.database.models import Base, CollectionImageJob, Image, SessionLocal
+from src.database.singletons import get_game_db
+from src.game.game_loop import GameLoop
+from src.game.state import PlayerState
+from src.services.image_storage import ImageStorageService
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+@pytest.fixture
+def slow_models(tmp_path, request):
+    started, release, expired = Event(), Event(), Event()
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, content_type, body):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.respond("image/png", _LOCAL_E2E_IMAGE_BYTES)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/v1/chat/completions":
+                text = '{"hair":"short"}'
+                payload = {
+                    "id": "local",
+                    "object": "chat.completion",
+                    "model": "local",
+                    "created": 1,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": text},
+                        }
+                    ],
+                }
+            elif self.path in {"/v1/image_generation", "/v1/images/generations", "/v1/images/edits"}:
+                if not started.is_set():
+                    started.set()
+                    if not release.wait(5):
+                        expired.set()
+                if self.path == "/v1/image_generation":
+                    payload = {
+                        "data": {"image_urls": [url + "/image.png"]},
+                        "base_resp": {"status_code": 0},
+                    }
+                elif body.get("response_format") == "b64_json":
+                    encoded = base64.b64encode(_LOCAL_E2E_IMAGE_BYTES).decode("ascii")
+                    payload = {"data": [{"b64_json": encoded}]}
+                elif body.get("response_format") == "url":
+                    payload = {"data": [{"url": url + "/image.png"}]}
+                else:
+                    self.send_error(400)
+                    return
+            else:
+                self.send_error(404)
+                return
+            self.respond("application/json", json.dumps(payload).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        engine = create_engine(
+            f"sqlite:///{tmp_path / 'reader.db'}", pool_size=1, max_overflow=0, pool_timeout=1
+        )
+        Base.metadata.create_all(engine)
+        previous = SessionLocal.kw["bind"]
+        SessionLocal.configure(bind=engine)
+        config = {
+            "IMAGE_API_KEY": "loopback",
+            "IMAGE_API_BASE_URL": url,
+            "SCENE_ANALYZER_API_KEY": "loopback",
+            "SCENE_ANALYZER_BASE_URL": url,
+            "OPENAI_API_KEY": "loopback",
+            "OPENAI_BASE_URL": url,
+            "IMAGE_STORAGE_TYPE": "local",
+            "IMAGE_LOCAL_PATH": tmp_path,
+        }
+        if hasattr(request, "param"):
+            config["IMAGE_EDIT_MODELS"] = request.param
+        # ImageClient reads class methods. Text generation and storage use the singleton.
+        old = {key: getattr(Settings, key) for key in config}
+        overrides = {key: vars(settings).pop(key) for key in config if key in vars(settings)}
+        for key, value in config.items():
+            setattr(Settings, key, value)
+        local = {"MINIMAX_E2E_LOCAL_IMAGE": "0", "no_proxy": "127.0.0.1"}
+        env = {k: os.environ.get(k) for k in local}
+        os.environ.update(local)
+        cached = dict(_image_cache)
+        _image_cache.clear()
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield started, release, expired
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(2)
+            for key, value in old.items():
+                setattr(Settings, key, value)
+            vars(settings).update(overrides)
+            for key, previous_value in env.items():
+                if previous_value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = previous_value
+            _image_cache.clear()
+            _image_cache.update(cached)
+            key = ("loopback", url, settings.SCENE_ANALYZER_MODEL)
+            with DeepSeekPromptEnhancer._clients_lock:
+                analyzer = DeepSeekPromptEnhancer._clients.pop(key, None)
+            if analyzer is not None:
+                analyzer.client.close()
+            SessionLocal.configure(bind=previous)
+            engine.dispose()
+
+
+@contextmanager
+def reader():
+    user_id, game = _create_owned_fixture(language="zh")
+    loop = GameLoop(language="zh")
+    loop.game_id = game
+    loop.player_state = PlayerState(player_name="陆明", age=27)
+    loop.player_state.characters["友人"] = {"name": "友人", "affinity": 65}
+    loop.player_state.items["木盒"] = {"name": "木盒", "description": "木盒"}
+    loop.player_state.landmarks["古桥"] = {"name": "古桥", "description": "古桥"}
+    assert get_game_db().save_game_progress(game, loop.player_state)
+    session_store.put(game, loop, user_id=user_id, language="zh")
+    try:
+        yield game, user_id, {"Authorization": f"Bearer {create_token(user_id)}"}
+    finally:
+        session_store.remove(game, user_id)
+        loop.shutdown()
+        loop.ai_generator.ai_client.client.close()
+
+
+def seed_image(game, entity, name):
+    location, storage = ImageStorageService().save_image(_LOCAL_E2E_IMAGE_BYTES, game, entity, name)
+    prefix = "npc" if entity == "character" else entity
+    with SessionLocal.begin() as db:
+        image = Image(
+            game_id=game,
+            image_type=entity,
+            entity_key=f"{prefix}_{name}",
+            entity_name=name,
+            prompt_text="source",
+            storage_path=location,
+            storage_type=storage,
+            is_active=True,
+        )
+        db.add(image)
+        db.flush()
+        return image.image_id
+
+
+def asgi(headers):
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers
+    )
+
+
+def headers():
+    return {"Prefer": "respond-async", "X-Operation-ID": uuid4().hex}
+
+
+async def result(client, base, job_id):
+    async with asyncio.timeout(5):
+        while True:
+            response = await client.get(f"{base}/image-jobs/{job_id}")
+            assert response.status_code == 200
+            job = response.json()
+            if job["status"] not in ("queued", "running"):
+                return job
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    "kind,name,change",
+    [
+        ("item", "木盒", "replace"),
+        ("item", "木盒", "remove"),
+        ("landmark", "古桥", "replace"),
+        ("character", "友人", "replace"),
+        ("character", "陆明", "actor"),
+        ("landmark", "古桥", "era"),
+        ("item", "木盒", "origin"),
+        ("landmark", "古桥", "origin"),
+        ("item", "木盒", "recreated"),
+        ("item", "木盒", "live"),
+        ("character", "友人", "live"),
+        ("landmark", "古桥", "unrelated"),
+    ],
+)
+async def test_only_matching_entry_is_published(slow_models, kind, name, change):
+    started, release, expired = slow_models
+    with reader() as (game, user, auth):
+        base = f"/api/collection/{game}"
+        path = f"{base}/{kind}s/{name}/generate-image"
+        async with asgi(auth) as client:
+            response = await client.post(path, headers=headers())
+            assert response.status_code == 202
+            key = response.json()["data"]["job_id"]
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                repeat = await client.post(path, headers=headers())
+                assert repeat.json()["data"]["job_id"] == key
+                saved = get_game_db()
+                player = PlayerState.from_dict(saved.load_saved_game(game, user))
+                if change in ("live", "recreated"):
+                    player = session_store.get(game, user).game_loop.get_state()
+                if change == "unrelated":
+                    player.round_history.append({"event_description": "次日清晨。"})
+                elif change == "recreated":
+                    player.items[name] = player.items[name].copy()
+                elif change == "origin":
+                    # Same branch and era, but a newly confirmed story origin.
+                    player.character_settings["story_origin"] = {"revision": 2}
+                elif change == "era":
+                    player.character_settings["story_origin"] = {"start_date": "0698-01-01"}
+                elif change == "actor":
+                    player.player_name = "新主角"
+                elif change == "remove":
+                    player.items.pop(name)
+                else:
+                    getattr(player, kind + "s")[name] = {"name": name, "description": "另一条目"}
+                if change not in ("live", "recreated"):
+                    assert saved.save_game_progress(game, player)
+            finally:
+                release.set()
+                completed = await result(client, base, key)
+            assert not expired.is_set()
+            expected = "succeeded" if change == "unrelated" else "cancelled"
+            assert completed["status"] == expected
+            with SessionLocal() as db:
+                assert db.query(Image).filter_by(game_id=game).count() == (
+                    1 if change == "unrelated" else 0
+                )
+
+
+@pytest.mark.parametrize("replacement", ["另一条目", "木盒"])
+async def test_retry_never_returns_a_reused_image_id(slow_models, replacement):
+    slow_models[1].set()
+    with reader() as (game, _, auth):
+        base = f"/api/collection/{game}"
+        path = base + "/items/木盒/generate-image"
+        request = headers()
+        async with asgi(auth) as client:
+            first = await client.post(path, headers=request)
+            key = first.json()["data"]["job_id"]
+            original = await result(client, base, key)
+            assert original["status"] == "succeeded"
+            assert (await client.delete(base + "/items/木盒")).status_code == 200
+            assert (
+                await client.post(base + "/items/create", json={"name": "木盒"})
+            ).status_code == 200
+            assert seed_image(game, "item", replacement) == original["image_id"]
+            replay = await client.post(path, headers=request)
+            assert replay.status_code == 202 and replay.json()["data"]["job_id"] == key
+            expired = await result(client, base, key)
+            assert expired["status"] == "cancelled" and expired["image_id"] is None
+
+
+@pytest.mark.parametrize("slow_models", ["image-01", "MiniMax-H3-Image"], indirect=True)
+@pytest.mark.parametrize("kind,name", [("item", "木盒"), ("character", "友人")])
+async def test_redraw_leaves_the_only_connection_for_other_readers(slow_models, kind, name):
+    started, release, expired = slow_models
+    with reader() as (game, _, auth), reader() as (other, _, visitor):
+        seed_image(game, kind, name)
+        base = f"/api/collection/{game}"
+        async with asgi(auth) as client:
+            request = await client.post(
+                f"{base}/{kind}s/{name}/regenerate-image",
+                headers=headers(),
+                json={"feedback": "浅青色"},
+            )
+            assert request.status_code == 202
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                detail = await client.get(f"/api/collection/{other}/details", headers=visitor)
+                assert detail.status_code == 200 and not expired.is_set()
+            finally:
+                release.set()
+                completed = await result(client, base, request.json()["data"]["job_id"])
+            assert completed["status"] == "succeeded"
+
+
+async def test_retirement_while_flushing_activation_cancels_the_result(slow_models):
+    slow_models[1].set()
+    paused, resume = Event(), Event()
+    engine = SessionLocal.kw["bind"]
+
+    def pause(conn, cursor, statement, params, context, many):
+        if statement.startswith("UPDATE images SET is_active"):
+            paused.set()
+            assert resume.wait(5)
+
+    with reader() as (game, user, auth):
+        base = f"/api/collection/{game}"
+        owner = session_store.get(game, user)
+        async with asgi(auth) as client:
+            event.listen(engine, "after_cursor_execute", pause)
+            try:
+                request = await client.post(base + "/items/木盒/generate-image", headers=headers())
+                assert await asyncio.to_thread(paused.wait, 5)
+                assert owner.commit_lock.acquire(blocking=False)
+                owner.commit_lock.release()
+                assert session_store.remove(game, user)
+            finally:
+                resume.set()
+                try:
+                    completed = await result(client, base, request.json()["data"]["job_id"])
+                finally:
+                    event.remove(engine, "after_cursor_execute", pause)
+            assert completed["status"] == "cancelled"
+            with SessionLocal() as db:
+                assert db.query(Image).filter_by(game_id=game).count() == 0
+
+
+async def test_existing_image_can_be_recovered_but_an_unverified_receipt_cannot(slow_models):
+    started, release, _ = slow_models
+    release.set()
+    with reader() as (game, _, auth):
+        original = seed_image(game, "item", "木盒")
+        base = f"/api/collection/{game}"
+        path = base + "/items/木盒/generate-image"
+        request = headers()
+        async with asgi(auth) as client:
+            accepted = await client.post(path, headers=request)
+            key = accepted.json()["data"]["job_id"]
+            existing = await result(client, base, key)
+            assert existing["status"] == "succeeded" and existing["image_id"] == original
+            with SessionLocal.begin() as db:
+                db.get(CollectionImageJob, key).result_fingerprint = None
+            assert (await client.post(path, headers=request)).status_code == 202
+            expired = await result(client, base, key)
+            assert expired["status"] == "cancelled" and expired["image_id"] is None
+            assert not started.is_set()
