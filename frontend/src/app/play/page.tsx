@@ -91,7 +91,6 @@ export default function PlayPage() {
   const lastObservedFeedbackKeyRef = useRef<string | null>(null);
   const collectionReturnFocusRef = useRef<HTMLElement | null>(null);
   const historyReturnFocusRef = useRef<HTMLElement | null>(null);
-  const [storyAudio] = useState(createStoryAudioSession);
 
   const {
     // State
@@ -179,6 +178,7 @@ export default function PlayPage() {
     currentRound,
   } = usePlayGame();
 
+  const storyAudio = useMemo(() => createStoryAudioSession(Number(gameId)), [gameId]);
   const processingMessage = useUIStore((state) => state.processingMessage);
   const resultSceneRound = Math.max(0, currentRound - 1);
   const isDailyTimeline = playerState?.timeline?.version === 2;
@@ -1119,6 +1119,7 @@ export default function PlayPage() {
           void handleSelectHistoryRound(index);
         }}
         onBackToCurrent={() => {
+          storyAudio.prepare();
           handleBackToCurrent();
           handleHistoryOpenChange(false);
         }}

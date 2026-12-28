@@ -67,7 +67,7 @@ async function stubHighQualityNarration(page: Page): Promise<void> {
   });
 }
 
-test('daily choice settles once and automatically opens the next calendar day', async ({ page }) => {
+async function installDailyChoiceFixture(page: Page) {
   const gameId = 880001;
   const summaryRequests: unknown[] = [];
   let polls = 0;
@@ -115,15 +115,21 @@ test('daily choice settles once and automatically opens the next calendar day', 
       musicCalls += 1;
     }
   });
-  await page.route('**/api/voice-reading/audio/day-*.wav', (route) => route.fulfill({
-    status: 200,
-    contentType: 'audio/wav',
-    headers: {
-      'accept-ranges': 'bytes',
-      'content-length': String(playableAudio.length),
-    },
-    body: playableAudio,
-  }));
+  await page.route('**/api/voice-reading/audio/day-*.wav', async route => {
+    const range = /^bytes=(\d+)-(\d*)$/.exec(await route.request().headerValue('range') ?? '');
+    const start = Number(range?.[1] ?? 0);
+    const end = Math.min(Number(range?.[2] || playableAudio.length - 1), playableAudio.length - 1);
+    const body = playableAudio.subarray(start, end + 1);
+    await route.fulfill({
+      status: range ? 206 : 200,
+      contentType: 'audio/wav',
+      headers: {
+        'accept-ranges': 'bytes', 'content-length': String(body.length),
+        ...(range ? { 'content-range': `bytes ${start}-${end}/${playableAudio.length}` } : {}),
+      },
+      body,
+    });
+  });
 
   const timeline = () => ({
     version: 2,
@@ -270,12 +276,74 @@ test('daily choice settles once and automatically opens the next calendar day', 
           paragraph_index: paragraphIndex,
           status: 'ready',
           audio_url: `/api/voice-reading/audio/day-${dayIndex}-${paragraphIndex}.wav`,
-          duration_ms: 4_000,
+          start_ms: 0, end_ms: 1_000, duration_ms: 1_000,
           media_type: 'audio/wav',
         })),
       }),
     });
   });
+  return {
+    gameId, summaryRequests, narratedTexts,
+    get dayIndex() { return dayIndex; },
+    get choiceCalls() { return choiceCalls; },
+    get narrationCalls() { return narrationCalls; },
+    expectNoMusic() {
+      expect(musicCalls).toBe(0);
+    },
+    get polls() { return polls; },
+  };
+}
+
+for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
+  test(`a choice starts the next day's audio without another tap (${scenario})`, async ({ page }) => {
+    const listenFirst = scenario !== 'skipped';
+    const { gameId, expectNoMusic } = await installDailyChoiceFixture(page);
+    // Only simulate per-element permission. Decode, play, timeupdate and end
+    // each WAV with the native player, through the real transition screen.
+    await page.addInitScript((requiresSource: boolean) => {
+      const allowed = new WeakSet<HTMLMediaElement>();
+      const play = HTMLMediaElement.prototype.play;
+      let inClick = false;
+      document.addEventListener('click', event => {
+        inClick = event.isTrusted;
+        // Also reset after clicks whose propagation stops inside the dialog.
+        setTimeout(() => { inClick = false; }, 0);
+      }, true);
+      // Next.js can delegate React handlers to document itself.
+      window.addEventListener('click', () => { inClick = false; });
+      HTMLMediaElement.prototype.play = function () {
+        if (inClick && (!requiresSource || this.hasAttribute('src'))) allowed.add(this);
+        return allowed.has(this) ? play.call(this) : Promise.reject(new DOMException('Tap required', 'NotAllowedError'));
+      };
+      const heard = new Set<string>();
+      document.addEventListener('timeupdate', event => {
+        const audio = event.target;
+        if (audio instanceof HTMLAudioElement && !audio.paused && !audio.seeking && audio.currentTime > 0.1) {
+          heard.add(new URL(audio.currentSrc).pathname);
+          document.documentElement.dataset.played = Array.from(heard).join(',');
+        }
+      }, true);
+    }, scenario === 'requires a source');
+    await page.goto(`/play?gameId=${gameId}`);
+    await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeVisible();
+    const sheet = page.getByRole('dialog', { name: '你的选择' });
+    if (listenFirst) {
+      await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+      await expect(sheet).toBeVisible({ timeout: 10_000 });
+    }
+    await (listenFirst ? sheet : page).getByRole('button', { name: /拆开信封/ }).click();
+    await expect(page.getByTestId('daily-transition-layer')).toBeVisible();
+    await expect(sheet.getByRole('button', { name: /进入仓库/ })).toBeVisible({ timeout: 15_000 });
+    const files = listenFirst ? ['0-0', '0-1', '1-0', '1-1'] : ['1-0', '1-1'];
+    await expect(page.locator('html')).toHaveAttribute('data-played',
+      files.map(id => `/api/voice-reading/audio/day-${id}.wav`).join(','));
+    expectNoMusic();
+  });
+}
+
+test('daily choice settles once and automatically opens the next calendar day', async ({ page }) => {
+  const fixture = await installDailyChoiceFixture(page);
+  const { gameId, summaryRequests, narratedTexts } = fixture;
   await page.addInitScript(() => {
     const playback = { play: 0, pause: 0 };
     Object.defineProperty(window, '__storyAudioEvents', { value: playback });
@@ -293,7 +361,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(page.getByText('公元 2026 年 8 月 13 日')).toBeVisible();
   await expect(page.getByRole('button', { name: '拆开信封' })).toBeVisible();
   await expect(page.getByPlaceholder('输入你想做的事...')).toHaveCount(0);
-  await expect.poll(() => narrationCalls).toBe(1);
+  await expect.poll(() => fixture.narrationCalls).toBe(1);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __storyAudioEvents: { play: number } }).__storyAudioEvents.play)).toBeGreaterThan(0);
 
   const story = page.getByRole('region', { name: '故事正文' });
@@ -336,7 +404,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(second).toHaveAttribute('title', '从第 2 段开始朗读');
   await second.click();
   await expect(second).toHaveAttribute('aria-current', 'true');
-  await expect(page.locator('audio[data-active="true"]')).toHaveAttribute('src', `/api/voice-reading/audio/day-${dayIndex}-1.wav`);
+  await expect(page.locator('audio[data-active="true"]')).toHaveAttribute('src', `/api/voice-reading/audio/day-${fixture.dayIndex}-1.wav`);
   const choices = page.getByRole('dialog', { name: '你的选择' });
   await expect(choices).toHaveCount(0);
   await page.locator('audio[data-active="true"]').dispatchEvent('ended');
@@ -360,19 +428,19 @@ test('daily choice settles once and automatically opens the next calendar day', 
       .getByText('公元 2026 年 8 月 14 日', { exact: true }),
   ).toBeVisible();
   await page.waitForTimeout(500);
-  expect(narrationCalls).toBe(1);
+  expect(fixture.narrationCalls).toBe(1);
   await expect(page.getByRole('heading', { name: '听故事' })).toBeVisible();
   await expect(page.getByRole('button', { name: '进入仓库' })).toBeVisible();
   await expect(choices).toHaveCount(0);
   expect(Date.now() - transitionStartedAt).toBeGreaterThanOrEqual(900);
   await expect(page.getByRole('button', { name: /进入周中|进入周末|确认并继续/ })).toHaveCount(0);
-  await expect.poll(() => narrationCalls).toBe(2);
+  await expect.poll(() => fixture.narrationCalls).toBe(2);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __storyAudioEvents: { pause: number } }).__storyAudioEvents.pause)).toBeGreaterThan(pausesBeforeChoice);
-  expect(choiceCalls).toBe(1);
+  expect(fixture.choiceCalls).toBe(1);
   await expect(summary).toBeHidden();
   expect(summaryRequests).toEqual([{ weeks: null }]);
-  expect(polls).toBe(1);
-  expect(musicCalls).toBe(0);
+  expect(fixture.polls).toBe(1);
+  fixture.expectNoMusic();
   expect(narratedTexts).not.toContain('信封尚未拆尽沉默，时间已携着余韵走向明日。');
 
   // Another session changes this save during the second explicit review.
@@ -384,8 +452,9 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(page.getByRole('button', { name: '前往车站' })).toBeVisible();
   await expect(summary).toBeHidden();
   expect(summaryRequests).toEqual([{ weeks: null }, { weeks: null }]);
-  expect(polls).toBe(2);
-  expect(choiceCalls).toBe(1);
+  expect(fixture.polls).toBe(2);
+  expect(fixture.choiceCalls).toBe(1);
+  fixture.expectNoMusic();
 });
 
 test('migrated save resumes on its mapped calendar date without legacy controls', async ({ page }) => {
