@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, ContextManager, Dict, Optional
 from uuid import uuid4
 
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from src.database.game_repository import saved_story_settings
@@ -45,10 +45,12 @@ class StaleGameState(ValueError):
 
 def latest_snapshot_branch(db: Session, game_id: int) -> Optional[str]:
     """Distinguish a legacy snapshot from a save with no snapshots yet."""
+    # SQLite may evaluate JSON_EXTRACT on older rows before ORDER BY ... LIMIT.
+    # Select the latest key first so only one potentially large story is parsed.
+    head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).scalar_subquery()
     row = (
         db.query(GameState.state_json["save_branch"].as_string())
-        .filter(GameState.game_id == game_id)
-        .order_by(GameState.state_id.desc())
+        .filter(GameState.state_id == head)
         .first()
     )
     return (row[0] or "original") if row is not None else None
