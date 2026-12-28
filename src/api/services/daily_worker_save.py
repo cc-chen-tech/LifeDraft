@@ -114,12 +114,12 @@ def _mark_orphaned_generation_interrupted(game_loop: Any) -> None:
     }
 
 
-def recover_interrupted_generation(loop: GameLoop, game_id: int) -> None:
+def recover_interrupted_generation(loop: GameLoop, game_id: int, *, session: Any = None) -> None:
     marker = getattr(loop.player_state, "resume_view", None)
     if not isinstance(marker, dict) or marker.get("phase") != "generating":
         return
     try:
-        transaction = GenerationSnapshot.start(loop, game_id)
+        transaction = GenerationSnapshot.start(loop, game_id, session)
         _mark_orphaned_generation_interrupted(transaction.draft)
         state = transaction.draft.player_state
         if state is None or not transaction.save(state):

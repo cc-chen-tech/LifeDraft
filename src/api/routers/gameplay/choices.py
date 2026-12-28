@@ -15,12 +15,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from src.ai.story_exceptions import StoryContinuationFailure
-from src.api.deps import get_current_user_optional, get_db, require_session as _require_session  # noqa: N813
+from src.api.deps import (
+    get_current_user_optional,
+    get_db,
+    require_session as _require_session,
+    story_action_loop,
+)  # noqa: N813
 from src.api.routers.gameplay.events import _parse_last_event_id
 from src.api.routers.gameplay.sse_helpers import _get_game_state_lock, _settle_daily_choice, stream_choice
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE
+from src.api.services.session_service import discard_rewound_session, story_delivery
 from src.api.services.weekly_choice import WeeklyChoice, settle_weekly_choice
+from src.api.session_store import GameLoopSession, session_store
 from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest
 from src.game.daily_timeline import is_daily_timeline
 
@@ -46,7 +53,9 @@ def _is_choice_already_processed(exc: HTTPException) -> bool:
     return "choice_already_processed" in str(detail)
 
 
-def _restore_current_event_if_needed(game_loop, game_id: int, user_id: Optional[int]) -> bool:
+def _restore_current_event_if_needed(
+    game_loop, game_id: int, user_id: Optional[int], *, bound_owner: Optional[GameLoopSession] = None,
+) -> bool:
     """Restore current_event from database if it's None.
 
     Returns:
@@ -64,6 +73,16 @@ def _restore_current_event_if_needed(game_loop, game_id: int, user_id: Optional[
     try:
         db = get_db()
         state_data = db.load_saved_game(game_id, user_id)  # type: ignore[arg-type]
+        # A weekly replay can fail here before a settlement worker even starts.
+        if bound_owner is not None:
+            if (
+                bound_owner.retired or bound_owner.preview is not None
+                or bound_owner.game_loop is not game_loop or game_loop.player_state is None
+            ):
+                raise HTTPException(status_code=409, detail=STALE)
+            if state_data and state_data.get("save_branch") != game_loop.player_state.save_branch:
+                session_store.remove_if_current(bound_owner, game_loop)
+                raise HTTPException(status_code=409, detail=STALE)
         if state_data and state_data.get("current_event_data"):
             from src.ai.models import GameEvent
 
@@ -112,10 +131,10 @@ def _restore_current_event_if_needed(game_loop, game_id: int, user_id: Optional[
 def _weekly_request(
     game_loop: Any, game_id: int, user_id: Optional[int],
     req: Union[MakeChoiceRequest, CustomChoiceRequest], cursor: Optional[int] = None,
-    *, sync: bool = False,
+    *, bound_owner: Optional[GameLoopSession], sync: bool = False,
 ) -> WeeklyChoice:
     try:
-        _restore_current_event_if_needed(game_loop, game_id, user_id)
+        _restore_current_event_if_needed(game_loop, game_id, user_id, bound_owner=bound_owner)
     except HTTPException as exc:
         # Anonymous sync probes historically return 422. SSE keeps the
         # original transport status and only owners may recover a receipt.
@@ -146,12 +165,12 @@ async def make_choice(
 
     Supports reconnection via Last-Event-ID header for mobile network resilience.
     """
-    session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
+    session = _require_session(game_id, user_id, story_request=request)
+    game_loop, source_branch = story_action_loop(session, request)
     daily_mode = is_daily_timeline(game_loop.player_state)
     last_event_id = _parse_last_event_id(request)
     weekly = None if daily_mode else _weekly_request(
-        game_loop, game_id, user_id, req, last_event_id
+        game_loop, game_id, user_id, req, last_event_id, bound_owner=session if source_branch else None,
     )
 
     if (game_loop.current_event is not None
@@ -173,6 +192,7 @@ async def make_choice(
             event_id=req.event_id,
             revision=req.revision,
             weekly_request=weekly,
+            source_branch=source_branch,
         ),
         media_type="text/event-stream",
         headers={
@@ -194,12 +214,14 @@ async def make_custom_choice(
 
     Supports reconnection via Last-Event-ID header for mobile network resilience.
     """
-    session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
+    session = _require_session(game_id, user_id, story_request=request)
+    game_loop, source_branch = story_action_loop(session, request)
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
     last_event_id = _parse_last_event_id(request)
-    weekly = _weekly_request(game_loop, game_id, user_id, req, last_event_id)
+    weekly = _weekly_request(
+        game_loop, game_id, user_id, req, last_event_id, bound_owner=session if source_branch else None,
+    )
 
     return StreamingResponse(
         stream_choice(
@@ -211,6 +233,7 @@ async def make_custom_choice(
             is_custom=True,
             custom_text=req.custom_text,
             weekly_request=weekly,
+            source_branch=source_branch,
         ),
         media_type="text/event-stream",
         headers={
@@ -225,13 +248,16 @@ async def make_custom_choice(
 async def make_choice_sync(
     game_id: int,
     req: MakeChoiceRequest,
+    request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Process a player choice (non-streaming fallback for mobile)."""
-    session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
+    session = _require_session(game_id, user_id, story_request=request)
+    game_loop, source_branch = story_action_loop(session, request)
     daily_mode = is_daily_timeline(game_loop.player_state)
-    weekly = None if daily_mode else _weekly_request(game_loop, game_id, user_id, req, sync=True)
+    weekly = None if daily_mode else _weekly_request(
+        game_loop, game_id, user_id, req, bound_owner=session if source_branch else None, sync=True,
+    )
 
     if (game_loop.current_event is not None
             and (not daily_mode or game_loop.current_event.event_id == req.event_id)
@@ -248,10 +274,13 @@ async def make_choice_sync(
             )
 
     try:
-        return await asyncio.to_thread(run)
+        async with story_delivery(session, game_loop, source_branch):
+            return await asyncio.to_thread(run)
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
     except (ValueError, EventGenerationConflict) as exc:
+        if source_branch is None:
+            await asyncio.to_thread(discard_rewound_session, session, game_loop)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -259,23 +288,29 @@ async def make_choice_sync(
 async def make_custom_choice_sync(
     game_id: int,
     req: CustomChoiceRequest,
+    request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Process a custom player choice (non-streaming fallback for mobile)."""
-    session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
+    session = _require_session(game_id, user_id, story_request=request)
+    game_loop, source_branch = story_action_loop(session, request)
 
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
-    weekly = _weekly_request(game_loop, game_id, user_id, req, sync=True)
+    weekly = _weekly_request(
+        game_loop, game_id, user_id, req, bound_owner=session if source_branch else None, sync=True,
+    )
 
     def run():
         with _get_game_state_lock(game_id):
             return settle_weekly_choice(game_loop, game_id, session, weekly)
 
     try:
-        return await asyncio.to_thread(run)
+        async with story_delivery(session, game_loop, source_branch):
+            return await asyncio.to_thread(run)
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
     except (ValueError, EventGenerationConflict) as exc:
+        if source_branch is None:
+            await asyncio.to_thread(discard_rewound_session, session, game_loop)
         raise HTTPException(status_code=409, detail=str(exc)) from exc

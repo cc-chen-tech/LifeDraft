@@ -20,6 +20,7 @@ import type {
   CharacterSettings,
   CurrentEventData,
 } from "@/lib/types";
+import { hasReadableOptions } from "@/lib/storySource";
 import { resolveRecoveredStoryText } from "@/lib/sessionRecovery";
 import api from "@/lib/api";
 
@@ -116,7 +117,7 @@ function recoverCurrentEvent(rawEvent: CurrentEventData | null, saveBranch?: str
   return {
     ...(saveBranch ? { save_branch: saveBranch } : {}),
     story: rawEvent.event_description || rawEvent.story_text || "",
-    options: rawEvent.options || [],
+    options: hasReadableOptions(rawEvent.options) ? rawEvent.options : [],
     ...(rawEvent.event_id ? { event_id: rawEvent.event_id } : {}),
     ...(typeof rawEvent.revision === "number" ? { revision: rawEvent.revision } : {}),
     ...(rawEvent.story_date ? { story_date: rawEvent.story_date } : {}),
@@ -192,18 +193,19 @@ export interface SessionState {
   // Actions
   setGameId: (gameId: number) => void;
   setGameSession: (gameId: number, sessionId: string) => void;
-  loadGameState: (gameId: number) => Promise<{
+  loadGameState: (gameId: number, canCommit?: () => boolean) => Promise<{
+    superseded?: boolean;
     event: GameEvent | null;
     storyText: string;
     characterSettings?: CharacterSettings;
     playerName?: string;
     constraintLevel?: "fast" | "expert" | "master";
   }>;
-  syncState: (options?: { gameId?: number; signal?: AbortSignal }) => Promise<{
+  syncState: (options?: { gameId?: number; signal?: AbortSignal; canCommit?: () => boolean }) => Promise<{
     event: GameEvent | null;
     hasNewOptions: boolean;
     eventStory?: string;
-  } | void>;
+  } | "superseded" | void>;
   syncPlayerState: () => Promise<unknown>;
   saveGame: () => Promise<void>;
   resetSession: () => void;
@@ -228,9 +230,10 @@ export const useSessionStore = create<SessionState>()(
     setGameId: (gameId) => set({ gameId }),
     setGameSession: (gameId, sessionId) => set({ gameId, sessionId }),
 
-    loadGameState: async (gameId) => {
+    loadGameState: async (gameId, canCommit) => {
       console.log(`[loadGameState] Loading game ${gameId}...`);
       const state: GameStateResponse = await api.games.load(gameId);
+      if (canCommit && !canCommit()) return { event: null, storyText: "", superseded: true };
       const { event, playerState, storyText } = prepareGameSnapshot(state);
 
       console.log(`[loadGameState] Backend event: hasEvent=${!!event}, storyLen=${event?.story.length || 0}`);
@@ -264,6 +267,7 @@ export const useSessionStore = create<SessionState>()(
       const gameId = options?.gameId ?? get().gameId;
       const isCurrentRequest = () =>
         !options?.signal?.aborted && get().gameId === gameId;
+      const canCommit = () => isCurrentRequest() && (options?.canCommit?.() ?? true);
       console.log(`[syncState] Syncing game ${gameId}`);
       if (!gameId) return;
 
@@ -271,8 +275,9 @@ export const useSessionStore = create<SessionState>()(
       try {
         state = await api.gameplay.getState(gameId, options?.signal);
         if (!isCurrentRequest()) return;
+        if (!canCommit()) return "superseded";
       } catch (err) {
-        if (!isCurrentRequest()) return;
+        if (!canCommit()) return;
         const error = err as { status?: number; message?: string };
         if (error.status === 404 || String(error.message || "").includes("404")) {
           // A run-owned initialization must never enter the legacy mutating
@@ -283,8 +288,9 @@ export const useSessionStore = create<SessionState>()(
           }
           console.warn("[syncState] Session expired (404), reloading game to restore session...");
           try {
-            const loaded = await get().loadGameState(gameId);
+            const loaded = await get().loadGameState(gameId, canCommit);
             if (!isCurrentRequest()) return;
+            if (loaded.superseded) return "superseded";
             console.log("[syncState] Game reloaded successfully");
             return {
               event: loaded.event,
@@ -292,6 +298,7 @@ export const useSessionStore = create<SessionState>()(
               eventStory: loaded.storyText,
             };
           } catch (reloadErr) {
+            if (!canCommit()) return;
             const reloadError = reloadErr as { status?: number; message?: string };
             console.error("[syncState] Failed to reload game:", reloadError);
             if (reloadError.status === 404 || String(reloadError.message || "").includes("not found")) {

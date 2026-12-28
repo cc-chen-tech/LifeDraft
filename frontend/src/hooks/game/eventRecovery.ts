@@ -1,6 +1,6 @@
+import { hasReadableOptions } from "@/lib/storySource";
 import { resolveApiBase } from "@/lib/apiBase";
 import type {
-  EventOption,
   GameProgress,
   PlayerState,
   RoundInfo,
@@ -123,7 +123,7 @@ export async function fetchGameplayStateSnapshot(
     const story = storyCandidates.find(
       (value): value is string => typeof value === "string" && value.trim().length > 0,
     ) ?? "";
-    const options = Array.isArray(event.options) ? event.options as EventOption[] : [];
+    const options = hasReadableOptions(event.options) ? event.options : [];
     const deliveryNotice = event.delivery_notice && typeof event.delivery_notice === "object"
       ? event.delivery_notice as StoryDeliveryNotice
       : undefined;
