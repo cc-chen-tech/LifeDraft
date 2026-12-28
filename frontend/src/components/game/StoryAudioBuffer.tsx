@@ -8,10 +8,28 @@ import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 export function createStoryAudioSession() {
   let buffers: HTMLAudioElement[] | undefined;
   let autoRead = true;
+  let revision = 0;
+  let savedRevision = 0;
+  let writes = Promise.resolve();
   return {
-    setAutoRead(enabled: boolean) { autoRead = enabled; },
-    prepare() {
-      if (!autoRead || buffers) return;
+    beginSettingsRead() {
+      // An older GET may arrive even after the PATCH has completed.
+      const atStart = savedRevision;
+      return (saved: boolean) => {
+        if (atStart === revision) autoRead = saved;
+        return autoRead;
+      };
+    },
+    saveAutoRead(enabled: boolean, save: () => Promise<unknown>) {
+      autoRead = enabled;
+      const version = ++revision;
+      // Keep fast toggles in order, including across keyed chapter mounts.
+      const request = writes.then(save).then(() => { savedRevision = version; });
+      writes = request.catch(() => {});
+      return request;
+    },
+    prepare(intent: "autoplay" | "manual" = "autoplay") {
+      if (buffers || (!autoRead && intent === "autoplay")) return;
       buffers = [new Audio(), new Audio()];
       for (const audio of buffers) {
         // Start inside the chapter tap. Reset the source-less request

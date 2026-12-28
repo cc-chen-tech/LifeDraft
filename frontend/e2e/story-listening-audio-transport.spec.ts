@@ -456,19 +456,27 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expectRealPlayback(page);
   });
 
-  test('selecting a history chapter respects disabled autoplay', async ({ page }) => {
-    const fixture = await installFixture(page, { history: true, autoRead: false });
+  test('manual history playback finishes every scene with next-chapter autoplay off', async ({ page }) => {
+    const fixture = await installFixture(page, { history: true, autoRead: false, separateScenes: 'distinct' });
     await requireMediaGesture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
-    await expect(page.locator('audio[data-active=true]')).toHaveAttribute('src', /day-2.wav$/);
+    await expect(page.locator('audio[data-active=true]')).toHaveAttribute('src', /scene-0.wav$/);
     await selectFirstHistoryChapter(page);
     const audio = page.locator('audio[data-active=true]');
-    await expect(audio).toHaveAttribute('src', /day-0.wav$/);
+    await expect(audio).toHaveAttribute('src', /scene-0.wav$/);
     await expect.poll(() => audio.evaluate(el => (el as HTMLAudioElement).readyState)).toBeGreaterThan(1);
     expect(await audio.evaluate(el => (el as HTMLAudioElement).paused)).toBe(true);
     expect(fixture.diagnostics.some(entry => entry.mediaState === 'playing')).toBe(false);
     await page.getByRole('button', { name: '播放朗读', exact: true }).click();
     await expectRealPlayback(page);
+    for (const scene of [1, 2]) {
+      await audio.evaluate(el => { (el as HTMLAudioElement).currentTime = 11; });
+      await expect(audio).toHaveAttribute('src', new RegExp(`scene-${scene}.wav$`));
+      await expectRealPlayback(page);
+    }
+    await audio.evaluate(el => { (el as HTMLAudioElement).currentTime = 11; });
+    await expect.poll(() => audio.evaluate(el => (el as HTMLAudioElement).ended)).toBe(true);
+    await expect(page.getByText('第 1 章 / 共 2 章')).toBeVisible();
   });
 
   test('follows word timestamps through a long pause, a fast passage and a backward seek', async ({ page }) => {

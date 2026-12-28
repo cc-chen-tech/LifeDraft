@@ -326,6 +326,31 @@ describe("StoryListeningExperience", () => {
     expect(audio.hasAttribute("src")).toBe(false);
   });
 
+  it("does not autoplay a new history chapter from a stale settings read after switching off", async () => {
+    const audioSession = createStoryAudioSession();
+    const write = deferred<Awaited<ReturnType<typeof api.voice_reading.updateSettings>>>();
+    voiceApi.updateSettings.mockReturnValueOnce(write.promise);
+    const { rerender } = renderExperience(jest.fn(), { audioSession });
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "下一章自动播放" }));
+    await waitFor(() => expect(voiceApi.updateSettings).toHaveBeenCalledWith({ auto_read_enabled: false }));
+    const stale = deferred<Awaited<ReturnType<typeof api.voice_reading.getSettings>>>();
+    const settings = await voiceApi.getSettings();
+    voiceApi.getSettings.mockReturnValueOnce(stale.promise);
+    rerender(<StoryListeningExperience audioSession={audioSession}
+      context={{ ...context, source_type: "history_round", stage: "history", day_index: 3 }}
+      storyText="历史故事。" options={[]} onSelectChoice={jest.fn()} />);
+    await act(async () => {
+      write.resolve({ ...settings, auto_read_enabled: false });
+      await write.promise;
+      stale.resolve(settings);
+    });
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(2));
+    expect(voiceApi.requestReading).toHaveBeenLastCalledWith(expect.objectContaining({ auto_play: false }), expect.any(AbortSignal));
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
   it("notifies the history reader once when an automatically-read chapter finishes", async () => {
     const onChapterComplete = jest.fn();
     renderExperience(jest.fn(), {
@@ -2178,6 +2203,17 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
     expect(play).toHaveBeenCalledTimes(2);
     expect(audio.currentTime).toBe(4.5);
+  });
+
+  it("keeps the resume target if canplay precedes a dropped seek while autoplay is blocked", async () => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    fireEvent.canPlay(audio);
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    fireEvent.seeked(audio);
+    expect(audio.currentTime).toBe(4.5);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("4500");
+    expect(play).toHaveBeenCalledTimes(1);
   });
 
   it("does not loop or replace saved progress if the second metadata seek also fails", async () => {

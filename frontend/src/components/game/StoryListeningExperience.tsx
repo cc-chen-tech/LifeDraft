@@ -242,6 +242,7 @@ function StoryListeningSession({
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [speed, setSpeed] = useState(1);
   const [autoRead, setAutoRead] = useState(true);
+  const [autoReadSaveFailed, setAutoReadSaveFailed] = useState(false);
   const [activeParagraph, setActiveParagraph] = useState(0);
   const [positionMs, setPositionMs] = useState(0);
   const [transcriptOpen, setTranscriptOpen] = useState(true);
@@ -461,6 +462,7 @@ function StoryListeningSession({
     setCast(null);
     setCastGame(null);
     const controller = new AbortController();
+    const restoreAutoRead = audioSession?.beginSettingsRead();
     void Promise.all([
       api.voice_reading.getSettings(controller.signal), storyVoiceTextToHash(storyText),
       api.voice_reading.getCast(context.game_id, controller.signal), storyVoiceTextToHash(paragraphs),
@@ -479,10 +481,10 @@ function StoryListeningSession({
         setSelectedVoice(availableVoiceIds.has(canonicalVoice) ? canonicalVoice : DEFAULT_VOICE_ID);
         setVoiceCatalog(catalog);
         setSpeed(settings.selected_speed || 1);
-        setAutoRead(settings.auto_read_enabled);
-        audioSession?.setAutoRead(settings.auto_read_enabled);
-        autoReadRef.current = settings.auto_read_enabled;
-        autoPlayRequestedRef.current = requestedParagraphRef.current !== null || settings.auto_read_enabled;
+        const enabled = restoreAutoRead?.(settings.auto_read_enabled) ?? settings.auto_read_enabled;
+        setAutoRead(enabled);
+        autoReadRef.current = enabled;
+        autoPlayRequestedRef.current = requestedParagraphRef.current !== null || enabled;
         setCast(savedCast);
         setCastGame(context.game_id);
         setCastError("");
@@ -1003,12 +1005,13 @@ function StoryListeningSession({
 
   // WebKit can expose the requested time during a seek, then settle at zero
   // when the first bytes finish loading. Correct that once without calling play().
-  const confirmMetadataSeek = (audio: HTMLAudioElement, source: string, userInitiated = false) => {
+  const confirmMetadataSeek = (audio: HTMLAudioElement, source: string, event: "seeked" | "canplay" | "manual") => {
     const seek = metadataSeekRef.current;
     if (!seek || seek.audio !== audio || !isCurrentAudio(audio, source) || audio.seeking || audio.error) return;
     if (audio.currentTime > 0) {
-      metadataSeekRef.current = null;
-    } else if ((!seek.retried || userInitiated) && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
+      // canplay may expose the optimistic target before the first seek settles.
+      if (event !== "canplay") metadataSeekRef.current = null;
+    } else if ((!seek.retried || event === "manual") && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
       seek.retried = true;
       audio.currentTime = seek.positionMs / 1000;
     }
@@ -1085,6 +1088,7 @@ function StoryListeningSession({
   }, [activeParagraph, persistProgress, queueAdvancePending, segments]);
 
   const chooseParagraph = (index: number) => {
+    if (!browserFallback) audioSession?.prepare("manual");
     const targetSegment = segments.find((segment) => segment.paragraph_index === index);
     const targetPositionMs = !targetSegment?.audio_url ? null
       : sceneQueueMode && targetSegment.audio_url !== providerChapterSource ? 0 : targetSegment.start_ms;
@@ -1264,6 +1268,9 @@ function StoryListeningSession({
       metadataSeekRef.current?.audio === audio ||
       pendingSavedProgressRef.current !== null || (pendingResumePositionRef.current ?? 0) > 0
     )) return;
+    if (!audio.paused && !audio.seeking && audio.currentTime > 0 && metadataSeekRef.current?.audio === audio) {
+      metadataSeekRef.current = null;
+    }
     const chapterMilliseconds = audio.currentTime * 1000;
     const { paragraphIndex, paragraphPositionMs: milliseconds } = locateChapterPosition(chapterMilliseconds);
     if (paragraphIndex !== activeParagraphRef.current) {
@@ -1346,6 +1353,7 @@ function StoryListeningSession({
       pauseNarration(audio);
       return;
     }
+    audioSession?.prepare("manual");
     autoPlayRequestedRef.current = true;
     if (finalSegmentEndedRef.current) {
       if (sceneQueueMode) {
@@ -1362,7 +1370,7 @@ function StoryListeningSession({
         clearRecoveryWatchdog();
         reloadPreservingPosition(audio);
       } else {
-        confirmMetadataSeek(audio, activeAudioSource, true);
+        confirmMetadataSeek(audio, activeAudioSource, "manual");
       }
       playAudio(audio, activeAudioSource, true);
     }
@@ -1540,12 +1548,17 @@ function StoryListeningSession({
   const handleAutoReadChange = () => {
     const value = !autoRead;
     setAutoRead(value);
-    audioSession?.setAutoRead(value);
+    setAutoReadSaveFailed(false);
     autoReadRef.current = value;
     // A preference for future chapters must not cancel a buffered resume
     // or override an explicit pause on the current one.
     if (!audioRef.current && !browserFallback) autoPlayRequestedRef.current = value;
-    void api.voice_reading.updateSettings({ auto_read_enabled: value });
+    const save = () => api.voice_reading.updateSettings({ auto_read_enabled: value });
+    const request = audioSession?.saveAutoRead(value, save) ?? save();
+    if (value) audioSession?.prepare();
+    void request.catch(() => {
+      if (autoReadRef.current === value) setAutoReadSaveFailed(true);
+    });
   };
 
   const handleChoice = (index: number) => {
@@ -1592,7 +1605,7 @@ function StoryListeningSession({
       return;
     }
     if (queueAdvancePending) return;
-    confirmMetadataSeek(audio, source);
+    confirmMetadataSeek(audio, source, "canplay");
     recordAudioDiagnostic("canplay");
     if (blockedPreloadRef.current === audio) {
       setErrorMessage("语音已就绪，点播放继续朗读");
@@ -1702,7 +1715,7 @@ function StoryListeningSession({
             activeRef={audioRef}
             on={{
               loadedmetadata: audio => handleLoadedMetadata(audio, activeAudioSource),
-              seeked: audio => confirmMetadataSeek(audio, activeAudioSource),
+              seeked: audio => confirmMetadataSeek(audio, activeAudioSource, "seeked"),
               canplay: audio => handleCanPlay(audio, activeAudioSource),
               playing: audio => handlePlaying(audio, activeAudioSource),
               progress: audio => maybePreloadNext(audio, activeAudioSource),
@@ -1805,6 +1818,7 @@ function StoryListeningSession({
                   </label>
                   <BinarySettingRow label="下一章自动播放" description="打开或刷新故事时自动朗读，回顾时连续播放"
                     checked={autoRead} onChange={handleAutoReadChange} />
+                  {autoReadSaveFailed && <p role="alert">自动播放设置未能保存，本页仍按你的选择朗读。</p>}
                 </SheetContent>
               </Sheet>
             </div>
