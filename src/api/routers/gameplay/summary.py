@@ -26,8 +26,9 @@ from src.api.schemas import (
     LifeSummaryProgress,
     LifeSummaryResult,
 )
+from src.api.services.ending_review import EndingReview
 from src.api.services.save_point_preview import resume_committed_session
-from src.api.session_store import session_store
+from src.api.session_store import GameLoopSession, session_store
 from src.game.endings import EndingEvaluator
 from src.services.life_history import life_history
 from src.services.life_summary import LifeSummaryJob, fingerprint
@@ -125,6 +126,10 @@ async def get_game_state(
     )
 
 
+def _language(session: GameLoopSession) -> str:
+    return "en" if getattr(session, "language", None) == "en" else "zh"
+
+
 def _progress(job: LifeSummaryJob) -> JSONResponse:
     return JSONResponse(
         job.progress(),
@@ -149,22 +154,27 @@ async def generate_summary(
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
     player = game_loop.player_state
+    language = _language(session)
     history = life_history(player, req.weeks)
     if not history:
         return {
             "start_week": 1,
             "end_week": (player.week + 1) if player else 1,
-            "summary_text": "你的人生故事刚刚开始，还没有足够的经历可以总结。",
+            "summary_text": (
+                "Your story has just begun. There are no completed chapters to summarize yet."
+                if language == "en" else "你的人生故事刚刚开始，还没有足够的经历可以总结。"
+            ),
         }
 
     asynchronous = prefer == "respond-async"
 
     def prepare() -> tuple[str, list[Evidence]]:
-        return fingerprint(history), split_history(history)
+        return fingerprint((language, history)), split_history(history)
 
     signature, parts = await asyncio.to_thread(prepare)
     if (
         session.game_loop is not game_loop
+        or _language(session) != language
         or getattr(session, "retired", False) is True
         or life_history(game_loop.player_state, req.weeks) != history
     ):
@@ -194,12 +204,16 @@ async def generate_summary(
             return (
                 session.life_summary is job
                 and session.game_loop is game_loop
+                and _language(session) == language
                 and getattr(session, "retired", False) is not True
                 and life_history(game_loop.player_state, req.weeks) == history
             )
 
         job.task = asyncio.create_task(
-            job.run(game_loop.ai_generator, history, parts, current, legacy=not asynchronous)
+            job.run(
+                game_loop.ai_generator, history, parts, current,
+                legacy=not asynchronous, language=language,
+            )
         )
     if asynchronous:
         return _progress(job)
@@ -213,6 +227,7 @@ async def generate_summary(
     if (
         session.life_summary is not job
         or session.game_loop is not game_loop
+        or _language(session) != language
         or getattr(session, "retired", False) is True
         or life_history(game_loop.player_state, req.weeks) != history
     ):
@@ -243,10 +258,12 @@ async def life_summary_progress(
     if job.result is None:
         return _progress(job)
     history = life_history(session.game_loop.player_state, job.weeks)
-    signature = await asyncio.to_thread(fingerprint, history)
+    language = _language(session)
+    signature = await asyncio.to_thread(fingerprint, (language, history))
     if (
         session.retired
         or session.life_summary is not job
+        or _language(session) != language
         or signature != job.signature
         or life_history(session.game_loop.player_state, job.weeks) != history
     ):
@@ -263,41 +280,50 @@ def _generate_fallback_summary(story_history: list[dict[str, Any]], player: Any)
     return build_grounded_fallback(story_history, min(weeks) + 1, max(weeks) + 1)
 
 
-@router.get("/{game_id}/ending")
+@router.get("/{game_id}/ending", responses={202: {"model": LifeSummaryProgress}})
 async def get_ending(
     game_id: int,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """Evaluate and return the game ending."""
-    session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
-
-    if not game_loop.is_game_over():
+    prefer: Annotated[Optional[str], Header()] = None,
+    job_id: Optional[str] = None,
+) -> JSONResponse:
+    """Only the initial request may start work or restore a game session."""
+    session = session_store.get(game_id, user_id) if job_id is not None else _require_session(game_id, user_id)
+    job = session.ending_review if session else None
+    if session is None or (job_id is not None and (job is None or job.job_id != job_id)):
+        raise HTTPException(status_code=404, detail="ending_not_found")
+    loop = session.game_loop
+    if not loop.is_game_over():
         raise HTTPException(status_code=400, detail="Game is not over yet")
 
-    evaluator = EndingEvaluator(ai_generator=game_loop.ai_generator)
-    ending_data = evaluator.evaluate_ending(game_loop.get_state(), session.language)
-
-    # Save ending to database
-    db = get_db()
-    try:
-        # Merge life_review and achievements into final_state for persistence
-        final_state = dict(ending_data["final_stats"])
-        final_state["life_review"] = ending_data.get("life_review")
-        final_state["achievements"] = ending_data.get("achievements")
-        db.save_ending(
-            game_id,
-            final_state,
-            ending_data["ending_type"],
-            ending_data["summary"],
-            ending_data.get("achievements"),
+    if isinstance(job, EndingReview) and job.result:
+        saved = await asyncio.to_thread(job.saved_result, session, loop, get_db(), job_id is not None)
+        if saved is not None:
+            return JSONResponse(saved, headers={"Cache-Control": "no-store"})
+        if job_id is not None or session.retired or session.game_loop is not loop:
+            raise HTTPException(status_code=409, detail="stale_ending")
+        job = None if session.ending_review is job else session.ending_review
+    if not isinstance(job, EndingReview) or (job_id is None and job.status == "failed"):
+        # An anonymous session has no database memo. Preserve its valid work
+        # until the new snapshot and each individual input have been verified.
+        previous = job if isinstance(job, EndingReview) else None
+        job = EndingReview(
+            game_id, user_id, None, previous.signature if previous else "", 1,
+            checkpoints=previous.checkpoints.copy() if previous else {},
         )
-
-        # Server session management: game ended, clear active game
-        if user_id:
-            db.clear_active_game(user_id)
-            logger.info(f"Cleared active game for user {user_id} (game ended)")
-    except Exception as e:
-        logger.error(f"Failed to save ending: {e}")
-
-    return ending_data
+        session.ending_review = job
+        job.task = asyncio.create_task(job.generate(
+            session, loop, get_db(), EndingEvaluator(ai_generator=loop.ai_generator),
+        ))
+    if job.task and not job.task.done() and job.status != "failed":
+        if prefer == "respond-async" or job_id is not None:
+            return _progress(job)
+        await asyncio.shield(job.task)
+    if session.game_loop is not loop or session.retired is True:
+        raise HTTPException(status_code=409, detail="stale_ending")
+    if job.result is None:
+        raise HTTPException(
+            status_code=job.error_status,
+            detail="stale_ending" if job.error_status == 409 else "incomplete_ending",
+        )
+    return JSONResponse(job.result, headers={"Cache-Control": "no-store"})

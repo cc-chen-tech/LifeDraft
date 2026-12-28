@@ -113,6 +113,27 @@ describe('EndingPage', () => {
   });
 
   describe('With ending data', () => {
+    it('restores the name in the ending and share card with only a persisted game id', async () => {
+      useGameStore.setState({ playerState: null });
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({
+        player_name: '  林舟  ',
+        ending_name: '平衡人生',
+        summary: '他收好了信。',
+        life_review: { total_decisions: 672, play_duration_minutes: 120 },
+      }));
+      render(<EndingPage />);
+      expect(await screen.findByText('林舟的人生旅程到此结束')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '查看人生回顾' }));
+      expect(await screen.findByText('林舟 的人生旅程')).toBeInTheDocument();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a name-only response in the failed state', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({ player_name: '林舟' }));
+      render(<EndingPage />);
+      expect(await screen.findByRole('button', { name: '重试' })).toBeInTheDocument();
+    });
+
     it('shows ending title', async () => {
       render(<EndingPage />);
       await waitFor(() => {
@@ -397,6 +418,19 @@ describe('EndingPage', () => {
   });
 
   describe('Request ownership', () => {
+    it('stops polling when the ending page is closed', async () => {
+      (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({
+        status: 'summarizing', job_id: 'old', total_parts: 5, completed_parts: 0,
+      }, 202));
+      const view = render(<EndingPage />);
+      await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1));
+      const signal = (global.fetch as jest.Mock).mock.calls[0][1].signal;
+      expect(signal.aborted).toBe(false);
+      expect(screen.getByTestId('narrative-loading-screen')).toBeInTheDocument();
+      view.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
     it('ignores A while B remains loading, then renders only B', async () => {
       const requestA = deferred<Response>();
       const requestB = deferred<Response>();
