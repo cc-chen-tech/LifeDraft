@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 import hashlib
 import json
+from pathlib import Path
 from typing import Optional, cast
 
 from sqlalchemy.orm import Session
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SceneImage
 from src.database.state_repository import StateRepository
 from src.services.image import ImageServiceError
+from src.services.image_storage import ImageStorageService
 
 
 def lock_image_game(db: Session, game_id: int) -> bool:
@@ -62,16 +64,32 @@ class StoredImage:
             return None
         return current
 
-    def can_remove_file(self, db: Session) -> bool:
+    def can_remove_file(self, db: Session, storage: ImageStorageService) -> bool:
         """Keep a file if any other row or active image may still use it."""
-        references = db.query(Image).filter_by(storage_path=self.storage_path).populate_existing()
-        if any(row.is_active or self.capture(row) != self for row in references):
+        key = storage.deletion_key(self.storage_path, self.storage_type)
+        if not key:
             return False
+        # Narrow results by the filename without interpreting SQL wildcards.
+        # The path prefix may refer to another installation of this store.
+        filename = Path(key).name
+        references = db.query(Image).filter(
+            Image.storage_path.endswith(filename, autoescape=True)
+        ).populate_existing()
+        for row in references:
+            if not row.is_active and self.capture(row) == self:
+                continue
+            if storage.references_key(str(row.storage_path), key, self.storage_type):
+                return False
         if db.query(PortraitCandidateSlot).filter_by(image_id=self.image_id).first():
             return False
         if db.query(PortraitSelection).filter_by(image_id=self.image_id).first():
             return False
-        return db.query(SceneImage.scene_id).filter_by(storage_path=self.storage_path).first() is None
+        scenes = db.query(SceneImage.storage_path).filter(
+            SceneImage.storage_path.endswith(filename, autoescape=True)
+        )
+        return not any(
+            storage.references_key(str(path), key, self.storage_type) for (path,) in scenes
+        )
 
 
 @dataclass(frozen=True)

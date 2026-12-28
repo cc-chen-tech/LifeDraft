@@ -143,7 +143,7 @@ class CharacterImageService:
         for img in images:
             try:
                 asset = img if isinstance(img, StoredImage) else StoredImage.capture(img)
-                if not asset.can_remove_file(self.db):
+                if not asset.can_remove_file(self.db, self.storage_service):
                     continue
                 self.storage_service.delete_image(asset.storage_path, asset.storage_type)
                 logger.info("Deleted deactivated image file id=%s", asset.image_id)
