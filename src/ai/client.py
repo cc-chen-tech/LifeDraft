@@ -766,6 +766,7 @@ class AIClient:
         request_timeout: Optional[float] = None,
         thinking: Optional[bool] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        request_deadline: Optional[float] = None,
     ) -> str:
         """
         Call AI with retry and error feedback injection.
@@ -821,6 +822,7 @@ class AIClient:
                     stream_callback=cb,
                     model=model,
                     request_timeout=request_timeout,
+                    request_deadline=request_deadline,
                     thinking=thinking,
                     generation_tracker=generation_tracker,
                     language=language,

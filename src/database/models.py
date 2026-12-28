@@ -137,6 +137,7 @@ class Game(Base):
     states = relationship(
         "GameState", back_populates="game", cascade="all, delete-orphan"
     )
+    life_summaries = relationship("LifeSummaryMemo", cascade="all, delete-orphan")
     regeneration_receipts = relationship(
         "RegenerationReceipt", cascade="all, delete-orphan"
     )
@@ -165,6 +166,17 @@ class Game(Base):
     __table_args__ = (
         Index("ix_games_user_ending_updated", "user_id", "ending_type", "updated_at"),
     )
+
+
+class LifeSummaryMemo(Base):
+    """Validated summaries only. The source text already lives in the save."""
+
+    __tablename__ = "life_summary_memos"
+
+    game_id: Mapped[int] = mapped_column(ForeignKey("games.game_id", ondelete="CASCADE"), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    summary: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
 
 
 class RegenerationReceipt(Base):

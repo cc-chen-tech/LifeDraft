@@ -5,11 +5,13 @@ import pytest
 from src.services.life_summary_grounding import (
     build_grounded_fallback,
     build_life_summary_prompt,
+    evidence_prompt,
     validate_or_fallback_life_summary,
 )
 
-pytestmark = [pytest.mark.unit]
+from src.services.life_summary_parts import split_history
 
+pytestmark = [pytest.mark.unit]
 
 
 STORY_HISTORY = [
@@ -62,9 +64,11 @@ def test_prompt_bounds_long_history_while_retaining_every_chapter() -> None:
         for week in range(100)
     ]
 
-    prompt = build_life_summary_prompt(long_history, start_week=1, end_week=100)
-
-    assert len(prompt) <= 25_000
+    prompts = [evidence_prompt(part, final=False) for part in split_history(long_history)]
+    assert len(prompts) > 1
+    assert all(len(p) <= 25_000 for p in prompts)
+    prompt = "".join(prompts)
+    assert prompt.count("细节") == 100_000
     assert "第1周" in prompt
     assert "第100周选择" in prompt
     for week in range(1, 101):
@@ -108,9 +112,7 @@ def test_provider_history_dump_falls_back_to_a_compact_summary() -> None:
         }
         for week in range(9)
     ]
-    provider_dump = "\n".join(
-        f"{entry['story_text']}\n{entry['choice_text']}" for entry in history
-    )
+    provider_dump = "\n".join(f"{entry['story_text']}\n{entry['choice_text']}" for entry in history)
 
     result = validate_or_fallback_life_summary(
         provider_dump,
@@ -186,10 +188,7 @@ def test_qualitative_economic_summary_is_preserved() -> None:
     ]
     summary = "第1周，项目收入有所改善，但家庭仍面临经济压力，消费更加谨慎。"
 
-    assert (
-        validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1)
-        == summary
-    )
+    assert validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1) == summary
 
 
 @pytest.mark.parametrize(
@@ -212,10 +211,7 @@ def test_non_metric_wealth_value_summary_is_preserved(value_statement: str) -> N
     ]
     summary = f"第1周，{value_statement}。"
 
-    assert (
-        validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1)
-        == summary
-    )
+    assert validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1) == summary
 
 
 @pytest.mark.parametrize("lookalike", ("他们讨论二元关系", "他们走过三元桥"))
@@ -230,10 +226,7 @@ def test_currency_lookalike_summary_is_preserved(lookalike: str) -> None:
     ]
     summary = f"第1周，{lookalike}。"
 
-    assert (
-        validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1)
-        == summary
-    )
+    assert validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1) == summary
 
 
 def test_deterministic_fallback_uses_source_excerpts_without_metrics_or_legal_endorsement() -> None:
@@ -251,21 +244,20 @@ def test_long_chapters_keep_the_turning_point_and_the_choice() -> None:
     history = [
         {
             "week": i,
-            "story_text": "清晨，他打开了窗户。" * 100 + "他终于收到录取通知。" + "夜幕降临。" * 100,
+            "story_text": "清晨，他打开了窗户。" * 100
+            + "他终于收到录取通知。"
+            + "夜幕降临。" * 100,
             "choice_text": "带上录取通知前往学校",
         }
         for i in range(60)
     ]
-    prompt = build_life_summary_prompt(history, 1, 60)
+    prompt = "".join(p.text for p in split_history(history))
     assert prompt.count("他终于收到录取通知。") == 60
     assert prompt.count("带上录取通知前往学校") == 60
 
 
 def test_partial_fallback_is_identified_as_excerpts() -> None:
-    history = [
-        {"week": i, "story_text": f"他去第{i + 1}家学校报名。"}
-        for i in range(20)
-    ]
+    history = [{"week": i, "story_text": f"他去第{i + 1}家学校报名。"} for i in range(20)]
     result = build_grounded_fallback(history, 1, 20)
     assert "历史摘录" in result
     assert "经济处境" not in result
@@ -281,7 +273,7 @@ def test_short_event_leaves_room_for_the_complete_choice_in_a_long_history() -> 
         }
         for i in range(672)
     ]
-    prompt = build_life_summary_prompt(history, 1, 96)
+    prompt = "".join(p.text for p in split_history(history))
     assert prompt.count("告别同伴，去外地和张萍会合") == 672
 
 
@@ -290,3 +282,178 @@ def test_fallback_keeps_choice_only_history_without_inventing_an_event() -> None
     result = build_grounded_fallback(history, 1, 1)
     assert "搬去学校附近" in result
     assert "经济处境" not in result
+
+
+@pytest.mark.parametrize(
+    "claim", ("历时三年", "历时数月", "历时十周", "整理了1份资料", "第8周才启程")
+)
+def test_range_labels_do_not_authorize_invented_durations_or_numbers(claim):
+    history = [{"week": 0, "story_text": "她核实了档案。"}]
+    assert claim not in validate_or_fallback_life_summary(claim, history, 1, 1)
+
+
+def test_fallback_does_not_publish_unsafe_original_clauses():
+    history = [
+        {
+            "week": 0,
+            "story_text": "当前精力80，学识75。她选择了完全合法的合规路径。她回家陪伴父亲。",
+            "choice_text": "情绪+10",
+        }
+    ]
+    result = build_grounded_fallback(history, 1, 1)
+    assert "陪伴父亲" in result
+    assert all(word not in result for word in ("精力", "学识", "情绪", "完全合法", "合规路径"))
+
+
+def test_life_summary_allows_narrative_mentions_of_emotion():
+    history = [{"week": 0, "story_text": "看到朋友，她的情绪平复了许多。"}]
+    text = "在朋友的陪伴下，她的情绪平复了许多。"
+    assert validate_or_fallback_life_summary(text, history, 1, 1) == text
+
+
+def test_absolute_week_is_not_a_duration_and_dates_are_not_quantities():
+    history = [{"week": 8, "day_index": 56, "story_date": "2026-11-03", "story_text": "恢复上课。"}]
+    for value in ("第九周，恢复上课。", "2026年11月3日，恢复上课。", "第57天，恢复上课。"):
+        assert validate_or_fallback_life_summary(value, history, 9, 9) == value
+    for value in (
+        "共用了九周才恢复上课。",
+        "第九十周才恢复上课。",
+        "整理了57份资料。",
+        "借来2026本书。",
+    ):
+        assert validate_or_fallback_life_summary(value, history, 9, 9) != value
+
+
+@pytest.mark.parametrize(
+    "value",
+    (
+        "资料不足，无法生成总结。",
+        "请提供完整的故事内容。",
+        "...",
+        "历时一百天。",
+        "这4周平静地度过了。",
+    ),
+)
+def test_refusals_and_other_invalid_completions_are_not_valid_summaries(value):
+    history = [{"week": 0, "story_text": "她恢复上课。"}]
+    assert validate_or_fallback_life_summary(value, history, 1, 1) != value
+
+
+def test_migration_preserves_non_mirrored_chapters_and_missing_continuations():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    legacy = {
+        "week": 2,
+        "round_history": [{"week": 1, "round": 0, "event_description": "重逢。"}],
+        "story_history": [
+            {"week": 0, "round": 2, "story": "旧城告别。", "choice": "寄信"},
+            {"week": 1, "round": 0, "story": "重逢。", "continuation": "去公园散步。"},
+        ],
+        "decision_history": [{"week": 1, "round": 0, "event": "重逢...", "choice": "拥抱"}],
+    }
+    state = migrate_legacy_state(legacy)
+    state["day_history"].append({"day_index": 8, "event_description": "共同回家。"})
+    entries = life_history(state)
+    assert [e["story_text"] for e in entries] == [
+        "旧城告别。",
+        "重逢。\n去公园散步。",
+        "共同回家。",
+    ]
+    assert [e["choice_text"] for e in entries] == ["寄信", "拥抱", ""]
+    assert life_history(state, 1) == entries[1:]
+
+
+def test_first_new_daily_choice_keeps_old_unmirrored_story_only_save():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    state = migrate_legacy_state(
+        {
+            "week": 2,
+            "story_history": [{"week": 0, "round": 0, "story": "她结识了李红。"}],
+        }
+    )
+    state["day_history"].append({"day_index": 14, "event_description": "李红离开了。"})
+    assert [e["story_text"] for e in life_history(state)] == ["她结识了李红。", "李红离开了。"]
+
+
+@pytest.mark.parametrize("quantity", (1, 2026, 9, 18))
+def test_parent_does_not_turn_calendar_labels_or_transitions_into_facts(quantity):
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    child = Evidence(
+        1, 1, "第1周：第1周，2026年9月1日，她收到了来信。；转场：18点，夜幕降临。", ("child",)
+    )
+    assert validated_summary(f"她收到了{quantity}封信。", child) is None
+
+
+def test_common_chinese_day_expressions_do_not_inflate_the_range():
+    history = [
+        {
+            "week": 0,
+            "day_index": 0,
+            "story_date": "2026-09-01",
+            "story_text": "她在车站与李明告别。",
+        }
+    ]
+    for time in ("这一天", "第一天", "九月一日", "2026年", "9月1日"):
+        text = f"{time}，她在车站与李明告别。"
+        assert validate_or_fallback_life_summary(text, history, 1, 1) == text
+    for text in ("**抱歉，我无法总结。**", "历时一百天。", "第八天，李明离开。"):
+        assert validate_or_fallback_life_summary(text, history, 1, 1) != text
+
+
+def test_migrated_continuation_only_record_recovers_the_original_unless_edited():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    state = migrate_legacy_state(
+        {
+            "round_history": [
+                {"week": 0, "round": 1, "story_continuation": "后来她走了。", "choice": "离开"}
+            ],
+            "story_history": [{"week": 0, "round": 1, "story": "她到达了车站。"}],
+        }
+    )
+    (entry,) = life_history(state)
+    assert entry["story_text"] == "她到达了车站。\n后来她走了。"
+    state["day_history"][0]["event_description"] = "她改乘了渡轮。"
+    assert life_history(state)[0]["story_text"] == "她改乘了渡轮。"
+
+
+def test_calendar_date_components_from_different_years_cannot_be_recombined():
+    history = [
+        {"week": 0, "day_index": 0, "story_date": "2026-12-31", "story_text": "抵达车站。"},
+        {"week": 0, "day_index": 1, "story_date": "2027-01-01", "story_text": "离开车站。"},
+    ]
+    text = "2027年12月31日，她离开了车站。"
+    assert validate_or_fallback_life_summary(text, history, 1, 1) != text
+
+
+def test_overflow_does_not_leave_the_model_a_single_punctuation_mark():
+    from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, pack
+
+    original = "书" * EVIDENCE_MAX_CHARS + "。"
+    parts = pack([Evidence(1, 1, original)])
+    assert "".join(p.text for p in parts) == original
+    assert all("书" in p.text and len(p.text) <= EVIDENCE_MAX_CHARS for p in parts)
+
+
+def test_short_daily_window_cannot_be_extended_to_a_full_week_even_after_reduction():
+    from dataclasses import replace
+    from src.services.life_summary_grounding import validated_summary
+
+    history = [
+        {"week": 0, "day_index": 0, "story_date": "2026-12-31", "story_text": "抵达车站。"},
+        {"week": 0, "day_index": 1, "story_date": "2027-01-01", "story_text": "离开车站。"},
+    ]
+    (window,) = split_history(history)
+    parent = replace(
+        window, text="第1周：2026年12月31日抵达，2027年1月1日离开。", sources=("first",)
+    )
+    for item in (window, parent):
+        for claim in ("她整整等了七天。", "她等了一周。", "2027年十二月三十一日，她离开车站。"):
+            assert validated_summary(claim, item) is None
+        assert validated_summary("2027年一月一日，她离开车站。", item)

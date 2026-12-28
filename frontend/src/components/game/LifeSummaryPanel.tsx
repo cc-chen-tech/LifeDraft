@@ -5,6 +5,7 @@ import remarkGfm from "remark-gfm";
 import { FileText, Loader2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FeedbackNotice, Surface } from "@/components/story101";
+import type { LifeSummaryProgress } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 export interface LifeSummaryData {
@@ -17,6 +18,8 @@ interface LifeSummaryPanelProps {
   summary: LifeSummaryData | null;
   isLoading: boolean;
   error: string | null;
+  progress?: LifeSummaryProgress | null;
+  onRetry?: () => void;
   onClose: () => void;
   className?: string;
 }
@@ -29,6 +32,8 @@ export function LifeSummaryPanel({
   summary,
   isLoading,
   error,
+  progress,
+  onRetry,
   onClose,
   className,
 }: LifeSummaryPanelProps) {
@@ -67,11 +72,19 @@ export function LifeSummaryPanel({
           <FeedbackNotice tone="info">
             <span className="flex items-center gap-2">
               <Loader2 className="h-4 w-4 animate-spin" />
-              正在生成总结...
+              {progress?.status === "combining"
+                ? "正在汇总各段经历…"
+                : progress && progress.total_parts > 1
+                  ? `已整理 ${progress.completed_parts} / ${progress.total_parts} 段`
+                  : "正在生成总结..."}
             </span>
           </FeedbackNotice>
         ) : error ? (
-          <FeedbackNotice tone="danger">{error}</FeedbackNotice>
+          <div className="space-y-2">
+            <FeedbackNotice tone="danger">{error}</FeedbackNotice>
+            {progress && <p className="text-xs">重试时会复用已完成且内容未变的段落。</p>}
+            {onRetry && <Button type="button" variant="quiet" onClick={onRetry}>重试总结</Button>}
+          </div>
         ) : summary ? (
           <div className="space-y-2">
             <p className="text-xs text-[var(--text-secondary)]">

@@ -2134,7 +2134,13 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Clear Session For Debug Api Games  Game Id  Session Debug Delete"
+                }
               }
             }
           },
@@ -2205,7 +2211,7 @@
           "Gameplay"
         ],
         "summary": "Generate Summary",
-        "description": "Generate life summary based on complete story history.",
+        "description": "Start only on explicit request. Older clients can still await one response.",
         "operationId": "generate_summary_api_games__game_id__summary_post",
         "security": [
           {
@@ -2220,6 +2226,22 @@
             "schema": {
               "type": "integer",
               "title": "Game Id"
+            }
+          },
+          {
+            "name": "prefer",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Prefer"
             }
           }
         ],
@@ -2238,9 +2260,96 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/LifeSummaryResult"
+                }
               }
             }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LifeSummaryProgress"
+                }
+              }
+            },
+            "description": "Accepted"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/games/{game_id}/summary/{job_id}": {
+      "get": {
+        "tags": [
+          "Gameplay"
+        ],
+        "summary": "Life Summary Progress",
+        "description": "Polling never restores a session or starts another generation.",
+        "operationId": "life_summary_progress_api_games__game_id__summary__job_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/LifeSummaryResult"
+                    },
+                    {
+                      "$ref": "#/components/schemas/LifeSummaryProgress"
+                    }
+                  ],
+                  "title": "Response Life Summary Progress Api Games  Game Id  Summary  Job Id  Get"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LifeSummaryProgress"
+                }
+              }
+            },
+            "description": "Accepted"
           },
           "422": {
             "description": "Validation Error",
@@ -6964,6 +7073,73 @@
         ],
         "title": "LandmarkCollectionItem",
         "description": "标志物收集项"
+      },
+      "LifeSummaryProgress": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "summarizing",
+              "combining",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "completed_parts": {
+            "type": "integer",
+            "title": "Completed Parts"
+          },
+          "total_parts": {
+            "type": "integer",
+            "title": "Total Parts"
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "status",
+          "completed_parts",
+          "total_parts"
+        ],
+        "title": "LifeSummaryProgress"
+      },
+      "LifeSummaryResult": {
+        "properties": {
+          "start_week": {
+            "type": "integer",
+            "title": "Start Week"
+          },
+          "end_week": {
+            "type": "integer",
+            "title": "End Week"
+          },
+          "summary_text": {
+            "type": "string",
+            "title": "Summary Text"
+          },
+          "story_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Story Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "start_week",
+          "end_week",
+          "summary_text"
+        ],
+        "title": "LifeSummaryResult"
       },
       "LoginRequest": {
         "properties": {

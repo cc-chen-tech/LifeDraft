@@ -1291,6 +1291,42 @@ describe('ChatBar', () => {
       await waitFor(() => expect(trigger).toHaveFocus());
     });
 
+    it('shows progress and only retries an incomplete life summary on explicit action', async () => {
+      const job = { job_id: 'life', completed_parts: 4, total_parts: 9 };
+      (global.fetch as jest.Mock)
+        .mockResolvedValueOnce(jsonResponse({ ...job, status: 'summarizing' }, 202))
+        .mockResolvedValueOnce(jsonResponse({ ...job, status: 'failed' }))
+        .mockResolvedValueOnce(jsonResponse({ ...job, status: 'combining' }, 202))
+        .mockResolvedValueOnce(jsonResponse({ summary_text: '全程回顾', start_week: 1, end_week: 96 }));
+      render(<ChatBar gameId={1} showLauncher={false} command={{ id: 1, action: 'summary' }} />);
+      expect(await screen.findByText(/已整理 4 \/ 9 段/)).toBeVisible();
+      const retry = await screen.findByRole('button', { name: '重试总结' }, { timeout: 4000 });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(global.fetch).toHaveBeenNthCalledWith(1, '/api/games/1/summary', expect.objectContaining({
+        headers: expect.objectContaining({ Prefer: 'respond-async' }),
+      }));
+      expect(global.fetch).toHaveBeenNthCalledWith(2, '/api/games/1/summary/life', expect.objectContaining({ method: 'GET' }));
+      await userEvent.click(retry);
+      expect(await screen.findByText(/正在汇总/)).toBeVisible();
+      expect(await screen.findByText('全程回顾', {}, { timeout: 4000 })).toBeVisible();
+      expect(global.fetch).toHaveBeenCalledTimes(4);
+    }, 10000);
+
+    it('discards a delayed life summary after switching saves', async () => {
+      let finish!: (response: Response) => void;
+      (global.fetch as jest.Mock)
+        .mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce(jsonResponse({ summary_text: '新存档', start_week: 1, end_week: 2 }));
+      const tree = (id: number) => <ChatBar gameId={id} showLauncher={false} command={{ id, action: 'summary' }} />;
+      const { rerender } = render(tree(1));
+      expect(await screen.findByText('正在生成总结...')).toBeVisible();
+      rerender(tree(2));
+      expect(await screen.findByText('新存档')).toBeVisible();
+      await act(async () => finish(jsonResponse({ summary_text: '旧存档', start_week: 1, end_week: 3 })));
+      expect(screen.queryByText('旧存档')).not.toBeInTheDocument();
+      expect(screen.getByText('新存档')).toBeVisible();
+    });
+
     it('reopens the same in-flight summary surface without duplicating its request', async () => {
       const pendingSummary = new Promise<Response>(() => undefined);
       (global.fetch as jest.Mock).mockReturnValue(pendingSummary);

@@ -16,7 +16,7 @@ import { LengthIndicator } from "@/components/ui/length-indicator";
 import { FeedbackNotice, FormField, Surface } from "@/components/story101";
 import { INPUT_LIMITS } from "@/types/input-limits.generated";
 import { isWithinInputLimit } from "@/lib/inputLimits";
-import { api } from "@/lib/api";
+import { api, type LifeSummaryProgress } from "@/lib/api";
 import { streamRewrite } from "@/lib/sse";
 import { useGameStore } from "@/stores/useGameStore";
 import type { CurrentEventData, EventOption, StoryDeliveryNotice } from "@/lib/types";
@@ -144,6 +144,9 @@ export function ChatBar({
   const [lifeSummary, setLifeSummary] = useState<LifeSummaryData | null>(null);
   const [lifeSummaryError, setLifeSummaryError] = useState<string | null>(null);
   const [isSending, setIsSending] = useState(false);
+  const [summaryProgress, setSummaryProgress] = useState<LifeSummaryProgress | null>(null);
+  const summaryRequest = useRef<AbortController | null>(null);
+  const sessionId = useGameStore(state => state.sessionId);
   const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
   const [isRewriting, setIsRewriting] = useState(false);
   const [rewriteProgressMessage, setRewriteProgressMessage] = useState("");
@@ -283,19 +286,42 @@ export function ChatBar({
     closeAssistantSurfaces();
   }, [closeAssistantSurfaces, isStoryBusy, isViewingHistory]);
 
-  // 生成总结并显示在专用总结面板中
+  // Closing the panel keeps the current request available. Leaving its save or
+  // chapter detaches the poller and invalidates even a late, non-abortable reply.
+  useEffect(() => {
+    setIsSummaryOpen(false);
+    setLifeSummary(null);
+    setLifeSummaryError(null);
+    setIsGeneratingSummary(false);
+    setSummaryProgress(null);
+    return () => {
+      summaryRequest.current?.abort();
+      summaryRequest.current = null;
+    };
+  }, [gameId, sessionId, storyText]);
+
   const handleGenerateSummary = useCallback(async () => {
     if (!gameId || isStoryBusy) return;
 
     reportUnifiedSurfaceOpen(true);
     setIsSummaryOpen(true);
-    if (isGeneratingSummary) return;
+    if (summaryRequest.current) return;
+    const request = new AbortController();
+    summaryRequest.current = request;
+    setSummaryProgress(null);
+    setLifeSummary(null);
 
     setLifeSummaryError(null);
     setIsGeneratingSummary(true);
     
     try {
-      const result = await api.gameplay.generateSummary(gameId, { weeks: null });
+      const result = await api.gameplay.generateSummary(gameId, { weeks: null }, {
+        signal: request.signal,
+        onProgress: (progress) => {
+          if (!request.signal.aborted) setSummaryProgress(progress);
+        },
+      });
+      if (request.signal.aborted) return;
       const summaryData = result as { summary_text?: string; summary?: string; start_week?: number; end_week?: number };
       const summaryText = summaryData.summary_text || summaryData.summary || "暂无总结内容";
       const { startWeek, endWeek } = normalizeSummaryWeeks(
@@ -305,12 +331,16 @@ export function ChatBar({
 
       setLifeSummary({ text: summaryText, startWeek, endWeek });
     } catch (err) {
+      if (request.signal.aborted) return;
       console.error("Generate summary failed:", err);
       setLifeSummaryError("生成总结时出了点问题，请稍后再试。");
     } finally {
-      setIsGeneratingSummary(false);
+      if (summaryRequest.current === request) {
+        summaryRequest.current = null;
+        setIsGeneratingSummary(false);
+      }
     }
-  }, [gameId, isGeneratingSummary, isStoryBusy, reportUnifiedSurfaceOpen]);
+  }, [gameId, isStoryBusy, reportUnifiedSurfaceOpen]);
 
   useEffect(() => {
     if (!command || handledCommandIdRef.current === command.id) return;
@@ -723,6 +753,8 @@ export function ChatBar({
       summary={lifeSummary}
       isLoading={isGeneratingSummary}
       error={lifeSummaryError}
+      progress={summaryProgress}
+      onRetry={() => void handleGenerateSummary()}
       onClose={() => {
         setIsSummaryOpen(false);
         if (!showLauncher) restoreSurfaceFocus();

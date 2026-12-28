@@ -127,9 +127,11 @@ async def lifespan(app: FastAPI):
         # B-01/B-02: 关闭全局线程池，防止资源泄漏
         from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
         from src.services.image_service import shutdown_image_thread_pool
+        from src.services.life_summary import shutdown_summary_workers
 
         shutdown_sse_thread_pool(wait=False, prevent_new_background_jobs=True)
         shutdown_image_thread_pool(wait=False)
+        shutdown_summary_workers(wait=False)
         logger.info("Global thread pools shut down")
 
 
@@ -194,6 +196,7 @@ app.add_middleware(
         "X-Request-ID",
         "X-Operation-ID",
         "If-Match",
+        "Prefer",
     ],  # H-01: 收紧 headers
     expose_headers=["ETag"],
 )
