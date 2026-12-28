@@ -71,8 +71,10 @@ export function createStoryAudioSession(gameId: number) {
     playing(audio: HTMLAudioElement) {
       lastPlaying = audio;
     },
-    retain(audio: HTMLAudioElement) {
-      if (!needsGesture) buffers = [audio];
+    retainLastPlayer() {
+      // A reader who skipped a silent chapter has not granted playback to
+      // its mounted element. Never prefer that element over a prepared one.
+      if (!needsGesture && lastPlaying) buffers = [lastPlaying];
     },
     recoverDeniedPlay(audio: HTMLAudioElement) {
       needsGesture = true;

@@ -176,9 +176,7 @@ function StoryListeningSession({
 }: StoryListeningExperienceProps & { audioSession: StoryAudioSession }) {
   const paragraphs = useMemo(() => splitStoryVoiceParagraphs(storyText), [storyText]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  useLayoutEffect(() => () => {
-    if (audioRef.current) audioSession.retain(audioRef.current);
-  }, [audioSession]);
+  useLayoutEffect(() => () => audioSession.retainLastPlayer(), [audioSession]);
   const generationRef = useRef(0);
   const autoPlayRequestedRef = useRef(true);
   const failedPreloadRef = useRef<HTMLAudioElement | null>(null);
@@ -1118,8 +1116,11 @@ function StoryListeningSession({
 
   const chooseParagraph = (index: number) => {
     const targetSegment = segments.find((segment) => segment.paragraph_index === index);
-    if (!browserFallback && (!autoPlayRequestedRef.current || !audioRef.current)) {
-      audioSession.prepareManualPlay(targetSegment?.audio_url === activeAudioSource ? audioRef.current : null, sceneQueueMode);
+    // A tap on the active source plays it synchronously below. A tap on a
+    // queued paragraph may arrive before the first play request settles.
+    const currentPlayer = targetSegment?.audio_url === activeAudioSource ? audioRef.current : null;
+    if (!browserFallback && (!autoPlayRequestedRef.current || (!currentPlayer && !playingAudioRef.current))) {
+      audioSession.prepareManualPlay(currentPlayer, sceneQueueMode);
     }
     const targetPositionMs = !targetSegment?.audio_url ? null
       : sceneQueueMode && targetSegment.audio_url !== providerChapterSource ? 0 : targetSegment.start_ms;

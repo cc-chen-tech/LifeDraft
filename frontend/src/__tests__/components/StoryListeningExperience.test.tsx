@@ -1133,6 +1133,28 @@ describe("StoryListeningExperience", () => {
     expect(play).toHaveBeenCalled();
   });
 
+  it("keeps a tap on a queued paragraph while the first autoplay request is still pending", async () => {
+    const firstPlay = deferred<void>();
+    const next = deferred<Awaited<ReturnType<typeof voiceApi.getJob>>>();
+    const first = { ...segments[0], audio_url: "/first.mp3" };
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "processing",
+      segments: [first, { ...segments[1], status: "queued", audio_url: null }] } as never);
+    voiceApi.getJob.mockReturnValueOnce(next.promise);
+    play.mockReturnValueOnce(firstPlay.promise);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    play.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "第二段故事。" }));
+    const allowed = new Set(play.mock.instances);
+    play.mockClear();
+    await act(async () => firstPlay.reject(new DOMException("Tap required", "NotAllowedError")));
+    await act(async () => next.resolve({ job_id: 19, status: "ready",
+      segments: [first, { ...segments[1], audio_url: "/second.mp3" }] } as never));
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    expect(play.mock.instances[0]).toHaveAttribute("src", "/second.mp3");
+    expect(allowed.has(play.mock.instances[0])).toBe(true);
+  });
+
   it("cancels an old queue advance when a reader taps the first paragraph again", async () => {
     const next = deferred<Awaited<ReturnType<typeof api.voice_reading.getJob>>>();
     const first = { ...segments[0], audio_url: "/first.mp3" };
@@ -2515,6 +2537,33 @@ describe("StoryListeningExperience", () => {
     await screen.findByText("已就绪");
     expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未能保存");
     expect(play).not.toHaveBeenCalled();
+  });
+
+  it("does not carry an unplayed player into autoplay after two silent chapters", async () => {
+    const settings = await voiceApi.getSettings();
+    voiceApi.getSettings.mockResolvedValue({ ...settings, auto_read_enabled: false });
+    const chapter = (day_index: number) => (
+      <StoryListeningExperience context={{ ...context, day_index }} storyText={context.text}
+        options={[{ text: "进屋" }]} onSelectChoice={jest.fn()} />
+    );
+    const view = render(chapter(7));
+    await screen.findByText("已就绪");
+    fireEvent.click(screen.getByRole("button", { name: /进屋/ }));
+    view.rerender(chapter(8));
+    await screen.findByText("已就绪");
+    expect(play).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "下一章自动播放" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭朗读设置" }));
+    fireEvent.click(screen.getByRole("button", { name: /进屋/ }));
+    const allowed = new Set(play.mock.instances);
+    expect(play.mock.instances.every(player => !player.hasAttribute("src"))).toBe(true);
+    play.mockClear();
+    voiceApi.getSettings.mockResolvedValue({ ...settings, auto_read_enabled: true });
+    view.rerender(chapter(9));
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    expect(allowed.has(document.querySelector("audio"))).toBe(true);
+    expect(play.mock.instances[0]).toBe(document.querySelector("audio"));
   });
 
   it.each([true, false])("carries manual playback into a multi-file chapter (enable before play: %s)", async enableFirst => {
