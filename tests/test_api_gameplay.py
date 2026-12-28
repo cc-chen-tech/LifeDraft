@@ -119,20 +119,9 @@ class TestGetGameState:
 class TestMakeChoice:
     """Tests for POST /api/gameplay/{game_id}/choice."""
 
-    def test_make_choice_invalid_index(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test making choice with invalid option index."""
-        mock_event = MagicMock()
-        mock_event.options = [{"text": "Option 1"}, {"text": "Option 2"}]
-        mock_session.game_loop.current_event = mock_event
-        mock_session_service.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/choice", json={"option_index": 5}, headers=auth_headers
-        )
-
-        assert response.status_code == 400
+    @pytest.mark.usefixtures("isolated_story_settings")
+    def test_make_choice_invalid_index(self, client):
+        _assert_invalid_option(client, "choice", 5)
 
     def test_make_choice_no_session(self, client, auth_headers, mock_auth, mock_session_service):
         """Test making choice without active session."""
@@ -370,19 +359,9 @@ class TestEventSync:
 class TestChoiceSync:
     """Tests for POST /api/gameplay/{game_id}/choice-sync."""
 
-    def test_choice_sync_invalid_index(
-        self, client, auth_headers, mock_auth, mock_session_service, mock_session
-    ):
-        """Test sync choice with invalid index."""
-        mock_event = MagicMock()
-        mock_event.options = [{"text": "Option 1"}]
-        mock_session.game_loop.current_event = mock_event
-        mock_session_service.return_value = mock_session
-
-        response = client.post(
-            "/api/games/1/choice-sync", json={"option_index": 10}, headers=auth_headers
-        )
-        assert response.status_code == 400
+    @pytest.mark.usefixtures("isolated_story_settings")
+    def test_choice_sync_invalid_index(self, client):
+        _assert_invalid_option(client, "choice-sync", 10)
 
     @pytest.mark.usefixtures("isolated_story_settings")
     def test_choice_sync_returns_retryable_error_without_saving_failed_choice(self, client):
@@ -407,6 +386,20 @@ class TestCustomChoiceSync:
     @pytest.mark.usefixtures("isolated_story_settings")
     def test_custom_choice_sync_returns_retryable_error_without_saving_failed_choice(self, client):
         _assert_retryable_choice_failure(client, "custom-choice-sync", {"custom_text": "核对粮道"})
+
+
+def _assert_invalid_option(client, route, option_index):
+    from src.api.deps import create_token
+    from tests.story_commit_fixture import saved_story
+
+    with saved_story(daily=False) as (game_id, user_id, _, calls):
+        response = client.post(
+            f"/api/games/{game_id}/{route}", json={"option_index": option_index},
+            headers={"Authorization": f"Bearer {create_token(user_id)}"},
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Invalid option index"
+        assert not calls
 
 
 def _assert_retryable_choice_failure(client, route, payload):

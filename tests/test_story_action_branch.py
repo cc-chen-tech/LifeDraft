@@ -1,26 +1,31 @@
 """Bind the first choice/edit to the branch that supplied the readable event."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+from threading import Event
 from uuid import uuid4
 
 import pytest
 from fastapi import Request
 from sqlalchemy import event
 
+from src.ai.models import GameEvent
 from src.api.routers.gameplay.choices import make_choice, make_custom_choice
-from src.api.routers.story import rewrite_story_stream
+from src.api.routers.story import regenerate_story_stream, rewrite_story_stream
 from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest, RewriteStoryRequest
 from src.api.services.save_point_preview import open_preview
 from src.api.session_store import SessionStore, session_store
+from src.database.models import RegenerationReceipt, SessionLocal
 from src.database.save_point_repository import SavePointRepository
 from src.database.singletons import get_game_db
 from src.game.game_loop import GameLoop
+from src.game.story_edit import story_source_digest
 from tests.story_commit_fixture import GENERATION, OPTIONS_REPLY, ORIGINAL, REWRITE
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from tests.story_snapshot_fixture import before_provider_reply, client, install_newer, snapshots
 from tests.story_snapshot_fixture import db_engine  # noqa: F401
 from tests.test_daily_worker_fence import pending
-from tests.test_regeneration_receipts import game_session
+from tests.test_regeneration_receipts import completed, game_session, regenerate, stale
 from tests.test_regeneration_receipts import provider as receipt_provider
 from tests.test_weekly_choice_authority import CUSTOM, EFFECTS, SUMMARY
 
@@ -112,11 +117,14 @@ async def test_seen_event_cannot_target_an_identical_rewind(daily, route, whole,
                 assert current["current_event"] == visible["current_event"]
                 assert current["player_state"]["save_branch"] == branch
                 before = snapshots(game)
-                response = await tab.post(
-                    f"{path}/{route}", json=action(route, whole), headers={BRANCH: "original"}
-                )
-                assert (len(requests), len(snapshots(game)) - len(before)) == (0, 0)
-                assert response.status_code == 409 and snapshots(game) == before
+                payload = action(route, whole)
+                for headers in ({BRANCH: "original"}, {}, {"Last-Event-ID": "-1"}):
+                    response = await tab.post(f"{path}/{route}", json=payload, headers=headers)
+                    if response.headers["content-type"].startswith("text/event-stream"):
+                        assert "event: error" in response.text and "event: complete" not in response.text
+                    else:
+                        assert response.status_code == 409
+                    assert not requests and snapshots(game) == before
 
 
 @pytest.mark.parametrize("daily,route,whole,provider", [
@@ -132,10 +140,10 @@ async def test_identity_must_match_both_the_worker_and_the_saved_branch(daily, r
         async with client(user) as api, rewind(api, game, user) as branch:
             # An independent worker still holds its pre-rewind session.
             before = snapshots(game)
-            for tag in ("original", branch):
+            for headers in ({BRANCH: "original"}, {BRANCH: branch}, {}):
                 session_store.put(game, old_loop, user_id=user, language="zh")
                 response = await api.post(
-                    f"/api/games/{game}/{route}", json=action(route, whole), headers={BRANCH: tag}
+                    f"/api/games/{game}/{route}", json=action(route, whole), headers=headers
                 )
                 assert response.status_code == 409
                 assert not requests and snapshots(game) == before
@@ -187,11 +195,22 @@ async def test_matching_branch_commits_once_and_replays_on_the_same_branch(daily
             if route.startswith("rewrite"):
                 assert after[-1]["current_event_data"]["event_description"] == REWRITE
                 assert count == (3 if not daily and route == "rewrite-stream" else 2)
-            replay = await api.post(path, json=payload, headers=headers)
-            assert replay.status_code == 200
-            if stream:
-                assert "event: complete" in replay.text
-            assert snapshots(game) == after and len(requests) == count
+            for cold in (False, True):
+                if cold:
+                    session_store.remove(game, user)
+                    # Only an edit request ID proves which operation produced
+                    # a result after a rewind. A choice needs the branch too.
+                    if route.startswith("rewrite"):
+                        headers.pop(BRANCH)
+                replay = await api.post(path, json=payload, headers=headers)
+                assert replay.status_code == 200
+                if stream:
+                    assert "event: complete" in replay.text
+                else:
+                    assert replay.json() == result.json()
+                assert snapshots(game) == after and len(requests) == count
+            if route.startswith("rewrite"):
+                assert session_store.get(game, user) is None
 
 
 @pytest.mark.parametrize("whole", [False, True])
@@ -224,8 +243,9 @@ async def test_old_branch_is_stale_again_after_a_second_rewind(provider):
             before = snapshots(game)
             response = await api.post(path, json=payload, headers={BRANCH: first})
             assert response.status_code == 409 and snapshots(game) == before and not provider[0]
-            # Clients predating the new header remain compatible on a restored save.
-            assert (await api.post(path, json=payload)).status_code == 200
+            assert (await api.post(path, json=payload)).status_code == 409
+            assert snapshots(game) == before and not provider[0]
+            assert (await api.post(path, json=payload, headers={BRANCH: second})).status_code == 200
 
 
 async def test_cold_stale_request_does_not_publish_an_interrupted_generation_marker(provider):
@@ -236,12 +256,47 @@ async def test_cold_stale_request_does_not_publish_an_interrupted_generation_mar
             assert get_game_db().save_game_progress(game, state)
             session_store.remove(game, user)
             before = snapshots(game)
-            response = await api.post(
-                f"/api/games/{game}/choice-sync", json=action("choice-sync"), headers={BRANCH: "original"}
-            )
-            assert response.status_code == 409
-            assert snapshots(game) == before and not provider[0]
-            assert session_store.get(game, user) is None
+            for headers in ({BRANCH: "original"}, {}):
+                response = await api.post(
+                    f"/api/games/{game}/choice-sync", json=action("choice-sync"), headers=headers
+                )
+                assert response.status_code == 409
+                assert snapshots(game) == before and not provider[0]
+                assert session_store.get(game, user) is None
+
+
+@pytest.mark.parametrize("cold", [True, False])
+async def test_unbound_regeneration_cannot_start_recovery_or_reserve_an_operation(provider, cold):
+    with game_session(True) as (game, user, _):
+        original = session_store.get(game, user).game_loop
+        old_digest = story_source_digest(original.current_event)
+        async with client(user) as api, rewind(api, game, user):
+            if cold:
+                state = session_store.get(game, user).game_loop.player_state
+                state.resume_view = {"phase": "generating", "story_text": ""}
+                assert get_game_db().save_game_progress(game, state)
+                session_store.remove(game, user)
+            else:
+                session_store.put(game, original, user_id=user, language="zh")
+            before = snapshots(game)
+            for source in (None, old_digest):
+                stale(await regenerate(api, game, str(uuid4()), source=source, stream=False))
+                assert snapshots(game) == before and not provider[0]
+                if cold:
+                    assert session_store.get(game, user) is None
+                with SessionLocal() as db:
+                    assert not db.query(RegenerationReceipt).filter_by(game_id=game).first()
+
+
+async def test_rejected_legacy_regeneration_cannot_displace_a_bound_reconnect(provider):
+    with game_session(True) as (game, user, _):
+        async with client(user) as api, rewind(api, game, user) as branch:
+            digest = story_source_digest(session_store.get(game, user).game_loop.current_event, branch)
+            first = completed(await regenerate(api, game, None, source=digest))
+            before = snapshots(game)
+            stale(await regenerate(api, game, str(uuid4()), cursor=-1))
+            assert completed(await regenerate(api, game, None, source=digest, cursor=-1)) == first
+            assert snapshots(game) == before and len(provider[0]) == 3
 
 
 def rewind_on_other_worker(game, user, loop):
@@ -636,6 +691,251 @@ async def test_unpublished_session_is_not_evicted_by_a_header_or_a_failed_branch
             loop.shutdown()
 
 
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("identified", [False, True])
+async def test_rewind_before_regeneration_dispatch_cannot_claim_an_operation(provider, daily, identified):
+    with game_session(daily) as (game, user, _):
+        old = session_store.get(game, user)
+        op = str(uuid4()) if identified else None
+        headers = [(b"x-operation-id", op.encode())] if op else []
+        request = Request({"type": "http", "headers": headers})
+        response = await regenerate_story_stream(game, request, user)
+        branch = rewind_on_other_worker(game, user, old.game_loop)
+        before = snapshots(game)
+        frames = "".join([frame async for frame in response.body_iterator])
+        assert "event: error" in frames and "event: complete" not in frames
+        assert len(provider[0]) == 0 and snapshots(game) == before
+        with SessionLocal() as db:
+            assert not db.query(RegenerationReceipt).filter_by(game_id=game).first()
+        async with client(user) as api:
+            for path in (f"/api/games/{game}", "/api/games/active"):
+                assert (await api.get(path)).json()["player_state"]["save_branch"] == branch
+            if op:
+                loop = session_store.get(game, user).game_loop
+                source = story_source_digest(loop.current_event, branch)
+                completed(await regenerate(api, game, op, source=source))
+
+
+@pytest.mark.parametrize("rewound", [False, True])
+@pytest.mark.parametrize("timing", ["write_lock", "after_flush", "after_commit"])
+async def test_preview_during_regeneration_reservation_leaves_operation_reusable(
+    request, provider, rewound, timing,
+):
+    engine = request.getfixturevalue("db_engine")
+    with engine.connect() as db:
+        assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+    with game_session(True) as (game, user, _):
+        async with client(user) as api, AsyncExitStack() as stack:
+            if rewound:
+                await stack.enter_async_context(rewind(api, game, user))
+            owner = session_store.get(game, user)
+            loop = owner.game_loop
+            point = get_game_db().create_save_point(game, user, loop.player_state)
+            before = snapshots(game)
+            source = story_source_digest(loop.current_event, loop.player_state.save_branch)
+            op = str(uuid4())
+            preview = None
+
+            def open_during_reservation(db, *_):
+                nonlocal preview
+                if preview is None and any(isinstance(row, RegenerationReceipt) for row in db):
+                    preview = open_preview(point, user)
+                    stack.callback(preview.game_loop.shutdown)
+
+            if timing == "write_lock":
+                waiting = Event()
+
+                def observe(conn, cursor, statement, *args):
+                    if statement.startswith("UPDATE games SET updated_at = updated_at"):
+                        waiting.set()
+
+                # A different connection really owns the writer lock. The SQL
+                # hook only tells us the request has reached the blocked write.
+                with engine.connect() as writer:
+                    writer.exec_driver_sql("BEGIN IMMEDIATE")
+                    event.listen(engine, "before_cursor_execute", observe)
+                    task = asyncio.create_task(regenerate(api, game, op, source=source))
+                    try:
+                        assert await asyncio.to_thread(waiting.wait, 3)
+                        preview = await asyncio.wait_for(asyncio.to_thread(open_preview, point, user), 3)
+                        stack.callback(preview.game_loop.shutdown)
+                        assert owner.retired and not task.done()
+                    finally:
+                        event.remove(engine, "before_cursor_execute", observe)
+                        writer.rollback()
+                        result = await task
+            else:
+                event.listen(SessionLocal, timing, open_during_reservation)
+                try:
+                    result = await regenerate(api, game, op, source=source)
+                finally:
+                    event.remove(SessionLocal, timing, open_during_reservation)
+
+            assert preview is not None and session_store.get(game, user) is preview
+            stale(result)
+            assert owner.retired and not provider[0] and snapshots(game) == before
+            with SessionLocal() as db:
+                assert not db.query(RegenerationReceipt).filter_by(game_id=game).first()
+            read = await api.get(f"/api/games/{game}")
+            assert read.status_code == 200
+            stack.callback(session_store.get(game, user).game_loop.shutdown)
+            saved = read.json()
+            digest = story_source_digest(
+                GameEvent.model_validate(saved["current_event"]), saved["player_state"].get("save_branch"),
+            )
+            accepted = completed(await regenerate(api, game, op, source=digest))
+            assert accepted["revision"] == 4 and len(provider[0]) == 3
+            assert snapshots(game)[-1]["current_event_data"] == accepted
+
+
+async def test_resumed_preview_cannot_revive_retired_owner_during_receipt_delivery(request, provider):
+    engine = request.getfixturevalue("db_engine")
+    with engine.connect() as db:
+        assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+    with game_session(True) as (game, user, _):
+        async with client(user) as api, AsyncExitStack() as stack:
+            owner = session_store.get(game, user)
+            point = get_game_db().create_save_point(game, user, owner.game_loop.player_state)
+            op = str(uuid4())
+            req = Request({"type": "http", "headers": [(b"x-operation-id", op.encode())]})
+            frames = (await regenerate_story_stream(game, req, user)).body_iterator
+            async for frame in frames:
+                if '"phase": "completed"' in frame:
+                    break
+            else:
+                pytest.fail("No committed operation")
+            before = snapshots(game)
+            running = asyncio.get_running_loop()
+            preview = None
+
+            def resume_while_reading(conn, cursor, statement, *args):
+                nonlocal preview
+                if preview is None and "FROM regeneration_receipts" in statement:
+                    preview = open_preview(point, user)
+                    stack.callback(preview.game_loop.shutdown)
+                    read = asyncio.run_coroutine_threadsafe(api.get(f"/api/games/{game}"), running)
+                    assert read.result(timeout=3).status_code == 200
+                    stack.callback(session_store.get(game, user).game_loop.shutdown)
+
+            event.listen(engine, "after_cursor_execute", resume_while_reading)
+            try:
+                rest = "".join([frame async for frame in frames])
+            finally:
+                event.remove(engine, "after_cursor_execute", resume_while_reading)
+            assert preview is not None and preview.retired and owner.retired
+            assert "event: error" in rest and "STALE_EVENT_REVISION" in rest
+            assert "event: story" not in rest and "event: complete" not in rest
+            assert completed(await regenerate(api, game, op))["revision"] == 4
+            assert len(provider[0]) == 3 and snapshots(game) == before
+
+
+@pytest.mark.parametrize("route,daily,provider", [
+    ("choice", True, REGULAR), ("choice", False, REGULAR),
+    ("custom-choice", False, (EFFECTS, *REGULAR)),
+], indirect=["provider"])
+async def test_only_the_bound_page_can_read_a_rewound_choice(provider, route, daily):
+    with game_session(daily) as (game, user, _):
+        loop = session_store.get(game, user).game_loop
+        loop.current_event.revision = 1
+        loop.player_state.current_event_data = loop.current_event.model_dump()
+        async with client(user) as api, rewind(api, game, user) as branch:
+            url = f"/api/games/{game}/{route}"
+            payload = dict(action(route), revision=1)
+            accepted = await api.post(url + "-sync", json=payload, headers={BRANCH: branch})
+            assert accepted.status_code == 200
+            session_store.get(game, user).game_loop._daily_postprocessor.shutdown(wait=True)
+            calls, before = len(provider[0]), snapshots(game)
+            just_action = {k: v for k, v in payload.items() if k not in ("event_id", "revision")}
+            for cold in (False, True):
+                if cold:
+                    session_store.remove(game, user)
+                for body in (just_action, payload):
+                    for path in (url, url + "-sync"):
+                        rejected = await api.post(path, json=body)
+                        assert rejected.status_code == 409 and "event: complete" not in rejected.text
+                assert len(provider[0]) == calls and snapshots(game) == before
+
+
+@pytest.mark.parametrize("daily,provider", [(True, EDIT), (False, EDIT)], indirect=["provider"])
+@pytest.mark.parametrize("dismiss", [False, True])
+async def test_cold_edit_receipt_respects_a_new_preview(daily, provider, dismiss):
+    with game_session(daily) as (game, user, _):
+        async with client(user) as api, rewind(api, game, user) as branch:
+            state = session_store.get(game, user).game_loop.player_state
+            point = get_game_db().create_save_point(game, user, state)
+            payload = action("rewrite")
+            first = await api.post(f"/api/games/{game}/rewrite", json=payload, headers={BRANCH: branch})
+            assert first.status_code == 200
+            calls, before = len(provider[0]), snapshots(game)
+            session_store.remove(game, user)
+            request = Request({"type": "http", "headers": []})
+            response = await rewrite_story_stream(game, RewriteStoryRequest(**payload), request, user)
+            frames = response.body_iterator
+            assert "event: status" in await frames.__anext__()
+            assert session_store.get(game, user) is None
+            preview = open_preview(point, user)
+            current = preview
+            try:
+                if dismiss:
+                    assert (await api.get(f"/api/games/{game}")).status_code == 200
+                    current = session_store.get(game, user)
+                    assert preview.retired and current.preview is None
+                result = "".join([frame async for frame in frames])
+                assert "event: complete" not in result and "event: error" in result
+                assert "旧舆图" not in result and session_store.get(game, user) is current
+                assert len(provider[0]) == calls and snapshots(game) == before
+            finally:
+                if current is not preview:
+                    current.game_loop.shutdown()
+                preview.game_loop.shutdown()
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("dismiss", [False, True])
+async def test_cold_regeneration_receipt_respects_a_new_preview(daily, provider, dismiss):
+    with game_session(daily) as (game, user, _):
+        async with client(user) as api, rewind(api, game, user) as branch:
+            loop = session_store.get(game, user).game_loop
+            point = get_game_db().create_save_point(game, user, loop.player_state)
+            source = story_source_digest(loop.current_event, branch)
+            op = str(uuid4())
+            completed(await regenerate(api, game, op, source=source))
+            calls, before = len(provider[0]), snapshots(game)
+            session_store.remove(game, user)
+            request = Request({"type": "http", "headers": [(b"x-operation-id", op.encode())]})
+            response = await regenerate_story_stream(game, request, user)
+            assert session_store.get(game, user) is None
+            preview = open_preview(point, user)
+            current = preview
+            try:
+                if dismiss:
+                    assert (await api.get(f"/api/games/{game}")).status_code == 200
+                    current = session_store.get(game, user)
+                    assert preview.retired and current.preview is None
+                result = "".join([frame async for frame in response.body_iterator])
+                assert "event: complete" not in result and "event: error" in result
+                assert "event: story" not in result and session_store.get(game, user) is current
+                assert len(provider[0]) == calls and snapshots(game) == before
+            finally:
+                if current is not preview:
+                    current.game_loop.shutdown()
+                preview.game_loop.shutdown()
+
+
+@pytest.mark.parametrize("provider", [EDIT], indirect=True)
+async def test_same_edit_text_without_an_operation_cannot_prove_a_rewound_receipt(provider):
+    with game_session(True) as (game, user, _):
+        async with client(user) as api, rewind(api, game, user) as branch:
+            payload = action("rewrite")
+            payload.pop("request_id")
+            url = f"/api/games/{game}/rewrite"
+            accepted = await api.post(url, json=payload, headers={BRANCH: branch})
+            assert accepted.status_code == 200
+            calls, before = len(provider[0]), snapshots(game)
+            assert (await api.post(url, json=payload)).status_code == 409
+            assert len(provider[0]) == calls and snapshots(game) == before
+
+
 def assert_stale_delivery(result, route):
     if route in ("choice", "custom-choice", "rewrite-stream"):
         assert "event: error" in result.text and "event: complete" not in result.text
@@ -646,6 +946,7 @@ def assert_stale_delivery(result, route):
     assert "旧舆图" not in result.text and "next_timeline" not in result.text
 
 
+@pytest.mark.parametrize("mode", ["bound", "legacy", "legacy_cold"])
 @pytest.mark.parametrize("daily,route,provider,cursor,lookup", [
     (True, "choice-sync", REGULAR, None, "receipt"),
     (True, "choice", REGULAR, "-1", "receipt"),
@@ -661,7 +962,7 @@ def assert_stale_delivery(result, route):
     (False, "rewrite-stream", REVIEWED_EDIT, None, "receipt"),
 ], indirect=["provider"])
 async def test_bound_delivery_rechecks_a_receipt_read_during_remote_restore(
-    daily, route, provider, cursor, lookup, request,
+    daily, route, provider, cursor, lookup, request, mode,
 ):
     engine = request.getfixturevalue("db_engine")
     with engine.connect() as db:
@@ -672,7 +973,7 @@ async def test_bound_delivery_rechecks_a_receipt_read_during_remote_restore(
         database = get_game_db()
         point = database.create_save_point(game, user, previous)
         path, payload = f"/api/games/{game}/{route}", action(route)
-        headers = {BRANCH: "original"}
+        headers = {BRANCH: "original"} if mode == "bound" else {}
         async with client(user) as api:
             committed = await api.post(path, json=payload, headers=headers)
             assert committed.status_code == 200 and "event: error" not in committed.text
@@ -687,6 +988,10 @@ async def test_bound_delivery_rechecks_a_receipt_read_during_remote_restore(
             # and SSE verifies the saved continuation before sending it.
             weekly = not daily and "choice" in route
             remaining = 1 if lookup == "admission" else 2 + int(weekly) + int(weekly and cursor is not None)
+            if mode == "legacy_cold":
+                session_store.remove(game, user)
+                # The initial restore loads the save before checking its branch.
+                remaining += 1
 
             def restore(conn, cursor, statement, *args):
                 nonlocal remaining
@@ -706,13 +1011,125 @@ async def test_bound_delivery_rechecks_a_receipt_read_during_remote_restore(
                 assert result.status_code == 409
             else:
                 assert_stale_delivery(result, route)
-            assert owner.retired
+            assert owner.retired and session_store.get(game, user) is None
             current = await api.get(f"/api/games/{game}")
             try:
                 assert current.json()["player_state"]["save_branch"] == previous.save_branch
                 assert snapshots(game)[-1]["save_branch"] == previous.save_branch
             finally:
                 session_store.get(game, user).game_loop.shutdown()
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("route,cursor,provider", [
+    ("rewrite", None, EDIT), ("rewrite-stream", None, EDIT), ("regenerate", None, GENERATION),
+    ("regenerate-stream", None, GENERATION), ("regenerate-stream", 0, GENERATION),
+], indirect=["provider"])
+async def test_unbound_receipt_superseded_during_delivery(request, daily, cold, route, cursor, provider):
+    engine = request.getfixturevalue("db_engine")
+    with engine.connect() as db:
+        assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+    with game_session(daily) as (game, user, _):
+        async with client(user) as api, rewind(api, game, user) as branch:
+            owner = session_store.get(game, user)
+            loop = owner.game_loop
+            previous = loop.player_state.model_copy(deep=True)
+            database = get_game_db()
+            point = database.create_save_point(game, user, previous)
+            op = str(uuid4())
+            payload = action("rewrite")
+            path = f"/api/games/{game}/{route}"
+            editing = route.startswith("rewrite")
+            if editing:
+                accepted = await api.post(
+                    f"/api/games/{game}/rewrite", json=payload, headers={BRANCH: branch},
+                )
+                assert accepted.status_code == 200
+            else:
+                digest = story_source_digest(loop.current_event, branch)
+                assert completed(await regenerate(api, game, op, source=digest))["revision"] == 4
+            loop._daily_postprocessor.shutdown(wait=True)
+            calls = len(provider[0])
+            source, _ = SavePointRepository().select_save_point(point, user)
+            if cold:
+                session_store.remove(game, user)
+
+            # For edits the second read is the receipt after admission. Regeneration
+            # reads the receipt once in the worker and again before the first frame.
+            remaining = 2
+            lookup = "FROM game_states" if editing else "SELECT regeneration_receipts.result_digest"
+
+            def restore(conn, cursor, statement, *args):
+                nonlocal remaining
+                if lookup in statement:
+                    remaining -= 1
+                    if remaining == 0:
+                        assert database.save_game_progress(game, previous, restore=source)
+
+            event.listen(engine, "after_cursor_execute", restore)
+            try:
+                if editing:
+                    result = await api.post(path, json=payload)
+                else:
+                    result = await regenerate(api, game, op, stream=route.endswith("-stream"), cursor=cursor)
+            finally:
+                event.remove(engine, "after_cursor_execute", restore)
+            assert previous.save_branch != branch and snapshots(game)[-1]["save_branch"] == previous.save_branch
+            assert len(provider[0]) == calls and session_store.get(game, user) is None
+            if editing:
+                assert_stale_delivery(result, route)
+            else:
+                stale(result)
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("cursor", [-1, 0])
+async def test_regeneration_cursor_without_id_rechecks_branch_before_each_frame(request, daily, cursor, provider):
+    engine = request.getfixturevalue("db_engine")
+    with engine.connect() as db:
+        assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
+    with game_session(daily) as (game, user, _):
+        async with client(user) as api:
+            owner = session_store.get(game, user)
+            previous = owner.game_loop.player_state.model_copy(deep=True)
+            database = get_game_db()
+            point = database.create_save_point(game, user, previous)
+            assert completed(await regenerate(api, game, None))["revision"] == 4
+            owner.game_loop._daily_postprocessor.shutdown(wait=True)
+            source, _ = SavePointRepository().select_save_point(point, user)
+
+            restored = False
+
+            def restore(conn, cursor, statement, *args):
+                nonlocal restored
+                if not restored and "FROM game_states" in statement and "JSON_EXTRACT" not in statement:
+                    restored = True
+                    assert database.save_game_progress(game, previous, restore=source)
+
+            event.listen(engine, "after_cursor_execute", restore)
+            try:
+                result = await regenerate(api, game, None, cursor=cursor)
+            finally:
+                event.remove(engine, "after_cursor_execute", restore)
+            assert previous.save_branch and len(provider[0]) == 3
+            stale(result)
+            assert owner.retired
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("provider", [(("", "stop"),)], indirect=True)
+async def test_regeneration_failure_superseded_before_delivery(daily, stream, provider):
+    with game_session(daily) as (game, user, _):
+        owner = session_store.get(game, user)
+        loop = owner.game_loop
+        async with client(user) as api:
+            with before_provider_reply(loop, lambda: rewind_on_other_worker(game, user, loop)):
+                result = await regenerate(api, game, str(uuid4()), stream=stream)
+            assert provider[0] and snapshots(game)[-1]["save_branch"]
+            stale(result)
+            assert owner.retired
 
 
 @pytest.mark.parametrize("daily,route", [
@@ -736,14 +1153,15 @@ async def test_bound_delivery_supersedes_provider_failure_after_remote_restore(d
 
 
 @pytest.mark.parametrize("route,provider", [("rewrite", EDIT), ("rewrite-stream", EDIT)], indirect=["provider"])
+@pytest.mark.parametrize("legacy", [False, True])
 async def test_bound_delivery_keeps_the_replacement_owner_during_the_last_branch_read(
-    request, route, provider,
+    request, route, provider, legacy,
 ):
     engine = request.getfixturevalue("db_engine")
     with game_session(True) as (game, user, _):
         owner = session_store.get(game, user)
         path, payload = f"/api/games/{game}/{route}", action(route)
-        headers = {BRANCH: "original"}
+        headers = {} if legacy else {BRANCH: "original"}
         fresh = GameLoop(language="zh")
         async with client(user) as api:
             first = await api.post(path, json=payload, headers=headers)
@@ -772,22 +1190,40 @@ async def test_bound_delivery_keeps_the_replacement_owner_during_the_last_branch
 
 @pytest.mark.parametrize("daily,route,provider", [
     (True, "choice", REGULAR),
+    (True, "choice-sync", REGULAR),
     (False, "choice", REGULAR),
     (False, "custom-choice", (EFFECTS, *REGULAR)),
+    (False, "custom-choice-sync", (EFFECTS, *REGULAR)),
+    (True, "rewrite", EDIT),
+    (True, "rewrite-stream", EDIT),
+    (True, "regenerate", GENERATION),
+    (True, "regenerate-stream", GENERATION),
 ], indirect=["provider"])
+@pytest.mark.parametrize("legacy", [False, True])
 async def test_busy_branch_read_keeps_receipt_and_reports_retryable_stream_error(
-    request, daily, route, provider,
+    request, daily, route, provider, legacy,
 ):
     engine = request.getfixturevalue("db_engine")
     with game_session(daily) as (game, user, _):
         owner = session_store.get(game, user)
         path, payload = f"/api/games/{game}/{route}", action(route)
         async with client(user) as api:
-            async def submit():
-                return await api.post(path, json=payload, headers={BRANCH: "original"})
+            stream = route in ("choice", "custom-choice", "rewrite-stream", "regenerate-stream")
+            operation = str(uuid4())
+            digest = None if legacy else story_source_digest(owner.game_loop.current_event)
+            # Sync regeneration checks the branch once more when reserving the ID.
+            delivery_read = 3 if route == "regenerate" else 2
+
+            async def submit(*, replay=False):
+                if route.startswith("regenerate"):
+                    return await regenerate(
+                        api, game, operation, stream=stream, source=digest,
+                        cursor=0 if stream and replay else None,
+                    )
+                return await api.post(path, json=payload, headers={} if legacy else {BRANCH: "original"})
 
             first = await submit()
-            assert "event: complete" in first.text
+            assert first.status_code == 200 and (not stream or "event: complete" in first.text)
             owner.game_loop._daily_postprocessor.shutdown(wait=True)
             calls, saved = len(provider[0]), snapshots(game)
             lock = engine.raw_connection()
@@ -797,25 +1233,30 @@ async def test_busy_branch_read_keeps_receipt_and_reports_retryable_stream_error
                 nonlocal reads
                 if "FROM game_states" in statement and "JSON_EXTRACT" in statement:
                     reads += 1
-                    if reads == 2:
+                    if reads == delivery_read:
                         connection.connection.driver_connection.execute("PRAGMA busy_timeout=10")
                         lock.execute("BEGIN EXCLUSIVE")
 
             event.listen(engine, "before_cursor_execute", block_delivery)
             try:
-                blocked = await submit()
+                blocked = await submit(replay=True)
             finally:
                 event.remove(engine, "before_cursor_execute", block_delivery)
                 lock.rollback()
                 lock.close()
 
-            assert reads == 2 and blocked.text.count("event: error") == 1
-            assert '"status": 503' in blocked.text and '"retryable": true' in blocked.text
+            assert reads == delivery_read
+            if stream:
+                assert blocked.text.count("event: error") == 1
+                assert '"status": 503' in blocked.text and '"retryable": true' in blocked.text
+            else:
+                assert blocked.status_code == 503
             assert not any(part in blocked.text for part in (
                 "event: story", "event: complete", "SELECT", "locked", "STALE_EVENT_REVISION",
             ))
             assert session_store.get(game, user) is owner and not owner.retired
-            assert "event: complete" in (await submit()).text
+            retry = await submit(replay=True)
+            assert retry.status_code == 200 and (not stream or "event: complete" in retry.text)
             assert (len(provider[0]), snapshots(game)) == (calls, saved)
 
 
