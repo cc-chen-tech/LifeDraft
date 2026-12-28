@@ -1257,6 +1257,13 @@ function StoryListeningSession({
     const initialTime = audio.currentTime;
     bufferedRetryRef.current = window.setTimeout(() => {
       bufferedRetryRef.current = null;
+      // A player that was actually running can stop fetching ahead while
+      // paused. Resume it in place even if only the current sample is ready.
+      // A pending first play still needs buffered data ahead of the clock.
+      const interrupted = audio.paused && playingAudioRef.current?.audio === audio;
+      const minimumReadyState = interrupted
+        ? HTMLMediaElement.HAVE_CURRENT_DATA
+        : HTMLMediaElement.HAVE_FUTURE_DATA;
       if (
         playbackGeneration !== playbackGenerationRef.current ||
         !isCurrentAudio(audio, source) || !autoPlayRequestedRef.current ||
@@ -1264,10 +1271,10 @@ function StoryListeningSession({
         // An interruption can pause the clock just after the last timeupdate.
         // Explicit pauses already cancel this timer and clear playback intent.
         (!audio.paused && audio.currentTime > initialTime) ||
-        audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
+        audio.readyState < minimumReadyState
       ) return;
       bufferedRetryRef.current = "retried";
-      audio.pause();
+      if (!interrupted) audio.pause();
       playingAudioRef.current = null;
       playAudio(audio, source, true);
     }, BUFFERED_RETRY_MS);

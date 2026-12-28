@@ -1777,13 +1777,20 @@ describe("StoryListeningExperience", () => {
     expect(load).toHaveBeenCalledTimes(1);
   });
 
-  it.each(["interrupted", "advancing", "user paused"])(
-    "checks the live player when the clock moved after the last timeupdate (%s)", async phase => {
+  it.each([
+    { phase: "interrupted", ready: HTMLMediaElement.HAVE_FUTURE_DATA, retry: true },
+    { phase: "interrupted", ready: HTMLMediaElement.HAVE_CURRENT_DATA, retry: true },
+    { phase: "interrupted", ready: HTMLMediaElement.HAVE_METADATA, retry: false },
+    { phase: "advancing", ready: HTMLMediaElement.HAVE_FUTURE_DATA, retry: false },
+    { phase: "user paused", ready: HTMLMediaElement.HAVE_FUTURE_DATA, retry: false },
+    { phase: "user paused", ready: HTMLMediaElement.HAVE_CURRENT_DATA, retry: false },
+  ])(
+    "checks the live player after the last timeupdate ($phase, readiness $ready)", async ({ phase, ready, retry }) => {
       jest.useFakeTimers();
       renderExperience();
       await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
       const audio = document.querySelector("audio")!;
-      Object.defineProperty(audio, "readyState", { value: HTMLMediaElement.HAVE_FUTURE_DATA });
+      Object.defineProperty(audio, "readyState", { configurable: true, value: HTMLMediaElement.HAVE_FUTURE_DATA });
       Object.defineProperty(audio, "paused", { configurable: true, value: false });
       fireEvent.loadedMetadata(audio);
       fireEvent.playing(audio);
@@ -1794,14 +1801,28 @@ describe("StoryListeningExperience", () => {
       if (phase === "user paused") fireEvent.click(screen.getByRole("button", { name: "暂停朗读" }));
       if (phase !== "advancing") {
         Object.defineProperty(audio, "paused", { value: true });
+        Object.defineProperty(audio, "readyState", { value: ready });
         fireEvent.pause(audio);
       }
       await act(async () => { jest.advanceTimersByTime(5_000); });
-      expect(play.mock.instances).toEqual(phase === "interrupted" ? [audio, audio] : [audio]);
+      expect(play.mock.instances).toEqual(retry ? [audio, audio] : [audio]);
       expect(audio.currentTime).toBe(0.24);
       expect(load).not.toHaveBeenCalled();
     },
   );
+
+  it("does not retry an initial play still waiting for future data as an interruption", async () => {
+    jest.useFakeTimers();
+    play.mockImplementationOnce(() => new Promise(() => {}));
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    Object.defineProperty(audio, "readyState", { value: HTMLMediaElement.HAVE_CURRENT_DATA });
+    fireEvent.loadedMetadata(audio);
+    await act(async () => { jest.advanceTimersByTime(5_000); });
+    expect(play.mock.instances).toEqual([audio]);
+    expect(load).not.toHaveBeenCalled();
+  });
 
   it("keeps the current narration running when next-chapter autoplay is turned off during buffering", async () => {
     renderExperience();
