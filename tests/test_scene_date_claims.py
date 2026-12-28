@@ -218,3 +218,45 @@ def test_written_predicate_can_follow_a_document_in_the_previous_clause(text):
 )
 def test_unrelated_question_does_not_cancel_a_conflicting_date(text):
     assert len(observed(text)) == 1
+
+
+@pytest.mark.parametrize(
+    ("lead", "current"),
+    [
+        ("他看完旧信上的字后说了一句", True),
+        ("他看完旧信上的字后低声补充", True),
+        ("我看清纸上的字便答了一声", True),
+        ("他把日记写完后说", True),
+        ("他在日记里写下日期后抬头说", True),
+        ("他在日记里写下日期后，抬头说", True),
+        ("他读完卷宗上记载的证词后问道", True),
+        ("他看完旧信上写着的那句话后低声补充", True),
+        ("我看清纸上写着的字便答了一声", True),
+        ("他看清信上的字轻声说道", True),
+        ("他看完信上的字问了一句", True),
+        ("旧信上写着父亲当年的回答", False),
+        ("日记上记着他当时的回答", False),
+        ("卷宗记下了当日的问答", False),
+        ("信上写着他的解释", False),
+        ("旧信上写的是父亲当年的解释", False),
+        ("日记里记的是他当时的回答", False),
+        ("卷宗上记的是当日的问答", False),
+        ("旧信上写着他最后的回答", False),
+        ("父亲当年的回答就写在旧信上", False),
+        ("他把答复写在旧信上，随后起身说", True),
+        ("他把答复写在旧信上后低声补充", True),
+        ("旧信上的最后几个字仍然清晰", False),
+        ("纸上最后一行字是", False),
+    ],
+)
+@pytest.mark.parametrize(
+    ("claim", "code"),
+    [("今天是三月。", "date_mismatch"), ("于谦现在三十岁。", "age_mismatch")],
+)
+def test_written_content_and_later_speech_use_distinct_clocks(lead, current, claim, code):
+    ledger = ContinuityLedger({"immutable_identities": {"于谦": {"relationships": ["主角"]}}})
+    result = ledger.validate_story(
+        f"{lead}：“{claim}”",
+        date_info={"year": 1421, "month": 4, "age": 23}, week=0, round_number=0,
+    )
+    assert [issue.code for issue in result.issues] == ([code] if current else [])

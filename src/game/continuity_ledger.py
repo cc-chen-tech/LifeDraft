@@ -53,22 +53,33 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 # Quotes are bounded separately so their temporal markers cannot leak into
 # the enclosing narration after the closing quote.
 _QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"')
-_DOCUMENT_ATTRIBUTION = re.compile(
-    r"(?:卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记)"
-    r"[^。！？\n]*(?:写|记|字|笔迹|落款|标|刻)[^。！？\n，,；;]*$"
-)
+_DOCUMENT_SOURCE = re.compile(r"卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记")
+_WRITTEN_QUOTE = re.compile(r"写|记|字|笔迹|落款|标|刻")
+_NEXT_ACTION = re.compile(r"(?<!最)后[^的]+$|[说问答喊](?:道|着|了)")
 
 
 def _inside_document_quote(text: str, position: int) -> bool:
     for quote in _QUOTED_TEXT.finditer(text):
         if quote.start() < position < quote.end():
             introduction = re.split(r"[。！？.!?\n]", text[:quote.start()].rstrip())[-1]
-            # Attribute the quote to the final predicate. A speaker can take
-            # over in the same clause as the description of a document.
-            introduction = introduction.rstrip("，,：:— \t")
-            if re.search(r"[说问答喊](?:道|着)?$", introduction):
+            source = _DOCUMENT_SOURCE.search(introduction)
+            if not source:
                 return False
-            return bool(_DOCUMENT_ATTRIBUTION.search(introduction))
+            lead = introduction[source.end():].rstrip("，,：:— \t")
+            clause = re.split(r"[，,；;]", lead)[-1]
+            writing = _WRITTEN_QUOTE.search(clause)
+            # The source can be the location of writing (写在旧信上).
+            if not writing and not (
+                lead == clause and re.search(r"[写记标刻]在$", introduction[:source.start()])
+            ):
+                return False
+            # Scope the attribution to the writing predicate and its object.
+            # A possessive can introduce a noun such as 当年的回答. A new
+            # action after a completed one does not require a comma.
+            content = clause[writing.end():] if writing else clause
+            if _NEXT_ACTION.search(content):
+                return False
+            return "的" in content or not re.search(r"[说问答喊]$", content)
     return False
 
 
