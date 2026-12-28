@@ -26,6 +26,29 @@ function setAuthSessionHint(authenticated: boolean): void {
   }
 }
 
+// WebKit can reject new requests between beforeunload and pagehide.
+// An outgoing page should not start session discovery during hydration.
+export function checkSessionOnNextFrame(
+  verify: () => Promise<void>,
+  onSettled: () => void,
+): () => void {
+  const revision = authRevision;
+  let active = true;
+  const frame = window.requestAnimationFrame(() => {
+    if (revision !== authRevision) {
+      onSettled();
+      return;
+    }
+    void Promise.resolve(verify()).catch(() => {}).finally(() => {
+      if (active) onSettled();
+    });
+  });
+  return () => {
+    active = false;
+    window.cancelAnimationFrame(frame);
+  };
+}
+
 interface UserState {
   // Auth
   user: UserInfo | null;

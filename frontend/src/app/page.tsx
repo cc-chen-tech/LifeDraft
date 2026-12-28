@@ -20,7 +20,7 @@ import {
   PageTransition,
   Surface,
 } from "@/components/story101";
-import { useUserStore } from "@/stores/useUserStore";
+import { checkSessionOnNextFrame, useUserStore } from "@/stores/useUserStore";
 import { useGameStore } from "@/stores/useGameStore";
 import type { GameListItem } from "@/lib/types";
 import { useHydration } from "@/hooks/useHydration";
@@ -57,8 +57,8 @@ export default function WelcomePage() {
   // 页面加载时检查 session（从 Cookie 恢复登录状态）
   useEffect(() => {
     if (!hydrated) return;
-    // Verify the cookie once, regardless of the locally cached sign-in hint.
-    Promise.resolve(fetchMe?.()).catch(() => {}).finally(() => setAuthChecked(true));
+    // Verify once regardless of the locally cached sign-in hint.
+    return checkSessionOnNextFrame(fetchMe, () => setAuthChecked(true));
   }, [hydrated, fetchMe]);
 
   const userId = isAuthenticated ? user?.user_id : undefined;
