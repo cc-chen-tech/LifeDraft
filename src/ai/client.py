@@ -698,6 +698,7 @@ class AIClient:
         request_timeout: Optional[float] = None,
         request_deadline: Optional[float] = None,
         language: str = "zh",
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Call AI and parse response as JSON.
@@ -725,6 +726,7 @@ class AIClient:
             thinking=thinking,
             generation_tracker=generation_tracker,
             _allow_truncation_recovery=allow_truncation_recovery,
+            response_format=response_format,
             language=language,
             request_timeout=request_timeout,
             request_deadline=request_deadline,

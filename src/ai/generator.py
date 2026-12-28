@@ -179,6 +179,7 @@ class EventGenerator:
         request_timeout: Optional[float] = None,
         request_deadline: Optional[float] = None,
         language: str = "zh",
+        response_format: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
         """Public AI JSON generation interface."""
         if generation_tracker is not None:
@@ -192,6 +193,7 @@ class EventGenerator:
             thinking=thinking,
             generation_tracker=generation_tracker,
             allow_truncation_recovery=allow_truncation_recovery,
+            response_format=response_format,
             language=language,
             request_timeout=request_timeout,
             request_deadline=request_deadline,
