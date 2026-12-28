@@ -9,7 +9,8 @@ import math
 import random
 from typing import Mapping, Optional, Tuple
 
-from src.game.daily_timeline import is_daily_timeline
+from src.game.daily_timeline import is_daily_timeline, narrative_week
+from src.game.period_summaries import end_week as period_end_week, summary_text
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +118,7 @@ class HistoricalSummarySelector:
                 if distance <= 0:
                     continue
 
-                text = entry.get("summary", "")
+                text = summary_text(entry)
                 if not text:
                     continue
 
@@ -133,7 +134,7 @@ class HistoricalSummarySelector:
                     best_summary = entry
 
             if best_summary and best_score > 0.1:
-                weekly_summary = best_summary.get("summary", "")
+                weekly_summary = summary_text(best_summary)
                 logger.info(
                     f"📚 相关性选中第{best_summary.get('week', 0)}周的周总结"
                     f"（得分{best_score:.2f}，关键词: {list(keywords)[:3]}）"
@@ -144,12 +145,12 @@ class HistoricalSummarySelector:
             best_score = 0
             best_summary = None
             for entry in player_state.yearly_summaries:
-                end_week = entry.get("end_week", 0)
-                distance = current_week - end_week
+                end_week = period_end_week(entry)
+                distance = narrative_week(player_state) - end_week
                 if distance <= 0:
                     continue
 
-                text = entry.get("summary", "")
+                text = summary_text(entry)
                 if not text:
                     continue
 
@@ -165,7 +166,7 @@ class HistoricalSummarySelector:
                     best_summary = entry
 
             if best_summary and best_score > 0.1:
-                yearly_summary = best_summary.get("summary", "")
+                yearly_summary = summary_text(best_summary)
                 logger.info(
                     f"📚 相关性选中第{best_summary.get('end_week', 0)}周的年度总结"
                     f"（得分{best_score:.2f}）"
@@ -199,7 +200,7 @@ class HistoricalSummarySelector:
                     continue
                 prob = 0.1 * math.exp(-distance / 20)
                 if random.random() < prob:
-                    weekly_summary = summary_entry.get("summary", "")
+                    weekly_summary = summary_text(summary_entry)
                     if weekly_summary:
                         logger.info(
                             f"随机选中第{summary_week}周的周总结"
@@ -209,13 +210,13 @@ class HistoricalSummarySelector:
 
         if player_state.yearly_summaries:
             for summary_entry in reversed(player_state.yearly_summaries):
-                end_week = summary_entry.get("end_week", 0)
-                distance = current_week - end_week
+                end_week = period_end_week(summary_entry)
+                distance = narrative_week(player_state) - end_week
                 if distance <= 0:
                     continue
                 prob = 0.08 * math.exp(-distance / 48)
                 if random.random() < prob:
-                    yearly_summary = summary_entry.get("summary", "")
+                    yearly_summary = summary_text(summary_entry)
                     if yearly_summary:
                         logger.info(
                             f"随机选中第{end_week}周的年度总结"

@@ -16,6 +16,7 @@ from src.database.state_repository import StaleGameState
 from src.game.daily_enrichment import apply_daily_enrichment, summary_source, summary_window
 from src.game.daily_timeline import is_daily_timeline
 from src.game.game_loop import GameLoop
+from src.game.period_summaries import needs_period_repair, stored_period, store_period
 from src.game.state import PlayerState
 
 
@@ -23,47 +24,46 @@ def _merge_worker_results(saved: PlayerState, worker: PlayerState) -> None:
     """Apply the recorded extraction to the locked state, preserving concurrent facts."""
     for target, record in zip(saved.day_history, worker.day_history):
         status = record.get("postprocessing_status")
-        if (
-            status not in ("complete", "failed")
-            or target.get("postprocessing_status") == "complete"
-        ):
+        if status not in ("complete", "failed"):
             continue
-        receipt = record.get("postprocessing")
-        existing = target.get("postprocessing")
-        if existing and existing != receipt:
-            raise StaleGameState("conflicting_daily_enrichment")
-        if not existing and isinstance(receipt, dict) and "entities_materialized" in receipt:
-            apply_daily_enrichment(
-                saved,
-                target,
-                deepcopy(receipt["narrative"]),
-                deepcopy(receipt["world"]),
-                deepcopy(receipt["entities"]),
-            )
-        target["postprocessing_status"] = status
-        if status == "failed":
-            target["postprocessing_error"] = record.get("postprocessing_error", "")
-        else:
-            target.pop("postprocessing_error", None)
+        completed = target.get("postprocessing_status") == "complete"
+        if completed and not needs_period_repair(saved, target):
+            continue
+        if not completed:
+            receipt = record.get("postprocessing")
+            existing = target.get("postprocessing")
+            if existing and existing != receipt:
+                raise StaleGameState("conflicting_daily_enrichment")
+            if not existing and isinstance(receipt, dict) and "entities_materialized" in receipt:
+                apply_daily_enrichment(
+                    saved,
+                    target,
+                    deepcopy(receipt["narrative"]),
+                    deepcopy(receipt["world"]),
+                    deepcopy(receipt["entities"]),
+                )
+            target["postprocessing_status"] = status
+            if status == "failed":
+                target["postprocessing_error"] = record.get("postprocessing_error", "")
+            else:
+                target.pop("postprocessing_error", None)
+        # A missing period never authorizes replay or downgrade of an
+        # already accepted day from another session.
         for field in ("four_week_summaries", "yearly_summaries"):
             history = getattr(saved, field)
             end = record.get("day_index")
-            if type(end) is not int or any(item.get("end_day") == end for item in history):
+            yearly = field == "yearly_summaries"
+            if type(end) is not int or stored_period(history, end, yearly) is not None:
                 continue
-            for item in getattr(worker, field):
-                if item.get("timeline_version") == 2 and item.get("end_day") == end:
-                    index = next(
-                        (i for i, row in enumerate(history) if row.get("end_day", -1) > end),
-                        len(history),
-                    )
-                    if field == "yearly_summaries":
-                        start = max(0, end + 1 - 365)
-                        current = summary_source(*summary_window(saved, start, end, True), True)
-                        source = summary_source(*summary_window(worker, start, end, True), True)
-                        if current != source:
-                            raise StaleGameState("changed_yearly_summary_source")
-                    history.insert(index, deepcopy(item))
-                    break
+            item = stored_period(getattr(worker, field), end, yearly)
+            if item is None:
+                continue
+            start = max(0, end + 1 - (365 if yearly else 28))
+            current = summary_source(*summary_window(saved, start, end, yearly), yearly)
+            source = summary_source(*summary_window(worker, start, end, yearly), yearly)
+            if current != source:
+                raise StaleGameState("changed_period_summary_source")
+            store_period(history, item)
 
 
 def save_daily_enrichment(loop: GameLoop, game_id: int) -> bool:

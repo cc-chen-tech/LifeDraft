@@ -3,11 +3,15 @@
 from copy import deepcopy
 from typing import Any
 
+from src.ai.summary_quality import usable_summary
 from src.ai.daily_scene import assign_consequence_ids
+from src.game.daily_timeline import legacy_position_day_index
 from src.game.narrative_manager import NarrativeManager
+from src.game.period_summaries import stored_period
 from src.game.state import PlayerState
 from src.game.world_model_updater import WorldModelUpdater
 from src.services.entity_recognition_materializer import materialize_recognized_entities
+from src.services.life_history import life_history
 
 
 def settled_record_identity(record: dict[str, Any]) -> tuple[Any, ...]:
@@ -31,22 +35,64 @@ def summary_window(
         ),
         key=lambda row: row["day_index"],
     )
-    periods = [
-        row for row in state.four_week_summaries
-        if isinstance(row, dict) and type(row.get("start_day")) is int
-        and type(row.get("end_day")) is int
-        and start <= row["start_day"] <= row["end_day"] <= end and row.get("summary")
-    ] if yearly else []
+    if state.story_history or state.round_history or state.decision_history:
+        # V1 migration projects only round_history. Reuse the same authoritative
+        # merge as the manual review, retaining effects and extraction receipts.
+        by_day = {row["day_index"]: row for row in days}
+        for entry in life_history(state):
+            index = entry.get("day_index")
+            if index is None:
+                index = legacy_position_day_index(entry["week"], entry["round"])
+            if not start <= index <= end:
+                continue
+            original = by_day.get(index, {})
+            if original and "legacy_week" not in original and "legacy_event_description" not in original:
+                continue
+            by_day[index] = {
+                **original,
+                "day_index": index,
+                "event_description": entry["story_text"],
+                "story_continuation": "",
+                "choice": entry.get("choice_text", ""),
+            }
+        days = [by_day[index] for index in sorted(by_day)]
+    periods: list[dict[str, Any]] = []
+    if yearly:
+        ends = sorted({
+            row["end_day"] for row in state.four_week_summaries
+            if isinstance(row, dict) and type(row.get("end_day")) is int
+            and start + 27 <= row["end_day"] <= end
+        })
+        for last in ends:
+            if periods and last - 27 <= periods[-1]["end_day"]:
+                continue
+            period = stored_period(state.four_week_summaries, last, False)
+            if period:
+                periods.append({**period, "start_day": last - 27})
     return days, periods
+
+
+def daily_prose(day: dict[str, Any]) -> str:
+    original = str(day.get("event_description") or "")
+    if not original.strip():
+        original = "\n\n".join(str(day[key]) for key in (
+            "legacy_event_description", "legacy_story_continuation",
+        ) if day.get(key))
+    if not original.strip() and usable_summary(day.get("summary")):
+        original = day["summary"]
+    return "\n".join(filter(None, (original, str(day.get("story_continuation") or ""))))
 
 
 def summary_source(
     days: list[dict[str, Any]], periods: list[dict[str, Any]], yearly: bool,
 ) -> tuple[Any, ...]:
     """Only settled branches and the summary inputs in this window are relevant."""
+    covered = {
+        index for row in periods for index in range(row["start_day"], row["end_day"] + 1)
+    } if yearly else set()
     return (
-        [settled_record_identity(row) for row in days],
-        [row.get("summary") for row in days] if yearly else [],
+        [(settled_record_identity(row), row.get("transition_text"),
+          daily_prose(row) if row["day_index"] not in covered else "") for row in days],
         [(row["start_day"], row["end_day"], row["summary"]) for row in periods],
     )
 

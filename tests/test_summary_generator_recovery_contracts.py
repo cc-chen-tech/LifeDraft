@@ -317,3 +317,152 @@ def test_daily_projection_uses_shared_json_call_without_generic_recovery() -> No
     assert call["max_tokens"] == 4096
     assert call["thinking"] is False
     assert call["allow_truncation_recovery"] is False
+
+
+@pytest.mark.parametrize("summary", [
+    None, "", "。", "主角" * 500, "账户余额为50000元。", "无法生成总结。", "N/A", "[object Object]",
+    '["Hello"]', '{"summary": "hello", "bonus_effects": {}}', "本周充实而忙碌。",
+    "Review unavailable.", "她收到了五千元。",
+])
+def test_invalid_weekly_summary_cannot_apply_a_bonus(summary):
+    payload = json.dumps({"summary": summary, "bonus_effects": {"energy": True, "mood": -10}})
+    client = _ScriptedProjectionClient([payload, payload])
+    result = SummaryGenerator(client).generate_weekly_summary([{"story": "开学。"}], {}, "zh")
+    assert client.calls == 2
+    assert result["bonus_effects"] == {}
+    assert "50000" not in result["summary"]
+
+
+def test_weekly_summary_rejects_boolean_bonus_without_losing_valid_changes():
+    response = {"summary": "她完成了学业。", "bonus_effects": {"energy": True, "mood": -10}}
+    result = SummaryGenerator(_DeterministicSummaryClient([json.dumps(response)])).generate_weekly_summary(
+        [{"summary": "她毕业了。"}], {}, "zh"
+    )
+    assert result["bonus_effects"] == {"mood": -10}
+
+
+def test_narrative_overflow_placeholder_cannot_complete_daily_extraction():
+    response = json.dumps({"summary": "主角" * 500})
+    client = _ScriptedProjectionClient([response, response])
+    result = SummaryGenerator(client).compress_narrative("故事。", "离开", "zh")
+    assert result.get("extraction_failed") and client.calls == 2
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("yearly", [False, True])
+def test_oversized_period_includes_each_raw_day_and_choice_before_merging(language, yearly):
+    from src.ai.budgets import format_information_budget_requirement
+
+    class Client:
+        def __init__(self):
+            self.prompts = []
+
+        def call_with_retry(self, **kwargs):
+            self.prompts.append(kwargs["user_prompt"])
+            return "她走进图书馆。" if language == "zh" else "She visited the library."
+
+    client = Client()
+    generator = SummaryGenerator(client)
+    dates = {"timeline_version": 2, "current_date": "2026-12-31"}
+    stories = [f"day-{i}" + "查找资料。" * 400 for i in range(28)]
+    decisions = [{"choice": f"choice[{i}]"} for i in range(28)]
+    if yearly:
+        generator.generate_yearly_summary(
+            [{"start_day": i, "end_day": i, "summary": story + decisions[i]["choice"]}
+             for i, story in enumerate(stories)],
+            language=language, game_date_info=dates,
+        )
+    else:
+        generator.generate_four_week_summary(stories, decisions, language=language, game_date_info=dates)
+    assert len(client.prompts) > 2
+    assert all(len(prompt) <= 25_000 for prompt in client.prompts)
+    assert all(x not in "".join(client.prompts) for x in ("100–150", "200–300"))
+    assert client.prompts[-1].count(format_information_budget_requirement("year" if yearly else "month", language)) == 1
+    for i, story in enumerate(stories):
+        assert "".join(client.prompts[:-1]).count(story) == 1
+        assert "".join(client.prompts[:-1]).count(decisions[i]["choice"]) == 1
+    assert client.prompts[-1].count("图书馆" if language == "zh" else "library") == len(client.prompts) - 1
+
+
+def test_weekly_summary_keeps_full_continuation_and_uses_a_single_consistent_budget():
+    from config.prompts import get_weekly_summary_prompt
+
+    continuation = "图书馆里很安静。" * 100 + "在最后一页找到旧友的地址。"
+    prompt = get_weekly_summary_prompt([{
+        "event_description": "旧书被送回。", "summary": "她还书。", "choice": "翻阅",
+        "story_continuation": continuation,
+    }], {}, "zh")
+    assert "旧书被送回。" in prompt and continuation in prompt
+    assert "80-160字" in prompt and "200字" not in prompt
+
+
+def test_period_failure_cannot_reduce_only_the_successful_inputs():
+    class Client:
+        def __init__(self):
+            self.prompts = []
+
+        def call_with_retry(self, **kwargs):
+            self.prompts.append(kwargs["user_prompt"])
+            return "已找到地址。" if len(self.prompts) == 1 else "抱歉，我无法生成。"
+
+    client = Client()
+    result = SummaryGenerator(client).generate_four_week_summary(
+        ["雪" * 15000] * 3, [{"choice": "出发"}] * 3,
+        game_date_info={"timeline_version": 2, "current_date": "2026-12-31"},
+    )
+    assert result == "这4周平静地度过了。"
+    assert len(client.prompts) == 2
+
+
+@pytest.mark.parametrize("method", ["compress_narrative", "compress_story", "compress_and_extract"])
+@pytest.mark.parametrize("reply", [json.dumps({"summary": None}), "她的账户余额为50000元。"])
+def test_compression_recovery_removes_balances_and_keeps_qualitative_story(method, reply):
+    service = SummaryGenerator(_DeterministicSummaryClient([reply, reply]))
+    result = getattr(service, method)("她来到银行，账户余额为50000元。", "离开", "zh")
+    assert "银行" in result["summary"]
+    assert "50000" not in result["summary"]
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_actual_story_summary_prompts_do_not_conflict(language):
+    requests = []
+
+    class Client:
+        def call(self, **kwargs):
+            requests.append(kwargs)
+            return '{"summary": "Lin left."}'
+
+    SummaryGenerator(Client()).compress_story("Lin looked up.", "Leave.", language)
+    assert len(requests) == 1
+    assert "500" not in requests[0]["system_prompt"]
+    assert "500" not in requests[0]["user_prompt"]
+
+
+def test_reduction_passes_complete_intermediate_sentences_to_parent():
+    prompts = []
+    full = "她搬入新家。" + "檐下的雨滴答作响，" * 39 + "最后遗失了钥匙。"
+
+    class Client:
+        def call_with_retry(self, **kwargs):
+            prompts.append(kwargs["user_prompt"])
+            return full if len(prompts) <= 2 else "她在搬家时遗失了钥匙。"
+
+    result = SummaryGenerator(Client()).generate_four_week_summary(
+        ["云" * 15000, "雨" * 15000], [{"choice": "出发"}] * 2,
+        game_date_info={"timeline_version": 2, "current_date": "2026-12-31"},
+    )
+    assert result == "她在搬家时遗失了钥匙。"
+    assert len(prompts) == 3 and prompts[-1].count(full) == 2
+
+
+@pytest.mark.parametrize("text", [
+    "[2025-02-23] He delivered his manuscript.",
+    "[Days 1–28] She found her balance.",
+    "[天数 1–28] 她完成了作业。",
+])
+def test_date_labels_in_narrative_prose_are_not_json_arrays(text):
+    payload = json.dumps({"summary": text, "bonus_effects": {"mood": 2}})
+    result = SummaryGenerator(_DeterministicSummaryClient([payload])).generate_weekly_summary(
+        [{"story": "开学。"}], {}, "zh"
+    )
+    assert result == {"summary": text, "bonus_effects": {"mood": 2}}
