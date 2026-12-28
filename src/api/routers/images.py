@@ -1043,6 +1043,8 @@ async def regenerate_opening_illustration(
             status_code=400,
             detail="重新生成插画时触发了内容安全审核。请尝试使用其他描述方式。",
         )
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Opening illustration regeneration failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
