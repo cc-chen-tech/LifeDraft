@@ -2,6 +2,16 @@
 
 import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 
+// Call play *inside* the user gesture, even on players that return void
+// or throw synchronously. Keep native promises and their timing intact.
+export function requestAudioPlayback(audio: HTMLAudioElement): Promise<void> {
+  try {
+    return Promise.resolve(audio.play());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
 // WebKit can grant playback to an element, not to every future player in
 // the document. Keep the two buffers (current + lookahead) on the play page,
 // across asynchronous settings, saved-position reads and keyed chapter swaps.
@@ -38,7 +48,7 @@ export function createStoryAudioSession() {
         // Start inside the chapter tap. Reset the source-less request
         // synchronously, so nothing can start before preferences are known.
         // load() normally rejects the pending play() with AbortError.
-        void audio.play().catch(() => {});
+        void requestAudioPlayback(audio).catch(() => {});
         audio.load();
       }
     },

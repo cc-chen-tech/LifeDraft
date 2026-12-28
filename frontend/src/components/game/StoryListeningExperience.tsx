@@ -44,7 +44,7 @@ import { cn } from "@/lib/utils";
 import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { StoryAudioBuffer, type StoryAudioSession } from "./StoryAudioBuffer";
+import { requestAudioPlayback, StoryAudioBuffer, type StoryAudioSession } from "./StoryAudioBuffer";
 import { StoryReadingPane } from "./StoryReadingPane";
 import { StoryCastSettings, type Cast, type CastChange } from "./StoryCastSettings";
 import { VoicePicker } from "./VoicePicker";
@@ -951,7 +951,7 @@ function StoryListeningSession({
       audio.pause();
       return true;
     };
-    void audio.play().then(() => {
+    void requestAudioPlayback(audio).then(() => {
       // Keep canplay from starting a second request until playing takes ownership.
       staleRequest();
     }).catch((error: unknown) => {
