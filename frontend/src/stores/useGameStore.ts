@@ -367,17 +367,16 @@ export const useGameStore = create<GameState>()(
     },
 
     syncPlayerState: async () => {
-      const prevGameId = useSessionStore.getState().gameId;
-      const result = await useSessionStore.getState().syncPlayerState();
-      
-      // If syncPlayerState recovered from 404, it calls loadGameState which
-      // updates session state but not event state. We need to handle that case.
-      // Check if game was reloaded (result is undefined on 404 recovery)
-      if (result === undefined && prevGameId !== null) {
-        // Clear event store on 404 recovery - the new state should be clean
+      const { gameId, currentEvent, storyText } = get();
+      // Only a session reload can also clear a chapter. Protect that write
+      // both while the second GET is pending and after session listeners run.
+      const ownsEvent = () => get().gameId === gameId &&
+        get().currentEvent === currentEvent && get().storyText === storyText;
+      const result = await useSessionStore.getState().syncPlayerState(ownsEvent);
+      if (result === undefined && gameId !== null && ownsEvent()) {
         useEventStore.getState().clearCurrentEvent();
       }
-      
+
       get()._syncFromSubStores();
       return result;
     },

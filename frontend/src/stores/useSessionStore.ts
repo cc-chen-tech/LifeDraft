@@ -150,6 +150,8 @@ export function prepareGameSnapshot(state: GameStateResponse) {
 }
 
 // 浅比较辅助函数
+let latestPlayerRead = 0;
+
 const KEY_FIELDS = [
   "energy", "mood", "knowledge", "wealth", "age", "week", "current_round",
   "timeline_version", "timeline", "day_history", "save_branch",
@@ -206,7 +208,7 @@ export interface SessionState {
     hasNewOptions: boolean;
     eventStory?: string;
   } | "superseded" | void>;
-  syncPlayerState: () => Promise<unknown>;
+  syncPlayerState: (canRecover?: () => boolean) => Promise<unknown>;
   saveGame: () => Promise<void>;
   resetSession: () => void;
   setGameOver: (over: boolean) => void;
@@ -356,23 +358,36 @@ export const useSessionStore = create<SessionState>()(
       };
     },
 
-    syncPlayerState: async () => {
-      const { gameId } = get();
+    syncPlayerState: async (canRecover) => {
+      const request = ++latestPlayerRead;
+      const start = get();
+      const { gameId } = start;
+      const ownsRead = () => request === latestPlayerRead &&
+        get().gameId === gameId && get().sessionId === start.sessionId &&
+        get().playerState === start.playerState && get().progress === start.progress &&
+        get().roundInfo === start.roundInfo;
       console.log(`[syncPlayerState] Syncing player state for game ${gameId}`);
       if (!gameId) return;
 
       let state;
       try {
         state = await api.gameplay.getState(gameId);
+        // Undefined tells the game store to clear its event after a 404 reload.
+        if (!ownsRead()) return false;
       } catch (err) {
+        if (!ownsRead()) return false;
         const error = err as { status?: number; message?: string };
         if (error.status === 404 || String(error.message || "").includes("404")) {
+          const ownsReload = () => ownsRead() && (canRecover?.() ?? true);
+          if (!ownsReload()) return false;
           console.warn("[syncPlayerState] Session expired (404), reloading game to restore session...");
           try {
-            await get().loadGameState(gameId);
+            const loaded = await get().loadGameState(gameId, ownsReload);
+            if (loaded.superseded) return false;
             console.log("[syncPlayerState] Game reloaded");
             return;
           } catch (reloadErr) {
+            if (!ownsReload()) return false;
             console.error("[syncPlayerState] Failed to reload game:", reloadErr);
             throw reloadErr;
           }
