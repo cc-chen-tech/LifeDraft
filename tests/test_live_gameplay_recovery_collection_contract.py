@@ -10,7 +10,6 @@ from src.services.entity_recognition_service import EntityRecognitionService
 pytestmark = [pytest.mark.unit]
 
 
-
 class _FakeAIClient:
     def __init__(self, response: str) -> None:
         self.response = response
@@ -234,7 +233,9 @@ def test_opening_prompt_marks_life_vision_as_non_drifting_constraint() -> None:
     assert "人生愿景硬约束" in prompt
     assert "调查记者" in prompt
     assert "科技公司" in prompt
-    assert "不得改写为无关的遗产、非遗、中医传承、古代探案或武侠押镖主线" in prompt
+    assert "保留愿景指定的职业、时代和核心矛盾" in prompt
+    assert "不得改写为无关主线" in prompt
+    assert prompt.count("调查记者") == 1 and "武侠押镖" not in prompt
 
 
 def test_opening_prompt_lists_key_people_as_story_constraints() -> None:
