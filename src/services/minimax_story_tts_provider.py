@@ -12,11 +12,13 @@ import subprocess  # nosec B404 - fixed ffmpeg argv, shell execution is disabled
 import tarfile
 import tempfile
 import time
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from threading import Condition
 from typing import Any, Dict, Mapping, Optional, cast
 from urllib.parse import urlparse
 
@@ -292,6 +294,75 @@ class MiniMaxAsyncTTSClient:
             response.content,
             response.headers.get("content-type", ""),
         )
+
+
+_SCENE_BACKOFF = (3, 9, 18, 30)
+# The server sees arrivals after a WebSocket handshake. Leave one second
+# for varying connection times when a full minute of quota was used.
+_SCENE_WINDOW_SECONDS = 61.0
+
+
+class SceneRateGate:
+    """Pace chapter synthesis across both workers in this backend process."""
+
+    def __init__(self) -> None:
+        rpm = int(os.getenv("MINIMAX_TTS_RPM", "20"))
+        if rpm < 1:
+            raise ValueError("MINIMAX_TTS_RPM must be positive")
+        self._starts: deque[float] = deque(maxlen=rpm)
+        self._interval = 60.0 / rpm
+        self._next_slot = float("-inf")
+        self._changed = Condition()
+        self._waiting: dict[object, float] = {}
+
+    def defer(self, seconds: float) -> None:
+        with self._changed:
+            self._next_slot = max(self._next_slot, time.monotonic() + seconds)
+
+    def acquire(
+        self, on_progress: ProgressCallback, *, prefetch: bool = False
+    ) -> None:
+        # Prefer playback during contention. Age prefetch into the normal
+        # queue after two intervals so a long read cannot starve the next day.
+        ticket = object()
+        with self._changed:
+            priority = time.monotonic() + (2 * self._interval if prefetch else 0)
+            self._waiting[ticket] = priority
+            # Allow a full rolling window, a slot for each waiter and a
+            # shared cooldown after aging. Socket timeouts start separately.
+            deadline = (
+                priority + _SCENE_WINDOW_SECONDS
+                + len(self._waiting) * self._interval + max(_SCENE_BACKOFF)
+            )
+        try:
+            while True:
+                with self._changed:
+                    now = time.monotonic()
+                    available = self._next_slot
+                    if len(self._starts) == self._starts.maxlen:
+                        available = max(available, self._starts[0] + _SCENE_WINDOW_SECONDS)
+                    if max(now, available) >= deadline:
+                        raise TimeoutError("MiniMax scene rate limit wait exceeded budget")
+                    wait = available - now
+                    if wait <= 0:
+                        if min(self._waiting, key=self._waiting.__getitem__) is ticket:
+                            self._starts.append(now)
+                            # Allow up to six initial clips without delaying playback.
+                            earliest = now - 5 * self._interval
+                            self._next_slot = max(earliest, self._next_slot) + self._interval
+                            return
+                        self._changed.wait(timeout=min(5.0, deadline - now))
+                # No database or network I/O while holding the condition.
+                if wait > 0:
+                    time.sleep(min(5.0, wait))
+                on_progress()
+        finally:
+            with self._changed:
+                del self._waiting[ticket]
+                self._changed.notify_all()
+
+
+_scene_gate = SceneRateGate()
 
 
 class MiniMaxTTSProvider:
@@ -574,10 +645,38 @@ class MiniMaxTTSProvider:
             attempt_started_at = time.monotonic()
             telemetry_context: Optional[ModelCallContext] = None
             try:
-                telemetry_context = self._telemetry_context("tts_scene")
-                subtitles = self.websocket_client.synthesize_to_file(
-                    payload, temporary_path, on_progress=on_progress
-                )
+                # Only background jobs have a renewable lease. Interactive
+                # voice previews must not block an HTTP request on backoff.
+                retry_index = 0
+                while True:
+                    if on_progress is not None:
+                        _scene_gate.acquire(
+                            on_progress,
+                            prefetch=scene_context.get("source_type") == "recommended_prefetch",
+                        )
+                    attempt_started_at = time.monotonic()
+                    telemetry_context = replace(
+                        self._telemetry_context("tts_scene"),
+                        attempt=retry_index + 1,
+                        retry_index=retry_index,
+                    )
+                    try:
+                        subtitles = self.websocket_client.synthesize_to_file(
+                            payload, temporary_path, on_progress=on_progress
+                        )
+                        break
+                    except MiniMaxBusinessError as rejection:
+                        if not rejection.retryable or on_progress is None:
+                            raise
+                        delay = _SCENE_BACKOFF[min(retry_index, len(_SCENE_BACKOFF) - 1)]
+                        _scene_gate.defer(delay)
+                        if retry_index == len(_SCENE_BACKOFF):
+                            raise
+                        emit_model_call(
+                            telemetry_context, "failure", attempt_started_at, error=rejection
+                        )
+                        telemetry_context = None
+                        retry_index += 1
                 _report_progress(on_progress)
                 pause_after_ms = int(scene_context.get("pause_after_ms") or 0)
                 if pause_after_ms > 0:
@@ -1090,6 +1189,9 @@ class MiniMaxBusinessError(RuntimeError):
 
     def __init__(self, code: int) -> None:
         self.provider_code = str(code)
+        self.retryable = code in (1002, 1039)
+        if self.retryable:
+            self.category = "rate_limit"
         super().__init__(f"MiniMax TTS provider rejected request (code={code})")
 
 
