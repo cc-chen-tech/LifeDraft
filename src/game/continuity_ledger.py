@@ -54,14 +54,36 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 # the enclosing narration after the closing quote.
 _QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"')
 _DOCUMENT_SOURCE = re.compile(r"卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记")
-_WRITTEN_QUOTE = re.compile(r"写|记|字|笔迹|落款|标|刻")
-# A writing attribution holds until there is positive evidence of speech
-# at the quote boundary. Neither a temporal noun nor a possessive anywhere
-# in the written content decides who is speaking.
-_SPOKEN_QUOTE = re.compile(
-    r"(?:[说问答喊](?:道|着|了(?:[^说问答喊]*[句声话])?)"
-    r"|(?:^|[便后地声]|开口|抬头|转身)(?:[说问答喊]|回答|补充))$"
-)
+_WRITTEN_QUOTE = re.compile(r"[写记标刻字]|笔迹|落款")
+_SPOKEN_QUOTE = re.compile(r"(?:[说问答喊](?:道|着|了(?:[^说问答喊]*[句声话])?)|地[说问答喊])$")
+_BARE_SPEECH = ("说", "问", "答", "喊", "回答", "补充")
+
+
+def _spoken_after_document(prefix: str, lead: str) -> bool:
+    # Only a second action in the same clause can reassign a written quote.
+    # Use the existing offline segmenter for an ambiguous final word (传说
+    # versus 说). Unavailable segmentation cannot turn a document into speech.
+    if not lead.endswith(_BARE_SPEECH):
+        return False
+    reading = re.search(r"[看读][完清罢]|[拿指]着", prefix)
+    if not reading and not re.search(r"[把在]", prefix):
+        return False
+    from src.game.world_projection_coverage import _pos_tokens
+
+    tokens = _pos_tokens(lead[-80:])
+    if not tokens or tokens[-1][0] not in _BARE_SPEECH:
+        return False
+    if not reading and not any(
+        (tag == "f" and word.endswith("后")) or (tag == "v" and word.endswith("完"))
+        for word, tag in tokens[:-1]
+    ):
+        return False
+    # A nominalized answer can be the object of the writing verb, with
+    # or without a modifier: 父亲当年的回答 / 父亲当年的低声回答.
+    return not (
+        tokens[-1][0] in ("回答", "补充")
+        and any(tag == "uj" for _, tag in tokens[-3:-1])
+    )
 
 
 def _inside_document_quote(text: str, position: int) -> bool:
@@ -73,14 +95,18 @@ def _inside_document_quote(text: str, position: int) -> bool:
                 return False
             lead = introduction[source.end():].rstrip("，,：:— \t")
             clause = re.split(r"[，,；;]", lead)[-1]
+            prefix = re.split(r"[，,；;]", introduction[:source.start()])[-1]
             writing = _WRITTEN_QUOTE.search(clause)
-            # The source can be the location of writing (写在旧信上).
-            if not writing and not (
-                lead == clause and re.search(r"[写记标刻]在$", introduction[:source.start()])
-            ):
+            # The document can follow its predicate (写在旧信上), or
+            # directly contain an attributed answer (旧信上父亲的回答).
+            if not writing and not (lead == clause and (
+                re.search(r"[写记标刻]在$", prefix)
+                or ("的" in clause and clause.endswith(("回答", "补充")))
+            )):
                 return False
-            content = clause[writing.end():] if writing else clause
-            return _SPOKEN_QUOTE.search(content) is None
+            if _SPOKEN_QUOTE.search(clause):
+                return False
+            return lead != clause or not _spoken_after_document(prefix, source.group() + lead)
     return False
 
 

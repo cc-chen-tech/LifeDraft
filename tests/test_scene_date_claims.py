@@ -223,6 +223,13 @@ def test_unrelated_question_does_not_cancel_a_conflicting_date(text):
 @pytest.mark.parametrize(
     ("lead", "current"),
     [
+        ("他看完卷宗上记载的证词随即说", True),
+        ("他看完这封旧信上的字低声回答", True),
+        ("他看完旧信上写的地址后低声回答", True),
+        ("他看完旧信上的字又说", True),
+        ("他看完旧信上的字随即说", True),
+        ("他把日记写完后接着说", True),
+        ("他读完旧信上的字不紧不慢地说", True),
         ("他看完旧信上写着的那句话便说", True),
         ("他看完旧信上的字后回答", True),
         ("他看完日记里写着的字低声回答", True),
@@ -242,6 +249,14 @@ def test_unrelated_question_does_not_cancel_a_conflicting_date(text):
         ("日记里记着午后见闻", False),
         ("卷宗记着战后问答", False),
         ("日记上写着午后的回答", False),
+        ("他读完旧信上父亲当年的低声回答", False),
+        ("旧信上写着父亲读完日记后的低声回答", False),
+        ("他在卷宗上记下战后问答", False),
+        ("他在日记里写下父亲最后的回答", False),
+        ("他把日记写完后又写下父亲当年的低声回答", False),
+        ("他看完日记里记着的那段传说", False),
+        ("旧信上写着父亲当年的低声回答", False),
+        ("日记里记着他当年的低声回答", False),
         ("旧信上写着父亲当年的回答", False),
         ("日记上记着他当时的回答", False),
         ("卷宗记下了当日的问答", False),
@@ -259,7 +274,11 @@ def test_unrelated_question_does_not_cancel_a_conflicting_date(text):
 )
 @pytest.mark.parametrize(
     ("claim", "code"),
-    [("今天是三月。", "date_mismatch"), ("于谦现在三十岁。", "age_mismatch")],
+    [
+        ("今天是三月。", "date_mismatch"),
+        ("今天是1420年4月。", "date_mismatch"),
+        ("于谦现在三十岁。", "age_mismatch"),
+    ],
 )
 def test_written_content_and_later_speech_use_distinct_clocks(lead, current, claim, code):
     ledger = ContinuityLedger({"immutable_identities": {"于谦": {"relationships": ["主角"]}}})
