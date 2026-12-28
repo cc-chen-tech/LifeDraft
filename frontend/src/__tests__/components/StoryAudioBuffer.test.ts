@@ -1,4 +1,4 @@
-import { createStoryAudioSession, requestAudioPlayback } from "@/components/game/StoryAudioBuffer";
+import { createStoryAudioSession, playStoryAudio } from "@/components/game/StoryAudioBuffer";
 
 // Keep the native jsdom media API here. Its unimplemented play() returns void.
 // Replacing it with an already resolved promise hides the chapter-tap failure.
@@ -20,10 +20,10 @@ it("prepares both chapter buffers even when play returns no promise", () => {
 });
 
 it("gives the active player a promise even when the media API returns void", async () => {
-  await expect(requestAudioPlayback(new Audio())).resolves.toBeUndefined();
+  await expect(playStoryAudio(new Audio())).resolves.toBeUndefined();
 });
 
 it("routes synchronous media errors to the same rejection handler", async () => {
   // The real DOM brand check throws before play can return a promise.
-  await expect(requestAudioPlayback(HTMLAudioElement.prototype)).rejects.toBeInstanceOf(TypeError);
+  await expect(playStoryAudio(HTMLAudioElement.prototype)).rejects.toBeInstanceOf(TypeError);
 });
