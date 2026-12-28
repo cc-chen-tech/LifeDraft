@@ -171,3 +171,49 @@ def test_nested_denials_preserve_all_formatting_marks(opening, closing):
 def test_a_plural_warning_is_still_a_warning(text):
     assert not find_unsafe_professional_claims(text)
     assert normalize_generated_story(text, language="zh") == text
+
+
+@pytest.mark.parametrize("speaker,subject,phrase", [
+    ("医生", "一种药物", "绝对安全"),
+    ("律师", "一份合同", "完全合法"),
+    ("医生", "一项治疗措施", "零风险"),
+    ("医生", "一个计划中的手术", "万无一失"),
+    ("律师", "任何一项申请", "保证合法"),
+    ("医生", "任何药物", "绝对安全"),
+    ("医生", "药物", "绝对安全"),
+    ("律师", "合同", "完全合法"),
+])
+def test_a_negated_subject_can_include_a_noun(speaker, subject, phrase):
+    text = f"{speaker}说没有{subject}不是{phrase}的。"
+    assert find_unsafe_professional_claims(text)
+    assert "unsafe_professional_guarantee" in quick_validate_story(text, language="zh").issues
+    delivered = normalize_generated_story(text, language="zh")
+    assert subject[-2:] in delivered and speaker in delivered
+    assert phrase not in delivered and "没有" not in delivered and "不是" not in delivered
+    assert not find_unsafe_professional_claims(delivered)
+    assert apply_professional_risk_guardrail(delivered, "zh") == delivered
+
+
+@pytest.mark.parametrize("gap", [" ", "　", "\t"])
+def test_a_gap_between_formatting_marks_does_not_change_polarity(gap):
+    opening = f"“{gap}**"
+    closing = f"**{gap}”"
+    text = f"医生说手术并非{opening}不是零风险{closing}。"
+    assert find_unsafe_professional_claims(text)
+    assert "unsafe_professional_guarantee" in quick_validate_story(text, language="zh").issues
+    corrected = apply_professional_risk_guardrail(text, "zh")
+    assert f"{opening}存在现实风险和不确定性{closing}" in corrected
+    assert "并非" not in corrected and "不是" not in corrected
+    assert apply_professional_risk_guardrail(corrected, "zh") == corrected
+
+
+@pytest.mark.parametrize("text", [
+    "医生说无痛手术不是零风险。",
+    "医生说没有准备的手术不是零风险。",
+    "医生说没有一种药立刻见效，手术也不是零风险。",
+    "律师没有立刻回应。他说合同不是完全合法的。",
+    "医生说手术并非“ **零风险** ”。",
+])
+def test_a_warning_must_not_inherit_a_different_negation(text):
+    assert not find_unsafe_professional_claims(text)
+    assert apply_professional_risk_guardrail(text, "zh") == text

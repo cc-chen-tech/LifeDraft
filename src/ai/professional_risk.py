@@ -77,12 +77,18 @@ _EN_REPLACEMENTS = (
 _REPLACEMENTS = _ZH_REPLACEMENTS + _EN_REPLACEMENTS
 _GUARANTEE = re.compile("|".join(pattern.pattern for pattern, _ in _REPLACEMENTS), re.I)
 _SENTENCES = re.compile(r"(?<=[。！？!?；;\n])|(?<=\.)(?=\s)")
-_CLAIM_MARKS = r"""[ \t]*(?P<marks>[“‘"'「『*]*)$"""
-# A negated subject followed by a negated predicate asserts the guarantee.
-# This prefix is considered only when there is already a direct denial.
-_NEGATED_SUBJECT = re.compile(r"(?:无|莫|没有|没|未尝)(?:一[个项种例]?)?" + _CLAIM_MARKS)
+_CLAIM_MARKS = r"""(?P<marks>[ “‘"'「『*_\t\u3000]*)$"""
+# A quantified negative subject and a negative predicate together assert the
+# guarantee. Retain the noun phrase, and never reach across a clause break.
+_NEGATED_SUBJECT = re.compile(
+    r"(?:"
+    r"(?:无|莫|没有|没|未尝)"
+    r"(?:(?:任何(?:一[\u4e00-\u9fff])?|一[\u4e00-\u9fff]?)(?P<noun>[\u4e00-\u9fff]*))?"
+    r"|没有(?P<bare>(?:(?!的)[\u4e00-\u9fff])+)"
+    r")" + _CLAIM_MARKS
+)
 _DENIAL = re.compile(
-    r"""(?:(?:并非|不是|不能|无法|不可能|不)(?:完全)?|"""
+    r"""(?:(?:并非|并不|不是|不能|无法|不可能|不)(?:完全)?|"""
     r"""\b(?:is|was|are|were)(?P<neg>\s+not|n['’]t)\s+)""" + _CLAIM_MARKS,
     re.I,
 )
@@ -94,6 +100,7 @@ def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
         start = match.start()
         denial = _DENIAL.search(sentence, max(0, start - 32), start)
         prefix = ""
+        end = match.end()
         if denial:
             # Only an unambiguous declarative warning is exempt. Do not
             # leave an outer negation in front of a substituted caution.
@@ -106,14 +113,18 @@ def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
                 continue
             if outer:
                 start = outer.start()
-                prefix = outer["marks"]
+                groups = outer.groupdict()
+                prefix = groups.get("noun") or groups.get("bare") or ""
+                if prefix and re.match(r"的(?=[。！？；，、”」]|$)", sentence[end:]):
+                    end += 1
+                prefix += outer["marks"]
             elif denial["neg"]:
                 start = denial.start("neg")
                 prefix = " "
             prefix += denial["marks"]
         phrase = match.group()
         replacement = next(value for pattern, value in _REPLACEMENTS if pattern.fullmatch(phrase))
-        yield start, match.end(), prefix + replacement
+        yield start, end, prefix + replacement
 
 
 def _domain_for_sentence(sentence: str) -> Optional[RiskDomain]:
