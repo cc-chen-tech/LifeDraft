@@ -34,6 +34,7 @@ class GameLoopSession:
         "life_summary",
         "ending_review",
         "retired",
+        "commit_lock",
         "preview",
         "sse_cache",
         "_sse_event_id",
@@ -62,6 +63,7 @@ class GameLoopSession:
         self.life_summary: Optional["LifeSummaryJob"] = None
         self.ending_review: Optional["EndingReview"] = None
         self.retired = False
+        self.commit_lock = threading.RLock()
         self.preview: Optional["SavePointPreview"] = None
         # SSE reconnection support: cache story chunks with event IDs
         self.sse_cache: list[str] = []
@@ -231,6 +233,7 @@ class SessionStore:
         language: str = "zh",
         *,
         preview: Optional["SavePointPreview"] = None,
+        only_if_absent: bool = False,
     ) -> GameLoopSession:
         """Create or update a session.
 
@@ -245,24 +248,28 @@ class SessionStore:
             pass
 
         with self._lock:
+            existing_session = self._sessions.get(key)
+            # A slow cold load must not rebind a newer owner or displace a preview.
+            if only_if_absent and existing_session is not None and not existing_session.is_expired:
+                return existing_session
+            if existing_session is not None and (
+                existing_session.is_expired or existing_session.preview is not None or preview is not None
+            ):
+                self._retire_locked(key)
+                existing_session = None
             if isinstance(game_loop, GameLoop):
                 game_loop.resume_period_summaries()
-            existing_session = self._sessions.get(key)
-            if (
-                existing_session is not None
-                and not existing_session.is_expired
-                and existing_session.preview is None
-                and preview is None
-            ):
+            if existing_session is not None:
                 # ★ Preserve cache: Update game_loop reference but keep cached options
-                if existing_session.game_loop is not game_loop:
-                    if isinstance(existing_session.game_loop, GameLoop):
-                        existing_session.game_loop.cancel_period_summaries()
-                    existing_session.event_generation = EventGenerationCoordinator()
-                    existing_session.life_summary = None
-                    existing_session.ending_review = None
-                existing_session.game_loop = game_loop
-                existing_session.language = language
+                with existing_session.commit_lock:
+                    if existing_session.game_loop is not game_loop:
+                        if isinstance(existing_session.game_loop, GameLoop):
+                            existing_session.game_loop.cancel_period_summaries()
+                        existing_session.event_generation = EventGenerationCoordinator()
+                        existing_session.life_summary = None
+                        existing_session.ending_review = None
+                    existing_session.game_loop = game_loop
+                    existing_session.language = language
                 existing_session.touch()
                 logger.info(
                     f"Session updated: {key}, "
@@ -270,8 +277,6 @@ class SessionStore:
                 )
                 return existing_session
 
-            if existing_session is not None:
-                self._retire_locked(key)
             session = GameLoopSession(
                 game_loop=game_loop,
                 game_id=game_id,
@@ -293,11 +298,11 @@ class SessionStore:
                 return True
         return False
 
-    def discard_if_current(self, session: GameLoopSession, loop: GameLoop) -> None:
-        """Do not evict a newer load, even when put() reused the wrapper."""
+    def remove_if_current(self, session: GameLoopSession, game_loop: GameLoop) -> None:
+        """Discard a stale owner without evicting a concurrent reload, even when put reused the wrapper."""
         key = self.make_key(session.game_id, session.user_id)
         with self._lock:
-            if self._sessions.get(key) is session and session.game_loop is loop and session.preview is None:
+            if self._sessions.get(key) is session and session.game_loop is game_loop:
                 self._retire_locked(key)
 
     def remove_game_sessions(self, game_id: int) -> int:
@@ -343,10 +348,11 @@ class SessionStore:
 
     def _retire_locked(self, key: str) -> None:
         # A worker can hold the old wrapper after logout, restore or eviction.
-        session = self._sessions.pop(key)
-        session.retired = True
-        if isinstance(session.game_loop, GameLoop):
-            session.game_loop.cancel_period_summaries()
+        with self._sessions[key].commit_lock:
+            session = self._sessions.pop(key)
+            session.retired = True
+            if isinstance(session.game_loop, GameLoop):
+                session.game_loop.cancel_period_summaries()
 
     def _maybe_cleanup(self) -> None:
         """Periodically remove expired sessions."""

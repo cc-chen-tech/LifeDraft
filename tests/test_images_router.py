@@ -503,46 +503,42 @@ class TestGetImageFileEndpoint:
             app.dependency_overrides.clear()
 
 
+@pytest.fixture
+def gallery_client(app, db_session, sample_user):
+    """Use a signed owner token against the same isolated gallery as the test."""
+    from src.api.deps import create_token
+
+    app.dependency_overrides[get_session] = lambda: db_session
+    with TestClient(app) as api:
+        api.headers["Authorization"] = f"Bearer {create_token(sample_user.user_id)}"
+        yield api
+
+
 class TestGetImageEndpoint:
     """Test /{image_id} endpoint."""
 
-    @patch("src.api.routers.images.ImageService")
-    def test_get_image_success(self, mock_service_class, client):
-        """Test getting image by ID."""
-        mock_service = MagicMock()
-        mock_image = MagicMock()
-        mock_image.image_id = 1
-        mock_image.game_id = 1
-        mock_image.image_type = "character"
-        mock_image.entity_name = "Test"
-        mock_image.entity_key = "player"
-        mock_image.prompt_text = "prompt"
-        mock_image.version = 1
-        mock_image.created_at = None
-        mock_service.get_image.return_value = mock_image
-        mock_service.get_image_url.return_value = "/images/file/1/character/test.png"
-        mock_service_class.return_value = mock_service
+    def test_get_image_success(self, gallery_client, db_session, sample_user):
+        from src.database.models import Game, Image
 
-        with patch("src.api.routers.images.get_session") as mock_session_gen:
-            mock_session_gen.return_value = iter([MagicMock()])
-            response = client.get("/images/1")
+        game = Game(user_id=sample_user.user_id)
+        db_session.add(game)
+        db_session.flush()
+        image = Image(
+            game_id=game.game_id, image_type="character", entity_name="Test",
+            entity_key="player", prompt_text="prompt", is_active=True,
+            storage_path=f"{game.game_id}/character/test.png",
+        )
+        db_session.add(image)
+        db_session.commit()
+
+        response = gallery_client.get(f"/images/{image.image_id}")
 
         assert response.status_code == 200
-        data = response.json()
-        assert data["image_id"] == 1
+        assert response.json()["image_id"] == image.image_id
+        assert response.json()["prompt_used"] == "prompt"
 
-    @patch("src.api.routers.images.ImageService")
-    def test_get_image_not_found(self, mock_service_class, client):
-        """Test getting non-existent image."""
-        mock_service = MagicMock()
-        mock_service.get_image.return_value = None
-        mock_service_class.return_value = mock_service
-
-        with patch("src.api.routers.images.get_session") as mock_session_gen:
-            mock_session_gen.return_value = iter([MagicMock()])
-            response = client.get("/images/999")
-
-        assert response.status_code == 404
+    def test_get_image_not_found(self, gallery_client):
+        assert gallery_client.get("/images/999").status_code == 404
 
 
 class TestDeleteImageEndpoint:
@@ -555,23 +551,11 @@ class TestDeleteImageEndpoint:
 class TestImageMetadataEndpointsWithoutProviderConfig:
     """Image metadata lookups should not require image generation credentials."""
 
-    def test_get_missing_image_returns_404_without_image_api_key(self, app, monkeypatch):
+    def test_get_missing_image_returns_404_without_image_api_key(self, gallery_client, monkeypatch):
         monkeypatch.setattr(Settings, "IMAGE_API_KEY", None)
         monkeypatch.setattr(Settings, "OPENAI_API_KEY", None)
 
-        mock_db = MagicMock()
-        mock_db.query.return_value.filter.return_value.first.return_value = None
-
-        def override_get_session():
-            yield mock_db
-
-        app.dependency_overrides[get_session] = override_get_session
-        try:
-            response = TestClient(app, raise_server_exceptions=False).get("/images/999999")
-        finally:
-            app.dependency_overrides.clear()
-
-        assert response.status_code == 404
+        assert gallery_client.get("/images/999999").status_code == 404
 
     @pytest.mark.asyncio
     async def test_delete_missing_image_returns_404_without_image_api_key(self, db_session):
@@ -868,9 +852,9 @@ class TestImageFileNotFound:
 class TestInvalidParameters:
     """Test invalid parameter handling."""
 
-    def test_get_image_invalid_id(self, client):
+    def test_get_image_invalid_id(self, gallery_client):
         """Test getting image with invalid ID format."""
-        response = client.get("/images/invalid")
+        response = gallery_client.get("/images/invalid")
         assert response.status_code == 422
 
     def test_generate_image_missing_fields(self, client):

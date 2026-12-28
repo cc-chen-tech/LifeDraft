@@ -277,3 +277,32 @@ async def test_in_place_correction_of_the_same_snapshot_is_checked_on_delivery()
                 row.state_json = {**row.state_json, "day_history": []}
             assert (await api.get(url + "/" + first.json()["job_id"])).status_code == 409
             assert len(calls) == 1
+
+
+async def test_stale_summary_cleanup_cannot_discard_a_pending_rewind():
+    from src.api.services.life_summary_source import LifeSummarySource, discard_stale_session
+    from src.api.services.save_point_preview import open_preview
+
+    with saved_story(REPLY, current=False) as (game, user, loop, calls):
+        settle(game, loop)
+        point = get_game_db().create_save_point(game, user, loop.player_state, "寄出家书")
+        url = f"/api/games/{game}"
+        async with client_for(user) as api:
+            first = await api.post(url + "/summary", json={"weeks": None})
+            await finish(api, url + "/summary", first)
+            replace_in_other_session(game, loop)
+            pending = open_preview(point, user)
+            try:
+                source = LifeSummarySource.capture(game, user, None, pending.game_loop.player_state)
+                assert not source.saved(fresh=True)
+                discard_stale_session(pending, pending.game_loop, source.matches)
+                assert session_store.get(game, user) is pending
+                assert (await api.get(url + "/summary/" + first.json()["job_id"])).status_code == 404
+                for reply in (await api.post(url + "/summary", json={"weeks": None}), await api.get(url + "/ending")):
+                    assert reply.status_code == 409
+                    assert reply.json()["detail"] == "save_point_confirmation_required"
+                assert len(calls) == 1
+                confirm = await api.post(url + "/confirm-save-point", headers={"If-Match": pending.preview.etag})
+                assert confirm.status_code == 200
+            finally:
+                pending.game_loop.shutdown()

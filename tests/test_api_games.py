@@ -5,11 +5,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-# API tests - games endpoints
-pytestmark = pytest.mark.api
-
 from src.api.main import app
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+
+# API tests - games endpoints
+pytestmark = pytest.mark.api
 
 
 @pytest.fixture
@@ -366,42 +366,46 @@ class TestListGames:
         mock_db.list_saved_games.assert_called_with(1, limit=5)
 
 
+@pytest.fixture
+def saved_owner(request):
+    """Exercise the actual restore and branch lookup against one owned SQLite snapshot."""
+    from scripts.model_smoke import _create_owned_fixture
+    from src.api.deps import create_token
+    from src.api.session_store import session_store
+    from src.database.singletons import get_game_db
+    from src.game.state import PlayerState
+
+    request.getfixturevalue("isolated_story_settings")
+    user, game = _create_owned_fixture(language="zh")
+    db = get_game_db()
+    assert db.save_game_progress(game, PlayerState(player_name="Test", age=28))
+    try:
+        yield db, game, user, {"Authorization": f"Bearer {create_token(user)}"}
+    finally:
+        owner = session_store.get(game, user)
+        if owner:
+            session_store.remove(game, user)
+            owner.game_loop.shutdown()
+
+
+def assert_restored(response, game, user):
+    from src.api.session_store import session_store
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["game_id"] == game and isinstance(data["game_id"], int)
+    assert data["player_state"]["player_name"] == "Test"
+    assert isinstance(data["progress"], dict) and isinstance(data["round_info"], dict)
+    assert data["current_event"] is None
+    assert session_store.get(game, user).game_loop.player_state.player_name == "Test"
+
+
 class TestLoadGame:
     """Tests for GET /api/games/{game_id}."""
 
-    def test_load_game_success(self, client, mock_db, mock_session_store, mock_auth, auth_headers):
-        """Test loading an existing game."""
-        mock_db.load_saved_game.return_value = {
-            "player_state": {"player_name": "Test"},
-            "character_settings": {"era": {"era_description": "现代"}},
-        }
-
-        with patch("src.api.routers.games.GameLoop") as MockLoop:
-            mock_game_loop = MagicMock()
-            mock_game_loop.get_state.return_value = MagicMock(
-                to_dict=lambda: {"player_name": "Test"}
-            )
-            mock_game_loop.get_progress.return_value = {}
-            mock_game_loop.get_round_info.return_value = {}
-            mock_game_loop.current_event = None
-            MockLoop.return_value = mock_game_loop
-
-            response = client.get("/api/games/1", headers=auth_headers)
-
-            assert response.status_code == 200
-            data = response.json()
-            # Schema validation: GameStateResponse
-            assert "game_id" in data
-            assert isinstance(data["game_id"], int)
-            assert "player_state" in data
-            assert isinstance(data["player_state"], dict)
-            assert "progress" in data
-            assert isinstance(data["progress"], dict)
-            assert "round_info" in data
-            assert isinstance(data["round_info"], dict)
-            assert "current_event" in data
-            # Value check
-            assert data["game_id"] == 1
+    def test_load_game_success(self, client, saved_owner):
+        _, game, user, headers = saved_owner
+        assert_restored(client.get(f"/api/games/{game}", headers=headers), game, user)
 
     def test_load_game_not_found(self, client, mock_db, mock_auth, auth_headers):
         """Test loading a non-existent game."""
@@ -541,46 +545,10 @@ class TestDeleteGame:
 class TestGetActiveGame:
     """Tests for GET /api/games/active - 服务端会话恢复"""
 
-    def test_get_active_game_success(
-        self, client, mock_db, mock_session_store, mock_auth, auth_headers
-    ):
-        """Test getting active game when user has one."""
-        # 设置用户有活跃游戏
-        mock_db.get_active_game.return_value = 1
-        mock_db.load_saved_game.return_value = {
-            "player_state": {"player_name": "Test"},
-            "character_settings": {"era": {"era_description": "现代"}},
-        }
-
-        with patch("src.api.routers.games.GameLoop") as MockLoop:
-            mock_game_loop = MagicMock()
-            mock_game_loop.get_state.return_value = MagicMock(
-                to_dict=lambda: {"player_name": "Test"}
-            )
-            mock_game_loop.get_progress.return_value = {}
-            mock_game_loop.get_round_info.return_value = {}
-            mock_game_loop.current_event = None
-            MockLoop.return_value = mock_game_loop
-
-            response = client.get("/api/games/active", headers=auth_headers)
-
-            assert response.status_code == 200
-            data = response.json()
-            # Schema validation: GameStateResponse
-            assert "game_id" in data
-            assert isinstance(data["game_id"], int)
-            assert "player_state" in data
-            assert isinstance(data["player_state"], dict)
-            assert "progress" in data
-            assert isinstance(data["progress"], dict)
-            assert "round_info" in data
-            assert isinstance(data["round_info"], dict)
-            assert "current_event" in data
-            # Value check
-            assert data["game_id"] == 1
-            # 验证调用了正确的方法
-            mock_db.get_active_game.assert_called_once_with(1)
-            mock_session_store.put.assert_called_once()
+    def test_get_active_game_success(self, client, saved_owner):
+        db, game, user, headers = saved_owner
+        db.set_active_game(user, game)
+        assert_restored(client.get("/api/games/active", headers=headers), game, user)
 
     def test_get_active_game_no_active_game(self, client, mock_db, mock_auth, auth_headers):
         """Test getting active game when user has none."""
@@ -646,30 +614,11 @@ class TestSetActiveGame:
             # 验证设置了活跃游戏
             mock_db.set_active_game.assert_called_once_with(1, 1)
 
-    def test_load_game_sets_active(
-        self, client, mock_db, mock_session_store, mock_auth, auth_headers
-    ):
-        """Test that loading a game sets it as active."""
-        mock_db.load_saved_game.return_value = {
-            "player_state": {"player_name": "Test"},
-            "character_settings": {"era": {"era_description": "现代"}},
-        }
-
-        with patch("src.api.routers.games.GameLoop") as MockLoop:
-            mock_game_loop = MagicMock()
-            mock_game_loop.get_state.return_value = MagicMock(
-                to_dict=lambda: {"player_name": "Test"}
-            )
-            mock_game_loop.get_progress.return_value = {}
-            mock_game_loop.get_round_info.return_value = {}
-            mock_game_loop.current_event = None
-            MockLoop.return_value = mock_game_loop
-
-            response = client.get("/api/games/1", headers=auth_headers)
-
-            assert response.status_code == 200
-            # 验证设置了活跃游戏
-            mock_db.set_active_game.assert_called_once_with(1, 1)
+    def test_load_game_sets_active(self, client, saved_owner):
+        db, game, user, headers = saved_owner
+        assert db.get_active_game(user) is None
+        assert client.get(f"/api/games/{game}", headers=headers).status_code == 200
+        assert db.get_active_game(user) == game
 
     def test_delete_other_game_keeps_active(
         self, client, mock_db, mock_session_store, mock_auth, auth_headers

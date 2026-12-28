@@ -39,6 +39,10 @@ def discard_stale_session(
     # A settlement can temporarily get ahead of its database write. Wait
     # for it, then recheck both sides before dropping this particular loop.
     with _get_game_state_lock(session.game_id), loop._daily_mutation_lock:
+        # A preview deliberately differs from the committed story until
+        # confirmation. It owns a separate session under the same game ID.
+        if session.preview is not None:
+            return
         live = loop.get_state()
         if session.game_loop is not loop or session.retired or live is None or not matches(live):
             return
@@ -50,7 +54,7 @@ def discard_stale_session(
             except StaleGameState:
                 pass
         if loop.get_state() is live and matches(live):
-            session_store.discard_if_current(session, loop)
+            session_store.remove_if_current(session, loop)
 
 
 @dataclass

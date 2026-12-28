@@ -55,7 +55,7 @@ def saved_weekly_result(
         ):
             raise EventGenerationConflict(STALE)
         data = get_game_db().load_game_state(game_id)
-        if not data or not _same_chapter(loop.player_state, PlayerState.from_dict(data)):
+        if not _attached(loop, session) or not data or not _same_chapter(loop.player_state, PlayerState.from_dict(data)):
             raise EventGenerationConflict(STALE)
         marker = data.get("resume_view") or {}
         history = data.get("round_history") or []
@@ -99,7 +99,7 @@ def settle_weekly_choice(
     tx = GenerationSnapshot.start(loop, game_id, session)
     tx.draft._finalizer.defer_post_week_enrichment = True
     event = tx.draft.current_event
-    if request.reconnect or event is None or event != request.event:
+    if not _attached(loop, session) or request.reconnect or event is None or event != request.event:
         raise EventGenerationConflict(STALE)
     if not request.matches(event.event_id, event.revision):
         raise ValueError("stale_event_revision")

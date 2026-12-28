@@ -13,7 +13,6 @@ from src.services.life_summary_parts import split_history
 
 pytestmark = [pytest.mark.unit]
 
-
 STORY_HISTORY = [
     {
         "week": 0,

@@ -17,6 +17,7 @@ import { FeedbackNotice, FormField, Surface } from "@/components/story101";
 import { INPUT_LIMITS } from "@/types/input-limits.generated";
 import { isWithinInputLimit } from "@/lib/inputLimits";
 import { api, type LifeSummaryProgress } from "@/lib/api";
+import { hasReadableOptions, storySourceDigest } from "@/lib/storySource";
 import { streamRewrite } from "@/lib/sse";
 import { useGameStore } from "@/stores/useGameStore";
 import type { CurrentEventData, EventOption, StoryDeliveryNotice } from "@/lib/types";
@@ -167,6 +168,8 @@ export function ChatBar({
     eventId?: string;
     revision?: number;
     storyDate?: string;
+    saveBranch?: string;
+    digest?: string;
     language: "zh" | "en";
     hasEvent: boolean;
   } | null>(null);
@@ -189,6 +192,8 @@ export function ChatBar({
     const source = {
       gameId, storyText, eventId: currentEvent?.event_id, revision: currentEvent?.revision,
       storyDate: currentEvent?.story_date,
+      saveBranch: currentEvent?.save_branch,
+      digest: currentEvent && hasReadableOptions(currentEvent.options) ? storySourceDigest(currentEvent) : undefined,
       language: resolveDailyTransitionLanguage(playerState),
       hasEvent: Boolean(currentEvent),
     };
@@ -427,10 +432,12 @@ export function ChatBar({
           errorMsg.includes("404") || 
           errorMsg.includes("No active game session");
         
-        if (!isRetry && isSessionExpired) {
+        if (!isRetry && isSessionExpired && useGameStore.getState().gameId === gameId) {
           console.log("[ChatBar] Session expired, attempting to restore...");
           try {
-            await useGameStore.getState().syncState();
+            // A successful read can restore chat without owning the current chapter.
+            const restored = await useGameStore.getState().syncState();
+            if (!restored || useGameStore.getState().gameId !== gameId) throw err;
             console.log("[ChatBar] Session restored, retrying chat...");
             return tryChat(true);
           } catch (restoreErr) {
@@ -477,8 +484,10 @@ export function ChatBar({
         (state.gameId === null || state.gameId === gameId) &&
         Boolean(state.currentEvent) === source.hasEvent &&
         state.currentEvent?.story_date === source.storyDate &&
+        state.currentEvent?.save_branch === source.saveBranch &&
         state.currentEvent?.event_id === source.eventId &&
         state.currentEvent?.revision === source.revision &&
+        (!source.digest || (state.currentEvent && storySourceDigest(state.currentEvent) === source.digest)) &&
         (!source.eventId || state.storyText === storyText);
     };
     const stale = "故事版本已更新，请刷新后重新选择要改写的内容。";
@@ -525,7 +534,7 @@ export function ChatBar({
             !isCurrent() || !story || !event || payload.persisted === false ||
             (payload.request_id && payload.request_id !== requestId) ||
             event.event_description !== story ||
-            !Array.isArray(event.options) || event.options.length < 2 ||
+            !hasReadableOptions(event.options) || event.options.length < 2 ||
             (source.storyDate && event.story_date !== source.storyDate) ||
             (source.eventId && (event.event_id !== source.eventId ||
               event.revision !== (source.revision ?? 1) + 1))
@@ -536,7 +545,8 @@ export function ChatBar({
           onRewriteComplete?.(story, event);
           rewriteSourceRef.current = {
             ...source, storyText: story, eventId: event?.event_id, revision: event?.revision,
-            storyDate: event?.story_date, hasEvent: Boolean(event),
+            storyDate: event.story_date, hasEvent: true,
+            digest: storySourceDigest({ ...event, story, options: event.options, save_branch: source.saveBranch }),
           };
           rewriteRequestRef.current = null;
           setRewriteInstruction("");
@@ -554,6 +564,7 @@ export function ChatBar({
       {
         signal: controller.signal,
         eventId: source.eventId,
+        saveBranch: source.saveBranch,
         revision: source.eventId ? source.revision ?? 1 : undefined,
         requestId: source.hasEvent ? requestId : undefined,
       },
@@ -563,16 +574,20 @@ export function ChatBar({
       const result = await submitRewrite().catch(async (err: Error) => {
         if (controller.signal.aborted || !/(404|No active game session)/.test(err.message)) throw err;
         showRewriteToast("loading", "恢复会话中...");
-        await useGameStore.getState().syncState();
-        if (!isCurrent() || controller.signal.aborted) throw new Error(stale);
+        const restored = await useGameStore.getState().syncState();
+        if (
+          restored !== "applied" || !source.digest || !source.eventId || source.revision === undefined ||
+          !isCurrent() || controller.signal.aborted
+        ) throw new Error(stale);
         return submitRewrite();
       });
       if (!controller.signal.aborted && !result.completed) {
         showRewriteToast("error", result.error?.message || "改写未完成，请重试");
       }
-    } catch {
+    } catch (error) {
       if (!controller.signal.aborted) {
-        showRewriteToast("error", isCurrent() ? "改写失败，请重试" : stale);
+        const conflict = error instanceof Error && error.message.includes("status: 409");
+        showRewriteToast("error", conflict || !isCurrent() ? stale : "改写失败，请重试");
       }
     } finally {
       if (rewriteAbortRef.current === controller) {

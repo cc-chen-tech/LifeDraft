@@ -1784,15 +1784,14 @@ async def regenerate_round_scene_image(
 async def get_image(
     image_id: int,
     db: Session = Depends(get_session),
-    user: Optional[User] = Depends(get_current_user_optional),
+    user: int = Depends(get_current_user),
 ):
-    """获取图片信息"""
-    service = ImageService(db)
-    image_model = service.get_image(image_id)
-
-    if not image_model:
+    """仅返回当前用户图库中仍可见的图片。"""
+    image_model = verify_image_ownership(db, image_id, user)
+    if not image_model.is_active:
         raise HTTPException(status_code=404, detail="图片不存在")
 
+    service = ImageService(db)
     return ImageResponse(
         image_id=int(image_model.image_id),  # type: ignore[arg-type]
         game_id=int(image_model.game_id),  # type: ignore[arg-type]

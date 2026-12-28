@@ -4,7 +4,7 @@ import logging
 import os
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Dict, Optional
 from uuid import uuid4
 
 from sqlalchemy import or_, text
@@ -126,6 +126,7 @@ class StateRepository:
         expected_event: Optional["GameEvent"] = None,
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
+        commit_guard: Optional[ContextManager[None]] = None,
         restore: Optional["SavePointSource"] = None,
     ) -> bool:
         """
@@ -234,7 +235,14 @@ class StateRepository:
                     f"save_game_progress: Game {game_id} not found in database"
                 )
 
-            db.commit()
+            if commit_guard is not None:
+                # Flush first. The snapshot guard may consume a prefetch or add a
+                # receipt, so never repeat it to verify ownership after the writes.
+                db.flush()
+                with commit_guard:
+                    db.commit()
+            else:
+                db.commit()
             if restore is not None:
                 player_state.save_branch = payload["save_branch"]
             if "scene_versions" in payload:
