@@ -101,14 +101,14 @@ def _negative_subject(sentence: str, begin: int, end: int) -> Optional[re.Match[
     phrase = subject["noun"] or subject["bare"]
     if not phrase:
         return subject
-    # A condition scopes the warning, not the subject. A bare string of
-    # ideographs alone is not evidence of a negative noun phrase.
-    if re.search(r"(?:时|就)(?=.)", phrase):
-        return None
-    if subject["bare"]:
-        from src.game.world_projection_coverage import _pos_tokens
+    # Look for an actual boundary between a condition and its subject.
+    # Compound nouns can have any number of tokens. Embedded characters
+    # in a modifier (临时合同, 就业合同) do not establish a clause break.
+    from src.game.world_projection_coverage import _pos_tokens
 
-        if len(_pos_tokens(phrase)) != 1:
+    tokens = _pos_tokens(phrase)
+    for word, tag in tokens[1:-1]:
+        if word in {"时", "就"} or tag == "r" or (tag == "f" and len(word) > 1):
             return None
     return subject
 
