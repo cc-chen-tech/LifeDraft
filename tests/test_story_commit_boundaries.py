@@ -1,7 +1,5 @@
 """Real save refusals and delayed scene publications at story replacement."""
 
-from contextlib import contextmanager
-
 import httpx
 import pytest
 from fastapi import HTTPException, Request
@@ -27,27 +25,11 @@ from tests.story_commit_fixture import (
     ORIGINAL,
     PROSE,
     REWRITE,
+    refuse_write,
     saved_story,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("isolated_story_settings")]
-
-
-@contextmanager
-def refuse_write(game_id, *, delete_scene=False):
-    engine = SessionLocal.kw["bind"]
-    assert engine.dialect.name == "sqlite" and type(game_id) is int
-    target = "DELETE ON scene_images WHEN OLD" if delete_scene else "INSERT ON game_states WHEN NEW"
-    with engine.begin() as conn:
-        conn.exec_driver_sql(
-            f"CREATE TRIGGER reject_write_{game_id} BEFORE {target}.game_id = {game_id} "
-            "BEGIN SELECT RAISE(ABORT, 'controlled write refusal'); END"
-        )
-    try:
-        yield
-    finally:
-        with engine.begin() as conn:
-            conn.exec_driver_sql(f"DROP TRIGGER reject_write_{game_id}")
 
 
 def add_scene(game_id, day=1):
