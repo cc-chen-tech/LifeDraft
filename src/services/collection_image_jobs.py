@@ -25,9 +25,9 @@ from src.services.collection_service import (
     CollectionService,
     EntityNotFoundError,
     PermissionDeniedError,
-    collection_image_types,
 )
 from src.services.image import ImageContentError, ImageProviderServiceError
+from src.services.image.collection_keys import LANDMARK_PREFIX, image_role
 from src.services.image.ownership import (
     ImageWriteConflict,
     ImageWriteOrigin,
@@ -76,6 +76,15 @@ class ImageCommand:
         fields = [self.active_key(state), self.user_id, self.feedback, self.image_id]
         return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
+    def accepts_candidate(self, image: StoredImage) -> bool:
+        # A newly rendered candidate must have the new key, never a legacy alias.
+        if self.kind == "landmark":
+            return (
+                image.image_type == "location"
+                and image.entity_key == LANDMARK_PREFIX + self.name
+            )
+        return image.image_type == self.kind
+
     def render(
         self,
         service: CollectionService,
@@ -105,7 +114,7 @@ class ImageCommand:
             result = service.generate_item_image(self.game_id, self.name, state)
         if result is None:
             raise ValueError("未生成图片")
-        if not isinstance(result, StoredImage):
+        if not isinstance(result, StoredImage) or not self.accepts_candidate(result):
             raise ImageWriteConflict()
         return result
 
@@ -227,7 +236,14 @@ def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> Collec
     result = CollectionImageStatus.model_validate(job, from_attributes=True)
     if job.status == "succeeded":
         # SQLite can reuse an image ID after deletion, even for the same name.
-        image = db.get(Image, job.image_id, populate_existing=True) if job.image_id else None
+        image = (
+            db.query(Image)
+            .filter(Image.image_id == job.image_id, image_role(job.entity_type))
+            .populate_existing()
+            .one_or_none()
+            if job.image_id
+            else None
+        )
         if (
             image is None
             or not image.is_active
@@ -336,7 +352,7 @@ def _current_origin(db: Session, command: ImageCommand) -> Optional[ImageWriteOr
         .filter(
             Image.game_id == command.game_id,
             Image.entity_name == command.name,
-            Image.image_type.in_(collection_image_types(command.kind)),
+            image_role(command.kind),
             Image.is_active.is_(True),
         )
         .order_by(Image.created_at.desc(), Image.image_id.desc())
@@ -451,7 +467,7 @@ def _publish(
         and candidate is not None
         and not candidate.is_active
         and asset.game_id == command.game_id
-        and asset.image_type in collection_image_types(command.kind)
+        and command.accepts_candidate(asset)
         and candidate.entity_name == command.name
         and _current_origin(db, command) == origin
     )

@@ -19,6 +19,7 @@ from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
 from src.database.models import CollectionImageJob, Game, PortraitSelection
+from src.services.image.collection_keys import image_role
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
@@ -30,11 +31,6 @@ from src.services.image_service import (ImageProviderServiceError,
 from src.services.image_storage import ImageStorageService
 
 logger = logging.getLogger(__name__)
-
-
-def collection_image_types(entity_type: str) -> Tuple[str, ...]:
-    # The image generator writes "location". Old imports used "landmark".
-    return ("location", "landmark") if entity_type == "landmark" else (entity_type,)
 
 
 class CollectionError(Exception):
@@ -447,7 +443,7 @@ class CollectionService:
             self.db.query(ImageModel)
             .filter(
                 ImageModel.game_id == game_id,
-                ImageModel.image_type.in_(collection_image_types(image_type)),
+                image_role(image_type),
                 ImageModel.is_active.is_(True),
             )
             .order_by(*order)
@@ -479,7 +475,7 @@ class CollectionService:
             self.db.query(ImageModel)
             .filter(
                 ImageModel.game_id == game_id,
-                ImageModel.image_type.in_(collection_image_types(image_type)),
+                image_role(image_type),
                 ImageModel.entity_name == entity_name,
                 ImageModel.is_active.is_(True),
             )
@@ -659,6 +655,7 @@ class CollectionService:
             game_id=game_id,
             name=landmark_name,
             description=description,
+            collection_landmark=True,
             era=era,
             defer_activation=self.defer_activation,
         )
@@ -1087,7 +1084,7 @@ class CollectionService:
         )
         rows = self.db.query(ImageModel).filter(
             ImageModel.game_id == game_id,
-            ImageModel.image_type.in_(collection_image_types(image_type)),
+            image_role(image_type),
             ImageModel.entity_name == entity_name,
         )
         assets = [StoredImage.capture(image) for image in rows.all()]
