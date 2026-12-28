@@ -3,6 +3,7 @@
 from copy import deepcopy
 from typing import Any
 
+from src.ai.summary_quality import usable_summary
 from src.ai.daily_scene import assign_consequence_ids
 from src.game.narrative_manager import NarrativeManager
 from src.game.state import PlayerState
@@ -35,7 +36,9 @@ def summary_window(
         row for row in state.four_week_summaries
         if isinstance(row, dict) and type(row.get("start_day")) is int
         and type(row.get("end_day")) is int
-        and start <= row["start_day"] <= row["end_day"] <= end and row.get("summary")
+        and start <= row["start_day"] <= row["end_day"] <= end
+        and row["end_day"] - row["start_day"] == 27
+        and row.get("timeline_version", 2) == 2 and usable_summary(row.get("summary"))
     ] if yearly else []
     return days, periods
 
@@ -46,7 +49,7 @@ def summary_source(
     """Only settled branches and the summary inputs in this window are relevant."""
     return (
         [settled_record_identity(row) for row in days],
-        [row.get("summary") for row in days] if yearly else [],
+
         [(row["start_day"], row["end_day"], row["summary"]) for row in periods],
     )
 

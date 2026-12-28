@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from src.ai.generator import EventGenerator
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.summary_generator import SummaryGenerator
+from src.game.period_summaries import decision_material, summary_text as period_text
 from src.game.state import PlayerState
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,8 @@ class YearlySummaryGenerator:
         monthly_summaries: List[Dict[str, Any]],
         decisions: List[Dict[str, Any]],
         language: str = "zh",
+        *,
+        period_summary: bool = False,
     ) -> Dict[str, Any]:
         """
         Generate yearly summary.
@@ -60,18 +63,26 @@ class YearlySummaryGenerator:
             "age": end_state.age - start_state.get("age", end_state.age),
         }
 
-        # Generate AI summary
-        summary_text = self._generate_ai_summary(
-            year,
-            start_week,
-            end_week,
-            start_state,
-            end_state,
-            changes,
-            monthly_summaries,
-            decisions,
-            language,
-        )
+        if period_summary:
+            from src.services.life_summary_parts import range_label
+
+            prompt = (
+                f"请总结{range_label(start_week + 1, end_week + 1)}的经历，保留关键选择及其后果。"
+                if language == "zh" else
+                f"Review weeks {start_week + 1} through {end_week + 1}, including decisions and consequences."
+            )
+            summary_text = SummaryGenerator.for_compatibility_generator(
+                self.ai_generator
+            ).generate_display_summary(
+                summary_kind="life", prompt=prompt, language=language,
+                evidence=decision_material(decisions, language),
+                fallback="这段经历暂时无法总结。" if language == "zh" else "Review unavailable.",
+            )
+        else:
+            summary_text = self._generate_ai_summary(
+                year, start_week, end_week, start_state, end_state, changes,
+                monthly_summaries, decisions, language,
+            )
 
         return {
             "year": year,
@@ -98,21 +109,8 @@ class YearlySummaryGenerator:
     ) -> str:
         """Generate AI summary text."""
         try:
-            # Get key decisions and events
-            key_decisions = decisions[-10:] if len(decisions) > 10 else decisions
-            decision_texts = [d.get("choice", "") for d in key_decisions]
-
-            # Get monthly summary highlights
-            summary_highlights = []
-            if weekly_summaries:
-                # Take a few representative summaries
-                if len(weekly_summaries) > 5:
-                    summary_highlights = [
-                        s.get("summary_text", "")
-                        for s in weekly_summaries[:: len(weekly_summaries) // 5]
-                    ]
-                else:
-                    summary_highlights = [s.get("summary_text", "") for s in weekly_summaries]
+            evidence = [text for item in weekly_summaries if (text := period_text(item))]
+            evidence.extend(decision_material(decisions, language))
 
             if language == "zh":
                 prompt = f"""请为第{year}年生成一段年度总结。
@@ -126,12 +124,9 @@ class YearlySummaryGenerator:
 - 年龄增长：{changes['age']}岁
 
 年度决策：{len(decisions)}个
-关键决策：{', '.join(decision_texts[:5]) if decision_texts else '无'}
 
 当前状态：精力{end_state.energy}/100，情绪{end_state.mood}/100，学识{end_state.knowledge}/100
 
-月度总结片段：
-{chr(10).join(summary_highlights[:3]) if summary_highlights else '无详细记录'}
 
 请生成一段生动的年度总结，描述这一年的主要变化、重要事件、成长和挑战。要体现这一年的整体轨迹和转折点。"""
             else:
@@ -146,12 +141,9 @@ Annual changes:
 - Age increase: {changes['age']} years
 
 Annual decisions: {len(decisions)}
-Key decisions: {', '.join(decision_texts[:5]) if decision_texts else 'None'}
 
 Current state: Energy {end_state.energy}/100, Mood {end_state.mood}/100, Knowledge {end_state.knowledge}/100
 
-Monthly summary highlights:
-{chr(10).join(summary_highlights[:3]) if summary_highlights else 'No detailed records'}
 
 Generate a vivid annual summary describing the main changes, important events, growth, and challenges of this year. Reflect the overall trajectory and turning points."""
 
@@ -159,6 +151,7 @@ Generate a vivid annual summary describing the main changes, important events, g
                 self.ai_generator
             ).generate_display_summary(
                 summary_kind="year",
+                evidence=evidence,
                 prompt=prompt,
                 language=language,
                 fallback=self._get_fallback_summary(year, changes, language),

@@ -9,7 +9,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 class _PeriodicSummaryProvider:
     def __init__(self):
         self.four_week_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -33,9 +32,7 @@ class _UserSummaryGenerator:
         return {"summary_text": "Player review", "decisions_count": len(kwargs["decisions"])}
 
 
-def _loop(
-    language: str = "zh", provider: _PeriodicSummaryProvider | None = None
-) -> GameLoop:
+def _loop(language: str = "zh", provider: _PeriodicSummaryProvider | None = None) -> GameLoop:
     return GameLoop(language=language, ai_generator=provider or _PeriodicSummaryProvider())
 
 
@@ -138,14 +135,14 @@ def test_user_summary_handles_empty_history_and_delegates_bounded_decisions() ->
     loop.player_state = PlayerState(week=7, decision_history=[])
 
     assert loop.generate_summary(3) == {
-        "start_week": 4,
+        "start_week": 5,
         "end_week": 7,
         "summary": "No decisions made during this period.",
         "highlights": [],
     }
 
     loop.player_state.decision_history = [
-        {"week": 2, "choice": "outside period"},
+        {"week": 4, "choice": "outside period"},
         {"week": 5, "choice": "inside period"},
         {"week": 7, "choice": "current week"},
     ]
@@ -155,7 +152,7 @@ def test_user_summary_handles_empty_history_and_delegates_bounded_decisions() ->
     result = loop.generate_summary(3)
 
     assert result == {"summary_text": "Player review", "decisions_count": 2}
-    assert summary_generator.calls[0]["start_week"] == 4
+    assert summary_generator.calls[0]["start_week"] == 5
     assert summary_generator.calls[0]["end_week"] == 7
     assert [item["choice"] for item in summary_generator.calls[0]["decisions"]] == [
         "inside period",
@@ -163,3 +160,50 @@ def test_user_summary_handles_empty_history_and_delegates_bounded_decisions() ->
     ]
     assert summary_generator.calls[0]["end_state"] is loop.player_state
     assert summary_generator.calls[0]["language"] == "en"
+
+
+def test_user_summary_respects_one_inclusive_week_and_includes_daily_story_and_choice():
+    from src.game.daily_timeline import build_daily_timeline
+
+    loop = _loop()
+    loop.player_state = PlayerState(
+        week=0,
+        timeline_version=2,
+        timeline=build_daily_timeline(start_date="2026-01-01", day_index=15),
+        day_history=[
+            {"day_index": 13, "event_description": "早期记录", "choice": "等待"},
+            {"day_index": 14, "event_description": "抵达书店", "choice": "买书"},
+        ],
+    )
+    loop.yearly_summary_gen = _UserSummaryGenerator()
+    result = loop.generate_summary(1)
+    assert result["decisions_count"] == 1
+    (call,) = loop.yearly_summary_gen.calls
+    assert call["start_week"] == call["end_week"] == 2
+    assert call["decisions"][0]["event"] == "抵达书店"
+    assert call["decisions"][0]["choice"] == "买书"
+
+
+def test_compatibility_summary_does_not_relabel_short_history_as_an_entire_year():
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def generate_completion(self, **kwargs):
+            self.calls.append(kwargs["prompt"])
+            return "从求学到毕业，她读完了所有书。"
+
+    provider = Client()
+    loop = GameLoop(language="zh", ai_generator=provider)
+    loop.player_state = PlayerState(
+        week=2,
+        day_history=[
+            {"day_index": day, "event_description": f"原文[{day}]", "choice": f"选择[{day}]"}
+            for day in range(16)
+        ],
+    )
+    assert loop.generate_summary(3)["decisions_count"] == 16
+    (prompt,) = provider.calls
+    assert "第1年" not in prompt and "第1-3周" in prompt
+    for day in range(16):
+        assert prompt.count(f"原文[{day}]") == prompt.count(f"选择[{day}]") == 1

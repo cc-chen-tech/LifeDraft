@@ -52,7 +52,7 @@ def _fragments(entry: Evidence) -> Iterator[Evidence]:
     text, start = entry.text, 0
     # Position belongs to the prompt, outside the original payload. Two identical
     # passages in different positions must still be processed independently.
-    label = text.partition("；")[0]
+    label = text[:64].partition("；")[0]
 
     def fragment(end: int) -> Evidence:
         return Evidence(

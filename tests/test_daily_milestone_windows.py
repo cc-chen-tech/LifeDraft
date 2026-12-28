@@ -145,3 +145,70 @@ def test_old_milestone_cannot_start_after_switching_saves():
     loop._generate_daily_milestone_summaries(record, source_state=original)
     assert not loop.ai_generator.prompts
     assert not loop.player_state.four_week_summaries
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_annual_summary_includes_original_and_choice_for_uncovered_days(language):
+    loop = _loop(365, language)
+    state = loop.player_state
+    state.four_week_summaries = [
+        {"timeline_version": 2, "start_day": 0, "end_day": 27, "summary": "这4周平静地度过了。"},
+        {
+            "timeline_version": 2,
+            "start_day": 28,
+            "end_day": 55,
+            "summary": "完整记录仍保存在事件账本中。",
+        },
+        {"timeline_version": 2, "start_day": 56, "end_day": 83, "summary": "账户余额为50000元。"},
+        {"timeline_version": 2, "start_day": 84, "end_day": 363, "summary": "bad-window"},
+    ]
+    state.day_history[-1].update(summary="compressed", summary_milestones=["yearly"])
+    assert loop._generate_daily_milestone_summaries(state.day_history[-1])
+    (prompt,) = loop.ai_generator.prompts
+    for i in range(1, 366):
+        assert prompt.count(f"story[{i}]") == prompt.count(f"choice[{i}]") == 1
+    assert all(row["summary"] not in prompt for row in state.four_week_summaries)
+
+
+@pytest.mark.parametrize("period", ["long_term", "yearly"])
+def test_failed_milestone_can_resume_without_reapplying_world_changes(period):
+    days = 28 if period == "long_term" else 365
+    loop = _loop(days, "zh")
+    state = loop.player_state
+    record = state.day_history[-1]
+    record.update(
+        summary_milestones=[period],
+        postprocessing_status="pending",
+        postprocessing={"entities_materialized": {}, "world": {}, "narrative": {}},
+    )
+    loop._daily_postprocess_persist_callback = lambda: True
+    name = "generate_four_week_summary" if days == 28 else "generate_yearly_summary"
+    placeholder = "这4周平静地度过了。" if days == 28 else "这一年充满了各种经历。"
+    attempts = iter((placeholder, "故事主线得以延续。"))
+    setattr(loop.ai_generator, name, lambda *args, **kwargs: next(attempts))
+    loop._process_daily_record(record["event_id"])
+    assert record["postprocessing_status"] == "failed"
+    assert not state.four_week_summaries and not state.yearly_summaries
+    loop._queue_daily_postprocessing = loop._process_daily_record
+    loop._retry_pending_daily_postprocessing()
+    assert record["postprocessing_status"] == "complete"
+    (saved,) = state.four_week_summaries + state.yearly_summaries
+    assert saved["summary"] == "故事主线得以延续。"
+
+
+def test_loading_a_previous_completed_placeholder_only_repairs_its_summary():
+    loop = _loop(28, "zh")
+    record = loop.player_state.day_history[-1]
+    record.update(summary_milestones=["long_term"], postprocessing_status="complete")
+    loop.player_state.four_week_summaries = [
+        {"timeline_version": 2, "start_day": 0, "end_day": 27, "summary": "这4周平静地度过了。"}
+    ]
+    loop._daily_postprocess_persist_callback = lambda: True
+    loop._queue_daily_postprocessing = loop._process_daily_record
+    loop._retry_pending_daily_postprocessing()
+    loop._retry_pending_daily_postprocessing()
+    assert len(loop.ai_generator.prompts) == 1
+    (saved,) = loop.player_state.four_week_summaries
+    assert saved["summary"] == "four weeks"
+    assert record["postprocessing_status"] == "complete"
+    assert "postprocessing" not in record

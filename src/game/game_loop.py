@@ -15,11 +15,15 @@ from src.ai.generator import EventGenerator
 from src.ai.harness.quality_level import QualityLevel
 from src.ai.models import EventOption, GameEvent
 from src.ai.story_exceptions import StoryGenerationFailure
+from src.ai.summary_quality import usable_summary
 from src.game.character_creation import CharacterCreator
 from src.game.decisions import process_decision
 from src.game.historical_summary_selector import HistoricalSummarySelector
 from src.game.narrative_manager import NarrativeManager
 from src.game.parallel_postprocessor import ParallelPostProcessor
+from src.game.period_summaries import (
+    needs_period_repair, stored_period, store_period, summary_text as period_text,
+)
 from src.game.round.system_mixin import RoundSystemMixin
 from src.game.state import PlayerState
 from src.game.story_service import StoryService
@@ -44,7 +48,7 @@ class GameLoop(RoundSystemMixin):
         four_week_summary = None
         if self.player_state and self.player_state.four_week_summaries:
             latest = self.player_state.four_week_summaries[-1]
-            four_week_summary = latest.get("summary") or latest.get("combined_summary")
+            four_week_summary = period_text(latest) or None
 
         yearly_summary = None
         if (
@@ -53,7 +57,7 @@ class GameLoop(RoundSystemMixin):
             and random.random() < 0.5
         ):
             latest = self.player_state.yearly_summaries[-1]
-            yearly_summary = latest.get("summary") or latest.get("summary_text")
+            yearly_summary = period_text(latest) or None
             logger.info("Including yearly summary in event generation context")
         return four_week_summary, yearly_summary
 
@@ -418,7 +422,11 @@ class GameLoop(RoundSystemMixin):
             record
             for record in self.player_state.day_history
             if isinstance(record, dict)
-            and record.get("postprocessing_status") in {"pending", "failed"}
+            and (
+                record.get("postprocessing_status") in {"pending", "failed"}
+                or (record.get("postprocessing_status") == "complete"
+                    and needs_period_repair(self.player_state, record))
+            )
         ]
         if not pending:
             return
@@ -505,13 +513,19 @@ class GameLoop(RoundSystemMixin):
             if record is not None:
                 source = settled_record_identity(record)
             threads = NarrativeManager.daily_storyline_snapshot(state)
-        if record is None or record.get("postprocessing_status") == "complete":
+        if record is None:
             return
+        # Some earlier saves marked an unavailable period as successful. Only
+        # repair the period, even if an old save predates extraction receipts.
+        repair = record.get("postprocessing_status") == "complete"
+        if repair and not needs_period_repair(state, record):
+            return
+        repair = repair or bool(record.get("postprocessing_milestone_only"))
         try:
             # The daily patch and its receipt were saved together. A later
             # milestone or persistence failure must not replay the patch.
             receipt = record.get("postprocessing")
-            if not (isinstance(receipt, dict) and "entities_materialized" in receipt):
+            if not repair and not (isinstance(receipt, dict) and "entities_materialized" in receipt):
                 narrative, world, entities = self._extract_daily_enrichment(state, record, threads)
                 with lock:
                     record = find_record()
@@ -528,6 +542,8 @@ class GameLoop(RoundSystemMixin):
                 record = find_record()
                 if record is None:
                     return
+                if repair:
+                    record["postprocessing_milestone_only"] = True
                 record["postprocessing_status"] = "failed"
                 record["postprocessing_error"] = str(exc)
             logger.warning("Daily post-processing failed for %s: %s", event_id, exc)
@@ -538,12 +554,15 @@ class GameLoop(RoundSystemMixin):
                     return
                 record["postprocessing_status"] = "complete"
                 record.pop("postprocessing_error", None)
+                record.pop("postprocessing_milestone_only", None)
 
         if not self._persist_daily_postprocess_state():
             with lock:
                 record = find_record()
                 if record is None or record.get("postprocessing_status") != "complete":
                     return
+                if repair:
+                    record["postprocessing_milestone_only"] = True
                 record["postprocessing_status"] = "failed"
                 record["postprocessing_error"] = (
                     "daily post-processing persistence was not confirmed"
@@ -617,12 +636,7 @@ class GameLoop(RoundSystemMixin):
             return state.yearly_summaries if yearly else state.four_week_summaries
 
         def already_stored() -> bool:
-            return any(
-                isinstance(item, dict)
-                and item.get("timeline_version") == 2
-                and item.get("end_day") == end
-                for item in target()
-            )
+            return stored_period(target(), end, yearly) is not None
 
         with lock:
             if already_stored():
@@ -666,11 +680,14 @@ class GameLoop(RoundSystemMixin):
             for item in records:
                 day = item["day_index"]
                 if day not in covered:
+                    choice_label = "玩家选择" if self.language == "zh" else "Player choice"
+                    event = item.get("event_description") or item.get("summary") or ""
+                    choice = item.get("choice") or ""
                     summaries.append(
                         {
                             "start_day": day,
                             "end_day": day,
-                            "summary": item.get("summary") or item.get("event_description") or "",
+                            "summary": f"{event}\n{choice_label}: {choice}" if choice else event,
                         }
                     )
                     covered.add(day)
@@ -692,18 +709,10 @@ class GameLoop(RoundSystemMixin):
                 return True
             if source != summary_source(*summary_window(state, start, end, yearly), yearly):
                 return False
-            history = target()
-            position = next(
-                (
-                    i for i, item in enumerate(history)
-                    if isinstance(item, dict)
-                    and type(item.get("end_day")) is int
-                    and item["end_day"] > end
-                ),
-                len(history),
-            )
-            history.insert(
-                position,
+            if not usable_summary(summary_text):
+                raise ValueError("incomplete_period_summary")
+            store_period(
+                target(),
                 {
                     "start_day": start,
                     "end_day": end,
@@ -930,7 +939,7 @@ class GameLoop(RoundSystemMixin):
         # Get stories from the past 4 weeks
         start_week = current_week - 4
         stories = [
-            entry.get("story", "")
+            "\n".join(filter(None, (entry.get("story"), entry.get("continuation"))))
             for entry in self.player_state.story_history
             if start_week <= entry.get("week", -1) < current_week
         ]
@@ -955,6 +964,8 @@ class GameLoop(RoundSystemMixin):
                 game_date_info=self.player_state.get_game_date_info(),
             )
 
+            if not usable_summary(summary_text):
+                return
             summary_entry = {
                 "start_week": start_week,
                 "end_week": current_week - 1,
@@ -1003,6 +1014,8 @@ class GameLoop(RoundSystemMixin):
                 game_date_info=self.player_state.get_game_date_info(),
             )
 
+            if not usable_summary(summary_text):
+                return
             summary_entry = {
                 "start_week": start_week,
                 "end_week": current_week - 1,
@@ -1045,14 +1058,15 @@ class GameLoop(RoundSystemMixin):
         if not self.player_state:
             raise ValueError("Game not started.")
 
-        current_week = self.player_state.week
-        start_week = max(0, current_week - weeks)
+        from src.game.daily_timeline import narrative_week
+        from src.services.life_history import life_history
 
-        # Get decisions from the specified period
+        history = life_history(self.player_state)
+        current_week = history[-1]["week"] if history else narrative_week(self.player_state)
+        start_week = max(0, current_week - max(1, weeks) + 1)
         period_decisions = [
-            d
-            for d in self.player_state.decision_history
-            if start_week <= d.get("week", 0) <= current_week
+            {"week": entry["week"], "event": entry["story_text"], "choice": entry.get("choice_text", "")}
+            for entry in history if start_week <= entry["week"] <= current_week
         ]
 
         if not period_decisions:
@@ -1067,13 +1081,10 @@ class GameLoop(RoundSystemMixin):
                 "highlights": [],
             }
 
-        # Get state from start of period (approximate)
         start_state = self.player_state.to_dict()
-        # Rough estimate: reverse the effects
-
-        # Use yearly summary generator for flexibility
         summary = self.yearly_summary_gen.generate_summary(
-            year=1,  # ★ 修复：参数名从 period_number 改为 year
+            year=current_week // 48 + 1,
+            period_summary=True,
             start_week=start_week,
             end_week=current_week,
             start_state=start_state,

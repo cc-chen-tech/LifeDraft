@@ -374,3 +374,22 @@ async def test_next_generation_failure_keeps_an_independent_summary(mode):
         assert latest["day_history"][0]["postprocessing_status"] == "complete"
         assert state.day_history == latest["day_history"]
         assert latest["day_history"][0]["summary"] == "关内已换防。"
+
+
+async def test_repair_of_completed_milestone_replaces_only_its_invalid_database_row():
+    async with loaded_story() as (game_id, _user, loop, calls, _):
+        state = loop.player_state
+        state.day_history = [{**pending(), "day_index": 27, "summary_milestones": ["long_term"],
+                              "postprocessing_status": "complete"}]
+        state.four_week_summaries = [
+            {"timeline_version": 2, "start_day": 0, "end_day": 27, "summary": "这4周平静地度过了。"}
+        ]
+        assert get_game_db().save_game_progress(game_id, state)
+        loop._process_daily_record("prior")
+        loop._process_daily_record("prior")
+        assert len(calls) == 1
+        current = snapshots(game_id)[-1]
+        (period,) = current["four_week_summaries"]
+        assert "守军" in period["summary"]
+        assert "postprocessing" not in current["day_history"][0]
+        assert current["day_history"][0]["postprocessing_status"] == "complete"

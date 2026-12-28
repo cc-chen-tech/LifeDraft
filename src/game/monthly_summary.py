@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from src.ai.generator import EventGenerator
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.summary_generator import SummaryGenerator
+from src.game.period_summaries import decision_material
 from src.game.state import PlayerState
 
 logger = logging.getLogger(__name__)
@@ -94,9 +95,6 @@ class MonthlySummaryGenerator:
     ) -> str:
         """Generate AI summary text."""
         try:
-            # Get key decisions
-            decision_texts = [d.get("choice", "") for d in decisions]
-
             if language == "zh":
                 prompt = f"""请为第{month}个月生成一段月度总结。
 
@@ -108,7 +106,6 @@ class MonthlySummaryGenerator:
 - 学识：{changes['knowledge']:+d}
 
 本月决策：{len(decisions)}个
-关键决策：{', '.join(decision_texts[:3]) if decision_texts else '无'}
 
 当前状态：精力{current_state.energy}/100，情绪{current_state.mood}/100，学识{current_state.knowledge}/100
 
@@ -124,7 +121,6 @@ Monthly changes:
 - Knowledge: {changes['knowledge']:+d}
 
 Decisions made: {len(decisions)}
-Key decisions: {', '.join(decision_texts[:3]) if decision_texts else 'None'}
 
 Current state: Energy {current_state.energy}/100, Mood {current_state.mood}/100, Knowledge {current_state.knowledge}/100
 
@@ -135,6 +131,7 @@ Generate a vivid monthly summary describing the main changes, important events, 
             ).generate_display_summary(
                 summary_kind="month",
                 prompt=prompt,
+                evidence=decision_material(decisions, language),
                 language=language,
                 fallback=self._get_fallback_summary(month, changes, language),
                 temperature=0.7,

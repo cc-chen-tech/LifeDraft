@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from config.prompts._helpers import _build_time_context, _format_people_names
 from config.prompts.world_prompts import _LOCATION_RULES_EN, _LOCATION_RULES_ZH
+from src.ai.budgets import format_information_budget_requirement
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
 
 
@@ -56,6 +57,27 @@ Key Decisions: {decision_history[-10:] if len(decision_history) > 10 else decisi
 The summary should review this life journey, highlighting key turning points and final achievements."""
 
 
+def four_week_material(
+    stories: list, decisions: list, language: str, game_date_info: Dict[str, Any],
+) -> tuple[str, list[str]]:
+    end_date = game_date_info.get("current_date", "")
+    label = "玩家选择" if language == "zh" else "Player choice"
+    days = []
+    for i, story in enumerate(stories):
+        decision = decisions[i] if i < len(decisions) else {}
+        days.append(
+            f"[{decision.get('story_date') or ''}] {story}\n"
+            f"{label}: {decision.get('choice', '')}"
+        )
+    request = (
+        f"请总结截至{end_date}的28天，交代时间、主要经历、关键选择和影响。仅返回总结。"
+        if language == "zh"
+        else f"Summarize the 28 days ending {end_date}. "
+        "Include dates, key events, decisions and their effects. Return only the summary."
+    )
+    return request, days
+
+
 def get_four_week_summary_prompt(
     stories: list,
     decisions: list,
@@ -77,32 +99,18 @@ def get_four_week_summary_prompt(
         Formatted prompt string
     """
     if game_date_info and game_date_info.get("timeline_version") == 2:
-        end_date = game_date_info.get("current_date", "")
-        label = "玩家选择" if language == "zh" else "Player choice"
-        days = []
-        for i, story in enumerate(stories):
-            decision = decisions[i] if i < len(decisions) else {}
-            days.append(
-                f"[{decision.get('story_date') or ''}] {story}\n"
-                f"{label}: {decision.get('choice', '')}"
-            )
-        request = (
-            f"请用100–150字总结截至{end_date}的28天，交代时间、主要经历、关键选择和影响。仅返回总结。"
-            if language == "zh"
-            else f"Summarize the 28 days ending {end_date} in 100–150 words. "
-            "Include dates, key events, decisions and their effects. Return only the summary."
-        )
+        request, days = four_week_material(stories, decisions, language, game_date_info)
         return request + "\n\n" + "\n\n".join(days)
 
     stories_text = "\n\n".join([f"第{i+1}周：{s}" for i, s in enumerate(stories)])
     decisions_text = "\n".join(
-        [f"- {d.get('choice', '')}（{d.get('event', '')[:30]}...）" for d in decisions]
+        [f"- {d.get('choice', '')}（{d.get('event', '')}）" for d in decisions]
     )
 
     time_context = _build_time_context(game_date_info, language)
 
     if language == "zh":
-        return f"""请基于以下4周的故事和决策，生成一个简洁的总结（100-150字）：{time_context}
+        return f"""请基于以下4周的故事和决策，生成一个简洁的总结：{time_context}
 
 【过去4周的故事】
 {stories_text}
@@ -112,7 +120,7 @@ def get_four_week_summary_prompt(
 
 请总结这段时间的主要经历、重要决策和其影响。总结中需包含时间信息。仅返回总结文字，不要其他内容。"""
     else:
-        return f"""Generate a concise summary (100-150 words) based on the following 4 weeks of stories and decisions:{time_context}
+        return f"""Generate a concise summary based on the following 4 weeks of stories and decisions:{time_context}
 
 [Stories from the past 4 weeks]
 {stories_text}
@@ -121,6 +129,24 @@ def get_four_week_summary_prompt(
 {decisions_text}
 
 Summarize the main experiences, important decisions, and their impacts during this period. Include time context in the summary. Return only the summary text."""
+
+
+def yearly_material(
+    four_week_summaries: list, language: str, game_date_info: Dict[str, Any],
+) -> tuple[str, list[str]]:
+    end_date = game_date_info.get("current_date", "")
+    request = (
+        f"请回顾截至{end_date}的365天，交代时间范围、关键转折、成就和成长。仅返回年度回顾。"
+        if language == "zh"
+        else f"Review the 365 days ending {end_date}. "
+        "Include the time span, turning points, achievements and growth. Return only the review."
+    )
+    label = "天数" if language == "zh" else "Days"
+    periods = [
+        f"[{label} {item['start_day'] + 1}–{item['end_day'] + 1}] {item['summary']}"
+        for item in four_week_summaries
+    ]
+    return request, periods
 
 
 def get_yearly_summary_prompt(
@@ -146,18 +172,7 @@ def get_yearly_summary_prompt(
         Formatted prompt string
     """
     if game_date_info and game_date_info.get("timeline_version") == 2:
-        end_date = game_date_info.get("current_date", "")
-        request = (
-            f"请用200–300字回顾截至{end_date}的365天，交代时间范围、关键转折、成就和成长。仅返回年度回顾。"
-            if language == "zh"
-            else f"Review the 365 days ending {end_date} in 200–300 words. "
-            "Include the time span, turning points, achievements and growth. Return only the review."
-        )
-        label = "天数" if language == "zh" else "Days"
-        periods = [
-            f"[{label} {item['start_day'] + 1}–{item['end_day'] + 1}] {item['summary']}"
-            for item in four_week_summaries
-        ]
+        request, periods = yearly_material(four_week_summaries, language, game_date_info)
         return request + "\n\n" + "\n\n".join(periods)
 
     summaries_text = "\n\n".join(
@@ -170,14 +185,14 @@ def get_yearly_summary_prompt(
     time_context = _build_time_context(game_date_info, language)
 
     if language == "zh":
-        return f"""请基于以下12个月（48周）的总结，生成一个年度回顾（200-300字）：{time_context}
+        return f"""请基于以下12个月（48周）的总结，生成一个年度回顾：{time_context}
 
 【每月总结】
 {summaries_text}
 
 请总结这一年的主要成就、重要转折点、人物成长和变化。突出最具影响力的事件和决策。总结中需包含时间范围信息。仅返回总结文字，不要其他内容。"""
     else:
-        return f"""Generate a yearly review (200-300 words) based on the following 12 months (48 weeks) of summaries:{time_context}
+        return f"""Generate a yearly review based on the following 12 months (48 weeks) of summaries:{time_context}
 
 [Monthly Summaries]
 {summaries_text}
@@ -269,7 +284,7 @@ def get_story_compression_prompt(
             habits_context = "\n".join(lines)
 
     if language == "zh":
-        return f"""请将以下故事压缩为500字以内的摘要，判断事件是否已完结，评估剧情线状态，并提取伏笔种子。
+        return f"""{format_information_budget_requirement("week", language)}请压缩以下故事，判断事件是否已完结，评估剧情线状态，并提取伏笔种子。
 
 故事原文：
 {story}
@@ -278,7 +293,7 @@ def get_story_compression_prompt(
 
 【输出要求 - 必须返回JSON格式】
 {{
-  "summary": "压缩后的500字摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
+  "summary": "压缩后的摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
   "event_concluded": true,
   "storyline_updates": [
     {{
@@ -539,7 +554,7 @@ def get_story_compression_prompt(
 
 7. 只返回JSON，不要其他文本"""
     else:
-        return f"""Compress the following story into a summary of 500 characters or less, judge if the event is concluded, evaluate storyline status, and extract foreshadowing seeds.
+        return f"""{format_information_budget_requirement("week", language)} Compress the following story, judge if the event is concluded, evaluate storyline status, and extract foreshadowing seeds.
 
 Original story:
 {story}
@@ -548,7 +563,7 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
 
 [Output - MUST return JSON format]
 {{
-  "summary": "Compressed 500-char summary in third person, preserving core characters, key events, decisions and important dialogue",
+  "summary": "Compressed summary in third person, preserving core characters, key events, decisions and important dialogue",
   "event_concluded": true,
   "storyline_updates": [
     {{
@@ -858,7 +873,7 @@ def get_narrative_compression_prompt(
         )
 
     if language == "zh":
-        return f"""请将以下故事压缩为500字以内的摘要，判断事件是否已完结，并评估剧情线状态。
+        return f"""{format_information_budget_requirement("week", language)}请压缩以下故事，判断事件是否已完结，并评估剧情线状态。
 
 故事原文：
 {story}
@@ -867,7 +882,7 @@ def get_narrative_compression_prompt(
 
 【输出要求 - 必须返回JSON格式】
 {{
-  "summary": "压缩后的500字摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
+  "summary": "压缩后的摘要，第三人称视角，保留核心人物、关键事件、人物决定和重要对话内容",
   "event_concluded": true,
   "narrative_memory": {{
     "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":"","change":""}}],
@@ -920,7 +935,7 @@ def get_narrative_compression_prompt(
 
 只返回JSON，不要其他文本"""
     else:
-        return f"""Compress the following story into a summary of 500 characters or less, judge if the event is concluded, and evaluate storyline status.
+        return f"""{format_information_budget_requirement("week", language)} Compress the following story, judge if the event is concluded, and evaluate storyline status.
 
 Original story:
 {story}
@@ -929,7 +944,7 @@ Player's choice: "{choice}"{pending_context}
 
 [Output - MUST return JSON format]
 {{
-  "summary": "Compressed 500-char summary in third person, preserving core characters, key events, decisions and important dialogue",
+  "summary": "Compressed summary in third person, preserving core characters, key events, decisions and important dialogue",
   "event_concluded": true,
   "narrative_memory": {{
     "characters": [{{"name":"","desire":"","fear":"","secret":"","belief":"","intention":"","turn":"","change":""}}],
@@ -1008,33 +1023,23 @@ def get_weekly_summary_prompt(
                 round_names_zh[round_idx] if round_idx < 3 else f"第{round_idx+1}轮"
             )
             rounds_text += f"""\n【{round_name}】
-经历：{r.get('summary', '')}
+经历：{r.get('event_description') or r.get('story') or r.get('summary', '')}
 选择：{r.get('choice', '')}
 效果：{_format_effects(r.get('effects', {}), language)}
 """
             if continuation:
-                cont_brief = (
-                    continuation[:200] + "..."
-                    if len(continuation) > 200
-                    else continuation
-                )
-                rounds_text += f"后续发展：{cont_brief}\n"
+                rounds_text += f"后续发展：{continuation}\n"
         else:
             round_name = (
                 round_names_en[round_idx] if round_idx < 3 else f"Round {round_idx+1}"
             )
             rounds_text += f"""\n[{round_name}]
-Experience: {r.get('summary', '')}
+Experience: {r.get('event_description') or r.get('story') or r.get('summary', '')}
 Choice: {r.get('choice', '')}
 Effects: {_format_effects(r.get('effects', {}), language)}
 """
             if continuation:
-                cont_brief = (
-                    continuation[:200] + "..."
-                    if len(continuation) > 200
-                    else continuation
-                )
-                rounds_text += f"Follow-up: {cont_brief}\n"
+                rounds_text += f"Follow-up: {continuation}\n"
 
     # Get character name if available
     char_name = ""
@@ -1051,7 +1056,7 @@ Effects: {_format_effects(r.get('effects', {}), language)}
 本周经历：{rounds_text}
 
 请生成：
-1. 周总结文本（200字，描述这一周的整体经历和成长，包含时间信息）
+1. 周总结文本（描述这一周的整体经历和成长，包含时间信息）。{format_information_budget_requirement("week", language)}
 2. 根据本周的决策模式，给出额外属性加成（可选）
 
 【输出JSON格式】
@@ -1075,7 +1080,7 @@ Effects: {_format_effects(r.get('effects', {}), language)}
 This Week's Experience:{rounds_text}
 
 Please generate:
-1. Weekly summary text (200 words, describing overall experience and growth, including time context)
+1. Weekly summary text describing overall experience and growth, including time context. {format_information_budget_requirement("week", language)}
 2. Based on decision patterns, provide bonus attribute effects (optional)
 
 [Output JSON Format]
@@ -1201,7 +1206,7 @@ def get_combined_choice_postprocess_prompt(
     if language == "zh":
         return f"""请一次性完成两项任务，返回**一个**JSON对象（只返回JSON，不要其他文本）：
 
-【任务1：叙事压缩】压缩为500字以内的摘要（第三人称，保留核心人物、关键事件、决定与重要对话），判断事件是否完结，评估剧情线状态。
+【任务1：叙事压缩】{format_information_budget_requirement("week", language)}压缩为摘要（第三人称，保留核心人物、关键事件、决定与重要对话），判断事件是否完结，评估剧情线状态。
 【任务2：世界状态提取】提取事实更新、伏笔种子、人物习惯、位置/职业/承诺/因果链变化。
 
 故事原文：
@@ -1211,7 +1216,7 @@ def get_combined_choice_postprocess_prompt(
 
 【输出JSON结构 - 包含以下全部字段】
 {{
-  "summary": "任务1的500字摘要",
+  "summary": "任务1的摘要",
   "event_concluded": true,
   "storyline_updates": [
     {{"action": "new|resolved|continues", "description": "剧情线描述", "importance": "high|medium", "related_characters": ["人物"]}}
@@ -1256,7 +1261,7 @@ def get_combined_choice_postprocess_prompt(
     else:
         return f"""Complete both tasks in a single JSON object (return JSON only, no other text):
 
-[Task 1: Narrative compression] Compress to a summary of 500 characters or less (third person, preserving core characters, key events, decisions and important dialogue), judge whether the event is concluded, and evaluate storyline status.
+[Task 1: Narrative compression] {format_information_budget_requirement("week", language)} Summarize (third person, preserving core characters, key events, decisions and important dialogue), judge whether the event is concluded, and evaluate storyline status.
 [Task 2: World state extraction] Extract fact updates, foreshadowing seeds, character habits, and location/career/commitment/causal changes.
 
 Original story:
@@ -1266,7 +1271,7 @@ Player's choice: "{choice}"{pending_context}{facts_context}{habits_context}
 
 [Output JSON - include all of the following fields]
 {{
-  "summary": "Task 1 summary (500 chars)",
+  "summary": "Task 1 summary",
   "event_concluded": true,
   "storyline_updates": [
     {{"action": "new|resolved|continues", "description": "storyline description", "importance": "high|medium", "related_characters": ["names"]}}

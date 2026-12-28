@@ -152,3 +152,17 @@ class TestHistoricalSummarySelectionContracts:
 
         assert weekly is None
         assert yearly is None
+
+
+def test_daily_year_can_read_legacy_nested_period_evidence_without_showing_placeholders():
+    state = PlayerState(
+        week=0,
+        timeline=build_daily_timeline(start_date="2026-01-01", day_index=400),
+        timeline_version=2,
+        pending_storylines=[{"description": "旧书店"}],
+        yearly_summaries=[{"week": 47, "summaries": [
+            {"combined_summary": "林舟回到旧书店。"}, {"summary": "这4周平静地度过了。"},
+        ]}],
+    )
+    _, yearly = HistoricalSummarySelector.select_relevant_historical_summary(state)
+    assert yearly == "林舟回到旧书店。"
