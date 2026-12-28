@@ -22,7 +22,9 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def clock(monkeypatch):
-    now = [time.monotonic()]
+    # Keep the monotonic clock domain, but make whole-second waits exact
+    # even if the host clock crosses a power of two during the test.
+    now = [float(int(time.monotonic()))]
 
     def sleep(seconds):
         assert 0 < seconds <= 5
@@ -137,8 +139,7 @@ def test_throttling_is_bounded_and_authentication_is_never_retried(tmp_path, clo
     if code == 1004:
         assert len(starts) == 1
     else:
-        assert 2 <= len(starts) <= 6
-        assert 60 <= starts[-1] - starts[0] <= 100
+        assert [later - earlier for earlier, later in zip(starts, starts[1:])] == [3, 9, 18, 30]
         assert classify_model_error(cause) == "rate_limit"
     assert not list(tmp_path.iterdir())
 
