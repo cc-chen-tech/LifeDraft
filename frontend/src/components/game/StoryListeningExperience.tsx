@@ -296,6 +296,7 @@ function StoryListeningSession({
     segment.start_ms != null && segment.end_ms != null
       ? Math.max(0, segment.end_ms - segment.start_ms)
       : segment.duration_ms ?? 0;
+  const paragraphDurationMs = currentSegment ? segmentDuration(currentSegment) : 0;
   const declaredDurationMs = Math.max(
     0,
     ...segments.map((segment) => segment.end_ms ?? 0),
@@ -769,9 +770,13 @@ function StoryListeningSession({
       setStatus("playing");
       setErrorMessage("");
     };
+    const duration = segments.find((segment) => segment.paragraph_index === paragraphIndex)?.duration_ms ?? 0;
+    utterance.onboundary = (event) => {
+      if (generation !== playbackGenerationRef.current) return;
+      setPositionMs(Math.round(duration * event.charIndex / text.length));
+    };
     utterance.onend = () => {
       if (generation !== playbackGenerationRef.current) return;
-      const duration = segments.find((segment) => segment.paragraph_index === paragraphIndex)?.duration_ms ?? 0;
       const chapterComplete = paragraphIndex === paragraphs.length - 1;
       persistProgress(paragraphIndex, duration, chapterComplete, chapterComplete);
       if (restoreProviderRef.current) {
@@ -1699,6 +1704,8 @@ function StoryListeningSession({
           )}
         </div>
         <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
+          paragraphProgress={paragraphDurationMs > 0 ? positionMs / paragraphDurationMs : 0}
+          playback={status === "playing" || status === "paused" ? status : "idle"}
           open={transcriptOpen} onListen={chooseParagraph}
           onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
 

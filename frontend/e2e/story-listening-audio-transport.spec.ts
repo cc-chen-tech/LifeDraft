@@ -1,7 +1,9 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 
 const GAME_ID = 880101;
 const AUDIO_DURATION_SECONDS = 12;
+const SECOND_PARAGRAPH = '第二段：他沿着墨迹留下的线索走向河边仓库。';
+const LONG_PARAGRAPH = SECOND_PARAGRAPH + '雨点落在信封上，字迹渐渐洇开。'.repeat(20);
 const STALL_WATCHDOG_MS = 8_000;
 const FIXTURE_AUDIO_PATH = '/api/voice-reading/audio/fixture-chapter.wav';
 
@@ -30,6 +32,7 @@ type FixtureOptions = {
   failFirstAudioRequest?: boolean;
   progress?: { paragraphIndex: number; positionMs: number };
   stallFirstJobPoll?: boolean;
+  secondParagraph?: string;
 };
 
 /**
@@ -136,7 +139,7 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
   let failNextAudioRequest = options.failFirstAudioRequest === true;
   const story = [
     '第一段：雨后的书铺里，林舟发现了一封没有署名的信。',
-    '第二段：他沿着墨迹留下的线索走向河边仓库。' + (options.longStory ? '雨点落在信封上，字迹渐渐洇开。'.repeat(20) : ''),
+    options.secondParagraph ?? (options.longStory ? LONG_PARAGRAPH : SECOND_PARAGRAPH),
     '第三段：晨雾散去时，仓门后传来熟悉的脚步声。',
   ].join('\n\n');
   const timeline = {
@@ -319,7 +322,176 @@ async function expectErrorWatchdogArmed(
   return diagnostic;
 }
 
+async function installScene(page: Page, ready?: Promise<void>) {
+  const scene = {
+    scene_id: 1, week: 0, round_number: 0, stage: 'event', day_index: 0,
+    image_url: '/api/images/reader-fixture.png', scene_description: '书铺',
+  };
+  await page.route('**/api/images/reader-fixture.png', route => route.fulfill({
+    contentType: 'image/png',
+    body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+  }));
+  await page.route('**/api/images/scenes/**', async route => {
+    await ready;
+    return route.fulfill({ json: { scenes: [scene] } });
+  });
+  await page.route('**/api/images/scene/**', async route => {
+    await ready;
+    return route.fulfill({ json: scene });
+  });
+}
+
+async function openPausedReader(page: Page) {
+  await page.goto(`/play?gameId=${GAME_ID}`);
+  const blocked = page.getByText('语音已就绪，点播放继续朗读', { exact: true });
+  const pause = page.getByRole('button', { name: '暂停朗读', exact: true });
+  await expect(blocked.or(pause).first()).toBeVisible();
+  if (await blocked.isVisible()) await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+  await expectRealPlayback(page);
+  await pause.click();
+}
+
+async function seekTo(page: Page, seconds: number) {
+  await page.locator('audio[data-active="true"]').evaluate((audio: HTMLAudioElement, time) => {
+    audio.currentTime = time;
+  }, seconds);
+  await expect(page.getByRole('slider', { name: '朗读进度' })).toHaveValue(String(seconds * 1000));
+}
+
+function characterVisible(row: Locator, index: number) {
+  return row.evaluate((el, offset) => {
+    const range = document.createRange();
+    range.setStart(el.firstChild!, offset);
+    range.setEnd(el.firstChild!, offset + 1);
+    const glyph = range.getBoundingClientRect();
+    const pane = el.parentElement!.getBoundingClientRect();
+    return glyph.top >= pane.top && glyph.bottom <= pane.bottom
+      && el.contains(document.elementFromPoint(glyph.x + glyph.width / 2, glyph.y + glyph.height / 2));
+  }, index);
+}
+
 test.describe('StoryListeningExperience audio transport', () => {
+  test('follows a long paragraph through its last line and respects manual reading', async ({ page, isMobile }) => {
+    if (isMobile) await page.setViewportSize({ width: 393, height: 727 });
+    await installFixture(page, { longStory: true });
+    await openPausedReader(page);
+
+    const story = page.getByRole('region', { name: '故事正文' });
+    const second = story.getByRole('button').nth(1);
+    const bottomOverflow = () => second.evaluate(row =>
+      row.getBoundingClientRect().bottom - row.parentElement!.getBoundingClientRect().bottom);
+    // The second paragraph occupies seconds 4 through 8.
+    await seekTo(page, 4);
+    // The fixed mobile dock must not cover the bottom of the reading area.
+    await expect.poll(() => story.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.left + box.width / 2, box.bottom - 2));
+    })).toBe(true);
+    const overflow = await bottomOverflow();
+    expect(overflow).toBeGreaterThan(0);
+    await seekTo(page, 6);
+    const remaining = await bottomOverflow();
+    expect(remaining).toBeGreaterThan(0);
+    expect(remaining).toBeLessThan(overflow);
+    await seekTo(page, 7.8);
+    await expect.poll(() => characterVisible(second, LONG_PARAGRAPH.length - 1)).toBe(true);
+    await seekTo(page, 4);
+    await expect.poll(bottomOverflow).toBeCloseTo(overflow, 0);
+
+    await story.press('Home');
+    await expect.poll(() => story.evaluate(el => el.scrollTop)).toBe(0);
+    await seekTo(page, 7.8);
+    expect(await story.evaluate(el => el.scrollTop)).toBe(0);
+    await page.getByRole('button', { name: '回到正在朗读' }).click();
+    await expect.poll(() => characterVisible(second, LONG_PARAGRAPH.length - 1)).toBe(true);
+    await expect(page.getByRole('dialog', { name: '你的选择' })).toHaveCount(0);
+  });
+
+  test('keeps the spoken line visible across uneven line breaks and reflow while paused', async ({ page }) => {
+    // Half the characters occupy just a few lines, followed by many short replies.
+    const intro = '雨点落在信封上，字迹渐渐洇开。'.repeat(10);
+    const replies = '\n嗯。'.repeat(intro.length / 3);
+    await installFixture(page, { secondParagraph: intro + '灯' + replies });
+    await openPausedReader(page);
+    const story = page.getByRole('region', { name: '故事正文' });
+    const second = story.getByRole('button').nth(1);
+    await seekTo(page, 6);
+    await expect.poll(() => characterVisible(second, intro.length)).toBe(true);
+    await story.evaluate(el => { el.style.width = '55%'; });
+    await expect.poll(() => characterVisible(second, intro.length)).toBe(true);
+  });
+
+  test('keeps playback controls and the long paragraph visible when the illustration arrives late', async ({ page, isMobile }) => {
+    if (isMobile) await page.setViewportSize({ width: 320, height: 568 });
+    await installFixture(page, { longStory: true });
+    let showImage!: () => void;
+    await installScene(page, new Promise<void>(resolve => { showImage = resolve; }));
+    await openPausedReader(page);
+    await seekTo(page, 7.8);
+    const second = page.getByRole('region', { name: '故事正文' }).getByRole('button').nth(1);
+    await expect.poll(() => characterVisible(second, LONG_PARAGRAPH.length - 1)).toBe(true);
+    showImage();
+    await expect(page.locator('[data-reader-image="ready"]')).toBeVisible();
+    await expect.poll(() => characterVisible(second, LONG_PARAGRAPH.length - 1)).toBe(true);
+    await expect(page.getByRole('button', { name: '播放朗读', exact: true })).toBeInViewport({ ratio: 1 });
+  });
+
+  test('returning from the choices keeps the spoken line below the sticky player', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await installFixture(page, { longStory: true });
+    await installScene(page);
+    await openPausedReader(page);
+    const story = page.getByRole('region', { name: '故事正文' });
+    const second = story.getByRole('button').nth(1);
+    await seekTo(page, 7.8);
+    await story.press('Home');
+    const resume = page.getByRole('button', { name: '回到正在朗读' });
+    await expect(resume).toBeVisible();
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await resume.click();
+    await expect.poll(() => characterVisible(second, Math.floor(LONG_PARAGRAPH.length * 0.95))).toBe(true);
+    await seekTo(page, 4);
+    await expect.poll(() => characterVisible(second, 0)).toBe(true);
+  });
+
+  test('a natural paragraph change keeps the same choice under the finger', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await installFixture(page, { longStory: true });
+    await installScene(page);
+    await openPausedReader(page);
+    await expect(page.locator('[data-reader-image="ready"]')).toBeVisible();
+    await seekTo(page, 2);
+    await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+    // Scroll the outer page to the choices without touching the transcript.
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    const rows = page.getByRole('region', { name: '故事正文' }).getByRole('button');
+    await expect(rows.first()).toHaveAttribute('aria-current', 'true');
+    const option = page.getByRole('button', { name: /先询问掌柜/ });
+    const point = await option.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    const hitsOption = () => option.evaluate((el, { x, y }) => el.contains(document.elementFromPoint(x, y)), point);
+    expect(await hitsOption()).toBe(true);
+    await expect(rows.nth(1)).toHaveAttribute('aria-current', 'true');
+    expect(await hitsOption()).toBe(true);
+  });
+
+  test('clears the dock when only the viewport height changes at the minimum pane size', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 548 });
+    await installFixture(page, { longStory: true });
+    await installScene(page);
+    await openPausedReader(page);
+    await expect(page.locator('[data-reader-image="ready"]')).toBeVisible();
+    const rows = page.getByRole('region', { name: '故事正文' }).getByRole('button');
+    await seekTo(page, 0);
+    await expect.poll(() => characterVisible(rows.first(), 0)).toBe(true);
+    await seekTo(page, 7.8);
+    await expect.poll(() => characterVisible(rows.nth(1), LONG_PARAGRAPH.length - 1)).toBe(true);
+    await page.setViewportSize({ width: 320, height: 390 });
+    await expect.poll(() => characterVisible(rows.nth(1), LONG_PARAGRAPH.length - 1)).toBe(true);
+  });
+
   test('manual reading reveals choices while narration continues after selecting a paragraph', async ({ page, isMobile }) => {
     const fixture = await installFixture(page, { longStory: true });
     await page.goto(`/play?gameId=${GAME_ID}`);
@@ -581,16 +753,7 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('keeps playback in the first viewport on refresh when audible autoplay is denied', async ({ page }) => {
     await installFixture(page, { longStory: true, progress: { paragraphIndex: 1, positionMs: 500 } });
-    const scene = {
-      scene_id: 1, week: 0, round_number: 0, stage: 'event', day_index: 0,
-      image_url: '/api/images/reader-fixture.png', scene_description: '书铺',
-    };
-    await page.route('**/api/images/reader-fixture.png', route => route.fulfill({
-      contentType: 'image/png',
-      body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
-    }));
-    await page.route('**/api/images/scenes/**', route => route.fulfill({ json: { scenes: [scene] } }));
-    await page.route('**/api/images/scene/**', route => route.fulfill({ json: scene }));
+    await installScene(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expectRealPlayback(page);
     await page.addInitScript(() => {
