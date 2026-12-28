@@ -6,7 +6,7 @@ from copy import copy, deepcopy
 from datetime import datetime, timezone
 from itertools import islice
 from threading import Lock
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
@@ -20,7 +20,7 @@ from src.services.entity_recognition_service import item_description_contexts
 
 logger = logging.getLogger(__name__)
 _Key = tuple[str, str]
-_Stamp = tuple[int, datetime | None]
+_Stamp = tuple[int, Optional[datetime]]
 _pending: dict[tuple[int, str, str], bool] = {}
 _lock = Lock()
 
@@ -46,7 +46,7 @@ def _reserve(game_id: int, keys: set[_Key], creating: bool) -> Iterator[None]:
 
 
 def _head(
-    db: Session, game_id: int, user_id: int | None, branch: str | None, *, lock: bool
+    db: Session, game_id: int, user_id: Optional[int], branch: Optional[str], *, lock: bool
 ) -> tuple[Game, dict[str, Any], _Stamp]:
     game = (
         StateRepository._lock_game_for_projection_merge(db, game_id)
@@ -138,7 +138,7 @@ def collection_edit(
     """Take a private copy, wait for the SDK without a DB connection, then compare and merge."""
     loop, user, branch = session.game_loop, session.user_id, player.save_branch
 
-    prompt: tuple[str, int, list[str]] | None = None
+    prompt: Optional[tuple[str, int, list[str]]] = None
     with loop._daily_mutation_lock:
         references = {(f, k): getattr(player, f).get(k) for f, k in keys}
         before = deepcopy(references)
