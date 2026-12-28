@@ -211,3 +211,35 @@ def test_compatibility_summary_does_not_relabel_short_history_as_an_entire_year(
     for day in range(16):
         assert prompt.count(f"原文[{day}]") == prompt.count(f"选择[{day}]") == 1
         assert prompt.count(f"转场[{day}]") == 1
+
+
+def test_legacy_four_week_generation_reads_the_same_complete_rounds_as_manual_review():
+    provider = _PeriodicSummaryProvider()
+    loop = _loop(provider=provider)
+    loop.player_state = PlayerState(
+        week=4,
+        round_history=[{"week": 1, "story_text": "林岚重返旧城。", "choice_text": "开门"}],
+        story_history=[{"week": 2, "story_text": "她回到书店。", "continuation": "门开了。"}],
+        decision_history=[{"week": 1, "event": "林岚重返..."}],
+    )
+    loop._generate_four_week_summary(4)
+    args, _ = provider.four_week_calls[0]
+    assert args[0] == ["林岚重返旧城。", "她回到书店。\n门开了。"]
+    assert args[1][0]["choice"] == "开门"
+
+
+def test_legacy_year_uses_nested_four_week_archives_and_ignores_undated_rows():
+    provider = _PeriodicSummaryProvider()
+    loop = _loop(provider=provider)
+    loop.player_state = PlayerState(
+        week=48,
+        four_week_summaries=[
+            "没有日期的旧记录。",
+            {"week": 4, "summaries": [{"week": 0, "summary": "林岚回城。"}]},
+            {"start_week": 4, "summary": "她打开书店。"},
+            {"week": 52, "combined_summary": "下一年。"},
+        ],
+    )
+    loop._generate_yearly_summary(48)
+    args, _ = provider.yearly_calls[0]
+    assert [row["summary"] for row in args[0]] == ["林岚回城。", "她打开书店。"]

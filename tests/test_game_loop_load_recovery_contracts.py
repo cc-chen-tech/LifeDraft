@@ -246,3 +246,13 @@ def test_load_game_drops_saved_event_without_description() -> None:
     )
 
     assert loop.current_event is None
+
+
+def test_old_yearly_text_cannot_prevent_a_save_from_opening():
+    loop = _loop()
+    loop.load_game({
+        "player_name": "Lin", "week": 53,
+        "yearly_summaries": [{"end_week": 47, "summary": "Year one."}, "一份旧年度回顾。"],
+    })
+    assert loop.last_year_start_week == 48
+    assert loop.player_state.yearly_summaries[-1] == "一份旧年度回顾。"

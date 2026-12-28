@@ -16,7 +16,7 @@ class TestHistoricalSummarySelectionContracts:
         try:
             state = PlayerState(
                 week=30,
-                timeline=build_daily_timeline(start_date="2026-08-01", day_index=2),
+                timeline=build_daily_timeline(start_date="2026-08-01", day_index=30 * 7 + 2),
                 timeline_version=2,
                 world_model_data={
                     "active_commitments": [
@@ -166,3 +166,39 @@ def test_daily_year_can_read_legacy_nested_period_evidence_without_showing_place
     )
     _, yearly = HistoricalSummarySelector.select_relevant_historical_summary(state)
     assert yearly == "林舟回到旧书店。"
+
+
+@pytest.mark.parametrize("with_keywords", [True, False])
+def test_daily_selection_uses_completed_dates_even_in_the_same_week(monkeypatch, with_keywords):
+    monkeypatch.setattr("src.game.historical_summary_selector.random.random", lambda: 0.0)
+    state = PlayerState(
+        week=0,
+        timeline=build_daily_timeline(start_date="2026-01-01", day_index=365),
+        timeline_version=2,
+        pending_storylines=[{"description": "旧书店"}] if with_keywords else [],
+        weekly_summaries=[
+            {"week": 51, "summary": "旧书店重开。"},
+            {"week": 52, "summary": "旧书店尚未完成的一周。"},
+        ],
+        yearly_summaries=[
+            {"end_day": 364, "summary": "旧书店迎来了周年。"},
+            {"end_day": 365, "summary": "旧书店明年的事。"},
+        ],
+    )
+    assert HistoricalSummarySelector.select_relevant_historical_summary(state) == (
+        "旧书店重开。", "旧书店迎来了周年。",
+    )
+
+
+def test_unreadable_dates_do_not_block_selection_of_a_valid_archive():
+    state = PlayerState(
+        week=53,
+        pending_storylines=[{"description": "旧书店"}],
+        weekly_summaries=["旧书店。", {"week": "未知", "summary": "旧书店。"}],
+        yearly_summaries=[
+            {"end_week": 47, "summary": "旧书店重开。"},
+            {"end_week": None, "summary": "旧书店。"},
+            "旧书店。",
+        ],
+    )
+    assert HistoricalSummarySelector.select_relevant_historical_summary(state) == (None, "旧书店重开。")
