@@ -167,3 +167,22 @@ def test_cast_decode_error_with_sample_logs_is_not_retried(monkeypatch, tmp_path
             measure=True,
         )
     assert len(attempts) == 1
+
+
+def test_cast_trimming_can_add_one_boundary_sample_but_not_an_arbitrary_length():
+    from src.services.minimax_word_cues import join_cast_words
+
+    # FFmpeg 8.1 silenceremove can retain one extra boundary sample at
+    # each facing edge when a line starts or ends directly on speech.
+    def cues(extra):
+        report = b"".join(
+            f"[astats@{stage}{index}] Number of samples: {count}\n".encode()
+            for index, counts in enumerate(
+                [(32000, 32000, 32001), (32000, 32001, 32001 + extra), (32000, 32001, 32001)]
+            )
+            for stage, count in zip(("input", "head", "kept"), counts)
+        )
+        return join_cast_words([((0, 0),)] * 3, [0, 2, 4], [32000] * 3, report)
+
+    assert cues(1) == ((0, 0), (1000, 2), (2000, 4))
+    assert cues(2) == ()
