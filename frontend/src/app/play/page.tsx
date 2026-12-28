@@ -23,6 +23,7 @@ import { HistorySceneImage } from "@/components/game/HistorySceneImage";
 import { CollectionPanel } from "@/components/game/CollectionPanel";
 import { StoryVideoPanel } from "@/components/game/StoryVideoPanel";
 import { StoryListeningExperience } from "@/components/game/StoryListeningExperience";
+import { createStoryAudioSession } from "@/components/game/StoryAudio";
 import { DailyTransitionLayer } from "@/components/game/DailyTransitionLayer";
 import { getSceneImageDisplayMode } from "@/components/game/sceneImageStagePolicy";
 import {
@@ -176,6 +177,7 @@ export default function PlayPage() {
     currentRound,
   } = usePlayGame();
 
+  const audioSession = useMemo(() => createStoryAudioSession(Number(gameId)), [gameId]);
   const processingMessage = useUIStore((state) => state.processingMessage);
   const resultSceneRound = Math.max(0, currentRound - 1);
   const isDailyTimeline = playerState?.timeline?.version === 2;
@@ -923,6 +925,7 @@ export default function PlayPage() {
         <>
         {isViewingHistory && currentHistoryRound && displayText.trim() && Number.isFinite(Number(gameId)) ? (
           <StoryListeningExperience
+            audioSession={audioSession}
             key={`history-${currentHistoryRound.day_index ?? `${currentHistoryRound.week}-${currentHistoryRound.round}`}`}
             context={{
               source_type: "history_round",
@@ -962,6 +965,7 @@ export default function PlayPage() {
           />
         ) : isDailyTimeline && !isViewingHistory && phase === "options" && displayText.trim() && Number.isFinite(Number(gameId)) ? (
           <StoryListeningExperience
+            audioSession={audioSession}
             key={`${playerState?.timeline?.current_date}-${playerState?.timeline?.day_index}`}
             context={{
               source_type: "current_story",
