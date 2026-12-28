@@ -22,6 +22,7 @@ import type {
   VoicePreviewResponse,
   GameStateResponse,
   CollectionImageStatus,
+  CollectionResponse,
   OwnedPublicStory,
   PublicStory,
   PublicStoryList,
@@ -419,6 +420,19 @@ async function generateSummary(
   const text = result?.summary_text || (result as { summary?: string })?.summary;
   if (typeof text !== 'string' || !text.trim()) throw new Error('life_summary_incomplete');
   return { ...result, summary_text: text };
+}
+
+function requestCollectionImage(
+  url: string,
+  operationId = createSSEOperationId(),
+  edits?: { feedback?: string; image_id?: number },
+) {
+  return fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(url, {
+    method: 'POST',
+    headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+    timeout: 12_000,
+    body: edits ? JSON.stringify(edits) : undefined,
+  });
 }
 
 export const api = {
@@ -963,49 +977,7 @@ export const api = {
   // Collection
   collection: {
     get: (gameId: number) =>
-      fetchJson<{
-        pending_images?: CollectionImageStatus[];
-        characters: Array<{
-          name: string;
-          role: string;
-          description: string;
-          affinity: number;
-          age: number | null;
-          gender: string | null;
-          occupation: string | null;
-          personality_traits: string[];
-          image_url: string | null;
-          image_generated: boolean;
-          description_generated: boolean;
-        }>;
-        items: Array<{
-          name: string;
-          description: string;
-          importance: "critical" | "important" | "normal";
-          category: "weapon" | "tool" | "keepsake" | "treasure" | "document" | "other";
-          acquired_week: number;
-          acquired_context: string;
-          is_key_item: boolean;
-          image_url: string | null;
-          image_generated: boolean;
-          description_generated: boolean;
-          metadata: Record<string, unknown>; // Intentionally flexible for item metadata
-        }>;
-        landmarks: Array<{
-          name: string;
-          description: string;
-          category: "building" | "nature" | "room" | "area" | "other";
-          importance: "critical" | "important" | "normal";
-          first_appear_week: number;
-          appear_count: number;
-          last_appear_week: number;
-          context: string;
-          is_key_location: boolean;
-          image_url: string | null;
-          image_generated: boolean;
-          metadata: Record<string, unknown>; // Intentionally flexible for item metadata
-        }>;
-      }>(`/collection/${gameId}/details`, { timeout: 12000, cache: 'no-store' }),
+      fetchJson<CollectionResponse>(`/collection/${gameId}/details`, { timeout: 12000, cache: 'no-store' }),
     getStatus: (gameId: number) =>
       fetchJson<{
         characters: Array<{
@@ -1048,54 +1020,32 @@ export const api = {
         timeout: 12000, cache: 'no-store',
       }),
     // Character image generation
-    generateCharacterImage: (gameId: number, name: string, operationId = createSSEOperationId()) =>
-      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, {
-        method: 'POST',
-        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
-        timeout: 12000,
-      }),
-    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId = createSSEOperationId()) =>
-      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, {
-        method: 'POST',
-        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
-        timeout: 12000,
-        body: JSON.stringify({ feedback, image_id: imageId }),
-      }),
+    generateCharacterImage: (gameId: number, name: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, operationId),
+    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, { feedback, image_id: imageId }),
     // Character description generation
     generateCharacterDescription: (gameId: number, name: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-description`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
       }),
     // Item image generation
-    generateItemImage: (gameId: number, itemName: string, operationId = createSSEOperationId()) =>
-      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, {
-        method: 'POST',
-        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
-        timeout: 12000,
-      }),
-    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId = createSSEOperationId()) =>
-      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, {
-        method: 'POST',
-        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
-        timeout: 12000,
-        body: JSON.stringify({ feedback }),
-      }),
+    generateItemImage: (gameId: number, itemName: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, operationId),
+    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, { feedback }),
     // Item description generation
     generateItemDescription: (gameId: number, itemName: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-description`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
       }),
     // Landmark image generation
-    generateLandmarkImage: (gameId: number, landmarkName: string, operationId = createSSEOperationId()) =>
-      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, {
-        method: 'POST',
-        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
-        timeout: 12000,
-      }),
+    generateLandmarkImage: (gameId: number, landmarkName: string, operationId?: string) =>
+      requestCollectionImage(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, operationId),
     // Landmark description generation
     generateLandmarkDescription: (gameId: number, landmarkName: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-description`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
       }),
     // Entity recognition
     recognizeEntities: (gameId: number, data: { entity_types?: string[]; min_appearances?: number }) =>
@@ -1131,6 +1081,7 @@ export const api = {
       }),
     // Add recognized entities
     addEntities: (gameId: number, data: {
+      automatic?: boolean;
       items?: Array<{ name: string; description: string; category: string; importance: string }>;
       characters?: Array<{ name: string; description: string; category: string; importance: string }>;
       landmarks?: Array<{ name: string; description: string; category: string; importance: string }>;
@@ -1141,7 +1092,7 @@ export const api = {
         added_characters: string[];
         added_landmarks: string[];
       }>(`/collection/${gameId}/add-entities`, {
-        method: 'POST',
+        method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Create character manually
@@ -1156,7 +1107,7 @@ export const api = {
           image_generated: boolean;
         };
       }>(`/collection/${gameId}/characters/create`, {
-        method: 'POST',
+        method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Create item manually
@@ -1177,7 +1128,7 @@ export const api = {
           metadata?: Record<string, unknown>; // Intentionally flexible for item metadata
         };
       }>(`/collection/${gameId}/items/create`, {
-        method: 'POST',
+        method: 'POST', timeout: 120_000,
         body: JSON.stringify(data),
       }),
     // Create landmark manually
@@ -1197,7 +1148,7 @@ export const api = {
           image_generated: boolean;
         };
       }>(`/collection/${gameId}/landmarks/create`, {
-        method: 'POST',
+        method: 'POST', timeout: 12_000,
         body: JSON.stringify(data),
       }),
     // Delete entities

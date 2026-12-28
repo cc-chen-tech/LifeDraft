@@ -68,3 +68,26 @@ it("does not auto-add entries when the initial list cannot be read", async () =>
   expect(await screen.findByRole("alert")).toHaveTextContent("读取失败");
   expect((global.fetch as jest.Mock).mock.calls.some(([url]) => url.includes("/recognize-entities"))).toBe(false);
 });
+
+it("does not attribute an earlier portrait failure to another person", async () => {
+  const user = userEvent.setup();
+  render(<CollectionPanel gameId={0} />);
+  await user.click(screen.getByRole("button", { name: "查看人物：乙" }));
+  act(() => store.setState({ error: "图片未通过审核", errorTarget: { type: "character", name: "小林" } }));
+  expect(within(screen.getByRole("dialog")).queryByRole("alert")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "关闭乙人物详情" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("小林：图片未通过审核");
+});
+
+it("prevents over-limit redraws and counts Unicode characters as the API does", async () => {
+  const user = userEvent.setup();
+  render(<CollectionPanel gameId={0} />);
+  await user.click(screen.getByRole("button", { name: "查看人物：小林" }));
+  await user.click(screen.getByRole("button", { name: "修改画像" }));
+  const box = screen.getByRole("textbox");
+  fireEvent.change(box, { target: { value: "🖼".repeat(501) } });
+  expect(screen.getByRole("button", { name: "提交修改" })).toBeDisabled();
+  expect(screen.getByText("已超出 1 字")).toBeVisible();
+  fireEvent.change(box, { target: { value: "🖼".repeat(500) } });
+  expect(screen.getByRole("button", { name: "提交修改" })).toBeEnabled();
+});

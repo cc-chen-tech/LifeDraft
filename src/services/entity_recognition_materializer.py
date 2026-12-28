@@ -44,6 +44,8 @@ def materialize_recognized_entities(
     player_state: PlayerState,
     entities: Dict[str, List[Dict[str, Any]]],
     source_event_id: str = "",
+    *,
+    allow_restore: bool = False,
 ) -> Dict[str, List[str]]:
     """Add valid recognition output to ``player_state`` idempotently.
 
@@ -57,9 +59,16 @@ def materialize_recognized_entities(
     added_characters: List[str] = []
     added_landmarks: List[str] = []
 
-    item_candidates = entities.get("items", []) or []
-    character_candidates = entities.get("characters", []) or []
-    landmark_candidates = entities.get("landmarks", []) or []
+    def candidates(group: str) -> List[Dict[str, Any]]:
+        excluded = () if allow_restore else player_state.collection_exclusions.get(group, [])
+        return [
+            row for row in entities.get(group, []) or []
+            if isinstance(row, dict) and str(row.get("name", "")).strip() not in excluded
+        ]
+
+    item_candidates = candidates("items")
+    character_candidates = candidates("characters")
+    landmark_candidates = candidates("landmarks")
     candidate_types: Dict[str, Set[str]] = {}
     for entity_type, values in (
         ("item", item_candidates),

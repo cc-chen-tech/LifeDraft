@@ -5,6 +5,9 @@ import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
+import { LengthIndicator } from "@/components/ui/length-indicator";
+import { isWithinInputLimit } from "@/lib/inputLimits";
+import { INPUT_LIMITS } from "@/types/input-limits.generated";
 import {
   Dialog,
   DialogContent,
@@ -44,6 +47,7 @@ export function CharacterDetail({
   error,
 }: CharacterDetailProps) {
   if (!character) return null;
+  const insufficientAffinity = character.can_delete === true && character.affinity < 50;
 
   return (
     <Dialog open={!!character} onOpenChange={onClose}>
@@ -130,7 +134,7 @@ export function CharacterDetail({
                     variant="outline"
                     className="w-full"
                     onClick={onStartRegenerate}
-                    disabled={regeneratingImageFor === character.name}
+                    disabled={insufficientAffinity || regeneratingImageFor === character.name}
                   >
                     {regeneratingImageFor === character.name ? (
                       <>
@@ -154,6 +158,7 @@ export function CharacterDetail({
                       className="min-h-[80px] resize-none"
                       disabled={regeneratingImageFor === character.name}
                     />
+                    <LengthIndicator value={regenerateFeedback} limit={INPUT_LIMITS.feedback} />
                     <div className="flex gap-2">
                       <Button
                         variant="outline"
@@ -167,7 +172,7 @@ export function CharacterDetail({
                       <Button
                         className="flex-1"
                         onClick={onSubmitRegenerate}
-                        disabled={!regenerateFeedback.trim() || regeneratingImageFor === character.name}
+                        disabled={!regenerateFeedback.trim() || !isWithinInputLimit(regenerateFeedback, INPUT_LIMITS.feedback) || regeneratingImageFor === character.name}
                       >
                         {regeneratingImageFor === character.name ? (
                           <>
@@ -188,7 +193,7 @@ export function CharacterDetail({
             )}
 
             {/* 亲密度提示 */}
-            {character.image_generated && character.affinity < 50 && character.role !== "主角" && (
+            {character.image_generated && insufficientAffinity && (
               <p className="text-xs text-muted-foreground text-center">
                 亲密度达到 50 后可以修改画像
               </p>

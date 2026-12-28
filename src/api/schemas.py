@@ -911,6 +911,8 @@ class EntityRecognitionResponse(BaseModel):
 class AddEntitiesRequest(BaseModel):
     """批量添加实体请求"""
 
+    automatic: bool = Field(default=False, description="自动收集时跳过用户已删除的条目")
+
     items: List[RecognizedEntityWrite] = Field(default_factory=list)
     characters: List[RecognizedEntityWrite] = Field(default_factory=list)
     landmarks: List[RecognizedEntityWrite] = Field(default_factory=list)

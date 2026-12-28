@@ -613,8 +613,11 @@ class ImageService:
             )
 
             self.db.add(image_model)
+            self.db.flush()
+            asset = StoredImage.capture(image_model)
             self.db.commit()
-            self.db.refresh(image_model)
+            if asset.reload(self.db) is None:
+                raise ImageServiceError("图片已变更，请刷新后重试")
 
             return image_model
 
@@ -670,8 +673,11 @@ class ImageService:
             )
 
             self.db.add(image_model)
+            self.db.flush()
+            asset = StoredImage.capture(image_model)
             self.db.commit()
-            self.db.refresh(image_model)
+            if asset.reload(self.db) is None:
+                raise ImageServiceError("图片已变更，请刷新后重试")
 
             return image_model
 

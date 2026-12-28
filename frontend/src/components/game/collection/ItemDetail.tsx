@@ -4,6 +4,9 @@ import { CollectionImage } from "./CollectionImage";
 import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { LengthIndicator } from "@/components/ui/length-indicator";
+import { isWithinInputLimit } from "@/lib/inputLimits";
+import { INPUT_LIMITS } from "@/types/input-limits.generated";
 import {
   Dialog,
   DialogContent,
@@ -182,6 +185,7 @@ export function ItemDetail({
                     className="min-h-[80px] resize-none"
                     disabled={regeneratingImageFor === item.name}
                   />
+                  <LengthIndicator value={regenerateFeedback} limit={INPUT_LIMITS.feedback} />
                   <div className="flex gap-2">
                     <Button
                       variant="outline"
@@ -195,7 +199,7 @@ export function ItemDetail({
                     <Button
                       className="flex-1"
                       onClick={onSubmitRegenerate}
-                      disabled={!regenerateFeedback.trim() || regeneratingImageFor === item.name}
+                      disabled={!regenerateFeedback.trim() || !isWithinInputLimit(regenerateFeedback, INPUT_LIMITS.feedback) || regeneratingImageFor === item.name}
                     >
                       {regeneratingImageFor === item.name ? (
                         <>

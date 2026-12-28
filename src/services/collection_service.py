@@ -234,7 +234,7 @@ class CollectionService:
         game_id: int,
         player_state: PlayerState,
         character_settings: Dict[str, Any],
-        added_names: set,
+        added_names: set[str],
         image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建主角信息。"""
@@ -284,7 +284,7 @@ class CollectionService:
         self,
         game_id: int,
         person: Dict[str, Any],
-        added_names: set,
+        added_names: set[str],
         image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建关键人物信息。"""
@@ -319,7 +319,7 @@ class CollectionService:
         self,
         game_id: int,
         member: Dict[str, Any],
-        added_names: set,
+        added_names: set[str],
         image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建家庭成员信息。"""
@@ -422,13 +422,20 @@ class CollectionService:
         Returns:
             Dict[entity_name, (image_url, image_generated)]
         """
-        order = [ImageModel.created_at.desc(), ImageModel.image_id.desc()]
+        order: list[Any] = [ImageModel.created_at.desc(), ImageModel.image_id.desc()]
         if image_type == "character":
             # A selected protagonist can be older than the other ready candidates.
             selected = select(PortraitSelection.image_id).where(
                 PortraitSelection.game_id == game_id
             ).scalar_subquery()
-            order.insert(0, case((ImageModel.image_id == selected, 1), else_=0).desc())
+            order.insert(
+                0,
+                case(
+                    (ImageModel.image_id == selected, 2),
+                    ((ImageModel.entity_key == "player_main") & ImageModel.is_primary.is_(True), 1),
+                    else_=0,
+                ).desc(),
+            )
         images = (
             self.db.query(ImageModel)
             .filter(
@@ -584,7 +591,7 @@ class CollectionService:
             defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None  # type: ignore[return-value]
+        return int(image_models[0].image_id) if image_models else None
 
     def generate_item_image(
         self,
@@ -729,7 +736,7 @@ class CollectionService:
             defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None  # type: ignore[return-value]
+        return int(image_models[0].image_id) if image_models else None
 
     def regenerate_item_image(
         self,
@@ -769,17 +776,13 @@ class CollectionService:
 
         description = item_data.get("description", "") or f"一个叫{item_name}的物品"
 
-        from src.ai.image_client import ImageClient
-
-        image_client = ImageClient()
-
         edit_prompt = f"""基于参考图片，重新绘制物品：
 {description}
 用户修改意见：{feedback}
 保持物品的基本特征，根据修改意见调整外观。"""
 
         try:
-            results = image_client.edit_image(
+            results = self.image_service.image_client.edit_image(
                 reference_image=reference_url,
                 prompt=edit_prompt,
                 size="1024*1024",
@@ -821,8 +824,11 @@ class CollectionService:
             is_active=not self.defer_activation,
         )
         self.db.add(new_image)
+        self.db.flush()
+        asset = StoredImage.capture(new_image)
         self.db.commit()
-        self.db.refresh(new_image)
+        if asset.reload(self.db) is None:
+            raise ImageGenerationError("图片已变更，请刷新后重试")
 
         # P3-存储修复：停用的旧物品图片不再被引用，删除其磁盘/OSS 文件；
         # 单文件删除失败只记日志，不影响重生成结果。
@@ -864,6 +870,8 @@ class CollectionService:
         items: List[Dict[str, Any]],
         landmarks: List[Dict[str, Any]],
         characters: Optional[List[Dict[str, Any]]] = None,
+        *,
+        automatic: bool = False,
     ) -> Dict[str, List[str]]:
         """批量添加实体到收集系统。
 
@@ -877,6 +885,7 @@ class CollectionService:
         result = materialize_recognized_entities(
             player_state,
             {"items": items, "characters": characters or [], "landmarks": landmarks},
+            allow_restore=not automatic,
         )
         for entity_type, names in (
             ("item", result["added_items"]),
@@ -887,11 +896,11 @@ class CollectionService:
                 logger.info("Added %s from recognition: %s", entity_type, name)
         return result
 
+    @staticmethod
     def create_item(
-        self,
         player_state: PlayerState,
         item_name: str,
-        ai_client=None,
+        ai_client: Any = None,
         language: str = "zh",
         generate_description: bool = False,
     ) -> Dict[str, Any]:
@@ -967,7 +976,10 @@ class CollectionService:
         if clean_name == player_name:
             raise ValueError("不能创建与主角同名的人物")
         visible_names = set(player_state.characters)
-        visible_names.update(player_state.relationships)
+        # A later story choice may restore a score without re-adding the
+        # deleted NPC. The reader can deliberately collect them again.
+        if clean_name not in player_state.collection_exclusions.get("characters", []):
+            visible_names.update(player_state.relationships)
         visible_names.update(
             str(person.get("name", "")).strip()
             for person in self._extract_key_people(
@@ -984,7 +996,7 @@ class CollectionService:
         if clean_name in visible_names:
             raise ValueError(f"人物 '{clean_name}' 已存在")
 
-        character = CharacterState(name=clean_name)
+        character = CharacterState(name=clean_name, affinity=player_state.relationships.get(clean_name, 50))
         player_state.add_character(character)
         return {
             "name": character.name,
@@ -1053,9 +1065,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         delete_images: bool = True,
+        decode_name: bool = True,
     ) -> bool:
         """删除物品。"""
-        item_name = unquote(item_name)
+        if decode_name:
+            item_name = unquote(item_name)
         if item_name not in player_state.items:
             raise EntityNotFoundError(f"物品 '{item_name}' 不存在")
 
@@ -1074,9 +1088,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         delete_images: bool = True,
+        decode_name: bool = True,
     ) -> bool:
         """删除人物。"""
-        character_name = unquote(character_name)
+        if decode_name:
+            character_name = unquote(character_name)
 
         # 检查是否是主角
         character_settings = player_state.character_settings or {}
@@ -1104,9 +1120,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         delete_images: bool = True,
+        decode_name: bool = True,
     ) -> bool:
         """删除标志物。"""
-        landmark_name = unquote(landmark_name)
+        if decode_name:
+            landmark_name = unquote(landmark_name)
         if landmark_name not in player_state.landmarks:
             raise EntityNotFoundError(f"地点 '{landmark_name}' 不存在")
 

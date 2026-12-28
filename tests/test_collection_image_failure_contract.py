@@ -1,14 +1,12 @@
 """HTTP contracts for provider failures in collection image actions."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from src.ai.image_exceptions import ImageProviderError
-from src.api.deps import get_current_user_optional
-from src.api.routers.collection import router
+from src.ai.image_client import ImageClient
+from tests.collection_panel import panel as panel
 from src.api.routers.image_failures import image_failure_http_exception
 from src.services.image import ImageServiceError as package_error
 from src.services.image.character_service import CharacterImageService
@@ -100,26 +98,18 @@ def test_invalid_request_provider_failure_maps_to_structured_422():
     }
 
 
-def test_collection_character_capacity_failure_returns_same_503():
-    app = FastAPI()
-    app.include_router(router, prefix="/collection")
-    app.dependency_overrides[get_current_user_optional] = lambda: 1
+def test_collection_character_capacity_failure_returns_same_503(panel, monkeypatch):
+    client, base, _, _ = panel
 
-    with (
-        patch("src.api.routers.collection._get_player_state") as get_state,
-        patch("src.api.routers.collection.SessionLocal") as session_local,
-        patch("src.api.routers.collection.CollectionService") as service_class,
-    ):
-        get_state.return_value = (MagicMock(), MagicMock())
-        session_local.return_value = MagicMock()
-        service_class.return_value.generate_character_image.side_effect = (
-            capacity_service_error()
+    def fail(*args, **kwargs):
+        raise ImageProviderError(
+            code="minimax_2056", category="capacity", retryable=False,
+            public_message="图片生成额度暂时不可用，请稍后再试",
         )
 
-        response = TestClient(app, raise_server_exceptions=False).post(
-            "/collection/1/characters/林见微/generate-image"
-        )
-
+    monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+    monkeypatch.setattr(ImageClient, "generate_character_images", fail)
+    response = client.post(f"{base}/characters/小林/generate-image")
     assert response.status_code == 503
     assert response.json()["detail"] == {
         "code": "minimax_2056",

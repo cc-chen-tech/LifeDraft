@@ -1,60 +1,20 @@
 """Real collection routes and SQLite. Only the external image model is replaced."""
 
-import io
 import threading
 import time
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from PIL import Image as PillowImage
 
-from config.settings import settings
 from src.ai.image_client import ImageClient
 from src.api.deps import get_current_user_optional
 from src.api.routers import collection
-from src.api.services.session_service import session_service
-from src.database.models import Game, GameState, Image, SessionLocal, User
-from src.game.game_loop import GameLoop
-from src.game.state import PlayerState
+from src.database.models import CollectionImageJob, Game, GameState, Image, SessionLocal
 from src.services.collection_service import CollectionService, EntityNotFoundError
 
 
-@pytest.fixture
-def panel(monkeypatch, tmp_path):
-    monkeypatch.setattr(settings, "IMAGE_LOCAL_PATH", tmp_path)
-    monkeypatch.setattr(settings, "IMAGE_STORAGE_TYPE", "local")
-    state = PlayerState(
-        player_name="主角", week=2, age=25,
-        characters={"小林": {"name": "小林", "role": "画师"}, "小王": {"name": "小王"}},
-        items={"铜镜": {"name": "铜镜"}},
-        landmarks={"旧桥": {"name": "旧桥"}},
-    )
-    with SessionLocal() as db:
-        user = User(private_id=uuid4().hex, public_id=uuid4().hex[:8])
-        game = Game(user=user, language="zh", initial_state=state.to_dict())
-        db.add(game)
-        db.commit()
-        game_id, user_id = game.game_id, user.user_id
-    loop = GameLoop(language="zh")
-    loop.player_state = state
-    session_service.put(game_id, loop, user_id=user_id, language="zh")
-    app = FastAPI()
-    app.include_router(collection.router, prefix="/collection")
-    app.dependency_overrides[get_current_user_optional] = lambda: user_id
-    try:
-        with TestClient(app) as client:
-            yield client, f"/collection/{game_id}", state, game_id
-    finally:
-        session_service.remove(game_id, user_id=user_id)
-
-
-def image_bytes():
-    output = io.BytesIO()
-    PillowImage.new("RGB", (16, 16), color="blue").save(output, "PNG")
-    return output.getvalue()
-
+from src.services.image_service import get_image_thread_pool
+from tests.collection_panel import image_bytes, panel as panel
 
 def wait_result(client, base, job_id):
     deadline = time.monotonic() + 5
@@ -144,6 +104,7 @@ def test_only_visible_character_can_generate_and_redraw_uses_its_own_image(panel
 
 
 @pytest.mark.parametrize(("plural", "name", "provider"), [
+    ("characters", "小林", "generate_character_images"),
     ("items", "铜镜", "generate_item_image"),
     ("landmarks", "旧桥", "generate_location_image"),
 ])
@@ -151,9 +112,23 @@ def test_slow_result_cannot_reattach_after_delete_and_recreate(panel, monkeypatc
     client, base, _, game_id = panel
     started, release = threading.Event(), threading.Event()
 
+    futures = []
+    pool = get_image_thread_pool()
+    submit = pool.submit
+
+    def track(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        futures.append(future)
+        return future
+
+    monkeypatch.setattr(pool, "submit", track)
+    monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+
     def slow_provider(self, **kwargs):
         started.set()
         assert release.wait(4)
+        if plural == "characters":
+            return [(image_bytes(), "delayed")], None
         return image_bytes(), "delayed"
 
     monkeypatch.setattr(ImageClient, provider, slow_provider)
@@ -168,8 +143,10 @@ def test_slow_result_cannot_reattach_after_delete_and_recreate(panel, monkeypatc
     finally:
         release.set()
 
+    futures[0].result(timeout=5)
     assert wait_result(client, base, job_id)["status"] == "cancelled"
-    assert client.get(f"{base}/details").json()[plural][0]["image_generated"] is False
+    rows = client.get(f"{base}/details").json()[plural]
+    assert next(row for row in rows if row["name"] == name)["image_generated"] is False
     with SessionLocal() as db:
         assert not db.query(Image).filter_by(game_id=game_id, is_active=True).count()
 
@@ -200,3 +177,182 @@ def test_failed_recognition_save_rolls_back_all_categories(panel, monkeypatch):
     assert response.status_code == 500, response.text
     assert set(state.items) == {"铜镜"} and set(state.landmarks) == {"旧桥"}
     assert set(state.characters) == {"小林", "小王"} and "周然" not in state.relationships
+
+
+@pytest.mark.parametrize("path,service,method", [
+    ("items/铜镜", collection.ItemExtractionService, "generate_item_description"),
+    ("landmarks/旧桥", collection.LandmarkExtractionService, "generate_landmark_description"),
+])
+def test_description_save_failure_restores_state(panel, monkeypatch, path, service, method):
+    client, base, state, _ = panel
+    plural, name = path.split("/")
+    monkeypatch.setattr(service, method, lambda *a, **kw: "新描述")
+    monkeypatch.setattr(collection, "_save_player_state", lambda *args: False)
+    response = client.post(f"{base}/{path}/generate-description")
+    assert response.status_code == 500
+    assert "已恢复" in response.json()["detail"]
+    assert getattr(state, plural)[name] == {"name":name}
+
+
+def test_slow_description_cannot_block_delete_or_overwrite_recreated_item(panel, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    client, base, state, _ = panel
+    started, release = threading.Event(), threading.Event()
+
+    def slow_description(*args, **kwargs):
+        started.set()
+        assert release.wait(3)
+        return "旧描述"
+
+    monkeypatch.setattr(collection.ItemExtractionService, "generate_item_description", slow_description)
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        pending = caller.submit(client.post, f"{base}/items/铜镜/generate-description")
+        try:
+            assert started.wait(2)
+            assert client.delete(f"{base}/items/铜镜").status_code == 200
+            assert client.post(f"{base}/items/create", json={"name": "铜镜"}).status_code == 200
+        finally:
+            release.set()
+        assert pending.result().status_code == 409
+    assert not state.items["铜镜"]["description"]
+
+
+def test_receipt_access_and_expiry(panel, monkeypatch):
+    from datetime import datetime, timedelta
+    client, base, _, game_id = panel
+    monkeypatch.setattr(get_image_thread_pool(), "submit", lambda *a, **kw: None)
+    post = client.post(f"{base}/items/铜镜/generate-image", headers={"Prefer": "respond-async"})
+    job_id = post.json()["data"]["job_id"]
+    url = f"{base}/image-jobs/{job_id}"
+    with SessionLocal() as db:
+        owner = db.get(Game, game_id).user_id
+        db.get(CollectionImageJob, job_id).updated_at = datetime.utcnow() - timedelta(minutes=16)
+        db.commit()
+    client.app.dependency_overrides[get_current_user_optional] = lambda: owner + 1
+    assert client.get(url).status_code == 404
+    client.app.dependency_overrides[get_current_user_optional] = lambda: owner
+    expired = client.get(url)
+    assert expired.headers["cache-control"] == "no-store"
+    assert expired.json()["error_code"] == "interrupted"
+    assert not client.get(f"{base}/details").json()["pending_images"]
+    again = client.post(f"{base}/items/铜镜/generate-image", headers={"Prefer": "respond-async"})
+    assert again.json()["data"]["job_id"] != job_id
+
+
+@pytest.mark.asyncio
+async def test_literal_percent_in_name_is_not_decoded_twice(panel):
+    import httpx
+    client, base, state, _ = panel
+    state.items["A"] = {"name":"A"}
+    state.items["%41"] = {"name":"%41"}
+    # Starlette TestClient unquotes an already-decoded URL path a second time.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client.app), base_url="http://testserver"
+    ) as browser:
+        assert (await browser.delete(f"{base}/items/%2541")).status_code == 200
+    assert "A" in state.items and "%41" not in state.items
+
+
+def test_failed_redraw_keeps_the_original_and_reports_safe_provider_reason(panel,monkeypatch):
+    from src.ai.image_exceptions import ImageProviderError
+    client, base, _, game_id = panel
+    headers = {"Prefer":"respond-async"}
+    monkeypatch.setattr(ImageClient, "generate_item_image", lambda *a, **kw: (image_bytes(), "mirror"))
+    request = client.post(f"{base}/items/铜镜/generate-image", headers=headers)
+    old = wait_result(client, base, request.json()["data"]["job_id"])["image_id"]
+
+    def reject(self, **kwargs):
+        raise ImageProviderError(code="minimax_2056", category="capacity", retryable=False,
+                                 public_message="图片生成额度暂时不可用，请稍后再试")
+
+    monkeypatch.setattr(ImageClient, "edit_image", reject)
+    redraw = f"{base}/items/铜镜/regenerate-image"
+    request = client.post(redraw, headers=headers, json={"feedback":"改为银色"})
+    failed = wait_result(client, base, request.json()["data"]["job_id"])
+    assert failed["status"] == "failed" and failed["error_code"] == "minimax_2056"
+    assert "额度" in failed["error_message"]
+    with SessionLocal() as db:
+        assert db.get(Image, old).is_active
+    monkeypatch.setattr(ImageClient, "edit_image", lambda *a,**kw: [(image_bytes(), "new")])
+    request = client.post(redraw, headers=headers, json={"feedback":"改为银色"})
+    result = wait_result(client, base, request.json()["data"]["job_id"])
+    assert result["status"] == "succeeded"
+    with SessionLocal() as db:
+        new = db.query(Image).filter_by(game_id=game_id, is_active=True).one()
+        assert new.image_id == result["image_id"] and new.image_id != old
+
+
+@pytest.mark.parametrize("kind, name", [("characters","小林"),("items","铜镜"),("landmarks","旧桥")])
+def test_manual_deletion_survives_auto_recognition_but_allows_deliberate_add(panel, kind, name):
+    from src.game.state import PlayerState
+    from src.game.daily_enrichment import apply_daily_enrichment
+    client, base, _, game_id = panel
+    assert client.delete(f"{base}/{kind}/{name}").status_code == 200
+    entities = {kind: [{"name": name, "description": "旧章节中的描述"}]}
+    with SessionLocal() as db:
+        saved = db.query(GameState).filter_by(game_id=game_id).order_by(GameState.state_id.desc()).first()
+        restored = PlayerState.from_dict(saved.state_json)
+    record = {"event_id": "next", "day_index": 10}
+    apply_daily_enrichment(restored, record, {}, {}, entities)
+    assert record["postprocessing"]["entities_materialized"][f"added_{kind}"] == []
+    assert name not in getattr(restored, kind)
+
+    ignored = client.post(f"{base}/add-entities", json={**entities, "automatic": True})
+    assert ignored.json()[f"added_{kind}"] == []
+    explicit = client.post(f"{base}/add-entities", json=entities)
+    assert explicit.json()[f"added_{kind}"] == [name]
+    assert any(entry["name"] == name for entry in client.get(f"{base}/details").json()[kind])
+
+
+def test_old_weekly_enrichment_cannot_restore_deleted_items(panel):
+    from src.api.services.weekly_enrichment import _merge_results
+    client, base, state, _ = panel
+    assert client.delete(f"{base}/items/铜镜").status_code == 200
+    assert client.delete(f"{base}/landmarks/旧桥").status_code == 200
+    before = state.model_copy(deep=True)
+    worker = before.model_copy(deep=True)
+    worker.items.update({"铜镜": {"name":"铜镜"}, "新信": {"name":"新信"}})
+    worker.landmarks["旧桥"] = {"name": "旧桥"}
+    assert _merge_results(before, worker, state)
+    assert "新信" in state.items and "铜镜" not in state.items
+    assert "旧桥" not in state.landmarks
+
+
+def test_readd_after_later_choice_recovers_affinity_without_an_invisible_duplicate(panel):
+    client, base, state, _ = panel
+    assert client.delete(f"{base}/characters/小林").status_code == 200
+    state.relationships["小林"] = 68
+    response = client.post(f"{base}/characters/create", json={"name":"小林"})
+    assert response.status_code == 200
+    assert state.characters["小林"]["affinity"] == 68
+    assert not state.collection_exclusions
+
+
+def test_failed_delete_rolls_back_the_auto_recognition_exclusion(panel, monkeypatch):
+    client, base, state, _ = panel
+    monkeypatch.setattr(collection, "_save_player_state", lambda *args: False)
+    assert client.delete(f"{base}/characters/小林").status_code == 500
+    assert "小林" in state.characters
+    assert not state.collection_exclusions
+
+
+def test_late_image_never_publishes_across_a_rewind(panel,monkeypatch):
+    client, base, state, game_id = panel
+    started, release = threading.Event(), threading.Event()
+    def provider(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return image_bytes(), "former save"
+    monkeypatch.setattr(ImageClient, "generate_item_image", provider)
+    try:
+        job = client.post(f"{base}/items/铜镜/generate-image", headers={"Prefer":"respond-async"})
+        assert started.wait(2)
+        state.save_branch = uuid4().hex
+        with SessionLocal() as db:
+            db.add(GameState(game_id=game_id, week=state.week, age=state.age, state_json=state.to_dict()))
+            db.commit()
+    finally:
+        release.set()
+    result = wait_result(client, base, job.json()["data"]["job_id"])
+    assert result["status"] == "cancelled"
+    assert not client.get(f"{base}/details").json()["items"][0]["image_generated"]

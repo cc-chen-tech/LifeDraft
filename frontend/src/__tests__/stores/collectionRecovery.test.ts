@@ -128,3 +128,70 @@ it("preserves the failed batch reason after refreshing partial results", async (
   await store.getState().batchGenerateLandmarkImages(13);
   expect(store.getState().error).toContain("图片未通过审核");
 });
+
+it.each(["createCharacter", "generateCharacterDescription", "recognizeEntities"] as const)(
+  "%s cannot switch the reader back to an earlier save", async action => {
+    let complete!: (response: Response) => void;
+    request.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }))
+      .mockResolvedValueOnce(details([person("新存档")], { game_id: 14 }))
+      .mockResolvedValue(details([person("旧存档")]));
+    const before = action === "recognizeEntities" ? store.getState()[action](13) :
+      store.getState()[action](13, "甲");
+    await store.getState().fetchCollection(14, true);
+    complete(jsonResponse({ success: true, characters: [person("旧存档")], items: [], landmarks: [] }));
+    await before;
+    expect(store.getState().gameId).toBe(14);
+    expect(store.getState().characters).toEqual([person("新存档")]);
+    expect(store.getState().recognizedEntities).toBeNull();
+    expect(request).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("does not confirm deletion from a malformed list", async () => {
+  request.mockRejectedValueOnce(new TypeError("Load failed")).mockResolvedValueOnce(jsonResponse({}));
+  const deletion = store.getState().deleteCharacter(13, "甲");
+  await jest.advanceTimersByTimeAsync(4000);
+  expect(await deletion).toBe(false);
+  expect(store.getState().error).toContain("确认删除");
+});
+
+it("only shows entities that the server accepted, once, before the list arrives", async () => {
+  const recognized = (name: string) => ({
+    name, description: "人物", category: "person", importance: "normal" as const,
+    appear_count: 1, appear_contexts: [],
+  });
+  request.mockResolvedValueOnce(jsonResponse({ added_characters: ["甲"], added_items: [], added_landmarks: [] }))
+    .mockReturnValueOnce(new Promise(() => {}));
+  await store.getState().addRecognizedEntities(13, {
+    characters: [recognized("甲"), recognized("甲"), recognized("乙")], items: [], landmarks: [],
+  });
+  expect(store.getState().characters.map(person => person.name)).toEqual(["甲"]);
+});
+
+it("marks automatic imports separately so they cannot undo a deletion", async () => {
+  request.mockResolvedValueOnce(jsonResponse({ characters: [{ name: "甲", appear_contexts: [] }], items: [], landmarks: [] }))
+    .mockResolvedValueOnce(jsonResponse({ added_characters: [], added_items: [], added_landmarks: [] }))
+    .mockResolvedValueOnce(details([]));
+  await store.getState().autoCollectRecognizedEntities(13);
+  expect(JSON.parse(request.mock.calls[1][1].body).automatic).toBe(true);
+});
+
+it("stops polling malformed receipts and never retries the paid request", async () => {
+  request.mockResolvedValueOnce(accepted)
+    .mockResolvedValueOnce(jsonResponse({})).mockResolvedValueOnce(jsonResponse({}))
+    .mockResolvedValueOnce(jsonResponse({})).mockResolvedValue(details());
+  void store.getState().generateCharacterImage(13, "甲");
+  await jest.advanceTimersByTimeAsync(9000);
+  expect(store.getState().generatingImageFor).toBeNull();
+  expect(store.getState().error).toContain("确认图片进度");
+  expect(request.mock.calls.filter(([, init]) => init.method === "POST")).toHaveLength(1);
+});
+
+it("recovers a lost creation response without adding a person twice", async () => {
+  request.mockRejectedValueOnce(new TypeError("Load failed")).mockResolvedValueOnce(details());
+  const create = store.getState().createCharacter(13, "甲");
+  await jest.advanceTimersByTimeAsync(4000);
+  expect(await create).toBe(true);
+  expect(request.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["POST", "GET"]);
+  expect(store.getState().characters[0].name).toBe("甲");
+});

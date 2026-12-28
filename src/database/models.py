@@ -353,10 +353,10 @@ class Image(Base):
 
     # 版本控制（支持重新生成）
     version = Column(Integer, default=1)
-    is_active = Column(Boolean, default=True)  # 是否为当前版本
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=True)  # 是否为当前版本
 
     # 主图/变体关系
-    is_primary = Column(Boolean, default=False)  # 是否为主图（第一张）
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=False, nullable=True)  # 是否为主图（第一张）
     primary_image_id = Column(
         Integer, ForeignKey("images.image_id"), nullable=True
     )  # 关联的主图ID

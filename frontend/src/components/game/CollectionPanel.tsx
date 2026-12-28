@@ -53,6 +53,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
     batchRunning,
     generatingDescriptionFor,
     error,
+    errorTarget,
     isRecognizing,
     recognizedEntities,
     isDeleting,
@@ -383,7 +384,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
   };
 
   const handleConfirmDelete = async () => {
-    if (!entityToDelete) return;
+    if (isDeleting || !entityToDelete) return;
 
     let deleted = false;
     switch (entityToDelete.type) {
@@ -409,7 +410,10 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
   const busyImage = (type: EntityToDelete["type"], name?: string, redraw = false) =>
     imageTasks.find(task => task.type === type && task.name === name && task.redraw === redraw)?.name ?? null;
   const detailOpen = !!(selectedCharacter || selectedItem || selectedLandmark);
-  const detailError = showDeleteConfirm ? null : error;
+  const selected = { character: selectedCharacter, item: selectedItem, landmark: selectedLandmark };
+  const matchesDetail = !errorTarget || selected[errorTarget.type]?.name === errorTarget.name;
+  const detailError = showDeleteConfirm || !matchesDetail ? null : error;
+  const dialogError = errorTarget ? null : error;
 
   return (
     <div
@@ -603,7 +607,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
               </Button>
             }
           >
-            {error}
+            {errorTarget ? `${errorTarget.name}：${error}` : error}
           </FeedbackNotice>
         </div>
       )}
@@ -611,7 +615,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
       {/* 智能识别对话框 */}
       <RecognizeDialog
         open={showRecognizeDialog}
-        error={error}
+        error={dialogError}
         onClose={handleCloseRecognize}
         onCloseAutoFocus={restoreDialogOpener(recognizeReturnFocusRef)}
         onSubmit={handleSubmitRecognizedEntities}
@@ -637,7 +641,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
         onEntityNameChange={setNewEntityName}
         generateDescription={generateDescriptionForNewEntity}
         onGenerateDescriptionChange={setGenerateDescriptionForNewEntity}
-        error={error}
+        error={dialogError}
         isLoading={isLoading}
       />
 
@@ -649,7 +653,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
         onConfirm={handleConfirmDelete}
         entityToDelete={entityToDelete}
         isDeleting={isDeleting}
-        error={error}
+        error={dialogError}
       />
     </div>
   );

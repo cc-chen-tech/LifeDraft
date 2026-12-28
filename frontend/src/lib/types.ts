@@ -612,6 +612,7 @@ export type CollectionImageStatus = import("@/types/api-generated").components["
 
 // Collection response from API
 export interface CollectionResponse {
+  game_id?: number;
   pending_images?: CollectionImageStatus[];
   characters: CharacterCollectionItem[];
   items: ItemCollectionItem[];

@@ -16,8 +16,9 @@ pytestmark = pytest.mark.api
 from src.api.deps import get_current_user_optional  # noqa: E402
 from src.api.routers.collection import router  # noqa: E402
 from src.game.state import PlayerState  # noqa: E402
-from src.services.collection_service import (EntityNotFoundError,  # noqa: E402
-                                             PermissionDeniedError)
+from src.services.collection_service import EntityNotFoundError  # noqa: E402
+from tests.collection_panel import image_bytes, panel as panel  # noqa: E402
+from src.ai.image_client import ImageClient  # noqa: E402
 
 
 @pytest.fixture
@@ -171,82 +172,20 @@ class TestGenerateCharacterImage:
         response = client.post("/collection/1/characters/TestChar/generate-image")
         assert response.status_code == 401
 
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_generate_character_image_not_found(
-        self, mock_cs_class, mock_session_local, mock_session_service, app, client
-    ):
-        """Test generating image for non-existent character returns 404."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
+    def test_generate_character_image_not_found(self, panel):
+        client, base, _, _ = panel
+        assert client.post(f"{base}/characters/NotExist/generate-image").status_code == 404
 
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}
-        mock_player_state.player_name = "TestPlayer"
-        mock_player_state.character_settings = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        mock_db = MagicMock()
-        mock_session_local.return_value = mock_db
-
-        mock_service = MagicMock()
-        mock_service.verify_game_ownership.return_value = MagicMock()
-        mock_service.generate_character_image.side_effect = EntityNotFoundError(
-            "角色 NotExist 不存在"
+    def test_generate_character_image_success(self, panel, monkeypatch):
+        client, base, _, _ = panel
+        monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+        monkeypatch.setattr(
+            ImageClient, "generate_character_images", lambda *a, **kw: ([(image_bytes(), "portrait")], None)
         )
-        mock_cs_class.return_value = mock_service
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.post("/collection/1/characters/NotExist/generate-image")
-            assert response.status_code == 404
-        finally:
-            app.dependency_overrides.clear()
-
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_generate_character_image_success(
-        self, mock_cs_class, mock_session_local, mock_session_service, app, client
-    ):
-        """Test successful character image generation."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {"TestChar": {"name": "TestChar"}}
-        mock_player_state.player_name = "TestPlayer"
-        mock_player_state.character_settings = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        mock_db = MagicMock()
-        mock_session_local.return_value = mock_db
-
-        mock_service = MagicMock()
-        mock_service.verify_game_ownership.return_value = MagicMock()
-        mock_service.generate_character_image.return_value = 123
-        mock_cs_class.return_value = mock_service
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.post("/collection/1/characters/TestChar/generate-image")
-            assert response.status_code == 200
-            data = response.json()
-            assert data["success"] is True
-            assert data["data"]["image_id"] == 123
-        finally:
-            app.dependency_overrides.clear()
+        response = client.post(f"{base}/characters/小林/generate-image")
+        assert response.status_code == 200
+        assert response.json()["success"] is True
+        assert response.json()["data"]["image_id"] > 0
 
 
 class TestGenerateItemImage:
@@ -257,39 +196,9 @@ class TestGenerateItemImage:
         response = client.post("/collection/1/items/TestItem/generate-image")
         assert response.status_code == 401
 
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_generate_item_image_not_found(
-        self, mock_cs_class, mock_session_local, mock_session_service, app, client
-    ):
-        """Test generating image for non-existent item returns 404."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.items = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        mock_db = MagicMock()
-        mock_session_local.return_value = mock_db
-
-        mock_service = MagicMock()
-        mock_service.verify_game_ownership.return_value = MagicMock()
-        mock_service.generate_item_image.side_effect = EntityNotFoundError("物品 NotExist 不存在")
-        mock_cs_class.return_value = mock_service
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.post("/collection/1/items/NotExist/generate-image")
-            assert response.status_code == 404
-        finally:
-            app.dependency_overrides.clear()
+    def test_generate_item_image_not_found(self, panel):
+        client, base, _, _ = panel
+        assert client.post(f"{base}/items/NotExist/generate-image").status_code == 404
 
 
 # ==================== POST Description Generation Tests ====================
@@ -340,46 +249,11 @@ class TestCollectionErrorScenarios:
         response = client.get("/collection/invalid")
         assert response.status_code == 422
 
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_permission_denied_error(
-        self, mock_cs_class, mock_session_local, mock_session_service, app, client
-    ):
-        """Test that permission denied raises 403."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {"TestChar": {"name": "TestChar", "affinity": 30}}
-        mock_player_state.player_name = "OtherPlayer"
-        mock_player_state.character_settings = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        mock_db = MagicMock()
-        mock_session_local.return_value = mock_db
-
-        mock_service = MagicMock()
-        mock_service.verify_game_ownership.return_value = MagicMock()
-        mock_service.validate_character_for_regenerate.side_effect = PermissionDeniedError(
-            "亲密度不足，无法修改画像"
-        )
-        mock_cs_class.return_value = mock_service
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.post(
-                "/collection/1/characters/TestChar/regenerate-image",
-                json={"feedback": "test"},
-            )
-            assert response.status_code == 403
-        finally:
-            app.dependency_overrides.clear()
+    def test_permission_denied_error(self, panel):
+        client, base, state, _ = panel
+        state.characters["小林"]["affinity"] = 30
+        response = client.post(f"{base}/characters/小林/regenerate-image", json={"feedback": "test"})
+        assert response.status_code == 403
 
 
 # ==================== Recognize Entities Tests ====================

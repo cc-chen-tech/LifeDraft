@@ -1563,7 +1563,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Image Job */
+        /**
+         * Get Image Job
+         * @description 查询本人存档下的收集图片任务。
+         */
         get: operations["get_image_job_api_collection__game_id__image_jobs__job_id__get"];
         put?: never;
         post?: never;
@@ -1582,7 +1585,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Generate Character Image */
+        /**
+         * Generate Character Image
+         * @description 生成人物画像。
+         */
         post: operations["generate_character_image_api_collection__game_id__characters__name__generate_image_post"];
         delete?: never;
         options?: never;
@@ -1619,7 +1625,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Generate Item Image */
+        /**
+         * Generate Item Image
+         * @description 生成物品图片。
+         */
         post: operations["generate_item_image_api_collection__game_id__items__item_name__generate_image_post"];
         delete?: never;
         options?: never;
@@ -1656,7 +1665,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Generate Landmark Image */
+        /**
+         * Generate Landmark Image
+         * @description 生成标志物图片。
+         */
         post: operations["generate_landmark_image_api_collection__game_id__landmarks__landmark_name__generate_image_post"];
         delete?: never;
         options?: never;
@@ -1693,7 +1705,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Regenerate Character Image */
+        /**
+         * Regenerate Character Image
+         * @description 根据修改意见重绘人物画像。
+         */
         post: operations["regenerate_character_image_api_collection__game_id__characters__name__regenerate_image_post"];
         delete?: never;
         options?: never;
@@ -1710,7 +1725,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Regenerate Item Image */
+        /**
+         * Regenerate Item Image
+         * @description 根据修改意见重绘物品图片。
+         */
         post: operations["regenerate_item_image_api_collection__game_id__items__item_name__regenerate_image_post"];
         delete?: never;
         options?: never;
@@ -2066,6 +2084,12 @@ export interface components {
          * @description 批量添加实体请求
          */
         AddEntitiesRequest: {
+            /**
+             * Automatic
+             * @description 自动收集时跳过用户已删除的条目
+             * @default false
+             */
+            automatic: boolean;
             /** Items */
             items?: components["schemas"]["RecognizedEntityWrite"][];
             /** Characters */
@@ -6649,7 +6673,12 @@ export interface operations {
     generate_character_image_api_collection__game_id__characters__name__generate_image_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 发送 respond-async 立即获取任务编号 */
+                prefer?: string;
+                /** @description 同一操作的唯一编号，可在断线后查询 */
+                "x-operation-id"?: string | null;
+            };
             path: {
                 game_id: number;
                 name: string;
@@ -6660,6 +6689,15 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description 已受理，使用 data.job_id 查询生成进度 */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6713,7 +6751,12 @@ export interface operations {
     generate_item_image_api_collection__game_id__items__item_name__generate_image_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 发送 respond-async 立即获取任务编号 */
+                prefer?: string;
+                /** @description 同一操作的唯一编号，可在断线后查询 */
+                "x-operation-id"?: string | null;
+            };
             path: {
                 game_id: number;
                 item_name: string;
@@ -6724,6 +6767,15 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description 已受理，使用 data.job_id 查询生成进度 */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6777,7 +6829,12 @@ export interface operations {
     generate_landmark_image_api_collection__game_id__landmarks__landmark_name__generate_image_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 发送 respond-async 立即获取任务编号 */
+                prefer?: string;
+                /** @description 同一操作的唯一编号，可在断线后查询 */
+                "x-operation-id"?: string | null;
+            };
             path: {
                 game_id: number;
                 landmark_name: string;
@@ -6788,6 +6845,15 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description 已受理，使用 data.job_id 查询生成进度 */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6841,7 +6907,12 @@ export interface operations {
     regenerate_character_image_api_collection__game_id__characters__name__regenerate_image_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 发送 respond-async 立即获取任务编号 */
+                prefer?: string;
+                /** @description 同一操作的唯一编号，可在断线后查询 */
+                "x-operation-id"?: string | null;
+            };
             path: {
                 game_id: number;
                 name: string;
@@ -6863,6 +6934,15 @@ export interface operations {
                     "application/json": components["schemas"]["MessageResponse"];
                 };
             };
+            /** @description 已受理，使用 data.job_id 查询生成进度 */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -6877,7 +6957,12 @@ export interface operations {
     regenerate_item_image_api_collection__game_id__items__item_name__regenerate_image_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description 发送 respond-async 立即获取任务编号 */
+                prefer?: string;
+                /** @description 同一操作的唯一编号，可在断线后查询 */
+                "x-operation-id"?: string | null;
+            };
             path: {
                 game_id: number;
                 item_name: string;
@@ -6892,6 +6977,15 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MessageResponse"];
+                };
+            };
+            /** @description 已受理，使用 data.job_id 查询生成进度 */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7105,7 +7199,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["MessageResponse"];
                 };
             };
             /** @description Validation Error */
@@ -7137,7 +7231,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["MessageResponse"];
                 };
             };
             /** @description Validation Error */
@@ -7169,7 +7263,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["MessageResponse"];
                 };
             };
             /** @description Validation Error */

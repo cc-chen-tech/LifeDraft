@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from concurrent.futures import Future
 from copy import deepcopy
+from typing import Any, Optional
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
@@ -35,8 +37,8 @@ class ImageCommand:
     user_id: int
     kind: str
     name: str
-    feedback: str | None = None
-    image_id: int | None = None
+    feedback: Optional[str] = None
+    image_id: Optional[int] = None
 
     @property
     def digest(self) -> str:
@@ -63,13 +65,21 @@ class ImageCommand:
 
     def snapshot(self, state: PlayerState) -> PlayerState:
         # A render must never mutate the live session or save an old chapter over a new one.
+        def selected(group: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+            return {self.name: deepcopy(group[self.name])} if self.name in group else {}
+
         return PlayerState.model_construct(
             player_name=state.player_name, save_branch=state.save_branch,
             character_settings=deepcopy(state.character_settings),
-            **{field: {self.name: deepcopy(group[self.name])} if self.name in group else {}
-               for field, group in (("characters", state.characters), ("items", state.items),
-                                    ("landmarks", state.landmarks))},
+            characters=selected(state.characters), items=selected(state.items),
+            landmarks=selected(state.landmarks),
         )
+
+
+@dataclass(frozen=True)
+class Submission:
+    job_id: str
+    completion: Optional[Future[Optional[Exception]]] = None
 
 
 def _expire(db: Session, game_id: int) -> None:
@@ -98,7 +108,7 @@ def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> Collec
     return CollectionImageStatus.model_validate(job, from_attributes=True)
 
 
-def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerState) -> str:
+def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerState) -> Submission:
     _expire(db, command.game_id)
     if not lock_image_game(db, command.game_id):
         raise EntityNotFoundError("游戏不存在")
@@ -108,14 +118,14 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     if existing:
         if existing.request_digest != command.digest:
             raise ImageWriteConflict()
-        return existing.job_id
+        return Submission(existing.job_id)
 
     key = f"{command.game_id}:{command.kind}:{command.name}"
     active = db.query(Job).filter_by(active_key=key).first()
     if active:
         if active.request_digest != command.digest:
             raise ImageWriteConflict()
-        return active.job_id
+        return Submission(active.job_id)
 
     if command.kind == "character":
         if command.feedback is not None:
@@ -143,15 +153,16 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     db.commit()
     if source is None or command.feedback is not None:
         try:
-            get_image_thread_pool().submit(bind_current_context(
+            future = get_image_thread_pool().submit(bind_current_context(
                 _run, job_id, created, command, snapshot, source
             ))
+            return Submission(job_id, future)
         except RuntimeError as exc:
             _fail(db, job_id, created, exc)
-    return job_id
+    return Submission(job_id)
 
 
-def _source(db: Session, command: ImageCommand) -> StoredImage | None:
+def _source(db: Session, command: ImageCommand) -> Optional[StoredImage]:
     if command.kind == "character":
         chosen = selected_portrait(db, command.game_id)
         if chosen is not None and chosen.entity_name == command.name:
@@ -182,7 +193,7 @@ def _fail(db: Session, job_id: str, created: datetime, error: Exception) -> None
 
 
 def _run(job_id: str, created: datetime, command: ImageCommand,
-         state: PlayerState, source: StoredImage | None) -> None:
+         state: PlayerState, source: Optional[StoredImage]) -> Optional[Exception]:
     with SessionLocal() as db:
         try:
             claimed = db.query(Job).filter_by(
@@ -190,7 +201,7 @@ def _run(job_id: str, created: datetime, command: ImageCommand,
             ).update({"status": "running"}, synchronize_session=False)
             db.commit()
             if not claimed:
-                return
+                return None
 
             service = CollectionService(db, defer_activation=True)
             if source and _source(db, command) != source:
@@ -204,10 +215,12 @@ def _run(job_id: str, created: datetime, command: ImageCommand,
             _publish(db, service, job_id, created, command, state, source, asset)
         except Exception as exc:
             _fail(db, job_id, created, exc)
+            return exc
+        return None
 
 
 def _publish(db: Session, service: CollectionService, job_id: str, created: datetime,
-             command: ImageCommand, state: PlayerState, source: StoredImage | None,
+             command: ImageCommand, state: PlayerState, source: Optional[StoredImage],
              asset: StoredImage) -> None:
     # The provider wrote only an inactive candidate. Re-check the receipt, game
     # and exact image under the same lock as deletion before showing anything.
@@ -225,7 +238,7 @@ def _publish(db: Session, service: CollectionService, job_id: str, created: date
         and saved_scene_state(db, command.game_id).get("save_branch") == state.save_branch
         and _source(db, command) == source
     )
-    if not valid:
+    if not valid or job is None or candidate is None:
         if candidate is not None and not candidate.is_active:
             db.delete(candidate)
         if job is not None:
