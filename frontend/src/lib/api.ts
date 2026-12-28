@@ -89,7 +89,7 @@ function handle401Redirect() {
 export function shouldRetryApiResponse(status: number, url: string, attemptIndex: number): boolean {
   if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
-  if (isChoiceMutation(url) || isSnapshotWrite(url)) return false;
+  if (isChoiceMutation(url) || isSnapshotWrite(url) || /^\/games\/\d+\/summary$/.test(url)) return false;
   if (isImageGenerationMutation(url)) return false;
   if (status === 502 || status === 504) return true;
   // P-修复：只重试可重试的 5xx（500/502/503/504），501 等无意义重试。
@@ -101,7 +101,7 @@ export function shouldRetryApiResponse(status: number, url: string, attemptIndex
 export function shouldRetryApiError(url: string, attemptIndex: number, retries: number): boolean {
   if (url.includes('/voice-reading/') || url.includes('/story-video/')) return false;
   if (isCharacterGenerationMutation(url)) return false;
-  if (isChoiceMutation(url) || isSnapshotWrite(url)) return false;
+  if (isChoiceMutation(url) || isSnapshotWrite(url) || /^\/games\/\d+\/summary$/.test(url)) return false;
   if (isImageGenerationMutation(url)) return false;
   return attemptIndex < retries - 1;
 }
@@ -380,6 +380,40 @@ function fetchSceneImage(
   });
 }
 
+export type LifeSummaryProgress = components['schemas']['LifeSummaryProgress'];
+type LifeSummaryResult = components['schemas']['LifeSummaryResult'];
+type LifeSummaryResponse = LifeSummaryProgress | LifeSummaryResult;
+
+async function generateSummary(
+  gameId: number,
+  data: { weeks?: number | null },
+  options: { signal?: AbortSignal; onProgress?: (progress: LifeSummaryProgress) => void } = {},
+): Promise<LifeSummaryResult> {
+  const url = `/games/${gameId}/summary`;
+  const request = { timeout: LIFE_SUMMARY_REQUEST_TIMEOUT_MS, signal: options.signal };
+  let result = await fetchJson<LifeSummaryResponse>(url, {
+    ...request, method: 'POST', body: JSON.stringify(data), headers: { Prefer: 'respond-async' },
+  });
+  let previous = '';
+  let advancedAt = Date.now();
+  while ('status' in result) {
+    if (result.status === 'failed' || !result.job_id) throw new Error('life_summary_incomplete');
+    const current = `${result.status}/${result.completed_parts}/${result.total_parts}`;
+    if (current !== previous) {
+      advancedAt = Date.now();
+      previous = current;
+      options.onProgress?.(result);
+    } else if (Date.now() - advancedAt > 180_000) {
+      throw new Error('life_summary_stalled');
+    }
+    await sleepWithSignal(1000, options.signal);
+    result = await fetchJson<LifeSummaryResponse>(`${url}/${encodeURIComponent(result.job_id)}`, {
+      ...request, method: 'GET', cache: 'no-store',
+    });
+  }
+  return result;
+}
+
 export const api = {
   plaza: {
     list: (q = '', offset = 0, limit = 20) => {
@@ -550,16 +584,7 @@ export const api = {
         achievements: { list: string[] };
         final_stats: { energy: number; mood: number };
       }>(`/games/${gameId}/ending`),
-    generateSummary: (gameId: number, data: { weeks?: number | null }) =>
-      fetchJson<{
-        summary_text: string;
-        start_week: number;
-        end_week: number;
-      }>(`/games/${gameId}/summary`, {
-        method: 'POST',
-        body: JSON.stringify(data),
-        timeout: LIFE_SUMMARY_REQUEST_TIMEOUT_MS,
-      }),
+    generateSummary,
     // Synchronous choice methods (non-streaming)
     makeChoiceSync: (gameId: number, data: { option_index: number; event_id?: string; revision?: number }, signal?: AbortSignal) =>
       fetchJson<{

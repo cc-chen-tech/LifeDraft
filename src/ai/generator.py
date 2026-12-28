@@ -120,6 +120,7 @@ class EventGenerator:
         request_timeout: Optional[float] = None,
         thinking: Optional[bool] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        request_deadline: Optional[float] = None,
     ) -> str:
         """Public AI text generation interface.
 
@@ -145,6 +146,7 @@ class EventGenerator:
                 model=model,
                 language=language,
                 request_timeout=request_timeout,
+                request_deadline=request_deadline,
                 thinking=thinking,
                 generation_tracker=generation_tracker,
             )
@@ -159,6 +161,7 @@ class EventGenerator:
             stream_callback=stream_callback,
             model=model,
             request_timeout=request_timeout,
+            request_deadline=request_deadline,
             thinking=thinking,
             generation_tracker=generation_tracker,
         )

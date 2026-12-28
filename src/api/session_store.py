@@ -11,6 +11,7 @@ from src.game.game_loop import GameLoop
 
 if TYPE_CHECKING:
     from src.api.services.save_point_preview import SavePointPreview
+    from src.services.life_summary import LifeSummaryJob
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class GameLoopSession:
         "last_access",
         "language",
         "event_generation",
+        "life_summary",
         "retired",
         "preview",
         "sse_cache",
@@ -55,6 +57,7 @@ class GameLoopSession:
         self.last_access = time.time()
         self.language = language
         self.event_generation = EventGenerationCoordinator()
+        self.life_summary: Optional["LifeSummaryJob"] = None
         self.retired = False
         self.preview: Optional["SavePointPreview"] = None
         # SSE reconnection support: cache story chunks with event IDs
@@ -249,6 +252,7 @@ class SessionStore:
                 # ★ Preserve cache: Update game_loop reference but keep cached options
                 if existing_session.game_loop is not game_loop:
                     existing_session.event_generation = EventGenerationCoordinator()
+                    existing_session.life_summary = None
                 existing_session.game_loop = game_loop
                 existing_session.touch()
                 logger.info(

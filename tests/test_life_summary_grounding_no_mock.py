@@ -5,11 +5,13 @@ import pytest
 from src.services.life_summary_grounding import (
     build_grounded_fallback,
     build_life_summary_prompt,
+    evidence_prompt,
     validate_or_fallback_life_summary,
 )
 
-pytestmark = [pytest.mark.unit]
+from src.services.life_summary_parts import split_history
 
+pytestmark = [pytest.mark.unit]
 
 
 STORY_HISTORY = [
@@ -62,9 +64,11 @@ def test_prompt_bounds_long_history_while_retaining_every_chapter() -> None:
         for week in range(100)
     ]
 
-    prompt = build_life_summary_prompt(long_history, start_week=1, end_week=100)
-
-    assert len(prompt) <= 25_000
+    prompts = [evidence_prompt(part, final=False) for part in split_history(long_history)]
+    assert len(prompts) > 1
+    assert all(len(p) <= 25_000 for p in prompts)
+    prompt = "".join(prompts)
+    assert prompt.count("细节") == 100_000
     assert "第1周" in prompt
     assert "第100周选择" in prompt
     for week in range(1, 101):
@@ -108,9 +112,7 @@ def test_provider_history_dump_falls_back_to_a_compact_summary() -> None:
         }
         for week in range(9)
     ]
-    provider_dump = "\n".join(
-        f"{entry['story_text']}\n{entry['choice_text']}" for entry in history
-    )
+    provider_dump = "\n".join(f"{entry['story_text']}\n{entry['choice_text']}" for entry in history)
 
     result = validate_or_fallback_life_summary(
         provider_dump,
@@ -186,10 +188,7 @@ def test_qualitative_economic_summary_is_preserved() -> None:
     ]
     summary = "第1周，项目收入有所改善，但家庭仍面临经济压力，消费更加谨慎。"
 
-    assert (
-        validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1)
-        == summary
-    )
+    assert validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1) == summary
 
 
 @pytest.mark.parametrize(
@@ -212,10 +211,7 @@ def test_non_metric_wealth_value_summary_is_preserved(value_statement: str) -> N
     ]
     summary = f"第1周，{value_statement}。"
 
-    assert (
-        validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1)
-        == summary
-    )
+    assert validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1) == summary
 
 
 @pytest.mark.parametrize("lookalike", ("他们讨论二元关系", "他们走过三元桥"))
@@ -230,10 +226,7 @@ def test_currency_lookalike_summary_is_preserved(lookalike: str) -> None:
     ]
     summary = f"第1周，{lookalike}。"
 
-    assert (
-        validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1)
-        == summary
-    )
+    assert validate_or_fallback_life_summary(summary, history, start_week=1, end_week=1) == summary
 
 
 def test_deterministic_fallback_uses_source_excerpts_without_metrics_or_legal_endorsement() -> None:
@@ -251,21 +244,20 @@ def test_long_chapters_keep_the_turning_point_and_the_choice() -> None:
     history = [
         {
             "week": i,
-            "story_text": "清晨，他打开了窗户。" * 100 + "他终于收到录取通知。" + "夜幕降临。" * 100,
+            "story_text": "清晨，他打开了窗户。" * 100
+            + "他终于收到录取通知。"
+            + "夜幕降临。" * 100,
             "choice_text": "带上录取通知前往学校",
         }
         for i in range(60)
     ]
-    prompt = build_life_summary_prompt(history, 1, 60)
+    prompt = "".join(p.text for p in split_history(history))
     assert prompt.count("他终于收到录取通知。") == 60
     assert prompt.count("带上录取通知前往学校") == 60
 
 
 def test_partial_fallback_is_identified_as_excerpts() -> None:
-    history = [
-        {"week": i, "story_text": f"他去第{i + 1}家学校报名。"}
-        for i in range(20)
-    ]
+    history = [{"week": i, "story_text": f"他去第{i + 1}家学校报名。"} for i in range(20)]
     result = build_grounded_fallback(history, 1, 20)
     assert "历史摘录" in result
     assert "经济处境" not in result
@@ -281,7 +273,7 @@ def test_short_event_leaves_room_for_the_complete_choice_in_a_long_history() -> 
         }
         for i in range(672)
     ]
-    prompt = build_life_summary_prompt(history, 1, 96)
+    prompt = "".join(p.text for p in split_history(history))
     assert prompt.count("告别同伴，去外地和张萍会合") == 672
 
 
@@ -290,3 +282,43 @@ def test_fallback_keeps_choice_only_history_without_inventing_an_event() -> None
     result = build_grounded_fallback(history, 1, 1)
     assert "搬去学校附近" in result
     assert "经济处境" not in result
+
+
+@pytest.mark.parametrize(
+    "claim", ("历时三年", "历时数月", "历时十周", "整理了1份资料", "第8周才启程")
+)
+def test_range_labels_do_not_authorize_invented_durations_or_numbers(claim):
+    history = [{"week": 0, "story_text": "她核实了档案。"}]
+    assert claim not in validate_or_fallback_life_summary(claim, history, 1, 1)
+
+
+def test_fallback_does_not_publish_unsafe_original_clauses():
+    history = [
+        {
+            "week": 0,
+            "story_text": "当前精力80，学识75。她选择了完全合法的合规路径。她回家陪伴父亲。",
+            "choice_text": "情绪+10",
+        }
+    ]
+    result = build_grounded_fallback(history, 1, 1)
+    assert "陪伴父亲" in result
+    assert all(word not in result for word in ("精力", "学识", "情绪", "完全合法", "合规路径"))
+
+
+def test_life_summary_allows_narrative_mentions_of_emotion():
+    history = [{"week": 0, "story_text": "看到朋友，她的情绪平复了许多。"}]
+    text = "在朋友的陪伴下，她的情绪平复了许多。"
+    assert validate_or_fallback_life_summary(text, history, 1, 1) == text
+
+
+def test_absolute_week_is_not_a_duration_and_dates_are_not_quantities():
+    history = [{"week": 8, "day_index": 56, "story_date": "2026-11-03", "story_text": "恢复上课。"}]
+    for value in ("第九周，恢复上课。", "2026年11月3日，恢复上课。", "第57天，恢复上课。"):
+        assert validate_or_fallback_life_summary(value, history, 9, 9) == value
+    for value in (
+        "共用了九周才恢复上课。",
+        "第九十周才恢复上课。",
+        "整理了57份资料。",
+        "借来2026本书。",
+    ):
+        assert validate_or_fallback_life_summary(value, history, 9, 9) != value

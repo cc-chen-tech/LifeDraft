@@ -24,6 +24,8 @@ interface EventState {
   clearSummary: () => void;
 }
 
+let summaryRequest: AbortController | null = null;
+
 export const useEventStore = create<EventState>((set, get) => ({
   currentEvent: null,
   storyText: "",
@@ -72,14 +74,22 @@ export const useEventStore = create<EventState>((set, get) => ({
   clearCurrentEvent: () => set({ currentEvent: null, storyText: "" }),
 
   generateSummary: async (gameId: number, weeks?: number) => {
+    get().clearSummary();
+    const request = new AbortController();
+    summaryRequest = request;
     try {
-      const result = await api.gameplay.generateSummary(gameId, { weeks: weeks ?? null });
-      set({ lastSummary: result as unknown as Record<string, unknown> });
-    } catch (err) {
-      console.error("[generateSummary] Failed:", err);
-      throw err;
+      const result = await api.gameplay.generateSummary(gameId, { weeks: weeks ?? null }, { signal: request.signal });
+      if (!request.signal.aborted) set({ lastSummary: result });
+    } catch (error) {
+      if (!request.signal.aborted) throw error;
+    } finally {
+      if (summaryRequest === request) summaryRequest = null;
     }
   },
 
-  clearSummary: () => set({ lastSummary: null }),
+  clearSummary: () => {
+    summaryRequest?.abort();
+    summaryRequest = null;
+    set({ lastSummary: null });
+  },
 }));

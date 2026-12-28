@@ -863,9 +863,29 @@ export interface paths {
         put?: never;
         /**
          * Generate Summary
-         * @description Generate life summary based on complete story history.
+         * @description Start only on explicit request. Older clients can still await one response.
          */
         post: operations["generate_summary_api_games__game_id__summary_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/games/{game_id}/summary/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Life Summary Progress
+         * @description Polling never restores a session or starts another generation.
+         */
+        get: operations["life_summary_progress_api_games__game_id__summary__job_id__get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2720,6 +2740,31 @@ export interface components {
             metadata?: {
                 [key: string]: unknown;
             };
+        };
+        /** LifeSummaryProgress */
+        LifeSummaryProgress: {
+            /** Job Id */
+            job_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "summarizing" | "combining" | "failed";
+            /** Completed Parts */
+            completed_parts: number;
+            /** Total Parts */
+            total_parts: number;
+        };
+        /** LifeSummaryResult */
+        LifeSummaryResult: {
+            /** Start Week */
+            start_week: number;
+            /** End Week */
+            end_week: number;
+            /** Summary Text */
+            summary_text: string;
+            /** Story Count */
+            story_count?: number | null;
         };
         /** LoginRequest */
         LoginRequest: {
@@ -5302,7 +5347,9 @@ export interface operations {
     generate_summary_api_games__game_id__summary_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                prefer?: string | null;
+            };
             path: {
                 game_id: number;
             };
@@ -5320,7 +5367,57 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["LifeSummaryResult"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifeSummaryProgress"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    life_summary_progress_api_games__game_id__summary__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifeSummaryResult"] | components["schemas"]["LifeSummaryProgress"];
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifeSummaryProgress"];
                 };
             };
             /** @description Validation Error */

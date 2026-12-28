@@ -311,6 +311,17 @@ describe('usePlayStateStore (Gameplay State)', () => {
       }));
     });
 
+    it('never syncs an obsolete summary into another session', async () => {
+      useGameStore.getState().setGameSession(42, 'original');
+      let finish!: (response: Response) => void;
+      (global.fetch as jest.Mock).mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+      const pending = useGameStore.getState().generateSummary();
+      useGameStore.getState().setGameSession(42, 'rewound');
+      finish(jsonResponse({ summary_text: '先前的选择', start_week: 1, end_week: 10 }));
+      await pending;
+      expect(useGameStore.getState().lastSummary).toBeNull();
+    });
+
     it('should not generate summary without gameId', async () => {
       await act(async () => {
         await useGameStore.getState().generateSummary();

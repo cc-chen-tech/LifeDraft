@@ -194,6 +194,7 @@ app.add_middleware(
         "X-Request-ID",
         "X-Operation-ID",
         "If-Match",
+        "Prefer",
     ],  # H-01: 收紧 headers
     expose_headers=["ETag"],
 )

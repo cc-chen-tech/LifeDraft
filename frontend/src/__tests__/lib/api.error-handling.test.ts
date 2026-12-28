@@ -310,6 +310,17 @@ describe('API Error Handling', () => {
   });
 
   describe('Timeout Handling', () => {
+    it('does not repeat a life summary POST after a lost response or 503', async () => {
+      jest.useFakeTimers();
+      for (const failure of [() => mockFetchResponse({ detail: 'busy' }, 503), () => Promise.reject(new Error('lost'))]) {
+        global.fetch = jest.fn().mockImplementation(failure);
+        const request = expect(api.gameplay.generateSummary(1, { weeks: null })).rejects.toThrow();
+        await jest.advanceTimersByTimeAsync(15000);
+        await request;
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+      }
+    });
+
     it('aborts a stalled life-summary request instead of waiting indefinitely', async () => {
       jest.useFakeTimers();
       global.fetch = jest.fn((_url: string, options?: RequestInit) => new Promise((_resolve, reject) => {

@@ -9,22 +9,30 @@ This module provides endpoints for:
 
 import asyncio
 import logging
-from typing import Optional
+from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import JSONResponse
 
-from config.settings import settings
 from src.ai.narrative.style_manifest import get_style
-from src.api.deps import get_current_user_optional, get_db, require_session as _require_session  # noqa: N813
-from src.api.schemas import GameStateResponse, GenerateSummaryRequest
+from src.api.deps import (
+    get_current_user_optional,
+    get_db,
+    require_session as _require_session,
+)  # noqa: N813
+from src.api.schemas import (
+    GameStateResponse,
+    GenerateSummaryRequest,
+    LifeSummaryProgress,
+    LifeSummaryResult,
+)
 from src.api.services.save_point_preview import resume_committed_session
 from src.api.session_store import session_store
 from src.game.endings import EndingEvaluator
-from src.services.life_summary_grounding import (
-    build_grounded_fallback,
-    build_life_summary_prompt,
-    validate_or_fallback_life_summary,
-)
+from src.services.life_history import life_history
+from src.services.life_summary import LifeSummaryJob, fingerprint
+from src.services.life_summary_grounding import build_grounded_fallback
+from src.services.life_summary_parts import Evidence, split_history
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -35,7 +43,7 @@ router = APIRouter()
 async def clear_session_for_debug(
     game_id: int,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
+) -> dict[str, str]:
     """Debug: Clear session for specified game, simulating session expiry."""
     session_store.remove(game_id, user_id)
     logger.debug(f"Cleared session for game_id={game_id}, user_id={user_id}")
@@ -46,7 +54,7 @@ async def clear_session_for_debug(
 async def get_game_state(
     game_id: int,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
+) -> GameStateResponse:
     """Get current game state, progress, and round info."""
     await resume_committed_session(session_store.get(game_id, user_id))
     session = _require_session(game_id, user_id)
@@ -72,14 +80,14 @@ async def get_game_state(
     # ★ 关键修复：不再主动从 round_history 恢复故事
     # 原因：前端在 result 阶段已经有完整故事（原故事+续写），不应该被旧故事覆盖
     # 故事恢复应该只在特定场景下进行（如页面刷新后重新加载）
-    current_event = None
+    current_event: dict[str, Any] | None = None
     logger.info(
         f"[GetGameState] game_loop.current_event exists: {game_loop.current_event is not None}"
     )
     if game_loop.current_event:
         current_event = (
             game_loop.current_event.model_dump()
-            if hasattr(game_loop.current_event, "model_dump")
+            if not isinstance(game_loop.current_event, dict)
             else game_loop.current_event
         )
         logger.info(
@@ -117,153 +125,111 @@ async def get_game_state(
     )
 
 
-@router.post("/{game_id}/summary")
+def _progress(job: LifeSummaryJob) -> JSONResponse:
+    return JSONResponse(
+        job.progress(),
+        status_code=200 if job.status == "failed" else 202,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post(
+    "/{game_id}/summary",
+    response_model=LifeSummaryResult,
+    response_model_exclude_none=True,
+    responses={202: {"model": LifeSummaryProgress}},
+)
 async def generate_summary(
     game_id: int,
     req: GenerateSummaryRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """Generate life summary based on complete story history."""
+    prefer: Annotated[Optional[str], Header()] = None,
+) -> JSONResponse | dict[str, Any]:
+    """Start only on explicit request. Older clients can still await one response."""
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
     player = game_loop.player_state
-
-    try:
-        # 日制游戏以 day_history 为权威历史；旧周制游戏继续读取 round_history。
-        story_history = []
-
-        day_history = getattr(player, "day_history", None) if player else None
-        if isinstance(day_history, list) and day_history:
-            for day_record in day_history:
-                if not isinstance(day_record, dict):
-                    continue
-                raw_day_index = day_record.get("day_index")
-                if (
-                    not isinstance(raw_day_index, int)
-                    or isinstance(raw_day_index, bool)
-                    or raw_day_index < 0
-                ):
-                    continue
-                day_index = raw_day_index
-                story_text = str(day_record.get("event_description") or "")
-                choice_text = str(day_record.get("choice") or "")
-                if story_text or choice_text:
-                    story_history.append(
-                        {
-                            "week": day_index // 7,
-                            "round": day_index % 7,
-                            "story_text": story_text,
-                            "choice_text": choice_text,
-                        }
-                    )
-
-        # 非空但不可用的日历史不能屏蔽旧游戏的有效周制历史。
-        if (
-            not story_history
-            and player
-            and hasattr(player, "round_history")
-            and player.round_history
-        ):
-            for round_record in player.round_history:
-                week = round_record.get("week", 0)
-                round_num = round_record.get("round", 0)
-                event_desc = round_record.get("event_description", "")
-                story_cont = round_record.get("story_continuation", "")
-                choice = round_record.get("choice", "")
-
-                # 组合完整故事文本
-                full_story_text = event_desc
-                if story_cont:
-                    full_story_text += "\n" + story_cont
-
-                if full_story_text or choice:
-                    story_history.append(
-                        {
-                            "week": week,
-                            "round": round_num,
-                            "story_text": full_story_text,
-                            "choice_text": choice,
-                        }
-                    )
-
-        # 如果 round_history 为空，尝试从 decision_history 获取
-        if (
-            not story_history
-            and player
-            and hasattr(player, "decision_history")
-            and player.decision_history
-        ):
-            for decision in player.decision_history:
-                story_history.append(
-                    {
-                        "week": decision.get("week", 0),
-                        "story_text": decision.get("event", ""),
-                        "choice_text": decision.get("choice", ""),
-                    }
-                )
-
-        if not story_history:
-            return {
-                "start_week": 1,
-                "end_week": (player.week + 1) if player else 1,
-                "summary_text": "你的人生故事刚刚开始，还没有足够的经历可以总结。",
-            }
-
-        # ★ 如果前端传了 weeks 参数，只取最近 N 周的数据
-        if req.weeks:
-            all_weeks = sorted(set(item.get("week", 0) for item in story_history))
-            if len(all_weeks) > req.weeks:
-                # 只保留最近 N 周的数据
-                recent_weeks = set(all_weeks[-req.weeks :])
-                story_history = [
-                    item for item in story_history if item.get("week", 0) in recent_weeks
-                ]
-
-        all_week_values = [item.get("week", 0) for item in story_history]
-        min_week = min(all_week_values)
-        max_week = max(all_week_values)
-        start_week = min_week + 1
-        end_week = max_week + 1
-        # Long saves can contain hundreds of chapters. Keep extraction and validation
-        # off the event loop as well as the synchronous provider request.
-        prompt = await asyncio.to_thread(
-            build_life_summary_prompt, story_history, start_week, end_week
-        )
-
-        try:
-            summary_text = await asyncio.to_thread(
-                game_loop.ai_generator.generate_completion,
-                prompt=prompt,
-                system_prompt="你是一位优秀的人生故事记录者。请为这段人生经历生成一段贴切、真实的总结。只返回总结文本，不要标题。",
-                temperature=0.8,
-                max_tokens=1200,
-                request_timeout=settings.LIFE_SUMMARY_TIMEOUT_SECONDS,
-            )
-        except Exception as e:
-            logger.warning(f"AI summary generation failed: {e}")
-            summary_text = ""  # The validator supplies the same grounded fallback.
-
-        summary_text = await asyncio.to_thread(
-            validate_or_fallback_life_summary,
-            summary_text,
-            story_history,
-            start_week,
-            end_week,
-        )
-
+    history = life_history(player, req.weeks)
+    if not history:
         return {
-            "start_week": start_week,
-            "end_week": end_week,
-            "summary_text": summary_text,
-            "story_count": len(story_history),
+            "start_week": 1,
+            "end_week": (player.week + 1) if player else 1,
+            "summary_text": "你的人生故事刚刚开始，还没有足够的经历可以总结。",
         }
 
-    except Exception as e:
-        logger.error(f"Failed to generate summary: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    asynchronous = prefer == "respond-async"
+
+    def prepare() -> tuple[str, list[Evidence]]:
+        return fingerprint(history), split_history(history)
+
+    signature, parts = await asyncio.to_thread(prepare)
+    if (
+        session.game_loop is not game_loop
+        or getattr(session, "retired", False) is True
+        or life_history(game_loop.player_state, req.weeks) != history
+    ):
+        raise HTTPException(status_code=409, detail="stale_life_summary")
+    # No await between checking and installing a job. Concurrent identical
+    # requests in this session observe a single in-flight generation.
+    job = getattr(session, "life_summary", None)
+    if (
+        not isinstance(job, LifeSummaryJob)
+        or job.signature != signature
+        or job.weeks != req.weeks
+        or job.status == "failed"
+        or job.fallback
+    ):
+        job = LifeSummaryJob(game_id, user_id, req.weeks, signature, len(parts))
+        session.life_summary = job
+
+        def current() -> bool:
+            return (
+                session.life_summary is job
+                and session.game_loop is game_loop
+                and getattr(session, "retired", False) is not True
+                and life_history(game_loop.player_state, req.weeks) == history
+            )
+
+        job.task = asyncio.create_task(
+            job.run(game_loop.ai_generator, history, parts, current, legacy=not asynchronous)
+        )
+    if asynchronous:
+        return _progress(job)
+    if job.task:
+        await asyncio.shield(job.task)
+    if job.result is None:
+        raise HTTPException(status_code=503, detail="life_summary_incomplete")
+    return job.result
 
 
-def _generate_fallback_summary(story_history: list, player) -> str:
+@router.get(
+    "/{game_id}/summary/{job_id}",
+    response_model=LifeSummaryResult | LifeSummaryProgress,
+    response_model_exclude_none=True,
+    responses={202: {"model": LifeSummaryProgress}},
+)
+async def life_summary_progress(
+    game_id: int,
+    job_id: str,
+    user_id: Optional[int] = Depends(get_current_user_optional),
+) -> JSONResponse:
+    """Polling never restores a session or starts another generation."""
+    session = session_store.get(game_id, user_id)
+    job = session.life_summary if session else None
+    if session is None or job is None or job.job_id != job_id:
+        raise HTTPException(status_code=404, detail="life_summary_not_found")
+    if job.fallback:
+        raise HTTPException(status_code=503, detail="life_summary_incomplete")
+    if job.result is None:
+        return _progress(job)
+    history = life_history(session.game_loop.player_state, job.weeks)
+    signature = await asyncio.to_thread(fingerprint, history)
+    if session.retired or session.life_summary is not job or signature != job.signature:
+        raise HTTPException(status_code=409, detail="stale_life_summary")
+    return JSONResponse(job.result, headers={"Cache-Control": "no-store"})
+
+
+def _generate_fallback_summary(story_history: list[dict[str, Any]], player: Any) -> str:
     """Generate fallback summary when AI call fails."""
     if not story_history:
         return "您的人生故事刚刚开始。"

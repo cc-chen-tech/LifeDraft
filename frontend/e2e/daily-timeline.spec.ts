@@ -69,6 +69,18 @@ async function stubHighQualityNarration(page: Page): Promise<void> {
 
 test('daily choice settles once and automatically opens the next calendar day', async ({ page }) => {
   const gameId = 880001;
+  const summaryRequests: unknown[] = [];
+  let polls = 0;
+  await page.route(`**/api/games/${gameId}/summary`, async route => {
+    summaryRequests.push(route.request().postDataJSON());
+    await route.fulfill({ status: 202, json: {
+      job_id: 'life', status: 'summarizing', completed_parts: 1, total_parts: 3,
+    } });
+  });
+  await page.route(`**/api/games/${gameId}/summary/life`, async route => {
+    polls += 1;
+    await route.fulfill({ json: { summary_text: '信封与仓库的故事。', start_week: 1, end_week: 96 } });
+  });
   await page.route(`**/api/story-video/${gameId}`, (route) =>
     route.fulfill({ json: { member: false, enabled: false } }),
   );
@@ -292,6 +304,15 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await settings.getByRole('button', { name: '关闭朗读设置' }).click();
   await expect(settingsTrigger).toBeFocused();
 
+  await page.getByRole('button', { name: /^(打开工具|更多)$/ }).first().click();
+  await page.getByRole('button', { name: '生成人生总结' }).click();
+  const summary = page.getByRole('dialog', { name: '人生总结' });
+  await expect(summary).toContainText('已整理 1 / 3 段');
+  await expect(summary).toContainText('信封与仓库的故事。');
+  await expect(summary).toContainText('第1-96周');
+  await summary.getByRole('button', { name: '关闭人生总结' }).click();
+  await expect(summary).toBeHidden();
+
   const collapse = page.getByRole('button', { name: '收起故事正文' });
   const before = await collapse.boundingBox();
   expect(before!.height).toBeGreaterThanOrEqual(44);
@@ -338,6 +359,9 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect.poll(() => narrationCalls).toBe(2);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __storyAudioEvents: { pause: number } }).__storyAudioEvents.pause)).toBeGreaterThan(pausesBeforeChoice);
   expect(choiceCalls).toBe(1);
+  await expect(summary).toBeHidden();
+  expect(summaryRequests).toEqual([{ weeks: null }]);
+  expect(polls).toBe(1);
   expect(musicCalls).toBe(0);
   expect(narratedTexts).not.toContain('信封尚未拆尽沉默，时间已携着余韵走向明日。');
 });

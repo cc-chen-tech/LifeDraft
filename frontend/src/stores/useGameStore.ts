@@ -405,7 +405,6 @@ export const useGameStore = create<GameState>()(
       const gameId = useSessionStore.getState().gameId;
       if (!gameId) return;
       await useEventStore.getState().generateSummary(gameId, weeks);
-      set({ lastSummary: useEventStore.getState().lastSummary });
     },
 
     clearSummary: () => {
@@ -650,7 +649,10 @@ export const useGameStore = create<GameState>()(
 // ==================== Subscription for State Sync ====================
 // Subscribe to sub-stores to trigger re-renders when their state changes
 
-useSessionStore.subscribe(() => {
+useSessionStore.subscribe((session, previous) => {
+  if (session.gameId !== previous.gameId || session.sessionId !== previous.sessionId) {
+    useEventStore.getState().clearSummary();
+  }
   useGameStore.getState()._syncFromSubStores();
 });
 

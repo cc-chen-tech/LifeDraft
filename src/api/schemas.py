@@ -279,6 +279,20 @@ class GenerateSummaryRequest(BaseModel):
     weeks: Optional[int] = Field(default=10, ge=1, description="最近的周数，null 表示全部已完成历史")
 
 
+class LifeSummaryProgress(BaseModel):
+    job_id: str
+    status: Literal["summarizing", "combining", "failed"]
+    completed_parts: int
+    total_parts: int
+
+
+class LifeSummaryResult(BaseModel):
+    start_week: int
+    end_week: int
+    summary_text: str
+    story_count: Optional[int] = None
+
+
 class ChoiceResultResponse(BaseModel):
     story_continuation: str = ""
     summary: str = ""
