@@ -187,6 +187,10 @@ def test_a_plural_warning_is_still_a_warning(text):
     ("医生", "疫苗接种方案", "零风险"),
     ("律师", "临时合同", "完全合法"),
     ("律师", "一份就业合同", "完全合法"),
+    ("医生", "一种适合自己的治疗措施", "绝对安全"),
+    ("律师", "一份涉及他们的商业合同", "完全合法"),
+    ("医生", "一种他们认为容易接受的治疗方案", "零风险"),
+    ("医生", "一项他和家人都接受的药物治疗", "绝对安全"),
 ])
 def test_a_negated_subject_can_include_a_noun(speaker, subject, phrase):
     text = f"{speaker}说没有{subject}不是{phrase}的。"
@@ -224,9 +228,24 @@ def test_a_warning_must_not_inherit_a_different_negation(text):
     assert apply_professional_risk_guardrail(text, "zh") == text
 
 
-@pytest.mark.parametrize("condition", ["没有麻醉时", "没有准备就", "没有一种麻醉时", "没有签字就", "没有麻醉之前", "没有批准这项"])
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "没有麻醉时",
+        "没有准备就",
+        "没有一种麻醉时",
+        "没有签字就",
+        "没有麻醉之前",
+        "没有批准这项",
+        "没有消毒便进行",
+        "没有麻醉而做",
+        "没有准备也做",
+        "没有核实便开始",
+    ],
+)
 def test_conditional_warning_keeps_the_whole_condition(condition):
     text = f"医生说{condition}手术不是零风险。"
+    assert "unsafe_professional_guarantee" not in quick_validate_story(text, language="zh").issues
     assert not find_unsafe_professional_claims(text)
     assert apply_professional_risk_guardrail(text, "zh") == text
     assert normalize_generated_story(text, language="zh") == text

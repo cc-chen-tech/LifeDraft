@@ -101,14 +101,15 @@ def _negative_subject(sentence: str, begin: int, end: int) -> Optional[re.Match[
     phrase = subject["noun"] or subject["bare"]
     if not phrase:
         return subject
-    # Look for an actual boundary between a condition and its subject.
-    # Compound nouns can have any number of tokens. Embedded characters
-    # in a modifier (临时合同, 就业合同) do not establish a clause break.
+    # Only the head after the last attributive 的 can connect a condition
+    # to a new subject or action. A pronoun or conjunction inside a modifier
+    # (适合自己的治疗措施) cannot divide the outer noun phrase.
     from src.game.world_projection_coverage import _pos_tokens
 
-    tokens = _pos_tokens(phrase)
+    head = phrase.rpartition("的")[2]
+    tokens = _pos_tokens(head)
     for word, tag in tokens[1:-1]:
-        if word in {"时", "就"} or tag == "r" or (tag == "f" and len(word) > 1):
+        if word == "时" or tag in {"r", "c", "d"} or (tag == "f" and len(word) > 1):
             return None
     return subject
 
