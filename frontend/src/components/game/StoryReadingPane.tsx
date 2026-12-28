@@ -7,7 +7,7 @@ interface Props {
   id: string;
   paragraphs: string[];
   active: number;
-  paragraphProgress: number;
+  characterIndex: number;
   playback: "playing" | "paused" | "idle";
   open: boolean;
   onListen: (index: number) => void;
@@ -15,7 +15,7 @@ interface Props {
 }
 
 export function StoryReadingPane({
-  id, paragraphs, active, paragraphProgress, playback, open, onListen, onReadingEnd,
+  id, paragraphs, active, characterIndex, playback, open, onListen, onReadingEnd,
 }: Props) {
   const pane = useRef<HTMLElement>(null);
   const playing = useRef<HTMLButtonElement>(null);
@@ -46,7 +46,7 @@ export function StoryReadingPane({
     // character in the actual layout, including wraps and short dialogue lines.
     const text = row.firstChild;
     if (!(text instanceof Text) || !text.length) return;
-    const index = Math.max(0, Math.min(text.length - 1, Math.floor(paragraphProgress * text.length)));
+    const index = Math.max(0, Math.min(text.length - 1, characterIndex));
     const range = document.createRange();
     range.setStart(text, index);
     range.setEnd(text, index + 1);
@@ -71,7 +71,7 @@ export function StoryReadingPane({
 
   useLayoutEffect(() => {
     followLine();
-  }, [active, browsing, open, paragraphProgress]);
+  }, [active, browsing, open, characterIndex]);
 
   const started = playback !== "idle";
   useLayoutEffect(() => {

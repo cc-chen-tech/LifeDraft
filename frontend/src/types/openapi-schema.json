@@ -9793,6 +9793,24 @@
             ],
             "title": "End Ms"
           },
+          "word_cues": {
+            "items": {
+              "prefixItems": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "integer"
+                }
+              ],
+              "type": "array",
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "type": "array",
+            "title": "Word Cues",
+            "description": "Pairs of paragraph-local start time (ms) and zero-based non-whitespace Unicode character index."
+          },
           "media_type": {
             "anyOf": [
               {

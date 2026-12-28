@@ -29,6 +29,7 @@ import { api } from "@/lib/api";
 import { pollStoryVoiceJob } from "@/lib/storyVoicePolling";
 import { reportDiagnostic } from "@/lib/remote-log";
 import { createStoryVoiceProgressSession } from "@/lib/storyVoiceProgress";
+import { createParagraphLocator } from "@/lib/storyVoicePosition";
 import { splitStoryVoiceParagraphs, storyVoiceTextToHash } from "@/lib/storyVoiceTextHash";
 import type {
   EventOption,
@@ -307,6 +308,12 @@ function StoryListeningSession({
       ? Math.max(0, segment.end_ms - segment.start_ms)
       : segment.duration_ms ?? 0;
   const paragraphDurationMs = currentSegment ? segmentDuration(currentSegment) : 0;
+  const paragraphText = paragraphs[activeParagraph] ?? "";
+  const wordCues = currentSegment?.word_cues;
+  const locateCharacter = useMemo(
+    () => createParagraphLocator(paragraphText, paragraphDurationMs, wordCues),
+    [paragraphText, paragraphDurationMs, wordCues],
+  );
   const declaredDurationMs = Math.max(
     0,
     ...segments.map((segment) => segment.end_ms ?? 0),
@@ -1811,7 +1818,7 @@ function StoryListeningSession({
           )}
         </div>
         <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
-          paragraphProgress={paragraphDurationMs > 0 ? positionMs / paragraphDurationMs : 0}
+          characterIndex={locateCharacter(positionMs)}
           playback={status === "playing" || status === "paused" ? status : "idle"}
           open={transcriptOpen} onListen={chooseParagraph}
           onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />

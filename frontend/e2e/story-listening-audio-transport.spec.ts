@@ -34,6 +34,7 @@ type FixtureOptions = {
   progress?: { paragraphIndex: number; positionMs: number };
   stallFirstJobPoll?: boolean;
   secondParagraph?: string;
+  secondWordCues?: [number, number][];
 };
 
 /**
@@ -241,6 +242,7 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
       media_type: 'audio/wav',
       start_ms: options.separateScenes ? 0 : paragraph_index * 4_000,
       end_ms: options.separateScenes ? 12_000 : (paragraph_index + 1) * 4_000,
+      word_cues: paragraph_index === 1 ? options.secondWordCues : undefined,
     })),
   };
   await page.route('**/api/voice-reading/read', (route) => route.fulfill({
@@ -373,6 +375,52 @@ function characterVisible(row: Locator, index: number) {
 }
 
 test.describe('StoryListeningExperience audio transport', () => {
+  test('follows word timestamps through a long pause, a fast passage and a backward seek', async ({ page }) => {
+    const last = LONG_PARAGRAPH.length - 2;
+    await installFixture(page, {
+      longStory: true,
+      secondWordCues: [[50, 0], [300, 5], [2400, 155], [2700, last]],
+    });
+    await openPausedReader(page);
+    const story = page.getByRole('region', { name: '故事正文' });
+    const second = story.getByRole('button').nth(1);
+    // The chapter's second paragraph starts at 4s. Its first line is still
+    // being read at 6s even though half of the paragraph's time has elapsed.
+    await seekTo(page, 6);
+    await expect.poll(() => characterVisible(second, 5)).toBe(true);
+    await seekTo(page, 6.8);
+    await expect.poll(() => characterVisible(second, last)).toBe(true);
+    await seekTo(page, 6.5);
+    await expect.poll(() => characterVisible(second, 155)).toBe(true);
+    await story.press('Home');
+    await seekTo(page, 7);
+    await expect.poll(() => story.evaluate(el => el.scrollTop)).toBe(0);
+    await page.getByRole('button', { name: '回到正在朗读' }).click();
+    await expect.poll(() => characterVisible(second, last)).toBe(true);
+    await seekTo(page, 6);
+    await expect.poll(() => characterVisible(second, 5)).toBe(true);
+  });
+
+  test('uses the currently playing scene clock for word timestamps before chapter assembly', async ({ page }) => {
+    const last = LONG_PARAGRAPH.length - 2;
+    await installFixture(page, {
+      longStory: true, separateScenes: 'distinct',
+      secondWordCues: [[0, 0], [7000, 150], [9000, last]],
+    });
+    await openPausedReader(page);
+    const second = page.getByRole('region', { name: '故事正文' }).getByRole('button').nth(1);
+    await second.click();
+    await expectRealPlayback(page);
+    await page.getByRole('button', { name: '暂停朗读', exact: true }).click();
+    const active = page.locator('audio[data-active="true"]');
+    await expect(active).toHaveAttribute('src', /scene-1\.wav$/);
+    await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 6; });
+    await expect(page.getByRole('slider', { name: '朗读进度' })).toHaveValue('18000');
+    await expect.poll(() => characterVisible(second, 0)).toBe(true);
+    await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 9.5; });
+    await expect.poll(() => characterVisible(second, last)).toBe(true);
+  });
+
   test('follows a long paragraph through its last line and respects manual reading', async ({ page, isMobile }) => {
     if (isMobile) await page.setViewportSize({ width: 393, height: 727 });
     await installFixture(page, { longStory: true });

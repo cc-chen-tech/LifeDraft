@@ -47,8 +47,10 @@ from src.services.story_tts_provider import (
     ParagraphCue,
     StoryTTSProvider,
     TTSSynthesisCancelled,
+    WordCues,
     build_deterministic_wav,
     build_story_tts_provider,
+    validated_word_cues,
 )
 
 __all__ = [
@@ -622,6 +624,8 @@ class StoryVoiceReadingService:
                     asset_context["paragraph_cues"] = [
                         {"paragraph_index": 0, "start_ms": 0, "end_ms": int(speech.duration_ms)}
                     ]
+                    if speech.paragraph_cues and speech.paragraph_cues[0].word_cues:
+                        asset_context["paragraph_cues"][0]["word_cues"] = speech.paragraph_cues[0].word_cues
                     phase = "persistence"
                     asset = self.repository.create_asset(
                         user_id=user_id,
@@ -690,6 +694,7 @@ class StoryVoiceReadingService:
                     "paragraph_index": cue.paragraph_index,
                     "start_ms": cue.start_ms,
                     "end_ms": cue.end_ms,
+                    **({"word_cues": cue.word_cues} if cue.word_cues else {}),
                 }
                 for cue in speech.paragraph_cues
             ]
@@ -1094,16 +1099,27 @@ class StoryVoiceReadingService:
     def _segment_response(segment: Any) -> VoiceReadingSegmentResponse:
         asset = segment.asset
         storage_path = str(asset.storage_path) if asset is not None else None
+        duration = (
+            int(segment.end_ms) - int(segment.start_ms)
+            if segment.start_ms is not None and segment.end_ms is not None
+            else int(asset.duration_ms) if asset is not None else None
+        )
+        # A scene has just one cue at index zero, even for later paragraphs.
+        # Once assembled the same asset contains the entire chapter's cues.
+        context = getattr(asset, "context_json", None)
+        cues = context.get("paragraph_cues") if isinstance(context, dict) else None
+        words: WordCues = ()
+        if isinstance(cues, list) and duration:
+            index = 0 if len(cues) == 1 else int(segment.paragraph_index)
+            if 0 <= index < len(cues) and isinstance(cues[index], dict):
+                words = validated_word_cues(cues[index].get("word_cues"), duration)
         return VoiceReadingSegmentResponse(
             paragraph_index=int(segment.paragraph_index),
             status=str(segment.status),
             audio_url=storage_path,
             asset_id=int(asset.asset_id) if asset is not None else None,
-            duration_ms=(
-                int(segment.end_ms) - int(segment.start_ms)
-                if segment.start_ms is not None and segment.end_ms is not None
-                else int(asset.duration_ms) if asset is not None else None
-            ),
+            duration_ms=duration,
+            word_cues=list(words),
             start_ms=int(segment.start_ms) if segment.start_ms is not None else None,
             end_ms=int(segment.end_ms) if segment.end_ms is not None else None,
             media_type=(media_type_for_voice_asset(storage_path) if storage_path else None),

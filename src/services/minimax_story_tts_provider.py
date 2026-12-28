@@ -28,6 +28,7 @@ from mutagen.wave import WAVE
 from src.database.models import VOICE_ASSET_VERSION
 from src.observability.model_telemetry import ModelCallContext, emit_model_call
 from src.observability.request_context import current_request_context
+from src.services import minimax_word_cues
 from src.services.minimax_config import MiniMaxConfig, build_minimax_config
 from src.services.minimax_voice_catalog import LEGACY_VOICE_ALIASES, is_supported_voice
 from src.services.story_tts_provider import (
@@ -37,6 +38,7 @@ from src.services.story_tts_provider import (
     StoryTTSProviderMetadata,
     TTSProviderUnavailableError,
     TTSSynthesisCancelled,
+    WordCues,
     build_deterministic_wav,
 )
 
@@ -69,8 +71,8 @@ class MiniMaxWebSocketTTSClient:
         payload: Mapping[str, Any],
         output_path: Path,
         on_progress: Optional[ProgressCallback] = None,
-    ) -> Optional[str]:
-        """Write synthesized audio to `output_path`.
+    ) -> list[dict[str, Any]]:
+        """Write synthesized audio and return any per-segment subtitles.
 
         The real network implementation is intentionally isolated here so provider
         contracts and DB tests can exercise all higher layers without credentials.
@@ -80,10 +82,11 @@ class MiniMaxWebSocketTTSClient:
             text = str(payload.get("text") or "minimax-local-audio")
             text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
             output_path.write_bytes(build_deterministic_wav(text_hash, "warm_female"))
-            return None
+            return []
         from websockets.sync.client import connect
 
         audio_chunks: list[bytes] = []
+        subtitles: list[dict[str, Any]] = []
         deadline = time.monotonic() + self.config.request_timeout_seconds
         next_heartbeat = time.monotonic() + 5.0
         with connect(
@@ -132,6 +135,11 @@ class MiniMaxWebSocketTTSClient:
             audio_deadline = time.monotonic() + 15.0
             for _ in range(10000):
                 payload_obj = receive("audio", audio_deadline)
+                # In word mode only the last chunk of each segment carries
+                # its subtitle. The final task frame contains none.
+                data = payload_obj.get("data")
+                if isinstance(data, dict) and isinstance(data.get("subtitle"), dict):
+                    subtitles.append(data["subtitle"])
                 audio_hex = _extract_audio_hex(payload_obj)
                 if audio_hex:
                     audio_chunks.append(bytes.fromhex(audio_hex))
@@ -144,7 +152,7 @@ class MiniMaxWebSocketTTSClient:
             raise RuntimeError("MiniMax WebSocket synthesis returned no audio")
         output_path.write_bytes(b"".join(audio_chunks))
         _report_progress(on_progress)
-        return None
+        return subtitles
 
 
 class MiniMaxAsyncTTSClient:
@@ -377,6 +385,8 @@ class MiniMaxTTSProvider:
             vocal_cue=vocal_cue,
         )
         payload["stream"] = False
+        if re.fullmatch(r"speech-(?:2\.8|2\.6|02|01)-(?:hd|turbo)", self.model):
+            payload.update(subtitle_enable=True, subtitle_type="word")
         payload.pop("language_boost", None)
         return payload
 
@@ -537,11 +547,14 @@ class MiniMaxTTSProvider:
         self.config.voice_asset_dir.mkdir(parents=True, exist_ok=True)
         output_path = self.config.voice_asset_dir / file_name
         duration_ms: Optional[int] = None
+        words: WordCues = ()
         if output_path.exists():
             try:
                 duration_ms = _validated_audio_duration_ms(output_path, "mp3")
             except Exception:
                 output_path.unlink(missing_ok=True)
+            else:
+                words = minimax_word_cues.cached_words(output_path, [duration_ms])[0]
         if duration_ms is None:
             payload = self.build_websocket_start_payload(
                 scene_text,
@@ -562,7 +575,7 @@ class MiniMaxTTSProvider:
             telemetry_context: Optional[ModelCallContext] = None
             try:
                 telemetry_context = self._telemetry_context("tts_scene")
-                self.websocket_client.synthesize_to_file(
+                subtitles = self.websocket_client.synthesize_to_file(
                     payload, temporary_path, on_progress=on_progress
                 )
                 _report_progress(on_progress)
@@ -587,6 +600,8 @@ class MiniMaxTTSProvider:
                     finally:
                         padded_path.unlink(missing_ok=True)
                 duration_ms = _validated_audio_duration_ms(temporary_path, "mp3")
+                words = minimax_word_cues.scene_words(subtitles, payload["text"], scene_text, duration_ms)
+                minimax_word_cues.cache_words(temporary_path, output_path, [words])
                 os.replace(temporary_path, output_path)
                 emit_model_call(
                     telemetry_context,
@@ -615,7 +630,7 @@ class MiniMaxTTSProvider:
             model=self.model,
             media_type="audio/mpeg",
             playback_mode="audio",
-            paragraph_cues=(ParagraphCue(0, 0, int(duration_ms)),),
+            paragraph_cues=(ParagraphCue(0, 0, int(duration_ms), words),),
         )
 
     def assemble_scenes(
@@ -632,6 +647,7 @@ class MiniMaxTTSProvider:
             return self.synthesize(context, voice_id, speed, on_progress=on_progress)
         scene_paths: list[Path] = []
         scene_seconds: list[float] = []
+        sample_rates: list[int] = []
         for storage_path in scene_storage_paths:
             _report_progress(on_progress)
             file_name = Path(urlparse(storage_path).path).name
@@ -639,7 +655,9 @@ class MiniMaxTTSProvider:
             path.relative_to(self.config.voice_asset_dir.resolve())
             if not path.is_file():
                 raise TTSProviderUnavailableError("MiniMax scene asset is missing")
-            scene_seconds.append(_audio_seconds(path, "mp3"))
+            seconds, sample_rate = _audio_timing(path, "mp3")
+            scene_seconds.append(seconds)
+            sample_rates.append(sample_rate)
             scene_paths.append(path)
         if not scene_paths:
             raise TTSProviderUnavailableError("No MiniMax scenes to assemble")
@@ -652,6 +670,8 @@ class MiniMaxTTSProvider:
         )
         self.config.voice_asset_dir.mkdir(parents=True, exist_ok=True)
         output_path = self.config.voice_asset_dir / file_name
+        durations = [round(seconds * 1000) for seconds in scene_seconds]
+        words: list[WordCues] = []
         if not output_path.exists():
             list_descriptor, list_name = tempfile.mkstemp(
                 dir=self.config.voice_asset_dir, prefix=".concat-", suffix=".txt"
@@ -667,11 +687,18 @@ class MiniMaxTTSProvider:
                 ffmpeg_binary = shutil.which("ffmpeg")
                 if ffmpeg_binary is None:
                     raise FileNotFoundError("ffmpeg is required to assemble scene audio")
+                words = [
+                    minimax_word_cues.cached_words(path, [duration])[0]
+                    for path, duration in zip(scene_paths, durations)
+                ]
                 if context.get("cast_join"):
-                    _assemble_cast(
+                    offsets = context.get("cast_offsets", [])
+                    report = _assemble_cast(
                         ffmpeg_binary, scene_paths, temporary_path,
                         self.config.request_timeout_seconds, on_progress,
+                        measure=len(words) > 1 and len(offsets) == len(words) and all(words),
                     )
+                    words = [minimax_word_cues.join_cast_words(words, offsets, sample_rates, report)]
                 else:
                     list_path.write_text(
                         "\n".join(
@@ -687,6 +714,7 @@ class MiniMaxTTSProvider:
                         timeout_seconds=self.config.request_timeout_seconds,
                         on_progress=on_progress,
                     )
+                minimax_word_cues.cache_words(temporary_path, output_path, words)
                 os.replace(temporary_path, output_path)
             except Exception as error:
                 temporary_path.unlink(missing_ok=True)
@@ -698,9 +726,13 @@ class MiniMaxTTSProvider:
             finally:
                 list_path.unlink(missing_ok=True)
         duration_ms = _validated_audio_duration_ms(output_path, "mp3")
+        if not words:
+            words = minimax_word_cues.cached_words(
+                output_path, [duration_ms] if context.get("cast_join") else durations
+            )
         cues: list[ParagraphCue] = []
         if context.get("cast_join"):
-            cues.append(ParagraphCue(0, 0, duration_ms))
+            cues.append(ParagraphCue(0, 0, duration_ms, words[0]))
         else:
             # concat copies packets. Round chapter boundaries once, never each
             # individual clip, and anchor the last cue to the finished file.
@@ -712,7 +744,7 @@ class MiniMaxTTSProvider:
                 end = duration_ms if index == len(scene_seconds) - 1 else round(elapsed * 1000)
                 if not cursor < end <= duration_ms:
                     raise TTSProviderUnavailableError("Inconsistent MiniMax scene timeline")
-                cues.append(ParagraphCue(index, cursor, end))
+                cues.append(ParagraphCue(index, cursor, end, words[index]))
                 cursor = end
         _report_progress(on_progress)
         return GeneratedSpeech(
@@ -814,7 +846,7 @@ def _packet_seconds(audio_path: Path, file_identity: tuple[int, ...]) -> float:
     return float(ticks * Fraction(parsed["streams"][0]["time_base"]))
 
 
-def _audio_seconds(audio_path: Path, extension: str) -> float:
+def _audio_timing(audio_path: Path, extension: str) -> tuple[float, int]:
     try:
         mutagen_file = cast(Any, getattr(mutagen, "File"))
         audio = mutagen_file(audio_path)
@@ -829,13 +861,14 @@ def _audio_seconds(audio_path: Path, extension: str) -> float:
             )
         if not duration_seconds or duration_seconds <= 0:
             raise ValueError("audio duration is missing or invalid")
-        return float(duration_seconds)
+        return float(duration_seconds), int(getattr(audio.info, "sample_rate", 0) or 0)
     except Exception as error:
         raise RuntimeError("MiniMax TTS generated invalid audio") from error
 
 
 def _validated_audio_duration_ms(audio_path: Path, extension: str) -> int:
-    return max(1, round(_audio_seconds(audio_path, extension) * 1000))
+    seconds, _ = _audio_timing(audio_path, extension)
+    return max(1, round(seconds * 1000))
 
 
 def _cast_gain(
@@ -860,25 +893,29 @@ def _cast_gain(
 
 
 def _assemble_cast(
-    binary: str, paths: list[Path], output: Path, timeout: float, progress: Optional[ProgressCallback]
-) -> None:
+    binary: str, paths: list[Path], output: Path, timeout: float, progress: Optional[ProgressCallback],
+    *, measure: bool = False,
+) -> bytes:
     """Limit open decoders while encoding the whole paragraph to MP3 only once."""
     batch_size = 32
+    reports = []
 
     def run(args: list[str], destination: Path) -> None:
-        _run_ffmpeg(
+        report = _run_ffmpeg(
             [binary, "-nostdin", "-y", *args, str(destination)],
             timeout_seconds=timeout, on_progress=progress,
         )
+        if measure:
+            reports.append(report)
 
     def filters(start: int) -> list[str]:
         batch = paths[start:start + batch_size]
         gains = [_cast_gain(binary, path, timeout, progress) for path in batch]
-        return _cast_join_args(batch, gains, start, len(paths))
+        return _cast_join_args(batch, gains, start, len(paths), measure=measure)
 
     if len(paths) <= batch_size:
         run([*filters(0), "-b:a", "128k"], output)
-        return
+        return b"\n".join(reports)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".cast-") as folder:
         entries = []
         for start in range(0, len(paths), batch_size):
@@ -888,10 +925,11 @@ def _assemble_cast(
         playlist = Path(folder) / "parts.txt"
         playlist.write_text("".join(entries), encoding="utf-8")
         run(["-f", "concat", "-i", str(playlist), "-b:a", "128k"], output)
+    return b"\n".join(reports)
 
 
 def _cast_join_args(
-    paths: list[Path], gains: list[float], start: int, total: int
+    paths: list[Path], gains: list[float], start: int, total: int, *, measure: bool = False
 ) -> list[str]:
     """Trim only facing edges. Preserve breaths, inner pauses and paragraph timing."""
     trim = "silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.10:detection=peak"
@@ -900,10 +938,19 @@ def _cast_join_args(
     for i, path in enumerate(paths):
         inputs.extend(["-i", str(path)])
         effects = []
+        # Count samples in the same decode pass that cuts silence. Raw MP3
+        # durations include both the removed pauses and encoder padding.
+        stats = f"{start + i}=measure_perchannel=none:measure_overall=Number_of_samples"
+        if measure:
+            effects.append(f"astats@input{stats}")
         if start + i:
             effects.append(trim)
+        if measure:
+            effects.append(f"astats@head{stats}")
         if start + i < total - 1:
             effects.extend(["areverse", trim, "areverse"])
+        if measure:
+            effects.append(f"astats@kept{stats}")
         effects.append(f"volume={gains[i]:.2f}dB")
         filters.append(f"[{i}:a]{','.join(effects)},asetpts=PTS-STARTPTS[line{i}]")
     tracks = "".join(f"[line{i}]" for i in range(len(paths)))

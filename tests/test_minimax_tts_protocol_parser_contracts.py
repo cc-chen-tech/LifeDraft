@@ -120,6 +120,7 @@ def test_minimax_websocket_scene_frames_follow_official_task_protocol() -> None:
     )
 
     assert start["event"] == "task_start"
+    assert start["subtitle_enable"] is True and start["subtitle_type"] == "word"
     assert start["voice_setting"]["emotion"] == "fearful"
     assert continue_frame == {"event": "task_continue", "text": "门后传来一声轻响。"}
     assert finish == {"event": "task_finish"}
@@ -140,7 +141,15 @@ def test_minimax_websocket_client_writes_audio_and_stops_on_task_finished(
             self.messages = [
                 {"event": "connected_success"},
                 {"event": "task_started"},
-                {"event": "task_continued", "data": {"audio": "4944332d31"}},
+                {"event": "task_continued", "data": {"audio": "494433"}},
+                {"event": "task_continued", "data": {"audio": "2d", "subtitle": {
+                    "text_begin": 0, "text_end": 2, "text": "你，", "timestamped_words": [
+                        {"word": "你", "word_begin": 0, "word_end": 1, "time_begin": 20, "time_end": 130}
+                    ]}}},
+                {"event": "task_continued", "data": {"audio": "31", "subtitle": {
+                    "text_begin": 2, "text_end": 4, "text": "好。", "timestamped_words": [
+                        {"word": "好", "word_begin": 2, "word_end": 3, "time_begin": 700.2, "time_end": 990}
+                    ]}}},
                 {"event": "task_continued", "is_final": True},
                 {"event": "task_finished"},
             ]
@@ -179,18 +188,19 @@ def test_minimax_websocket_client_writes_audio_and_stops_on_task_finished(
         )
     )
     output_path = tmp_path / "scene.mp3"
-    client.synthesize_to_file(
-        {"model": "speech-2.8-turbo", "text": "测试。"},
+    subtitles = client.synthesize_to_file(
+        {"model": "speech-2.8-turbo", "text": "你，好。"},
         output_path,
     )
 
+    assert [segment["text"] for segment in subtitles] == ["你，", "好。"]
     assert output_path.read_bytes() == b"ID3-1"
     assert [message["event"] for message in fake_websocket.sent] == [
         "task_start",
         "task_continue",
         "task_finish",
     ]
-    assert fake_websocket.finish_sent_before_recv == [False, False, False, False]
+    assert fake_websocket.finish_sent_before_recv == [False] * 6
 
 
 @pytest.mark.parametrize("rate", [32000, 44100])
