@@ -388,6 +388,7 @@ class CollectionImageJob(Base):
     active_key: Mapped[Optional[str]] = mapped_column(Text, unique=True)
     status: Mapped[str] = mapped_column(String(20), default="queued")
     image_id: Mapped[Optional[int]] = mapped_column(Integer)
+    result_fingerprint: Mapped[Optional[str]] = mapped_column(String(64))
     error_code: Mapped[Optional[str]] = mapped_column(String(80))
     error_message: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
@@ -1096,6 +1097,7 @@ def init_db() -> None:
 def _ensure_legacy_columns() -> None:
     """Add compatible columns to existing SQLite and PostgreSQL databases."""
     legacy_columns = {
+        "collection_image_jobs": {"result_fingerprint": "VARCHAR(64)"},
         "story_video_jobs": {"provider_model": "VARCHAR(40)", "playback_url": "TEXT"},
         "games": {
             "narrative_style_id": "VARCHAR",

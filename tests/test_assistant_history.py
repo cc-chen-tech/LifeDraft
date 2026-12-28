@@ -466,3 +466,40 @@ def test_aggregate_count_can_cite_calendar_even_if_all_choice_text_is_filtered(q
     # Asking for the selected option, including a mixed question, still needs it.
     for choice_question in ["我选了什么？", "我选了几次，最后我选了什么？"]:
         assert AssistantGroundingService(provider).answer(choice_question, player).uncertain
+
+
+def test_follow_up_keeps_the_next_settled_scene_separate_from_the_choice_date():
+    player = _long_game()
+    player["day_history"][1]["event_description"] += "次日抵达码头，才看见挂帆的船。"
+    evidence = AssistantEvidence.from_player_state(
+        player, message="第一天选了记录行程，接下来发生了什么？"
+    )
+    assert evidence.target_events == {"ev-0"}
+    assert "挂帆的船" in evidence.records["event:ev-1"].fact
+    assert "挂帆的船" not in evidence.records["event:ev-0"].fact
+    assert evidence.records["event:ev-1"].metadata["date_info"]["story_date"] == "2026-01-02"
+    assert "event:ev-670" in evidence.records
+
+
+@pytest.mark.parametrize("when", ["前一日", "同一日", "后一日", "上一日", "前1日", "第十一日"])
+def test_relative_day_and_ordinal_do_not_claim_the_first_of_a_month(when):
+    from src.game.assistant_history import unsupported_values
+
+    support = "2026-04-15、2026-04-16，day_number 11，纸坊核对纸样。"
+    assert not unsupported_values(f"{when}在纸坊核对纸样。", support)
+    assert unsupported_values(f"{when}（4月1日）在纸坊核对纸样。", support)
+    assert unsupported_values(f"{when}在纸坊核对了1份纸样。", support)
+
+
+def test_follow_up_does_not_authorize_a_choice_by_citing_the_next_chapter():
+    provider = _EvidenceProvider("你选择了回去休息。", "event:ev-1")
+    answer = AssistantGroundingService(provider).answer(
+        "第一天我选了什么？接下来发生了什么？", _long_game()
+    )
+    assert answer.uncertain
+
+
+def test_relative_day_in_the_source_does_not_authorize_the_first_day_of_the_month():
+    from src.game.assistant_history import unsupported_values
+
+    assert unsupported_values("事情发生在1日。", "2026-04-15 她记得前一日还在纸坊。")
