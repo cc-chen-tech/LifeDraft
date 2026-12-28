@@ -35,6 +35,8 @@ services:
       - API_HOST=0.0.0.0
       - API_PORT=8000
       - API_RELOAD=false
+      # Observe individual checks only. Set 0 and recreate the backend container to disable.
+      - STORY_POLICY_SHADOW_PERCENT=${STORY_POLICY_SHADOW_PERCENT-5}
     env_file:
       - .env
     volumes:
