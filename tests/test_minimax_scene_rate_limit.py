@@ -55,7 +55,12 @@ def socket_handler(reply):
         if isinstance(result, int):
             socket.send(json.dumps({"event": "task_failed", "base_resp": {"status_code": result}}))
         else:
-            socket.send(json.dumps({"data": {"audio": result.hex()}, "is_final": True}))
+            words = [
+                {"word_begin": 0, "word_end": 3, "time_begin": 12, "time_end": 70},
+                {"word_begin": 3, "word_end": len(text), "time_begin": 82, "time_end": 180},
+            ]
+            data = {"audio": result.hex(), "subtitle": {"timestamped_words": words}}
+            socket.send(json.dumps({"data": data, "is_final": True}))
             socket.recv()
 
     return handler
@@ -99,6 +104,8 @@ def test_throttled_clip_resumes_in_same_job_without_regenerating_ready_audio(
         result = service.process_job(1, job.job_id)
         assert result.status == "ready"
         assert [s.status for s in result.segments] == ["ready"] * 3
+        # A successful retry must publish its word timings with the chapter.
+        assert result.segments[1].word_cues == [(12, 0), (82, 3)]
     assert [text for text, _ in requests] == [
         "第一段已经完成。",
         "第二段供应商暂时失败。",
