@@ -1,0 +1,314 @@
+"""Exercise the real settlement → save → evidence → answer boundary."""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import date, timedelta
+
+import pytest
+
+from src.ai.models import EventOption, GameEvent
+from src.game.assistant_grounding import (
+    MAX_EVIDENCE_RECORDS,
+    AssistantEvidence,
+    AssistantGroundingService,
+)
+from src.game.daily_timeline import build_daily_timeline
+from src.game.round.daily_choice_processor import DailyChoiceProcessor
+from src.game.state import PlayerState
+
+pytestmark = [pytest.mark.unit]
+
+
+def _settled() -> PlayerState:
+    player = PlayerState(
+        player_name="林岚",
+        energy=50,
+        mood=50,
+        knowledge=50,
+        age=31,
+        timeline=build_daily_timeline(start_date="0690-08-13", day_index=0),
+        timeline_version=2,
+    )
+    event = GameEvent(
+        event_id="daily-first",
+        revision=2,
+        story_date="0690-08-13",
+        event_description=(
+            "城里下了三天雨。" * 40 + "纸坊掌柜验过纸，说这张黄麻纸帘纹是旧式的。苏敏说要去找师傅，还没动身。"
+        ),
+        options=[
+            EventOption(
+                text="叫上掌柜一起追出去",
+                likely_choice=True,
+                effects={"relationships": {"苏敏": 9}},
+            ),
+            EventOption(text="请苏敏留下核对纸样", effects={"relationships": {"苏敏": -3}}),
+        ],
+    )
+    DailyChoiceProcessor(
+        player_state_getter=lambda: player,
+        current_event_getter=lambda: event,
+        current_event_setter=lambda _: None,
+    ).make_choice(event_id=event.event_id, revision=2, option_index=1)
+    return PlayerState.from_dict(json.loads(player.model_dump_json()))
+
+
+def test_settled_chapter_choice_calendar_and_relationship_are_visible_together():
+    player = _settled()
+    player.current_event_data = {"event_description": "未选的新章。"}
+    player.day_history[0]["postprocessing"] = {"world": {"guess": "派生猜测"}}
+    before = player.model_dump()
+    evidence = AssistantEvidence.from_player_state(player)
+    rendered = evidence.render()
+    assert "请苏敏留下核对纸样" in rendered
+    assert "帘纹是旧式的" in rendered
+    assert "0690-08-14" in rendered
+    assert "叫上掌柜一起追出去" not in rendered
+    assert "未选的新章" not in rendered and "派生猜测" not in rendered
+    event = next(r for r in evidence.records.values() if r.kind == "committed_event")
+    assert event.source_event_id == "daily-first"
+    assert event.metadata["player_choice"] == "请苏敏留下核对纸样"
+    assert event.metadata["option_number"] == 2
+    assert event.metadata["recommendation_selected"] is False
+    assert event.metadata["relationship_changes"] == {"苏敏": -3}
+    assert evidence.records["timeline:current"].metadata["choice_count"] == 1
+    assert evidence.records["state:relationships:苏敏"].metadata["story_date"] == "0690-08-13"
+    assert player.model_dump() == before
+
+
+def test_ledger_summary_never_displaces_the_choice_even_without_daily_history():
+    player = {
+        "continuity_ledger": {
+            "timeline": [
+                {
+                    "event_id": "w1-r2",
+                    "status": "committed",
+                    "summary": "窗外下着雨。",
+                    "choice": "留在纸坊查账",
+                    "week": 1,
+                    "round": 2,
+                }
+            ]
+        }
+    }
+    event = AssistantEvidence.from_player_state(player).records["event:w1-r2"]
+    assert "窗外下着雨" in event.fact
+    assert event.metadata["player_choice"] == "留在纸坊查账"
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("event_id", "stale-branch"),
+        ("story_date", "0690-08-19"),
+        ("choice", "另一条分支的选择"),
+        ("day_index", 1),
+        ("event_description", "换掉的故事内容"),
+    ],
+)
+def test_mismatched_daily_copy_never_supplements_the_ledger(key, value):
+    player = _settled()
+    player.day_history[0][key] = value
+    evidence = AssistantEvidence.from_player_state(player)
+    assert "另一条分支" not in evidence.render()
+    assert "换掉的故事" not in evidence.render()
+    assert "帘纹是旧式的" not in evidence.render()
+    assert "请苏敏留下核对纸样" in evidence.render()
+
+
+def test_uncommitted_day_cannot_leak_choices_or_details():
+    player = _settled()
+    player.continuity_ledger["timeline"][0]["status"] = "pending"
+    player.continuity_ledger["mutable_states"] = {}
+    rendered = AssistantEvidence.from_player_state(player).render()
+    assert "请苏敏留下核对纸样" not in rendered
+    assert "帘纹" not in rendered
+
+
+def test_settled_evidence_does_not_import_unsafe_fields_or_lose_safe_choice():
+    player = _settled()
+    record = player.continuity_ledger["timeline"][0]
+    record["summary"] = "账户余额5000元"
+    rendered = AssistantEvidence.from_player_state(player).render()
+    assert "请苏敏留下核对纸样" in rendered
+    assert "5000" not in rendered
+    record["choice"] = "账户余额5000元"
+    record["summary"] = "纸坊关门了。"
+    rendered = AssistantEvidence.from_player_state(player).render()
+    assert "纸坊关门了" in rendered and "5000" not in rendered
+
+
+def _long_game():
+    start = date(2026, 1, 1)
+    days = []
+    for i in range(671):
+        story = "他沿旧路回家。" * 48
+        if i == 9:
+            story += "木匠说暗格里藏着那枚铜钥匙。"
+        days.append(
+            {
+                "event_id": f"ev-{i}",
+                "day_index": i,
+                "story_date": (start + timedelta(days=i)).isoformat(),
+                "event_description": story,
+                "choice": f"第{i+1}次记录行程",
+                "choice_option_index": 0,
+            }
+        )
+    return {
+        "timeline": build_daily_timeline(start_date="2026-01-01", day_index=671),
+        "day_history": days,
+        "character_settings": {str(i): "次要设定" for i in range(170)},
+        "continuity_ledger": {
+            "timeline": [
+                {
+                    "event_id": d["event_id"],
+                    "date_info": {"day_index": d["day_index"], "story_date": d["story_date"]},
+                    "summary": d["event_description"][:200],
+                    "choice": d["choice"],
+                    "status": "committed",
+                }
+                for d in days[-600:]
+            ]
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "question,expected",
+    [
+        ("木匠说暗格里藏了什么？", "铜钥匙"),
+        ("第352天我选了什么？", "第352次记录行程"),
+        ("2026年7月3日我选了什么？", "第184次记录行程"),
+        ("我上一次选择是什么？", "第671次记录行程"),
+    ],
+)
+def test_question_selects_early_middle_or_recent_day_in_long_save(question, expected):
+    class Provider:
+        def generate_completion_json(self, *, system_prompt, **kwargs):
+            assert expected in system_prompt
+            assert "2027-11-03" in system_prompt
+            assert len(system_prompt) < 50_000
+            assert (
+                sum(line.startswith("[") for line in system_prompt.splitlines())
+                <= MAX_EVIDENCE_RECORDS
+            )
+            return {"reply": "无法确认", "uncertain": True}
+
+    AssistantGroundingService(Provider()).answer(question, _long_game())
+
+
+class _EvidenceProvider:
+    def __init__(self, answer, citation="event:daily-first"):
+        self.answer = answer
+        self.citation = citation
+        self.calls = 0
+
+    def generate_completion_json(self, **kwargs):
+        self.calls += 1
+        return {"reply": self.answer, "citations": [self.citation], "uncertain": False}
+
+
+def test_event_question_ending_in_who_is_not_a_name_lookup():
+    provider = _EvidenceProvider("验过纸的人是纸坊掌柜。")
+    answer = AssistantGroundingService(provider).answer("当时验过纸的人是谁？", _settled())
+    assert provider.calls == 1
+    assert not answer.uncertain
+
+
+def test_possessive_phrase_in_scene_recap_is_not_a_new_person():
+    provider = _EvidenceProvider("关于黄麻纸的说法，纸坊掌柜认为帘纹是旧式的。")
+    answer = AssistantGroundingService(provider).answer("纸坊掌柜说了什么？", _settled())
+    assert not answer.uncertain
+
+
+@pytest.mark.parametrize("when", ["八月十三日", "690 年 8 月 13 日", "0690-08-13"])
+def test_equivalent_chinese_and_numeric_dates_can_cite_the_same_chapter(when):
+    provider = _EvidenceProvider(f"{when}你选择了请苏敏留下核对纸样。")
+    answer = AssistantGroundingService(provider).answer("第一天我选了什么？", _settled())
+    assert not answer.uncertain and provider.calls == 1
+
+
+def test_citation_id_and_unrelated_calendar_numbers_cannot_supply_a_date_or_quantity():
+    player = {
+        "continuity_ledger": {
+            "timeline": [
+                {
+                    "event_id": "ev-5571",
+                    "status": "committed",
+                    "summary": "交了图纸。",
+                    "date_info": {"story_date": "2026-04-19", "day_number": 13},
+                }
+            ]
+        }
+    }
+    for claim in ["交了5571份图纸。", "2026年4月13日交了图纸。"]:
+        provider = _EvidenceProvider(claim, "event:ev-5571")
+        answer = AssistantGroundingService(provider).answer("交图纸了吗？", player)
+        assert answer.uncertain and provider.calls == 2
+
+
+def test_choice_requires_evidence_of_a_selection_not_just_a_scene_or_identity():
+    player = _settled()
+    provider = _EvidenceProvider("你选择去找苏敏。", "state:relationships:苏敏")
+    answer = AssistantGroundingService(provider).answer("昨天我选了什么？", player)
+    assert answer.uncertain and provider.calls == 2
+
+
+def test_current_day_can_be_answered_without_a_scene():
+    provider = _EvidenceProvider("今天是0690-08-14，第2天。", "timeline:current")
+    answer = AssistantGroundingService(provider).answer("今天是哪天？", _settled())
+    assert not answer.uncertain
+
+
+def test_earlier_branch_or_pending_history_cannot_fill_gap_in_active_ledger():
+    player = _long_game()
+    row = player["day_history"][420]
+    row["status"] = "pending"
+    row["choice"] = "不该读到的待定选择"
+    row["event_description"] = "不该读到的待定正文"
+    del player["continuity_ledger"]["timeline"][420 - 71]
+    evidence = AssistantEvidence.from_player_state(player, message="第421天不该读到的内容")
+    assert "不该读到" not in evidence.render()
+
+
+def test_choice_citation_must_be_from_the_requested_day():
+    player = _settled()
+    player.timeline = build_daily_timeline(start_date="0690-08-13", day_index=2)
+    player.continuity_ledger["timeline"].append(
+        {
+            "event_id": "second",
+            "status": "committed",
+            "choice": "回去休息",
+            "date_info": {"story_date": "0690-08-14", "day_index": 1, "day_number": 2},
+        }
+    )
+    provider = _EvidenceProvider("你选了请苏敏留下核对纸样。")
+    answer = AssistantGroundingService(provider).answer("昨天我选了什么？", player)
+    assert answer.uncertain
+
+
+def test_a_question_about_a_prior_relationship_change_reads_that_day_not_just_the_latest():
+    player = _settled()
+    player.continuity_ledger["mutable_states"]["relationships"]["苏敏"]["fact"] = "最新一次变动 +5"
+    provider = _EvidenceProvider("8月13日你和苏敏的关系变化为 -3。")
+    result = AssistantGroundingService(provider).answer("第一天和苏敏的关系怎么变了？", player)
+    assert result.reply == provider.answer and not result.uncertain
+
+
+def test_story_reference_to_last_year_does_not_authorize_next_year():
+    player = {
+        "continuity_ledger": {
+            "timeline": [
+                {
+                    "event_id": "old",
+                    "status": "committed",
+                    "summary": "当时查的是去年秋天的旧案。",
+                }
+            ]
+        }
+    }
+    provider = _EvidenceProvider("查的是明年秋天的旧案。", "event:old")
+    assert AssistantGroundingService(provider).answer("查的是什么？", player).uncertain
