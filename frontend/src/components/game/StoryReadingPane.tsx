@@ -87,14 +87,11 @@ export function StoryReadingPane({
       if (!started || cover?.querySelector("details[open]")) return;
       const box = container.getBoundingClientRect();
       const readerTop = cover?.getBoundingClientRect().top ?? box.top;
-      if (box.bottom <= 0 || readerTop >= window.innerHeight) return;
+      if (box.top < 0 || readerTop >= window.innerHeight) return;
       // scrollIntoView handles the dock margin differently in Chrome and WebKit.
-      // On return from the choices the sticky player can also obscure the top.
-      const top = Math.max(viewport?.offsetTop ?? 0, transport?.getBoundingClientRect().bottom ?? 0);
       const clearance = parseFloat(getComputedStyle(container).scrollMarginBottom) || 0;
       const bottom = (viewport ? viewport.offsetTop + viewport.height : window.innerHeight) - clearance;
-      const offset = box.top < top ? Math.floor(box.top - top) : Math.max(0, Math.ceil(box.bottom - bottom));
-      if (offset) window.scrollBy({ top: offset, behavior: "instant" });
+      if (box.bottom > bottom) window.scrollBy({ top: Math.ceil(box.bottom - bottom), behavior: "instant" });
     };
     revealPane();
     const observer = new ResizeObserver(() => {
@@ -116,6 +113,15 @@ export function StoryReadingPane({
   }, [active, browsing, open, started]);
 
   function follow(target: HTMLButtonElement | null) {
+    // Only an explicit return may pull the page back up. On an automatic
+    // paragraph change the reader may be about to tap a choice below the text.
+    const container = pane.current;
+    if (container) {
+      const transport = container.parentElement?.querySelector(".reader-transport");
+      const top = Math.max(window.visualViewport?.offsetTop ?? 0, transport?.getBoundingClientRect().bottom ?? 0);
+      const offset = container.getBoundingClientRect().top - top;
+      if (offset < 0) window.scrollBy({ top: Math.floor(offset), behavior: "instant" });
+    }
     target?.focus({ preventScroll: true });
     setBrowsing(false);
     setAtEnd(false);

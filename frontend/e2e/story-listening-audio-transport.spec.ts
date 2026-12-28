@@ -454,6 +454,29 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect.poll(() => characterVisible(second, 0)).toBe(true);
   });
 
+  test('a natural paragraph change keeps the same choice under the finger', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 667 });
+    await installFixture(page, { longStory: true });
+    await installScene(page);
+    await openPausedReader(page);
+    await expect(page.locator('[data-reader-image="ready"]')).toBeVisible();
+    await seekTo(page, 2);
+    await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+    // Scroll the outer page to the choices without touching the transcript.
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    const rows = page.getByRole('region', { name: '故事正文' }).getByRole('button');
+    await expect(rows.first()).toHaveAttribute('aria-current', 'true');
+    const option = page.getByRole('button', { name: /先询问掌柜/ });
+    const point = await option.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+    const hitsOption = () => option.evaluate((el, { x, y }) => el.contains(document.elementFromPoint(x, y)), point);
+    expect(await hitsOption()).toBe(true);
+    await expect(rows.nth(1)).toHaveAttribute('aria-current', 'true');
+    expect(await hitsOption()).toBe(true);
+  });
+
   test('clears the dock when only the viewport height changes at the minimum pane size', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 548 });
     await installFixture(page, { longStory: true });
