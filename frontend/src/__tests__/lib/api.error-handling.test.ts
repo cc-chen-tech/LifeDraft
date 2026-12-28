@@ -310,6 +310,34 @@ describe('API Error Handling', () => {
   });
 
   describe('Timeout Handling', () => {
+    it('keeps an ending poll bound to its initial job across both public clients', async () => {
+      jest.useFakeTimers();
+      for (const getEnding of [api.games.getEnding, api.gameplay.getEnding]) {
+        const pending = { status: 'summarizing', completed_parts: 0, total_parts: 2, job_id: 'own/id' };
+        global.fetch = jest.fn()
+          .mockReturnValueOnce(mockFetchResponse(pending, 202, true))
+          .mockReturnValueOnce(mockFetchResponse({ ...pending, completed_parts: 1 }, 202, true))
+          .mockReturnValueOnce(mockFetchResponse({ summary: '最后一封信。' }));
+        const request = getEnding(8);
+        await jest.advanceTimersByTimeAsync(3000);
+        await expect(request).resolves.toEqual({ summary: '最后一封信。' });
+        const requests = (global.fetch as jest.Mock).mock.calls;
+        expect(requests[0][1].headers.Prefer).toBe('respond-async');
+        expect(requests.slice(1).map(([url]) => url)).toEqual(
+          Array(2).fill(expect.stringMatching(/\/games\/8\/ending\?job_id=own%2Fid$/)),
+        );
+      }
+    });
+
+    it('never replays a failed initial ending request automatically', async () => {
+      jest.useFakeTimers();
+      global.fetch = jest.fn().mockImplementation(() => mockFetchResponse({ detail: 'busy' }, 503, false));
+      const request = expect(api.gameplay.getEnding(8)).rejects.toThrow();
+      await jest.advanceTimersByTimeAsync(15000);
+      await request;
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
     it('does not repeat a life summary POST after a lost response or 503', async () => {
       jest.useFakeTimers();
       for (const failure of [() => mockFetchResponse({ detail: 'busy' }, 503), () => Promise.reject(new Error('lost'))]) {

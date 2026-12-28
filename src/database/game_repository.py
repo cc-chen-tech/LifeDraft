@@ -1,13 +1,15 @@
 """Game repository for game CRUD operations."""
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy import case, func
+from sqlalchemy.orm import Session
 
 from src.database.models import (
     DailyRecommendedPrefetch,
     DailyWorldProjection,
+    Ending,
     Game,
     GameState,
     SessionLocal,
@@ -23,7 +25,7 @@ def saved_story_settings(game: Game) -> Dict[str, str]:
     fields = {"constraint_level": str(game.constraint_level or "expert")}
     if game.language in ("en", "zh"):
         fields["language"] = str(game.language)
-    initial = game.initial_state if isinstance(game.initial_state, dict) else {}
+    initial: Dict[str, Any] = game.initial_state if isinstance(game.initial_state, dict) else {}
     style = game.narrative_style_id or initial.get("narrative_style_id")
     if style:
         fields["narrative_style_id"] = str(style)
@@ -40,7 +42,7 @@ class GameRepository:
         user_id: Optional[int] = None,
         narrative_style_id: Optional[str] = None,
         constraint_level: Optional[str] = None,
-        db=None,
+        db: Optional[Session] = None,
     ) -> int:
         """
         Create a new game record.
@@ -71,7 +73,7 @@ class GameRepository:
             db.add(game)
             db.commit()
             db.refresh(game)
-            return int(game.game_id)  # type: ignore[return-value]
+            return int(game.game_id)
         finally:
             if close_db:
                 db.close()
@@ -312,23 +314,70 @@ class GameRepository:
             summary: Ending summary text
             achievements: Achievements dictionary
         """
-        from src.database.models import Ending
+        from src.database.state_repository import StateRepository
 
         with get_db() as db:
-            # Update game record
-            game = db.query(Game).filter(Game.game_id == game_id).first()
-            if game:
-                game.final_state = final_state
-                game.ending_type = ending_type
-                game.ending_summary = summary
-
-            # Create ending record
-            ending = Ending(
-                game_id=game_id,
-                final_state=final_state,
-                ending_type=ending_type,
-                summary=summary,
-                achievements=achievements or {},
-            )
-            db.add(ending)
+            game = StateRepository._lock_game_for_projection_merge(db, game_id)
+            if game is None:
+                raise ValueError("game_not_found")
+            self._store_ending(game, final_state, ending_type, summary, achievements)
             db.commit()
+
+    @staticmethod
+    def _store_ending(
+        game: Game,
+        final_state: Dict[str, Any],
+        ending_type: str,
+        summary: str,
+        achievements: Optional[Dict[str, Any]],
+    ) -> None:
+        # One canonical ending per game, even after a rewind and a new ending.
+        game.final_state = final_state  # type: ignore[assignment]
+        game.ending_type = ending_type  # type: ignore[assignment]
+        game.ending_summary = summary  # type: ignore[assignment]
+        if game.ending is None:
+            game.ending = Ending(game_id=game.game_id)
+        game.ending.final_state = final_state
+        game.ending.ending_type = ending_type
+        game.ending.summary = summary
+        game.ending.achievements = achievements or {}
+
+    def ending_for(
+        self, game_id: int, user_id: Optional[int], signature: str,
+        project: Callable[[Session, Optional[str]], Optional[Dict[str, Any]]],
+        result: Optional[Dict[str, Any]] = None, *, read_only: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Read or publish under the same writer lock as choices and rewinds."""
+        from src.database.state_repository import StaleGameState, StateRepository
+
+        with SessionLocal.begin() as db:
+            if read_only:
+                game, result = db.get(Game, game_id), None
+            else:
+                game = StateRepository._lock_game_for_projection_merge(db, game_id)
+            if game is None or game.user_id != user_id:
+                raise StaleGameState("stale_ending")
+            existing = game.ending
+            state = existing.final_state if existing else None
+            cached = isinstance(state, dict) and state.get("_ending_source") == signature
+            text = existing.summary if cached else result["summary"] if result else None
+            # The accepted narrative is immutable for this source. Derived
+            # collection data can arrive later, even after the first read.
+            result = project(db, text)
+            if not read_only and result is not None:
+                self._store_ending(
+                    game,
+                    {
+                        **result["final_stats"],
+                        "_ending_name": result["ending_name"],
+                        "_ending_source": signature,
+                        "life_review": result["life_review"],
+                        "achievements": result["achievements"],
+                    },
+                    result["ending_type"], result["summary"], result["achievements"],
+                )
+            if not read_only and result is not None and user_id is not None:
+                db.query(User).filter(
+                    User.user_id == user_id, User.last_active_game_id == game_id
+                ).update({"last_active_game_id": None}, synchronize_session=False)
+            return result

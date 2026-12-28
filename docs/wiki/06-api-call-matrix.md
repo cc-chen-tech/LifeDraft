@@ -27,9 +27,11 @@
 - `POST /api/games/{gameId}/custom-choice-sync`
 - `POST /api/games/{gameId}/event-sync`
 
-成就与结局：
+人生总结、成就与结局
 
+- `POST /api/games/{gameId}/summary` 发起人生总结，`GET /api/games/{gameId}/summary/{jobId}` 查询进度
 - `GET /api/games/{gameId}/ending`
+- `GET /api/games/{gameId}/ending?job_id={jobId}` 查询结局任务
 - `GET /api/achievements`
 
 ## 常见模块映射

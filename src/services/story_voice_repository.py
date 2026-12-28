@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import sqlite3
+import time
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence, TypeVar
 
 from sqlalchemy import or_
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from src.database.models import (
@@ -20,6 +23,16 @@ from src.database.models import (
 from src.database.query_types import as_sql_condition
 
 PROCESSING_LEASE_DURATION = timedelta(minutes=10)
+_T = TypeVar("_T")
+
+
+def is_sqlite_contention(error: OperationalError) -> bool:
+    code = getattr(error.orig, "sqlite_errorcode", None)
+    return (
+        isinstance(error.orig, sqlite3.OperationalError)
+        and code is not None
+        and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    )
 
 
 class StoryVoiceReadingRepository:
@@ -27,6 +40,19 @@ class StoryVoiceReadingRepository:
 
     def __init__(self, db: Session) -> None:
         self.db = db
+
+    def retry_locked_write(self, write: Callable[[], _T], checkpoint: Callable[[], None]) -> _T:
+        """Replay a complete, lease-fenced transaction from plain values only."""
+        for delay in (0.1, 0.2, None):
+            checkpoint()
+            try:
+                return write()
+            except OperationalError as error:
+                self.db.rollback()
+                if delay is None or not is_sqlite_contention(error):
+                    raise
+                time.sleep(delay)
+        raise AssertionError("unreachable")
 
     def get_settings(self, user_id: int) -> Optional[VoiceReadingSetting]:
         return (
