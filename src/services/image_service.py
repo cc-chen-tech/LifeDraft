@@ -212,6 +212,10 @@ class ImageService:
             )
         except (ContentInspectionError, ImageContentError):
             return PreparedScene(portrait_id, None, references=snapshot)
+        except ImageProviderError as exc:
+            if exc.code != "image_quality_rejected":
+                raise
+            return PreparedScene(portrait_id, None, exc.public_message, snapshot)
         return PreparedScene(portrait_id, rendered, references=snapshot)
 
     def generate_round_scene_image(

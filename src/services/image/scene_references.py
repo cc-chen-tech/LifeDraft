@@ -18,7 +18,8 @@ from sqlalchemy.orm import Session
 
 from src.ai.h3_image import H3_MODELS
 from src.ai.image_client import ImageClient
-from src.ai.image_exceptions import ImageGenerationError
+from src.ai.image_exceptions import ImageGenerationError, ImageProviderError
+from src.ai.illustration_review import CORRECTIONS, rejection_message, review
 from src.database.models import Image, SceneImage
 from src.services.image.scene_source import saved_scene_state, scene_history, scene_source
 from src.services.image_storage import ImageStorageError, ImageStorageService
@@ -236,13 +237,35 @@ def draw(
     client: ImageClient, refs: SceneReferences, prompt: str, params: dict[str, Any],
 ) -> tuple[bytes, str]:
     """Send the very same order that appears in the prompt and the saved provenance."""
-    if not refs.ordered:
-        return client.generate_image(prompt=prompt, size="1664*928", extra_params=params)
-    guided = refs.guide(prompt)
-    result = client.edit_image(
-        reference_image=[r.url for r in refs.ordered], prompt=guided,
-        size="1664*928", num_images=1, extra_params=params,
+    urls = [r.url for r in refs.ordered]
+    original = refs.guide(prompt)
+    guided = original
+    for attempt in (1, 2):
+        if urls:
+            result = client.edit_image(
+                reference_image=urls, prompt=guided, size="1664*928", num_images=1, extra_params=params,
+            )
+            if not result:
+                raise ImageGenerationError("场景插画未返回图片")
+            data = result[0][0]
+        else:
+            data, _ = client.generate_image(prompt=guided, size="1664*928", extra_params=params)
+        try:
+            candidate = preview(data, edge=1152)
+        except (ValueError, OSError, Bitmap.DecompressionBombError) as error:
+            raise ImageProviderError(
+                code="image_provider_invalid_response", category="invalid_response",
+                retryable=True, public_message="场景图片无法读取，请稍后再试。",
+            ) from error
+        issues = review(
+            client, candidate=candidate, references=urls, prompt=original, attempt=attempt,
+            has_portrait=any(r.label.startswith(("主角", "人物", "底图")) for r in refs.ordered),
+        )
+        if not issues:
+            return data, guided
+        # Only fixed instructions enter the prompt. Never copy free-form reviewer output.
+        guided = "优先纠正：" + "。".join(CORRECTIONS[i] for i in issues) + "。\n" + original
+    raise ImageProviderError(
+        code="image_quality_rejected", category="invalid_response", retryable=True,
+        public_message=rejection_message(issues or ()),
     )
-    if not result:
-        raise ImageGenerationError("场景插画未返回图片")
-    return result[0][0], guided
