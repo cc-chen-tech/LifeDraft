@@ -14,6 +14,7 @@ from src.database.singletons import get_game_db
 from src.services.collection_service import CollectionService, EntityNotFoundError
 from src.services.image_service import get_image_thread_pool
 from tests import collection_panel
+from tests.test_collection_image_receipts import wait_cancelled
 
 image_bytes = collection_panel.image_bytes
 panel = collection_panel.panel
@@ -29,20 +30,6 @@ def wait_result(client, base, job_id):
             return result
         time.sleep(0.025)
     pytest.fail("collection image job did not finish")
-
-
-def wait_cancelled(job_id):
-    # An old receipt can no longer be read from the current branch.
-    # Check the worker's actual terminal state on a separate connection.
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        with SessionLocal() as db:
-            job = db.get(CollectionImageJob, job_id)
-            if job.status not in ("queued", "running"):
-                assert job.status == "cancelled" and job.image_id is None
-                return
-        time.sleep(0.025)
-    pytest.fail("superseded image was not cancelled")
 
 
 def test_portrait_does_not_block_delete_or_run_twice(panel, monkeypatch):
@@ -395,9 +382,10 @@ def test_late_image_never_publishes_across_a_rewind(panel, monkeypatch):
     finally:
         release.set()
     key = job.json()["data"]["job_id"]
+    wait_cancelled(key)
     assert client.get(f"{base}/image-jobs/{key}").status_code == 409
     client.headers["X-Story-Source-Branch"] = state.save_branch
-    wait_cancelled(key)
+    assert client.get(f"{base}/image-jobs/{key}").status_code == 409
     assert not client.get(f"{base}/details").json()["items"][0]["image_generated"]
 
 
@@ -682,7 +670,8 @@ def test_first_collection_portrait_cannot_cross_a_story_origin_change(
             release.set()
         response = waiting.result(timeout=5)
     assert response.status_code == 409
-    assert wait_result(client, base, op)["status"] == "cancelled"
+    wait_cancelled(op)
+    assert client.get(f"{base}/image-jobs/{op}").status_code == 409
     # A stale tab must not launch another old-origin job after the change.
     assert client.post(path, headers={"Prefer": "respond-async"}).status_code == 409
     with SessionLocal() as db:
@@ -751,6 +740,7 @@ def test_restored_branch_can_render_same_name_before_old_render_finishes(
             assert not pending
             if restore_snapshot:
                 wait_cancelled(first)
+            assert client.get(f"{base}/image-jobs/{first}").status_code == 409
             assert (
                 client.post(
                     path, headers={"Prefer": "respond-async", "X-Operation-ID": first}

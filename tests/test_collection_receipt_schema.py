@@ -25,8 +25,8 @@ with engine.begin() as db:
 init_db()
 init_db()
 with engine.connect() as db:
-    row = db.exec_driver_sql("SELECT job_id, image_id, result_fingerprint FROM collection_image_jobs").one()
-assert tuple(row) == ("original", 7, None)
+    row = db.exec_driver_sql("SELECT job_id, image_id, result_fingerprint, source_scope FROM collection_image_jobs").one()
+assert tuple(row) == ("original", 7, None, None)
 """,
             str(tmp_path / "existing.db"),
         ],
