@@ -203,3 +203,33 @@ def test_large_list_labels_omitted_items_instead_of_claiming_all_are_visible():
     result = AssistantGroundingService(provider).answer("哪几次我没有选推荐项？", player)
     assert "671" in result.reply and "部分" in result.reply
     assert not provider.calls and len(result.citations) < 40
+
+
+@pytest.mark.parametrize(
+    "denial", ["并没有说", "没说", "并未亲口说", "未说", "从来没有说", "不曾说"]
+)
+def test_correcting_a_mistaken_speaker_is_not_an_attribution(denial):
+    reply = f"苏敏{denial}“一个字也不能改”。这句话是林岚说的。"
+    provider = _Provider(reply, reply)
+    result = AssistantGroundingService(provider).answer("苏敏说过一个字也不能改吗？", _game())
+    assert result.reply == reply and not result.uncertain and len(provider.calls) == 1
+
+
+def test_negation_in_a_different_clause_does_not_hide_a_conflicting_attribution():
+    provider = _Provider(
+        "林岚没有动笔，苏敏却说“一个字也不能改”。",
+        "林岚说“一个字也不能改”。",
+    )
+    result = AssistantGroundingService(provider).answer("谁叮嘱一个字也不能改？", _game())
+    assert not result.uncertain and len(provider.calls) == 2
+
+
+@pytest.mark.parametrize("reply", ["这张纸样，应是去年入库的。", "林岚曾两次说要保留纸样。"])
+def test_an_adverb_before_a_verb_is_not_a_new_person(reply):
+    game = _game()
+    game["continuity_ledger"]["timeline"][0][
+        "summary"
+    ] = "林岚说要保留纸样，去年就入库了。林岚后来又说了一次要保留纸样。"
+    provider = _Provider(reply, reply)
+    result = AssistantGroundingService(provider).answer("纸样是怎么回事？", game)
+    assert not result.uncertain

@@ -82,6 +82,9 @@ _SKIPPED_LIST = re.compile(
     r"[？?，, ]*(?:按(?:时间|日期)(?:顺序)?)?(?:列出来?|列一下)?[。？?!！\s]*"
 )
 _QUOTED = re.compile(r'[“「"]([^”」"\n]+)[”」"]')
+_DENIAL = r"(?:从来|从|并)?(?:没(?:有)?|未曾?|不曾|不是|不)(?:亲口|直接|明确|这样|这么)?"
+_SPEECH = re.compile(rf"(?P<denial>{_DENIAL})?(?:说|答|道|问|表示)(?:道)?[：:]?\s*$")
+_FREQUENCY = r"曾?[一二两三四五六七八九十]+次"
 
 
 def _value(source: Any, key: str, default: Any) -> Any:
@@ -583,7 +586,8 @@ def _conflicting_speech(reply: str, evidence: AssistantEvidence) -> bool:
     for quote in _QUOTED.finditer(reply):
         words = quote[1].strip(" ，。！？!?,.")
         prefix = re.split(r'[”」"\n]', reply[:quote.start()])[-1]
-        if len(words) < 4 or not re.search(r"(?:说|答|道|问|表示)(?:道)?[：:]?\s*$", prefix):
+        attribution = _SPEECH.search(prefix)
+        if len(words) < 4 or not attribution or attribution["denial"]:
             continue
         clause = re.split(r"[。！？，；]", prefix)[-1]
         speaker = named_lead(clause)
@@ -602,7 +606,13 @@ def _conflicting_speech(reply: str, evidence: AssistantEvidence) -> bool:
                     continue
                 lead = re.split(r'[。！？\n”」"]', record.fact[:line.start()])[-1].strip()
                 source = named_lead(lead)
-                if source and lead.startswith(source) and lead.endswith(("：", ":")):
+                verb = _SPEECH.search(lead)
+                if (
+                    source
+                    and lead.startswith(source)
+                    and lead.endswith(("：", ":"))
+                    and not (verb and verb["denial"])
+                ):
                     origins.add(source)
                 else:
                     origins.add(None)
@@ -624,7 +634,8 @@ def _queried_person(message: str) -> str:
 def _unknown_people_in_reply(reply: str, cited: Sequence[EvidenceRecord]) -> List[str]:
     candidates: List[str] = []
     pattern = re.compile(
-        r"([\u4e00-\u9fff]{2,3}?)(?=已经|曾经|目前|现在|[就也正便]?是|与|和|住|去|来|说|结婚|去世)"
+        r"([\u4e00-\u9fff]{2,3}?)(?:(?=已经|曾经|目前|现在|[就也正便]?是|与|和|住|[去来](?!年)|结婚|去世)"
+        rf"|(?:{_DENIAL}|{_FREQUENCY})?(?=说))"
     )
     for match in pattern.finditer(reply):
         candidate = match.group(1)
