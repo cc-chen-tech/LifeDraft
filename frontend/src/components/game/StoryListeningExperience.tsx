@@ -1411,11 +1411,11 @@ function StoryListeningSession({
   useLayoutEffect(() => {
     const session = navigator.mediaSession;
     const audio = audioRef.current;
-    if (!session?.setActionHandler || !audio || !activeAudioSource || previewingVoice || queueAdvancePending) return;
+    if (!audio || !activeAudioSource || previewingVoice || queueAdvancePending) return;
     let ownsControls = false;
     const bind = (action: "pause" | "play", handler: MediaSessionActionHandler | null) => {
       try {
-        session.setActionHandler(action, handler);
+        session?.setActionHandler?.(action, handler);
       } catch {
         // Some browsers expose Media Session but support only certain actions.
       }
@@ -1428,7 +1428,13 @@ function StoryListeningSession({
     };
     const onPlaying = (event: Event) => {
       if (event.target !== audio) {
-        // A video or preview took over the page's media session.
+        // Playing the story video is intentional, even on browsers without
+        // Media Session. Recovery must not start narration over its audio.
+        const other = event.target;
+        if (other instanceof HTMLVideoElement) {
+          if (other.paused || other.muted || other.volume === 0) return;
+          handleMediaAction("pause");
+        }
         release();
       } else if (!ownsControls && autoPlayRequestedRef.current) {
         bind("pause", () => handleMediaAction("pause"));

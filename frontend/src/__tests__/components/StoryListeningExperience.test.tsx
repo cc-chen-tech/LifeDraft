@@ -1232,6 +1232,7 @@ describe("StoryListeningExperience", () => {
         }
       }
       act(() => { handlers.get("pause")?.(); });
+      expect(pause.mock.instances.at(-1)).toBe(audio);
       Object.defineProperty(audio, "paused", { value: true });
       if (reconnecting) {
         await act(async () => pending.resolve());
@@ -1263,6 +1264,26 @@ describe("StoryListeningExperience", () => {
       if (session) Object.defineProperty(navigator, "mediaSession", session);
       else Reflect.deleteProperty(navigator, "mediaSession");
     }
+  });
+
+  it.each([false, true])("yields to a playing story video without reclaiming the audio (muted=%s)", async muted => {
+    jest.useFakeTimers();
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    Object.defineProperty(audio, "readyState", { value: HTMLMediaElement.HAVE_FUTURE_DATA });
+    Object.defineProperty(audio, "paused", { configurable: true, value: false });
+    fireEvent.playing(audio);
+    audio.currentTime = 0.24;
+    const video = render(<video controls muted={muted} />).container.querySelector("video")!;
+    Object.defineProperty(video, "paused", { value: false });
+    if (!muted) Object.defineProperty(audio, "paused", { value: true });
+    fireEvent.playing(video);
+    await act(async () => { jest.advanceTimersByTime(muted ? 2_000 : 10_000); });
+    expect(play).toHaveBeenCalledTimes(1);
+    expect(load).not.toHaveBeenCalled();
+    expect(screen.getByText(muted ? "朗读中" : "已暂停")).toBeVisible();
+    if (!muted) expect(pause.mock.instances.at(-1)).toBe(audio);
   });
 
   it("protects an under-buffered scene and keeps the next element through a reconnect", async () => {
