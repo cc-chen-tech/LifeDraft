@@ -263,3 +263,83 @@ async def test_expired_opening_does_not_start_a_provider_request(monkeypatch):
                 worker.join(timeout=3)
     assert rows[-1] == ("error", {"error": "Generation timeout"})
     assert not calls and all(kind != "complete" for kind, _ in rows)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("source", ["origin", "projected", "legacy"])
+@pytest.mark.parametrize("start", ["2026-09-10", "2028-02-29", "1421-07-31"])
+async def test_opening_follows_the_same_start_day_as_gameplay(monkeypatch, start, source, language):
+    from copy import deepcopy
+
+    from src.game.daily_timeline import build_daily_timeline
+    from src.game.story_origin import project_story_origin
+
+    origin = {
+        "revision": 2, "start_date": start, "starting_age": 28,
+        "era_description": "沿海港口" if language == "zh" else "Coastal port",
+        "world_context": "港口以航运为生" if language == "zh" else "A shipping port",
+        "life_stage_description": "绘图师" if language == "zh" else "Cartographer",
+    }
+    profile = project_story_origin({}, origin)
+    if source == "origin":
+        profile.update(era={"year": 2011, "month": 1, "era_description": "StaleProfile"},
+                       age={"age": 77}, start_date="2011-01-01")
+    elif source == "legacy":
+        profile.pop("story_origin")
+    original = deepcopy(profile)
+    req = _request(language).model_copy(update={"character_settings": profile})
+    answer = "于谦收起舆图。" if language == "zh" else "Mara rolled up the map."
+    with _wire(monkeypatch, answer) as calls:
+        for _ in range(2):
+            rows = await _events(await character.generate_opening_story(req))
+            assert rows[-1] == ("complete", {"full_story": answer})
+        assert rows[0] == ("status", {"phase": "cached"})
+    assert profile == original
+    call, = calls
+    prompt = call["messages"][-1]["content"]
+    expected = build_daily_timeline(start_date=start, day_index=0)["current_date"]
+    assert expected in prompt
+    assert ("年龄：28岁" if language == "zh" else "Age: 28") in prompt
+    assert origin["era_description"] in prompt and origin["world_context"] in prompt
+    assert all(part not in prompt for part in ("StaleProfile", "2011", "Week 1", "1月第1周", "第1周"))
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("source", ["origin", "legacy"])
+async def test_invalid_opening_date_never_publishes_or_caches_another_date(monkeypatch, language, source):
+    profile = {"start_date": "2026-02-29", "era": {"year": 2026}}
+    if source == "origin":
+        profile.update(story_origin={"start_date": "2026-02-29", "revision": 1}, start_date="2026-01-01")
+    req = _request(language).model_copy(update={"character_settings": profile})
+    key = character._build_opening_story_cache_key(req)
+    with _wire(monkeypatch, "Empty day.") as calls:
+        rows = await _events(await character.generate_opening_story(req))
+    assert not calls
+    assert rows[-1][0] == "error" and all(name not in ("complete", "story") for name, _ in rows)
+    assert not character._opening_story_cache.get(key, {}).get("result")
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+async def test_legacy_era_month_remains_available_without_an_exact_day(monkeypatch, language):
+    req = _request(language).model_copy(update={"character_settings": {"era": {"year": 1421, "start_month": 9}}})
+    with _wire(monkeypatch, "于谦收起舆图。" if language == "zh" else "Mara folded the map.") as calls:
+        rows = await _events(await character.generate_opening_story(req))
+    assert rows[-1][0] == "complete"
+    request, = calls
+    prompt = request["messages"][-1]["content"]
+    assert ("1421年9月第1周" if language == "zh" else "Year 1421, Month 9, Week 1") in prompt
+    assert "1421-09-01" not in prompt
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+async def test_legacy_exact_date_supersedes_stale_modern_era_in_every_prompt_section(monkeypatch, language):
+    profile = {"start_date": "1421-03-21", "era": {"year": 2024, "month": 12}}
+    req = _request(language).model_copy(update={"character_settings": profile})
+    with _wire(monkeypatch, "于谦收起舆图。" if language == "zh" else "Mara folded the map.") as calls:
+        rows = await _events(await character.generate_opening_story(req))
+    assert rows[-1][0] == "complete"
+    call, = calls
+    prompt = call["messages"][-1]["content"]
+    assert "1421-03-21" in prompt
+    assert not any(cue in prompt for cue in ("2024", "现实主义世界边界", "modern/contemporary realism"))
+    assert profile["era"] == {"year": 2024, "month": 12}
