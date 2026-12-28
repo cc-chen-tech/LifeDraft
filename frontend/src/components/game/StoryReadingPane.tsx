@@ -79,20 +79,22 @@ export function StoryReadingPane({
     const row = playing.current;
     if (!open || browsing || !container || !row) return;
     const cover = container.parentElement?.querySelector(".reader-cover");
+    const transport = container.parentElement?.querySelector(".reader-transport");
+    const viewport = window.visualViewport;
     const revealPane = () => {
       // A late illustration may push even the first line below the screen.
       // Leave the page alone before playback or while inspecting the cover.
       if (!started || cover?.querySelector("details[open]")) return;
       const box = container.getBoundingClientRect();
       const readerTop = cover?.getBoundingClientRect().top ?? box.top;
-      if (box.top < 0 || readerTop >= window.innerHeight || row.getBoundingClientRect().height <= box.height) return;
+      if (box.bottom <= 0 || readerTop >= window.innerHeight) return;
       // scrollIntoView handles the dock margin differently in Chrome and WebKit.
-      // Move only the part hidden by the dock or browser chrome.
-      const viewport = window.visualViewport;
-      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      // On return from the choices the sticky player can also obscure the top.
+      const top = Math.max(viewport?.offsetTop ?? 0, transport?.getBoundingClientRect().bottom ?? 0);
       const clearance = parseFloat(getComputedStyle(container).scrollMarginBottom) || 0;
-      const overlap = box.bottom + clearance - bottom;
-      if (overlap > 0) window.scrollBy({ top: Math.ceil(overlap), behavior: "instant" });
+      const bottom = (viewport ? viewport.offsetTop + viewport.height : window.innerHeight) - clearance;
+      const offset = box.top < top ? Math.floor(box.top - top) : Math.max(0, Math.ceil(box.bottom - bottom));
+      if (offset) window.scrollBy({ top: offset, behavior: "instant" });
     };
     revealPane();
     const observer = new ResizeObserver(() => {
@@ -102,7 +104,15 @@ export function StoryReadingPane({
     observer.observe(container);
     observer.observe(row);
     if (cover) observer.observe(cover);
-    return () => observer.disconnect();
+    if (transport) observer.observe(transport);
+    // The pane can stay at its CSS minimum as the available screen shrinks.
+    window.addEventListener("resize", revealPane);
+    viewport?.addEventListener("resize", revealPane);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", revealPane);
+      viewport?.removeEventListener("resize", revealPane);
+    };
   }, [active, browsing, open, started]);
 
   function follow(target: HTMLButtonElement | null) {

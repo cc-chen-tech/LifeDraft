@@ -28,10 +28,11 @@ type AudioFixture = {
 };
 
 type FixtureOptions = {
-  secondParagraph?: string;
+  longStory?: boolean;
   failFirstAudioRequest?: boolean;
   progress?: { paragraphIndex: number; positionMs: number };
   stallFirstJobPoll?: boolean;
+  secondParagraph?: string;
 };
 
 /**
@@ -138,7 +139,7 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
   let failNextAudioRequest = options.failFirstAudioRequest === true;
   const story = [
     '第一段：雨后的书铺里，林舟发现了一封没有署名的信。',
-    options.secondParagraph ?? SECOND_PARAGRAPH,
+    options.secondParagraph ?? (options.longStory ? LONG_PARAGRAPH : SECOND_PARAGRAPH),
     '第三段：晨雾散去时，仓门后传来熟悉的脚步声。',
   ].join('\n\n');
   const timeline = {
@@ -340,6 +341,16 @@ async function installScene(page: Page, ready?: Promise<void>) {
   });
 }
 
+async function openPausedReader(page: Page) {
+  await page.goto(`/play?gameId=${GAME_ID}`);
+  const blocked = page.getByText('语音已就绪，点播放继续朗读', { exact: true });
+  const pause = page.getByRole('button', { name: '暂停朗读', exact: true });
+  await expect(blocked.or(pause).first()).toBeVisible();
+  if (await blocked.isVisible()) await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+  await expectRealPlayback(page);
+  await pause.click();
+}
+
 async function seekTo(page: Page, seconds: number) {
   await page.locator('audio[data-active="true"]').evaluate((audio: HTMLAudioElement, time) => {
     audio.currentTime = time;
@@ -362,10 +373,8 @@ function characterVisible(row: Locator, index: number) {
 test.describe('StoryListeningExperience audio transport', () => {
   test('follows a long paragraph through its last line and respects manual reading', async ({ page, isMobile }) => {
     if (isMobile) await page.setViewportSize({ width: 393, height: 727 });
-    await installFixture(page, { secondParagraph: LONG_PARAGRAPH });
-    await page.goto(`/play?gameId=${GAME_ID}`);
-    await expectRealPlayback(page);
-    await page.getByRole('button', { name: '暂停朗读' }).click();
+    await installFixture(page, { longStory: true });
+    await openPausedReader(page);
 
     const story = page.getByRole('region', { name: '故事正文' });
     const second = story.getByRole('button').nth(1);
@@ -403,9 +412,7 @@ test.describe('StoryListeningExperience audio transport', () => {
     const intro = '雨点落在信封上，字迹渐渐洇开。'.repeat(10);
     const replies = '\n嗯。'.repeat(intro.length / 3);
     await installFixture(page, { secondParagraph: intro + '灯' + replies });
-    await page.goto(`/play?gameId=${GAME_ID}`);
-    await expectRealPlayback(page);
-    await page.getByRole('button', { name: '暂停朗读' }).click();
+    await openPausedReader(page);
     const story = page.getByRole('region', { name: '故事正文' });
     const second = story.getByRole('button').nth(1);
     await seekTo(page, 6);
@@ -416,12 +423,10 @@ test.describe('StoryListeningExperience audio transport', () => {
 
   test('keeps playback controls and the long paragraph visible when the illustration arrives late', async ({ page, isMobile }) => {
     if (isMobile) await page.setViewportSize({ width: 320, height: 568 });
-    await installFixture(page, { secondParagraph: LONG_PARAGRAPH });
+    await installFixture(page, { longStory: true });
     let showImage!: () => void;
     await installScene(page, new Promise<void>(resolve => { showImage = resolve; }));
-    await page.goto(`/play?gameId=${GAME_ID}`);
-    await expectRealPlayback(page);
-    await page.getByRole('button', { name: '暂停朗读' }).click();
+    await openPausedReader(page);
     await seekTo(page, 7.8);
     const second = page.getByRole('region', { name: '故事正文' }).getByRole('button').nth(1);
     await expect.poll(() => characterVisible(second, LONG_PARAGRAPH.length - 1)).toBe(true);
@@ -431,8 +436,41 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(page.getByRole('button', { name: '播放朗读', exact: true })).toBeInViewport({ ratio: 1 });
   });
 
+  test('returning from the choices keeps the spoken line below the sticky player', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await installFixture(page, { longStory: true });
+    await installScene(page);
+    await openPausedReader(page);
+    const story = page.getByRole('region', { name: '故事正文' });
+    const second = story.getByRole('button').nth(1);
+    await seekTo(page, 7.8);
+    await story.press('Home');
+    const resume = page.getByRole('button', { name: '回到正在朗读' });
+    await expect(resume).toBeVisible();
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await resume.click();
+    await expect.poll(() => characterVisible(second, Math.floor(LONG_PARAGRAPH.length * 0.95))).toBe(true);
+    await seekTo(page, 4);
+    await expect.poll(() => characterVisible(second, 0)).toBe(true);
+  });
+
+  test('clears the dock when only the viewport height changes at the minimum pane size', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 548 });
+    await installFixture(page, { longStory: true });
+    await installScene(page);
+    await openPausedReader(page);
+    await expect(page.locator('[data-reader-image="ready"]')).toBeVisible();
+    const rows = page.getByRole('region', { name: '故事正文' }).getByRole('button');
+    await seekTo(page, 0);
+    await expect.poll(() => characterVisible(rows.first(), 0)).toBe(true);
+    await seekTo(page, 7.8);
+    await expect.poll(() => characterVisible(rows.nth(1), LONG_PARAGRAPH.length - 1)).toBe(true);
+    await page.setViewportSize({ width: 320, height: 390 });
+    await expect.poll(() => characterVisible(rows.nth(1), LONG_PARAGRAPH.length - 1)).toBe(true);
+  });
+
   test('manual reading reveals choices while narration continues after selecting a paragraph', async ({ page, isMobile }) => {
-    const fixture = await installFixture(page, { secondParagraph: LONG_PARAGRAPH });
+    const fixture = await installFixture(page, { longStory: true });
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expectRealPlayback(page);
     const story = page.getByRole('region', { name: '故事正文' });
@@ -691,7 +729,7 @@ test.describe('StoryListeningExperience audio transport', () => {
   });
 
   test('keeps playback in the first viewport on refresh when audible autoplay is denied', async ({ page }) => {
-    await installFixture(page, { secondParagraph: LONG_PARAGRAPH, progress: { paragraphIndex: 1, positionMs: 500 } });
+    await installFixture(page, { longStory: true, progress: { paragraphIndex: 1, positionMs: 500 } });
     await installScene(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expectRealPlayback(page);
