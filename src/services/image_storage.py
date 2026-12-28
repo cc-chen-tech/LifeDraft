@@ -306,6 +306,47 @@ class ImageStorageService:
             return Path(storage_path)
         return self.local_path / storage_path
 
+    def deletion_key(self, path: str, storage_type: str) -> Optional[str]:
+        """Return a key owned by this store. Unknown roots must not be removed."""
+        if not path:
+            return None
+        if storage_type == "oss":
+            # The OSS client deletes by object key in its configured bucket.
+            if not settings.OSS_BUCKET_NAME:
+                return None
+            prefix = f"oss://{settings.OSS_BUCKET_NAME}/"
+            if path.startswith("oss://") and not path.startswith(prefix):
+                return None
+            return path.removeprefix(prefix) or None
+        if storage_type != "local":
+            return None
+        try:
+            root = self.local_path.absolute()
+            absolute = self.get_full_path(path).absolute()
+            relative = absolute.relative_to(root)
+            if not relative.parts or ".." in relative.parts:
+                return None
+            # Deployments may mount the root through a symlink. Do not
+            # follow links inside it to delete a different file.
+            if absolute.resolve() != root.resolve() / relative:
+                return None
+            return str(relative)
+        except (ValueError, RuntimeError, OSError):
+            return None
+
+    def references_key(self, path: str, key: str, storage_type: str) -> bool:
+        """Compare the paths a reader can use, including legacy installation roots."""
+        if storage_type == "oss":
+            return path == key or (
+                path.startswith("oss://") and path[6:].partition("/")[2] == key
+            )
+        if self.get_image_url(path, "local") == self.get_image_url(key, "local"):
+            return True
+        try:
+            return self.get_full_path(path).samefile(self.get_full_path(key))
+        except FileNotFoundError:
+            return False
+
     def get_image_url(self, storage_path: str, storage_type: Optional[str] = None) -> str:
         """
         获取图片访问URL
