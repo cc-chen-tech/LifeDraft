@@ -558,28 +558,32 @@ class StateRepository:
         """删除超出保留上限的旧自动快照，手动存档点（is_save_point=True）永不删除。
 
         自动快照判断：is_save_point 为 False 或 NULL（旧数据兼容）。
-        返回删除的行数；调用方负责事务边界。
+        在保存成功后的独立事务中清理，返回删除的行数。
         """
+        keep = self.AUTO_SNAPSHOT_KEEP_COUNT
+        if keep <= 0:
+            return 0
+
         auto_filter = or_(
             GameState.is_save_point.is_(False),
             GameState.is_save_point.is_(None),
         )
-        keep_rows = (
+        # Select the cutoff inside DELETE. A separate read could miss a
+        # concurrent rewind, including one that reused a lower SQLite rowid.
+        oldest_kept = (
             db.query(GameState.state_id)
             .filter(GameState.game_id == game_id, auto_filter)
             .order_by(GameState.state_id.desc())
-            .limit(self.AUTO_SNAPSHOT_KEEP_COUNT)
-            .all()
+            .offset(keep - 1)
+            .limit(1)
+            .scalar_subquery()
         )
-        keep_ids = {row[0] for row in keep_rows}
-        if not keep_ids:
-            return 0
         deleted = (
             db.query(GameState)
             .filter(
                 GameState.game_id == game_id,
                 auto_filter,
-                GameState.state_id.notin_(keep_ids),
+                GameState.state_id < oldest_kept,
             )
             .delete(synchronize_session=False)
         )
