@@ -374,6 +374,40 @@ describe('API Error Handling', () => {
       expect(global.fetch).toHaveBeenCalledTimes(1);
     });
 
+    it.each([502, 503, 504])('recovers voice preferences after a transient %s without replaying a mutation', async status => {
+      jest.useFakeTimers();
+      (global.fetch as jest.Mock)
+        .mockImplementationOnce(() => mockFetchResponse({}, status))
+        .mockImplementationOnce(() => mockFetchResponse({ auto_read_enabled: true }));
+      const request = api.voice_reading.getSettings();
+      await jest.advanceTimersByTimeAsync(999);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1);
+      await expect(request).resolves.toEqual({ auto_read_enabled: true });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      (global.fetch as jest.Mock).mockImplementation(() => mockFetchResponse({}, status));
+      await expect(api.voice_reading.updateSettings({ auto_read_enabled: false })).rejects.toMatchObject({ status });
+      expect(global.fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('cancels cast retry during a history switch, and leaves missing progress alone', async () => {
+      jest.useFakeTimers();
+      const controller = new AbortController();
+      (global.fetch as jest.Mock).mockImplementation(() => mockFetchResponse({}, 502));
+      const request = api.voice_reading.getCast(42, controller.signal);
+      const rejected = expect(request).rejects.toMatchObject({ name: 'AbortError' });
+      await jest.advanceTimersByTimeAsync(300);
+      controller.abort();
+      await rejected;
+      await jest.advanceTimersByTimeAsync(8000);
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      (global.fetch as jest.Mock).mockImplementation(() => mockFetchResponse({}, 404));
+      await expect(api.voice_reading.getProgress({
+        game_id: 42, day_index: 2, text_hash: 'hash', voice_id: 'female-shaonv', speed: 1,
+      })).rejects.toMatchObject({ status: 404 });
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
     it('cancels a voice job fetch when the playback identity is abandoned', async () => {
       const controller = new AbortController();
       (global.fetch as jest.Mock).mockImplementation((_url, options: RequestInit) => new Promise((_resolve, reject) => {

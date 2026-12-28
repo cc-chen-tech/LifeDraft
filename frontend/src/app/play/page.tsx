@@ -22,6 +22,7 @@ import { RoundSceneImageDisplay } from "@/components/game/RoundSceneImage";
 import { HistorySceneImage } from "@/components/game/HistorySceneImage";
 import { CollectionPanel } from "@/components/game/CollectionPanel";
 import { StoryVideoPanel } from "@/components/game/StoryVideoPanel";
+import { createStoryAudioSession } from "@/components/game/StoryAudioBuffer";
 import { StoryListeningExperience } from "@/components/game/StoryListeningExperience";
 import { DailyTransitionLayer } from "@/components/game/DailyTransitionLayer";
 import { getSceneImageDisplayMode } from "@/components/game/sceneImageStagePolicy";
@@ -89,6 +90,7 @@ export default function PlayPage() {
   const lastObservedFeedbackKeyRef = useRef<string | null>(null);
   const collectionReturnFocusRef = useRef<HTMLElement | null>(null);
   const historyReturnFocusRef = useRef<HTMLElement | null>(null);
+  const [storyAudio] = useState(createStoryAudioSession);
 
   const {
     // State
@@ -923,6 +925,7 @@ export default function PlayPage() {
         <>
         {isViewingHistory && currentHistoryRound && displayText.trim() && Number.isFinite(Number(gameId)) ? (
           <StoryListeningExperience
+            audioSession={storyAudio}
             key={`history-${currentHistoryRound.day_index ?? `${currentHistoryRound.week}-${currentHistoryRound.round}`}`}
             context={{
               source_type: "history_round",
@@ -962,6 +965,7 @@ export default function PlayPage() {
           />
         ) : isDailyTimeline && !isViewingHistory && phase === "options" && displayText.trim() && Number.isFinite(Number(gameId)) ? (
           <StoryListeningExperience
+            audioSession={storyAudio}
             key={`${playerState?.timeline?.current_date}-${playerState?.timeline?.day_index}`}
             context={{
               source_type: "current_story",
@@ -1094,7 +1098,10 @@ export default function PlayPage() {
         }}
         roundHistory={roundHistory}
         selectedIndex={historyRoundIndex}
-        onSelect={handleSelectHistoryRound}
+        onSelect={(index) => {
+          storyAudio.prepare();
+          void handleSelectHistoryRound(index);
+        }}
         onBackToCurrent={() => {
           handleBackToCurrent();
           handleHistoryOpenChange(false);

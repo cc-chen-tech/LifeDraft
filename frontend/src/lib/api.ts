@@ -354,6 +354,22 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
   }
 }
 
+// Only idempotent reads needed to start a chapter share this policy. Keep
+// synthesis, preferences writes, and job polling on their own retry paths.
+async function fetchVoicePlaybackInput<T>(url: string, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetchJson<T>(url, { signal, timeout: 10_000 });
+    } catch (error) {
+      const failure = error as { status?: number; retryAfterMs?: number } | null;
+      const transient = failure?.status === 502 || failure?.status === 503 || failure?.status === 504 ||
+        error instanceof TypeError || (error instanceof Error && error.name === 'AbortError');
+      if (signal?.aborted || !transient || attempt >= 2) throw error;
+      await sleepWithSignal(Math.max(1000 * 2 ** attempt, failure?.retryAfterMs ?? 0), signal);
+    }
+  }
+}
+
 interface SceneReadOptions {
   signal?: AbortSignal;
   retry?: boolean;
@@ -756,10 +772,10 @@ export const api = {
 
   // Story voice reading
   voice_reading: {
-    getSettings: () =>
-      fetchJson<VoiceReadingSettingsResponse>('/voice-reading/settings'),
-    getCast: (gameId: number) =>
-      fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`),
+    getSettings: (signal?: AbortSignal) =>
+      fetchVoicePlaybackInput<VoiceReadingSettingsResponse>('/voice-reading/settings', signal),
+    getCast: (gameId: number, signal?: AbortSignal) =>
+      fetchVoicePlaybackInput<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`, signal),
     updateCast: (gameId: number, data: components["schemas"]["StoryCastUpdate"]) =>
       fetchJson<components["schemas"]["StoryCastResponse"]>(`/voice-reading/cast/${gameId}`, {
         method: 'PATCH',
@@ -788,7 +804,7 @@ export const api = {
       }),
     getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'> & {
       legacy_text_hash?: string;
-    }) => {
+    }, signal?: AbortSignal) => {
       const query = new URLSearchParams({
         game_id: String(identity.game_id),
         day_index: String(identity.day_index),
@@ -797,7 +813,7 @@ export const api = {
         speed: String(identity.speed),
       });
       if (identity.legacy_text_hash) query.set('legacy_text_hash', identity.legacy_text_hash);
-      return fetchJson<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`);
+      return fetchVoicePlaybackInput<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`, signal);
     },
     updateProgress: (data: VoiceReadingProgress) =>
       fetchJson<VoiceReadingProgress>('/voice-reading/progress', {
