@@ -559,12 +559,16 @@ describe('EndingPage', () => {
   });
 
   describe('API error', () => {
-    it.each([[409, 'stale_ending'], [400, 'Game is not over yet']] as const)(
+    it.each([
+      [409, 'stale_ending', '存档进度已更新', '重新读取存档'],
+      [400, 'Game is not over yet', '故事还没有结束', '继续故事'],
+    ] as const)(
       'links back to this save when the requested ending is no longer current (%s)',
-      async (status, detail) => {
+      async (status, detail, title, action) => {
         (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({ detail }, status));
         render(<EndingPage />);
-        expect(await screen.findByRole('link', { name: '重新读取存档' })).toHaveAttribute('href', '/play?gameId=123');
+        expect(await screen.findByRole('heading', { name: title })).toBeVisible();
+        expect(screen.getByRole('link', { name: action })).toHaveAttribute('href', '/play?gameId=123');
         expect(screen.queryByRole('button', { name: '重试' })).not.toBeInTheDocument();
         expect(screen.queryByText(/人生旅程到此结束/)).not.toBeInTheDocument();
       },

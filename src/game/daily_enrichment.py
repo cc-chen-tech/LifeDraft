@@ -58,6 +58,7 @@ def summary_window(
                 "event_description": entry["story_text"],
                 "story_continuation": "",
                 "choice": entry.get("choice_text", ""),
+                "transition_text": entry.get("transition_text", ""),
             }
         days = [row for index in sorted(by_day) for row in by_day[index]]
     periods: list[dict[str, Any]] = []

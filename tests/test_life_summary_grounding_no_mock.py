@@ -547,3 +547,59 @@ def test_native_import_and_weekly_mirrors_prefer_full_prose_over_an_event_excerp
     assert [(row["story_text"], row["choice_text"]) for row in life_history(player)] == [
         (story, "走水路"), ("她在船头弹琴。", "再弹一曲"),
     ]
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_migrated_choice_is_not_lost_when_the_legacy_screen_still_shows_that_round(alias):
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    record = {"week": 1, "round": 0, "transition_text": "她走向车站。"}
+    record["story_text" if alias else "event_description"] = "小云收到家书。"
+    record["choice_text" if alias else "choice"] = "寄回信。"
+    original = {
+        "week": 1, "current_round": 0, "round_history": [record],
+        "current_event_data": {"event_description": "新的选择还未提交。"},
+    }
+    for player in (original, migrate_legacy_state(original)):
+        rows = life_history(player)
+        assert len(rows) == 1
+        assert rows[0]["story_text"] == "小云收到家书。"
+        assert rows[0]["choice_text"] == "寄回信。"
+        assert rows[0].get("transition_text") == "她走向车站。"
+
+
+def test_migrated_day_keeps_original_spacing_and_ignores_a_retracted_turn_at_the_same_position():
+    from copy import deepcopy
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.game.state import PlayerState
+    from src.game.daily_enrichment import summary_window
+    from src.services.life_history import life_history
+
+    event, sequel = "\t她看到母亲的信。\n", "\n她坐下来。\n"
+    state = PlayerState.from_dict(migrate_legacy_state({"round_history": [
+        {"week": 0, "event_description": "撤回的旧信。", "choice": "扔掉", "status": "superseded"},
+        {"week": 0, "event_description": event, "story_continuation": sequel, "choice": "打开"},
+    ]}))
+    before = deepcopy(state.day_history)
+    (row,) = life_history(state)
+    assert event in row["story_text"] and sequel in row["story_text"] and row["choice_text"] == "打开"
+    (day,), _ = summary_window(state, 0, 27, False)
+    assert day["event_description"] == row["story_text"]
+    assert state.day_history == before
+    state.day_history[-1]["event_description"] = "她改乘渡轮。"
+    assert life_history(state)[0]["story_text"] == "她改乘渡轮。"
+
+
+def test_retracted_first_projection_does_not_duplicate_the_next_same_day_choice():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.services.life_history import life_history
+
+    player = migrate_legacy_state({"round_history": [
+        {"week": 0, "event_description": "她拿出画笔。", "choice": "画画"},
+        {"week": 0, "event_description": "她取出信纸。", "choice": "写信"},
+    ]})
+    player["day_history"][0]["status"] = "superseded"
+    assert [(row["story_text"], row["choice_text"]) for row in life_history(player)] == [
+        ("她取出信纸。", "写信")
+    ]

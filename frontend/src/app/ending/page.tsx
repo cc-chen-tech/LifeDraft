@@ -33,7 +33,7 @@ interface EndingData {
 
 type EndingRequestState =
   | { status: "idle"; gameId: null; requestId: 0; data: null }
-  | { status: "loading" | "failed" | "stale"; gameId: number; requestId: number; data: null }
+  | { status: "loading" | "failed" | "stale" | "unfinished"; gameId: number; requestId: number; data: null }
   | {
       status: "ready";
       gameId: number;
@@ -311,10 +311,10 @@ export default function EndingPage() {
         requestId === requestIdRef.current &&
         useGameStore.getState().gameId === targetGameId
       ) {
-        const stale = error instanceof Error &&
-          ["stale_ending", "Game is not over yet"].includes(error.message);
+        const detail = error instanceof Error ? error.message : "";
         setRequestState({
-          status: stale ? "stale" : "failed",
+          status: detail === "stale_ending" ? "stale" :
+            detail === "Game is not over yet" ? "unfinished" : "failed",
           gameId: targetGameId,
           requestId,
           data: null,
@@ -353,16 +353,17 @@ export default function EndingPage() {
 
   if (!gameId) return null;
 
-  if (isCurrentRequest && requestState.status === "stale") {
+  if (isCurrentRequest && (requestState.status === "stale" || requestState.status === "unfinished")) {
+    const unfinished = requestState.status === "unfinished";
     return (
       <main className="flex min-h-[100dvh] items-center justify-center bg-[var(--surface-canvas)] px-4">
         <Surface variant="reading" className="max-w-md space-y-4 p-6 text-center">
-          <h1 className="font-serif text-xl">存档进度已更新</h1>
+          <h1 className="font-serif text-xl">{unfinished ? "故事还没有结束" : "存档进度已更新"}</h1>
           <p role="status" className="text-sm text-[var(--text-secondary)]">
-            这份结局已不适用于当前进度，请重新读取存档。
+            {unfinished ? "回到当前章节，继续你的人生故事。" : "这份结局已不适用于当前进度，请重新读取存档。"}
           </p>
           <Button asChild>
-            <a href={`/play?gameId=${gameId}`}>重新读取存档</a>
+            <a href={`/play?gameId=${gameId}`}>{unfinished ? "继续故事" : "重新读取存档"}</a>
           </Button>
         </Surface>
       </main>
