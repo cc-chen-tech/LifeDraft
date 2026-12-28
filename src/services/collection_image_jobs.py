@@ -81,7 +81,7 @@ class ImageCommand:
         service: CollectionService,
         state: PlayerState,
         origin: Optional[ImageWriteOrigin],
-    ) -> int:
+    ) -> StoredImage:
         if self.kind == "character":
             if self.feedback is None:
                 result = service.generate_character_image(self.game_id, self.name, state)
@@ -95,16 +95,19 @@ class ImageCommand:
                     player_state=state,
                     expected_origin=origin,
                 )
-            if not result:
-                raise ValueError("未生成图片")
-            return result
-        if self.kind == "landmark":
-            return service.generate_landmark_image(self.game_id, self.name, state)
-        if self.feedback is not None:
-            return service.regenerate_item_image(
+        elif self.kind == "landmark":
+            result = service.generate_landmark_image(self.game_id, self.name, state)
+        elif self.feedback is not None:
+            result = service.regenerate_item_image(
                 self.game_id, self.name, self.feedback, state, expected_origin=origin
             )
-        return service.generate_item_image(self.game_id, self.name, state)
+        else:
+            result = service.generate_item_image(self.game_id, self.name, state)
+        if result is None:
+            raise ValueError("未生成图片")
+        if not isinstance(result, StoredImage):
+            raise ImageWriteConflict()
+        return result
 
     def snapshot(self, state: PlayerState) -> PlayerState:
         # A render must never mutate the live session or save an old chapter over a new one.
@@ -389,17 +392,7 @@ def _run(
             ):
                 raise ImageWriteConflict()
             db.close()
-            image_id = command.render(service, source.state, origin)
-            image = db.get(Image, image_id)
-            if (
-                not image
-                or image.is_active
-                or image.game_id != command.game_id
-                or image.entity_name != command.name
-                or image.image_type not in collection_image_types(command.kind)
-            ):
-                raise ImageWriteConflict()
-            asset = StoredImage.capture(image)
+            asset = command.render(service, source.state, origin)
             db.close()
             # Match the router's lock order. Never hold a DB connection while
             # waiting for chapter edits, or a game lock during storage cleanup.

@@ -12,6 +12,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session
 
 from config.settings import Settings, settings
 from scripts.model_smoke import _create_owned_fixture
@@ -364,3 +365,73 @@ async def test_existing_image_can_be_recovered_but_an_unverified_receipt_cannot(
             expired = await result(client, base, key)
             assert expired["status"] == "cancelled" and expired["image_id"] is None
             assert not started.is_set()
+
+
+@pytest.mark.parametrize(
+    "kind,name,redraw",
+    [
+        ("item", "木盒", False),
+        ("landmark", "古桥", False),
+        ("character", "友人", False),
+        ("item", "木盒", True),
+        ("character", "友人", True),
+    ],
+)
+async def test_replaced_candidate_cannot_be_published_or_deleted(slow_models, kind, name, redraw):
+    slow_models[1].set()
+    engine = SessionLocal.kw["bind"]
+    other = create_engine(engine.url, connect_args={"timeout": 1})
+    with other.begin() as tx:
+        assert tx.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+
+    with reader() as (game, _, auth):
+        base = f"/api/collection/{game}"
+        origin = seed_image(game, kind, name) if redraw else None
+        op = "regenerate-image" if redraw else "generate-image"
+        storage = ImageStorageService()
+        path, backend = storage.save_image(_LOCAL_E2E_IMAGE_BYTES, game, kind, "另一张图")
+        candidate = replaced = None
+
+        def swap(conn, cursor, statement, params, context, many):
+            nonlocal candidate, replaced
+            if statement.startswith("INSERT INTO images "):
+                candidate = cursor.lastrowid
+            # The first reload sees the just-committed candidate. A second
+            # connection can replace it before the read cursor is consumed.
+            if not candidate or replaced or "WHERE images.image_id = " not in statement:
+                return
+            with Session(other) as db, db.begin():
+                old = db.get(Image, candidate)
+                assert old is not None and not old.is_active
+                replacement = Image(
+                    game_id=game, entity_name=name, entity_key=old.entity_key,
+                    image_type=old.image_type, prompt_text="另一张图", storage_path=path,
+                    storage_type=backend, is_active=False,
+                )
+                db.delete(old)
+                db.flush()
+                db.add(replacement)
+                db.flush()
+                replaced = replacement.image_id
+
+        event.listen(engine, "after_cursor_execute", swap)
+        try:
+            async with asgi(auth) as client:
+                request = await client.post(
+                    f"{base}/{kind}s/{name}/{op}", headers=headers(),
+                    json={"feedback": "浅青色"} if redraw else None,
+                )
+                assert request.status_code == 202
+                completed = await result(client, base, request.json()["data"]["job_id"])
+        finally:
+            event.remove(engine, "after_cursor_execute", swap)
+            other.dispose()
+
+        assert replaced and replaced == candidate
+        assert completed["status"] == "cancelled" and completed["image_id"] is None
+        with SessionLocal() as db:
+            image = db.get(Image, replaced)
+            assert image.storage_path == path and not image.is_active
+            assert storage.get_full_path(path).exists()
+            if origin:
+                assert db.get(Image, origin).is_active

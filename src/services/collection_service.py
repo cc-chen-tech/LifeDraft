@@ -7,7 +7,7 @@
 import base64
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import unquote
 
 from sqlalchemy import case, select
@@ -61,6 +61,11 @@ class CharacterInfo:
     description: str
     is_player: bool
     era: str
+
+
+# Direct callers consume a published ID. A worker needs the immutable identity
+# of the verified candidate until the publication transaction takes its lock.
+_ImageResult = Union[int, StoredImage]
 
 
 class CollectionService:
@@ -569,16 +574,21 @@ class CollectionService:
                 and name not in self._protected_character_names(settings)):
             raise EntityNotFoundError(f"人物 {name} 不存在")
 
+    def _image_result(self, image: ImageModel) -> _ImageResult:
+        # ImageService just verified this row against its pre-commit snapshot.
+        # A new query by primary key could return a different file.
+        return StoredImage.capture(image) if self.defer_activation else int(image.image_id)
+
     def generate_character_image(
         self,
         game_id: int,
         name: str,
         player_state: PlayerState,
-    ) -> Optional[int]:
+    ) -> Optional[_ImageResult]:
         """生成人物图片。
 
         Returns:
-            生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         self.require_character(name, player_state)
         char_info = self.get_character_info_for_image(name, player_state)
@@ -593,18 +603,18 @@ class CollectionService:
             defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None
+        return self._image_result(image_models[0]) if image_models else None
 
     def generate_item_image(
         self,
         game_id: int,
         item_name: str,
         player_state: PlayerState,
-    ) -> int:
+    ) -> _ImageResult:
         """生成物品图片。
 
         Returns:
-            生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         item_data = player_state.items.get(item_name)
         if not item_data:
@@ -624,18 +634,18 @@ class CollectionService:
 
         if not self.defer_activation:
             player_state.update_item(item_name, image_generated=True)
-        return int(image_model.image_id)
+        return self._image_result(image_model)
 
     def generate_landmark_image(
         self,
         game_id: int,
         landmark_name: str,
         player_state: PlayerState,
-    ) -> int:
+    ) -> _ImageResult:
         """生成标志物图片。
 
         Returns:
-            生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         landmark_data = player_state.landmarks.get(landmark_name)
         if not landmark_data:
@@ -655,7 +665,7 @@ class CollectionService:
 
         if not self.defer_activation:
             player_state.update_landmark(landmark_name, image_generated=True)
-        return int(image_model.image_id)
+        return self._image_result(image_model)
 
     # ==================== 重新生成图片 ====================
 
@@ -699,11 +709,11 @@ class CollectionService:
         *,
         player_state: Optional[PlayerState] = None,
         expected_origin: Optional[ImageWriteOrigin] = None,
-    ) -> Optional[int]:
+    ) -> Optional[_ImageResult]:
         """重新生成人物图片。
 
         Returns:
-            新生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         if image_id:
             current_image = (
@@ -753,7 +763,7 @@ class CollectionService:
             defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None
+        return self._image_result(image_models[0]) if image_models else None
 
     def regenerate_item_image(
         self,
@@ -763,11 +773,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         expected_origin: Optional[ImageWriteOrigin] = None,
-    ) -> int:
+    ) -> _ImageResult:
         """重新生成物品图片。
 
         Returns:
-            新生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         item_data = player_state.items.get(item_name)
         if not item_data:
@@ -870,7 +880,7 @@ class CollectionService:
                     f"Failed to delete deactivated item image {img.storage_path}: {exc}"
                 )
 
-        return int(new_image.image_id)
+        return asset if self.defer_activation else asset.image_id
 
     def _get_image_reference_url(self, image: ImageModel) -> Optional[str]:
         """获取图片的 base64 data URL。"""
