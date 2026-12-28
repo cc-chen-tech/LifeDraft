@@ -26,10 +26,6 @@ LEDGER_VERSION = 1
 MAX_TIMELINE_ENTRIES = 600
 MAX_CONFLICTS = 100
 
-# These expressions qualify the immediately following month, not the current
-# scene date. Do not ignore a whole sentence: it may also contain a real drift.
-_OTHER_YEAR_PREFIX = re.compile(r"(?:明年|来年|次年|翌年|去年|前年|上年|往年)(?:的)?\s*$")
-
 _DECEASED_WORDS = ("已经去世", "已去世", "已故", "去世", "死亡", "身亡", "病逝", "亡故")
 _MEMORY_WORDS = (
     "回忆",
@@ -45,7 +41,7 @@ _MEMORY_WORDS = (
 )
 # The nearest explicit temporal marker wins (e.g. 当年十九岁，如今三十岁).
 _CURRENT_AGE_MARKERS = frozenset({
-    "此刻", "现在", "如今", "今年", "眼下", "现年", "今天",
+    "此刻", "现在", "如今", "今年", "眼下", "现年", "今天", "今日",
     "回到现实", "回过神", "收回思绪", "从回忆中醒来", "从回忆中回过神",
 })
 _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
@@ -56,17 +52,19 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 # Quoted documents have their own time frame, including words such as 今天.
 # Quotes are bounded separately so their temporal markers cannot leak into
 # the enclosing narration after the closing quote.
-_QUOTED_TEXT = re.compile(r'“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"')
+_QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"')
 _DOCUMENT_ATTRIBUTION = re.compile(
     r"(?:卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记)"
-    r"[^。！？\n]*(?:写|记|字|笔迹|落款|标|刻)"
+    r"[^。！？\n]*(?:写|记|字|笔迹|落款|标|刻)[^。！？\n，,；;]*$"
 )
 
 
 def _inside_document_quote(text: str, position: int) -> bool:
     for quote in _QUOTED_TEXT.finditer(text):
         if quote.start() < position < quote.end():
-            introduction = re.split(r"[。！？.!?\n]", text[:quote.start()])[-1]
+            introduction = re.split(r"[。！？.!?\n]", text[:quote.start()].rstrip())[-1]
+            # The document can be introduced earlier, but the writing
+            # predicate must be in the clause directly introducing the quote.
             return bool(_DOCUMENT_ATTRIBUTION.search(introduction))
     return False
 
@@ -80,20 +78,44 @@ def _narrative_is_current(text: str, end: int) -> bool:
     return not markers or markers[-1].group() in _CURRENT_AGE_MARKERS
 
 
+_OTHER_YEAR_PREFIX = re.compile(r"(?:明年|来年|次年|翌年|去年|前年|上年|往年)(?:的)?\s*$")
+_MONTH = r"(?:(\d{4})年)?(\d{1,2}|[一二两三四五六七八九十]{1,3})月(?:[上中下]旬|[初中底末])?"
+_DAY = r"(?:(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})(?:日|号)?)?"
+# Consume the full interval as a single span, even across line breaks. Never
+# suppress a second date assertion elsewhere in the sentence.
+_SCENE_DATE = re.compile(
+    rf"(?P<point>{_MONTH})(?P<interval>{_DAY}\s*(?:到|至|——?|[-–~～])\s*{_MONTH})?"
+)
+_DATE_END = re.compile(
+    _DAY
+    + r"(?:(?:的一个)?(?:凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|夜里|晚上|深夜))?"
+    + r"(?:[子丑寅卯辰巳午未申酉戌亥]时|[\d一二两三四五六七八九十]{1,3}[点时])?"
+    + r"了?[^\S\n]*(?=$|[，,。.!！；;：:\n”’」』（(…]|——)"
+)
+_ALTERNATIVE_DATE = re.compile(rf"[，,]\s*还是\s*{_MONTH}{_DAY}\s*[？?]")
+_TODAY = re.compile(r"(?:今天|今日|现在|此刻|如今|眼下)(?:已经是?|已是|正是|是|到了|仍是)?\s*(?:[，,]\s*)?$")
+_LUNAR_DATE = re.compile(r"(?:农历|阴历)(?:算)?[，,\s]*$")
+
+
 def _is_current_date_claim(text: str, start: int, end: int) -> bool:
-    if _inside_document_quote(text, start):
+    # Require a complete predicate or a dateline. A date modifying a noun
+    # ("今天是三月那笔债的还款日") is not an assertion about today's month.
+    tail = _DATE_END.match(text, end)
+    if not tail or _ALTERNATIVE_DATE.match(text, tail.end()):
         return False
     prefix = text[:start]
-    if _OTHER_YEAR_PREFIX.search(prefix):
+    anchor = _TODAY.search(prefix)
+    before = prefix[:anchor.start()] if anchor else prefix
+    if not anchor and not re.search(r"(?:^|[。！？.!?\n])\s*$", before):
+        return False
+    if not anchor and _OTHER_YEAR_PREFIX.search(before):
+        return False
+    if _LUNAR_DATE.search(before) or _inside_document_quote(text, start):
         return False
     if not _narrative_is_current(text, end):
         return False
-    clause = re.split(r"[。！？.!?\n；;，,]", prefix)[-1]
-    if re.search(r"假如|假设|如果|倘若|要是|也许|可能|计划|准备|打算|预计", clause):
-        return False
-    # Hard rejection requires a current-date assertion or an opening scene
-    # date. A month merely mentioned in prose is not evidence about today.
-    return bool(re.search(r"(?:今天|现在|此刻|如今|眼下)(?:已经|已是|正是|是|到了|仍是)?\s*$", clause)) or not clause.strip(' “「『"')
+    clause = re.split(r"[。！？.!?\n；;，,]", before)[-1]
+    return not re.search(r"假如|假设|如果|倘若|要是|也许|可能|计划|准备|打算|预计", clause)
 
 
 _ACTIVE_VERBS = (
@@ -551,23 +573,18 @@ class ContinuityLedger:
     ) -> List[ContinuityIssue]:
         expected_year = _int_or_none(date_info.get("year"))
         expected_month = _int_or_none(date_info.get("month"))
-        claims: List[tuple[Optional[int], int, str]] = []
-        for match in re.finditer(r"(?:(\d{4})年)?(\d{1,2})月", story_text):
-            if not _is_current_date_claim(story_text, match.start(), match.end()):
-                continue
-            claims.append(
-                (_int_or_none(match.group(1)), int(match.group(2)), match.group(0))
-            )
-        for match in re.finditer(
-            r"([一二两三四五六七八九十]{1,3})月(?:初|中|底|末)?", story_text
-        ):
-            if not _is_current_date_claim(story_text, match.start(), match.end()):
-                continue
-            month = _chinese_number(match.group(1))
-            if month is not None:
-                claims.append((None, month, match.group(0)))
         issues = []
-        for year, month, observed in claims:
+        for match in _SCENE_DATE.finditer(story_text):
+            if match["interval"]:
+                continue
+            if not _is_current_date_claim(story_text, match.start(), match.end()):
+                continue
+            year = _int_or_none(match[2])
+            raw_month = match[3]
+            month = int(raw_month) if raw_month.isdecimal() else _chinese_number(raw_month)
+            if month is None:
+                continue
+            observed = match["point"]
             if (
                 expected_year is not None and year is not None and year != expected_year
             ) or (expected_month is not None and month != expected_month):
