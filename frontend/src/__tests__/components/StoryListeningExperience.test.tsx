@@ -3082,6 +3082,7 @@ describe("StoryListeningExperience", () => {
   it("restarts the complete chapter when replay is selected after ended", async () => {
     renderExperience();
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledWith(19, expect.any(AbortSignal)));
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
     const audio = document.querySelector("audio") as HTMLAudioElement;
     Object.defineProperty(audio, "currentTime", { configurable: true, writable: true, value: 9 });
 
