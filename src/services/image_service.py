@@ -580,6 +580,8 @@ class ImageService:
         description: str,
         era: str = "现代",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        defer_activation: bool = False,
     ) -> ImageModel:
         """生成地点图片"""
         logger.info(f"Generating location image: {name} for game {game_id}")
@@ -607,6 +609,7 @@ class ImageService:
                 storage_path=storage_path,
                 storage_type=storage_type,
                 metadata_json=metadata,
+                is_active=not defer_activation,
             )
 
             self.db.add(image_model)
@@ -634,6 +637,8 @@ class ImageService:
         description: str,
         era: str = "现代",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        defer_activation: bool = False,
     ) -> ImageModel:
         """生成物品图片"""
         logger.info(f"Generating item image: {name} for game {game_id}")
@@ -661,6 +666,7 @@ class ImageService:
                 storage_path=storage_path,
                 storage_type=storage_type,
                 metadata_json=metadata,
+                is_active=not defer_activation,
             )
 
             self.db.add(image_model)

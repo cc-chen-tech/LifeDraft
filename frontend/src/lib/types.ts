@@ -608,8 +608,11 @@ export interface RecognizedEntity {
   appear_contexts: string[];
 }
 
+export type CollectionImageStatus = import("@/types/api-generated").components["schemas"]["CollectionImageStatus"];
+
 // Collection response from API
 export interface CollectionResponse {
+  pending_images?: CollectionImageStatus[];
   characters: CharacterCollectionItem[];
   items: ItemCollectionItem[];
   landmarks: LandmarkCollectionItem[];

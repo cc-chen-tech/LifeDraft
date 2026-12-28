@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { CollectionImage } from "./CollectionImage";
+import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
@@ -40,10 +41,8 @@ export function CharacterDetail({
   regenerateFeedback,
   onRegenerateFeedbackChange,
   isDeleting,
+  error,
 }: CharacterDetailProps) {
-  const [imageError, setImageError] = useState(false);
-  const handleImageError = useCallback(() => setImageError(true), []);
-
   if (!character) return null;
 
   return (
@@ -85,13 +84,12 @@ export function CharacterDetail({
           <div className="space-y-4">
             {/* 图片 - 使用 object-top 确保显示头部 */}
             <div className="aspect-[3/4] rounded-lg bg-muted overflow-hidden">
-              {character.image_url && !imageError ? (
-                <img
+              {character.image_url ? (
+                <CollectionImage
+                  key={character.image_url}
                   src={character.image_url}
-                  alt={character.name}
+                  name={character.name}
                   className="w-full h-full object-cover object-top"
-                  loading="lazy"
-                  onError={handleImageError}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
@@ -102,6 +100,8 @@ export function CharacterDetail({
                 </div>
               )}
             </div>
+
+            {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
 
             {/* 生成按钮 */}
             {!character.image_generated ? (
@@ -188,9 +188,9 @@ export function CharacterDetail({
             )}
 
             {/* 亲密度提示 */}
-            {character.image_generated && character.affinity <= 50 && character.role !== "主角" && (
+            {character.image_generated && character.affinity < 50 && character.role !== "主角" && (
               <p className="text-xs text-muted-foreground text-center">
-                亲密度需大于50才能修改画像
+                亲密度达到 50 后可以修改画像
               </p>
             )}
 

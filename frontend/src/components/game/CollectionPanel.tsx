@@ -34,6 +34,11 @@ interface CollectionPanelProps {
  * 这是一个容器组件，组织和协调各个子组件
  */
 export function CollectionPanel({ gameId }: CollectionPanelProps) {
+  // Close any confirmation, draft or selection owned by the previous save.
+  return <CollectionContent key={gameId} gameId={gameId} />;
+}
+
+function CollectionContent({ gameId }: CollectionPanelProps) {
   const {
     characters,
     items,
@@ -44,9 +49,9 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
     selectedCharacter,
     selectedItem,
     selectedLandmark,
-    generatingImageFor,
+    imageTasks,
+    batchRunning,
     generatingDescriptionFor,
-    regeneratingImageFor,
     error,
     isRecognizing,
     recognizedEntities,
@@ -138,7 +143,12 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
 
     setIsInitialSyncing(true);
     void (async () => {
-      await fetchCollection(gameId);
+      const loaded = await fetchCollection(gameId);
+      if (cancelled) return;
+      if (!loaded) {
+        setIsInitialSyncing(false);
+        return;
+      }
 
       const state = useCollectionStore.getState();
       const needsInitialRecognition =
@@ -242,7 +252,9 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
 
   const handleSubmitRegenerateCharacter = async () => {
     if (!selectedCharacter || !regenerateFeedback.trim()) return;
-    await regenerateCharacterImage(gameId, selectedCharacter.name, regenerateFeedback.trim());
+    const updated = await regenerateCharacterImage(gameId, selectedCharacter.name, regenerateFeedback.trim());
+    if (updated === false) return;
+    if (useCollectionStore.getState().selectedCharacter?.name !== selectedCharacter.name) return;
     setShowRegenerateInput(false);
     setRegenerateFeedback("");
     setRegenerateType(null);
@@ -250,7 +262,9 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
 
   const handleSubmitRegenerateItem = async () => {
     if (!selectedItem || !regenerateFeedback.trim()) return;
-    await regenerateItemImage(gameId, selectedItem.name, regenerateFeedback.trim());
+    const updated = await regenerateItemImage(gameId, selectedItem.name, regenerateFeedback.trim());
+    if (updated === false) return;
+    if (useCollectionStore.getState().selectedItem?.name !== selectedItem.name) return;
     setShowRegenerateInput(false);
     setRegenerateFeedback("");
     setRegenerateType(null);
@@ -278,11 +292,12 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
   };
 
   const handleSubmitRecognizedEntities = async () => {
-    await addRecognizedEntities(gameId, {
+    const added = await addRecognizedEntities(gameId, {
       items: selectedRecognizedItems,
       characters: selectedRecognizedCharacters,
       landmarks: selectedRecognizedLandmarks,
     });
+    if (added === false) return;
     setShowRecognizeDialog(false);
     setSelectedRecognizedItems([]);
     setSelectedRecognizedCharacters([]);
@@ -389,6 +404,13 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
     }
   };
 
+  const pendingNames = (type: EntityToDelete["type"]) =>
+    new Set(imageTasks.filter(task => task.type === type).map(task => task.name));
+  const busyImage = (type: EntityToDelete["type"], name?: string, redraw = false) =>
+    imageTasks.find(task => task.type === type && task.name === name && task.redraw === redraw)?.name ?? null;
+  const detailOpen = !!(selectedCharacter || selectedItem || selectedLandmark);
+  const detailError = showDeleteConfirm ? null : error;
+
   return (
     <div
       className="flex h-full w-full min-w-0 max-w-full flex-col overflow-x-hidden overflow-y-hidden"
@@ -450,11 +472,11 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
             variant="quiet"
             size="touch"
             onClick={handleBatchGenerateLandmarkImages}
-            disabled={!!generatingImageFor}
+            disabled={batchRunning || pendingNames("landmark").size > 0}
             aria-label="批量生成图片"
             className="shrink-0 justify-center rounded-none border-l border-[var(--border-default)] px-3 sm:px-4"
           >
-            {generatingImageFor ? (
+            {batchRunning ? (
               <Loader2 className="size-4 animate-spin sm:mr-1" />
             ) : (
               <ImageIcon className="size-4 sm:mr-1" />
@@ -474,6 +496,7 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
         >
           {activeTab === "characters" && (
             <CharacterList
+              pendingImages={pendingNames("character")}
               characters={characters}
               isLoading={isLoading}
               onCharacterClick={handleCharacterClick}
@@ -484,6 +507,7 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
 
           {activeTab === "items" && (
             <ItemList
+              pendingImages={pendingNames("item")}
               items={items}
               isLoading={isLoading}
               onItemClick={handleItemClick}
@@ -494,6 +518,7 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
 
           {activeTab === "landmarks" && (
             <LandmarkList
+              pendingImages={pendingNames("landmark")}
               landmarks={landmarks}
               isLoading={isLoading}
               onLandmarkClick={handleLandmarkClick}
@@ -514,8 +539,9 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
         onCancelRegenerate={handleCancelRegenerate}
         onSubmitRegenerate={handleSubmitRegenerateCharacter}
         onOpenDeleteConfirm={(name) => handleOpenDeleteConfirm("character", name)}
-        generatingImageFor={generatingImageFor}
-        regeneratingImageFor={regeneratingImageFor}
+        error={detailError}
+        generatingImageFor={busyImage("character", selectedCharacter?.name)}
+        regeneratingImageFor={busyImage("character", selectedCharacter?.name, true)}
         showRegenerateInput={showRegenerateInput}
         regenerateType={regenerateType}
         regenerateFeedback={regenerateFeedback}
@@ -534,9 +560,10 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
         onCancelRegenerate={handleCancelRegenerate}
         onSubmitRegenerate={handleSubmitRegenerateItem}
         onOpenDeleteConfirm={(name) => handleOpenDeleteConfirm("item", name)}
-        generatingImageFor={generatingImageFor}
+        error={detailError}
+        generatingImageFor={busyImage("item", selectedItem?.name)}
         generatingDescriptionFor={generatingDescriptionFor}
-        regeneratingImageFor={regeneratingImageFor}
+        regeneratingImageFor={busyImage("item", selectedItem?.name, true)}
         showRegenerateInput={showRegenerateInput}
         regenerateType={regenerateType}
         regenerateFeedback={regenerateFeedback}
@@ -552,13 +579,14 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
         onGenerateImage={handleGenerateLandmarkImage}
         onGenerateDescription={handleGenerateLandmarkDescription}
         onOpenDeleteConfirm={(name) => handleOpenDeleteConfirm("landmark", name)}
-        generatingImageFor={generatingImageFor}
+        error={detailError}
+        generatingImageFor={busyImage("landmark", selectedLandmark?.name)}
         generatingDescriptionFor={generatingDescriptionFor}
         isDeleting={isDeleting}
       />
 
       {/* 错误提示 */}
-      {error && !showAddEntityDialog && (
+      {error && !showAddEntityDialog && !showDeleteConfirm && !showRecognizeDialog && !detailOpen && (
         <div className="flex-shrink-0 border-t border-[var(--border-default)] p-4">
           <FeedbackNotice
             tone="danger"
@@ -583,6 +611,7 @@ export function CollectionPanel({ gameId }: CollectionPanelProps) {
       {/* 智能识别对话框 */}
       <RecognizeDialog
         open={showRecognizeDialog}
+        error={error}
         onClose={handleCloseRecognize}
         onCloseAutoFocus={restoreDialogOpener(recognizeReturnFocusRef)}
         onSubmit={handleSubmitRecognizedEntities}

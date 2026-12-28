@@ -1556,6 +1556,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/collection/{game_id}/image-jobs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Image Job */
+        get: operations["get_image_job_api_collection__game_id__image_jobs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/collection/{game_id}/characters/{name}/generate-image": {
         parameters: {
             query?: never;
@@ -1565,10 +1582,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Generate Character Image
-         * @description 生成人物图片
-         */
+        /** Generate Character Image */
         post: operations["generate_character_image_api_collection__game_id__characters__name__generate_image_post"];
         delete?: never;
         options?: never;
@@ -1605,10 +1619,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Generate Item Image
-         * @description 生成物品图片
-         */
+        /** Generate Item Image */
         post: operations["generate_item_image_api_collection__game_id__items__item_name__generate_image_post"];
         delete?: never;
         options?: never;
@@ -1645,10 +1656,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Generate Landmark Image
-         * @description 生成标志物图片
-         */
+        /** Generate Landmark Image */
         post: operations["generate_landmark_image_api_collection__game_id__landmarks__landmark_name__generate_image_post"];
         delete?: never;
         options?: never;
@@ -1685,10 +1693,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Regenerate Character Image
-         * @description 基于用户文字描述重新生成人物画像
-         */
+        /** Regenerate Character Image */
         post: operations["regenerate_character_image_api_collection__game_id__characters__name__regenerate_image_post"];
         delete?: never;
         options?: never;
@@ -1705,10 +1710,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Regenerate Item Image
-         * @description 基于用户文字描述重新生成物品图片
-         */
+        /** Regenerate Item Image */
         post: operations["regenerate_item_image_api_collection__game_id__items__item_name__regenerate_image_post"];
         delete?: never;
         options?: never;
@@ -2195,6 +2197,31 @@ export interface components {
             /** Attempt */
             attempt?: number | null;
         };
+        /** CollectionImageStatus */
+        CollectionImageStatus: {
+            /** Job Id */
+            job_id: string;
+            /**
+             * Entity Type
+             * @enum {string}
+             */
+            entity_type: "character" | "item" | "landmark";
+            /** Name */
+            name: string;
+            /** Redraw */
+            redraw: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+            /** Image Id */
+            image_id?: number | null;
+            /** Error Code */
+            error_code?: string | null;
+            /** Error Message */
+            error_message?: string | null;
+        };
         /**
          * CollectionResponse
          * @description 收集数据响应
@@ -2217,6 +2244,8 @@ export interface components {
              * @default 0
              */
             total_landmarks: number;
+            /** Pending Images */
+            pending_images?: components["schemas"]["CollectionImageStatus"][];
         };
         /**
          * CreateCollectionEntityRequest
@@ -6572,6 +6601,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CollectionResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_image_job_api_collection__game_id__image_jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                game_id: number;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CollectionImageStatus"];
                 };
             };
             /** @description Validation Error */

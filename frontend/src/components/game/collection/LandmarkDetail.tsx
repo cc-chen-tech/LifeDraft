@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { CollectionImage } from "./CollectionImage";
+import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -33,10 +34,8 @@ export function LandmarkDetail({
   generatingImageFor,
   generatingDescriptionFor,
   isDeleting,
+  error,
 }: LandmarkDetailProps) {
-  const [imageError, setImageError] = useState(false);
-  const handleImageError = useCallback(() => setImageError(true), []);
-
   if (!landmark) return null;
 
   return (
@@ -66,6 +65,7 @@ export function LandmarkDetail({
               variant="ghost"
               size="icon"
               className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
+              aria-label={`删除标志物${landmark.name}`}
               onClick={() => onOpenDeleteConfirm(landmark.name)}
               disabled={isDeleting}
             >
@@ -78,13 +78,12 @@ export function LandmarkDetail({
           <div className="space-y-4">
             {/* 图片 */}
             <div className="aspect-video rounded-lg bg-muted overflow-hidden">
-              {landmark.image_url && !imageError ? (
-                <img
+              {landmark.image_url ? (
+                <CollectionImage
+                  key={landmark.image_url}
                   src={landmark.image_url}
-                  alt={landmark.name}
+                  name={landmark.name}
                   className="w-full h-full object-cover"
-                  loading="lazy"
-                  onError={handleImageError}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
@@ -95,6 +94,8 @@ export function LandmarkDetail({
                 </div>
               )}
             </div>
+
+            {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
 
             {/* 生成按钮 */}
             <div className="flex gap-2">

@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { CollectionImage } from "./CollectionImage";
+import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import {
@@ -44,10 +45,8 @@ export function ItemDetail({
   regenerateFeedback,
   onRegenerateFeedbackChange,
   isDeleting,
+  error,
 }: ItemDetailProps) {
-  const [imageError, setImageError] = useState(false);
-  const handleImageError = useCallback(() => setImageError(true), []);
-
   if (!item) return null;
 
   return (
@@ -77,6 +76,7 @@ export function ItemDetail({
               variant="ghost"
               size="icon"
               className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
+              aria-label={`删除物品${item.name}`}
               onClick={() => onOpenDeleteConfirm(item.name)}
               disabled={isDeleting}
             >
@@ -89,13 +89,12 @@ export function ItemDetail({
           <div className="space-y-4">
             {/* 图片 */}
             <div className="aspect-square rounded-lg bg-muted overflow-hidden">
-              {item.image_url && !imageError ? (
-                <img
+              {item.image_url ? (
+                <CollectionImage
+                  key={item.image_url}
                   src={item.image_url}
-                  alt={item.name}
+                  name={item.name}
                   className="w-full h-full object-cover"
-                  loading="lazy"
-                  onError={handleImageError}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
@@ -106,6 +105,8 @@ export function ItemDetail({
                 </div>
               )}
             </div>
+
+            {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
 
             {/* 生成按钮 */}
             <div className="space-y-2">

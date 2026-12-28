@@ -826,6 +826,17 @@ class LandmarkCollectionItem(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+class CollectionImageStatus(BaseModel):
+    job_id: str
+    entity_type: Literal["character", "item", "landmark"]
+    name: str
+    redraw: bool
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    image_id: Optional[int] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+
 class CollectionResponse(BaseModel):
     """收集数据响应"""
 
@@ -836,6 +847,7 @@ class CollectionResponse(BaseModel):
     total_characters: int
     total_items: int
     total_landmarks: int = 0
+    pending_images: List[CollectionImageStatus] = Field(default_factory=list)
 
 
 class RegenerateCharacterImageRequest(BaseModel):

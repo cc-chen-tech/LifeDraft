@@ -4170,13 +4170,68 @@
         }
       }
     },
+    "/api/collection/{game_id}/image-jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "Collection"
+        ],
+        "summary": "Get Image Job",
+        "operationId": "get_image_job_api_collection__game_id__image_jobs__job_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionImageStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/collection/{game_id}/characters/{name}/generate-image": {
       "post": {
         "tags": [
           "Collection"
         ],
         "summary": "Generate Character Image",
-        "description": "生成人物图片",
         "operationId": "generate_character_image_api_collection__game_id__characters__name__generate_image_post",
         "security": [
           {
@@ -4290,7 +4345,6 @@
           "Collection"
         ],
         "summary": "Generate Item Image",
-        "description": "生成物品图片",
         "operationId": "generate_item_image_api_collection__game_id__items__item_name__generate_image_post",
         "security": [
           {
@@ -4404,7 +4458,6 @@
           "Collection"
         ],
         "summary": "Generate Landmark Image",
-        "description": "生成标志物图片",
         "operationId": "generate_landmark_image_api_collection__game_id__landmarks__landmark_name__generate_image_post",
         "security": [
           {
@@ -4518,7 +4571,6 @@
           "Collection"
         ],
         "summary": "Regenerate Character Image",
-        "description": "基于用户文字描述重新生成人物画像",
         "operationId": "regenerate_character_image_api_collection__game_id__characters__name__regenerate_image_post",
         "security": [
           {
@@ -4585,7 +4637,6 @@
           "Collection"
         ],
         "summary": "Regenerate Item Image",
-        "description": "基于用户文字描述重新生成物品图片",
         "operationId": "regenerate_item_image_api_collection__game_id__items__item_name__regenerate_image_post",
         "security": [
           {
@@ -6027,6 +6078,84 @@
         "type": "object",
         "title": "ClientLogEntry"
       },
+      "CollectionImageStatus": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "entity_type": {
+            "type": "string",
+            "enum": [
+              "character",
+              "item",
+              "landmark"
+            ],
+            "title": "Entity Type"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "redraw": {
+            "type": "boolean",
+            "title": "Redraw"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status"
+          },
+          "image_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Id"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "entity_type",
+          "name",
+          "redraw",
+          "status"
+        ],
+        "title": "CollectionImageStatus"
+      },
       "CollectionResponse": {
         "properties": {
           "game_id": {
@@ -6066,6 +6195,13 @@
             "type": "integer",
             "title": "Total Landmarks",
             "default": 0
+          },
+          "pending_images": {
+            "items": {
+              "$ref": "#/components/schemas/CollectionImageStatus"
+            },
+            "type": "array",
+            "title": "Pending Images"
           }
         },
         "type": "object",

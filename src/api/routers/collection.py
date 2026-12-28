@@ -6,10 +6,10 @@ from copy import deepcopy
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from src.api.deps import get_current_user_optional
 from src.api.routers.image_failures import image_failure_http_exception
-from src.api.schemas import (AddEntitiesRequest, CollectionResponse,
+from src.api.schemas import (AddEntitiesRequest, CollectionImageStatus, CollectionResponse,
                              CreateCollectionEntityRequest, CreateItemRequest,
                              MessageResponse,
                              RegenerateCharacterImageRequest,
@@ -18,6 +18,9 @@ from src.api.services.session_service import session_service
 from src.database.models import SessionLocal
 from src.database.singletons import get_game_db
 from src.game.state import PlayerState
+from src.observability.request_context import resolve_operation_id
+from src.services.collection_image_jobs import ImageCommand, image_status, pending_images, submit_image
+from src.services.image.ownership import ImageWriteConflict
 from src.services.collection_service import (CollectionService,
                                              EntityNotFoundError,
                                              ImageGenerationError,
@@ -246,7 +249,13 @@ async def get_collection(  # type: ignore
     db = SessionLocal()
     try:
         service = CollectionService(db)
-        return service.get_collection(game_id, player_state)
+        # Read pending work first: a concurrent completion will appear in
+        # the image list or be picked up by the returned job, never missed.
+        pending = pending_images(db, game_id, user_id)
+        result = service.get_collection(game_id, player_state)
+        if pending:
+            result.pending_images = pending
+        return result
     finally:
         db.close()
 
@@ -263,43 +272,70 @@ async def get_collection_details(  # type: ignore
 # ==================== 生成图片 ====================
 
 
-@router.post("/{game_id}/characters/{name}/generate-image", response_model=MessageResponse)
-async def generate_character_image(  # type: ignore
-    game_id: int,
-    name: str,
+@router.get("/{game_id}/image-jobs/{job_id}", response_model=CollectionImageStatus)
+def get_image_job(
+    game_id: int, job_id: str, response: Response,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """生成人物图片"""
+) -> CollectionImageStatus:
     user_id = _require_user(user_id)
-    _, player_state = _get_player_state(game_id, user_id)
+    response.headers["Cache-Control"] = "no-store"
+    with SessionLocal() as db:
+        try:
+            CollectionService(db).verify_game_ownership(game_id, user_id)
+            return image_status(db, game_id, user_id, job_id)
+        except EntityNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
 
-    db = SessionLocal()
+
+async def _image_request(
+    command: ImageCommand, http_request: Request, response: Response,
+) -> MessageResponse:
+    _, state = _get_player_state(command.game_id, command.user_id)
+
+    def render_legacy() -> int:
+        # Keep the original synchronous HTTP contract for older clients,
+        # but never run provider or storage calls on FastAPI's event loop.
+        db = SessionLocal()
+        try:
+            service = CollectionService(db)
+            service.verify_game_ownership(command.game_id, command.user_id)
+            db.commit()
+            return command.render(service, state)
+        finally:
+            db.close()
+
     try:
-        service = CollectionService(db)
-        service.verify_game_ownership(game_id, user_id)
-        image_id = service.generate_character_image(game_id, name, player_state)
+        if "respond-async" in http_request.headers.get("prefer", "").lower():
+            operation = resolve_operation_id(http_request.headers.get("x-operation-id"))
+            with SessionLocal() as db:
+                job_id = submit_image(db, command, operation, state)
+            response.status_code = 202
+            return MessageResponse(message="已提交图片任务", data={"job_id": job_id})
 
-        return MessageResponse(
-            message=f"人物 {name} 图片生成成功",
-            success=True,
-            data={"image_id": image_id},
-        )
+        image_id = await asyncio.to_thread(render_legacy)
+        return MessageResponse(message="图片生成成功", data={"image_id": image_id})
     except EntityNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except PermissionDeniedError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ImageProviderServiceError as e:
-        logger.warning(
-            "Image provider failure: route=collection-character-generate code=%s category=%s trace_id=%s",
-            e.code,
-            e.category,
-            e.provider_trace_id,
-        )
         raise image_failure_http_exception(e)
     except ImageContentError:
         raise HTTPException(status_code=400, detail="生成图片时触发了内容安全审核，请稍后重试")
-    except ImageServiceError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        db.close()
+    except (ImageGenerationError, ImageServiceError):
+        raise HTTPException(status_code=500, detail="图片生成失败，请稍后重试。")
+
+
+@router.post("/{game_id}/characters/{name}/generate-image", response_model=MessageResponse)
+async def generate_character_image(
+    game_id: int, name: str, http_request: Request, response: Response,
+    user_id: Optional[int] = Depends(get_current_user_optional),
+) -> MessageResponse:
+    return await _image_request(
+        ImageCommand(game_id, _require_user(user_id), "character", name), http_request, response
+    )
 
 
 @router.post("/{game_id}/characters/{name}/generate-description", response_model=MessageResponse)
@@ -314,46 +350,13 @@ async def generate_character_description(  # type: ignore
 
 
 @router.post("/{game_id}/items/{item_name}/generate-image", response_model=MessageResponse)
-async def generate_item_image(  # type: ignore
-    game_id: int,
-    item_name: str,
+async def generate_item_image(
+    game_id: int, item_name: str, http_request: Request, response: Response,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """生成物品图片"""
-    user_id = _require_user(user_id)
-    _, player_state = _get_player_state(game_id, user_id)
-    item_name = unquote(item_name)
-
-    db = SessionLocal()
-    try:
-        service = CollectionService(db)
-        service.verify_game_ownership(game_id, user_id)
-        image_id = service.generate_item_image(game_id, item_name, player_state)
-
-        # 持久化状态变更
-        _save_player_state(game_id, player_state)
-
-        return MessageResponse(
-            message=f"物品 {item_name} 图片生成成功",
-            success=True,
-            data={"image_id": image_id},
-        )
-    except EntityNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ImageProviderServiceError as e:
-        logger.warning(
-            "Image provider failure: route=collection-item-generate code=%s category=%s trace_id=%s",
-            e.code,
-            e.category,
-            e.provider_trace_id,
-        )
-        raise image_failure_http_exception(e)
-    except ImageContentError:
-        raise HTTPException(status_code=400, detail="生成图片时触发了内容安全审核，请稍后重试")
-    except ImageServiceError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        db.close()
+) -> MessageResponse:
+    return await _image_request(
+        ImageCommand(game_id, _require_user(user_id), "item", item_name), http_request, response
+    )
 
 
 @router.post("/{game_id}/items/{item_name}/generate-description", response_model=MessageResponse)
@@ -411,46 +414,13 @@ async def generate_item_description(  # type: ignore
     "/{game_id}/landmarks/{landmark_name}/generate-image",
     response_model=MessageResponse,
 )
-async def generate_landmark_image(  # type: ignore
-    game_id: int,
-    landmark_name: str,
+async def generate_landmark_image(
+    game_id: int, landmark_name: str, http_request: Request, response: Response,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """生成标志物图片"""
-    user_id = _require_user(user_id)
-    _, player_state = _get_player_state(game_id, user_id)
-    landmark_name = unquote(landmark_name)
-
-    db = SessionLocal()
-    try:
-        service = CollectionService(db)
-        service.verify_game_ownership(game_id, user_id)
-        image_id = service.generate_landmark_image(game_id, landmark_name, player_state)
-
-        # 持久化状态变更
-        _save_player_state(game_id, player_state)
-
-        return MessageResponse(
-            message=f"标志物 {landmark_name} 图片生成成功",
-            success=True,
-            data={"image_id": image_id},
-        )
-    except EntityNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ImageProviderServiceError as e:
-        logger.warning(
-            "Image provider failure: route=collection-landmark-generate code=%s category=%s trace_id=%s",
-            e.code,
-            e.category,
-            e.provider_trace_id,
-        )
-        raise image_failure_http_exception(e)
-    except ImageContentError:
-        raise HTTPException(status_code=400, detail="生成图片时触发了内容安全审核，请稍后重试")
-    except ImageServiceError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        db.close()
+) -> MessageResponse:
+    return await _image_request(
+        ImageCommand(game_id, _require_user(user_id), "landmark", landmark_name), http_request, response
+    )
 
 
 @router.post(
@@ -506,97 +476,27 @@ async def generate_landmark_description(  # type: ignore
 
 
 @router.post("/{game_id}/characters/{name}/regenerate-image", response_model=MessageResponse)
-async def regenerate_character_image(  # type: ignore
-    game_id: int,
-    name: str,
-    request: RegenerateCharacterImageRequest,
+async def regenerate_character_image(
+    game_id: int, name: str, request: RegenerateCharacterImageRequest,
+    http_request: Request, response: Response,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """基于用户文字描述重新生成人物画像"""
-    user_id = _require_user(user_id)
-    _, player_state = _get_player_state(game_id, user_id)
-
-    db = SessionLocal()
-    try:
-        service = CollectionService(db)
-        service.verify_game_ownership(game_id, user_id)
-        service.validate_character_for_regenerate(name, player_state)
-
-        image_id = service.regenerate_character_image(
-            game_id, name, request.feedback, request.image_id
-        )
-
-        return MessageResponse(
-            message=f"人物 {name} 画像修改成功",
-            success=True,
-            data={"image_id": image_id},
-        )
-    except EntityNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except PermissionDeniedError as e:
-        raise HTTPException(status_code=403, detail=str(e))
-    except ImageProviderServiceError as e:
-        logger.warning(
-            "Image provider failure: route=collection-character-regenerate code=%s category=%s trace_id=%s",
-            e.code,
-            e.category,
-            e.provider_trace_id,
-        )
-        raise image_failure_http_exception(e)
-    except ImageContentError:
-        raise HTTPException(status_code=400, detail="生成图片时触发了内容安全审核，请稍后重试")
-    except ImageServiceError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        db.close()
+) -> MessageResponse:
+    return await _image_request(
+        ImageCommand(game_id, _require_user(user_id), "character", name, request.feedback, request.image_id),
+        http_request, response,
+    )
 
 
 @router.post("/{game_id}/items/{item_name}/regenerate-image", response_model=MessageResponse)
-async def regenerate_item_image(  # type: ignore
-    game_id: int,
-    item_name: str,
-    request: RegenerateItemImageRequest,
+async def regenerate_item_image(
+    game_id: int, item_name: str, request: RegenerateItemImageRequest,
+    http_request: Request, response: Response,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """基于用户文字描述重新生成物品图片"""
-    user_id = _require_user(user_id)
-    _, player_state = _get_player_state(game_id, user_id)
-    item_name = unquote(item_name)
-
-    db = SessionLocal()
-    try:
-        service = CollectionService(db)
-        service.verify_game_ownership(game_id, user_id)
-        image_id = service.regenerate_item_image(game_id, item_name, request.feedback, player_state)
-
-        return MessageResponse(
-            message=f"物品 {item_name} 图片修改成功",
-            success=True,
-            data={"image_id": image_id},
-        )
-    except EntityNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ImageProviderServiceError as e:
-        logger.warning(
-            "Image provider failure: route=collection-item-regenerate code=%s category=%s trace_id=%s",
-            e.code,
-            e.category,
-            e.provider_trace_id,
-        )
-        raise image_failure_http_exception(e)
-    except ImageGenerationError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    except ImageContentError:
-        raise HTTPException(status_code=400, detail="生成图片时触发了内容安全审核，请稍后重试")
-    except ImageServiceError as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    except (ValueError, TypeError, KeyError) as e:
-        raise HTTPException(status_code=400, detail=f"参数错误: {e}")
-    except Exception as e:
-        logger.exception(f"Unexpected error in regenerate_item_image: {e}")
-        raise HTTPException(status_code=500, detail=f"图片修改失败: {e}")
-    finally:
-        db.close()
+) -> MessageResponse:
+    return await _image_request(
+        ImageCommand(game_id, _require_user(user_id), "item", item_name, request.feedback),
+        http_request, response,
+    )
 
 
 # ==================== 实体识别 ====================
@@ -666,6 +566,9 @@ async def add_entities(  # type: ignore
     db = SessionLocal()
     try:
         service = CollectionService(db)
+        snapshot = _collection_state_snapshot(
+            player_state, "items", "landmarks", "characters", "relationships"
+        )
         result = service.add_entities(
             player_state,
             [entity.model_dump() for entity in request.items],
@@ -673,8 +576,7 @@ async def add_entities(  # type: ignore
             [entity.model_dump() for entity in request.characters],
         )
 
-        # 持久化状态变更
-        _save_player_state(game_id, player_state)
+        _persist_collection_mutation(game_id, player_state, snapshot)
 
         return {
             "message": (
@@ -687,6 +589,8 @@ async def add_entities(  # type: ignore
             "added_characters": result["added_characters"],
             "added_landmarks": result["added_landmarks"],
         }
+    except HTTPException:
+        raise
     except (ValueError, TypeError, KeyError) as e:
         raise HTTPException(status_code=400, detail=f"添加实体失败: {e}")
     except Exception as e:

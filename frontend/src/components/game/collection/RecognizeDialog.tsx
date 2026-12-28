@@ -1,5 +1,6 @@
 "use client";
 
+import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -28,6 +29,7 @@ export function RecognizeDialog({
   onCloseAutoFocus,
   onSubmit,
   isRecognizing,
+  error,
   isLoading,
   recognizedEntities,
   selectedItems,
@@ -56,6 +58,7 @@ export function RecognizeDialog({
           </DialogDescription>
         </DialogHeader>
 
+        {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
         <div className="flex-1 overflow-y-auto py-4">
           {isRecognizing && !recognizedEntities ? (
             <div className="flex flex-col items-center justify-center py-8 gap-3">
@@ -168,7 +171,7 @@ export function RecognizeDialog({
                   </div>
                 )}
             </div>
-          ) : (
+          ) : error ? null : (
             <div className="text-center py-8 text-muted-foreground">
               <AlertCircle className="w-12 h-12 mx-auto mb-2 opacity-50" />
               <p>未识别到新的实体</p>

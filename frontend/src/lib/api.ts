@@ -21,6 +21,7 @@ import type {
   VoiceUploadConsentRequest,
   VoicePreviewResponse,
   GameStateResponse,
+  CollectionImageStatus,
   OwnedPublicStory,
   PublicStory,
   PublicStoryList,
@@ -180,6 +181,10 @@ async function fetchWithRetry(
   // A lost response can follow a committed save. Replaying these POSTs
   // would create another game or preset, whereas their list GETs are safe.
   const creatingSave = fetchOptions.method === 'POST' && (url === '/games' || url === '/presets');
+  // Both DELETE and paid collection operations can finish after the client disconnects.
+  // Reconcile by reading the receipt or list, never by replaying a write.
+  const singleAttempt = creatingSave || (url.startsWith('/collection/') &&
+    !!fetchOptions.method && fetchOptions.method !== 'GET');
   let lastError: Error | null = null;
   
   for (let i = 0; i < retries; i++) {
@@ -209,7 +214,7 @@ async function fetchWithRetry(
         credentials: 'include',
       });
       
-      if (response.ok || creatingSave || !shouldRetryApiResponse(response.status, url, i)) {
+      if (response.ok || singleAttempt || !shouldRetryApiResponse(response.status, url, i)) {
         // Keep the timeout and caller signal linked until fetchJson finishes
         // consuming the body. Aborting only the header fetch is insufficient.
         return { response, cleanup };
@@ -231,7 +236,7 @@ async function fetchWithRetry(
       console.warn(`[API] Request failed, attempt ${i + 1}/${retries}:`, error);
       
       // On last retry, or for endpoints that need immediate fallback, throw immediately.
-      if (creatingSave || !shouldRetryApiError(url, i, retries)) {
+      if (singleAttempt || !shouldRetryApiError(url, i, retries)) {
         throw lastError;
       }
     }
@@ -959,6 +964,7 @@ export const api = {
   collection: {
     get: (gameId: number) =>
       fetchJson<{
+        pending_images?: CollectionImageStatus[];
         characters: Array<{
           name: string;
           role: string;
@@ -999,7 +1005,7 @@ export const api = {
           image_generated: boolean;
           metadata: Record<string, unknown>; // Intentionally flexible for item metadata
         }>;
-      }>(`/collection/${gameId}/details`),
+      }>(`/collection/${gameId}/details`, { timeout: 12000, cache: 'no-store' }),
     getStatus: (gameId: number) =>
       fetchJson<{
         characters: Array<{
@@ -1037,14 +1043,22 @@ export const api = {
           description: string;
         }>;
       }>(`/collection/characters/${characterId}`),
-    // Character image generation
-    generateCharacterImage: (gameId: number, name: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, {
-        method: 'POST',
+    getImageJob: (gameId: number, jobId: string) =>
+      fetchJson<CollectionImageStatus>(`/collection/${gameId}/image-jobs/${encodeURIComponent(jobId)}`, {
+        timeout: 12000, cache: 'no-store',
       }),
-    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, {
+    // Character image generation
+    generateCharacterImage: (gameId: number, name: string, operationId = createSSEOperationId()) =>
+      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, {
         method: 'POST',
+        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+        timeout: 12000,
+      }),
+    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId = createSSEOperationId()) =>
+      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, {
+        method: 'POST',
+        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+        timeout: 12000,
         body: JSON.stringify({ feedback, image_id: imageId }),
       }),
     // Character description generation
@@ -1053,13 +1067,17 @@ export const api = {
         method: 'POST',
       }),
     // Item image generation
-    generateItemImage: (gameId: number, itemName: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, {
+    generateItemImage: (gameId: number, itemName: string, operationId = createSSEOperationId()) =>
+      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, {
         method: 'POST',
+        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+        timeout: 12000,
       }),
-    regenerateItemImage: (gameId: number, itemName: string, feedback?: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, {
+    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId = createSSEOperationId()) =>
+      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, {
         method: 'POST',
+        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+        timeout: 12000,
         body: JSON.stringify({ feedback }),
       }),
     // Item description generation
@@ -1068,9 +1086,11 @@ export const api = {
         method: 'POST',
       }),
     // Landmark image generation
-    generateLandmarkImage: (gameId: number, landmarkName: string) =>
-      fetchJson<{ image_url: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, {
+    generateLandmarkImage: (gameId: number, landmarkName: string, operationId = createSSEOperationId()) =>
+      fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}/generate-image`, {
         method: 'POST',
+        headers: { Prefer: 'respond-async', 'X-Operation-ID': operationId },
+        timeout: 12000,
       }),
     // Landmark description generation
     generateLandmarkDescription: (gameId: number, landmarkName: string) =>
@@ -1183,15 +1203,15 @@ export const api = {
     // Delete entities
     deleteItem: (gameId: number, itemName: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}`, {
-        method: 'DELETE',
+        method: 'DELETE', timeout: 12000,
       }),
     deleteCharacter: (gameId: number, characterName: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(characterName)}`, {
-        method: 'DELETE',
+        method: 'DELETE', timeout: 12000,
       }),
     deleteLandmark: (gameId: number, landmarkName: string) =>
       fetchJson<{ message: string; success: boolean }>(`/collection/${gameId}/landmarks/${encodeURIComponent(landmarkName)}`, {
-        method: 'DELETE',
+        method: 'DELETE', timeout: 12000,
       }),
   },
 };
