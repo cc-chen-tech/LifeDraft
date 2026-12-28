@@ -1501,7 +1501,7 @@ export interface paths {
         };
         /**
          * Get Image
-         * @description 获取图片信息
+         * @description 仅返回当前用户图库中仍可见的图片。
          */
         get: operations["get_image_api_images__image_id__get"];
         put?: never;
