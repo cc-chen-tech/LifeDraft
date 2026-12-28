@@ -184,6 +184,7 @@ class TestGenerateCharacterCandidate:
         )
         style = client.last_generate_call["style_hint"]
         assert "禁止赛博朋克" in style
+        assert "禁止现代服饰" not in style
         assert "同一个人" not in style
         assert "面部特征必须绝对保持一致" not in style
 
