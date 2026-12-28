@@ -25,6 +25,7 @@ from src.ai.budgets import (
 )
 from src.ai.prose_length import generate_bounded_prose
 from src.ai.generator import EventGenerator
+from src.ai.narrative_body import hold_preview, opening_stream, require_narrative
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.opening_profile import opening_person, opening_profile_text
@@ -1276,6 +1277,9 @@ class CharacterCreator:
             # Preview a short introduction immediately. Keep the rest private
             # until the whole opening (including recovered prose) fits.
             fragment = text if preview else text.lstrip()
+            if not preview and fragment and hold_preview(fragment):
+                hold = True
+                return
             if measure_narrative_length(preview + fragment, self.language) > budget.length.target_min // 4:
                 hold = True
                 return
@@ -1293,13 +1297,14 @@ class CharacterCreator:
                 stream_callback=forward, request_timeout=tracker.cap_timeout(),
             )
             hold = True
-            return story
+            return require_narrative(story, "opening_story")
 
         try:
             if stream_callback is None:
-                return self.ai_generator.generate_stream(  # type: ignore[no-any-return]
+                stream = self.ai_generator.generate_stream(
                     **request, prompt=prompt, request_timeout=tracker.cap_timeout()
                 )
+                return opening_stream(iter(stream))
             story = generate_bounded_prose(prompt, tracker, generate, opening_preview=lambda: preview)
             if len(story) > len(preview):
                 stream_callback(story[len(preview):])
