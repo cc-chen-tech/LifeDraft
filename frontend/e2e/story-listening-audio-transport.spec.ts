@@ -320,6 +320,49 @@ async function expectErrorWatchdogArmed(
 }
 
 test.describe('StoryListeningExperience audio transport', () => {
+  test('follows a long paragraph through its last line and respects manual reading', async ({ page }) => {
+    await installFixture(page, { longStory: true });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    await page.getByRole('button', { name: '暂停朗读' }).click();
+
+    const story = page.getByRole('region', { name: '故事正文' });
+    const second = story.getByRole('button').nth(1);
+    const seek = async (seconds: number) => {
+      await page.locator('audio[data-active="true"]').evaluate((audio: HTMLAudioElement, time) => {
+        audio.currentTime = time;
+      }, seconds);
+      await expect(page.getByRole('slider', { name: '朗读进度' })).toHaveValue(String(seconds * 1000));
+    };
+    const bottomOverflow = () => second.evaluate(row =>
+      row.getBoundingClientRect().bottom - row.parentElement!.getBoundingClientRect().bottom);
+    // The second paragraph occupies seconds 4 through 8.
+    await seek(4);
+    // The fixed mobile dock must not cover the bottom of the reading area.
+    await expect.poll(() => story.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(box.left + box.width / 2, box.bottom - 2));
+    })).toBe(true);
+    const overflow = await bottomOverflow();
+    expect(overflow).toBeGreaterThan(0);
+    await seek(6);
+    const remaining = await bottomOverflow();
+    expect(remaining).toBeGreaterThan(0);
+    expect(remaining).toBeLessThan(overflow);
+    await seek(7.8);
+    await expect.poll(async () => Math.abs(await bottomOverflow())).toBeLessThanOrEqual(1);
+    await seek(4);
+    await expect.poll(bottomOverflow).toBeCloseTo(overflow, 0);
+
+    await story.press('Home');
+    await expect.poll(() => story.evaluate(el => el.scrollTop)).toBe(0);
+    await seek(7.8);
+    expect(await story.evaluate(el => el.scrollTop)).toBe(0);
+    await page.getByRole('button', { name: '回到正在朗读' }).click();
+    await expect.poll(async () => Math.abs(await bottomOverflow())).toBeLessThanOrEqual(1);
+    await expect(page.getByRole('dialog', { name: '你的选择' })).toHaveCount(0);
+  });
+
   test('manual reading reveals choices while narration continues after selecting a paragraph', async ({ page, isMobile }) => {
     const fixture = await installFixture(page, { longStory: true });
     await page.goto(`/play?gameId=${GAME_ID}`);

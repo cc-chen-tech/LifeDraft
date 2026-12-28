@@ -7,12 +7,13 @@ interface Props {
   id: string;
   paragraphs: string[];
   active: number;
+  paragraphProgress: number;
   open: boolean;
   onListen: (index: number) => void;
   onReadingEnd?: () => void;
 }
 
-export function StoryReadingPane({ id, paragraphs, active, open, onListen, onReadingEnd }: Props) {
+export function StoryReadingPane({ id, paragraphs, active, paragraphProgress, open, onListen, onReadingEnd }: Props) {
   const pane = useRef<HTMLElement>(null);
   const playing = useRef<HTMLButtonElement>(null);
   const [browsing, setBrowsing] = useState(false);
@@ -36,11 +37,30 @@ export function StoryReadingPane({ id, paragraphs, active, open, onListen, onRea
   useLayoutEffect(() => {
     if (!open || browsing || !playing.current || !pane.current) return;
     const box = pane.current.getBoundingClientRect();
-    const row = playing.current.getBoundingClientRect();
-    if (row.top < box.top || row.bottom > box.bottom) {
-      pane.current.scrollTo?.({ top: pane.current.scrollTop + row.top - box.top });
+    // Clear the mobile dock once when entering a long paragraph. Subsequent
+    // playback updates should only scroll the text, never pull the page back.
+    if (playing.current.getBoundingClientRect().height > box.height && box.top >= 0 && box.top < window.innerHeight) {
+      pane.current.scrollIntoView({ block: "nearest" });
     }
   }, [active, browsing, open]);
+
+  useLayoutEffect(() => {
+    if (!open || browsing || !playing.current || !pane.current) return;
+    const box = pane.current.getBoundingClientRect();
+    const row = playing.current.getBoundingClientRect();
+    if (row.top >= box.top && row.bottom <= box.bottom) return;
+
+    // Estimate the spoken line from the paragraph clock. Move in whole lines
+    // so the text stays still between lines, and stop at the last screenful.
+    let offset = 0;
+    if (row.height > box.height) {
+      const lineHeight = parseFloat(getComputedStyle(playing.current).lineHeight) || 1;
+      const centered = row.height * paragraphProgress - box.height / 2;
+      offset = Math.max(0, Math.min(row.height - box.height, Math.round(centered / lineHeight) * lineHeight));
+    }
+    const delta = row.top - box.top + offset;
+    if (Math.abs(delta) >= 1) pane.current.scrollTo?.({ top: pane.current.scrollTop + delta });
+  }, [active, browsing, open, paragraphProgress]);
 
   function follow(target: HTMLButtonElement | null) {
     target?.focus({ preventScroll: true });

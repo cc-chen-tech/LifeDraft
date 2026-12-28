@@ -25,6 +25,9 @@
 .reader-cover figure:has(details[open]) img { object-fit: contain; }
 .reader-history { display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: .8rem; }
 .reader-passages { max-height: clamp(12rem, 35svh, 22rem); overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; }
+@media (max-width: 767px) {
+  .reader-passages { scroll-margin-bottom: var(--play-mobile-floating-bottom); }
+}
 .reader-passages button {
   position: relative; display: block; width: 100%; min-height: 44px; padding: .55rem .4rem .55rem .75rem;
   color: var(--text-supporting); text-align: left; font: 400 clamp(1.1rem, 2.6vw, 1.28rem)/1.85 var(--font-serif-sc);

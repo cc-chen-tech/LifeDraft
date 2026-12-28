@@ -1317,6 +1317,31 @@ describe("StoryListeningExperience", () => {
     };
   }
 
+  it("follows system speech boundaries within a long paragraph and ignores cancelled speech", async () => {
+    const { spoken, restore } = captureBrowserNarration();
+    voiceApi.requestReading.mockRejectedValueOnce(new Error("unavailable"));
+    try {
+      const text = "长段落。".repeat(100);
+      renderExperience(jest.fn(), { storyText: text });
+      fireEvent.click(await screen.findByRole("button", { name: "使用系统朗读" }));
+      const pane = screen.getByRole("region", { name: "故事正文" });
+      const row = screen.getByRole("button", { name: text });
+      jest.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 200));
+      jest.spyOn(row, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, -pane.scrollTop, 320, 800));
+      pane.scrollTo = (({ top }: ScrollToOptions) => { pane.scrollTop = top ?? 0; }) as typeof pane.scrollTo;
+      fireEvent.click(row);
+      act(() => spoken[0].onstart?.(new Event("start") as SpeechSynthesisEvent));
+      act(() => spoken[0].onboundary?.({ charIndex: 390 } as SpeechSynthesisEvent));
+      expect(pane.scrollTop).toBe(600);
+      fireEvent.click(row);
+      expect(pane.scrollTop).toBe(0);
+      act(() => spoken[0].onboundary?.({ charIndex: 399 } as SpeechSynthesisEvent));
+      expect(pane.scrollTop).toBe(0);
+    } finally {
+      restore();
+    }
+  });
+
   it.each(["pause", "seek after completion"])("keeps the selected system narration paragraph on %s", async action => {
     const { spoken, restore } = captureBrowserNarration();
     voiceApi.requestReading.mockRejectedValueOnce(new Error("unavailable"));
