@@ -20,7 +20,6 @@ def _delimiter(match: re.Match[str]) -> str:
 
 
 _OBJECT_START = re.compile(r'"?(?:\[\s*)*(?:"\s*)?\{\s*')
-_STRING_FIELDS = re.compile(r'\[\s*(?:"(?:\\.|[^"\\])*"\s*,\s*)+["“]')
 _MARKDOWN = re.compile(r"(`{3,}|~{3,})(?:[ \t]*json)?\s*", re.IGNORECASE)
 
 
@@ -54,6 +53,32 @@ def _partial_object(decoder: json.JSONDecoder, text: str, start: int) -> bool:
     return end == len(text) or text[end] == ":"
 
 
+def _broken_list_end(decoder: json.JSONDecoder, text: str, start: int) -> Optional[int]:
+    """Find the boundary of a cut or badly delimited list of quoted choices."""
+    if text[start] != "[":
+        return None
+    pos = _nonspace(text, start + 1)
+    separated = False
+    while text.startswith('"', pos):
+        try:
+            _, end = decoder.raw_decode(text, pos)
+        except ValueError:
+            return len(text) if separated else None
+        pos = _nonspace(text, end)
+        if not text.startswith(",", pos):
+            break
+        separated = True
+        while text.startswith(",", pos):
+            pos = _nonspace(text, pos + 1)
+    if separated:
+        if pos == len(text) or text.startswith("“", pos):
+            return len(text)
+        if text.startswith("]", pos):
+            return pos + 1
+    # Bracketed dialogue or a label followed by prose is not an options list.
+    return None
+
+
 def _read_documents(text: str, *, normalized: bool = False) -> Any:
     """Recognize a whole protocol response; preserve quoted documents in prose."""
     decoder = json.JSONDecoder(object_pairs_hook=_unique_object)
@@ -65,17 +90,17 @@ def _read_documents(text: str, *, normalized: bool = False) -> Any:
             return {} if not any(c.isalnum() for c in text[start:]) else None
         try:
             value, end = decoder.raw_decode(text, start)
-        except (ValueError, RecursionError) as exc:
+        except (ValueError, RecursionError):
             # A partial JSON key/value pair is structural evidence. A bracket
             # or a quotation by itself is still allowed in a story.
             if not normalized:
                 raise
-            # A single bracketed line may be dialogue. Only a second quoted
-            # field cut inside its string or at EOF confirms an unfinished list.
-            fields = _STRING_FIELDS.match(text, start)
-            if fields and isinstance(exc, json.JSONDecodeError) and exc.pos in (fields.end() - 1, len(text)):
-                return {}
-            return {} if _partial_object(decoder, text, start) else None
+            # A damaged array can be followed by more documents or real
+            # prose. Resume at its own closing bracket to distinguish them.
+            boundary = _broken_list_end(decoder, text, start)
+            if boundary is None:
+                return {} if _partial_object(decoder, text, start) else None
+            value, end = {}, boundary
         end = _nonspace(text, end)
         if fence:
             delimiter = fence[1]
@@ -87,7 +112,9 @@ def _read_documents(text: str, *, normalized: bool = False) -> Any:
             end = _nonspace(text, end)
         if end == len(text):
             return value if not offset else {}
-        if isinstance(value, str):
+        # A quoted document still counts as the first response. An
+        # ordinary line of dialogue must not consume subsequent prose.
+        if isinstance(value, str) and _envelope(value) is None:
             return None
         offset = end
 
@@ -122,9 +149,6 @@ def narrative_body(text: Any, field: str = "event_description", *, fragment: boo
     if not isinstance(text, str):
         return ""
     data = _envelope(text)
-    if data is None and fragment:
-        # A continuation can legitimately consist of only a closing quote.
-        return text
     if data is not None:
         fields = {field, "story", "story_text"}
         if field == "rewritten_story":
@@ -133,8 +157,9 @@ def narrative_body(text: Any, field: str = "event_description", *, fragment: boo
         if len(values) != 1 or not isinstance(values[0], str) or _envelope(values[0]) is not None:
             return ""
         text = values[0]
-    # Punctuation is not a chapter but can be the entire selected edit.
-    if field == "replacement":
+    # A raw or wrapped continuation can consist of just a closing quote.
+    # Check the unwrapped text so this never relaxes the chapter contract.
+    if fragment or field == "replacement":
         return text if text.strip() else ""
     return text if any(char.isalnum() for char in text) else ""
 

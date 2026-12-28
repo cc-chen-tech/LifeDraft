@@ -606,6 +606,15 @@ def test_cut_protocol_is_not_a_completed_opening(raw: str) -> None:
     "~~~ json\n" + OPTIONS + "\n~~~",
     "~~~~JSON\n" + REVIEW + "\n~~~~",
     "~~~json\n" + OPTIONS[:-1],
+    '["开门", "等待",]',
+    '["Open", "Wait", ]',
+    '[“开门”，“等待”，]',
+    '[ "Open", "Wait",',
+    '["Open", "Wait",, "Stay"]',
+    '["Open", "Wait", ]' + REVIEW,
+    json.dumps(REVIEW) + "\n" + OPTIONS,
+    json.dumps(json.dumps(REVIEW)) + "\n" + json.dumps(OPTIONS),
+    json.dumps(REVIEW) + "\n" + '{"options":',
     '["开门", "等一',
     '["Open the gate", "Wait"',
     '[“开门”，“等一',
@@ -625,6 +634,10 @@ def test_document_wrappers_never_turn_options_into_dialogue(raw: str, tmp_path: 
 @pytest.mark.parametrize("text", [
     '[“城门开了。”]',
     '["She turned the key."]',
+    '"Go." "Wait."',
+    json.dumps(REVIEW) + "\nShe folded the note.",
+    '["旧站", "新站",] 两个名称已经褪了色。',
+    '"[Go!]" Then there was silence.',
     '``` json\n{"story":"旧纸"}\n```\n她把纸条收进了衣袋。',
     '```\tjson\n{"issues":[]}\n```\nShe turned the page.',
     '``` python\nprint("hello")\n```',
@@ -638,6 +651,24 @@ def test_document_wrappers_preserve_dialogue_and_code_in_prose(text: str) -> Non
 
     assert narrative_body(text) == text
     assert "".join(opening_stream(iter((text[:1], text[1:])))) == text
+
+
+@pytest.mark.parametrize("reply", ["？”", '{"story_continuation":"？”"}', '{"story":"？”"}'])
+def test_truncated_question_can_end_with_only_punctuation(
+    reply: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.ai.narrative_body import narrative_body
+
+    monkeypatch.setenv("ENABLE_TRUNCATION_RECOVERY", "true")
+    prefix = "他问：“你是谁"
+    chunks: list[str] = []
+    with loopback((prefix, "length"), reply) as (gen, calls):
+        result = CharacterCreator(gen, language="zh").generate_opening_story(
+            {}, "于谦", "城楼", stream_callback=chunks.append,
+        )
+        assert result == "".join(chunks) == prefix + "？”"
+        assert len(calls) == 2
+    assert not narrative_body(reply)
 
 
 def test_document_wrappers_recover_only_the_single_body() -> None:
