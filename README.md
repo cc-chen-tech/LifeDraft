@@ -109,6 +109,12 @@ Model Smoke 会以 `daily_opening_used_safe_fallback` 拒绝自动发布。
 - `STORY_TTS_AUTO_READ_DEFAULT_ENABLED`（默认 `true`，用户可在播放器中关闭）
 - `ENABLE_*` 叙事与实验开关（feature flags：constraint_harness, narrative_style_engine, creative_enhancement, epic_narrative, model_fallback, truncation_recovery, reactive_compression, parallel_postprocessing, generation_state_tracking）
 
+### 故事插画
+
+同一存档里，沈安和周芸再次来到望海码头时，插画会优先参考两人的肖像、码头图和此前在这里发生的场景。人物以选中的剧情片段为准。另一段里出现的角色不会仅因当天见过就被带进这个镜头。
+
+- 新环境默认使用 [MiniMax H3 Image](https://platform.minimax.cn/docs/guides/image-generation)。已有环境若显式固定了旧模型，升级时把 `IMAGE_MODEL`、`TEXT_TO_IMAGE_MODELS` 和 `IMAGE_EDIT_MODELS` 一起设为 `MiniMax-H3-Image`。参考图自动取自现有图库和历史插画。
+
 ### 会员故事短片（内测）
 
 功能默认关闭。内测时，在后端 `.env` 中设置 `ENABLE_STORY_VIDEO=true`、

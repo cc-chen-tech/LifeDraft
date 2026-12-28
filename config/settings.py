@@ -42,8 +42,8 @@ class Settings:
     # ========== Image Generation Configuration ==========
     # 图像生成API（MiniMax image_generation）
     IMAGE_API_KEY: Optional[str] = os.getenv("IMAGE_API_KEY")
-    IMAGE_API_BASE_URL: Optional[str] = os.getenv("IMAGE_API_BASE_URL", "https://api.minimaxi.com/v1")
-    IMAGE_MODEL: str = os.getenv("IMAGE_MODEL", "image-01")
+    IMAGE_API_BASE_URL: Optional[str] = os.getenv("IMAGE_API_BASE_URL", "https://api.minimax.cn/v1")
+    IMAGE_MODEL: str = os.getenv("IMAGE_MODEL", "MiniMax-H3-Image")
 
     # 场景分析服务（复用现有DeepSeek配置或独立配置）
     SCENE_ANALYZER_API_KEY: Optional[str] = os.getenv("SCENE_ANALYZER_API_KEY")
@@ -72,8 +72,8 @@ class Settings:
     )
 
     # ★ 模型降级配置（逗号分隔，可在.env中覆盖）
-    TEXT_TO_IMAGE_MODELS: str = os.getenv("TEXT_TO_IMAGE_MODELS", "image-01,image-01-live")
-    IMAGE_EDIT_MODELS: str = os.getenv("IMAGE_EDIT_MODELS", "image-01,image-01-live")
+    TEXT_TO_IMAGE_MODELS: str = os.getenv("TEXT_TO_IMAGE_MODELS", IMAGE_MODEL)
+    IMAGE_EDIT_MODELS: str = os.getenv("IMAGE_EDIT_MODELS", IMAGE_MODEL)
 
     # Game Configuration
     DEFAULT_LANGUAGE: str = os.getenv("DEFAULT_LANGUAGE", "zh")  # en or zh

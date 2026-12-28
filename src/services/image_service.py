@@ -20,6 +20,7 @@ from src.database.models import SceneImage
 from src.services.image import ImageContentError as ImageContentError
 from src.services.image import ImageProviderServiceError as ImageProviderServiceError
 from src.services.image import ImageServiceError as ImageServiceError
+from src.services.image import scene_references
 from src.services.image.character_service import CharacterImageService
 from src.services.image.ownership import ImageWriteOrigin, StoredImage
 from src.services.image.scene_service import SceneImageService
@@ -189,7 +190,13 @@ class ImageService:
     # ==================== 场景插画方法 ====================
 
     def prepare_daily_scene(self, scene: DailyScene) -> Optional[PreparedScene]:
-        """Stage only the exact portrait used by this speculative request."""
+        """Stage the render only for its exact portrait, cast and location references."""
+        snapshot: Optional[scene_references.ReferenceSnapshot] = None
+
+        def remember(used: scene_references.ReferenceSnapshot) -> None:
+            nonlocal snapshot
+            snapshot = used
+
         portrait = selected_portrait(self.db, scene.game_id)
         portrait_id = int(portrait.image_id) if portrait is not None else None
         reference, loaded_id = self._get_player_image_base64(scene.game_id, portrait_id)
@@ -201,11 +208,11 @@ class ImageService:
                 character_settings=scene.character_settings, player_name=scene.player_name,
                 player_image_id=portrait_id, week=scene.day_index // 7,
                 get_player_image_func=lambda *_: (reference, loaded_id),
-                speculative=True, story_date=scene.story_date,
+                speculative=True, remember=remember, story_date=scene.story_date, round_number=scene.day_index,
             )
         except (ContentInspectionError, ImageContentError):
-            return PreparedScene(portrait_id, None)
-        return PreparedScene(portrait_id, rendered)
+            return PreparedScene(portrait_id, None, references=snapshot)
+        return PreparedScene(portrait_id, rendered, references=snapshot)
 
     def generate_round_scene_image(
         self,
@@ -377,30 +384,41 @@ class ImageService:
                 era = scene_era_label(db_character_settings or character_settings)
                 if era:
                     combined_prompt += f"\n时代背景：{era[:80]}"
-            if not reference_url and player_image_id:
-                reference_url, img_id = self._get_player_image_base64(game_id, player_image_id)
-                if reference_url and img_id:
-                    referenced_image_ids.append(img_id)
-
-            if reference_url:
-                results = self.image_client.edit_image(
-                    reference_image=reference_url,
-                    prompt=combined_prompt,
-                    size="1664*928",
-                    num_images=1,
-                    extra_params={"prompt_optimizer": False},
+            if scene_references.uses_h3(self.image_client):
+                refs = scene_references.collect(
+                    self.db, self.storage_service, game_id, scene_desc, effective_player_name,
+                    base=reference_url, slot=(week, round_number),
+                    portrait=self._get_player_image_base64(game_id, player_image_id),
                 )
-
-                if results:
-                    image_data, _ = results[0]
-                else:
-                    raise ImageGenerationError("Failed to generate scene image with reference")
+                image_data, combined_prompt = scene_references.draw(
+                    self.image_client, refs, combined_prompt, {"prompt_optimizer": False},
+                )
+                referenced_image_ids = refs.ids
             else:
-                image_data, _ = self.image_client.generate_image(
-                    prompt=combined_prompt,
-                    size="1664*928",
-                    extra_params={"prompt_optimizer": False},
-                )
+                if not reference_url and player_image_id:
+                    reference_url, img_id = self._get_player_image_base64(game_id, player_image_id)
+                    if reference_url and img_id:
+                        referenced_image_ids.append(img_id)
+
+                if reference_url:
+                    results = self.image_client.edit_image(
+                        reference_image=reference_url,
+                        prompt=combined_prompt,
+                        size="1664*928",
+                        num_images=1,
+                        extra_params={"prompt_optimizer": False},
+                    )
+
+                    if results:
+                        image_data, _ = results[0]
+                    else:
+                        raise ImageGenerationError("Failed to generate scene image with reference")
+                else:
+                    image_data, _ = self.image_client.generate_image(
+                        prompt=combined_prompt,
+                        size="1664*928",
+                        extra_params={"prompt_optimizer": False},
+                    )
 
             storage_path, storage_type = self.storage_service.save_image(
                 image_data=image_data,

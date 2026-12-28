@@ -285,10 +285,10 @@ jobs:
           export ENABLE_DAILY_WORLD_PROJECTION_V1=true
           export MINIMAX_TIMEOUT_SECONDS=180
           export IMAGE_API_KEY="${MINIMAX_API_KEY}"
-          export IMAGE_API_BASE_URL=https://api.minimaxi.com/v1
-          export IMAGE_MODEL=image-01
-          export TEXT_TO_IMAGE_MODELS=image-01
-          export IMAGE_EDIT_MODELS=image-01,image-01-live
+          export IMAGE_API_BASE_URL=https://api.minimax.cn/v1
+          export IMAGE_MODEL=MiniMax-H3-Image
+          export TEXT_TO_IMAGE_MODELS=MiniMax-H3-Image
+          export IMAGE_EDIT_MODELS=MiniMax-H3-Image
           python3 - <<'PY'
           import os
           from pathlib import Path
