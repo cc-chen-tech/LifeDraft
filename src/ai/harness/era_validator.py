@@ -224,11 +224,17 @@ _NON_ERA_USES = {
 }
 
 
-def _has_era_term(text: str, term: str) -> bool:
-    if term not in text:
-        return False
+def _era_term_offset(text: str, term: str) -> int:
+    """Mask an ordinary use without shifting the next match in the original text."""
     ordinary = _NON_ERA_USES.get(term)
-    return ordinary is None or term in ordinary.sub(" ", text)
+    offset = text.find(term)
+    if ordinary is None or offset < 0:
+        return offset
+    return ordinary.sub(lambda match: " " * len(match.group()), text).find(term)
+
+
+def _has_era_term(text: str, term: str) -> bool:
+    return _era_term_offset(text, term) >= 0
 
 
 _EXTERNAL_CYBERPUNK_IP_TERMS = [
@@ -372,3 +378,14 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
         )
 
     return True, "", {"era": era, "checked_keywords": len(_ANCIENT_FORBIDDEN_MODERN)}
+
+
+def locate_era_rejection(text: str, description: str) -> Tuple[str, int]:
+    """Recover the first reported term only if the rule reproduces the exact finding."""
+    for era_type, key in (("ancient", "found_modern"), ("modern", "found_historical")):
+        passed, message, details = validate_era_consistency(text, {"era_type": era_type})
+        terms = details.get(key)
+        if not passed and message == description and terms:
+            term = terms[0]
+            return term, _era_term_offset(text, term)
+    return "", -1

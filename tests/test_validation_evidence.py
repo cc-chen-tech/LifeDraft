@@ -79,6 +79,7 @@ def test_operator_reader_filters_two_users_and_rotated_duplicates(monkeypatch, t
     from concurrent.futures import ThreadPoolExecutor
     from scripts.read_validation_evidence import read_evidence
     monkeypatch.setenv("JWT_SECRET", "test-evidence-key-a")
+
     def record(user):
         with diagnostic_context(user_id=user, operation_id=f"story:{user}"):
             return emit_validation_evidence("quick", [{"description": f"user {user} rejected"}])
@@ -93,6 +94,7 @@ def test_operator_reader_filters_two_users_and_rotated_duplicates(monkeypatch, t
 
 def test_encryption_failure_has_a_terminal_diagnostic(monkeypatch, caplog):
     import src.observability.validation_evidence as module
+
     def fail():
         raise OSError("private backend failure")
     monkeypatch.setattr(module, "_cipher", fail)
@@ -101,3 +103,77 @@ def test_encryption_failure_has_a_terminal_diagnostic(monkeypatch, caplog):
     assert payload["error_code"] == "validation_evidence_unavailable"
     assert payload["exception_type"] == "OSError"
     assert "private" not in caplog.text
+
+
+def _era_record(text, *, feature="release_model_smoke", operation="round_generation",
+                phase="finding", message=None, evidence="", era="古代唐朝"):
+    from src.ai.quick_validator import quick_validate_story
+
+    quick = quick_validate_story(text, {"era": {"era_description": era}})
+    finding, = (f for f in quick.findings if f.code == "ERA_MISMATCH")
+    assert not finding.evidence
+    item = {"code": finding.code, "description": message or finding.message,
+            "evidence": evidence, "severity": finding.severity.value}
+    with diagnostic_context(user_id=7, operation_id="story:31", feature=feature, operation=operation):
+        payload = emit_validation_evidence(phase, [item], story_text=text)
+    assert "拿铁" not in json.dumps(payload, ensure_ascii=False)
+    return decrypt_validation_evidence(payload, user_id=7, operation_id="story:31")["issues"][0]
+
+
+@pytest.mark.parametrize("era,normal,hit,word", [
+    ("古代唐朝", "他拿铁锤。", "他喝了一杯拿铁。", "拿铁"),
+    ("古代唐朝", "他拿铁锹。", "他拿铁壶去灶边。", "拿铁"),
+    ("古代唐朝", "他身手机敏。", "他从怀里掏出手机。", "手机"),
+    ("2026年上海", "她浇了铜钱草。", "她花了三枚铜钱。", "铜钱"),
+    ("2026年上海", "校长安排妥当。", "他到了长安。", "长安"),
+])
+def test_synthetic_era_evidence_tracks_the_unmasked_match(monkeypatch, era, normal, hit, word):
+    monkeypatch.setenv("DIAGNOSTIC_EVIDENCE_KEY", "era-qa-secret")
+    text = normal * 4 + "沿街缓行。" * 57 + hit + "屋檐低垂。" * 57
+    issue = _era_record(text, era=era)
+    assert issue["evidence"] == word
+    assert hit in issue["evidence_context"]
+    assert normal not in issue["evidence_context"]
+    assert len(issue["evidence_context"]) <= 120 + len(word)
+
+
+@pytest.mark.parametrize("options", [
+    {"feature": "daily_story"}, {"operation": "edit_story"}, {"phase": "consistency"},
+    {"message": "检测到现代元素: 手机"}, {"message": "拿铁"},
+])
+def test_no_inferred_context_outside_exact_synthetic_match(monkeypatch, options):
+    monkeypatch.setenv("DIAGNOSTIC_EVIDENCE_KEY", "era-qa-secret")
+    issue = _era_record("他端起一杯拿铁。", **options)
+    assert issue["evidence"] == issue["evidence_context"] == ""
+
+
+def test_existing_evidence_takes_precedence_over_the_detector(monkeypatch):
+    monkeypatch.setenv("DIAGNOSTIC_EVIDENCE_KEY", "era-qa-secret")
+    issue = _era_record("他端起一杯拿铁。", evidence="端起")
+    assert issue["evidence"] == "端起"
+
+
+def test_inferred_context_does_not_reveal_a_credential_crossing_the_window(monkeypatch):
+    monkeypatch.setenv("DIAGNOSTIC_EVIDENCE_KEY", "era-qa-secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "credential-start-private-tail")
+    text = "河面平静。" * 48 + "credential-start-private-tail" + "水" * 46 + "拿铁" + "路" * 200
+    issue = _era_record(text)
+    assert "private-tail" not in issue["evidence_context"]
+
+
+def test_inferred_excerpt_cannot_be_enabled_by_call_arguments(monkeypatch):
+    monkeypatch.setenv("DIAGNOSTIC_EVIDENCE_KEY", "era-qa-secret")
+    payload = emit_validation_evidence(
+        "finding", [{"code": "ERA_MISMATCH", "description": "检测到现代元素: 拿铁"}],
+        story_text="他端起一杯拿铁。", feature="release_model_smoke", operation="round_generation",
+        user_id=7, operation_id="story:31",
+    )
+    entry = decrypt_validation_evidence(payload, user_id=7, operation_id="story:31")["issues"][0]
+    assert entry["evidence"] == entry["evidence_context"] == ""
+
+
+def test_sealed_context_belongs_to_the_first_reported_rule(monkeypatch):
+    monkeypatch.setenv("DIAGNOSTIC_EVIDENCE_KEY", "era-qa-secret")
+    entry = _era_record("她点了拿铁。" + "海风吹过。" * 39 + "她拿起手机。")
+    assert entry["evidence"] == "手机"
+    assert "她拿起手机" in entry["evidence_context"] and "拿铁" not in entry["evidence_context"]
