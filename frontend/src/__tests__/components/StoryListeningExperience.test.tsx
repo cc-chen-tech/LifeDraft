@@ -326,6 +326,26 @@ describe("StoryListeningExperience", () => {
     expect(audio.hasAttribute("src")).toBe(false);
   });
 
+  it("shows only the latest autoplay save failure after quick switches", async () => {
+    const first = deferred<Awaited<ReturnType<typeof api.voice_reading.updateSettings>>>();
+    voiceApi.updateSettings.mockReturnValueOnce(first.promise);
+    renderExperience(jest.fn(), { audioSession: createStoryAudioSession() });
+    await waitFor(() => expect(play).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    const toggle = screen.getByRole("checkbox", { name: "下一章自动播放" });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await act(async () => first.reject(new Error("first save failed")));
+    expect(voiceApi.updateSettings.mock.calls.map(([setting]) => setting.auto_read_enabled)).toEqual([false, true, false]);
+    expect(toggle).not.toBeChecked();
+    expect(screen.queryByText(/自动播放设置未能保存/)).toBeNull();
+
+    voiceApi.updateSettings.mockRejectedValueOnce(new Error("latest save failed"));
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/自动播放设置未能保存/)).toBeVisible();
+  });
+
   it("does not autoplay a new history chapter from a stale settings read after switching off", async () => {
     const audioSession = createStoryAudioSession();
     const write = deferred<Awaited<ReturnType<typeof api.voice_reading.updateSettings>>>();
@@ -2249,6 +2269,20 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(
       expect.objectContaining({ paragraph_index: 0, position_ms: 0 }),
     ));
+  });
+
+  it("repairs a zero timeupdate even when WebKit first reports the requested seeked time", async () => {
+    const audio = await restoreWhileAutoplayIsBlocked();
+    audio.currentTime = 0;
+    fireEvent.seeking(audio);
+    audio.currentTime = 4.5;
+    fireEvent.timeUpdate(audio);
+    fireEvent.seeked(audio);
+    audio.currentTime = 0;
+    fireEvent.timeUpdate(audio);
+    expect(audio.currentTime).toBe(4.5);
+    expect(screen.getByLabelText("朗读进度")).toHaveValue("4500");
+    expect(play).toHaveBeenCalledTimes(1);
   });
 
   it("lets the media clock move after a confirmed seek", async () => {

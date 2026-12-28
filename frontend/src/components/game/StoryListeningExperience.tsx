@@ -184,6 +184,7 @@ function StoryListeningSession({
     audio: HTMLAudioElement;
     positionMs: number;
     retried: boolean;
+    sawReset?: boolean;
   } | null>(null);
   const pendingSavedProgressRef = useRef<{
     paragraphIndex: number;
@@ -1005,14 +1006,21 @@ function StoryListeningSession({
 
   // WebKit can expose the requested time during a seek, then settle at zero
   // when the first bytes finish loading. Correct that once without calling play().
-  const confirmMetadataSeek = (audio: HTMLAudioElement, source: string, event: "seeked" | "canplay" | "manual") => {
+  const confirmMetadataSeek = (
+    audio: HTMLAudioElement, source: string,
+    event: "seeking" | "seeked" | "canplay" | "timeupdate" | "manual",
+  ) => {
     const seek = metadataSeekRef.current;
-    if (!seek || seek.audio !== audio || !isCurrentAudio(audio, source) || audio.seeking || audio.error) return;
+    if (!seek || seek.audio !== audio || !isCurrentAudio(audio, source) || audio.error) return;
+    // If a reset overlaps the first seek, WebKit can report the old target
+    // in seeked and then settle at zero with only a final timeupdate.
+    if (audio.currentTime === 0 && (event === "seeking" || audio.seeking)) seek.sawReset = true;
+    if (event === "seeking" || audio.seeking) return;
     if (audio.currentTime > 0) {
-      // canplay may expose the optimistic target before the first seek settles.
-      if (event !== "canplay") metadataSeekRef.current = null;
+      if (event === "seeked" && !seek.sawReset) metadataSeekRef.current = null;
     } else if ((!seek.retried || event === "manual") && audio.readyState >= HTMLMediaElement.HAVE_METADATA) {
       seek.retried = true;
+      seek.sawReset = false;
       audio.currentTime = seek.positionMs / 1000;
     }
   };
@@ -1265,11 +1273,17 @@ function StoryListeningSession({
     // load() emits a zero-time update before metadata restores the old cue.
     // Never persist this transient rewind or move the active paragraph.
     if (audio.currentTime === 0 && (
-      metadataSeekRef.current?.audio === audio ||
       pendingSavedProgressRef.current !== null || (pendingResumePositionRef.current ?? 0) > 0
     )) return;
-    if (!audio.paused && !audio.seeking && audio.currentTime > 0 && metadataSeekRef.current?.audio === audio) {
-      metadataSeekRef.current = null;
+    const seek = metadataSeekRef.current;
+    if (seek?.audio === audio) {
+      if (audio.currentTime === 0) {
+        confirmMetadataSeek(audio, source, "timeupdate");
+        return;
+      }
+      if (!audio.paused && !audio.seeking && audio.currentTime * 1000 > seek.positionMs) {
+        metadataSeekRef.current = null;
+      }
     }
     const chapterMilliseconds = audio.currentTime * 1000;
     const { paragraphIndex, paragraphPositionMs: milliseconds } = locateChapterPosition(chapterMilliseconds);
@@ -1715,6 +1729,7 @@ function StoryListeningSession({
             activeRef={audioRef}
             on={{
               loadedmetadata: audio => handleLoadedMetadata(audio, activeAudioSource),
+              seeking: audio => confirmMetadataSeek(audio, activeAudioSource, "seeking"),
               seeked: audio => confirmMetadataSeek(audio, activeAudioSource, "seeked"),
               canplay: audio => handleCanPlay(audio, activeAudioSource),
               playing: audio => handlePlaying(audio, activeAudioSource),

@@ -24,7 +24,10 @@ export function createStoryAudioSession() {
       autoRead = enabled;
       const version = ++revision;
       // Keep fast toggles in order, including across keyed chapter mounts.
-      const request = writes.then(save).then(() => { savedRevision = version; });
+      const request = writes.then(save).then(
+        () => { savedRevision = version; },
+        (error: unknown) => { if (revision === version) throw error; },
+      );
       writes = request.catch(() => {});
       return request;
     },
@@ -48,7 +51,7 @@ export function createStoryAudioSession() {
 export type StoryAudioSession = ReturnType<typeof createStoryAudioSession>;
 
 const events = [
-  "loadedmetadata", "seeked", "canplay", "playing", "progress",
+  "loadedmetadata", "seeking", "seeked", "canplay", "playing", "progress",
   "waiting", "stalled", "ended", "timeupdate", "error",
 ] as const;
 
