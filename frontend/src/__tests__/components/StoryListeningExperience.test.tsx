@@ -1210,6 +1210,9 @@ describe("StoryListeningExperience", () => {
       Object.defineProperty(audio, "readyState", { value: HTMLMediaElement.HAVE_FUTURE_DATA });
       fireEvent.loadedMetadata(audio);
       markFirstSceneBuffered(audio);
+      // The mocked play() does not change jsdom's paused flag. This case
+      // starts with a running clock, before the headset actually pauses it.
+      Object.defineProperty(audio, "paused", { configurable: true, value: false });
       fireEvent.playing(audio);
       const next = document.querySelectorAll("audio")[1];
       audio.currentTime = 1.25;
@@ -1229,6 +1232,7 @@ describe("StoryListeningExperience", () => {
         }
       }
       act(() => { handlers.get("pause")?.(); });
+      Object.defineProperty(audio, "paused", { value: true });
       if (reconnecting) {
         await act(async () => pending.resolve());
         if (!droppedSeek) fireEvent.loadedMetadata(audio);
@@ -1515,6 +1519,32 @@ describe("StoryListeningExperience", () => {
     await act(async () => { jest.advanceTimersByTime(2000); });
     expect(load).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["interrupted", "advancing", "user paused"])(
+    "checks the live player when the clock moved after the last timeupdate (%s)", async phase => {
+      jest.useFakeTimers();
+      renderExperience();
+      await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+      const audio = document.querySelector("audio")!;
+      Object.defineProperty(audio, "readyState", { value: HTMLMediaElement.HAVE_FUTURE_DATA });
+      Object.defineProperty(audio, "paused", { configurable: true, value: false });
+      fireEvent.loadedMetadata(audio);
+      fireEvent.playing(audio);
+      audio.currentTime = 0.2;
+      fireEvent.timeUpdate(audio);
+      // The final fraction of a second need not generate a new timeupdate.
+      audio.currentTime = 0.24;
+      if (phase === "user paused") fireEvent.click(screen.getByRole("button", { name: "暂停朗读" }));
+      if (phase !== "advancing") {
+        Object.defineProperty(audio, "paused", { value: true });
+        fireEvent.pause(audio);
+      }
+      await act(async () => { jest.advanceTimersByTime(5_000); });
+      expect(play.mock.instances).toEqual(phase === "interrupted" ? [audio, audio] : [audio]);
+      expect(audio.currentTime).toBe(0.24);
+      expect(load).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps the current narration running when next-chapter autoplay is turned off during buffering", async () => {
     renderExperience();

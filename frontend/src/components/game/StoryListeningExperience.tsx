@@ -1231,7 +1231,10 @@ function StoryListeningSession({
       if (
         playbackGeneration !== playbackGenerationRef.current ||
         !isCurrentAudio(audio, source) || !autoPlayRequestedRef.current ||
-        audio.ended || audio.seeking || audio.error || audio.currentTime > initialTime ||
+        audio.ended || audio.seeking || audio.error ||
+        // An interruption can pause the clock just after the last timeupdate.
+        // Explicit pauses already cancel this timer and clear playback intent.
+        (!audio.paused && audio.currentTime > initialTime) ||
         audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA
       ) return;
       bufferedRetryRef.current = "retried";
