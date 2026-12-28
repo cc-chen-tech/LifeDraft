@@ -37,11 +37,14 @@ function flush() {
     console.warn("[StoryListeningExperience] Progress persistence unavailable", error);
     const failure = error as { status?: number; retryAfterMs?: number } | null;
     const newer = pending.get(next.key);
-    if (failure?.status !== 503 || next.retries >= MAX_RETRIES || (!newer && !next.session.active && !next.retain)) return;
+    const transient = failure?.status === 502 || failure?.status === 503 || failure?.status === 504;
+    if (!transient || next.retries >= MAX_RETRIES || (!newer && !next.session.active && !next.retain)) return;
     const retryAfter = Number.isFinite(failure.retryAfterMs) ? Math.max(0, failure.retryAfterMs!) : 0;
     pending.set(next.key, {
       ...(newer ?? next),
-      retries: next.retries + 1,
+      // Preserve backoff, but a failed checkpoint must not consume the
+      // completion's retries if playback ended while the write was in flight.
+      retries: newer?.progress.completed && !next.progress.completed ? 0 : next.retries + 1,
       readyAt: Date.now() + Math.max(1000 * 2 ** next.retries, retryAfter),
     });
   }).finally(() => {
@@ -62,7 +65,7 @@ export function createStoryVoiceProgressSession() {
         progress: { ...progress },
         session,
         retain: retainAfterRelease,
-        retries: previous?.retries ?? 0,
+        retries: progress.completed && !previous?.progress.completed ? 0 : previous?.retries ?? 0,
         readyAt: previous?.readyAt ?? 0,
       });
       flush();
