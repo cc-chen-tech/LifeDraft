@@ -3,7 +3,6 @@
 import asyncio
 import logging
 from contextlib import contextmanager, nullcontext
-from copy import deepcopy
 from typing import Any, Dict, Iterator, List, Optional, Union
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
@@ -14,11 +13,10 @@ from src.api.schemas import (AddEntitiesRequest, CollectionImageStatus, Collecti
                              MessageResponse,
                              RegenerateCharacterImageRequest,
                              RegenerateItemImageRequest)
-from src.api.services.collection_edits import collection_edit
+from src.api.services.collection_edits import collection_edit, entry_still_deleted
 from src.api.services.generation_snapshot import STALE
 from src.api.services.session_service import session_service
 from src.database.models import SessionLocal
-from src.database.singletons import get_game_db
 from src.game.state import PlayerState
 from src.observability.request_context import resolve_operation_id
 from src.services.collection_image_jobs import ImageCommand, Submission, image_status, pending_images, submit_image
@@ -86,80 +84,16 @@ def _locked_collection(game_id: int, user_id: int, request: Request) -> Iterator
         yield state
 
 
-def _save_player_state(game_id: int, player_state: PlayerState) -> bool:
-    """将玩家状态持久化到数据库。"""
-    try:
-        db = get_game_db()
-        saved = bool(db.save_game_progress(game_id, player_state))
-        if not saved:
-            logger.warning("保存游戏状态失败: game_id=%s", game_id)
-        return saved
-    except Exception as e:
-        logger.warning(f"保存游戏状态失败 (非阻塞): {e}")
-        return False
-
-
-def _collection_state_snapshot(
-    player_state: PlayerState, *field_names: str
-) -> Dict[str, Dict[str, Any]]:
-    return {
-        field_name: deepcopy(getattr(player_state, field_name))
-        for field_name in field_names
-    }
-
-
-def _persist_collection_mutation(
-    game_id: int,
-    player_state: PlayerState,
-    snapshot: Dict[str, Dict[str, Any]],
-) -> None:
-    """Persist a manual collection mutation or restore the live state for retry."""
-    # Persist the user's choice alongside the collection, including undo on
-    # failed saves. Manually adding a name again makes it eligible as usual.
-    previous_exclusions = player_state.collection_exclusions
-    exclusions = previous_exclusions.copy()
-    for field in ("items", "characters", "landmarks"):
-        if field not in snapshot:
-            continue
-        removed = (set(snapshot[field]) | set(exclusions.get(field, []))) - set(getattr(player_state, field))
-        if removed:
-            exclusions[field] = sorted(removed)
-        else:
-            exclusions.pop(field, None)
-    player_state.collection_exclusions = exclusions
-    if _save_player_state(game_id, player_state):
-        return
-
-    player_state.collection_exclusions = previous_exclusions
-
-    for field_name, previous_value in snapshot.items():
-        live_value = getattr(player_state, field_name)
-        live_value.clear()
-        live_value.update(previous_value)
-    raise HTTPException(
-        status_code=500,
-        detail="收集变更未能保存，已恢复原状态，请重试",
-    )
-
-
 def _cleanup_deleted_entity_images(
-    service: CollectionService,
-    game_id: int,
-    entity_type: str,
-    entity_name: str,
+    db: Any, service: CollectionService, game_id: int, user_id: int,
+    branch: Optional[str], kind: str, name: str,
 ) -> None:
-    """Clean images only after the state save succeeds; cleanup remains best effort."""
+    """Clean images only after the state save succeeds. A replacement owns its images."""
     try:
-        service._delete_entity_image_records(
-            game_id, entity_type, entity_name
-        )
-    except Exception:
-        logger.exception(
-            "删除收集实体图片失败: game_id=%s type=%s name=%s",
-            game_id,
-            entity_type,
-            entity_name,
-        )
+        if entry_still_deleted(db, game_id, user_id, branch, kind + "s", name):
+            service._delete_entity_image_records(game_id, kind, name)
+    except Exception as exc:
+        logger.warning("Collection cleanup failed: %s", type(exc).__name__)
 
 
 def _build_entity_recognition_history(player_state: Any) -> List[Dict[str, Any]]:
@@ -674,49 +608,40 @@ def add_entities(  # type: ignore
 ):
     """批量添加识别出的实体到收集系统"""
     user_id = _require_user(user_id)
-    with _locked_collection(game_id, user_id, story_request) as player_state:
-        db = SessionLocal()
-        try:
-            service = CollectionService(db)
-            snapshot = _collection_state_snapshot(
-                player_state, "items", "landmarks", "characters", "relationships"
-            )
-            # Materialization may reject a later row. Keep earlier additions isolated
-            # until the complete, validated batch is ready to persist.
-            draft = player_state.model_copy(update={key: getattr(player_state, key).copy() for key in snapshot})
-            result = service.add_entities(
+    session, player_state = _get_player_state(game_id, user_id, story_request)
+    db = SessionLocal()
+    try:
+        # Recognition checks names across all three groups, including collisions.
+        names = {row.name.strip() for row in (*request.items, *request.characters, *request.landmarks)}
+        keys = {(group, name) for group in ("items", "characters", "relationships", "landmarks") for name in names}
+        with collection_edit(game_id, session, player_state, keys, generating=False) as draft:
+            result = CollectionService(db).add_entities(
                 draft,
                 [entity.model_dump() for entity in request.items],
                 [entity.model_dump() for entity in request.landmarks],
                 [entity.model_dump() for entity in request.characters],
                 automatic=request.automatic,
             )
-
-            if any(result.values()):
-                for field_name in snapshot:
-                    getattr(player_state, field_name).update(getattr(draft, field_name))
-                _persist_collection_mutation(game_id, player_state, snapshot)
-
-            return {
-                "message": (
-                    f"成功添加 {len(result['added_items'])} 个物品, "
-                    f"{len(result['added_characters'])} 个人物, "
-                    f"{len(result['added_landmarks'])} 个地点"
-                ),
-                "success": True,
-                "added_items": result["added_items"],
-                "added_characters": result["added_characters"],
-                "added_landmarks": result["added_landmarks"],
-            }
-        except HTTPException:
-            raise
-        except (ValueError, TypeError, KeyError) as e:
-            raise HTTPException(status_code=400, detail=f"添加实体失败: {e}")
-        except Exception as e:
-            logger.exception(f"添加实体失败: {e}")
-            raise HTTPException(status_code=500, detail=f"添加实体失败: {e}")
-        finally:
-            db.close()
+        return {
+            "message": (
+                f"成功添加 {len(result['added_items'])} 个物品, "
+                f"{len(result['added_characters'])} 个人物, "
+                f"{len(result['added_landmarks'])} 个地点"
+            ),
+            "success": True,
+            "added_items": result["added_items"],
+            "added_characters": result["added_characters"],
+            "added_landmarks": result["added_landmarks"],
+        }
+    except HTTPException:
+        raise
+    except (ValueError, TypeError, KeyError) as e:
+        raise HTTPException(status_code=400, detail=f"添加实体失败: {e}")
+    except Exception as e:
+        logger.exception(f"添加实体失败: {e}")
+        raise HTTPException(status_code=500, detail=f"添加实体失败: {e}")
+    finally:
+        db.close()
 
 
 # ==================== 物品管理 ====================
@@ -731,19 +656,18 @@ def create_character(  # type: ignore
 ):
     """手动创建人物。"""
     user_id = _require_user(user_id)
-    with _locked_collection(game_id, user_id, story_request) as player_state:
-        db = SessionLocal()
-        try:
-            snapshot = _collection_state_snapshot(
-                player_state, "characters", "relationships"
-            )
-            character = CollectionService(db).create_character(player_state, request.name)
-            _persist_collection_mutation(game_id, player_state, snapshot)
-            return {"success": True, "character": character}
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        finally:
-            db.close()
+    session, player_state = _get_player_state(game_id, user_id, story_request)
+    name = request.name.strip()
+    db = SessionLocal()
+    try:
+        keys = {("characters", name), ("relationships", name)}
+        with collection_edit(game_id, session, player_state, keys, generating=False) as draft:
+            character = CollectionService(db).create_character(draft, name)
+        return {"success": True, "character": character}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        db.close()
 
 
 @router.post("/{game_id}/landmarks/create")
@@ -755,17 +679,18 @@ def create_landmark(  # type: ignore
 ):
     """手动创建地点。"""
     user_id = _require_user(user_id)
-    with _locked_collection(game_id, user_id, story_request) as player_state:
-        db = SessionLocal()
-        try:
-            snapshot = _collection_state_snapshot(player_state, "landmarks")
-            landmark = CollectionService(db).create_landmark(player_state, request.name)
-            _persist_collection_mutation(game_id, player_state, snapshot)
-            return {"success": True, "landmark": landmark}
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        finally:
-            db.close()
+    session, player_state = _get_player_state(game_id, user_id, story_request)
+    name = request.name.strip()
+    db = SessionLocal()
+    try:
+        keys = {("landmarks", name)}
+        with collection_edit(game_id, session, player_state, keys, generating=False) as draft:
+            landmark = CollectionService(db).create_landmark(draft, name)
+        return {"success": True, "landmark": landmark}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        db.close()
 
 
 @router.post("/{game_id}/items/create")
@@ -777,24 +702,23 @@ async def create_item(  # type: ignore
 ):
     """手动创建物品，可选从历史中提取描述"""
     user_id = _require_user(user_id)
+    session, player_state = await asyncio.to_thread(_get_player_state, game_id, user_id, story_request)
+
     name = request.name.strip()
 
     def create() -> Dict[str, Any]:
-        if not request.generate_description:
-            with _locked_collection(game_id, user_id, story_request) as current:
-                snapshot = _collection_state_snapshot(current, "items")
-                item = CollectionService.create_item(current, name)
-                _persist_collection_mutation(game_id, current, snapshot)
-                return item
-        session, player_state = _get_player_state(game_id, user_id, story_request)
-        with collection_edit(game_id, session, player_state, {("items", name)}, creating=True) as draft:
+        with collection_edit(
+            game_id, session, player_state, {("items", name)},
+            creating=True, generating=request.generate_description,
+        ) as draft:
             return CollectionService.create_item(
                 draft, name, ai_client=session.game_loop.ai_generator.ai_client,
-                language=session.language, generate_description=True,
+                language=session.language, generate_description=request.generate_description,
             )
 
     try:
         item_info = await asyncio.to_thread(create)
+
         return {
             "message": f"物品 '{item_info['name']}' 创建成功",
             "success": True,
@@ -812,28 +736,27 @@ async def create_item(  # type: ignore
 def _delete_entity(
     game_id: int, user_id: int, kind: str, name: str, request: Request,
 ) -> MessageResponse:
-    fields = {"character": ("characters", "relationships"), "item": ("items",), "landmark": ("landmarks",)}
-    with _locked_collection(game_id, user_id, request) as state:
-        db = SessionLocal()
-        try:
-            snapshot = _collection_state_snapshot(state, *fields[kind])
-            service = CollectionService(db)
-            remove = {"character": service.delete_character, "item": service.delete_item,
-                      "landmark": service.delete_landmark}[kind]
-            # FastAPI has already decoded the path. A second unquote can target
-            # a different record (e.g. a legacy or recognized literal "%41").
-            if not remove(game_id, name, state, delete_images=False, decode_name=False):
+    session, state = _get_player_state(game_id, user_id, request)
+    keys = {(kind + "s", name)}
+    if kind == "character":
+        keys.add(("relationships", name))
+    db = SessionLocal()
+    try:
+        service = CollectionService(db)
+        remove = {"character": service.delete_character, "item": service.delete_item,
+                  "landmark": service.delete_landmark}[kind]
+        with collection_edit(game_id, session, state, keys, generating=False) as draft:
+            # FastAPI already decoded the path. Keep literal escapes such as "%41".
+            if not remove(game_id, name, draft, delete_images=False, decode_name=False):
                 raise HTTPException(status_code=500, detail="删除失败")
-
-            _persist_collection_mutation(game_id, state, snapshot)
-            _cleanup_deleted_entity_images(service, game_id, kind, name)
-            return MessageResponse(message=f"已删除「{name}」")
-        except EntityNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
-        except PermissionDeniedError as exc:
-            raise HTTPException(status_code=403, detail=str(exc))
-        finally:
-            db.close()
+        _cleanup_deleted_entity_images(db, service, game_id, user_id, draft.save_branch, kind, name)
+        return MessageResponse(message=f"已删除「{name}」")
+    except EntityNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    finally:
+        db.close()
 
 
 @router.delete("/{game_id}/items/{item_name}")
