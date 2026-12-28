@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from src.ai.budgets import NarrativeKind, measure_narrative_length, resolve_scene_budget
 from src.ai.models import GameEvent
+from src.ai.narrative_body import is_plain_narrative
 from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_cache import contains_interface_instruction
 from src.database.query_types import as_sql_condition
@@ -128,6 +129,7 @@ def _read_cached_event(
         or event.revision != 1
         or any(isinstance(day, dict) and day.get("event_id") == event.event_id for day in history or ())
         or not is_complete_daily_event(event)
+        or not is_plain_narrative(event.event_description)
     ):
         return None, "invalid_payload"
     if event.story_date != expected_date:
@@ -633,6 +635,8 @@ def _generate_with_isolated_game_loop(
 def _validate_prefetch_event_date(state: Any, event: GameEvent) -> None:
     """Reject generated events that are not for the projected next day."""
 
+    if not is_plain_narrative(event.event_description):
+        raise RuntimeError("recommended_prefetch_invalid_body")
     expected_story_date = normalize_daily_timeline(state.timeline)["current_date"]
     if event.story_date != expected_story_date:
         raise RuntimeError(

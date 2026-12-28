@@ -17,6 +17,7 @@ from src.ai.budgets import (GenerationCallTracker,
                             NarrativeKind, format_length_requirement,
                             measure_narrative_length, resolve_narrative_budget)
 from src.ai.client import AIClient
+from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.prose_length import (
     StoryTooLongError,
@@ -36,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 def _merge_selection(story: str, bounds: Optional[tuple[str, str]]) -> str:
     if bounds is None:
-        return story
+        return require_narrative(story, "rewritten_story")
     prefix, suffix = bounds
     # Accept the legacy complete-draft response only with exact immutable edges.
     start, end = "<replacement>", "</replacement>"
@@ -47,7 +48,8 @@ def _merge_selection(story: str, bounds: Optional[tuple[str, str]]) -> str:
         replacement = story[len(prefix):len(story) - len(suffix)]
     else:
         raise ValueError("rewrite_outside_selection")
-    if not replacement.strip() or start in replacement or end in replacement:
+    replacement = require_narrative(replacement, "replacement")
+    if start in replacement or end in replacement:
         raise ValueError("invalid_replacement")
     return prefix + replacement + suffix
 
@@ -104,11 +106,11 @@ class StoryRewriter:
         selection: Optional[tuple[str, str]] = None,
         **call_kwargs: Any,
     ) -> str:
+        call_kwargs["stream_callback"] = None
         if generation_tracker is None:
             return _merge_selection(self.client.call(generation_tracker=None, **call_kwargs), selection)
         prompt = call_kwargs.pop("user_prompt")
         timeout = call_kwargs.pop("request_timeout", None)
-        call_kwargs["stream_callback"] = None
         call_kwargs.setdefault("thinking", False)
 
         def generate(request: str) -> str:
@@ -656,7 +658,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                     language=language,
                     original_prompt=story_prompt,
                     sys_prompt=sys_prompt,
-                    stream_callback=stream_callback,
+                    stream_callback=None,
                     status_callback=status_callback,
                     narrative_budget=narrative_budget,
                     generation_tracker=generation_tracker,
@@ -673,13 +675,13 @@ Please generate a brand new story based on the above context, ensuring logical c
             regenerated_story = apply_professional_risk_guardrail(regenerated_story, language=language)
             if narrative_budget is not None:
                 check_prose_limit(regenerated_story, narrative_budget)
-                if stream_callback:
-                    stream_callback(regenerated_story)
+            if stream_callback:
+                stream_callback(regenerated_story)
             return regenerated_story
 
         except Exception as e:
             logger.error("Regeneration failed error_type=%s", type(e).__name__)
-            if narrative_budget is not None:
+            if narrative_budget is not None or isinstance(e, MissingNarrativeBody):
                 raise StoryRewriteFailure(f"Story regeneration failed: {e}") from e
             if language == "zh":
                 return "生成故事失败，请重试。"

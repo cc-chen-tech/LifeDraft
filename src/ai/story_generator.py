@@ -54,6 +54,7 @@ from src.ai.long_story_context import (
 from src.ai.generation_budget import get_daily_generation_budget, get_generation_budget
 from src.ai.daily_scene import aftershock, daily_records, recent_decisions
 from src.ai.models import GameEvent, StoryDeliveryNotice
+from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 from src.ai.prose_length import draft_correction
@@ -330,7 +331,7 @@ class StoryGenerator:
             **call_kwargs,
         )
         story_text = normalize_generated_story(
-            provider_story or "",
+            narrative_body(provider_story),
             language=language,
         )
         if not story_text.strip():
@@ -634,7 +635,6 @@ class StoryGenerator:
                 )
 
                 # A rejected draft must never be appended to the selected story.
-                cb = stream_callback if attempt == 0 and narrative_budget is None else None
                 if generation_tracker is not None:
                     generation_tracker.consume("prose")
                 story_text = self.client.call(
@@ -647,7 +647,7 @@ class StoryGenerator:
                         if narrative_budget is not None
                         else get_generation_budget(self.quality_level.value).max_tokens
                     ),
-                    stream_callback=cb,
+                    stream_callback=None,
                     frequency_penalty=0.3,  # ★ 惩罚重复词汇，减少车轲辘话
                     presence_penalty=0.3,  # ★ 鼓励使用新词汇/新主题
                     request_timeout=self._story_request_timeout_seconds(
@@ -656,7 +656,9 @@ class StoryGenerator:
                     generation_tracker=generation_tracker,
                 )
 
-                story_text = normalize_generated_story(story_text, language=language)
+                story_text = normalize_generated_story(narrative_body(story_text), language=language)
+                if not story_text:
+                    raise _EmptyStoryProviderOutput("Story provider returned empty text")
                 if narrative_budget is not None:
                     correction = length_correction(story_text, narrative_budget)
                     if correction:
@@ -710,7 +712,7 @@ class StoryGenerator:
                     language=language,
                 )
 
-                if narrative_budget is not None and stream_callback:
+                if stream_callback:
                     stream_callback(story_text)
                 # Cache the event
                 if cache:

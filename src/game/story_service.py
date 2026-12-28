@@ -13,6 +13,7 @@ from src.ai.budgets import (
     resolve_scene_budget,
 )
 from src.ai.generator import EventGenerator
+from src.ai.narrative_body import require_narrative
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
 from src.ai.story_exceptions import StoryContinuationFailure
@@ -60,7 +61,9 @@ class StoryService:
                 request_timeout=tracker.cap_timeout(STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS),
                 generation_tracker=tracker,
             )
-            return normalize_generated_story(text, language=self.language)
+            body = require_narrative(text, "story_continuation")
+            normalized = normalize_generated_story(body, language=self.language)
+            return require_narrative(normalized, "story_continuation")
 
         return generate_bounded_prose(
             prompt, tracker, generate, status_callback=status_callback
@@ -626,7 +629,9 @@ class StoryService:
                     ),
                 )
                 if result:
-                    correction = length_correction(str(result.get("story_continuation") or ""), budget)
+                    body = require_narrative(result.get("story_continuation"), "story_continuation")
+                    result["story_continuation"] = body
+                    correction = length_correction(body, budget)
                     if correction:
                         last_error = f"story_too_long. {correction}"
                         continue

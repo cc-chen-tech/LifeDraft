@@ -40,6 +40,7 @@ from src.ai.budgets import (
 )
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
+from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.story_exceptions import StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding
@@ -1180,7 +1181,8 @@ class RoundEventGenerator:
                         if narrative_budget is not None
                         else get_generation_budget(quality_level).max_tokens
                     ),
-                    stream_callback=None if narrative_budget else stream_callback,
+                    # The provider emits a JSON event, never display its raw chunks.
+                    stream_callback=None,
                     thinking=False,
                     request_timeout=(
                         generation_tracker.cap_timeout()
@@ -1193,12 +1195,7 @@ class RoundEventGenerator:
                 data = extract_json(response)
 
                 if data:
-                    raw_event_desc = data.get("event_description", "")
-                    event_desc = (
-                        raw_event_desc.strip()
-                        if isinstance(raw_event_desc, str)
-                        else ""
-                    )
+                    event_desc = narrative_body(data.get("event_description")).strip()
                     if narrative_budget is not None:
                         correction = length_correction(event_desc, narrative_budget)
                         if correction:
@@ -1266,7 +1263,7 @@ class RoundEventGenerator:
                             event_description=event_desc,
                             options=options,
                         )
-                        if narrative_budget is not None and stream_callback:
+                        if stream_callback:
                             stream_callback(event_desc)
                         logger.info("Scheduled event generated length=%d", len(event_desc))
                         return event
