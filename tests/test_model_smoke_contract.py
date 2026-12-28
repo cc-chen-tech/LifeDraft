@@ -28,6 +28,51 @@ def test_tts_smoke_reports_only_word_count_and_allows_estimation(words):
     assert "word_cues" not in report
 
 
+@pytest.mark.parametrize("status", [200, 400])
+@pytest.mark.parametrize("body, expected", [
+    ({"error": {"message": "untrusted (2056)"}}, None),
+    ({"error": {"message": "busy (1002)"}}, "minimax_1002"),
+    ({"error": {"code": "2061", "message": "untrusted (2056)"}}, "minimax_2061"),
+    ({"error": {"code": 2056, "message": "untrusted (2061)"}}, "minimax_2056"),
+    ({"error": {"code": "2056"}}, "minimax_2056"),
+    ({"base_resp": {"status_code": 2056}}, "minimax_2056"),
+    ({"base_resp": {"status_code": 2056.5}}, None),
+    ({"base_resp": {"status_code": 2068}, "error": {"message": "untrusted (2056)"}}, "minimax_2068"),
+])
+def test_capacity_requires_a_structured_image_code(status, body, expected, monkeypatch):
+    from src.ai.image_exceptions import ImageProviderError
+    from src.ai.image_generator import ImageGenerator
+    from tests.test_minimax_image_generation_contract import MiniMaxCaptureServer, _MiniMaxCaptureHandler
+
+    monkeypatch.setenv("MINIMAX_E2E_LOCAL_IMAGE", "0")
+    for key in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(key, "127.0.0.1")
+    with MiniMaxCaptureServer(body) as http:
+        _MiniMaxCaptureHandler.response_status = status
+        image = ImageGenerator(api_key="local-image", model="MiniMax-H3-Image", base_url=http.base_url)
+        try:
+            with pytest.raises(ImageProviderError) as caught:
+                image._call_api("合成场景")
+        finally:
+            image.session.close()
+        assert len(http.requests_seen) == 1
+    if expected:
+        assert caught.value.code == expected
+    else:
+        assert caught.value.code != "minimax_2056"
+    safe = model_smoke._safe_error(caught.value)
+    assert (safe["error_kind"] == "provider_capacity") == (expected == "minimax_2056")
+    assert "untrusted" not in json.dumps(safe)
+
+
+def test_invalid_voice_status_is_not_truncated_to_a_capacity_error():
+    from src.services.minimax_story_tts_provider import MiniMaxBusinessError, _raise_for_base_resp
+
+    with pytest.raises(MiniMaxBusinessError) as caught:
+        _raise_for_base_resp({"base_resp": {"status_code": 2056.9}})
+    assert model_smoke._safe_error(caught.value)["error_kind"] != "provider_capacity"
+
+
 @pytest.mark.parametrize("voice_code", [2056, 2061])
 def test_minimax_capacity_is_terminal_and_scoped_to_one_smoke_job(
     voice_code, tmp_path, story_edit_db, monkeypatch
@@ -52,7 +97,7 @@ def test_minimax_capacity_is_terminal_and_scoped_to_one_smoke_job(
         socket.send(json.dumps({"base_resp": {"status_code": voice_code, "status_msg": secret}}))
 
     checks = []
-    with MiniMaxCaptureServer({"error": {"message": secret + " (2056)"}}) as http, provider_server(reject) as ws:
+    with MiniMaxCaptureServer({"error": {"code": 2056, "message": secret}}) as http, provider_server(reject) as ws:
         image = ImageGenerator(api_key="local-image", model="MiniMax-H3-Image", base_url=http.base_url)
         voice = MiniMaxTTSProvider(config=MiniMaxConfig.from_env(
             env={"MINIMAX_API_KEY": "local-voice", "MINIMAX_TTS_WEBSOCKET_URL": ws,
