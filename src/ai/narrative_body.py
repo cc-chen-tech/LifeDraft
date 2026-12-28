@@ -65,7 +65,8 @@ def _broken_list_end(decoder: json.JSONDecoder, text: str, start: int) -> Option
         except ValueError:
             return len(text) if separated else None
         pos = _nonspace(text, end)
-        if not text.startswith(",", pos):
+        # The grammar can also lose a comma between two quoted fields.
+        if not text.startswith((",", '"', "“"), pos):
             break
         separated = True
         while text.startswith(",", pos):
@@ -110,12 +111,15 @@ def _read_documents(text: str, *, normalized: bool = False) -> Any:
             while text.startswith(delimiter[0], end):
                 end += 1
             end = _nonspace(text, end)
-        if end == len(text):
-            return value if not offset else {}
-        # A quoted document still counts as the first response. An
-        # ordinary line of dialogue must not consume subsequent prose.
+        if end == len(text) and not offset:
+            return value
+        # A final line of ordinary dialogue is prose too. An encoded
+        # document, even as the last string, is still a protocol response.
         if isinstance(value, str) and _envelope(value) is None:
-            return None
+            if end != len(text) or any(c.isalnum() for c in value):
+                return None
+        if end == len(text):
+            return {}
         offset = end
 
 
