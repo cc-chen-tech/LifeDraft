@@ -186,6 +186,9 @@ def test_document_and_relative_dates_are_not_present_day_assertions(text):
     [
         '他说："今天是三月"，随即推开了门。',
         "今天是1420年4月15日上午八点半。",
+        "今天是1420年4月15日 上午八点半。",
+        "今天是1420年4月15日 星期一 上午八点半。",
+        "今天是1420年4月15日08:30:12:12、清点入库。",
         "今天是1420年4月15日上午8点30分。",
         "今天是1420年4月15日上午八时三十分十二秒。",
         "今天是1420年4月15日 08:30:12。",
@@ -329,3 +332,26 @@ def test_ascii_quotes_delimit_written_dates_without_hiding_current_speech():
 def test_an_opening_ascii_quote_does_not_end_a_date_predicate(date):
     assert observed(f'今天是{date}"济民会"开始执行的合约到期之日。') == []
     assert observed(f'他答："今天是{date}"，抬起了头。') != []
+
+
+@pytest.mark.parametrize("hour", ["08:30:12", "08：30：12", "上午八点半"])
+@pytest.mark.parametrize("spacing", ["", " ", "　", "\t"])
+def test_a_clock_is_read_in_full_before_looking_for_a_clause_boundary(hour, spacing):
+    stamp = f"1420年4月15日{spacing}星期一{spacing}{hour}"
+    for number in (1, 12, 123):
+        assert observed(f"今天是{stamp}：{number}、清点入库。") == ["1420年4月"]
+    assert observed(f"今天是{stamp}。") == ["1420年4月"]
+    assert observed(f"今天是{stamp}的订单交割日。") == []
+    assert observed(f"今天是三月十五日，还是{stamp}？") == []
+
+
+@pytest.mark.parametrize("caption", ["原文是", "内容是", "全文为", "原文", "内容如下", "文字如下"])
+def test_a_caption_has_no_independent_speaker_or_clock(caption):
+    ledger = ContinuityLedger({"immutable_identities": {"于谦": {"relationships": ["主角"]}}})
+    claim = "今天是三月。于谦现在三十岁。"
+    for source in ("旧信上写着一行字", "日记里记着父亲当年的回答"):
+        assert ledger.validate_story(
+            f"{source}，{caption}：“{claim}”",
+            date_info={"year": 1421, "month": 4, "age": 23}, week=0, round_number=0,
+        ).passed
+        assert observed(f"{source}，他却说，{caption}：“今天是三月。”") == ["三月"]

@@ -61,7 +61,9 @@ _QUOTE_ENDINGS = "".join(pair[1] for pair in _QUOTE_PAIRS)
 _QUOTE_STARTS = "".join(pair[0] for pair in _QUOTE_PAIRS)
 # A caption introducing the text has no speaker of its own. Step back
 # exactly one clause, never across a new speaker, sentence or semicolon.
-_DOCUMENT_CAPTION = re.compile(r"[,，]\s*(?:(?:内容|文字|[原正全]文)(?:是|为)?)?如下$")
+_DOCUMENT_CAPTION = re.compile(
+    r"[,，]\s*(?:如下|(?:内容|文字|[原正全]文)(?:\s*[是为])?(?:\s*如下)?)$"
+)
 _DOCUMENT_SOURCE = re.compile(r"卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记")
 _WRITTEN_QUOTE = re.compile(r"[写记标刻字]|笔迹|落款")
 _SPOKEN_QUOTE = re.compile(r"(?:[说问答喊](?:道|着|了(?:[^说问答喊]*[句声话])?)|地[说问答喊])$")
@@ -131,11 +133,11 @@ def _narrative_is_current(text: str, end: int) -> bool:
 
 _OTHER_YEAR_PREFIX = re.compile(r"(?:明年|来年|次年|翌年|去年|前年|上年|往年)(?:的)?\s*$")
 _MONTH = r"(?:(\d{4})年)?(\d{1,2}|[一二两三四五六七八九十]{1,3})月(?:[上中下]旬|[初中底末])?"
-_DAY = r"(?:(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})(?:日|号)?)?"
+_DAY = r"(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})(?:日|号)?"
 # Consume the full interval as a single span, even across line breaks. Never
 # suppress a second date assertion elsewhere in the sentence.
 _SCENE_DATE = re.compile(
-    rf"(?P<point>{_MONTH})(?P<interval>{_DAY}\s*(?P<link>到|至|——?|[-–~～])\s*{_MONTH})?"
+    rf"(?P<point>{_MONTH})(?P<interval>(?:{_DAY})?\s*(?P<link>到|至|——?|[-–~～])\s*{_MONTH})?"
 )
 # Use the same grammar for the date being asserted and either alternative
 # in a question, including ordinals, weekdays and clock times.
@@ -145,18 +147,19 @@ _CLOCK = (
     rf"(?:半|[一三]刻|{_CLOCK_NUMBER}分(?:{_CLOCK_NUMBER}秒)?)?"
     r"|\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)"
 )
-_DATE_DETAILS = (
-    _DAY
-    + r"(?:(?:的)?(?:最后|第)[\d一二三四五六七八九十廿]{1,3}天)?"
-    + r"(?:[^\S\n]*(?:星期|周)[一二三四五六日天])?"
-    + r"(?:(?:的一个)?(?:凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|夜里|晚上|深夜))?"
-    + rf"(?:[^\S\n]*{_CLOCK})?"
+_HORIZONTAL_SPACE = r"[^\S\r\n]*"
+_DATE_FIELDS = (
+    _DAY,
+    r"(?:的)?(?:最后|第)[\d一二三四五六七八九十廿]{1,3}天",
+    r"(?:星期|周)[一二三四五六日天]",
+    r"(?:的一个)?(?:凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|夜里|晚上|深夜)",
+    _CLOCK,
 )
-# Do not backtrack from HH:MM:SS to a shorter date at the middle
-# colon. A minute or second field requires exactly two digits.
-_DATE_END = re.compile(
-    _DATE_DETAILS + rf"了?[^\S\n]*(?=$|[，,。.!！；;\n{_QUOTE_ENDINGS}（(…]|(?<!\d)[:：]|[:：](?!\d{{2}}(?!\d))|——)"
-)
+# A time immediately after the month starts with an hour, not a bare day.
+_CALENDAR_FIELDS = "".join(rf"(?:{_HORIZONTAL_SPACE}{field})?" for field in _DATE_FIELDS)
+_DATE_DETAILS = rf"(?:{_HORIZONTAL_SPACE}{_CLOCK}|{_CALENDAR_FIELDS})"
+_DATE_TAIL = re.compile(_DATE_DETAILS + rf"了?{_HORIZONTAL_SPACE}")
+_DATE_BOUNDARY = re.compile(rf"$|[，,。.!！；;：:\r\n{_QUOTE_ENDINGS}（(…]|——")
 _TODAY_WORDING = r"(?:今天|今日|现在|此刻|如今|眼下)(?:已经是?|已是|正是|是|到了|仍是)?"
 _TODAY = re.compile(_TODAY_WORDING + r"\s*(?:[，,]\s*)?$")
 # A question mark can follow an entire quotation or a choice between two
@@ -190,8 +193,12 @@ def _is_current_date_claim(text: str, match: re.Match[str]) -> bool:
         return False
     # Require a complete predicate or a dateline. A date modifying a noun
     # ("今天是三月那笔债的还款日") is not an assertion about today's month.
-    tail = _DATE_END.match(text, end)
-    if not tail or _DATE_QUESTION.match(text, tail.end()):
+    # Finish parsing the clock before testing punctuation. Otherwise a
+    # rejected modifier can backtrack to a colon inside the clock.
+    tail = _DATE_TAIL.match(text, end)
+    if not tail or not _DATE_BOUNDARY.match(text, tail.end()):
+        return False
+    if _DATE_QUESTION.match(text, tail.end()):
         return False
     # A symmetric double quote can also open a title modifying the date.
     if text.startswith('"', tail.end()) and not any(
