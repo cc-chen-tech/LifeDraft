@@ -102,11 +102,16 @@ export function StoryReadingPane({
     observer.observe(row);
     if (cover) observer.observe(cover);
     if (transport) observer.observe(transport);
+    // Returning mid-gesture can leave a native Home or momentum scroll in
+    // flight. Recheck once it settles, even if the audio is still paused.
+    const settle = () => followLine();
+    container.addEventListener("scrollend", settle);
     // The pane can stay at its CSS minimum as the available screen shrinks.
     window.addEventListener("resize", revealPane);
     viewport?.addEventListener("resize", revealPane);
     return () => {
       observer.disconnect();
+      container.removeEventListener("scrollend", settle);
       window.removeEventListener("resize", revealPane);
       viewport?.removeEventListener("resize", revealPane);
     };

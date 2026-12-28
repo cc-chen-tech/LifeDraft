@@ -499,6 +499,17 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(resume).toBeVisible();
     await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
     await resume.click();
+    // Home can still be animating on the compositor when we click. A single
+    // visible frame immediately after returning doesn't prove we stayed there.
+    await story.evaluate(async el => {
+      let last = el.scrollTop;
+      let stableFrames = 0;
+      while (stableFrames < 4) {
+        await new Promise(requestAnimationFrame);
+        stableFrames = el.scrollTop === last ? stableFrames + 1 : 0;
+        last = el.scrollTop;
+      }
+    });
     await expect.poll(() => characterVisible(second, Math.floor(LONG_PARAGRAPH.length * 0.95))).toBe(true);
     await seekTo(page, 4);
     await expect.poll(() => characterVisible(second, 0)).toBe(true);
