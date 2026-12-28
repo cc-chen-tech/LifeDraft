@@ -12,12 +12,13 @@ import subprocess  # nosec B404 - fixed ffmpeg argv, shell execution is disabled
 import tarfile
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from threading import Lock
+from threading import Condition
 from typing import Any, Dict, Mapping, Optional, cast
 from urllib.parse import urlparse
 
@@ -296,35 +297,56 @@ class MiniMaxAsyncTTSClient:
 
 
 class SceneRateGate:
-    """Share one burst allowance across foreground and prefetch workers."""
-
-    # Allow a first paragraph to start promptly, then replenish one slot
-    # every three seconds. A throttle drains the burst for both workers.
-    _interval = 3.0
-    _burst = 6
+    """Pace chapter synthesis across both workers in this backend process."""
 
     def __init__(self) -> None:
-        self._lock = Lock()
+        rpm = int(os.getenv("MINIMAX_TTS_RPM", "20"))
+        if rpm < 1:
+            raise ValueError("MINIMAX_TTS_RPM must be positive")
+        self._starts: deque[float] = deque(maxlen=rpm)
+        self._interval = 60.0 / rpm
         self._next_slot = float("-inf")
+        self._changed = Condition()
+        self._waiting: dict[object, float] = {}
 
     def defer(self, seconds: float) -> None:
-        with self._lock:
+        with self._changed:
             self._next_slot = max(self._next_slot, time.monotonic() + seconds)
 
-    def acquire(self, deadline: float, on_progress: ProgressCallback) -> None:
-        while True:
-            with self._lock:
-                now = time.monotonic()
-                if now >= deadline or self._next_slot >= deadline:
-                    raise TimeoutError("MiniMax scene rate limit wait exceeded budget")
-                wait = self._next_slot - now
-                if wait <= 0:
-                    earliest = now - (self._burst - 1) * self._interval
-                    self._next_slot = max(earliest, self._next_slot) + self._interval
-                    return
-            # Never hold the lock during a lease update, sleep or network call.
-            time.sleep(min(5.0, wait))
-            on_progress()
+    def acquire(
+        self, deadline: float, on_progress: ProgressCallback, *, prefetch: bool = False
+    ) -> None:
+        # Prefer playback during contention. Age prefetch into the normal
+        # queue after two intervals so a long read cannot starve the next day.
+        ticket = object()
+        with self._changed:
+            self._waiting[ticket] = time.monotonic() + (2 * self._interval if prefetch else 0)
+        try:
+            while True:
+                with self._changed:
+                    now = time.monotonic()
+                    available = self._next_slot
+                    if len(self._starts) == self._starts.maxlen:
+                        available = max(available, self._starts[0] + 60.0)
+                    if max(now, available) >= deadline:
+                        raise TimeoutError("MiniMax scene rate limit wait exceeded budget")
+                    wait = available - now
+                    if wait <= 0:
+                        if min(self._waiting, key=self._waiting.__getitem__) is ticket:
+                            self._starts.append(now)
+                            # Allow up to six initial clips without delaying playback.
+                            earliest = now - 5 * self._interval
+                            self._next_slot = max(earliest, self._next_slot) + self._interval
+                            return
+                        self._changed.wait(timeout=min(5.0, deadline - now))
+                # No database or network I/O while holding the condition.
+                if wait > 0:
+                    time.sleep(min(5.0, wait))
+                on_progress()
+        finally:
+            with self._changed:
+                del self._waiting[ticket]
+                self._changed.notify_all()
 
 
 _scene_gate = SceneRateGate()
@@ -617,7 +639,10 @@ class MiniMaxTTSProvider:
                 retry_index = 0
                 while True:
                     if on_progress is not None:
-                        _scene_gate.acquire(deadline, on_progress)
+                        _scene_gate.acquire(
+                            deadline, on_progress,
+                            prefetch=scene_context.get("source_type") == "recommended_prefetch",
+                        )
                     attempt_started_at = time.monotonic()
                     telemetry_context = replace(
                         self._telemetry_context("tts_scene"),

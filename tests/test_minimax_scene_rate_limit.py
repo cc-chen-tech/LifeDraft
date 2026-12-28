@@ -32,6 +32,7 @@ def clock(monkeypatch):
     monkeypatch.setattr(tts, "time", fake)
     monkeypatch.delenv("MINIMAX_E2E_LOCAL_AUDIO", raising=False)
     monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.delenv("MINIMAX_TTS_RPM", raising=False)
     monkeypatch.setattr(tts, "_scene_gate", tts.SceneRateGate())
     return fake
 
@@ -166,3 +167,99 @@ def test_current_chapter_and_prefetch_share_burst_allowance(tmp_path, clock):
     assert len(starts) == 12
     assert starts[1] == starts[0]
     assert starts[-1] - starts[0] >= 18
+
+
+def test_burst_and_refill_never_exceed_20_requests_in_a_rolling_minute(clock):
+    starts = []
+    for _ in range(62):
+        tts._scene_gate.acquire(clock.monotonic() + 100, lambda: None)
+        starts.append(clock.monotonic())
+    assert all(later - earlier >= 60 for earlier, later in zip(starts, starts[20:]))
+    assert starts[5] == starts[0]  # The first paragraph can still start promptly.
+    assert starts[-1] - starts[0] < 190
+
+
+def test_account_rpm_can_be_configured_for_a_different_quota(clock, monkeypatch):
+    monkeypatch.setenv("MINIMAX_TTS_RPM", "10")
+    gate = tts.SceneRateGate()
+    start = clock.monotonic()
+    for _ in range(11):
+        gate.acquire(start + 100, lambda: None)
+    assert 60 <= clock.monotonic() - start < 65
+
+
+def test_cast_scheduling_keeps_source_without_changing_the_audio_cache_key():
+    from src.services.story_cast_render import render_scene
+    from src.services.story_tts_provider import DeterministicTTSProvider
+
+    calls = []
+
+    class Recorder(DeterministicTTSProvider):
+        def synthesize_scene(self, context, voice, speed, on_progress=None):
+            calls.append((context.get("source_type"), context["text_hash"]))
+            return self.synthesize(context, voice, speed, on_progress)
+
+        def assemble_scenes(self, paths, context, voice, speed, on_progress=None):
+            return self.synthesize(context, voice, speed, on_progress)
+
+    line = {"text": "出发。", "voice": "warm_female", "speed": 1.0}
+    for source in ("recommended_prefetch", "current_story"):
+        context = {"text": line["text"], "source_type": source, "text_hash": "same"}
+        render_scene(Recorder(), context, [line], "warm_female", 1.0, lambda: None)
+    assert [source for source, _ in calls] == ["recommended_prefetch", "current_story"]
+    assert calls[0][1] == calls[1][1]
+
+
+def test_foreground_gets_first_slot_after_shared_cooldown(tmp_path, clock, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+    from src.services.story_cast_render import render_scene
+
+    start = clock.monotonic()
+    tts._scene_gate.defer(3)
+    advance = clock.sleep
+    first_waiter = Event()
+    background_started = Event()
+    both_waiting = Barrier(2, action=lambda: advance(3), timeout=3)
+
+    def sleep(seconds):
+        if clock.monotonic() == start:
+            is_foreground = first_waiter.is_set()
+            first_waiter.set()
+            both_waiting.wait()
+            if is_foreground:
+                # Let the speculative worker wake first, although both are queued.
+                background_started.wait(0.1)
+        else:
+            advance(seconds)
+
+    monkeypatch.setattr(clock, "sleep", sleep)
+
+    def read(source):
+        reader = provider(tmp_path, "ws://127.0.0.1")
+        client = reader.websocket_client
+        waits = []
+
+        def stop_at_socket(*args, **kwargs):
+            if source == "recommended_prefetch":
+                background_started.set()
+            raise tts.MiniMaxBusinessError(1004)
+
+        monkeypatch.setattr(client, "synthesize_to_file", stop_at_socket)
+        line = {"text": source, "voice": "warm_female", "speed": 1.0}
+        with pytest.raises(tts.TTSProviderUnavailableError):
+            render_scene(
+                reader,
+                {"text": source, "source_type": source},
+                [line],
+                "warm_female",
+                1.0,
+                lambda: waits.append(clock.monotonic()),
+            )
+        return waits
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        background = pool.submit(read, "recommended_prefetch")
+        assert first_waiter.wait(3)
+        current = pool.submit(read, "current_story")
+        assert len(current.result(timeout=5)) < len(background.result(timeout=5))

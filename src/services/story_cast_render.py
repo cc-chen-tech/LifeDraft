@@ -75,6 +75,8 @@ def render_scene(
             continue
         clip = {
             **part,
+            # Queue priority does not change the rendered audio or cache identity.
+            "source_type": context.get("source_type"),
             "text_hash": fingerprint(["cast-clip-v1", part]),
             "paragraphs": [part["text"]],
         }

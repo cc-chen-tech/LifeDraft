@@ -104,6 +104,7 @@ Model Smoke 会以 `daily_opening_used_safe_fallback` 拒绝自动发布。
 - `DATABASE_URL`（可选，不填则使用本地 SQLite）
 - `DEFAULT_LANGUAGE`（`zh` / `en`）
 - `MINIMAX_API_KEY`（生产音频必填；不要提交真实 key）
+- `MINIMAX_TTS_RPM`（默认 `20`，每个后端进程在滚动 60 秒内可发起的章节语音请求数。正在阅读的章节优先，预生成和重试也计入。多进程或与其他应用共用账号时请分配额度，并为音色试听留出余量。）
 - `MINIMAX_TIMEOUT_SECONDS`（建议 `180`；真实 TTS 生成可能需要较长时间）
 - `STORY_TTS_AUTO_READ_DEFAULT_ENABLED`（默认 `true`，用户可在播放器中关闭）
 - `ENABLE_*` 叙事与实验开关（feature flags：constraint_harness, narrative_style_engine, creative_enhancement, epic_narrative, model_fallback, truncation_recovery, reactive_compression, parallel_postprocessing, generation_state_tracking）
