@@ -38,15 +38,17 @@ import type {
   VoiceReadingProgress,
   VoiceReadingSegment,
   MiniMaxVoiceOption,
+  SpeechControls,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { BinarySettingRow } from "./BinarySettingRow";
 import { OptionCards } from "./OptionCards";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { createStoryAudioSession, requestStoryPlayback, StoryAudioBuffer, type StoryAudioSession } from "./StoryAudioBuffer";
+import { createStoryAudioSession, playStoryAudio, StoryAudioBuffer, type StoryAudioSession } from "./StoryAudioBuffer";
 import { StoryReadingPane } from "./StoryReadingPane";
 import { StoryCastSettings, type Cast, type CastChange } from "./StoryCastSettings";
+import { SpeechControlsEditor } from "./SpeechControlsEditor";
 import { VoicePicker } from "./VoicePicker";
 
 type ListeningStatus =
@@ -243,6 +245,10 @@ function StoryListeningSession({
   const [errorMessage, setErrorMessage] = useState("");
   const [selectedVoice, setSelectedVoice] = useState(DEFAULT_VOICE_ID);
   const [voiceCatalog, setVoiceCatalog] = useState<MiniMaxVoiceOption[]>([]);
+  const [speechControls, setSpeechControls] = useState<SpeechControls>();
+  const [savingSpeech, setSavingSpeech] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  const speechControlsKey = JSON.stringify(speechControls);
   const [previewingVoice, setPreviewingVoice] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [speed, setSpeed] = useState(1);
@@ -296,8 +302,10 @@ function StoryListeningSession({
     previewGeneration.current++;
     previewAudioRef.current?.pause();
     setPreviewingVoice(null);
+    setPreviewError("");
   }, []);
-  const previewVoice = async (voiceId: string, actorId?: string) => {
+  const previewVoice = async (voiceId: string, actorId?: string, controls?: SpeechControls, asPreset = false) => {
+    setPreviewError("");
     if (status === "playing") handlePrimaryAction();
     else {
       autoPlayRequestedRef.current = false;
@@ -305,11 +313,15 @@ function StoryListeningSession({
     }
     const token = ++previewGeneration.current;
     previewAudioRef.current?.pause();
-    setPreviewingVoice(actorId ? actorId + "/" + voiceId : voiceId);
+    setPreviewingVoice(controls ? "speech-preview" : actorId ? actorId + "/" + (asPreset ? "preset/" : "") + voiceId : voiceId);
     try {
       const preview = actorId
-        ? await api.voice_reading.preview(voiceId, { game_id: context.game_id, actor_id: actorId })
-        : await api.voice_reading.preview(voiceId);
+        ? await api.voice_reading.preview(voiceId, {
+            game_id: context.game_id, actor_id: actorId, ...(asPreset ? { as_preset: true } : {}),
+          })
+        : controls
+          ? await api.voice_reading.preview(voiceId, { speech_controls: controls })
+          : await api.voice_reading.preview(voiceId);
       if (token !== previewGeneration.current) return;
       const audio = new Audio(preview.audio_url);
       previewAudioRef.current = audio;
@@ -318,7 +330,7 @@ function StoryListeningSession({
     } catch {
       if (token !== previewGeneration.current) return;
       setPreviewingVoice(null);
-      setErrorMessage("音色试听失败，请稍后再试");
+      setPreviewError("音色试听失败，请稍后再试");
     }
   };
   const readySegments = segments.filter(segment => segment.audio_url);
@@ -473,6 +485,7 @@ function StoryListeningSession({
     setSettingsLoaded(false);
     setReloadRequired(false);
     setSavingCast(false);
+    setSavingSpeech(false);
     setCast(null);
     setCastGame(null);
     const controller = new AbortController();
@@ -494,6 +507,7 @@ function StoryListeningSession({
           : FALLBACK_VOICE_IDS;
         setSelectedVoice(availableVoiceIds.has(canonicalVoice) ? canonicalVoice : DEFAULT_VOICE_ID);
         setVoiceCatalog(catalog);
+        setSpeechControls(settings.speech_controls);
         setSpeed(settings.selected_speed || 1);
         const enabled = restoreAutoRead(settings.auto_read_enabled);
         setAutoRead(enabled);
@@ -665,7 +679,7 @@ function StoryListeningSession({
       voice_id: selectedVoice,
       speed,
     };
-    const identityKey = JSON.stringify([identity, context.attempt_id, context.stage, context.week, context.round_number, context.story_date]);
+    const identityKey = JSON.stringify([identity, speechControlsKey, context.attempt_id, context.stage, context.week, context.round_number, context.story_date]);
     const continuing = previousIdentityRef.current === identityKey;
     previousIdentityRef.current = identityKey;
     setProviderFailed(false);
@@ -799,6 +813,7 @@ function StoryListeningSession({
     paragraphs.length,
     retryNonce,
     selectedVoice,
+    speechControlsKey,
     settingsLoaded,
     hashedStory,
     speed,
@@ -964,7 +979,7 @@ function StoryListeningSession({
       audio.pause();
       return true;
     };
-    void requestStoryPlayback(audio).then(() => {
+    void playStoryAudio(audio).then(() => {
       // Keep canplay from starting a second request until playing takes ownership.
       staleRequest();
     }).catch((error: unknown) => {
@@ -1120,7 +1135,7 @@ function StoryListeningSession({
     // queued paragraph may arrive before the first play request settles.
     const currentPlayer = targetSegment?.audio_url === activeAudioSource ? audioRef.current : null;
     if (!browserFallback && (!autoPlayRequestedRef.current || (!currentPlayer && !playingAudioRef.current))) {
-      audioSession.prepareManualPlay(currentPlayer, sceneQueueMode);
+      audioSession.prepare("manual", currentPlayer, sceneQueueMode);
     }
     const targetPositionMs = !targetSegment?.audio_url ? null
       : sceneQueueMode && targetSegment.audio_url !== providerChapterSource ? 0 : targetSegment.start_ms;
@@ -1399,7 +1414,7 @@ function StoryListeningSession({
       return;
     }
     if (audioSession.singlePlayer || !autoPlayRequestedRef.current) {
-      audioSession.prepareManualPlay(audio, sceneQueueMode);
+      audioSession.prepare("manual", audio, sceneQueueMode);
     }
     autoPlayRequestedRef.current = true;
     if (finalSegmentEndedRef.current) {
@@ -1583,7 +1598,26 @@ function StoryListeningSession({
     }
   };
 
+  const saveSpeech = async (controls: SpeechControls) => {
+    const generation = settingsGeneration.current;
+    stopPreview();
+    setSavingSpeech(true);
+    try {
+      const settings = await api.voice_reading.updateSettings({ speech_controls: controls });
+      if (generation !== settingsGeneration.current) return;
+      if (!settings.speech_controls) throw new Error("Missing speech settings");
+      if (JSON.stringify(settings.speech_controls) !== speechControlsKey) {
+        cancelActivePlayback();
+        requestedParagraphRef.current = activeParagraph;
+        setSpeechControls(settings.speech_controls);
+      }
+    } finally {
+      if (generation === settingsGeneration.current) setSavingSpeech(false);
+    }
+  };
+
   const handleVoiceSelect = (value: string) => {
+    stopPreview();
     cancelActivePlayback();
     requestedParagraphRef.current = null;
     setSelectedVoice(value);
@@ -1861,15 +1895,22 @@ function StoryListeningSession({
                       <Button variant="quiet" size="icon-touch" aria-label="关闭朗读设置"><X /></Button>
                     </SheetClose>
                   </div>
-                  <SheetDescription className="sr-only">调整本故事的旁白、语速和自动播放。</SheetDescription>
+                  <SheetDescription className="sr-only">调整旁白、发音词典、混音、停顿、语速和自动播放。</SheetDescription>
                   {castError && <p role="alert" className="mb-2 text-sm">{castError}</p>}
                   {reloadRequired && <Button type="button" variant="quiet" onClick={reloadSettings}>重新读取朗读设置</Button>}
                   {cast && castGame === context.game_id && (
                     <StoryCastSettings key={cast.revision} cast={cast} voices={voiceCatalog} saving={savingCast}
-                      previewing={previewingVoice} onChange={changeCast} onPreview={previewVoice} />
+                      previewing={previewingVoice} onChange={changeCast}
+                      onPreview={(voice, actor, preset) => void previewVoice(voice, actor, undefined, preset)} />
                   )}
                   <VoicePicker narrator={cast?.enabled} voices={voiceCatalog} selectedVoiceId={selectedVoice} previewingVoice={previewingVoice}
                     onSelectVoice={handleVoiceSelect} onPreviewVoice={(voiceId) => void previewVoice(voiceId)} />
+                  {settingsLoaded && speechControls !== undefined && (
+                    <SpeechControlsEditor value={speechControls} voices={voiceCatalog} narrator={selectedVoice}
+                      saving={savingSpeech} previewing={previewingVoice === "speech-preview"}
+                      onPreview={draft => void previewVoice(selectedVoice, undefined, draft)} onSave={saveSpeech} />
+                  )}
+                  {previewError && <p role="alert" className="text-sm text-[var(--danger-foreground)]">{previewError}</p>}
                   <label className="mt-3 flex min-h-12 items-center justify-between text-sm">
                     语速
                     <select aria-label="语速" value={speed} onChange={handleSpeedChange} className="min-h-11 bg-transparent">

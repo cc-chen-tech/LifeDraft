@@ -563,6 +563,7 @@ class StoryCast(Base):
     __tablename__ = "story_casts"
     game_id: Mapped[int] = mapped_column(Integer, ForeignKey("games.game_id", ondelete="CASCADE"), primary_key=True)
     scope: Mapped[str] = mapped_column(String(32), nullable=False, default=lambda: uuid4().hex)
+    design_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     dialogue: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -583,6 +584,7 @@ class VoiceReadingSetting(Base):
     selected_voice_color = Column(String(80), nullable=True)
     auto_read_enabled = Column(Boolean, default=True, nullable=False)
     selected_speed = Column(Float, default=1.0, nullable=False)
+    speech_controls = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -1108,8 +1110,10 @@ def _ensure_legacy_columns() -> None:
             "day_index": "INTEGER",
             "source_key": "VARCHAR(64)",
         },
+        "story_casts": {"design_limit": "INTEGER DEFAULT 0 NOT NULL"},
         "voice_reading_settings": {
             "selected_speed": "FLOAT DEFAULT 1.0 NOT NULL",
+            "speech_controls": "JSON",
         },
         "voice_reading_jobs": {
             "dedupe_key": "VARCHAR(128)",

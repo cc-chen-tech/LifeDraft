@@ -43,6 +43,7 @@ def test_asset_version_schema_migration_is_additive_and_idempotent(tmp_path, mon
     with migration_engine.begin() as connection:
         connection.execute(text("CREATE TABLE generated_voice_assets (asset_id INTEGER PRIMARY KEY)"))
         connection.execute(text("CREATE TABLE voice_reading_jobs (job_id INTEGER PRIMARY KEY)"))
+        connection.execute(text("CREATE TABLE voice_reading_settings (setting_id INTEGER PRIMARY KEY)"))
         connection.execute(text("CREATE TABLE voice_reading_segments (segment_id INTEGER PRIMARY KEY)"))
 
     monkeypatch.setattr(database_models, "engine", migration_engine)
@@ -50,6 +51,7 @@ def test_asset_version_schema_migration_is_additive_and_idempotent(tmp_path, mon
     database_models._ensure_legacy_columns()
 
     inspector = inspect(migration_engine)
+    assert "speech_controls" in {c["name"] for c in inspector.get_columns("voice_reading_settings")}
     asset_columns = {column["name"] for column in inspector.get_columns("generated_voice_assets")}
     job_columns = {column["name"] for column in inspector.get_columns("voice_reading_jobs")}
     segment_columns = {

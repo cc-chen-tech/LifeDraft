@@ -26,6 +26,7 @@ from src.api.schemas import (
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 from src.database.models import VOICE_ASSET_VERSION, VoiceReadingJob
 from src.services.minimax_config import build_minimax_config
+from src.services.story_voice_design import VoiceDesigner
 from src.ai.narration_plan import (
     NarrationPlanGenerator,
     NarrationPlanValidationError,
@@ -42,7 +43,8 @@ from src.services.minimax_voice_catalog import (
     voice_options,
 )
 from src.services import story_cast
-from src.services.story_cast_render import render_plan, render_scene, supports_cast
+from src.services.narration_controls import SpeechControls, audio_key, effective_controls
+from src.services.story_cast_render import render_plan, render_scene, resolve_cast, supports_cast, synthesize_role
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_tts_provider import (
     DeterministicTTSProvider,
@@ -157,6 +159,7 @@ class StoryVoiceReadingService:
             else None
         )
         return VoiceReadingSettingsResponse(
+            speech_controls=SpeechControls.model_validate(settings.speech_controls if settings and isinstance(settings.speech_controls, dict) else {}),
             member_required=False,
             enabled=True,
             available_voice_colors=[voice["voice_id"] for voice in catalog],
@@ -186,6 +189,7 @@ class StoryVoiceReadingService:
         selected_voice_color: Optional[str],
         auto_read_enabled: Optional[bool],
         selected_speed: Optional[float] = None,
+        speech_controls: Optional[SpeechControls] = None,
     ) -> VoiceReadingSettingsResponse:
         if selected_voice_color is not None and not is_story_voice_supported(selected_voice_color):
             raise HTTPException(
@@ -199,11 +203,17 @@ class StoryVoiceReadingService:
         canonical_voice = (
             canonical_voice_id(selected_voice_color) if selected_voice_color is not None else None
         )
-        self.repository.upsert_settings(user_id, canonical_voice, auto_read_enabled, selected_speed)
+        self.repository.upsert_settings(
+            user_id, canonical_voice, auto_read_enabled, selected_speed,
+            speech_controls.model_dump() if speech_controls is not None else None,
+        )
         return self.get_settings(user_id)
 
     def preview_voice(
-        self, voice_id: str, sample: Optional[str] = None, *, pitch: int = 0
+        self, voice_id: str, sample: Optional[str] = None, *, pitch: int = 0,
+        speech_controls: Optional[SpeechControls] = None,
+        actor_blend: Optional[Dict[str, Any]] = None, rate: float = 1.0,
+        designed: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Generate/cache a short preview without creating a reading job."""
         if not is_story_voice_supported(voice_id):
@@ -226,7 +236,10 @@ class StoryVoiceReadingService:
                     "message": "High-quality narration is temporarily unavailable",
                 },
             )
-        text = sample or preview_text_for_voice(canonical_voice)
+        text = sample or (speech_controls.sample() if speech_controls else preview_text_for_voice(canonical_voice))
+        controls = effective_controls(
+            speech_controls.model_dump() if speech_controls else None, text, canonical_voice, narrator=not sample,
+        )
         context = {
             "source_type": "voice_preview",
             "game_id": 0,
@@ -235,12 +248,25 @@ class StoryVoiceReadingService:
             "pitch": pitch,
             "paragraphs": [text],
         }
-        synthesize_scene = getattr(provider, "synthesize_scene", None)
-        speech = (
-            synthesize_scene(context, canonical_voice, 1.0)
-            if callable(synthesize_scene)
-            else provider.synthesize(context, canonical_voice, 1.0)
-        )
+        if actor_blend:
+            controls.update(actor_blend)
+        if sample and (controls or rate != 1):
+            context["text_hash"] = story_cast.fingerprint([text, pitch, controls, rate])
+        if controls:
+            context["speech_controls"] = controls
+        if (designed or actor_blend) and sample and supports_cast(provider):
+            if designed:
+                context["designed"] = designed
+            if actor_blend:
+                context["character_blend"] = True
+            speech = synthesize_role(provider, context, canonical_voice, rate)
+        else:
+            synthesize_scene = getattr(provider, "synthesize_scene", None)
+            speech = (
+                synthesize_scene(context, canonical_voice, rate)
+                if callable(synthesize_scene)
+                else provider.synthesize(context, canonical_voice, rate)
+            )
         if speech.playback_mode != "audio" or not speech.storage_path or speech.duration_ms is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -334,6 +360,12 @@ class StoryVoiceReadingService:
                 ],
                 "source": "request",
             }
+        setting = self.repository.get_settings(user_id)
+        controls = effective_controls(
+            getattr(setting, "speech_controls", None), context["text"], request.voice_id,
+        )
+        if controls:
+            context["speech_controls"] = controls
         cast_identity = []
         if request.cast_revision is not None:
             story_cast.prepare(
@@ -343,6 +375,8 @@ class StoryVoiceReadingService:
             cast_identity = ["cast-v5", context["cast_scope"], story_cast.fingerprint(
                 [context["cast_plan"], context.get("narration_plan")]
             )]
+            if context.get("design_request"):
+                cast_identity.append(story_cast.fingerprint(context["design_request"]))
         # The public checksum intentionally ignores whitespace. The audio
         # timeline cannot: moving a paragraph changes both cue times and seeking.
         layout = paragraph_hash(paragraphs)
@@ -354,6 +388,8 @@ class StoryVoiceReadingService:
         render_key = layout if cast_identity else _solo_audio_key(
             provider, layout, request.speed, context.get("narration_plan")
         )
+        if controls:
+            identity.append(audio_key("", controls))
         dedupe_key = normalize_text_hash(":".join([*identity, render_key]))
         job = self.repository.find_job_by_dedupe_key(dedupe_key)
         if job is None and render_key == layout:
@@ -560,14 +596,25 @@ class StoryVoiceReadingService:
             self._log_narration_plan_decision(job_id, metrics)
             cast_scenes = None
             cast_provider = None
+            designer = None
             if chapter_context.get("cast_plan"):
                 self.repository.db.rollback()
-                cast_scenes, text_hash = render_plan(chapter_context, voice_id, speed)
-                assembly_hash = text_hash
-                story_cast.publish_samples(self.repository.db, chapter_context)
                 if not supports_cast(self.provider):
                     raise RuntimeError("Provider does not support multiple speakers")
                 cast_provider = self.provider
+                resolve_cast(chapter_context)
+                story_cast.publish_samples(self.repository.db, chapter_context)
+                designs = None
+                if chapter_context.get("design_request"):
+                    from src.services.minimax_story_tts_provider import MiniMaxTTSProvider
+                    if isinstance(self.provider, MiniMaxTTSProvider):
+                        commit(context_json=chapter_context)
+                        designer = VoiceDesigner(
+                            self.repository.db, user_id, chapter_context, self.provider.config, commit,
+                        )
+                        designs = designer.provision()
+                cast_scenes, text_hash = render_plan(chapter_context, voice_id, speed, designs)
+                assembly_hash = text_hash
             else:
                 render_key = _solo_audio_key(self.provider, assembly_hash, speed, plan)
                 if render_key != assembly_hash:
@@ -576,6 +623,9 @@ class StoryVoiceReadingService:
                     # Existing jobs keep their recorded cues. New assemblies must
                     # not reuse a file with a different amount of baked-in silence.
                     assembly_hash = story_cast.fingerprint(["solo-assembly-v1", assembly_hash, plan["segments"]])
+            controls = chapter_context.get("speech_controls")
+            text_hash = audio_key(text_hash, controls)
+            assembly_hash = audio_key(assembly_hash, controls)
             # JSON and heartbeat update share the exact lease comparison. Never
             # flush a job mutation that changes updated_at before this check.
             commit(context_json=chapter_context)
@@ -641,6 +691,10 @@ class StoryVoiceReadingService:
                             scene_context.get("emotion"), scene_context.get("vocal_cue"),
                             int(scene_context.get("pause_after_ms") or 0),
                         ])
+                    if controls:
+                        scene_controls = effective_controls(controls, paragraph, voice_id)
+                        scene_context["speech_controls"] = scene_controls
+                        scene_context["text_hash"] = audio_key(str(scene_context["text_hash"]), scene_controls)
                     asset = segment.asset
                     if (
                         str(segment.status) == "ready"
@@ -668,7 +722,7 @@ class StoryVoiceReadingService:
                         emit_diagnostic("voice_stage", phase="synthesis", outcome="started")
                         if cast_scenes and cast_provider is not None:
                             speech = render_scene(
-                                cast_provider, scene_context, cast_scenes[index], voice_id, speed, progress
+                                cast_provider, scene_context, cast_scenes[index], voice_id, speed, progress, designer
                             )
                         else:
                             speech = synthesize_scene(
@@ -994,7 +1048,7 @@ class StoryVoiceReadingService:
                 prior_key = _solo_audio_key(
                     self.provider, layout, speed, context.get("narration_plan")
                 )
-                if prior_key != layout and prior_key != text_hash:
+                if prior_key != layout and audio_key(prior_key, context.get("speech_controls")) != text_hash:
                     return None, None
         if not self._is_valid_cached_asset(asset):
             self.repository.invalidate_asset(

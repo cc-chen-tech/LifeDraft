@@ -6,16 +6,29 @@ import json
 import re
 import tempfile
 from pathlib import Path
+from typing import Optional
 
+from src.services.narration_controls import PAUSE_TAG
 from src.services.story_tts_provider import WordCues, validated_word_cues
 
 
 def scene_words(subtitles: object, rendered_text: str, text: str, duration_ms: int) -> WordCues:
     """Translate absolute offsets from all task_continued frames to the displayed text."""
-    if not isinstance(subtitles, list) or not rendered_text.endswith(text):
+    if not isinstance(subtitles, list):
         return ()
-    # The submitted text can include a leading vocal cue such as "(sighs) ".
-    prefix = len(rendered_text) - len(text)
+    # Offsets include vocal cues and each character of <#0.42#>. Collapse
+    # only inserted tags. If the printed text itself includes a tag, leave it.
+    markers = [] if rendered_text.endswith(text) else list(PAUSE_TAG.finditer(rendered_text))
+    spoken = PAUSE_TAG.sub("", rendered_text) if markers else rendered_text
+    if not spoken.endswith(text):
+        return ()
+    prefix = len(spoken) - len(text)
+
+    def position(raw: int) -> int:
+        return raw - prefix - sum(max(0, min(raw, m.end()) - m.start()) for m in markers)
+
+    previous: Optional[tuple[int, int]] = None
+    previous_end = -1.0
     words: list[tuple[int, int]] = []
     cursor = offset = 0
     for segment in subtitles:
@@ -32,10 +45,11 @@ def scene_words(subtitles: object, rendered_text: str, text: str, duration_ms: i
                 or not 0 <= start < end <= len(rendered_text)
             ):
                 return ()
-            if end <= prefix:
+            start, end = position(start), position(end)
+            if end <= 0 or start == end:
                 continue
-            start, end = start - prefix, end - prefix
-            if start < cursor:
+            repeated = previous == (start, end)
+            if start < cursor and not repeated:
                 return ()
             # Punctuation can be silent. A missing spoken span means a lost
             # subtitle frame, so retain proportional scrolling for this scene.
@@ -54,7 +68,18 @@ def scene_words(subtitles: object, rendered_text: str, text: str, duration_ms: i
                     or not 0 <= begin < finish <= duration_ms
                 ):
                     return ()
+                # Pronunciation dictionaries expand a written word into a
+                # series of consecutive timing records for exactly that span.
+                # A replayed/overlapping subtitle frame is still invalid.
+                if repeated:
+                    if abs(begin - previous_end) > 1 or finish <= previous_end:
+                        return ()
+                    previous_end = finish
+                    continue
+                previous, previous_end = (start, end), finish
                 words.append((round(begin), offset))
+            else:
+                previous = None
             offset += len(token)
             cursor = end
     if any(c.isalnum() for c in text[cursor:]):

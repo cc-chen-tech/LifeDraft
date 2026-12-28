@@ -30,7 +30,9 @@ from mutagen.wave import WAVE
 from src.database.models import VOICE_ASSET_VERSION
 from src.observability.model_telemetry import ModelCallContext, emit_model_call
 from src.observability.request_context import current_request_context
-from src.services import minimax_word_cues
+from src.services import minimax_word_cues, narration_pauses, story_voice_design
+from src.observability.diagnostics import emit_diagnostic
+from src.services.narration_controls import apply_controls, audio_key, effective_controls
 from src.services.minimax_config import MiniMaxConfig, build_minimax_config
 from src.services.minimax_voice_catalog import LEGACY_VOICE_ALIASES, is_supported_voice
 from src.services.story_tts_provider import (
@@ -455,6 +457,9 @@ class MiniMaxTTSProvider:
             emotion=emotion,
             vocal_cue=vocal_cue,
         )
+        # Async uses audio_sample_rate. WebSocket task_start names it sample_rate.
+        audio = payload["audio_setting"]
+        audio["sample_rate"] = audio.pop("audio_sample_rate")
         payload["stream"] = False
         if re.fullmatch(r"speech-(?:2\.8|2\.6|02|01)-(?:hd|turbo)", self.model):
             payload.update(subtitle_enable=True, subtitle_type="word")
@@ -494,7 +499,8 @@ class MiniMaxTTSProvider:
         text = str(context["text"])
         if len(text) > self.config.tts_max_chars:
             raise TTSProviderUnavailableError("Story chapter exceeds MiniMax TTS limit")
-        text_hash = str(context["text_hash"])
+        controls = effective_controls(context.get("speech_controls"), text, voice_id)
+        text_hash = audio_key(str(context["text_hash"]), controls)
         extension = "wav" if self.config.local_audio_enabled else "mp3"
         media_type = "audio/wav" if extension == "wav" else "audio/mpeg"
         file_name = (
@@ -522,6 +528,7 @@ class MiniMaxTTSProvider:
                 emotion=context.get("emotion"),
                 vocal_cue=context.get("vocal_cue"),
             )
+            apply_controls(payload, text.strip(), controls, websocket=False)
             temporary_path: Optional[Path] = None
             temporary_subtitle: Optional[Path] = None
             attempt_started_at = time.monotonic()
@@ -609,7 +616,16 @@ class MiniMaxTTSProvider:
         if self.config.local_audio_enabled:
             return self.synthesize(scene_context, voice_id, speed, on_progress=on_progress)
 
-        text_hash = str(scene_context["text_hash"])
+        controls = effective_controls(scene_context.get("speech_controls"), scene_text, voice_id)
+        designed = scene_context.get("designed")
+        if designed:
+            if not story_voice_design.valid_id(designed.get("id")):
+                raise ValueError("Invalid saved character voice")
+            controls.pop("mix_voice_id", None)
+            controls.pop("mix_percent", None)
+        text_hash = audio_key(str(scene_context["text_hash"]), controls)
+        if designed:
+            text_hash = audio_key(text_hash, designed)
         file_name = (
             f"{_safe_token(text_hash)}-{_safe_token(voice_id)}-scene-"
             f"{_safe_token(self.provider)}-{_safe_token(self.model)}-"
@@ -635,6 +651,9 @@ class MiniMaxTTSProvider:
                 vocal_cue=scene_context.get("vocal_cue"),
             )
             payload["voice_setting"]["pitch"] = int(scene_context.get("pitch", 0))
+            if designed:
+                payload["voice_setting"].update(voice_id=designed["id"], pitch=designed["pitch"])
+            apply_controls(payload, scene_text, controls, websocket=True)
             descriptor, temporary_name = tempfile.mkstemp(
                 dir=self.config.voice_asset_dir,
                 prefix=f".{file_name}.",
@@ -678,6 +697,12 @@ class MiniMaxTTSProvider:
                         telemetry_context = None
                         retry_index += 1
                 _report_progress(on_progress)
+                calibrated = None
+                if controls.get("pauses") and not payload["text"].endswith(scene_text):
+                    calibrated = _calibrate_pauses(
+                        temporary_path, subtitles, payload["text"], scene_text,
+                        self.config.request_timeout_seconds, on_progress,
+                    )
                 pause_after_ms = int(scene_context.get("pause_after_ms") or 0)
                 if pause_after_ms > 0:
                     padded_descriptor, padded_name = tempfile.mkstemp(
@@ -699,7 +724,9 @@ class MiniMaxTTSProvider:
                     finally:
                         padded_path.unlink(missing_ok=True)
                 duration_ms = _validated_audio_duration_ms(temporary_path, "mp3")
-                words = minimax_word_cues.scene_words(subtitles, payload["text"], scene_text, duration_ms)
+                words = calibrated or minimax_word_cues.scene_words(
+                    subtitles, payload["text"], scene_text, duration_ms,
+                )
                 minimax_word_cues.cache_words(temporary_path, output_path, [words])
                 os.replace(temporary_path, output_path)
                 emit_model_call(
@@ -1104,6 +1131,47 @@ def _run_ffmpeg(
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.communicate()
+
+
+def _calibrate_pauses(
+    path: Path, subtitles: object, rendered: str, text: str, timeout: float,
+    progress: Optional[ProgressCallback],
+) -> Optional[WordCues]:
+    """The native pause can include additional leading and trailing silence."""
+    executable = shutil.which("ffmpeg")
+    if not executable:
+        return None
+    try:
+        words = minimax_word_cues.scene_words(
+            subtitles, rendered, text, _validated_audio_duration_ms(path, "mp3"),
+        )
+        if not words:
+            return None
+        source = [executable, "-nostdin", "-y", "-hide_banner", "-i", str(path)]
+        report = _run_ffmpeg(
+            [*source, "-af", "silencedetect=noise=-42dB:d=0.04", "-f", "null", "-"],
+            timeout_seconds=timeout, on_progress=progress,
+        )
+        edits = narration_pauses.edits(report, rendered, text, words)
+        if not edits:
+            return None
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            adjusted = Path(directory) / "adjusted.mp3"
+            _run_ffmpeg(
+                [*source, "-filter_complex", narration_pauses.pause_filter(edits), "-map", "[output]",
+                 "-ar", "32000", "-ac", "1", "-b:a", "128k", str(adjusted)],
+                timeout_seconds=timeout, on_progress=progress,
+            )
+            shifted = narration_pauses.adjusted_words(
+                edits, words, _validated_audio_duration_ms(adjusted, "mp3"),
+            )
+            if shifted:
+                os.replace(adjusted, path)
+            return shifted
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # Keep the original speech and its native pause if the gap cannot be edited.
+        emit_diagnostic("voice_stage", phase="pause", outcome="fallback", reason="native_pause")
+        return None
 
 
 def _append_silence_to_mp3(

@@ -20,6 +20,7 @@ import type {
   VoiceReadingSettingsUpdateRequest,
   VoiceUploadConsentRequest,
   VoicePreviewResponse,
+  SpeechControls,
   GameStateResponse,
   CollectionImageStatus,
   CollectionResponse,
@@ -789,10 +790,10 @@ export const api = {
         method: 'PATCH',
         body: JSON.stringify(data),
       }),
-    preview: (voice_id: string, actor?: { game_id: number; actor_id: string }) =>
+    preview: (voice_id: string, options?: { game_id: number; actor_id: string; as_preset?: boolean } | { speech_controls: SpeechControls }) =>
       fetchJson<VoicePreviewResponse>('/voice-reading/preview', {
         method: 'POST',
-        body: JSON.stringify({ voice_id, ...actor }),
+        body: JSON.stringify({ voice_id, ...options }),
       }),
     updateSettings: (data: VoiceReadingSettingsUpdateRequest) =>
       fetchJson<VoiceReadingSettingsResponse>('/voice-reading/settings', {

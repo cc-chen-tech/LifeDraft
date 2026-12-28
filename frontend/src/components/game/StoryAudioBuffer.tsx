@@ -2,10 +2,14 @@
 
 import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 
-// Invoke play inside the original tap, even when a media implementation
-// returns void or throws synchronously. Callers can handle one result shape.
-export async function requestStoryPlayback(audio: HTMLAudioElement) {
-  await audio.play();
+// Keep play() inside the tap. Some media implementations return nothing or
+// throw synchronously, both of which must be safe for a best-effort warmup.
+export function playStoryAudio(audio: HTMLAudioElement): Promise<void> {
+  try {
+    return Promise.resolve(audio.play());
+  } catch (error) {
+    return Promise.reject(error);
+  }
 }
 
 function prepareBuffer() {
@@ -13,7 +17,7 @@ function prepareBuffer() {
   // so nothing can play before preferences are known. load() normally rejects
   // the pending play() with AbortError.
   const audio = document.createElement("audio");
-  void requestStoryPlayback(audio).catch(() => {});
+  void playStoryAudio(audio).catch(() => {});
   try {
     audio.load();
   } catch {
@@ -24,7 +28,9 @@ function prepareBuffer() {
 
 // WebKit can grant playback to a particular element. Keep the current and
 // lookahead buffers for this game across asynchronous, keyed chapter swaps.
-export function createStoryAudioSession(gameId: number) {
+// Standalone buffers can be unscoped. The reader only adopts a session
+// whose gameId matches the current save.
+export function createStoryAudioSession(gameId?: number) {
   let buffers: HTMLAudioElement[] = [];
   let needsGesture = false;
   let lastPlaying: HTMLAudioElement | null = null;
@@ -67,16 +73,21 @@ export function createStoryAudioSession(gameId: number) {
       latestSave = latestSave ? latestSave.then(write) : write();
       return latestSave;
     },
-    prepare() {
+    prepare(
+      intent: "autoplay" | "manual" = "autoplay",
+      current: HTMLAudioElement | null = null,
+      lookahead = true,
+    ) {
+      if (intent === "manual") {
+        // Play may have been pressed on the original, unprepared element.
+        if (current && current === lastPlaying) return;
+        prepareBuffers(current, lookahead);
+        return;
+      }
       if (!autoRead) return;
       if (!lastPlaying || (needsGesture && buffers.length === 1)) {
         prepareBuffers(lastPlaying, true);
       }
-    },
-    prepareManualPlay(current: HTMLAudioElement | null, lookahead: boolean) {
-      // The reader may have pressed Play on the original, unprepared element.
-      if (current && current === lastPlaying) return;
-      prepareBuffers(current, lookahead);
     },
     playing(audio: HTMLAudioElement) {
       lastPlaying = audio;
