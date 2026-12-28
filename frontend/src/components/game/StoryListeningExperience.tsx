@@ -286,14 +286,16 @@ function StoryListeningSession({
   const readySegments = segments.filter(segment => segment.audio_url);
   const allSegmentsPlayable = readySegments.length === paragraphs.length;
   const sceneQueueMode = !browserFallback && readySegments.length > 0 && (
-    !allSegmentsPlayable || new Set(readySegments.map(segment => segment.audio_url)).size > 1
+    !allSegmentsPlayable || new Set(readySegments.map(segment => segment.audio_url)).size > 1 ||
+    // Identical scenes can share a cache URL but each starts at zero.
+    readySegments.some((segment, index) => index > 0 && segment.start_ms === 0)
   );
   const activeAudioSource = hashedStory !== storyText ? null
     : endedSceneSource ?? currentSegment?.audio_url ?? null;
   const mediaIsChapter = !sceneQueueMode || activeAudioSource === providerChapterSource;
   // Private audio responses are no-store. Keep the actual next element mounted
   // so React can promote it by URL, including a transition into chapter audio.
-  const nextSource = !mediaIsChapter && !queueAdvancePending && status === "playing"
+  const nextSource = !mediaIsChapter && !queueAdvancePending && (status === "playing" || status === "paused")
     ? segments.find(segment => segment.paragraph_index === activeParagraph + 1)?.audio_url
     : null;
   useLayoutEffect(() => {
@@ -933,6 +935,8 @@ function StoryListeningSession({
     audio: HTMLAudioElement,
     source: string,
   ) => {
+    // A new job snapshot may change cue layout before queue advance commits.
+    if (queueAdvancePending) return;
     const shouldPlay = autoPlayRequestedRef.current && !networkRetryRequired;
     const failedPreload = failedPreloadRef.current === audio;
     failedPreloadRef.current = null;
@@ -974,10 +978,13 @@ function StoryListeningSession({
     };
   }, [activeAudioSource]);
 
+  // Two consecutive independent scenes can reuse the same audio element.
+  // A chapter cue, in contrast, must never restart the chapter clock.
+  const sceneIndex = mediaIsChapter ? null : activeParagraph;
   useEffect(() => {
     const audio = audioRef.current;
     if (audio && activeAudioSource) activateBufferedAudio(audio, activeAudioSource);
-  }, [activeAudioSource]);
+  }, [activeAudioSource, sceneIndex]);
 
   useEffect(() => {
     if (!queueAdvancePending) return;
@@ -1267,6 +1274,43 @@ function StoryListeningSession({
       playAudio(audio, activeAudioSource, true);
     }
   };
+
+  // An explicit headset or lock-screen pause must cancel recovery just like
+  // the page button. Leave ordinary browser interruptions eligible for retry.
+  const handleMediaAction = useEffectEvent((action: "play" | "pause") => {
+    if ((action === "pause" && status === "playing") || (action === "play" && status === "paused")) {
+      handlePrimaryAction();
+    }
+  });
+  useLayoutEffect(() => {
+    const session = navigator.mediaSession;
+    const audio = audioRef.current;
+    if (!session?.setActionHandler || !audio || !activeAudioSource || previewingVoice || queueAdvancePending) return;
+    let ownsControls = false;
+    const release = () => {
+      if (!ownsControls) return;
+      ownsControls = false;
+      session.setActionHandler("pause", null);
+      session.setActionHandler("play", null);
+    };
+    const onPlaying = (event: Event) => {
+      if (event.target !== audio) {
+        // A video or preview took over the page's media session.
+        release();
+      } else if (!ownsControls && autoPlayRequestedRef.current) {
+        session.setActionHandler("pause", () => handleMediaAction("pause"));
+        session.setActionHandler("play", () => handleMediaAction("play"));
+        ownsControls = true;
+      }
+    };
+    document.addEventListener("playing", onPlaying, true);
+    audio.addEventListener("ended", release);
+    return () => {
+      document.removeEventListener("playing", onPlaying, true);
+      audio.removeEventListener("ended", release);
+      release();
+    };
+  }, [activeAudioSource, previewingVoice, queueAdvancePending]);
 
   const handleRestart = () => {
     if (browserFallback) {

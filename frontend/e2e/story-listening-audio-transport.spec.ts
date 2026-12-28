@@ -27,7 +27,7 @@ type AudioFixture = {
 
 type FixtureOptions = {
   longStory?: boolean;
-  separateScenes?: boolean;
+  separateScenes?: 'distinct' | 'repeated';
   failFirstAudioRequest?: boolean;
   progress?: { paragraphIndex: number; positionMs: number };
   stallFirstJobPoll?: boolean;
@@ -222,9 +222,10 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
       }),
     });
   });
+  const sceneIndex = (index: number) => options.separateScenes === 'repeated' && index === 1 ? 0 : index;
   const readyJob = {
     job_id: 777,
-    status: 'ready',
+    status: options.separateScenes ? 'failed' : 'ready',
     playback_mode: 'audio',
     provider: 'minimax',
     model: 'speech-2.8-turbo',
@@ -232,7 +233,7 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     segments: [0, 1, 2].map((paragraph_index) => ({
       paragraph_index,
       status: 'ready',
-      audio_url: options.separateScenes ? `/api/voice-reading/audio/scene-${paragraph_index}.wav` : FIXTURE_AUDIO_PATH,
+      audio_url: options.separateScenes ? `/api/voice-reading/audio/scene-${sceneIndex(paragraph_index)}.wav` : FIXTURE_AUDIO_PATH,
       duration_ms: options.separateScenes ? 12_000 : 4_000,
       media_type: 'audio/wav',
       start_ms: options.separateScenes ? 0 : paragraph_index * 4_000,
@@ -500,7 +501,7 @@ test.describe('StoryListeningExperience audio transport', () => {
   });
 
   test('buffers the next distinct scene and continues on the same buffered element', async ({ page }) => {
-    const fixture = await installFixture(page, { separateScenes: true });
+    const fixture = await installFixture(page, { separateScenes: 'distinct' });
     observeAudioDiagnostics(page, fixture);
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expectRealPlayback(page);
@@ -509,12 +510,36 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(next).toHaveJSProperty('paused', true);
     await expect.poll(() => next.evaluate(node => (node as HTMLAudioElement).readyState)).toBeGreaterThan(2);
     expect(fixture.audioRequests.some(path => path.endsWith('scene-2.wav'))).toBe(false);
-    await next.evaluate(node => { node.setAttribute('data-warmed', 'yes'); });
+    await next.evaluate(node => {
+      const audio = node as HTMLAudioElement;
+      audio.dataset.warmed = 'yes';
+      const play = audio.play.bind(audio);
+      audio.play = () => {
+        audio.dataset.plays = String(Number(audio.dataset.plays || 0) + 1);
+        return play();
+      };
+    });
     await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 11.5; });
     await expect(active).toHaveAttribute('data-warmed', 'yes');
     await expectRealPlayback(page);
     await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    expect(await active.getAttribute('data-plays')).toBe('1');
     expect(fixture.diagnostics.some(entry => entry.mediaState === 'automatic_recovery')).toBe(false);
+  });
+
+  test('plays consecutive scenes sharing a URL before advancing to the third scene', async ({ page }) => {
+    await installFixture(page, { separateScenes: 'repeated' });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const active = page.locator('audio[data-active="true"]');
+    await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 11.5; });
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    await expect(active).toHaveAttribute('src', /scene-0.wav$/);
+    await expectRealPlayback(page);
+    expect(await active.evaluate(node => (node as HTMLAudioElement).currentTime)).toBeLessThan(5);
+    await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 11.5; });
+    await expect(active).toHaveAttribute('src', /scene-2.wav$/);
+    await expectRealPlayback(page);
   });
 
   test('resumes a buffered interruption without reloading or tapping the controls', async ({ page }) => {
