@@ -9,13 +9,17 @@ from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from sqlalchemy.orm import Session
 
+from config.prompts._helpers import scene_era_label
 from src.api.schemas import CollectionImageStatus
+from src.api.session_store import GameLoopSession, session_store
 from src.database.models import CollectionImageJob as Job
 from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SessionLocal
+from src.database.state_repository import with_saved_profile
+from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
 from src.observability.request_context import bind_current_context
 from src.services.collection_service import (
@@ -34,6 +38,7 @@ from src.services.image.ownership import (
 from src.services.image.scene_source import saved_scene_state
 from src.services.image_service import get_image_thread_pool
 from src.services.portrait_selection import selected_portrait
+from src.utils.legacy_data import strip_retired_wealth_keys
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +123,71 @@ class ImageCommand:
 
 
 @dataclass(frozen=True)
+class _RenderSource:
+    """Only the requested entry and its rendering context must still match."""
+
+    session: GameLoopSession
+    loop: GameLoop
+    state: PlayerState
+    entry: Any
+    owner_id: Optional[int]
+    created_at: Optional[datetime]
+
+    def matches(self, command: ImageCommand, current: dict[str, Any]) -> bool:
+        if not _same_story(current, self.state):
+            return False
+        field = command.kind + "s"
+        # A missed image cleanup cannot authorize an entry removed from the save.
+        if command.name in (current.get("collection_exclusions") or {}).get(field, []):
+            return False
+        entries = current.get(field, {})
+        if not isinstance(entries, dict):
+            return False
+        entry = strip_retired_wealth_keys(entries.get(command.name))
+        if entry != getattr(self.state, field).get(command.name):
+            return False
+        profile = current.get("character_settings", {})
+        if not isinstance(profile, dict):
+            return False
+        if command.kind != "character":
+            return scene_era_label(profile) == scene_era_label(self.state.character_settings)
+        return (
+            current.get("player_name", "") == self.state.player_name
+            and PlayerState.normalize_legacy_cast(strip_retired_wealth_keys(profile))
+            == self.state.character_settings
+        )
+
+    def attached(self, command: ImageCommand) -> bool:
+        live = self.loop.get_state()
+        return (
+            not self.session.retired
+            and self.session.preview is None
+            and self.session.game_loop is self.loop
+            and self.session.game_id == command.game_id
+            and self.session.user_id == command.user_id
+            and live is not None
+            and getattr(live, command.kind + "s").get(command.name) is self.entry
+            and self.matches(command, vars(live))
+        )
+
+    def persisted(self, db: Session, command: ImageCommand) -> bool:
+        game = db.get(Game, command.game_id)
+        if game is None or game.user_id != self.owner_id or game.created_at != self.created_at:
+            return False
+        saved = saved_scene_state(db, command.game_id)
+        if command.kind == "character" and saved:
+            # Old snapshots may rely on the initial profile and derive the
+            # entire cast at load. Never fill a hole in a populated cast or
+            # substitute data from the requesting session.
+            saved = with_saved_profile(saved, game.initial_state)
+            if not saved.get("characters") and saved.get("character_settings"):
+                restored = PlayerState.from_dict(saved)
+                restored.initialize_characters_from_settings()
+                saved = {**saved, "characters": restored.characters}
+        return self.matches(command, saved)
+
+
+@dataclass(frozen=True)
 class Submission:
     job_id: str
     completion: Optional[Future[Optional[Exception]]] = None
@@ -162,15 +232,36 @@ def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> Collec
     job = db.query(Job).filter_by(game_id=game_id, user_id=user_id, job_id=job_id).first()
     if job is None:
         raise EntityNotFoundError("图片任务不存在")
-    return CollectionImageStatus.model_validate(job, from_attributes=True)
+    result = CollectionImageStatus.model_validate(job, from_attributes=True)
+    if job.status == "succeeded":
+        # SQLite can reuse an image ID after deletion, even for the same name.
+        image = db.get(Image, job.image_id, populate_existing=True) if job.image_id else None
+        if (
+            image is None
+            or not image.is_active
+            or image.game_id != game_id
+            or image.entity_name != job.name
+            or StoredImage.capture(image).fingerprint() != job.result_fingerprint
+        ):
+            return result.model_copy(
+                update={
+                    "status": "cancelled",
+                    "image_id": None,
+                    "error_message": "原图片已变更，请刷新后重试。",
+                }
+            )
+    return result
 
 
 def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerState) -> Submission:
+    session = session_store.get(command.game_id, command.user_id)
+    if session is None or session.game_loop.get_state() is not state:
+        raise ImageWriteConflict()
     _expire(db, command.game_id)
     if not lock_image_game(db, command.game_id):
         raise EntityNotFoundError("游戏不存在")
     service = CollectionService(db)
-    service.verify_game_ownership(command.game_id, command.user_id)
+    game = service.verify_game_ownership(command.game_id, command.user_id)
     if not _same_story(saved_scene_state(db, command.game_id), state):
         raise ImageWriteConflict()
     existing = db.get(Job, job_id)
@@ -194,7 +285,16 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     elif command.name not in (state.items if command.kind == "item" else state.landmarks):
         raise EntityNotFoundError("收集记录不存在")
 
-    snapshot = command.snapshot(state)
+    source = _RenderSource(
+        session,
+        session.game_loop,
+        command.snapshot(state),
+        getattr(state, command.kind + "s").get(command.name),
+        cast(Optional[int], game.user_id),
+        cast(Optional[datetime], game.created_at),
+    )
+    if not source.attached(command) or not source.persisted(db, command):
+        raise ImageWriteConflict()
     origin = _current_origin(db, command)
     if command.feedback is not None and (
         origin is None
@@ -217,12 +317,13 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     if origin and command.feedback is None:
         # A fresh click after a lost response can arrive after the first job already succeeded.
         job.status, job.image_id, job.active_key = "succeeded", origin.image.image_id, None
+        job.result_fingerprint = origin.image.fingerprint()
     db.add(job)
     db.commit()
     if origin is None or command.feedback is not None:
         try:
             future = get_image_thread_pool().submit(
-                bind_current_context(_run, job_id, created, command, snapshot, origin)
+                bind_current_context(_run, job_id, created, command, source, origin)
             )
             return Submission(job_id, future)
         except RuntimeError as exc:
@@ -276,10 +377,11 @@ def _run(
     job_id: str,
     created: datetime,
     command: ImageCommand,
-    state: PlayerState,
+    source: _RenderSource,
     origin: Optional[ImageWriteOrigin],
 ) -> Optional[Exception]:
     with SessionLocal() as db:
+        asset = None
         try:
             claimed = (
                 db.query(Job)
@@ -291,14 +393,49 @@ def _run(
                 return None
 
             service = CollectionService(db, defer_activation=True)
-            if origin and _current_origin(db, command) != origin:
+            if (
+                not source.attached(command)
+                or not source.persisted(db, command)
+                or _current_origin(db, command) != origin
+            ):
                 raise ImageWriteConflict()
-            image_id = command.render(service, state, origin)
+            db.close()
+            image_id = command.render(service, source.state, origin)
             image = db.get(Image, image_id)
-            if not image or image.is_active or image.entity_name != command.name:
+            if (
+                not image
+                or image.is_active
+                or image.game_id != command.game_id
+                or image.entity_name != command.name
+                or image.image_type not in collection_image_types(command.kind)
+            ):
                 raise ImageWriteConflict()
             asset = StoredImage.capture(image)
-            _publish(db, service, job_id, created, command, state, origin, asset)
+            db.close()
+            # Match the router's lock order. Never hold a DB connection while
+            # waiting for chapter edits, or a game lock during storage cleanup.
+            with source.loop._daily_mutation_lock:
+                _publish(db, job_id, created, command, source, origin, asset)
+            if origin and origin.image.entity_key != "player_main":
+                service.image_service.delete_image_files([origin.image])
+        except ImageWriteConflict:
+            db.rollback()
+            lock_image_game(db, command.game_id)
+            if asset is not None:
+                candidate = asset.reload(db, for_update=True)
+                if candidate is not None and not candidate.is_active:
+                    db.delete(candidate)
+            db.query(Job).filter_by(job_id=job_id, created_at=created, status="running").update(
+                {
+                    "active_key": None,
+                    "status": "cancelled",
+                    "error_message": "收集记录或原图已变更，已取消生成。",
+                },
+                synchronize_session=False,
+            )
+            db.commit()
+            if asset is not None:
+                service.image_service.delete_image_files([asset])
         except Exception as exc:
             _fail(db, job_id, created, exc)
             return exc
@@ -307,19 +444,16 @@ def _run(
 
 def _publish(
     db: Session,
-    service: CollectionService,
     job_id: str,
     created: datetime,
     command: ImageCommand,
-    state: PlayerState,
+    source: _RenderSource,
     origin: Optional[ImageWriteOrigin],
     asset: StoredImage,
 ) -> None:
     # The provider wrote only an inactive candidate. Re-check the receipt, game
     # and exact image under the same lock as deletion before showing anything.
-    db.expire_all()
     locked = lock_image_game(db, command.game_id)
-    game = db.get(Game, command.game_id)
     job = (
         db.query(Job)
         .filter_by(job_id=job_id, created_at=created, status="running")
@@ -327,34 +461,20 @@ def _publish(
         .first()
     )
     candidate = asset.reload(db, for_update=True)
-    saved = saved_scene_state(db, command.game_id)
-    # Removing inventory and recording the exclusion is one save. Image cleanup is
-    # best effort, so a missed cancellation alone must never authorize publication.
-    excluded = (saved.get("collection_exclusions") or {}).get(f"{command.kind}s", [])
     valid = (
         locked
-        and game is not None
-        and game.user_id in (None, command.user_id)
+        and source.persisted(db, command)
         and job is not None
-        and job.request_digest == command.digest(state)
+        and job.request_digest == command.digest(source.state)
         and candidate is not None
         and not candidate.is_active
         and asset.game_id == command.game_id
         and asset.image_type in collection_image_types(command.kind)
         and candidate.entity_name == command.name
-        and _same_story(saved, state)
-        and command.name not in excluded
         and _current_origin(db, command) == origin
     )
     if not valid or job is None or candidate is None:
-        if candidate is not None and not candidate.is_active:
-            db.delete(candidate)
-        if job is not None:
-            job.status, job.active_key = "cancelled", None
-            job.error_message = "收集记录或原图已变更，已取消生成。"
-        db.commit()
-        service.image_service.delete_image_files([asset])
-        return
+        raise ImageWriteConflict()
 
     if origin:
         previous = origin.reload(db, for_update=True)
@@ -371,6 +491,9 @@ def _publish(
             candidate.is_primary = previous.is_primary
     candidate.is_active = True
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None
-    db.commit()
-    if origin and origin.image.entity_key != "player_main":
-        service.image_service.delete_image_files([origin.image])
+    job.result_fingerprint = asset.fingerprint()
+    db.flush()
+    with source.session.commit_lock:
+        if not source.attached(command):
+            raise ImageWriteConflict()
+        db.commit()

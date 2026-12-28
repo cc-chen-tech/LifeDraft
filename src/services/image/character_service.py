@@ -400,6 +400,10 @@ class CharacterImageService:
         requires_reference = bool(metadata.get("batch_id")) or self.db.query(
             PortraitCandidateSlot
         ).filter_by(image_id=image_id).first() is not None
+        # The collection worker owns this session and rechecks the immutable
+        # origin during publication. Release its connection before storage I/O.
+        if defer_activation and expected_origin is not None:
+            self.db.close()
         reference_url = None
         try:
             image_data = self._get_image_data(original)

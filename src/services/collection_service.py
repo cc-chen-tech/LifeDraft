@@ -795,6 +795,8 @@ class CollectionService:
             raise ImageWriteConflict()
 
         # 获取参考图片数据
+        if self.defer_activation and expected_origin is not None:
+            self.db.close()
         reference_url = self._get_image_reference_url(current_image)
         if not reference_url:
             raise EntityNotFoundError("无法获取当前物品图片")

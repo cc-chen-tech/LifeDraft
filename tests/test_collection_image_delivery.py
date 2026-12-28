@@ -10,6 +10,7 @@ from src.ai.image_client import ImageClient
 from src.api.deps import get_current_user_optional
 from src.api.routers import collection
 from src.database.models import CollectionImageJob, Game, GameState, Image, SessionLocal
+from src.database.singletons import get_game_db
 from src.services.collection_service import CollectionService, EntityNotFoundError
 from src.services.image_service import get_image_thread_pool
 from tests import collection_panel
@@ -400,12 +401,13 @@ def test_late_image_never_publishes_across_a_rewind(panel, monkeypatch):
 
 
 def test_portrait_and_feedback_share_the_current_story_and_npc(panel, monkeypatch):
-    client, base, state, _ = panel
+    client, base, state, game_id = panel
     state.character_settings = {
         "story_origin": {"start_date": "0698-01-01", "era_description": "唐代"},
         "era": {"era_name": "旧设定"},
     }
     state.characters["小林"]["occupation"] = "宫廷画工"
+    assert get_game_db().save_game_progress(game_id, state)
     renders = []
 
     def capture(self, **request):
