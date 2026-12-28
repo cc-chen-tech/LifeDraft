@@ -229,7 +229,9 @@ async def get_active_game(
 
     logger.info(f"[get_active_game] Found active game for user {user_id}: game_id={active_game_id}")
 
-    live_session = await resume_committed_session(session_service.get(active_game_id, user_id))
+    live_session = await resume_committed_session(
+        session_service.get(active_game_id, user_id), explicit_load=True,
+    )
     if live_session is not None:
         logger.info("[get_active_game] Reusing live session for exact phase recovery")
         return _response_from_live_session(active_game_id, live_session.game_loop)
@@ -288,7 +290,9 @@ async def load_game(
 ):
     """Load a saved game and create a GameLoop session."""
     db = get_db()
-    live_session = await resume_committed_session(session_service.get(game_id, user_id))
+    live_session = await resume_committed_session(
+        session_service.get(game_id, user_id), explicit_load=True,
+    )
     if live_session is not None:
         db.set_active_game(user_id, game_id)
         logger.info("[load_game] Reusing live session for exact phase recovery")

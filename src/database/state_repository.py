@@ -43,6 +43,28 @@ class StaleGameState(ValueError):
     """Another transaction replaced the source or fenced the candidate."""
 
 
+def with_saved_profile(data: Dict[str, Any], initial: Any) -> Dict[str, Any]:
+    """Older snapshots can omit profile fields retained by the game's initial save."""
+    if not isinstance(initial, dict):
+        return data
+    missing = {
+        key: initial[key]
+        for key in ("player_name", "life_vision")
+        if not data.get(key) and initial.get(key)
+    }
+    return {**data, **missing} if missing else data
+
+
+def snapshot_profile(
+    db: Session, game_id: int, data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Resolve legacy fields inside the transaction that selected the snapshot."""
+    if data.get("player_name") and data.get("life_vision"):
+        return data
+    initial = db.query(Game.initial_state).filter_by(game_id=game_id).scalar()
+    return with_saved_profile(data, initial)
+
+
 def latest_snapshot_branch(db: Session, game_id: int) -> Optional[str]:
     """Distinguish a legacy snapshot from a save with no snapshots yet."""
     # SQLite may evaluate JSON_EXTRACT on older rows before ORDER BY ... LIMIT.
@@ -780,15 +802,7 @@ class StateRepository:
                 state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
                 state_data.update(saved_story_settings(game))
 
-                # 从 initial_state 补充 player_name 和 life_vision（旧存档可能没有这些字段）
-                if not state_data.get("player_name") and initial_data.get(
-                    "player_name"
-                ):
-                    state_data["player_name"] = initial_data["player_name"]
-                if not state_data.get("life_vision") and initial_data.get(
-                    "life_vision"
-                ):
-                    state_data["life_vision"] = initial_data["life_vision"]
+                state_data = with_saved_profile(state_data, initial_data)
 
             return state_data  # type: ignore[return-value]
         finally:

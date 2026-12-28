@@ -9,6 +9,7 @@ from secrets import token_hex
 from typing import Optional, Union
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -83,7 +84,9 @@ def open_preview(state_id: int, user_id: int) -> GameLoopSession:
         raise
 
 
-def _read_current_session(session: GameLoopSession, loop: GameLoop) -> GameLoopSession:
+def _read_current_session(
+    session: GameLoopSession, loop: GameLoop, explicit_load: bool = False,
+) -> GameLoopSession:
     """Another worker may have confirmed a rewind before this reader ever writes."""
     game_id, user_id = session.game_id, session.user_id
     with SessionLocal() as db:
@@ -97,7 +100,32 @@ def _read_current_session(session: GameLoopSession, loop: GameLoop) -> GameLoopS
         return current
     # An unpublished draft can have no snapshot. Keep its exact in-memory state.
     state = loop.player_state
-    if branch is None or state is None or branch == (state.save_branch or "original"):
+    if branch is None or state is None:
+        return current
+    if branch == (state.save_branch or "original") and explicit_load and loop.has_deferred_workers:
+        # A remote worker can finish the day while we wait for an in-flight
+        # local commit. Check the saved work *after* this wait. Release the
+        # connection before acquiring the owner lock, as in generation commits.
+        with loop._daily_mutation_lock:
+            try:
+                with SessionLocal() as db:
+                    saved = _saved_state(db, game_id)
+            except (StaleGameState, ValidationError) as exc:
+                raise HTTPException(status_code=409, detail=STALE) from exc
+            branch = saved.save_branch or "original"
+            with current.commit_lock:
+                if current.retired or current.preview is not None:
+                    raise HTTPException(status_code=409, detail=STALE)
+                if current.game_loop is not loop:
+                    return current
+                claimed = (
+                    loop.player_state is state
+                    and _same_chapter(state, saved)
+                    and loop.resume_deferred_daily_workers(saved)
+                )
+        if claimed:
+            loop._reconcile_daily_world_projections({"_game_id": game_id})
+    if branch == (state.save_branch or "original"):
         return current
     if user_id is None:
         raise HTTPException(status_code=409, detail=STALE)
@@ -127,14 +155,16 @@ def _read_current_session(session: GameLoopSession, loop: GameLoop) -> GameLoopS
             fresh.shutdown()
 
 
-async def resume_committed_session(session: Optional[GameLoopSession]) -> Optional[GameLoopSession]:
+async def resume_committed_session(
+    session: Optional[GameLoopSession], *, explicit_load: bool = False,
+) -> Optional[GameLoopSession]:
     """Continue and polling in a normal tab must never adopt an API-only preview."""
     if session is None:
         return None
     preview = session.preview
     if not isinstance(preview, SavePointPreview):
         try:
-            return await asyncio.to_thread(_read_current_session, session, session.game_loop)
+            return await asyncio.to_thread(_read_current_session, session, session.game_loop, explicit_load)
         except SQLAlchemyError as exc:
             raise HTTPException(status_code=503, detail="Could not verify saved story branch") from exc
     from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
