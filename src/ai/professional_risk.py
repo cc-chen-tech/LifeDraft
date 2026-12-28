@@ -101,15 +101,24 @@ def _negative_subject(sentence: str, begin: int, end: int) -> Optional[re.Match[
     phrase = subject["noun"] or subject["bare"]
     if not phrase:
         return subject
-    # Only the head after the last attributive 的 can connect a condition
-    # to a new subject or action. A pronoun or conjunction inside a modifier
-    # (适合自己的治疗措施) cannot divide the outer noun phrase.
     from src.game.world_projection_coverage import _pos_tokens
 
-    head = phrase.rpartition("的")[2]
+    # Treat an explicit classifier + relative clause as one nominal
+    # constituent (一项…的治疗方案). Without the classifier, a 的 can belong
+    # to the object of a later action (没有任何准备就做复杂的手术).
+    prefix = sentence[subject.start() : subject.start("noun")] if subject["noun"] else ""
+    classified = "一" in prefix
+    head = phrase.rpartition("的")[2] if classified else phrase
     tokens = _pos_tokens(head)
-    for word, tag in tokens[1:-1]:
-        if word == "时" or tag in {"r", "c", "d"} or (tag == "f" and len(word) > 1):
+    modifier_end = max((i for i, (w, _) in enumerate(tokens) if w == "的"), default=-1)
+    for i, (word, tag) in enumerate(tokens[1:-1], start=1):
+        # Parallel nouns do not reset the negation. Look for a change
+        # of subject, a time clause or a dependent action instead.
+        if word == "时" or (tag == "c" and word == "而"):
+            return None
+        if tag == "r" and i < modifier_end:
+            continue
+        if tag in {"d", "r"} or (tag == "f" and not classified):
             return None
     return subject
 
