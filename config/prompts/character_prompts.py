@@ -833,10 +833,14 @@ def get_opening_story_prompt(
                 or person.get("relationship_description")
                 or ""
             ).strip()
-            detail = "，".join(part for part in [role, relationship_text] if part)
-            key_people_lines.append(f"- {name}" + (f"（{detail}）" if detail else ""))
+            detail = ("，" if language == "zh" else ", ").join(
+                part for part in (role, relationship_text) if part
+            )
+            if detail:
+                detail = f"（{detail}）" if language == "zh" else f" ({detail})"
+            key_people_lines.append(f"- {name}{detail}")
 
-    key_people_text = "\n".join(key_people_lines) if key_people_lines else "无"
+    key_people_text = "\n".join(key_people_lines) if key_people_lines else ("无" if language == "zh" else "None")
     opening_time_anchor = _opening_time_anchor(era, language, start_date or "")
     modern_world_boundary = build_realistic_modern_world_boundary(character_settings, language)
 
@@ -844,22 +848,16 @@ def get_opening_story_prompt(
         localized_length = length_requirement or resolve_prompt_length_requirement(
             NarrativeKind.OPENING, "expert", language
         )
-        return f"""请基于以下角色设定，生成一个生动的开场故事（{localized_length}）。
+        return f"""写一个开场场景。{localized_length}
 
 【主角身份硬约束 - 违反即失败】
 主角姓名必须是：{sanitized_player_name}
 主角性别必须是：{gender.get('gender', '')}
-绝对禁止把主角改名为狄仁杰、历史名人、模板人物或任何其他新名字。
-即使时代背景会联想到知名人物，也只能作为背景参照，不能替换主角身份。
+禁止给主角改名，或用名人、模板人物、新角色替换主角。
 
-【角色信息】
-姓名：{sanitized_player_name}
+【人生愿景硬约束】
 人生愿景：{sanitized_life_vision}
-
-【人生愿景硬约束 - 违反即失败】
-开场故事必须围绕上述人生愿景展开，并保留其中明确的职业、时代、核心矛盾和叙事人称。
-如果人生愿景指定“调查记者”“科技公司”“城市系统黑幕”等主线，必须让这些元素成为开场冲突或调查动机。
-不得改写为无关的遗产、非遗、中医传承、古代探案或武侠押镖主线。
+保留愿景指定的职业、时代和核心矛盾，让主角的行动直接回应这个愿望。不得改写为无关主线。
 {modern_world_boundary}
 
 【时代背景】
@@ -871,7 +869,6 @@ def get_opening_story_prompt(
 
 【基本信息】
 年龄：{age_info.get('age', '')}岁
-性别：{gender.get('gender', '')}
 
 【世界设定】
 {world.get('world_description', '')}
@@ -889,7 +886,7 @@ def get_opening_story_prompt(
 {key_people_text}
 
 【人物使用硬约束】
-开场故事必须优先使用上述家庭成员和关键人物来建立冲突与关系，不要无故替换为大量新人物；如需新增人物，必须服务于人生愿景和时代背景。
+需要配角时，必须优先使用上述家庭成员和关键人物。新增人物必须服务于愿景并符合时代。
 
 【个人特点】
 {traits.get('traits_description', '')}
@@ -897,30 +894,25 @@ def get_opening_story_prompt(
 优点：{traits.get('strengths', '')}
 缺点：{traits.get('weaknesses', '')}
 
-请生成一个引人入胜的开场故事，要求：
-1. 以第三人称视角叙述
-2. 生动描绘角色所处的环境和氛围
-3. 展现角色的性格特点和当前状态
-4. 暗示角色的人生愿景和未来可能性
-5. 自然融入时代背景、家庭情况和人际关系
-6. 以一个关键时刻或场景作为故事开端
-7. 只返回故事文本，不要任何JSON格式或其他标记
+从眼前的一个关键动作写起，用环境细节和主角的反应表现其性格。设定只作背景，无需逐项介绍。
+旁白用第三人称，愿景中的“我”指主角。对白、书信和独白保留说话人的口吻，用成对引号标明。
+在这个场景内写完当前动作，用完整的句子收束。只返回故事文本，不要JSON或其他标记。
 """
     else:
         localized_length = length_requirement or resolve_prompt_length_requirement(
             NarrativeKind.OPENING, "expert", language
         )
-        return f"""Generate a vivid opening story ({localized_length}) based on the following character settings.
+        return f"""Write one opening scene. {localized_length}
 
 [Protagonist Identity - Hard Constraint]
 The protagonist's exact name must be: {sanitized_player_name}
 The protagonist's gender must be: {gender.get('gender', '')}
-Never rename the protagonist as a historical figure, template character, or any newly invented name.
-If the era evokes famous figures, treat them only as background references, never as the protagonist.
+Never rename the protagonist or replace them with a famous figure, template or invented character.
 
-【Character Info】
-Name: {sanitized_player_name}
-Life Vision: {sanitized_life_vision}
+[Life Vision]
+{sanitized_life_vision}
+Keep the stated occupation, era and central conflict. Make the protagonist act on this goal without substituting an unrelated plot.
+{modern_world_boundary}
 
 【Era】
 {era.get('era_description', '')}, Year {era.get('year', '')}
@@ -931,7 +923,6 @@ Life Vision: {sanitized_life_vision}
 
 【Basic Info】
 Age: {age_info.get('age', '')}
-Gender: {gender.get('gender', '')}
 
 【World Setting】
 {world.get('world_description', '')}
@@ -949,7 +940,7 @@ Key People:
 {key_people_text}
 
 [Character Usage Hard Constraint]
-The opening story must prioritize the listed family members and key people when establishing conflict and relationships. Do not replace them with many unrelated new characters unless a new character directly serves the life vision and era.
+For supporting roles, prioritize the listed family and key people. New characters must serve the stated goal and fit the era.
 
 【Traits】
 {traits.get('traits_description', '')}
@@ -957,12 +948,7 @@ Personality: {traits.get('personality', '')}
 Strengths: {traits.get('strengths', '')}
 Weaknesses: {traits.get('weaknesses', '')}
 
-Generate an engaging opening story with:
-1. Third-person narrative
-2. Vivid environment and atmosphere
-3. Character personality and current state
-4. Hints at life vision and future possibilities
-5. Natural integration of era, family, and relationships
-6. Start with a key moment or scene
-7. Return ONLY the story text, no JSON or markup
+Start with a pivotal action. Show personality through a reaction and a detail of the setting. Use the profile as background without listing it.
+Use third-person narration even when the vision says “I”. Preserve the speaker's voice in dialogue, letters and thoughts inside paired quotation marks.
+Stay in one scene. Finish the action and the last sentence. Return only the story text, no JSON or markup.
 """

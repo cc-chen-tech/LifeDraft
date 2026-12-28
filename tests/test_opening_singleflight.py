@@ -343,3 +343,51 @@ async def test_legacy_exact_date_supersedes_stale_modern_era_in_every_prompt_sec
     assert "1421-03-21" in prompt
     assert not any(cue in prompt for cue in ("2024", "现实主义世界边界", "modern/contemporary realism"))
     assert profile["era"] == {"year": 2024, "month": 12}
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("era", ["historic", "modern", "requested_future"])
+async def test_opening_prompt_limits_description_without_changing_the_requested_conflict(
+    monkeypatch, language, era
+):
+    modern = era == "modern"
+    year = {"historic": 1421, "modern": 1988, "requested_future": 2090}[era]
+    background = "海港" if language == "zh" else "Harbour"
+    if era == "requested_future":
+        background = "科幻海港" if language == "zh" else "Sci-fi harbour"
+    cast = "沈云" if language == "zh" else "Robin"
+    player = "魏宁" if language == "zh" else "Mara"
+    # A key person's company does not establish the century of the story.
+    profile = {
+        "era": {"year": year, "era_description": background},
+        "relationships": {"key_people": [
+            {"name": cast, "role": "船行公司" if language == "zh" else "Shipping company"}
+        ]},
+        "gender": {"gender": "女" if language == "zh" else "female"},
+    }
+    vision = ("我想查清舆图失窃的真相。" if language == "zh"
+              else "I want to find the missing harbour map.")
+    req = _request(language).model_copy(update={
+        "character_settings": profile, "life_vision": vision, "player_name": player,
+    })
+    reply = "魏宁问沈云：“我能看看那张图吗？”" if language == "zh" else 'Mara asked Robin, "May I see it?"'
+    with _wire(monkeypatch, reply) as calls:
+        rows = await _events(await character.generate_opening_story(req))
+    assert rows[-1] == ("complete", {"full_story": reply})
+    request, = calls
+    prompt = request["messages"][-1]["content"]
+    assert all(fragment in prompt for fragment in (player, cast, str(year), vision, "300-400"))
+    assert prompt.count(player) == 1 and prompt.count(vision) == 1
+    assert "狄仁杰" not in prompt and "调查记者" not in prompt and "武侠押镖" not in prompt
+    if language == "zh":
+        assert "旁白用第三人称" in prompt and "对白" in prompt and "书信" in prompt
+        assert "保留其中明确的职业、时代、核心矛盾和叙事人称" not in prompt
+        assert "无需逐项" in prompt and "人生愿景硬约束" in prompt
+        assert "2020年代常识" not in prompt and ("现实主义世界边界" in prompt) == modern
+        assert "只返回故事文本" in prompt and "绝不超过400字" in prompt
+    else:
+        assert "third-person narration" in prompt and "letters" in prompt and "dialogue" in prompt
+        assert "central conflict" in prompt and "one scene" in prompt
+        assert "2020s common sense" not in prompt
+        assert ("Realistic Modern World Boundary" in prompt) == modern
+        assert "Return only the story text" in prompt and "Never exceed 400 words" in prompt
