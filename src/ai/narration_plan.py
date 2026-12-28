@@ -150,7 +150,8 @@ def build_legacy_narration_plan(paragraphs: list[str]) -> dict[str, Any]:
                 "paragraph_index": index,
                 "emotion": emotion,
                 "speed": 0.96 if emotion == "fearful" else 1.0,
-                "pause_after_ms": 420 if index < len(paragraphs) - 1 else 0,
+                # The TTS clip already includes a natural sentence-ending pause.
+                "pause_after_ms": 120 if index < len(paragraphs) - 1 else 0,
                 "vocal_cue": "",
             }
         )

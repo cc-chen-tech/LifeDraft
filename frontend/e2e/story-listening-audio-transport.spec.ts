@@ -631,6 +631,29 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(page.getByText('高质量语音暂时不可用，已切换浏览器朗读')).toHaveCount(0);
   });
 
+  test('retries the completed chapter after a gateway 502 without another tap', async ({ page }) => {
+    await installFixture(page);
+    const writes: { paragraph_index: number; position_ms: number; completed: boolean }[] = [];
+    await page.route('**/api/voice-reading/progress**', async route => {
+      if (route.request().method() === 'GET') return route.fallback();
+      const body = route.request().postDataJSON();
+      if (!body.completed && !writes.length) return route.fallback();
+      writes.push(body);
+      if (writes.length === 1) {
+        return route.fulfill({ status: 502, contentType: 'text/html', body: '<h1>Bad Gateway</h1>' });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const active = page.locator('audio[data-active="true"]');
+    await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 11.5; });
+    await expect.poll(() => writes.length, { timeout: 8_000 }).toBe(2);
+    expect(writes[0]).toMatchObject({ paragraph_index: 2, position_ms: 4000, completed: true });
+    expect(writes[1]).toEqual(writes[0]);
+    await expect(page.getByRole('dialog', { name: '你的选择' })).toBeVisible();
+  });
+
   test('thin seek track keeps its touch area and chapter-wide keyboard controls', async ({ page, isMobile }) => {
     const fixture = await installFixture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
@@ -756,6 +779,35 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
     expect(await active.getAttribute('data-plays')).toBe('1');
     expect(fixture.diagnostics.some(entry => entry.mediaState === 'automatic_recovery')).toBe(false);
+  });
+
+  test('buffers the correct chapter offset before a retained scene ends', async ({ page }) => {
+    await installFixture(page);
+    await page.route('**/api/voice-reading/read', route => route.fulfill({
+      json: {
+        job_id: 777, status: 'processing', playback_mode: 'audio', provider: 'minimax',
+        segments: [0, 1, 2].map(paragraph_index => ({
+          paragraph_index, status: paragraph_index === 0 ? 'ready' : 'queued',
+          audio_url: paragraph_index === 0 ? '/api/voice-reading/audio/scene-0.wav' : null,
+          start_ms: 0, end_ms: 12000, duration_ms: 12000, media_type: 'audio/wav',
+        })),
+      },
+    }));
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const active = page.locator('audio[data-active="true"]');
+    const chapter = page.locator(`audio[src="${FIXTURE_AUDIO_PATH}"]`);
+    await expect.poll(() => chapter.evaluate(node => {
+      const audio = node as HTMLAudioElement;
+      return audio.paused && !audio.seeking && audio.readyState >= 3 && Math.abs(audio.currentTime - 4) < 0.1;
+    })).toBe(true);
+    await expect(page.getByText('第 1 段', { exact: true })).toBeVisible();
+    await chapter.evaluate(node => { (node as HTMLAudioElement).dataset.warmed = 'yes'; });
+    await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 11.5; });
+    await expect(active).toHaveAttribute('data-warmed', 'yes');
+    await expectRealPlayback(page);
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    expect(await active.evaluate(node => (node as HTMLAudioElement).currentTime)).toBeGreaterThan(4);
   });
 
   test('plays consecutive scenes sharing a URL before advancing to the third scene', async ({ page }) => {

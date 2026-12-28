@@ -790,6 +790,66 @@ describe("StoryListeningExperience", () => {
     expect(voiceApi.updateProgress).toHaveBeenCalledTimes(2);
   });
 
+  it("does not let a late timeupdate overwrite a completed chapter", async () => {
+    jest.useFakeTimers();
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    fireEvent.playing(audio);
+    fireEvent.ended(audio);
+    await act(async () => { await jest.advanceTimersByTimeAsync(5500); });
+    audio.currentTime = 8.94;
+    fireEvent.timeUpdate(audio);
+    await act(async () => { await jest.advanceTimersByTimeAsync(100); });
+    expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({
+      paragraph_index: 1, position_ms: 5000, completed: true,
+    }));
+  });
+
+  it.each([502, 504, 401])("retries a completed position only on transient gateway errors (%s)", async status => {
+    jest.useFakeTimers();
+    jest.spyOn(console, "warn").mockImplementation();
+    voiceApi.updateProgress.mockRejectedValueOnce(Object.assign(new Error("gateway"), { status }));
+    const view = renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    fireEvent.playing(audio);
+    fireEvent.ended(audio);
+    view.unmount();
+    await act(async () => { await jest.advanceTimersByTimeAsync(10000); });
+    expect(voiceApi.updateProgress).toHaveBeenCalledTimes(status === 401 ? 1 : 2);
+    expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({
+      paragraph_index: 1, position_ms: 5000, completed: true,
+    }));
+  });
+
+  it.each(["pending", "in flight"])("gives completion its own bounded retries if a checkpoint is %s", async phase => {
+    jest.useFakeTimers();
+    jest.spyOn(console, "warn").mockImplementation();
+    const checkpoint = deferred<Awaited<ReturnType<typeof voiceApi.updateProgress>>>();
+    const gateway = Object.assign(new Error("gateway"), { status: 502 });
+    voiceApi.updateProgress.mockRejectedValue(gateway)
+      .mockRejectedValueOnce(gateway).mockRejectedValueOnce(gateway).mockReturnValueOnce(checkpoint.promise);
+    const view = renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    fireEvent.playing(audio);
+    audio.currentTime = 1;
+    fireEvent.timeUpdate(audio);
+    await act(async () => { await jest.advanceTimersByTimeAsync(3000); });
+    expect(voiceApi.updateProgress).toHaveBeenCalledTimes(3);
+    if (phase === "pending") await act(async () => checkpoint.reject(gateway));
+    fireEvent.ended(audio);
+    view.unmount();
+    if (phase === "in flight") await act(async () => checkpoint.reject(gateway));
+    await act(async () => { await jest.advanceTimersByTimeAsync(3999); });
+    expect(voiceApi.updateProgress).toHaveBeenCalledTimes(3);
+    await act(async () => { await jest.advanceTimersByTimeAsync(60_000); });
+    const completions = voiceApi.updateProgress.mock.calls.filter(([body]) => body.completed);
+    expect(completions).toHaveLength(4);
+    expect(completions.every(([body]) => body.position_ms === 5000)).toBe(true);
+  });
+
   it("retries only the newest queued progress while keeping one write in flight", async () => {
     jest.useFakeTimers();
     jest.spyOn(console, "warn").mockImplementation();
@@ -872,6 +932,32 @@ describe("StoryListeningExperience", () => {
     await act(async () => {});
     expect(voiceApi.updateProgress).toHaveBeenCalledTimes(2);
     expect(voiceApi.updateProgress.mock.calls[1][0]).toMatchObject({ day_index: 8, position_ms: 2000 });
+  });
+
+  it.each(["loading", "seek reset"])("keeps the pending cue when choosing during a reconnect (%s)", async phase => {
+    jest.useFakeTimers();
+    const view = renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    fireEvent.loadedMetadata(audio);
+    fireEvent.playing(audio);
+    audio.currentTime = 5.25;
+    fireEvent.timeUpdate(audio);
+    fireEvent.waiting(audio);
+    await act(async () => { await jest.advanceTimersByTimeAsync(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    audio.currentTime = 0;
+    if (phase === "seek reset") {
+      fireEvent.loadedMetadata(audio);
+      expect(audio.currentTime).toBe(5.25);
+      audio.currentTime = 0;
+    }
+    fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
+    view.unmount();
+    await act(async () => {});
+    expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({
+      paragraph_index: 1, position_ms: 1250, completed: false,
+    }));
   });
 
   it("finishes a bounded final-choice progress retry after immediate unmount", async () => {
@@ -1095,6 +1181,13 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByText("第 3 段")).toBeVisible();
   });
 
+  function markFirstSceneBuffered(audio: HTMLAudioElement) {
+    Object.defineProperties(audio, {
+      duration: { value: 4 },
+      buffered: { value: { length: 1, start: () => 0, end: () => 4 } },
+    });
+  }
+
   it.each([
     "playing", "reconnecting", "seek dropped before pause", "seek dropped after pause", "partial support",
   ])("honors headset pause and releases media controls (%s)", async phase => {
@@ -1116,6 +1209,7 @@ describe("StoryListeningExperience", () => {
       const audio = document.querySelector("audio")!;
       Object.defineProperty(audio, "readyState", { value: HTMLMediaElement.HAVE_FUTURE_DATA });
       fireEvent.loadedMetadata(audio);
+      markFirstSceneBuffered(audio);
       fireEvent.playing(audio);
       const next = document.querySelectorAll("audio")[1];
       audio.currentTime = 1.25;
@@ -1153,7 +1247,7 @@ describe("StoryListeningExperience", () => {
       await act(async () => { jest.advanceTimersByTime(10000); });
       expect(play).toHaveBeenCalledTimes(reconnecting ? 2 : 1);
       expect(load).toHaveBeenCalledTimes(reconnecting ? 1 : 0);
-      if (!reconnecting) expect(document.querySelectorAll("audio")[1]).toBe(next);
+      expect(document.querySelectorAll("audio")[1]).toBe(next);
       expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ position_ms: 1250 }));
       if (phase === "partial support") fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
       else act(() => { handlers.get("play")?.(); });
@@ -1167,6 +1261,210 @@ describe("StoryListeningExperience", () => {
     }
   });
 
+  it("protects an under-buffered scene and keeps the next element through a reconnect", async () => {
+    jest.useFakeTimers();
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "failed",
+      segments: segments.map((segment, index) => ({ ...segment, audio_url: `/scene-${index}.mp3` })),
+    } as never);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    let end = 0.4;
+    Object.defineProperties(audio, {
+      readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },
+      duration: { value: 30 },
+      buffered: { value: { length: 2, start: (i: number) => i ? 25 : 0, end: (i: number) => i ? 30 : end } },
+    });
+    fireEvent.playing(audio);
+    expect(document.querySelectorAll("audio")).toHaveLength(1);
+    audio.currentTime = 0.3;
+    fireEvent.timeUpdate(audio);
+    expect(document.querySelectorAll("audio")).toHaveLength(1);
+    end = 9;
+    fireEvent.progress(audio);
+    const next = document.querySelectorAll("audio")[1];
+    expect(next).toHaveAttribute("src", "/scene-1.mp3");
+    audio.currentTime = end;
+    fireEvent.timeUpdate(audio);
+    fireEvent.waiting(audio);
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(document.querySelectorAll("audio")[1]).toBe(next);
+    fireEvent.playing(audio);
+    expect(document.querySelectorAll("audio")[1]).toBe(next);
+  });
+
+  it("waits for a new buffer when returning to a previously preloaded paragraph", async () => {
+    const storyText = "开门。\n\n进屋。\n\n关门。";
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "failed",
+      segments: [0, 1, 2].map(index => ({ ...segments[0], paragraph_index: index, audio_url: `/scene-${index}.mp3` })),
+    } as never);
+    renderExperience(jest.fn(), { storyText, context: { ...context, text: storyText } });
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const first = document.querySelector("audio")!;
+    markFirstSceneBuffered(first);
+    fireEvent.playing(first);
+    expect(document.querySelectorAll("audio")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "关门。" }));
+    expect(document.querySelector("audio")).toHaveAttribute("src", "/scene-2.mp3");
+    fireEvent.click(screen.getByRole("button", { name: "开门。" }));
+    const restarted = document.querySelector("audio")!;
+    expect(restarted).not.toBe(first);
+    expect(document.querySelectorAll("audio")).toHaveLength(1);
+    markFirstSceneBuffered(restarted);
+    fireEvent.playing(restarted);
+    expect(document.querySelectorAll("audio")).toHaveLength(2);
+  });
+
+  it("rechecks remaining buffer when the next URL arrives late", async () => {
+    const completion = deferred<Awaited<ReturnType<typeof voiceApi.getJob>>>();
+    const first = { ...segments[0], audio_url: "/first.mp3", duration_ms: 30000, end_ms: 30000 };
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "processing",
+      segments: [first, { ...segments[1], audio_url: null, status: "queued" }],
+    } as never);
+    voiceApi.getJob.mockReturnValueOnce(completion.promise);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    let end = 10;
+    Object.defineProperties(audio, {
+      duration: { value: 30 },
+      buffered: { value: { length: 1, start: () => 0, end: () => end } },
+    });
+    audio.currentTime = 1;
+    fireEvent.playing(audio);
+    audio.currentTime = 10;
+    fireEvent.waiting(audio);
+    await act(async () => completion.resolve({ job_id: 19, status: "failed",
+      segments: [first, { ...segments[1], audio_url: "/second.mp3" }],
+    } as never));
+    expect(document.querySelectorAll("audio")).toHaveLength(1);
+    end = 20;
+    fireEvent.progress(audio);
+    expect(document.querySelectorAll("audio")[1]).toHaveAttribute("src", "/second.mp3");
+  });
+
+  it("does not skip into the next paragraph when a saved scene was longer than the final cue", async () => {
+    voiceApi.getProgress.mockResolvedValueOnce({ paragraph_index: 0, position_ms: 6000, completed: false } as never);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const chapter = document.querySelector("audio")!;
+    fireEvent.loadedMetadata(chapter);
+    expect(chapter.currentTime).toBe(4);
+    expect(screen.getByRole("slider")).toHaveValue("4000");
+  });
+
+  it("maps a retained scene to chapter time when pausing, seeking and reopening", async () => {
+    const completion = deferred<Awaited<ReturnType<typeof voiceApi.getJob>>>();
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "processing",
+      segments: [{ ...segments[0], audio_url: "/first.mp3", end_ms: 12000, duration_ms: 12000 },
+        { ...segments[1], audio_url: null, status: "queued" }],
+    } as never);
+    voiceApi.getJob.mockReturnValueOnce(completion.promise);
+    const view = renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const first = document.querySelector("audio")!;
+    Object.defineProperties(first, { duration: { value: 12 }, readyState: { value: HTMLMediaElement.HAVE_METADATA } });
+    fireEvent.playing(first);
+    await act(async () => completion.resolve({ job_id: 19, status: "ready", audio_url: "/chapter.mp3",
+      segments: segments.map(s => ({ ...s, audio_url: "/chapter.mp3" })),
+    } as never));
+    first.currentTime = 6;
+    fireEvent.timeUpdate(first);
+    expect(screen.getByRole("slider")).toHaveValue("2000");
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "3000" } });
+    expect(first.currentTime).toBe(9);
+    fireEvent.click(screen.getByRole("button", { name: "暂停朗读" }));
+    await act(async () => {});
+    const saved = voiceApi.updateProgress.mock.calls.at(-1)![0];
+    expect(saved).toMatchObject({ paragraph_index: 0, position_ms: 3000, completed: false });
+    view.unmount();
+    voiceApi.getProgress.mockResolvedValueOnce(saved as never);
+    renderExperience();
+    await waitFor(() => expect(document.querySelector("audio")).toHaveAttribute("src", segments[0].audio_url));
+    const chapter = document.querySelector("audio")!;
+    fireEvent.loadedMetadata(chapter);
+    expect(chapter.currentTime).toBe(3);
+    expect(screen.getByText("第 1 段")).toBeVisible();
+  });
+
+  it("prepares the next chapter cue before the current scene ends without advancing the UI", async () => {
+    const completion = deferred<Awaited<ReturnType<typeof voiceApi.getJob>>>();
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "processing",
+      segments: [{ ...segments[0], audio_url: "/first.mp3", duration_ms: 5000, end_ms: 5000 }, { ...segments[1], audio_url: null, status: "queued" }],
+    } as never);
+    voiceApi.getJob.mockReturnValueOnce(completion.promise);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const first = document.querySelector("audio")!;
+    markFirstSceneBuffered(first);
+    fireEvent.playing(first);
+    await act(async () => completion.resolve({ job_id: 19, status: "ready", audio_url: "/chapter.mp3",
+      segments: segments.map(s => ({ ...s, audio_url: "/chapter.mp3" })),
+    } as never));
+    const chapter = document.querySelectorAll("audio")[1];
+    expect(chapter).toHaveAttribute("src", "/chapter.mp3");
+    Object.defineProperties(chapter, {
+      duration: { value: 9 }, readyState: { value: HTMLMediaElement.HAVE_ENOUGH_DATA },
+    });
+    fireEvent.loadedMetadata(chapter);
+    expect(chapter.currentTime).toBe(4);
+    expect(first.currentTime).toBe(0);
+    expect(play.mock.instances).toEqual([first]);
+    expect(screen.getByText("第 1 段")).toBeVisible();
+    expect(voiceApi.updateProgress).not.toHaveBeenCalled();
+    const setTime = jest.spyOn(chapter, "currentTime", "set");
+    fireEvent.ended(first);
+    expect(document.querySelector("audio")).toBe(chapter);
+    expect(play.mock.instances).toEqual([first, chapter]);
+    expect(chapter.currentTime).toBe(4);
+    expect(setTime).not.toHaveBeenCalled();
+    // The earlier local scene may have a longer duration than the final cue.
+    fireEvent.playing(chapter);
+    chapter.currentTime = 4.25;
+    fireEvent.timeUpdate(chapter);
+    expect(document.querySelector("audio")).toBe(chapter);
+    expect(screen.getByRole("slider")).toHaveValue("4250");
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "4660" } });
+    expect(chapter.currentTime).toBe(4.66);
+  });
+
+  it.each(["continuous", "seek"])("only rearms a second automatic recovery for sustained playback (%s)", async mode => {
+    jest.useFakeTimers();
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "ready", segments: [
+      { ...segments[0], end_ms: 50000 }, { ...segments[1], start_ms: 50000, end_ms: 60000 },
+    ] } as never);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    Object.defineProperties(audio, { paused: { value: false }, duration: { value: 60 } });
+    fireEvent.loadedMetadata(audio);
+    fireEvent.playing(audio);
+    audio.currentTime = 1;
+    fireEvent.timeUpdate(audio);
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    fireEvent.loadedMetadata(audio);
+    fireEvent.playing(audio);
+    if (mode === "continuous") {
+      for (let i = 0; i < 24; i++) {
+        await act(async () => { jest.advanceTimersByTime(250); });
+        audio.currentTime += 0.25;
+        fireEvent.timeUpdate(audio);
+      }
+    } else {
+      fireEvent.seeking(audio);
+      audio.currentTime = 7;
+      fireEvent.seeked(audio);
+      fireEvent.timeUpdate(audio);
+    }
+    fireEvent.waiting(audio);
+    await act(async () => { jest.advanceTimersByTime(8000); });
+    expect(load).toHaveBeenCalledTimes(mode === "continuous" ? 2 : 1);
+    await act(async () => { jest.advanceTimersByTime(16000); });
+    expect(load).toHaveBeenCalledTimes(mode === "continuous" ? 2 : 1);
+  });
+
   it("buffers only the next scene and promotes it without starting it early", async () => {
     voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "failed",
       segments: segments.map((segment, index) => ({ ...segment, audio_url: `/scene-${index}.mp3` })),
@@ -1174,6 +1472,7 @@ describe("StoryListeningExperience", () => {
     renderExperience();
     await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
     const first = document.querySelector("audio")!;
+    markFirstSceneBuffered(first);
     fireEvent.playing(first);
     const next = document.querySelectorAll("audio")[1];
     expect(next).toHaveAttribute("src", "/scene-1.mp3");
@@ -1236,6 +1535,7 @@ describe("StoryListeningExperience", () => {
     renderExperience();
     await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
     const first = document.querySelector("audio")!;
+    markFirstSceneBuffered(first);
     fireEvent.playing(first);
     const next = document.querySelectorAll("audio")[1];
     Object.defineProperty(next, "error", { value: { code: 2 } });
