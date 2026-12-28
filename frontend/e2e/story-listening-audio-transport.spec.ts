@@ -27,6 +27,7 @@ type AudioFixture = {
 
 type FixtureOptions = {
   longStory?: boolean;
+  separateScenes?: boolean;
   failFirstAudioRequest?: boolean;
   progress?: { paragraphIndex: number; positionMs: number };
   stallFirstJobPoll?: boolean;
@@ -231,11 +232,11 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     segments: [0, 1, 2].map((paragraph_index) => ({
       paragraph_index,
       status: 'ready',
-      audio_url: FIXTURE_AUDIO_PATH,
-      duration_ms: 4_000,
+      audio_url: options.separateScenes ? `/api/voice-reading/audio/scene-${paragraph_index}.wav` : FIXTURE_AUDIO_PATH,
+      duration_ms: options.separateScenes ? 12_000 : 4_000,
       media_type: 'audio/wav',
-      start_ms: paragraph_index * 4_000,
-      end_ms: (paragraph_index + 1) * 4_000,
+      start_ms: options.separateScenes ? 0 : paragraph_index * 4_000,
+      end_ms: options.separateScenes ? 12_000 : (paragraph_index + 1) * 4_000,
     })),
   };
   await page.route('**/api/voice-reading/read', (route) => route.fulfill({
@@ -498,6 +499,42 @@ test.describe('StoryListeningExperience audio transport', () => {
     expect(fixture.rangeRequests).toEqual(expect.arrayContaining(['bytes=0-43', 'bytes=999999-']));
   });
 
+  test('buffers the next distinct scene and continues on the same buffered element', async ({ page }) => {
+    const fixture = await installFixture(page, { separateScenes: true });
+    observeAudioDiagnostics(page, fixture);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const active = page.locator('audio[data-active="true"]');
+    const next = page.locator('audio[src$="scene-1.wav"]');
+    await expect(next).toHaveJSProperty('paused', true);
+    await expect.poll(() => next.evaluate(node => (node as HTMLAudioElement).readyState)).toBeGreaterThan(2);
+    expect(fixture.audioRequests.some(path => path.endsWith('scene-2.wav'))).toBe(false);
+    await next.evaluate(node => { node.setAttribute('data-warmed', 'yes'); });
+    await active.evaluate(node => { (node as HTMLAudioElement).currentTime = 11.5; });
+    await expect(active).toHaveAttribute('data-warmed', 'yes');
+    await expectRealPlayback(page);
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
+    expect(fixture.diagnostics.some(entry => entry.mediaState === 'automatic_recovery')).toBe(false);
+  });
+
+  test('resumes a buffered interruption without reloading or tapping the controls', async ({ page }) => {
+    const fixture = await installFixture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const active = page.locator('audio[data-active="true"]');
+    const before = await active.evaluate(node => {
+      const audio = node as HTMLAudioElement;
+      audio.addEventListener('loadstart', () => { audio.dataset.reloaded = 'yes'; });
+      audio.pause();
+      return audio.currentTime;
+    });
+    await expect.poll(() => active.evaluate(node => (node as HTMLAudioElement).currentTime),
+      { timeout: 5000 }).toBeGreaterThan(before + 0.1);
+    await expectRealPlayback(page);
+    expect(await active.getAttribute('data-reloaded')).toBeNull();
+    expect(new Set(fixture.audioRequests)).toEqual(new Set([FIXTURE_AUDIO_PATH]));
+  });
+
   test('offers a retry when real playback silently stops advancing', async ({ page }) => {
     const fixture = await installFixture(page);
     observeAudioDiagnostics(page, fixture);
@@ -695,5 +732,25 @@ test.describe('StoryListeningExperience audio transport', () => {
     await page.waitForTimeout(STALL_WATCHDOG_MS + 500);
     expect(routeRequestsForPath(fixture, FIXTURE_AUDIO_PATH)).toHaveLength(1);
     expect(fixture.diagnostics.some((diagnostic) => diagnostic.mediaState === 'automatic_recovery')).toBe(false);
+  });
+
+  test('starts at the saved paragraph without a tap when the first play request hangs', async ({ page }) => {
+    await installFixture(page, { progress: { paragraphIndex: 1, positionMs: 500 } });
+    await page.addInitScript(() => {
+      const play = HTMLMediaElement.prototype.play;
+      HTMLMediaElement.prototype.play = function () {
+        if (!this.matches('audio[data-active]')) return play.call(this);
+        HTMLMediaElement.prototype.play = play;
+        this.dataset.pendingStart = 'yes';
+        return new Promise<void>(() => {});
+      };
+    });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    const audio = page.locator('audio[data-active="true"]');
+    await expect(audio).toHaveAttribute('data-pending-start', 'yes');
+    await expect.poll(() => audio.evaluate(node => (node as HTMLAudioElement).currentTime),
+      { timeout: 5000 }).toBeGreaterThan(4.6);
+    await expectRealPlayback(page);
+    await expect(page.getByText('第 2 段', { exact: true })).toBeVisible();
   });
 });
