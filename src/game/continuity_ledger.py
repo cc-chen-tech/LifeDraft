@@ -52,7 +52,16 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 # Quoted documents have their own time frame, including words such as 今天.
 # Quotes are bounded separately so their temporal markers cannot leak into
 # the enclosing narration after the closing quote.
-_QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"')
+_QUOTE_PAIRS = ("“”", "‘’", "「」", "『』", '""')
+_QUOTED_TEXT = re.compile("|".join(
+    opening + "[^" + closing + (r"\n" if opening == closing else "") + "]*" + closing
+    for opening, closing in _QUOTE_PAIRS
+))
+_QUOTE_ENDINGS = "".join(pair[1] for pair in _QUOTE_PAIRS)
+_QUOTE_STARTS = "".join(pair[0] for pair in _QUOTE_PAIRS)
+# A caption introducing the text has no speaker of its own. Step back
+# exactly one clause, never across a new speaker, sentence or semicolon.
+_DOCUMENT_CAPTION = re.compile(r"[,，]\s*(?:(?:内容|文字|[原正全]文)(?:是|为)?)?如下$")
 _DOCUMENT_SOURCE = re.compile(r"卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记")
 _WRITTEN_QUOTE = re.compile(r"[写记标刻字]|笔迹|落款")
 _SPOKEN_QUOTE = re.compile(r"(?:[说问答喊](?:道|着|了(?:[^说问答喊]*[句声话])?)|地[说问答喊])$")
@@ -94,6 +103,7 @@ def _inside_document_quote(text: str, position: int) -> bool:
             if not source:
                 return False
             lead = introduction[source.end():].rstrip("，,：:— \t")
+            lead = _DOCUMENT_CAPTION.sub("", lead).rstrip()
             clause = re.split(r"[，,；;]", lead)[-1]
             prefix = re.split(r"[，,；;]", introduction[:source.start()])[-1]
             writing = _WRITTEN_QUOTE.search(clause)
@@ -129,21 +139,38 @@ _SCENE_DATE = re.compile(
 )
 # Use the same grammar for the date being asserted and either alternative
 # in a question, including ordinals, weekdays and clock times.
+_CLOCK_NUMBER = r"[\d零〇一二两三四五六七八九十]{1,3}"
+_CLOCK = (
+    rf"(?:[子丑寅卯辰巳午未申酉戌亥]时|{_CLOCK_NUMBER}[点时]"
+    rf"(?:半|[一三]刻|{_CLOCK_NUMBER}分(?:{_CLOCK_NUMBER}秒)?)?"
+    r"|\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)"
+)
 _DATE_DETAILS = (
     _DAY
     + r"(?:(?:的)?(?:最后|第)[\d一二三四五六七八九十廿]{1,3}天)?"
     + r"(?:[^\S\n]*(?:星期|周)[一二三四五六日天])?"
     + r"(?:(?:的一个)?(?:凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|夜里|晚上|深夜))?"
-    + r"(?:[子丑寅卯辰巳午未申酉戌亥]时|[\d一二两三四五六七八九十]{1,3}[点时])?"
+    + rf"(?:[^\S\n]*{_CLOCK})?"
 )
-_DATE_END = re.compile(_DATE_DETAILS + r"了?[^\S\n]*(?=$|[，,。.!！；;：:\n”’」』（(…]|——)")
-_ALTERNATIVE_DATE = re.compile(rf"[，,]\s*还是\s*{_MONTH}{_DATE_DETAILS}\s*[？?]")
+# Do not backtrack from HH:MM:SS to a shorter date at the middle
+# colon. Colons introducing a separate numeric clause are punctuation.
+_DATE_END = re.compile(
+    _DATE_DETAILS + rf"了?[^\S\n]*(?=$|[，,。.!！；;\n{_QUOTE_ENDINGS}（(…]|(?<!\d)[:：]|[:：](?!\d)|——)"
+)
+_TODAY_WORDING = r"(?:今天|今日|现在|此刻|如今|眼下)(?:已经是?|已是|正是|是|到了|仍是)?"
+_TODAY = re.compile(_TODAY_WORDING + r"\s*(?:[，,]\s*)?$")
+# A question mark can follow an entire quotation or a choice between two
+# dates. In both forms it belongs to the date, not to a later sentence.
+_DATE_QUESTION = re.compile(
+    rf"[{_QUOTE_ENDINGS}]?[^\S\n]*"
+    rf"(?:[，,]\s*还是\s*[{_QUOTE_STARTS}]?(?:{_TODAY_WORDING}\s*)?"
+    rf"{_MONTH}{_DATE_DETAILS}[{_QUOTE_ENDINGS}]?\s*)?[？?]"
+)
 # A dash can introduce a new predicate, but a single ambiguous character
 # after the second date is not evidence of a new clause.
 _NEXT_DATE_PREDICATE = re.compile(
     _DATE_DETAILS + r"\s*(?:[你我他她]们?)?(?:是|[才将就还再][会要能是可])"
 )
-_TODAY = re.compile(r"(?:今天|今日|现在|此刻|如今|眼下)(?:已经是?|已是|正是|是|到了|仍是)?\s*(?:[，,]\s*)?$")
 _LUNAR_DATE = re.compile(r"(?:农历|阴历)(?:算)?$")
 
 
@@ -164,7 +191,13 @@ def _is_current_date_claim(text: str, match: re.Match[str]) -> bool:
     # Require a complete predicate or a dateline. A date modifying a noun
     # ("今天是三月那笔债的还款日") is not an assertion about today's month.
     tail = _DATE_END.match(text, end)
-    if not tail or _ALTERNATIVE_DATE.match(text, tail.end()):
+    if not tail or _DATE_QUESTION.match(text, tail.end()):
+        return False
+    # A symmetric double quote can also open a title modifying the date.
+    if text.startswith('"', tail.end()) and not any(
+        quote.start() < start and quote.end() == tail.end() + 1
+        for quote in _QUOTED_TEXT.finditer(text)
+    ):
         return False
     before = prefix[:anchor.start()] if anchor else prefix
     if not anchor and not re.search(r"(?:^|[。！？.!?\n])\s*$", before):

@@ -165,6 +165,12 @@ def test_document_attribution_does_not_widen_its_scope_across_speakers():
         "于谦想核对去年\n三月，骑兵究竟在哪里。",
         "明年\n三月，官兵才会到达。",
         "他问：“今天是三月，还是四月？”我答：“四月。”",
+        '他问："今天是三月"？',
+        '他问："今天是三月"，还是"今天是五月"？',
+        '他问：“今天是三月”，还是“今天是五月？”',
+        '他问：今天是三月，还是今天是五月？',
+        "他问：“今天是三月”？",
+        '他问："今天是三月" ?',
     ],
 )
 def test_document_and_relative_dates_are_not_present_day_assertions(text):
@@ -178,6 +184,13 @@ def test_document_and_relative_dates_are_not_present_day_assertions(text):
 @pytest.mark.parametrize(
     "text",
     [
+        '他说："今天是三月"，随即推开了门。',
+        "今天是1420年4月15日上午八点半。",
+        "今天是1420年4月15日上午8点30分。",
+        "今天是1420年4月15日上午八时三十分十二秒。",
+        "今天是1420年4月15日 08:30:12。",
+        "今天是三月十五日：4月才会开城。",
+        "今天是1420年4月：1421年才会归还。",
         "今天是1420年4月15日（晴）。",
         "今天是1421年3月15日午时。",
         "今天是1421年3月15日早上八点。",
@@ -213,6 +226,7 @@ def test_written_predicate_can_follow_a_document_in_the_previous_clause(text):
     [
         "1420年4月15日清晨，于谦推开门，问道：“粮草到了吗？”",
         "今天是三月，你为何还不动身？",
+        '他说："今天是三月"，怎么还不动身？',
         "三月到四月，斥候从未见过他。今天是五月，粮草怎么还没到？",
     ],
 )
@@ -247,6 +261,11 @@ def test_unrelated_question_does_not_cancel_a_conflicting_date(text):
         ("他看完信上的字问了一句", True),
         ("旧信上写着战后近况", False),
         ("日记里记着午后见闻", False),
+        ("旧信上写着一行字，内容如下", False),
+        ("日记里记着父亲当年的回答，原文如下", False),
+        ("卷宗的封皮上写着几行字，全文如下", False),
+        ("旧信上写着一行字，他却回答", True),
+        ("旧信上写着一行字，他说，内容如下", True),
         ("卷宗记着战后问答", False),
         ("日记上写着午后的回答", False),
         ("他读完旧信上父亲当年的低声回答", False),
@@ -291,3 +310,20 @@ def test_written_content_and_later_speech_use_distinct_clocks(lead, current, cla
 
 def test_written_modifiers_do_not_override_the_final_speaker_of_a_year():
     assert observed("他看完旧信上写着的那句话便说：“今天是1420年4月。”") == ["1420年4月"]
+
+
+@pytest.mark.parametrize("clock", ["八点半", "8点30分", "八时三十分十二秒", "08:30:12"])
+def test_clock_in_a_modifier_or_alternative_is_not_a_date_claim(clock):
+    assert observed(f"今天是三月十五日上午{clock}那场会议的纪念日。") == []
+    assert observed(f"今天是三月{clock}那场会议的纪念日。") == []
+    assert observed(f"今天是三月十五日上午{clock}，还是四月十五日上午{clock}？") == []
+
+
+def test_ascii_quotes_delimit_written_dates_without_hiding_current_speech():
+    assert observed('旧信上写着一行字，内容如下："今天是三月"。他说："今日是五月"。') == ["五月"]
+
+
+@pytest.mark.parametrize("date", ["三月", "1420年3月15日08:30:12"])
+def test_an_opening_ascii_quote_does_not_end_a_date_predicate(date):
+    assert observed(f'今天是{date}"济民会"开始执行的合约到期之日。') == []
+    assert observed(f'他答："今天是{date}"，抬起了头。') != []
