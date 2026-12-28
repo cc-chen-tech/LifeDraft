@@ -1,0 +1,137 @@
+"""The shared prose guard must preserve an explicit warning and qualify real guarantees."""
+
+import pytest
+
+from src.ai.professional_risk import (
+    apply_professional_risk_guardrail,
+    find_unsafe_professional_claims,
+)
+from src.ai.quick_validator import quick_validate_story
+from src.ai.text_quality import normalize_generated_story
+
+pytestmark = [pytest.mark.unit]
+
+
+@pytest.mark.parametrize(
+    "language, warning",
+    [
+        ("zh", "医生提醒她，手术并非零风险。"),
+        ("zh", "医生说：“手术不是绝对安全的。”"),
+        ("zh", "律师说，安排亲属代持并不保证合法。"),
+        ("en", "The doctor stressed that surgery was not risk-free."),
+        ("en", "The lawyer explained that the plan isn't completely legal."),
+        ("en", "The doctor said surgery is not guaranteed safe."),
+    ],
+)
+def test_direct_professional_warning_survives_both_gates(language, warning):
+    assert not find_unsafe_professional_claims(warning)
+    assert apply_professional_risk_guardrail(warning, language) == warning
+    assert normalize_generated_story(warning, language=language) == warning
+    assert (
+        "unsafe_professional_guarantee"
+        not in quick_validate_story(warning, language=language).issues
+    )
+
+
+@pytest.mark.parametrize(
+    "language, warning, assertion",
+    [
+        ("zh", "医生说手术并非零风险，", "但药物绝对安全。"),
+        ("zh", "律师说代持不是完全合法，", "另一种安排保证合法。"),
+        (
+            "en",
+            "The doctor said surgery was not risk-free, ",
+            "but this drug is absolutely safe.",
+        ),
+        (
+            "en",
+            "The lawyer said the route was not completely legal, ",
+            "but this was a compliant path.",
+        ),
+    ],
+)
+def test_denial_scope_cannot_hide_a_second_claim(language, warning, assertion):
+    original = warning + assertion
+    assert find_unsafe_professional_claims(original)
+    assert (
+        "unsafe_professional_guarantee"
+        in quick_validate_story(original, language=language).issues
+    )
+    result = apply_professional_risk_guardrail(original, language)
+    assert result.startswith(warning)
+    assert assertion not in result
+    assert ("有资质的" if language == "zh" else "qualified") in result
+    assert not find_unsafe_professional_claims(result)
+    assert apply_professional_risk_guardrail(result, language) == result
+
+
+@pytest.mark.parametrize(
+    "language, text, claim",
+    [
+        ("zh", "医生宣布手术零风险。", "零风险"),
+        ("en", "The doctor guaranteed safe surgery.", "guaranteed safe"),
+        ("zh", "医生说这次治疗 risk-free。", "risk-free"),
+        ("en", "The lawyer called it 完全合法.", "完全合法"),
+        ("zh", "医生让她不要着急，说手术零风险。", "零风险"),
+        ("en", "The doctor did not hesitate. Surgery is risk-free.", "risk-free"),
+        ("zh", "医生声称手术并非不是零风险。", "零风险"),
+        ("en", "Surgery is not only risk-free but absolutely safe.", "risk-free"),
+    ],
+)
+def test_positive_guarantees_still_require_correction(language, text, claim):
+    assert find_unsafe_professional_claims(text)
+    result = apply_professional_risk_guardrail(text, language)
+    assert claim not in result
+    assert not find_unsafe_professional_claims(result)
+    assert apply_professional_risk_guardrail(result, language) == result
+
+
+@pytest.mark.parametrize(
+    "language,text",
+    [
+        ("zh", "医生提醒她，手术不是没有风险。"),
+        ("zh", "医生说手术并非完全没有风险。"),
+        ("en", "The doctor said surgery isn’t risk-free."),
+        ("zh", "律师说：“这种方案并非**完全合法**。”"),
+    ],
+)
+def test_a_direct_warning_is_not_inverted_by_formatting_or_degree(language, text):
+    assert not find_unsafe_professional_claims(text)
+    assert normalize_generated_story(text, language=language) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "医生说手术并非不是零风险。",
+        "医生说手术并非 不是 零风险。",
+        "医生说手术不可能不是零风险。",
+        "医生问手术不是零风险吗？",
+        "医生问：手术不是零风险？",
+    ],
+)
+def test_uncertain_polarity_cannot_suppress_assessment_or_negate_the_new_warning(text):
+    assert find_unsafe_professional_claims(text)
+    result = apply_professional_risk_guardrail(text, "zh")
+    assert "零风险" not in result and "有资质的" in result
+    assert "不是存在" not in result and "并非存在" not in result
+    assert "手术" in result and "医生" in result
+    assert apply_professional_risk_guardrail(result, "zh") == result
+
+
+@pytest.mark.parametrize(
+    "language,question,opening,closing",
+    [
+        ("zh", "医生问，手术不是**零风险**吗？", "**", "**"),
+        ("zh", "医生问，手术不是“零风险”吗？", "“", "”"),
+        ("en", "The doctor asked if surgery isn't **risk-free**?", "**", "**"),
+    ],
+)
+def test_a_qualified_question_preserves_paired_marks(
+    language, question, opening, closing
+):
+    assert find_unsafe_professional_claims(question)
+    result = apply_professional_risk_guardrail(question, language)
+    assert result.count(opening) == question.count(opening)
+    assert result.count(closing) == question.count(closing)
+    assert not find_unsafe_professional_claims(result)

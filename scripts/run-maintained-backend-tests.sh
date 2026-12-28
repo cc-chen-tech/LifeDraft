@@ -9,6 +9,7 @@ maintained_tests=(
   tests/test_regeneration_receipts.py
   tests/test_story_absolute_ceiling.py
   tests/test_safety_delivery.py
+  tests/test_professional_claim_scope.py
   tests/test_consistency_parser_contracts.py
   tests/test_daily_worker_fence.py
   tests/test_save_point_branch.py

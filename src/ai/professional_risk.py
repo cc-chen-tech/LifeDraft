@@ -8,7 +8,7 @@ uncertain discussions of law or medicine untouched.
 from __future__ import annotations
 
 import re
-from typing import Literal, Optional
+from typing import Iterator, Literal, Optional
 
 RiskDomain = Literal["legal", "medical"]
 
@@ -25,15 +25,6 @@ _MEDICAL_DOMAIN = re.compile(
     r"diagnosis|drug|medication|dialysis)\b",
     re.IGNORECASE,
 )
-_GUARANTEE = re.compile(
-    r"零风险|无风险|没有风险|几乎(?:没有|不存在).{0,4}风险|风险几乎为零|"
-    r"风险可控|保证合法|完全合法|绝对合法|合法合规(?:的路径)?|确保合规|合规路径|"
-    r"绝对安全|万无一失|肯定没问题|保证不会有任何风险|不会有任何风险|"
-    r"\b(?:zero[- ]risk|no risk|risk[- ]free|guaranteed (?:legal|compliant|safe)|"
-    r"completely legal|absolutely (?:legal|safe)|compliant path|foolproof)\b",
-    re.IGNORECASE,
-)
-
 _ZH_LEGAL_CAUTION = (
     "现实中的法律与合规结论取决于具体事实；涉及亲属名义、实际控制、利益冲突或"
     "规避义务时尤其存在风险，应由有资质的法律专业人士复核。"
@@ -81,6 +72,42 @@ _EN_REPLACEMENTS = (
 )
 
 
+# Detection and rewriting share both the exact same spans and the same
+# polarity. The language of each span determines which replacement applies.
+_REPLACEMENTS = _ZH_REPLACEMENTS + _EN_REPLACEMENTS
+_GUARANTEE = re.compile("|".join(pattern.pattern for pattern, _ in _REPLACEMENTS), re.I)
+_SENTENCES = re.compile(r"(?<=[。！？!?；;\n])|(?<=\.)(?=\s)")
+_DENIAL = re.compile(
+    r"""(?:(?:并非|不是|不能|无法|不可能|不)(?:完全)?|"""
+    r"""\b(?:is|was|are|were)(?P<neg>\s+not|n['’]t)\s+)[ \t]*(?P<marks>[“‘"'「*]*)$""",
+    re.I,
+)
+
+
+def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
+    """Evaluate each predicate separately. A denial only binds its own claim."""
+    for match in _GUARANTEE.finditer(sentence):
+        start = match.start()
+        denial = _DENIAL.search(sentence, max(0, start - 32), start)
+        prefix = ""
+        if denial:
+            # Only an unambiguous declarative warning is exempt. Do not
+            # leave an outer negation in front of a substituted caution.
+            start = denial.start()
+            outer = _DENIAL.search(sentence, max(0, start - 32), start)
+            if outer is None and not sentence.endswith(("?", "？")):
+                continue
+            if outer:
+                start = outer.start()
+            elif denial["neg"]:
+                start = denial.start("neg")
+                prefix = " "
+            prefix += denial["marks"]
+        phrase = match.group()
+        replacement = next(value for pattern, value in _REPLACEMENTS if pattern.fullmatch(phrase))
+        yield start, match.end(), prefix + replacement
+
+
 def _domain_for_sentence(sentence: str) -> Optional[RiskDomain]:
     if _LEGAL_DOMAIN.search(sentence):
         return "legal"
@@ -94,10 +121,10 @@ def find_unsafe_professional_claims(text: str, language: str = "auto") -> list[s
     del language  # Patterns intentionally recognize both supported languages.
     return [
         sentence.strip()
-        for sentence in re.split(r"(?<=[。！？!?；;\n])|(?<=[.])\s+", text or "")
+        for sentence in _SENTENCES.split(text or "")
         if sentence.strip()
         and _domain_for_sentence(sentence)
-        and _GUARANTEE.search(sentence)
+        and any(_corrections(sentence))
     ]
 
 
@@ -111,18 +138,22 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
         and bool(re.search(r"[A-Za-z]{4}", text))
         and not re.search(r"[\u4e00-\u9fff]", text)
     )
-    parts = re.split(r"(?<=[。！？!?；;\n])|(?<=[.])(?=\s)", text)
+    parts = _SENTENCES.split(text)
     guarded: list[str] = []
     for sentence in parts:
         domain = _domain_for_sentence(sentence)
-        if not domain or not _GUARANTEE.search(sentence):
+        if not domain:
             guarded.append(sentence)
             continue
-
-        replacements = _EN_REPLACEMENTS if english else _ZH_REPLACEMENTS
-        rewritten = sentence
-        for pattern, replacement in replacements:
-            rewritten = pattern.sub(replacement, rewritten)
+        cursor = 0
+        parts_to_keep = []
+        for start, end, replacement in _corrections(sentence):
+            parts_to_keep.extend((sentence[cursor:start], replacement))
+            cursor = end
+        if not cursor:
+            guarded.append(sentence)
+            continue
+        rewritten = "".join(parts_to_keep) + sentence[cursor:]
 
         caution = (
             _EN_LEGAL_CAUTION
