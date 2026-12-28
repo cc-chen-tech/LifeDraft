@@ -3800,6 +3800,14 @@ export interface components {
             start_ms?: number | null;
             /** End Ms */
             end_ms?: number | null;
+            /**
+             * Word Cues
+             * @description Pairs of paragraph-local start time (ms) and zero-based non-whitespace Unicode character index.
+             */
+            word_cues?: [
+                number,
+                number
+            ][];
             /** Media Type */
             media_type?: string | null;
             /** Error Code */

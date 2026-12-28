@@ -21,6 +21,7 @@ def test_scene_capable_provider_exposes_first_segment_before_chapter_finishes() 
         session.add(user)
         session.flush()
         first_visible = {"value": False}
+        live_words = []
         scene_contexts = []
         scene_speeds = []
 
@@ -51,6 +52,8 @@ def test_scene_capable_provider_exposes_first_segment_before_chapter_finishes() 
                             and job.segments[0].status == "ready"
                             and job.segments[0].asset is not None
                         )
+                        if job:
+                            live_words.extend(service.get_job(int(user.user_id), job.job_id).segments[0].word_cues)
                     finally:
                         observer.close()
                 return GeneratedSpeech(
@@ -60,7 +63,7 @@ def test_scene_capable_provider_exposes_first_segment_before_chapter_finishes() 
                     model=self.model,
                     media_type="audio/mpeg",
                     playback_mode="audio",
-                    paragraph_cues=(ParagraphCue(0, 0, 1_000),),
+                    paragraph_cues=(ParagraphCue(0, 0, 1_000, ((10, 0), (650, 3))),),
                 )
 
             def synthesize(self, context, voice_id, speed, on_progress=None):
@@ -71,7 +74,8 @@ def test_scene_capable_provider_exposes_first_segment_before_chapter_finishes() 
                     model=self.model,
                     media_type="audio/mpeg",
                     playback_mode="audio",
-                    paragraph_cues=(ParagraphCue(0, 0, 1_000), ParagraphCue(1, 1_000, 2_000)),
+                    paragraph_cues=(ParagraphCue(0, 0, 1_000, ((10, 0), (650, 3))),
+                                    ParagraphCue(1, 1_000, 2_000, ((20, 0), (720, 4)))),
                 )
 
         text = "第一场已经开始。\n\n第二场还在后台生成。"
@@ -114,6 +118,7 @@ def test_scene_capable_provider_exposes_first_segment_before_chapter_finishes() 
         response = service.process_job(int(user.user_id), int(queued.job_id))
 
         assert first_visible["value"] is True
+        assert live_words == [(10, 0), (650, 3)]
         assert [scene["emotion"] for scene in scene_contexts] == ["calm", "fearful"]
         assert scene_speeds == [1.0, 0.9]
         assert scene_contexts[1]["speed"] == 0.9
@@ -121,6 +126,10 @@ def test_scene_capable_provider_exposes_first_segment_before_chapter_finishes() 
         assert response.status == "ready"
         assert [segment.status for segment in response.segments] == ["ready", "ready"]
         assert response.audio_url == "/api/voice-reading/audio/chapter-final.mp3"
+        session.expire_all()
+        cached = service.get_job(int(user.user_id), queued.job_id)
+        assert cached.segments[0].word_cues == live_words
+        assert cached.segments[1].word_cues == [(20, 0), (720, 4)]
     finally:
         session.rollback()
         session.close()

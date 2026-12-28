@@ -68,6 +68,8 @@ def render_scene(
     if "".join(part["text"] for part in parts) != context["text"]:
         raise ValueError("Cast plan does not match the original paragraph")
     paths = []
+    offsets = []
+    position = 0
     for part in parts:
         if not part["text"].strip():
             continue
@@ -80,6 +82,8 @@ def render_scene(
         if not audio.storage_path or audio.playback_mode != "audio":
             raise RuntimeError("Missing dialogue audio")
         paths.append(audio.storage_path)
+        offsets.append(position)
+        position += len("".join(part["text"].split()))
     return provider.assemble_scenes(
-        paths, {**context, "cast_join": True}, narrator, speed, on_progress=commit
+        paths, {**context, "cast_join": True, "cast_offsets": offsets}, narrator, speed, on_progress=commit
     )

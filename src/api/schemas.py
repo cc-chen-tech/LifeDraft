@@ -400,6 +400,10 @@ class VoiceReadingSegmentResponse(BaseModel):
     duration_ms: Optional[int] = None
     start_ms: Optional[int] = None
     end_ms: Optional[int] = None
+    word_cues: List[tuple[int, int]] = Field(
+        default_factory=list,
+        description="Pairs of paragraph-local start time (ms) and zero-based non-whitespace Unicode character index.",
+    )
     media_type: Optional[str] = None
     error_code: Optional[str] = None
 

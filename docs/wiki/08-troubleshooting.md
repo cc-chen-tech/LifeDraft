@@ -65,6 +65,12 @@
 - `GET /api/voice-reading/jobs/{job_id}` 的章节或段落是否为 `failed`。
 - 音频 URL 是否仍通过同域 `/api/voice-reading/audio/*` 访问。
 
+如果音频正常，但长段落跟不上朗读，请检查以下三点。
+
+- 手动滚动后会暂停跟随。点「回到正在朗读」可恢复。
+- 在任务响应中查看 `segments[].word_cues`。每项为 `[段内起始毫秒, 正文位置]`，位置从零开始，按 Unicode 码点计算，忽略空白、保留标点。播放整章时，先从当前播放毫秒数减去该段的 `start_ms`。单独播放某段时，直接使用段内播放时间。
+- 旧录音或缺少有效时间戳的段落会按进度估算。检查 Model Smoke 报告中语音检查的 `details.word_cue_count`，确认验收样本包含有效时间戳。计数为零时，音频仍可能正常播放。
+
 定位入口：
 
 - 路由：`src/api/routers/voice_reading.py`

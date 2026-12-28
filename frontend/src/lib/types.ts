@@ -122,6 +122,7 @@ export interface VoiceReadingJobResponse {
 
 export interface VoiceReadingSegment {
   paragraph_index: number;
+  word_cues?: [startMs: number, character: number][];
   status: string;
   audio_url?: string | null;
   asset_id?: number | null;

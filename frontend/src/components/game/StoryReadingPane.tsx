@@ -7,7 +7,7 @@ interface Props {
   id: string;
   paragraphs: string[];
   active: number;
-  paragraphProgress: number;
+  characterIndex: number;
   playback: "playing" | "paused" | "idle";
   open: boolean;
   onListen: (index: number) => void;
@@ -15,7 +15,7 @@ interface Props {
 }
 
 export function StoryReadingPane({
-  id, paragraphs, active, paragraphProgress, playback, open, onListen, onReadingEnd,
+  id, paragraphs, active, characterIndex, playback, open, onListen, onReadingEnd,
 }: Props) {
   const pane = useRef<HTMLElement>(null);
   const playing = useRef<HTMLButtonElement>(null);
@@ -46,7 +46,7 @@ export function StoryReadingPane({
     // character in the actual layout, including wraps and short dialogue lines.
     const text = row.firstChild;
     if (!(text instanceof Text) || !text.length) return;
-    const index = Math.max(0, Math.min(text.length - 1, Math.floor(paragraphProgress * text.length)));
+    const index = Math.max(0, Math.min(text.length - 1, characterIndex));
     const range = document.createRange();
     range.setStart(text, index);
     range.setEnd(text, index + 1);
@@ -71,7 +71,7 @@ export function StoryReadingPane({
 
   useLayoutEffect(() => {
     followLine();
-  }, [active, browsing, open, paragraphProgress]);
+  }, [active, browsing, open, characterIndex]);
 
   const started = playback !== "idle";
   useLayoutEffect(() => {
@@ -102,11 +102,16 @@ export function StoryReadingPane({
     observer.observe(row);
     if (cover) observer.observe(cover);
     if (transport) observer.observe(transport);
+    // Returning mid-gesture can leave a native Home or momentum scroll in
+    // flight. Recheck once it settles, even if the audio is still paused.
+    const settle = () => followLine();
+    container.addEventListener("scrollend", settle);
     // The pane can stay at its CSS minimum as the available screen shrinks.
     window.addEventListener("resize", revealPane);
     viewport?.addEventListener("resize", revealPane);
     return () => {
       observer.disconnect();
+      container.removeEventListener("scrollend", settle);
       window.removeEventListener("resize", revealPane);
       viewport?.removeEventListener("resize", revealPane);
     };

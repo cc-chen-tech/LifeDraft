@@ -16,6 +16,8 @@ from config.settings import PROJECT_ROOT
 
 PlaybackMode = Literal["audio", "unavailable"]
 ProgressCallback = Callable[[], None]
+# Start time within the paragraph (ms), index among non-space Unicode characters.
+WordCues = tuple[tuple[int, int], ...]
 MIN_DETERMINISTIC_AUDIO_DURATION_SECONDS = 8.0
 
 
@@ -53,6 +55,24 @@ class ParagraphCue:
     paragraph_index: int
     start_ms: int
     end_ms: int
+    word_cues: WordCues = ()
+
+
+def validated_word_cues(raw: object, duration_ms: int) -> WordCues:
+    """An optional timing error must never invalidate a playable recording."""
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    words: list[tuple[int, int]] = []
+    for pair in raw:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            return ()
+        ms, index = pair
+        if type(ms) is not int or type(index) is not int or not 0 <= ms < duration_ms or index < 0:
+            return ()
+        if words and (ms <= words[-1][0] or index <= words[-1][1]):
+            return ()
+        words.append((ms, index))
+    return tuple(words)
 
 
 class StoryTTSProvider(Protocol):
