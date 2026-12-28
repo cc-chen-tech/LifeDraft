@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 from src.game.continuity_ledger import _story_hash
 from src.game.daily_timeline import build_daily_timeline
@@ -26,8 +26,8 @@ class Chapter:
     summary: str
     choice: str
     date_info: dict[str, Any]
-    week: int | None = None
-    turn: int | None = None
+    week: Optional[int] = None
+    turn: Optional[int] = None
     story: str = ""
     decision: dict[str, Any] = field(default_factory=dict)
 
@@ -36,7 +36,7 @@ class Chapter:
 class History:
     current: dict[str, Any] = field(default_factory=dict)
     dates: dict[str, str] = field(default_factory=dict)
-    target_days: set[int] = field(default_factory=set)
+    target_events: Optional[set[str]] = None
     events: list[Chapter] = field(default_factory=list)
 
 
@@ -58,7 +58,9 @@ def _calendar(timeline: Any) -> dict[str, Any]:
 def _decision(day: Mapping[str, Any]) -> dict[str, Any]:
     # Only expose the chosen option and applied changes, never the option list,
     # speculative effects, prefetched text or generated postprocessing.
-    fields: dict[str, Any] = {}
+    # Even a choice whose entire text was removed by the financial filter
+    # still represents one real settlement.
+    fields: dict[str, Any] = {"choice_recorded": True}
     selected = day.get("choice_option_index")
     if type(selected) is int and selected >= 0:
         fields["option_number"] = selected + 1
@@ -163,6 +165,12 @@ def _date_parts(match: re.Match[str]) -> tuple[int, int, int]:
     return _number(year or "0"), _number(month), _number(day)
 
 
+def is_calendar_answer(reply: str) -> bool:
+    """A date-only answer need not share two consecutive words with a calendar."""
+    text = reply.strip(" \n。.！!")
+    return bool(_DATE.fullmatch(text) or re.fullmatch(rf"(?:公元)?{_NUM}\s*[年月日号]", text))
+
+
 def unsupported_values(reply: str, support: str) -> list[str]:
     # A date is a unit. Do not construct a new date from independent numbers
     # such as an option number and the year and month of a different event.
@@ -171,6 +179,21 @@ def unsupported_values(reply: str, support: str) -> list[str]:
         year, month, day = _date_parts(match)
         if not any((not year or y == year) and (m, d) == (month, day) for y, m, d in dates):
             return [match[0].strip()]
+
+    # Match stand-alone components by unit. The 08 in 0690-08-14
+    # supports "8月", not "8号", "8年", or "8封信".
+    component = re.compile(rf"(?<![第\d])({_NUM})\s*([年月日号])")
+    if dates:
+        components = {(idx, n) for d in dates for idx, n in enumerate(d) if n}
+        units = {"年": 0, "月": 1, "日": 2, "号": 2}
+        components.update(
+            (units[unit], _number(n)) for n, unit in component.findall(_DATE.sub("", support))
+        )
+        reply = _DATE.sub("", reply)
+        for match in component.finditer(reply):
+            if (units[match[2]], _number(match[1])) not in components:
+                return [match[0]]
+        reply = component.sub("", reply)
 
     def values(text: str) -> set[str]:
         text = _DATE.sub("", text)
@@ -192,6 +215,7 @@ def _target_days(question: str, clock: dict[str, Any]) -> set[int]:
     if not clock:
         return set()
     targets = {_number(n) for n in re.findall(rf"第\s*({_NUM})\s*[天日章]", question)}
+    targets.update(int(n) for n in re.findall(r"\bday\s+(\d{1,3})\b", question, re.I))
     if re.search(r"开局|一开始|最初|first day", question, re.I):
         targets.add(1)
     if re.search(r"昨天|昨日|上一次|上次|上一章|上回|yesterday", question, re.I):
@@ -247,6 +271,10 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
             if not 0 <= info["day_index"] < clock["completed_days"]:
                 continue
             info["day_number"] = info["day_index"] + 1
+        if "day_number" not in info:
+            for key_name, label in (("week", "week_number"), ("round", "round_number")):
+                if type(row.get(key_name)) is int and row[key_name] >= 0:
+                    info[label] = row[key_name] + 1
         chapters[key] = Chapter(
             key,
             _text(row.get("summary")),
@@ -263,10 +291,18 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
             "day_number": clock["day_number"],
             "week_number": clock["week_number"],
             "completed_days": clock["completed_days"],
-            "choice_count": sum(bool(ch.choice) for ch in chapters.values()),
+            "choice_count": sum(bool(ch.choice or ch.decision) for ch in chapters.values()),
         }
     terms = _terms(question)
-    history.target_days = _target_days(question, clock)
+    targets = _target_days(question, clock)
+    weeks = {_number(n) for n in re.findall(rf"第\s*({_NUM})\s*周", question)}
+    weeks.update(int(n) for n in re.findall(r"\bweek\s+(\d{1,3})\b", question, re.I))
+    rounds = {_number(n) for n in re.findall(rf"第\s*({_NUM})\s*(?:回合|轮)", question)}
+    rounds.update(int(n) for n in re.findall(r"\bround\s+(\d{1,3})\b", question, re.I))
+    if weeks and targets and not rounds and clock and re.search(r"周\s*第", question):
+        rounds, targets = targets, set()
+    if targets or weeks or rounds:
+        history.target_events = set()
     ordered = sorted(
         chapters.values(),
         key=lambda c: (
@@ -278,7 +314,19 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
         when = _text(ch.date_info.get("story_date"))
         if when:
             history.dates[ch.event_id] = when
-        hit = type(ch.date_info.get("day_number")) is int and ch.date_info["day_number"] in history.target_days
+        number = ch.date_info.get("day_number")
+        if type(number) is int:
+            week, turn = divmod(number - 1, 7)
+            week, turn = week + 1, turn + 1
+        else:
+            week, turn = ch.date_info.get("week_number", 0), ch.date_info.get("round_number", 0)
+        hit = (type(number) is int and number in targets) or (
+            bool(weeks or rounds)
+            and (not weeks or week in weeks)
+            and (not rounds or turn in rounds)
+        )
+        if hit and history.target_events is not None:
+            history.target_events.add(ch.event_id)
         text = ((ch.story or ch.summary) + "\n" + ch.choice).lower()
         scores[ch.event_id] = (
             hit,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from datetime import date, timedelta
 
@@ -21,7 +20,7 @@ from src.game.state import PlayerState
 pytestmark = [pytest.mark.unit]
 
 
-def _settled() -> PlayerState:
+def _settled(choice: str = "请苏敏留下核对纸样") -> PlayerState:
     player = PlayerState(
         player_name="林岚",
         energy=50,
@@ -36,7 +35,8 @@ def _settled() -> PlayerState:
         revision=2,
         story_date="0690-08-13",
         event_description=(
-            "城里下了三天雨。" * 40 + "纸坊掌柜验过纸，说这张黄麻纸帘纹是旧式的。苏敏说要去找师傅，还没动身。"
+            "城里下了三天雨。" * 40
+            + "纸坊掌柜验过纸，说这张黄麻纸帘纹是旧式的。苏敏说要去找师傅，还没动身。"
         ),
         options=[
             EventOption(
@@ -44,7 +44,7 @@ def _settled() -> PlayerState:
                 likely_choice=True,
                 effects={"relationships": {"苏敏": 9}},
             ),
-            EventOption(text="请苏敏留下核对纸样", effects={"relationships": {"苏敏": -3}}),
+            EventOption(text=choice, effects={"relationships": {"苏敏": -3}}),
         ],
     )
     DailyChoiceProcessor(
@@ -312,3 +312,73 @@ def test_story_reference_to_last_year_does_not_authorize_next_year():
     }
     provider = _EvidenceProvider("查的是明年秋天的旧案。", "event:old")
     assert AssistantGroundingService(provider).answer("查的是什么？", player).uncertain
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "8月。",
+        "0690-08-14",
+        "八月十四日。",
+        "现在是8月。",
+        "现在是八月。",
+        "现在是公元690年。",
+        "今天是14号。",
+        "今天是八月十四日。",
+    ],
+)
+def test_cited_calendar_supports_individual_date_components(reply):
+    provider = _EvidenceProvider(reply, "timeline:current")
+    assert not AssistantGroundingService(provider).answer("今天几号？", _settled()).uncertain
+
+
+@pytest.mark.parametrize(
+    "claim",
+    ["现在是14月。", "今天是8号。", "今天是8月13日。", "现在是公元14年。", "今天寄了8封信。"],
+)
+def test_calendar_components_are_not_interchangeable_or_evidence_for_counts(claim):
+    provider = _EvidenceProvider(claim, "timeline:current")
+    assert AssistantGroundingService(provider).answer("今天几号？", _settled()).uncertain
+
+
+def test_filtered_selection_still_counts_as_a_completed_choice():
+    player = _settled("支付10元买书")
+    assert not player.continuity_ledger["timeline"][0]["choice"]
+    evidence = AssistantEvidence.from_player_state(player)
+    assert "10元" not in evidence.render()
+    assert evidence.records["timeline:current"].metadata["choice_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "第2周第二轮我选了什么？",
+        "第2周第2回合我选了什么？",
+        "What did I choose in week 2, round 2?",
+    ],
+)
+def test_week_and_round_are_ranked_before_truncation(question):
+    player = {
+        "continuity_ledger": {
+            "timeline": [
+                {
+                    "event_id": f"w{w}-r{r}",
+                    "status": "committed",
+                    "week": w,
+                    "round": r,
+                    "summary": "同一天气。",
+                    "choice": "送信" if (w, r) == (1, 1) else "看书",
+                }
+                for w in range(15)
+                for r in range(3)
+            ]
+        }
+    }
+    evidence = AssistantEvidence.from_player_state(player, message=question)
+    item = evidence.records["event:w1-r1"]
+    assert item.metadata["date_info"]["week_number"] == 2
+    assert item.metadata["date_info"]["round_number"] == 2
+    provider = _EvidenceProvider("第2周第2回合你选了送信。", "event:w1-r1")
+    assert not AssistantGroundingService(provider).answer(question, player).uncertain
+    unrelated = _EvidenceProvider("你选了看书。", "event:w14-r1")
+    assert AssistantGroundingService(unrelated).answer(question, player).uncertain
