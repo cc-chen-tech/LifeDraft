@@ -172,6 +172,13 @@ def is_calendar_answer(reply: str) -> bool:
 
 
 def unsupported_values(reply: str, support: str) -> list[str]:
+    # Only strip consecutive list markers at the beginning of lines. Numbers
+    # inside an item, including decimal quantities, still need evidence.
+    marker = re.compile(r"(?m)^[ \t]*(\d{1,3})(?:[.)）][ \t]+|、[ \t]*)")
+    labels = marker.findall(reply)
+    if len(labels) > 1 and labels == [str(i + 1) for i in range(len(labels))]:
+        reply = marker.sub("", reply)
+
     # A date is a unit. Do not construct a new date from independent numbers
     # such as an option number and the year and month of a different event.
     dates = {_date_parts(m) for m in _DATE.finditer(support)}
@@ -293,6 +300,14 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
             "completed_days": clock["completed_days"],
             "choice_count": sum(bool(ch.choice or ch.decision) for ch in chapters.values()),
         }
+        flags = [
+            ch.decision["recommendation_selected"]
+            for ch in chapters.values()
+            if "recommendation_selected" in ch.decision
+        ]
+        if flags:
+            history.current["recommendation_taken_count"] = flags.count(True)
+            history.current["recommendation_skipped_count"] = flags.count(False)
     terms = _terms(question)
     targets = _target_days(question, clock)
     weeks = {_number(n) for n in re.findall(rf"第\s*({_NUM})\s*周", question)}
@@ -310,6 +325,8 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
         ),
     )
     scores = {}
+    skipped = bool(re.search(r"(?:没|未|不|放弃|拒绝).{0,5}推荐", question))
+    first = bool(re.search(r"第一次|首次|最早|first time", question, re.I))
     for index, ch in enumerate(ordered):
         when = _text(ch.date_info.get("story_date"))
         if when:
@@ -330,6 +347,8 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
         text = ((ch.story or ch.summary) + "\n" + ch.choice).lower()
         scores[ch.event_id] = (
             hit,
+            skipped and ch.decision.get("recommendation_selected") is False,
+            -index if first and skipped else 0,
             len(_terms(text) & terms) if len(terms) > 64 else sum(term in text for term in terms),
             index,
         )

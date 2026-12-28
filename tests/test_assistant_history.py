@@ -382,3 +382,87 @@ def test_week_and_round_are_ranked_before_truncation(question):
     assert not AssistantGroundingService(provider).answer(question, player).uncertain
     unrelated = _EvidenceProvider("你选了看书。", "event:w14-r1")
     assert AssistantGroundingService(unrelated).answer(question, player).uncertain
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "当时是谁在纸坊验过纸？",
+        "那天是谁说帘纹是旧式的？",
+        "之前说的苏敏是谁？",
+    ],
+)
+def test_scene_question_does_not_turn_context_before_who_into_a_name(question):
+    provider = _EvidenceProvider("纸坊掌柜验过纸，苏敏说要去找师傅。")
+    result = AssistantGroundingService(provider).answer(question, _settled())
+    assert provider.calls == 1 and not result.uncertain
+
+
+def test_contextual_name_still_requires_citations_about_that_person():
+    provider = _EvidenceProvider("纸坊掌柜验过纸。")
+    result = AssistantGroundingService(provider).answer("之前说的李华是谁？", _settled())
+    assert result.uncertain and not provider.calls
+
+
+@pytest.mark.parametrize(
+    "prefix,second,expected",
+    [("1. ", "2. ", True), ("1、", "2、", True), ("1. ", "9. ", False)],
+)
+def test_numbered_list_markers_are_not_new_claims(prefix, second, expected):
+    player = {
+        "continuity_ledger": {
+            "timeline": [
+                {"event_id": "a", "status": "committed", "summary": "核对纸样。看过帘纹。"}
+            ]
+        }
+    }
+    provider = _EvidenceProvider(f"{prefix}核对纸样。\n{second}看过帘纹。", "event:a")
+    result = AssistantGroundingService(provider).answer("做了哪些事？", player)
+    assert result.uncertain is not expected
+    provider = _EvidenceProvider("1. 核对纸样。\n2. 看过12份帘纹。", "event:a")
+    assert AssistantGroundingService(provider).answer("做了哪些事？", player).uncertain
+
+
+def test_first_non_recommended_choice_and_totals_survive_truncation():
+    player = _long_game()
+    for i, day in enumerate(player["day_history"]):
+        day["recommendation_selected"] = i < 9 or i % 2 == 0
+    question = "我哪天第一次没有选推荐选项？"
+    evidence = AssistantEvidence.from_player_state(player, message=question)
+    assert evidence.records["event:ev-9"].metadata["recommendation_selected"] is False
+    clock = evidence.records["timeline:current"].metadata
+    assert clock["recommendation_skipped_count"] == 331
+    assert clock["recommendation_taken_count"] == 340
+
+
+def test_my_choice_needs_citations_from_the_actual_selection():
+    provider = _EvidenceProvider("你选择去找苏敏。", "state:relationships:苏敏")
+    result = AssistantGroundingService(provider).answer("我昨天的选择是什么？", _settled())
+    assert result.uncertain
+
+
+@pytest.mark.parametrize("verb", ["就是", "也是", "正是", "便是"])
+def test_copula_does_not_become_part_of_the_name(verb):
+    player = _settled()
+    provider = _EvidenceProvider(f"苏敏{verb}要去找师傅的人。")
+    assert not AssistantGroundingService(provider).answer("苏敏是谁？", player).uncertain
+    provider = _EvidenceProvider(f"李华{verb}要去找师傅的人。")
+    assert AssistantGroundingService(provider).answer("谁要去找师傅？", player).uncertain
+
+
+def test_calendar_citation_supports_recommendation_totals():
+    provider = _EvidenceProvider("你选了推荐项 0 次，没选推荐项 1 次。", "timeline:current")
+    result = AssistantGroundingService(provider).answer("按推荐选了几次？", _settled())
+    assert not result.uncertain
+
+
+@pytest.mark.parametrize("question", ["我一共选了几次？", "我选了多少次？"])
+def test_aggregate_count_can_cite_calendar_even_if_all_choice_text_is_filtered(question):
+    player = _settled("支付10元买书")
+    provider = _EvidenceProvider("你一共做了1次选择。", "timeline:current")
+    result = AssistantGroundingService(provider).answer(question, player)
+    assert not result.uncertain and provider.calls == 1
+    assert "10元" not in AssistantEvidence.from_player_state(player, message=question).render()
+    # Asking for the selected option, including a mixed question, still needs it.
+    for choice_question in ["我选了什么？", "我选了几次，最后我选了什么？"]:
+        assert AssistantGroundingService(provider).answer(choice_question, player).uncertain
