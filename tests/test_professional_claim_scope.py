@@ -217,3 +217,24 @@ def test_a_gap_between_formatting_marks_does_not_change_polarity(gap):
 def test_a_warning_must_not_inherit_a_different_negation(text):
     assert not find_unsafe_professional_claims(text)
     assert apply_professional_risk_guardrail(text, "zh") == text
+
+
+@pytest.mark.parametrize("condition", ["没有麻醉时", "没有准备就", "没有一种麻醉时", "没有签字就"])
+def test_conditional_warning_keeps_the_whole_condition(condition):
+    text = f"医生说{condition}手术不是零风险。"
+    assert not find_unsafe_professional_claims(text)
+    assert apply_professional_risk_guardrail(text, "zh") == text
+    assert normalize_generated_story(text, language="zh") == text
+
+
+@pytest.mark.parametrize("modifier", ["绝对安全", "零风险", "绝对安全且零风险"])
+def test_nested_guarantees_cannot_reintroduce_an_earlier_span(modifier):
+    text = f"医生说没有一种{modifier}的药物不是零风险的。"
+    assert find_unsafe_professional_claims(text)
+    result = apply_professional_risk_guardrail(text, "zh")
+    assert result.startswith("医生说") and result.count("药物") == 1
+    assert all(phrase not in result for phrase in ("没有一种", "零风险", "绝对安全", "不是"))
+    assert result.count("安全性仍需审慎评估") == int("绝对安全" in modifier)
+    assert result.count("存在现实风险和不确定性") == 1 + int("零风险" in modifier)
+    assert not find_unsafe_professional_claims(result)
+    assert apply_professional_risk_guardrail(result, "zh") == result

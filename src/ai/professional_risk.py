@@ -94,6 +94,25 @@ _DENIAL = re.compile(
 )
 
 
+def _negative_subject(sentence: str, begin: int, end: int) -> Optional[re.Match[str]]:
+    subject = _NEGATED_SUBJECT.search(sentence, begin, end)
+    if not subject:
+        return None
+    phrase = subject["noun"] or subject["bare"]
+    if not phrase:
+        return subject
+    # A condition scopes the warning, not the subject. A bare string of
+    # ideographs alone is not evidence of a negative noun phrase.
+    if re.search(r"(?:时|就)(?=.)", phrase):
+        return None
+    if subject["bare"]:
+        from src.game.world_projection_coverage import _pos_tokens
+
+        if len(_pos_tokens(phrase)) != 1:
+            return None
+    return subject
+
+
 def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
     """Evaluate each predicate separately. A denial only binds its own claim."""
     for match in _GUARANTEE.finditer(sentence):
@@ -108,16 +127,21 @@ def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
             window = max(0, start - 32)
             outer = _DENIAL.search(sentence, window, start)
             if not outer and not denial["neg"]:
-                outer = _NEGATED_SUBJECT.search(sentence, window, start)
+                outer = _negative_subject(sentence, window, start)
             if outer is None and not sentence.endswith(("?", "？")):
                 continue
             if outer:
-                start = outer.start()
                 groups = outer.groupdict()
-                prefix = groups.get("noun") or groups.get("bare") or ""
-                if prefix and re.match(r"的(?=[。！？；，、”」]|$)", sentence[end:]):
-                    end += 1
-                prefix += outer["marks"]
+                noun = "noun" if groups.get("noun") else "bare"
+                if groups.get(noun):
+                    # Remove the quantifier separately. Leave the subject in
+                    # place so corrections inside it are never copied back.
+                    yield outer.start(), outer.start(noun), ""
+                    if re.match(r"的(?=[。！？；，、”」]|$)", sentence[end:]):
+                        end += 1
+                else:
+                    start = outer.start()
+                    prefix = outer["marks"]
             elif denial["neg"]:
                 start = denial.start("neg")
                 prefix = " "
@@ -166,7 +190,12 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
             continue
         cursor = 0
         parts_to_keep: list[str] = []
-        for start, end, replacement in _corrections(sentence):
+        # Predicate corrections are disjoint. A preceding quantifier may
+        # itself be inside another corrected claim, which takes precedence.
+        edits = sorted(_corrections(sentence), key=lambda edit: (edit[0], -edit[1]))
+        for start, end, replacement in edits:
+            if start < cursor:
+                continue
             parts_to_keep.extend((sentence[cursor:start], replacement))
             cursor = end
         if not cursor:
