@@ -16,15 +16,18 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, Optional
 
 from fastapi import HTTPException
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE
 from src.api.session_store import GameLoopSession, session_store
-from src.database.models import GameState, SessionLocal  # ★ 添加 SessionLocal 导入
+from src.database.models import SessionLocal
 from src.database.singletons import get_game_db
+from src.database.state_repository import latest_snapshot_branch
 from src.game.daily_timeline import is_daily_timeline
 from src.game.game_loop import GameLoop
+from src.game.story_edit import story_source_digest
 from src.observability.request_context import bind_current_context
 from src.utils.language import detect_language_from_state
 
@@ -47,25 +50,25 @@ def _require_current_branch(
 ) -> None:
     # A hot worker only needs the latest branch, never the full story and history.
     with SessionLocal() as db:
-        row = (
-            db.query(GameState.state_json["save_branch"].as_string())
-            .filter(GameState.game_id == game_id)
-            .order_by(GameState.state_id.desc())
-            .first()
-        )
-    if row is None:
+        branch = latest_snapshot_branch(db, game_id)
+    if branch is None:
         # An unpersisted draft cannot authorize a write. Its absence also
         # cannot prove a rewind, so keep the in-memory owner intact.
         initial = get_game_db().load_game_state(game_id)
         if not initial:
             raise HTTPException(status_code=409, detail=STALE)
         branch = initial.get("save_branch")
-    else:
-        branch = row[0]
     if (branch or "original") != expected:
         if owner is not None:
             session_store.remove_if_current(*owner)
         raise HTTPException(status_code=409, detail=STALE)
+
+
+class StoryDeliveryUnavailable(HTTPException):
+    """A committed result may still be replayable after a transient read failure."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=503, detail="Could not verify the saved story. Please retry.")
 
 
 @asynccontextmanager
@@ -85,16 +88,27 @@ async def story_delivery(
                 )
             except HTTPException as exc:
                 raise EventGenerationConflict(STALE) from exc
+            except SQLAlchemyError as exc:
+                raise StoryDeliveryUnavailable() from exc
             # put() can reuse the wrapper while the branch lookup is in flight.
             if (
-                session.retired or session.preview is not None or session.game_loop is not loop
+                not session_store.allows_delivery(session, loop)
                 or loop.player_state is None or (loop.player_state.save_branch or "original") != source_branch
             ):
                 raise EventGenerationConflict(STALE)
 
 
+def regeneration_replay_only(loop: GameLoop, source_digest: Optional[str]) -> bool:
+    """A matching digest includes the branch. Older digests can only recover a receipt."""
+    branch = getattr(loop.player_state, "save_branch", None)
+    return bool(branch) and (
+        not source_digest or loop.current_event is None
+        or source_digest != story_source_digest(loop.current_event, branch)
+    )
+
+
 def discard_rewound_session(session: Optional[GameLoopSession], loop: GameLoop) -> None:
-    """A rejected choice can be the first signal of a rewind on another worker."""
+    """A rejected story operation can be the first signal of a rewind on another worker."""
     if session is None or session.retired or session.game_loop is not loop or loop.player_state is None:
         return
     try:
@@ -104,13 +118,13 @@ def discard_rewound_session(session: Optional[GameLoopSession], loop: GameLoop) 
     except HTTPException:
         return
     except Exception as exc:
-        # A failed cleanup cannot mask the original choice conflict.
-        logger.warning("Could not verify choice branch error_type=%s", type(exc).__name__)
+        # A failed cleanup cannot mask the original conflict.
+        logger.warning("Could not verify story branch error_type=%s", type(exc).__name__)
 
 
 def bind_cold_session(
     game_id: int, user_id: Optional[int], loop: GameLoop, language: str,
-    state_data: Dict[str, Any], *, source_branch: Optional[str] = None,
+    state_data: Dict[str, Any], *, story_action: bool = False,
 ) -> GameLoopSession:
     """Publish only a current, privately loaded candidate. Only the winner may run recovery."""
     owner = None
@@ -123,7 +137,7 @@ def bind_cold_session(
             )
         if current.game_loop is not loop:
             require_confirmed_session(current)
-            if source_branch is not None:
+            if story_action:
                 raise HTTPException(status_code=409, detail=STALE)
             return current
 
@@ -169,7 +183,9 @@ class SessionService:
         return session_store.get(game_id, user_id)
 
     def get_or_restore(
-        self, game_id: int, user_id: Optional[int] = None, *, source_branch: Optional[str] = None
+        self, game_id: int, user_id: Optional[int] = None, *,
+        source_branch: Optional[str] = None, unbound_story: bool = False,
+        regeneration_source: Optional[str] = None,
     ) -> GameLoopSession:
         """获取 session，如果不存在则从数据库恢复。
 
@@ -186,7 +202,7 @@ class SessionService:
         session = session_store.get(game_id, user_id)
         require_confirmed_session(session)
         if session is not None:
-            if source_branch is not None:
+            if source_branch is not None or unbound_story:
                 loop = session.game_loop
                 state = loop.player_state
                 if state is None:
@@ -195,7 +211,7 @@ class SessionService:
                 # A stale client cannot evict a healthy worker. A persistent
                 # branch mismatch alone can invalidate this exact owner.
                 _require_current_branch(game_id, branch, owner=(session, loop))
-                if source_branch != branch:
+                if source_branch is not None and source_branch != branch:
                     raise HTTPException(status_code=409, detail=STALE)
             return session
 
@@ -204,10 +220,15 @@ class SessionService:
         logger.debug(
             f"Session not in memory for game_id={game_id}, attempting auto-restore from database..."
         )
-        return self._restore_from_database(game_id, user_id, source_branch=source_branch)
+        return self._restore_from_database(
+            game_id, user_id, source_branch=source_branch, unbound_story=unbound_story,
+            regeneration_source=regeneration_source,
+        )
 
     def _restore_from_database(
-        self, game_id: int, user_id: Optional[int], *, source_branch: Optional[str] = None
+        self, game_id: int, user_id: Optional[int], *,
+        source_branch: Optional[str] = None, unbound_story: bool = False,
+        regeneration_source: Optional[str] = None,
     ) -> GameLoopSession:
         """从数据库恢复游戏状态到内存 session。
 
@@ -242,14 +263,24 @@ class SessionService:
             game_loop = GameLoop(language=language)
             bind_daily_worker(game_loop, game_id)
             game_loop.load_game(state_data, resume_workers=False)
+            if unbound_story and regeneration_replay_only(game_loop, regeneration_source):
+                # Receipt lookups must not adopt the save or schedule recovery.
+                require_confirmed_session(session_store.get(game_id, user_id))
+                return GameLoopSession(game_loop, game_id, user_id, language=language)
+            story_action = source_branch is not None or unbound_story
             session = bind_cold_session(
-                game_id, user_id, game_loop, language, state_data, source_branch=source_branch,
+                game_id, user_id, game_loop, language, state_data, story_action=story_action,
             )
             if session.game_loop is not game_loop:
                 return session
             logger.info(
                 f"Auto-restored session from database: game_id={game_id}, has_current_event={game_loop.current_event is not None}"
             )
+
+            # A queued command can be a receipt replay or be superseded before
+            # delivery. Only an ordinary restore should launch speculative image work.
+            if story_action:
+                return session
 
             # ★ 检查并补充缺失的场景插画（改为异步延迟执行，避免阻塞 API 响应）
             def check_illustrations() -> None:

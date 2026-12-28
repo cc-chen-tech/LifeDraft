@@ -208,6 +208,21 @@ class SessionStore:
 
     # ---- public API ----
 
+    def allows_delivery(self, session: GameLoopSession, loop: GameLoop) -> bool:
+        """A detached receipt reader can outlive both a preview and its dismissal."""
+        with self._lock:
+            current = self._sessions.get(self.make_key(session.game_id, session.user_id))
+            return (
+                not session.retired and session.preview is None and session.game_loop is loop
+                and (current is None or current is session)
+            )
+
+    def has_pending_preview(self, game_id: int, user_id: Optional[int]) -> bool:
+        """Receipt-only readers are detached and never get retired by a new preview."""
+        with self._lock:
+            current = self._sessions.get(self.make_key(game_id, user_id))
+            return current is not None and not current.is_expired and current.preview is not None
+
     def get(
         self, game_id: int, user_id: Optional[int] = None
     ) -> Optional[GameLoopSession]:

@@ -8,13 +8,13 @@ import logging
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from threading import Event, Thread
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional, cast
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.database.models import Game, RegenerationReceipt, SessionLocal
-from src.database.state_repository import StaleGameState, StateRepository
+from src.database.state_repository import StaleGameState, StateRepository, latest_snapshot_branch
 from src.game.daily_enrichment import settled_record_identity
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 from src.game.state import PlayerState
@@ -61,12 +61,27 @@ def _chapter_digest(state: PlayerState) -> str:
     )
 
 
-def reserve_or_replay(game_id: int, user_id: Optional[int], digest: str) -> Optional[int]:
+def reserve_or_replay(
+    game_id: int, user_id: Optional[int], digest: str, *, expected_branch: Optional[str] = None,
+    require_owner: Optional[Callable[[], None]] = None,
+) -> Optional[int]:
     """Reserve before provider I/O. Another process cannot claim the same operation."""
     with SessionLocal.begin() as db:
         game = StateRepository._lock_game_for_projection_merge(db, game_id)
         if game is None or game.user_id != user_id:
             raise StaleGameState("stale_regeneration")
+        # A pending preview retires the owner without changing the saved branch.
+        # Never wait for the game mutex here: confirmation takes it before writing.
+        if require_owner is not None:
+            require_owner()
+        # Admission can precede dispatch by an arbitrary time. Use the same
+        # transaction as the reservation so a rewind cannot slip between them.
+        branch = latest_snapshot_branch(db, game_id)
+        if branch is None:
+            initial = cast(Optional[dict[str, Any]], game.initial_state)
+            branch = (initial or {}).get("save_branch") or "original"
+        if branch != (expected_branch or "original"):
+            raise StaleGameState("stale_save_branch")
         rows = list(
             db.scalars(
                 select(RegenerationReceipt)
@@ -100,6 +115,8 @@ def reserve_or_replay(game_id: int, user_id: Optional[int], digest: str) -> Opti
         )
         db.add(receipt)
         db.flush()
+        if require_owner is not None:
+            require_owner()
         return receipt.receipt_id
 
 
@@ -158,6 +175,17 @@ def publish_receipt(db: Session, game_id: int, receipt_id: int, state: PlayerSta
     supersede_receipt(db, game_id)
     row.result_digest = _chapter_digest(state)
     row.pending_until = None
+
+
+def release_unstarted_receipt(game_id: int, receipt_id: int) -> None:
+    """A preview won after reservation commit but before the producer took the game lock."""
+    with SessionLocal.begin() as db:
+        db.query(RegenerationReceipt).filter(
+            RegenerationReceipt.game_id == game_id,
+            RegenerationReceipt.receipt_id == receipt_id,
+            RegenerationReceipt.pending_until.is_not(None),
+            RegenerationReceipt.result_digest.is_(None),
+        ).delete()
 
 
 def fail_receipt(receipt_id: int) -> None:

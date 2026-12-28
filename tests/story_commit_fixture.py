@@ -87,3 +87,20 @@ def saved_story(*responses, daily=True, current=True):
         finally:
             session_store.remove(game_id, user_id)
             loop.shutdown()
+
+
+@contextmanager
+def refuse_write(game_id, *, delete_scene=False):
+    engine = SessionLocal.kw["bind"]
+    assert engine.dialect.name == "sqlite" and type(game_id) is int
+    target = "DELETE ON scene_images WHEN OLD" if delete_scene else "INSERT ON game_states WHEN NEW"
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            f"CREATE TRIGGER reject_write_{game_id} BEFORE {target}.game_id = {game_id} "
+            "BEGIN SELECT RAISE(ABORT, 'controlled write refusal'); END"
+        )
+    try:
+        yield
+    finally:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(f"DROP TRIGGER reject_write_{game_id}")
