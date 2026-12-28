@@ -180,13 +180,13 @@ _DATE_ANCHOR = re.compile(_TODAY_WORDING)
 # Direct policy claims also support years before 1000 and exact numeric days.
 _DIRECT_DATE = re.compile(rf"{_DATE_GAP}(?P<point>(?:(\d{{1,4}})年)?{_MONTH_VALUE}){_INTERVAL}")
 _NUMERIC_DAY = re.compile(_HORIZONTAL_SPACE + r"(\d{1,2})日")
-_DATE_CLAUSE_BREAK = re.compile(r"[。！？.!?\n；;，,]")
+_DATE_CLAUSE_BOUNDARY = re.compile(r"[。！？.!?\n；;，,]")
 _LUNAR_DATE = re.compile(r"(?:农历|阴历)(?:算)?$")
 
 
 def _uses_lunar_calendar(prefix: str) -> bool:
     # Only the immediately preceding calendar qualifier can change the frame.
-    clause = _DATE_CLAUSE_BREAK.split(prefix.rstrip("，, \t\n"))[-1]
+    clause = _DATE_CLAUSE_BOUNDARY.split(prefix.rstrip("，, \t\n"))[-1]
     return bool(_LUNAR_DATE.search(clause) and not re.search(r"非|不|并未|没有", clause))
 
 
@@ -216,7 +216,7 @@ def _is_date_assertion(
             return False
     if _uses_lunar_calendar(before):
         return False
-    clause = _DATE_CLAUSE_BREAK.split(before)[-1]
+    clause = _DATE_CLAUSE_BOUNDARY.split(before)[-1]
     return not re.search(r"假如|假设|如果|倘若|要是|也许|可能|计划|准备|打算|预计", clause)
 
 
@@ -248,7 +248,7 @@ def anchored_date_conflict(clause: re.Match[str], today: date, *, source: str) -
         start = clause.start()
         while start and text[start - 1] in "，, \t\n":
             start -= 1
-        while start and not _DATE_CLAUSE_BREAK.match(text, start - 1):
+        while start and not _DATE_CLAUSE_BOUNDARY.match(text, start - 1):
             start -= 1
         if _is_date_assertion(match, text[start:anchor.start()], anchored=True, unquoted=True):
             return True
