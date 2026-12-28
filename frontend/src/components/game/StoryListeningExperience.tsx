@@ -371,8 +371,8 @@ function StoryListeningSession({
     });
   };
 
-  const cancelActivePlayback = () => {
-    metadataSeekRef.current = null;
+  const cancelActivePlayback = ({ preserveSeek = false } = {}) => {
+    if (!preserveSeek) metadataSeekRef.current = null;
     blockedPreloadRef.current = null;
     clearRecoveryWatchdog();
     playbackGenerationRef.current += 1;
@@ -1219,12 +1219,15 @@ function StoryListeningSession({
   };
 
   const pauseNarration = (audio: HTMLAudioElement) => {
-    // During a reconnect load() may already have reset currentTime to zero.
-    const resumeMs = audio.currentTime > 0 ? audio.currentTime * 1000 : pendingResumePositionRef.current ?? 0;
+    // load() resets the clock. After metadata arrives WebKit can still drop
+    // the seek to zero, so keep its target until seeked/canplay confirms it.
+    const seek = metadataSeekRef.current;
+    const resumeMs = audio.currentTime > 0 ? audio.currentTime * 1000
+      : pendingResumePositionRef.current ?? (seek?.audio === audio ? seek.positionMs : 0);
     const saved = audio.currentTime === 0 ? pendingSavedProgressRef.current : null;
     const startMs = !mediaIsChapter ? 0 : currentSegment?.start_ms ?? elapsedBeforeCurrent;
     autoPlayRequestedRef.current = false;
-    cancelActivePlayback();
+    cancelActivePlayback({ preserveSeek: true });
     setStatus("paused");
     if (networkRetryVisible) {
       setNetworkRetryVisible(false);

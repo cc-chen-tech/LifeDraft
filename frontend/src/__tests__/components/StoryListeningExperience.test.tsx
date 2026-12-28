@@ -1095,7 +1095,9 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByText("第 3 段")).toBeVisible();
   });
 
-  it.each(["playing", "reconnecting", "partial support"])("honors headset pause and releases media controls (%s)", async phase => {
+  it.each([
+    "playing", "reconnecting", "seek dropped before pause", "seek dropped after pause", "partial support",
+  ])("honors headset pause and releases media controls (%s)", async phase => {
     jest.useFakeTimers();
     const session = Object.getOwnPropertyDescriptor(navigator, "mediaSession");
     const handlers = new Map<string, (() => void) | null>();
@@ -1118,18 +1120,29 @@ describe("StoryListeningExperience", () => {
       const next = document.querySelectorAll("audio")[1];
       audio.currentTime = 1.25;
       const pending = deferred<void>();
-      const reconnecting = phase === "reconnecting";
+      const droppedSeek = phase.startsWith("seek dropped");
+      const reconnecting = phase === "reconnecting" || droppedSeek;
       if (reconnecting) {
         play.mockImplementationOnce(() => pending.promise);
         await act(async () => { jest.advanceTimersByTime(8000); });
         expect(load).toHaveBeenCalledTimes(1);
         expect(play).toHaveBeenCalledTimes(2);
         audio.currentTime = 0; // load() resets the clock before metadata.
+        if (droppedSeek) {
+          fireEvent.loadedMetadata(audio);
+          expect(audio.currentTime).toBe(1.25);
+          if (phase === "seek dropped before pause") audio.currentTime = 0;
+        }
       }
       act(() => { handlers.get("pause")?.(); });
       if (reconnecting) {
         await act(async () => pending.resolve());
-        fireEvent.loadedMetadata(audio);
+        if (!droppedSeek) fireEvent.loadedMetadata(audio);
+        else {
+          if (phase === "seek dropped after pause") audio.currentTime = 0;
+          fireEvent.timeUpdate(audio);
+          fireEvent.seeked(audio);
+        }
         fireEvent.canPlay(audio);
         fireEvent.playing(audio);
         fireEvent.ended(audio);
@@ -1141,7 +1154,7 @@ describe("StoryListeningExperience", () => {
       expect(play).toHaveBeenCalledTimes(reconnecting ? 2 : 1);
       expect(load).toHaveBeenCalledTimes(reconnecting ? 1 : 0);
       if (!reconnecting) expect(document.querySelectorAll("audio")[1]).toBe(next);
-      expect(voiceApi.updateProgress).toHaveBeenCalledWith(expect.objectContaining({ position_ms: 1250 }));
+      expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ position_ms: 1250 }));
       if (phase === "partial support") fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
       else act(() => { handlers.get("play")?.(); });
       expect(play).toHaveBeenCalledTimes(reconnecting ? 3 : 2);
