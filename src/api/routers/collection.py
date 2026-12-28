@@ -15,6 +15,7 @@ from src.api.schemas import (AddEntitiesRequest, CollectionImageStatus, Collecti
                              RegenerateCharacterImageRequest,
                              RegenerateItemImageRequest)
 from src.api.services.collection_edits import collection_edit
+from src.api.services.generation_snapshot import STALE
 from src.api.services.session_service import session_service
 from src.database.models import SessionLocal
 from src.database.singletons import get_game_db
@@ -34,6 +35,7 @@ from src.services.landmark_extraction_service import LandmarkExtractionService
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_BRANCH = "X-Story-Source-Branch"
 
 
 def _require_user(user_id: Optional[int]) -> int:
@@ -43,24 +45,39 @@ def _require_user(user_id: Optional[int]) -> int:
     return user_id
 
 
+def _stale_collection() -> HTTPException:
+    return HTTPException(409, {"code": "stale_collection_source", "message": "存档已更新，请重新载入游戏后查看收集。"})
+
+
 def _get_player_state(game_id: int, user_id: int, request: Optional[Request] = None) -> tuple:  # type: ignore
-    """获取游戏会话和玩家状态。"""
-    if request is not None and "X-Story-Source-Branch" in request.headers:
-        session = require_session(game_id, user_id, story_request=request)
-        owner, _ = story_action_loop(session, request)
-        player_state = owner.get_state()
-    else:
-        session = session_service.get_or_restore(game_id, user_id)
-        player_state = session.game_loop.get_state()
+    """A legacy collection request may only address the original story."""
+    try:
+        if request is not None and _BRANCH in request.headers:
+            session = require_session(game_id, user_id, story_request=request)
+            owner, source = story_action_loop(session, request)
+        else:
+            # Check the database too: an older worker may still own the
+            # original loop after another worker has confirmed a rewind.
+            source = "original"
+            session = session_service.get_or_restore(game_id, user_id, source_branch=source)
+            owner = session.game_loop
+    except HTTPException as exc:
+        if exc.status_code == 409 and exc.detail == STALE:
+            raise _stale_collection() from exc
+        raise
+    player_state = owner.get_state()
     if not player_state:
         raise HTTPException(status_code=400, detail="游戏状态不存在")
+    if (session.retired is True or session.game_loop is not owner
+            or (player_state.save_branch or "original") != source):
+        raise _stale_collection()
     return session, player_state
 
 
 @contextmanager
-def _locked_collection(game_id: int, user_id: int) -> Iterator[PlayerState]:
+def _locked_collection(game_id: int, user_id: int, request: Request) -> Iterator[PlayerState]:
     """Share the chapter/enrichment commit lock without holding it during model I/O."""
-    session, state = _get_player_state(game_id, user_id)
+    session, state = _get_player_state(game_id, user_id, request)
     loop = session.game_loop
     with getattr(loop, "_daily_mutation_lock", None) or nullcontext():
         if (getattr(session, "retired", False) is True or session.game_loop is not loop
@@ -272,12 +289,12 @@ def _build_eligible_recognition_characters(player_state: Any) -> List[str]:
 
 @router.get("/{game_id}", response_model=CollectionResponse)
 def get_collection(  # type: ignore
-    game_id: int,
+    game_id: int, story_request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """获取游戏的收集数据（人物和物品）"""
     user_id = _require_user(user_id)
-    with _locked_collection(game_id, user_id) as player_state:
+    with _locked_collection(game_id, user_id, story_request) as player_state:
         db = SessionLocal()
         try:
             service = CollectionService(db)
@@ -294,11 +311,11 @@ def get_collection(  # type: ignore
 
 @router.get("/{game_id}/details", response_model=CollectionResponse)
 def get_collection_details(  # type: ignore
-    game_id: int,
+    game_id: int, story_request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """获取游戏的收集数据 - 与 /{game_id} 相同，为兼容前端路径"""
-    return get_collection(game_id, user_id)
+    return get_collection(game_id, story_request, user_id)
 
 
 # ==================== 生成图片 ====================
@@ -306,12 +323,13 @@ def get_collection_details(  # type: ignore
 
 @router.get("/{game_id}/image-jobs/{job_id}", response_model=CollectionImageStatus)
 def get_image_job(
-    game_id: int, job_id: str, response: Response,
+    game_id: int, job_id: str, response: Response, story_request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ) -> CollectionImageStatus:
     """查询本人存档下的收集图片任务。"""
     user_id = _require_user(user_id)
     response.headers["Cache-Control"] = "no-store"
+    _get_player_state(game_id, user_id, story_request)
     with SessionLocal() as db:
         try:
             CollectionService(db).verify_game_ownership(game_id, user_id)
@@ -336,12 +354,12 @@ def _image_options(
 
 
 async def _image_request(
-    command: ImageCommand, options: tuple[bool, str], response: Response,
+    command: ImageCommand, options: tuple[bool, str], response: Response, story_request: Request,
 ) -> MessageResponse:
     asynchronous, operation = options
 
     def submit() -> Submission:
-        with _locked_collection(command.game_id, command.user_id) as state, SessionLocal() as db:
+        with _locked_collection(command.game_id, command.user_id, story_request) as state, SessionLocal() as db:
             return submit_image(db, command, operation, state)
 
     try:
@@ -362,6 +380,7 @@ async def _image_request(
         # has no local Future. Release the DB session between reads and let
         # image_status enforce the same interruption deadline as the new UI.
         def read_status() -> CollectionImageStatus:
+            _get_player_state(command.game_id, command.user_id, story_request)
             with SessionLocal() as db:
                 return image_status(db, command.game_id, command.user_id, submission.job_id)
 
@@ -391,12 +410,13 @@ async def _image_request(
 @router.post("/{game_id}/characters/{name}/generate-image", response_model=MessageResponse, responses=_IMAGE_RESPONSES)
 async def generate_character_image(
     game_id: int, name: str, response: Response,
+    story_request: Request,
     options: tuple[bool, str] = Depends(_image_options),
     user_id: Optional[int] = Depends(get_current_user_optional),
 ) -> MessageResponse:
     """生成人物画像。"""
     return await _image_request(
-        ImageCommand(game_id, _require_user(user_id), "character", name), options, response
+        ImageCommand(game_id, _require_user(user_id), "character", name), options, response, story_request
     )
 
 
@@ -405,21 +425,23 @@ async def generate_character_description(  # type: ignore
     game_id: int,
     name: str,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ):
     """生成人物描述（人物描述已存在于角色设定中）"""
-    _require_user(user_id)
+    await asyncio.to_thread(_get_player_state, game_id, _require_user(user_id), story_request)
     return MessageResponse(message=f"人物 {name} 描述已存在", success=True)
 
 
 @router.post("/{game_id}/items/{item_name}/generate-image", response_model=MessageResponse, responses=_IMAGE_RESPONSES)
 async def generate_item_image(
     game_id: int, item_name: str, response: Response,
+    story_request: Request,
     options: tuple[bool, str] = Depends(_image_options),
     user_id: Optional[int] = Depends(get_current_user_optional),
 ) -> MessageResponse:
     """生成物品图片。"""
     return await _image_request(
-        ImageCommand(game_id, _require_user(user_id), "item", item_name), options, response
+        ImageCommand(game_id, _require_user(user_id), "item", item_name), options, response, story_request
     )
 
 
@@ -484,12 +506,13 @@ async def generate_item_description(  # type: ignore
 )
 async def generate_landmark_image(
     game_id: int, landmark_name: str, response: Response,
+    story_request: Request,
     options: tuple[bool, str] = Depends(_image_options),
     user_id: Optional[int] = Depends(get_current_user_optional),
 ) -> MessageResponse:
     """生成标志物图片。"""
     return await _image_request(
-        ImageCommand(game_id, _require_user(user_id), "landmark", landmark_name), options, response
+        ImageCommand(game_id, _require_user(user_id), "landmark", landmark_name), options, response, story_request
     )
 
 
@@ -555,13 +578,14 @@ async def generate_landmark_description(  # type: ignore
 async def regenerate_character_image(
     game_id: int, name: str, request: RegenerateCharacterImageRequest,
     response: Response,
+    story_request: Request,
     options: tuple[bool, str] = Depends(_image_options),
     user_id: Optional[int] = Depends(get_current_user_optional),
 ) -> MessageResponse:
     """根据修改意见重绘人物画像。"""
     return await _image_request(
         ImageCommand(game_id, _require_user(user_id), "character", name, request.feedback, request.image_id),
-        options, response,
+        options, response, story_request,
     )
 
 
@@ -569,13 +593,14 @@ async def regenerate_character_image(
 async def regenerate_item_image(
     game_id: int, item_name: str, request: RegenerateItemImageRequest,
     response: Response,
+    story_request: Request,
     options: tuple[bool, str] = Depends(_image_options),
     user_id: Optional[int] = Depends(get_current_user_optional),
 ) -> MessageResponse:
     """根据修改意见重绘物品图片。"""
     return await _image_request(
         ImageCommand(game_id, _require_user(user_id), "item", item_name, request.feedback),
-        options, response,
+        options, response, story_request,
     )
 
 
@@ -586,11 +611,12 @@ async def regenerate_item_image(
 async def recognize_entities(  # type: ignore
     game_id: int,
     request: dict[str, Any],
+    story_request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """从历史故事中识别重复出现的实体（物品、人物、地点）"""
     user_id = _require_user(user_id)
-    session, player_state = _get_player_state(game_id, user_id)
+    session, player_state = await asyncio.to_thread(_get_player_state, game_id, user_id, story_request)
 
     # 获取现有实体名称列表
     existing_items = list(player_state.items.keys())
@@ -616,7 +642,7 @@ async def recognize_entities(  # type: ignore
         recognition_service = EntityRecognitionService(session.game_loop.ai_generator.ai_client)
         # P2-性能修复：实体识别是同步 LLM 调用（缓存未命中时），
         # 移到线程执行，避免阻塞事件循环。
-        return await asyncio.to_thread(
+        result = await asyncio.to_thread(
             recognition_service.recognize_from_history,
             round_history=recognition_history,
             existing_items=existing_items,
@@ -626,6 +652,12 @@ async def recognize_entities(  # type: ignore
             language=session.language,
             eligible_character_names=_build_eligible_recognition_characters(player_state),
         )
+        _, current = await asyncio.to_thread(_get_player_state, game_id, user_id, story_request)
+        if current is not player_state:
+            raise _stale_collection()
+        return result
+    except HTTPException:
+        raise
     except (ValueError, TypeError, KeyError) as e:
         raise HTTPException(status_code=400, detail=f"实体识别失败: {e}")
     except Exception as e:
@@ -638,10 +670,11 @@ def add_entities(  # type: ignore
     game_id: int,
     request: AddEntitiesRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ):
     """批量添加识别出的实体到收集系统"""
     user_id = _require_user(user_id)
-    with _locked_collection(game_id, user_id) as player_state:
+    with _locked_collection(game_id, user_id, story_request) as player_state:
         db = SessionLocal()
         try:
             service = CollectionService(db)
@@ -694,10 +727,11 @@ def create_character(  # type: ignore
     game_id: int,
     request: CreateCollectionEntityRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ):
     """手动创建人物。"""
     user_id = _require_user(user_id)
-    with _locked_collection(game_id, user_id) as player_state:
+    with _locked_collection(game_id, user_id, story_request) as player_state:
         db = SessionLocal()
         try:
             snapshot = _collection_state_snapshot(
@@ -717,10 +751,11 @@ def create_landmark(  # type: ignore
     game_id: int,
     request: CreateCollectionEntityRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ):
     """手动创建地点。"""
     user_id = _require_user(user_id)
-    with _locked_collection(game_id, user_id) as player_state:
+    with _locked_collection(game_id, user_id, story_request) as player_state:
         db = SessionLocal()
         try:
             snapshot = _collection_state_snapshot(player_state, "landmarks")
@@ -742,11 +777,16 @@ async def create_item(  # type: ignore
 ):
     """手动创建物品，可选从历史中提取描述"""
     user_id = _require_user(user_id)
-    session, player_state = await asyncio.to_thread(_get_player_state, game_id, user_id, story_request)
-
     name = request.name.strip()
 
-    def generate() -> Dict[str, Any]:
+    def create() -> Dict[str, Any]:
+        if not request.generate_description:
+            with _locked_collection(game_id, user_id, story_request) as current:
+                snapshot = _collection_state_snapshot(current, "items")
+                item = CollectionService.create_item(current, name)
+                _persist_collection_mutation(game_id, current, snapshot)
+                return item
+        session, player_state = _get_player_state(game_id, user_id, story_request)
         with collection_edit(game_id, session, player_state, {("items", name)}, creating=True) as draft:
             return CollectionService.create_item(
                 draft, name, ai_client=session.game_loop.ai_generator.ai_client,
@@ -754,14 +794,7 @@ async def create_item(  # type: ignore
             )
 
     try:
-        if request.generate_description:
-            item_info = await asyncio.to_thread(generate)
-        else:
-            with _locked_collection(game_id, user_id) as current:
-                snapshot = _collection_state_snapshot(current, "items")
-                item_info = CollectionService.create_item(current, name)
-                _persist_collection_mutation(game_id, current, snapshot)
-
+        item_info = await asyncio.to_thread(create)
         return {
             "message": f"物品 '{item_info['name']}' 创建成功",
             "success": True,
@@ -776,9 +809,11 @@ async def create_item(  # type: ignore
         raise HTTPException(status_code=500, detail="创建物品失败，请稍后重试")
 
 
-def _delete_entity(game_id: int, user_id: int, kind: str, name: str) -> MessageResponse:
+def _delete_entity(
+    game_id: int, user_id: int, kind: str, name: str, request: Request,
+) -> MessageResponse:
     fields = {"character": ("characters", "relationships"), "item": ("items",), "landmark": ("landmarks",)}
-    with _locked_collection(game_id, user_id) as state:
+    with _locked_collection(game_id, user_id, request) as state:
         db = SessionLocal()
         try:
             snapshot = _collection_state_snapshot(state, *fields[kind])
@@ -806,9 +841,10 @@ def delete_item(
     game_id: int,
     item_name: str,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ) -> MessageResponse:
     """删除物品"""
-    return _delete_entity(game_id, _require_user(user_id), "item", item_name)
+    return _delete_entity(game_id, _require_user(user_id), "item", item_name, story_request)
 
 
 @router.delete("/{game_id}/characters/{character_name}")
@@ -816,9 +852,10 @@ def delete_character(
     game_id: int,
     character_name: str,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ) -> MessageResponse:
     """删除人物"""
-    return _delete_entity(game_id, _require_user(user_id), "character", character_name)
+    return _delete_entity(game_id, _require_user(user_id), "character", character_name, story_request)
 
 
 @router.delete("/{game_id}/landmarks/{landmark_name}")
@@ -826,6 +863,7 @@ def delete_landmark(
     game_id: int,
     landmark_name: str,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ) -> MessageResponse:
     """删除地点/标志物"""
-    return _delete_entity(game_id, _require_user(user_id), "landmark", landmark_name)
+    return _delete_entity(game_id, _require_user(user_id), "landmark", landmark_name, story_request)
