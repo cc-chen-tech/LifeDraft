@@ -257,3 +257,57 @@ def test_legacy_day_without_choice_or_raw_story_retains_its_only_evidence():
     assert prompt.count("新的一天。") == 1 and "覆盖失败。" not in prompt
     state.day_history[0]["summary"] = "他已离开。"
     assert ending_signature(state, "zh") != signature
+
+
+@pytest.mark.parametrize("migrate", [True, False])
+def test_end_of_week_replay_matches_actual_weekly_settlement_and_invalidates_changed_bonuses(migrate):
+    from src.api.services.ending_review import ending_signature
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.game.round.finalizer import RoundFinalizer
+
+    state = PlayerState()
+    finalizer = RoundFinalizer(lambda: state, None, lambda: "zh", None, None)
+    finalizer.defer_post_week_enrichment = True
+    finalizer.generate_weekly_summary = lambda: {
+        "summary": "他向邻居借了一本书。", "bonus_effects": {"knowledge": 1}
+    }
+    expected = {key: [getattr(state, key)] for key in ("mood", "knowledge", "energy")}
+    for week in range(96):
+        for turn in range(3):
+            state.round_history.append({
+                "week": week, "round": turn, "choice": "借书", "choice_option_index": 0,
+                "event_description": "他在看书。", "effects": {"energy": 1},
+            })
+            state.update(energy=1)
+        finalizer.finalize_week({})
+        for key in expected:
+            expected[key].append(getattr(state, key))
+    if migrate:
+        state = PlayerState.from_dict(migrate_legacy_state(state.to_dict()))
+        # Already migrated saves can still be missing these day-level indices.
+        for day in state.day_history:
+            day.pop("choice_option_index", None)
+    signature = ending_signature(state, "zh")
+    result = EndingEvaluator().evaluate_ending(state, "zh")
+    assert result["life_review"]["resource_curves"] == expected
+    assert result["life_review"]["total_decisions"] == 288
+    assert not any(a["id"] == "contrarian" for a in result["achievements"]["list"])
+    state.weekly_summaries[0]["summary"] = "改写的摘要"
+    assert ending_signature(state, "zh") == signature
+    state.weekly_summaries[0]["bonus_effects"] = {"knowledge": 2}
+    assert ending_signature(state, "zh") != signature
+
+
+def test_native_week_end_never_replays_a_superseded_weekly_bonus():
+    from src.game.daily_timeline import build_daily_timeline
+
+    state = PlayerState(
+        mood=56, timeline=build_daily_timeline(start_date="2024-01-01", day_index=14),
+        weekly_summaries=[{"week": 0, "bonus_effects": {"knowledge": 20}}],
+        day_history=[
+            {"day_index": day, "event_description": "仰望星空。", "choice": "向前。"}
+            for day in range(14)
+        ],
+    )
+    curves = EndingEvaluator().evaluate_ending(state, "zh")["life_review"]["resource_curves"]
+    assert curves["mood"] == [60, 58, 56] and curves["knowledge"] == [50, 50, 50]

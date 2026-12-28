@@ -11,9 +11,9 @@ from src.ai.system_prompts import get_system_prompt
 from src.game.achievements import AchievementEngine
 from src.game.ending_history import ending_parts, review_days, review_state
 from src.game.life_review import LifeReviewGenerator
-from src.services.life_summary import LifeSummaryJob, child_evidence
+from src.services.life_summary import LifeSummaryJob, SummaryReduction
 from src.services.life_summary_grounding import validated_summary
-from src.services.life_summary_parts import Evidence, pack
+from src.services.life_summary_parts import Evidence
 from src.game.state import PlayerState
 
 logger = logging.getLogger(__name__)
@@ -37,11 +37,13 @@ class EndingEvaluator:
             ai_generator: Optional AI generator for narrative summary
         """
         self.ai_generator = ai_generator
-        self.job = LifeSummaryJob(0, None, None, "", 0)
+        self.material: Optional[Evidence] = None
         self.current: Callable[[], bool] = lambda: True
         self.generated = False
 
-    def evaluate_ending(self, player_state: PlayerState, language: str = "en") -> Dict[str, Any]:
+    def evaluate_ending(
+        self, player_state: PlayerState, language: str = "en", *, summary: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """
         Evaluate final state and determine ending type.
 
@@ -65,8 +67,10 @@ class EndingEvaluator:
             avg_attribute, relationship_score, player_state
         )
 
-        # Generate summary
-        summary = self._generate_summary(player_state, ending_type, language)
+        # Cached narration can be projected over newly extracted relationships
+        # and collections without any provider calls under a save lock.
+        if summary is None:
+            summary = self._generate_summary(player_state, ending_type, language)
 
         # Calculate achievements with new engine
         engine = AchievementEngine(language=language)
@@ -116,27 +120,16 @@ class EndingEvaluator:
         return "balanced"
 
     def _prepare_material(self, player: PlayerState, language: str) -> Evidence:
-        parts = ending_parts(player)
-        if not parts:
+        if self.material is not None:
+            return self.material
+        # Direct synchronous evaluators use the same reduction as API jobs.
+        reduction = SummaryReduction(ending_parts(player))
+        if not reduction.parts:
             raise ValueError("missing_ending_history")
-        job = self.job
-        while len(parts) > 1:
-            job.total_parts, job.completed_parts = len(parts), 0
-            children = []
-            for part in parts:
-                if not self.current():
-                    raise ValueError("stale_ending")
-                result = job.generate_part(self.ai_generator, part, False, 2, self.current, language)
-                if result is None:
-                    raise ValueError("incomplete_ending")
-                key, text = result
-                job.checkpoints[key] = text
-                children.append(child_evidence(part, key, text))
-                job.completed_parts += 1
-            job.status = "combining"
-            parts = pack(children)
-        job.total_parts, job.completed_parts = 1, 0
-        return parts[0]
+        job = LifeSummaryJob(0, None, None, "", len(reduction.parts))
+        while len(reduction.parts) > 1:
+            reduction.advance(job, self.ai_generator, self.current, language)
+        return reduction.parts[0]
 
     def _generate_summary(self, player_state: PlayerState, ending_type: str, language: str) -> str:
         """Render the last reduction using the ending's character context."""

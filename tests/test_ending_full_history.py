@@ -277,3 +277,77 @@ async def test_opening_cached_ending_clears_only_its_save_while_polling_is_read_
             reopened = await api.get(url)
             assert reopened.json() == final.json() and database.get_active_game(user) is None
             assert len(calls) == 1
+
+
+@pytest.mark.parametrize("timing", ["before_reply", "after_reply"])
+async def test_late_collection_extraction_refreshes_the_card_without_regenerating_the_story(timing):
+    from src.api.services.daily_worker_save import save_daily_enrichment
+    from src.game.daily_enrichment import apply_daily_enrichment
+    from src.game.game_loop import GameLoop
+
+    with saved_story(REPLY, current=False) as (game, user, loop, calls):
+        finish_game(game, loop)
+        loop.player_state.day_history[-1]["postprocessing_status"] = "pending"
+        assert get_game_db().save_game_progress(game, loop.player_state)
+        worker = GameLoop(language="zh", ai_generator=loop.ai_generator)
+        worker.game_id = game
+        worker.player_state = loop.player_state.model_copy(deep=True)
+
+        def enrich():
+            state = worker.player_state
+            record = state.day_history[-1]
+            apply_daily_enrichment(state, record, {}, {}, {
+                "items": [{"name": name} for name in ("铜钥匙", "小刀", "手帕", "黄铜尺", "木簪")],
+                "characters": [{"name": "张三"}],
+            })
+            record["postprocessing_status"] = "complete"
+            assert save_daily_enrichment(worker, game)
+            assert len(worker.player_state.items) == 5
+
+        try:
+            url = f"/api/games/{game}/ending"
+            async with client(user) as api:
+                if timing == "before_reply":
+                    with before_provider_reply(loop, enrich):
+                        response = await api.get(url)
+                else:
+                    assert (await api.get(url)).status_code == 200
+                    enrich()
+                    response = await api.get(url)
+                assert response.status_code == 200, response.text[:130]
+                result = response.json()
+                assert "张三" in result["final_stats"]["relationships"]
+                assert any(a["id"] == "collector" for a in result["achievements"]["list"])
+                assert (await api.get(url)).json() == result
+                assert not loop.player_state.items and len(calls) == 1
+                assert saved_endings(game)[0].achievements == result["achievements"]
+        finally:
+            worker.shutdown()
+
+
+async def test_long_ending_yields_a_worker_after_each_window(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from src.services import life_summary
+
+    with saved_story(FRAGMENT, FRAGMENT, FRAGMENT, REPLY, current=False) as (game, user, loop, calls):
+        finish_game(game, loop, long=True)
+        started, resume = Event(), Event()
+
+        def hold_first_response():
+            started.set()
+            assert resume.wait(4)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, before_provider_reply(loop, hold_first_response):
+            monkeypatch.setattr(life_summary, "_workers", pool)
+            async with client(user) as api:
+                url = f"/api/games/{game}/ending"
+                initial = await api.get(url, headers={"Prefer": "respond-async"})
+                try:
+                    assert await asyncio.to_thread(started.wait, 3)
+                    short_job = asyncio.get_running_loop().run_in_executor(pool, lambda: len(calls))
+                finally:
+                    resume.set()
+                response = await await_ending(api, url, initial)
+                assert response.status_code == 200 and len(calls) == 4
+                assert await short_job == 1

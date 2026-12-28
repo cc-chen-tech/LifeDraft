@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextvars import copy_context
 from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Any, Optional
@@ -15,10 +14,10 @@ from src.database.db import GameDatabase
 from src.database.life_summary_repository import prune_summaries
 from src.database.models import Game, GameState, SessionLocal
 from src.database.state_repository import StaleGameState
-from src.game.ending_history import review_history
+from src.game.ending_history import ending_parts, review_history, weekly_rewards
 from src.game.endings import EndingEvaluator
 from src.game.state import PlayerState
-from src.services.life_summary import LifeSummaryJob, fingerprint, summary_workers
+from src.services.life_summary import LifeSummaryJob, SummaryReduction, fingerprint, summary_step
 
 if TYPE_CHECKING:
     from src.api.session_store import GameLoopSession
@@ -37,17 +36,14 @@ def _restored_player(player: PlayerState) -> PlayerState:
 
 
 def ending_signature(player: PlayerState, language: str) -> str:
-    """Exclude mutable extraction status, images, voice and other delivery metadata."""
-    player = _restored_player(player)
+    """Derived characters, collections and artwork can settle after the last choice."""
     timeline = player.timeline or {}
     history = review_history(player)
     return fingerprint(
         "ending-v2", language, player.save_branch, timeline.get("start_date"),
         timeline.get("day_index"), player.week, player.age, player.character_settings,
-        player.energy, player.mood, player.knowledge, player.relationships,
-        len(player.characters), len(player.items), len(player.landmarks),
-        history,
-        None if timeline or player.day_history else (player.round_history, player.decision_history),
+        player.energy, player.mood, player.knowledge,
+        history, weekly_rewards(player),
         None if any(item.get("story_text") for item in history)
         else (player.four_week_summaries, player.yearly_summaries),
     )
@@ -56,27 +52,7 @@ def ending_signature(player: PlayerState, language: str) -> str:
 @dataclass
 class EndingReview(LifeSummaryJob):
     error_status: int = 503
-
-    def saved_result(
-        self, session: GameLoopSession, loop: Any, db: GameDatabase, poll: bool,
-    ) -> Optional[dict[str, Any]]:
-        """A ticket may outlive the saved branch, even in an unchanged local session."""
-        def guard(transaction: Session) -> bool:
-            saved = _saved_state(transaction, self.game_id)
-            live = loop.get_state()
-            return bool(
-                session.game_loop is loop and session.ending_review is self
-                and not session.retired and loop.is_game_over() and saved.is_game_over()
-                and ending_signature(saved, session.language) == self.signature
-                and live is not None and ending_signature(live, session.language) == self.signature
-            )
-        with loop._daily_mutation_lock:
-            try:
-                return db.ending_for(
-                    self.game_id, self.user_id, self.signature, guard, read_only=poll,
-                )
-            except StaleGameState:
-                return None
+    checked_head: Optional[int] = None
 
     def _head(self, transaction: Session) -> int:
         row = (
@@ -88,76 +64,104 @@ class EndingReview(LifeSummaryJob):
             raise StaleGameState("stale_ending")
         return int(row[1] or 0)
 
-    def _evaluate(
+    def _verified(self, transaction: Session, language: str) -> PlayerState:
+        head = self._head(transaction)
+        saved = _saved_state(transaction, self.game_id)
+        if not saved.is_game_over() or ending_signature(saved, language) != self.signature:
+            raise StaleGameState("stale_ending")
+        self.checked_head = head
+        return saved
+
+    def _read_or_publish(
+        self, session: GameLoopSession, loop: Any, db: GameDatabase,
+        candidate: Optional[dict[str, Any]] = None, *, poll: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """Check both branches and rebuild the card from the latest same-story save."""
+        def project(transaction: Session, text: Optional[str]) -> Optional[dict[str, Any]]:
+            live = loop.get_state()
+            if (
+                session.game_loop is not loop or session.ending_review is not self
+                or session.retired is True or not loop.is_game_over() or live is None
+                or ending_signature(live, session.language) != self.signature
+            ):
+                raise StaleGameState("stale_ending")
+            saved = self._verified(transaction, session.language)
+            if text is None:
+                return None
+            return EndingEvaluator().evaluate_ending(
+                _restored_player(saved), session.language, summary=text,
+            )
+
+        with loop._daily_mutation_lock:
+            if poll:
+                return db.ending_for(self.game_id, self.user_id, self.signature, project, read_only=True)
+            return db.ending_for(self.game_id, self.user_id, self.signature, project, candidate)
+
+    def saved_result(
+        self, session: GameLoopSession, loop: Any, db: GameDatabase, poll: bool,
+    ) -> Optional[dict[str, Any]]:
+        try:
+            return self._read_or_publish(session, loop, db, poll=poll)
+        except StaleGameState:
+            return None
+
+    async def _evaluate(
         self, session: GameLoopSession, loop: Any, db: GameDatabase, evaluator: EndingEvaluator,
     ) -> dict[str, Any]:
         language = session.language
-        with loop._daily_mutation_lock:
-            source = loop.get_state()
-            if source is None:
-                raise StaleGameState("stale_ending")
-            player = _restored_player(source.model_copy(deep=True))
+        source = loop.get_state()
+
+        def snapshot() -> PlayerState:
+            with loop._daily_mutation_lock:
+                if source is None or loop.get_state() is not source:
+                    raise StaleGameState("stale_ending")
+                player: PlayerState = source.model_copy(deep=True)
             self.signature = ending_signature(player, language)
-        checked_head: Optional[int] = None
-
-        def attached() -> bool:
-            return (
-                session.ending_review is self and session.retired is not True
-                and session.game_loop is loop and loop.get_state() is source
-                and session.language == language and loop.is_game_over()
-            )
-
-        def guard(transaction: Session) -> bool:
-            nonlocal checked_head
-            candidate_head = self._head(transaction)
-            saved = _saved_state(transaction, self.game_id)
-            valid = (
-                attached() and saved.is_game_over()
-                and self.signature == ending_signature(saved, language)
-                and self.signature == ending_signature(source, language)
-            )
-            if valid:
-                checked_head = candidate_head
-            return valid
+            return player
 
         def current() -> bool:
-            # Changes from another worker need not retire this local session.
-            # Only deserialize a large save when a newer snapshot exists.
-            if not attached():
-                return False
-            if checked_head is None:
-                return True
-            with SessionLocal() as transaction:
-                return self._head(transaction) == checked_head or guard(transaction)
-
-        with loop._daily_mutation_lock:
-            if not attached():
+            if (
+                session.ending_review is not self or session.retired is True
+                or session.game_loop is not loop or loop.get_state() is not source
+                or session.language != language or not loop.is_game_over()
+            ):
                 raise StaleGameState("stale_ending")
-            cached = db.ending_for(self.game_id, self.user_id, self.signature, guard)
+            # Do not reload a large archive between every pair of requests.
+            if self.checked_head is not None:
+                with SessionLocal() as transaction:
+                    if self._head(transaction) != self.checked_head:
+                        self._verified(transaction, language)
+            return True
+
+        player = await summary_step(snapshot)
+        cached = await summary_step(self._read_or_publish, session, loop, db)
         if cached is not None:
             return cached
-
         evaluator.current = current
-        evaluator.job = self
-        result = evaluator.evaluate_ending(player, language)
-        with loop._daily_mutation_lock:
-            if not current():
-                raise StaleGameState("stale_ending")
-            # A refused part must not become a permanent template ending.
+        parts = await summary_step(ending_parts, player)
+        if parts:
+            evaluator.material = await SummaryReduction(parts).prepare(
+                self, evaluator.ai_generator, current, language,
+            )
+
+        def complete() -> dict[str, Any]:
+            current()
+            result = evaluator.evaluate_ending(player, language)
+            current()
             if evaluator.ai_generator is not None and not evaluator.generated:
                 raise ValueError("incomplete_ending")
-            saved = db.ending_for(self.game_id, self.user_id, self.signature, guard, result)
+            saved = self._read_or_publish(session, loop, db, result)
             if saved is None:
                 raise StaleGameState("stale_ending")
             return saved
+
+        return await summary_step(complete)
 
     async def generate(
         self, session: GameLoopSession, loop: Any, db: GameDatabase, evaluator: EndingEvaluator,
     ) -> None:
         try:
-            self.result = await asyncio.get_running_loop().run_in_executor(
-                summary_workers(), copy_context().run, self._evaluate, session, loop, db, evaluator,
-            )
+            self.result = await self._evaluate(session, loop, db, evaluator)
         except StaleGameState:
             self.error_status = 409
             self.status = "failed"

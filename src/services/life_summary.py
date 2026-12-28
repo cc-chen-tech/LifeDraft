@@ -11,7 +11,7 @@ import json
 import logging
 from threading import Lock
 import time
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, TypeVar, Union
 from uuid import uuid4
 
 from config.settings import settings
@@ -37,6 +37,8 @@ _SYSTEM_EN = (
 def child_evidence(part: Evidence, key: str, text: str) -> Evidence:
     label = range_label(part.start_week, part.end_week)
     return Evidence(part.start_week, part.end_week, f"{label}：{text}", (key,), days=part.days)
+
+
 # Schedule one window per job at a time. Long saves share capacity fairly and
 # cannot fill the default thread pool used for interactive story requests.
 _workers: Optional[ThreadPoolExecutor] = None
@@ -57,6 +59,15 @@ def shutdown_summary_workers(wait: bool = True) -> None:
         pool, _workers = _workers, None
     if pool:
         pool.shutdown(wait=wait, cancel_futures=True)
+
+
+_T = TypeVar("_T")
+
+
+async def summary_step(function: Callable[..., _T], *args: Any) -> _T:
+    return await asyncio.get_running_loop().run_in_executor(
+        summary_workers(), copy_context().run, function, *args,
+    )
 
 
 def fingerprint(*values: object) -> str:
@@ -150,51 +161,32 @@ class LifeSummaryJob:
         legacy: bool,
     ) -> None:
         """A parent consumes every validated child, or no result is published."""
-        workers = summary_workers()
         result = None
         one_shot = legacy and len(parts) == 1
         try:
-            while parts:
-                self.total_parts, self.completed_parts = len(parts), 0
-                final = len(parts) == 1
-                summaries: list[Evidence] = []
-                for part in parts:
-                    value = await asyncio.get_running_loop().run_in_executor(
-                        workers,
-                        copy_context().run,
-                        self.generate_part,
-                        generator,
-                        part,
-                        final,
-                        1 if one_shot else 2,
-                        current,
-                    )
-                    if not current():
-                        return
-                    if value is None:
-                        if not one_shot:
-                            return
-                        # Preserve the old short synchronous endpoint contract only.
-                        self.fallback = True
-                        text = build_grounded_fallback(history, part.start_week, part.end_week)
-                    else:
-                        key, text = value
-                        self.checkpoints[key] = text
-                        if not final:
-                            summaries.append(child_evidence(part, key, text))
-                    self.completed_parts += 1
-                    if final:
-                        result = {
-                            "start_week": part.start_week,
-                            "end_week": part.end_week,
-                            "story_count": len(history),
-                            "summary_text": text,
-                        }
-                        return
-                # Individual summaries are bounded well below half a window.
-                # The number of groups therefore strictly decreases each pass.
-                parts = pack(summaries)
-                self.status = "combining"
+            reduction = SummaryReduction(parts)
+            part = await reduction.prepare(self, generator, current)
+            value = await summary_step(
+                self.generate_part, generator, part, True, 1 if one_shot else 2, current,
+            )
+            if not current():
+                return
+            if value is None:
+                if not one_shot:
+                    return
+                # Preserve the old short synchronous endpoint contract only.
+                self.fallback = True
+                text = build_grounded_fallback(history, part.start_week, part.end_week)
+            else:
+                key, text = value
+                self.checkpoints[key] = text
+            self.completed_parts = 1
+            result = {
+                "start_week": part.start_week,
+                "end_week": part.end_week,
+                "story_count": len(history),
+                "summary_text": text,
+            }
         except Exception as exc:
             logger.error("Could not generate life summary (%s)", type(exc).__name__)
         finally:
@@ -206,3 +198,41 @@ class LifeSummaryJob:
                 self.status = "failed"
             else:
                 self.result = result
+
+
+@dataclass
+class SummaryReduction:
+    """Consume one bounded window at a time, leaving the final prompt to the caller."""
+
+    parts: list[Evidence]
+    children: list[Evidence] = field(default_factory=list)
+
+    def advance(
+        self, job: LifeSummaryJob, generator: Any, current: Callable[[], bool], language: str,
+    ) -> None:
+        if not current():
+            raise ValueError("stale_summary")
+        job.total_parts = len(self.parts)
+        part = self.parts[len(self.children)]
+        value = job.generate_part(generator, part, False, 2, current, language)
+        if value is None or not current():
+            raise ValueError("incomplete_summary")
+        key, text = value
+        job.checkpoints[key] = text
+        self.children.append(child_evidence(part, key, text))
+        job.completed_parts = len(self.children)
+        if len(self.children) == len(self.parts):
+            # Valid summaries fit well below half a window. Each pass shrinks.
+            self.parts = pack(self.children)
+            self.children.clear()
+            job.status = "combining"
+            job.total_parts, job.completed_parts = len(self.parts), 0
+
+    async def prepare(
+        self, job: LifeSummaryJob, generator: Any, current: Callable[[], bool], language: str = "zh",
+    ) -> Evidence:
+        if not self.parts:
+            raise ValueError("missing_history")
+        while len(self.parts) > 1:
+            await summary_step(self.advance, job, generator, current, language)
+        return self.parts[0]

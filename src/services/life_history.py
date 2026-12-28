@@ -4,6 +4,7 @@ from collections import defaultdict
 from typing import Any, Optional
 
 from src.game.daily_timeline import legacy_position_day_index
+from src.game.effects import normalize_resource_effects
 
 
 def _index(value: object) -> bool:
@@ -36,10 +37,7 @@ def _review_fields(record: dict[str, Any], item: dict[str, Any]) -> None:
         item.setdefault("choice_option_index", index)
     effects = record.get("effects_applied", record.get("effects"))
     if isinstance(effects, dict):
-        item.setdefault("effects", {
-            name: effects[name] for name in ("energy", "knowledge", "mood")
-            if type(effects.get(name)) is int
-        })
+        item.setdefault("effects", normalize_resource_effects(effects))
 
 
 def _weekly_history(player: Any, for_review: bool) -> list[dict[str, Any]]:

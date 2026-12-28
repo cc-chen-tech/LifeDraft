@@ -4,6 +4,7 @@ from typing import Any
 
 from config.settings import settings
 from src.game.daily_timeline import is_daily_timeline, legacy_position_day_index
+from src.game.effects import normalize_resource_effects
 from src.game.period_summaries import summary_text
 from src.game.state import PlayerState
 from src.services.life_history import life_history
@@ -37,8 +38,6 @@ def review_days(player: PlayerState) -> int:
 
 def review_state(player: PlayerState) -> PlayerState:
     """Use display weeks on a private projection, not the legacy game clock."""
-    if not is_daily_timeline(player) and not player.day_history:
-        return player
     rounds, choices = [], []
     completed = review_days(player)
     for item in review_history(player):
@@ -64,6 +63,21 @@ def review_state(player: PlayerState) -> PlayerState:
     })
 
 
+def weekly_rewards(player: PlayerState) -> dict[int, dict[str, int]]:
+    """Only RoundFinalizer awards the stored bonus, before end-of-week decay."""
+    first_native = min((
+        entry["day_index"] // 7 for entry in player.day_history
+        if isinstance(entry, dict) and type(entry.get("day_index")) is int
+        and "legacy_week" not in entry and "legacy_event_description" not in entry
+    ), default=None)
+    return {
+        entry["week"] + 1: normalize_resource_effects(entry.get("bonus_effects"))
+        for entry in player.weekly_summaries
+        if isinstance(entry, dict) and type(entry.get("week")) is int
+        and entry["week"] >= 0 and (first_native is None or entry["week"] < first_native)
+    }
+
+
 def ending_parts(player: PlayerState) -> list[Evidence]:
     history = review_history(player)
     inputs = [chapter(row) for row in history]
@@ -87,14 +101,18 @@ def daily_curves(player: PlayerState) -> dict[str, list[int]]:
     }
     curves = {key: [value] for key, value in values.items()}
     by_week: dict[int, list[Record]] = {}
+    rewards = weekly_rewards(player)
     for record in player.round_history:
         by_week.setdefault(record["week"], []).append(record)
     for week in range(1, player.week + 1):
-        for record in by_week.get(week, []):
+        records = by_week.get(week, [])
+        for record in records:
             for key, delta in record["effects"].items():
                 values[key] = max(0, min(100, values[key] + delta))
-            if record["weekly_decay"]:
-                values["mood"] = max(0, values["mood"] - 2)
+        for key, delta in rewards.get(week, {}).items():
+            values[key] = max(0, min(100, values[key] + delta))
+        if week in rewards or any(record["weekly_decay"] for record in records):
+            values["mood"] = max(0, values["mood"] - 2)
         for key, value in values.items():
             curves[key].append(value)
     # Some old saves omit changes. The saved endpoint remains authoritative.

@@ -344,8 +344,8 @@ class GameRepository:
 
     def ending_for(
         self, game_id: int, user_id: Optional[int], signature: str,
-        guard: Callable[[Session], bool], result: Optional[Dict[str, Any]] = None,
-        *, read_only: bool = False,
+        project: Callable[[Session, Optional[str]], Optional[Dict[str, Any]]],
+        result: Optional[Dict[str, Any]] = None, *, read_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Read or publish under the same writer lock as choices and rewinds."""
         from src.database.state_repository import StaleGameState, StateRepository
@@ -355,22 +355,16 @@ class GameRepository:
                 game, result = db.get(Game, game_id), None
             else:
                 game = StateRepository._lock_game_for_projection_merge(db, game_id)
-            if game is None or game.user_id != user_id or not guard(db):
+            if game is None or game.user_id != user_id:
                 raise StaleGameState("stale_ending")
             existing = game.ending
             state = existing.final_state if existing else None
-            if isinstance(state, dict) and state.get("_ending_source") == signature:
-                result = {
-                    "ending_type": existing.ending_type,
-                    "ending_name": state["_ending_name"],
-                    "summary": existing.summary,
-                    "achievements": existing.achievements,
-                    "life_review": state["life_review"],
-                    "final_stats": {
-                        key: state[key] for key in ("energy", "mood", "knowledge", "relationships")
-                    },
-                }
-            elif result is not None:
+            cached = isinstance(state, dict) and state.get("_ending_source") == signature
+            text = existing.summary if cached else result["summary"] if result else None
+            # The accepted narrative is immutable for this source. Derived
+            # collection data can arrive later, even after the first read.
+            result = project(db, text)
+            if not read_only and result is not None:
                 self._store_ending(
                     game,
                     {
