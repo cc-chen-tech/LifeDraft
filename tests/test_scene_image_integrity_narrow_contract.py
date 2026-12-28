@@ -12,11 +12,17 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from src.ai.image_generator import _LOCAL_E2E_IMAGE_BYTES
 from src.database.models import SceneImage
 from src.services.image.scene_service import SceneImageService
 
 pytestmark = [pytest.mark.unit]
 
+
+
+@pytest.fixture(autouse=True)
+def _local_render(monkeypatch):
+    monkeypatch.setenv("MINIMAX_E2E_LOCAL_IMAGE", "true")
 
 
 class TestSceneImageIntegrityNarrowContract:
@@ -57,8 +63,7 @@ class TestSceneImageIntegrityNarrowContract:
         ) as mock_save:
 
             mock_analyze.return_value = ("场景", "提示词")
-            png_header = b"\x89PNG\r\n\x1a\n"
-            mock_generate.return_value = (png_header + b"\x00" * 100, "prompt")
+            mock_generate.return_value = (_LOCAL_E2E_IMAGE_BYTES, "prompt")
             mock_save.return_value = ("/tmp/new.png", "local")
 
             # 模拟 commit 时抛出包含 "UNIQUE constraint failed" 的 IntegrityError
@@ -110,8 +115,7 @@ class TestSceneImageIntegrityNarrowContract:
         ) as mock_save:
 
             mock_analyze.return_value = ("场景", "提示词")
-            png_header = b"\x89PNG\r\n\x1a\n"
-            mock_generate.return_value = (png_header + b"\x00" * 100, "prompt")
+            mock_generate.return_value = (_LOCAL_E2E_IMAGE_BYTES, "prompt")
             mock_save.return_value = ("/tmp/new.png", "local")
 
             # 模拟外键违反（不包含 "unique" 或 "duplicate" 关键词）

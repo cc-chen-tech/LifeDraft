@@ -13,7 +13,7 @@
 
 两个 key 只能放在这个 Environment 的 Secrets 中。不要写入仓库、`.env`、普通 CI 变量或 Playwright fixture。
 
-Environment Variables 可配置 `OPENAI_BASE_URL`、`OPENAI_MODEL`、`IMAGE_API_BASE_URL`、`IMAGE_MODEL` 和 `MINIMAX_TTS_MODEL`。默认分别使用 DeepSeek API 的 `deepseek-v4-flash`、MiniMax API 的 `image-01` 和 `speech-2.8-hd`。
+Environment Variables 可配置 `OPENAI_BASE_URL`、`OPENAI_MODEL`、`IMAGE_API_BASE_URL`、`IMAGE_MODEL` 和 `MINIMAX_TTS_MODEL`。默认分别使用 DeepSeek API 的 `deepseek-v4-flash`、MiniMax API 的 `MiniMax-H3-Image` 和 `speech-2.8-hd`。
 
 手动执行 `Model Smoke` 时，workflow 的运行分支/tag 必须是候选版本。可选 `ref` 输入用于校验候选 branch、tag 或 commit 与本次运行的 `head_sha` 一致，不能用于替换实际 checkout。发布事件使用 release 对应的 SHA。workflow 会显式关闭确定性故事、local image 和 local audio，并使用独立数据库、独立端口和固定合成 fixture。
 

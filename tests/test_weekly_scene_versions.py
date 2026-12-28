@@ -209,6 +209,8 @@ async def test_saved_weekly_scenes_survive_conversion_to_day_history(
 def local_delivery(
     tmp_path: Path, picture_server: MiniMaxLoopbackServer, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[None]:
+    # Count renders, with review tested separately against a multimodal endpoint.
+    monkeypatch.setenv("MINIMAX_IMAGE_REVIEW_ENABLED", "false")
     monkeypatch.setattr(Settings, "IMAGE_API_KEY", "loopback-only")
     monkeypatch.setattr(Settings, "IMAGE_API_BASE_URL", picture_server.base_url)
     monkeypatch.setattr(settings, "IMAGE_STORAGE_TYPE", "local")

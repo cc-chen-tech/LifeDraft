@@ -476,7 +476,7 @@ def _run_image_check(generator: Any, storage_dir: Path, base_url: Optional[str])
     ):
         image_bytes, _ = generator.generate_image(
             "A simple red paper kite against a clear blue sky, minimal composition.",
-            size="512*512",
+            size="1024*1024",
             extra_params={"response_format": "base64"},
         )
         if not image_bytes:

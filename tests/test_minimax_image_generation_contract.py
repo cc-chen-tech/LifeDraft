@@ -31,6 +31,7 @@ PNG_BYTES = (
 
 
 class _MiniMaxCaptureHandler(BaseHTTPRequestHandler):
+    response_status: ClassVar[int] = 200
     requests_seen: ClassVar[list[dict[str, Any]]] = []
     image_response: ClassVar[dict[str, Any] | None] = None
 
@@ -58,7 +59,7 @@ class _MiniMaxCaptureHandler(BaseHTTPRequestHandler):
             "base_resp": {"status_code": 0, "status_msg": "success"},
         }
         response_body = json.dumps(payload).encode("utf-8")
-        self.send_response(200)
+        self.send_response(self.response_status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
@@ -97,6 +98,7 @@ class MiniMaxCaptureServer(AbstractContextManager["MiniMaxCaptureServer"]):
         self._server.server_close()
         self._thread.join(timeout=5)
         _MiniMaxCaptureHandler.image_response = None
+        _MiniMaxCaptureHandler.response_status = 200
 
     @property
     def base_url(self) -> str:
@@ -308,3 +310,81 @@ def test_minimax_nonzero_base_resp_raises_generation_error() -> None:
     assert raised.value.code == "minimax_1008"
     assert raised.value.category == "capacity"
     assert raised.value.retryable is False
+
+
+def test_default_h3_uses_explicit_size_and_keeps_long_scene_instructions():
+    import base64
+
+    tail = "保持两位人物各自脸型，钟楼在画面左侧"
+    prompt = "云" * 1520 + tail
+    data = {"data": [{"b64_json": base64.b64encode(PNG_BYTES).decode(), "size": "1664x928"}]}
+    with MiniMaxCaptureServer(data) as server:
+        gen = ImageGenerator(api_key="local", base_url=server.base_url + "/v1")
+        image, _ = gen.generate_image(prompt, size="1664*928", extra_params={
+            "prompt_optimizer": False, "negative_prompt": "相同的脸", "seed": 99,
+        })
+        assert image == PNG_BYTES
+        req, = server.requests_seen
+        assert req["path"] == "/v1/images/generations"
+        assert req["body"] == {
+            "model": "MiniMax-H3-Image", "prompt": prompt + "\nAvoid: 相同的脸",
+            "size": "1664x928", "output_format": "jpeg", "response_format": "b64_json",
+            "n": 1, "disable_prompt_enhanced": True,
+        }
+
+
+def test_h3_edit_transmits_ordered_references_and_returns_each_variant():
+    import base64
+
+    from src.ai.image_client import ImageClient
+
+    refs = ["data:image/jpeg;base64,YQ==", "https://example.org/b.png", "mm_file://c"]
+    data = {"data": [{"b64_json": base64.b64encode(PNG_BYTES).decode()} for _ in range(2)]}
+    with MiniMaxCaptureServer(data) as server:
+        client = ImageClient(api_key="local", base_url=server.base_url,
+                             model="MiniMax-H3-Image-Highspeed")
+        images = client.edit_image(
+            refs, "图1和图2的人物在图3中", num_images=2,
+            extra_params={"prompt_optimizer": False},
+        )
+        assert [image for image, _ in images] == [PNG_BYTES, PNG_BYTES]
+        req, = server.requests_seen
+        assert req["path"] == "/v1/images/edits"
+        assert req["body"] == {
+            "model": "MiniMax-H3-Image-Highspeed", "prompt": "图1和图2的人物在图3中",
+            "size": "928x1664", "output_format": "jpeg", "response_format": "b64_json",
+            "n": 2, "images": [{"image_url": ref} for ref in refs],
+        }
+
+
+def test_h3_url_portrait_and_small_smoke_image_do_not_use_4k_or_legacy_path():
+    with MiniMaxCaptureServer() as server:
+        _MiniMaxCaptureHandler.image_response = {"data": [{"url": server.image_url}]}
+        gen = ImageGenerator(api_key="local", base_url=server.base_url + "/v1/image_generation",
+                             model="MiniMax-H3-Image")
+        image, _, url = gen.generate_image_with_url("一只风筝", size="512*512")
+        assert image == PNG_BYTES and url == server.image_url
+        req, = server.requests_seen
+        assert req["path"] == "/v1/images/generations"
+        assert req["body"]["size"] == "1024x1024"
+        assert req["body"]["response_format"] == "url"
+
+
+@pytest.mark.parametrize("refs", [[], [" "], ["a"] * 17])
+def test_h3_rejects_invalid_reference_lists_before_provider(refs):
+    with MiniMaxCaptureServer() as server:
+        gen = ImageGenerator(api_key="local", base_url=server.base_url, model="MiniMax-H3-Image")
+        with pytest.raises(ImageProviderError) as exc:
+            gen.edit_image(refs, "图1")
+        assert not exc.value.retryable and not server.requests_seen
+
+
+@pytest.mark.parametrize("status", [200, 400])
+def test_h3_provider_envelope_preserves_content_rejection_without_retry(status):
+    with MiniMaxCaptureServer({"error": {"type": "invalid_request_error",
+                                         "message": "sensitive input (1026)"}}) as server:
+        _MiniMaxCaptureHandler.response_status = status
+        gen = ImageGenerator(api_key="local", base_url=server.base_url, model="MiniMax-H3-Image")
+        with pytest.raises(ContentInspectionError):
+            gen.edit_image("https://example.org/a.jpg", "秘密场景")
+        assert len(server.requests_seen) == 1
