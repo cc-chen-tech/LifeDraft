@@ -6,8 +6,10 @@ import hashlib
 import logging
 import os
 import re
-from uuid import uuid4
+from functools import partial
+from time import monotonic
 from typing import Any, Callable, Dict, Optional
+from uuid import uuid4
 
 from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
@@ -44,6 +46,7 @@ from src.services.story_cast_render import render_plan, render_scene, supports_c
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_tts_provider import (
     DeterministicTTSProvider,
+    GeneratedSpeech,
     ParagraphCue,
     StoryTTSProvider,
     TTSSynthesisCancelled,
@@ -449,13 +452,15 @@ class StoryVoiceReadingService:
         if claimed_token is None:
             return self.get_job(user_id, job_id)
         lease_token = claimed_token
+        last_renewal = monotonic()
+        reported_progress = False
         metadata = self.provider.metadata()
         active_index: Optional[int] = None
         phase = "narration_plan"
         emit_diagnostic("voice_job", phase="execution", outcome="started")
 
         def commit(**changes: Any) -> None:
-            nonlocal lease_token, phase
+            nonlocal lease_token, phase, last_renewal
             checkpoint()
             try:
                 token = self.repository.commit_processing_changes(
@@ -467,10 +472,65 @@ class StoryVoiceReadingService:
             if token is None:
                 raise RuntimeError("voice reading processing lease was replaced")
             lease_token = token
+            last_renewal = monotonic()
 
         def checkpoint() -> None:
             if should_stop is not None and should_stop():
                 raise TTSSynthesisCancelled("voice worker is stopping")
+
+        def progress() -> None:
+            # Publish the first provider heartbeat immediately. FFmpeg may
+            # report many more per clip; always check shutdown on those.
+            nonlocal phase, reported_progress
+            checkpoint()
+            if not reported_progress or monotonic() - last_renewal >= 5:
+                active_phase = phase
+                self.repository.retry_locked_write(commit, checkpoint)
+                phase = active_phase
+                reported_progress = True
+
+        def start_segment(index: int) -> None:
+            current = self.repository.get_job(job_id, user_id)
+            if current is None:
+                raise RuntimeError("voice reading job disappeared during processing")
+            segment = current.segments[index]
+            segment.asset = None
+            segment.start_ms = segment.end_ms = None
+            segment.status = "processing"
+            segment.error_code = segment.error_message = None
+            commit()
+
+        def persist_audio(
+            audio: GeneratedSpeech, context: Dict[str, Any], rate: float, index: Optional[int] = None
+        ) -> int:
+            # Capture the rendered audio outside the retry. After rollback
+            # both the INSERT and the attachment must run again together.
+            def write() -> int:
+                if audio.storage_path is None or audio.duration_ms is None:
+                    raise RuntimeError("missing rendered audio")
+                asset = self.repository.create_asset(
+                    user_id=user_id, context=context, voice_id=voice_id, speed=rate,
+                    provider=audio.provider, model=audio.model,
+                    storage_path=audio.storage_path, duration_ms=audio.duration_ms,
+                    status="ready",
+                )
+                asset_id = int(asset.asset_id)
+                current = self.repository.get_job(job_id, user_id)
+                if current is None:
+                    raise RuntimeError("voice reading job disappeared during processing")
+                if index is None:
+                    self._attach_ready_asset(current, asset, audio.paragraph_cues)
+                    commit(primary_asset_id=asset_id, terminal_status="ready")
+                else:
+                    segment = current.segments[index]
+                    segment.asset = asset
+                    segment.start_ms, segment.end_ms = 0, int(audio.duration_ms)
+                    segment.status = "ready"
+                    segment.error_code = segment.error_message = None
+                    commit()
+                return asset_id
+
+            return self.repository.retry_locked_write(write, checkpoint)
 
         try:
             checkpoint()
@@ -599,24 +659,20 @@ class StoryVoiceReadingService:
                         emit_diagnostic("voice_stage", phase="synthesis", outcome="success", segment_index=index, reason="cache_hit")
                         continue
                     active_index = index
-                    segment.asset = None
-                    segment.start_ms = None
-                    segment.end_ms = None
-                    segment.status = "processing"
-                    segment.error_code = None
-                    segment.error_message = None
-                    commit()
+                    phase = "persistence"
+                    self.repository.retry_locked_write(partial(start_segment, index), checkpoint)
+                    phase = "synthesis"
                     # Only plain values cross network boundaries; no ORM lazy
                     # load or open transaction is needed while MiniMax responds.
                     with diagnostic_context(segment_index=index):
                         emit_diagnostic("voice_stage", phase="synthesis", outcome="started")
                         if cast_scenes and cast_provider is not None:
                             speech = render_scene(
-                                cast_provider, scene_context, cast_scenes[index], voice_id, speed, commit
+                                cast_provider, scene_context, cast_scenes[index], voice_id, speed, progress
                             )
                         else:
                             speech = synthesize_scene(
-                                scene_context, voice_id, scene_speed, on_progress=commit
+                                scene_context, voice_id, scene_speed, on_progress=progress
                             )
                     if (
                         speech.playback_mode != "audio"
@@ -631,27 +687,8 @@ class StoryVoiceReadingService:
                     if speech.paragraph_cues and speech.paragraph_cues[0].word_cues:
                         asset_context["paragraph_cues"][0]["word_cues"] = speech.paragraph_cues[0].word_cues
                     phase = "persistence"
-                    asset = self.repository.create_asset(
-                        user_id=user_id,
-                        context=asset_context,
-                        voice_id=voice_id,
-                        speed=scene_speed,
-                        provider=speech.provider,
-                        model=speech.model,
-                        storage_path=speech.storage_path,
-                        duration_ms=int(speech.duration_ms),
-                        status="ready",
-                    )
-                    job = self.repository.get_job(job_id, user_id)
-                    if job is None:
-                        raise RuntimeError("voice reading job disappeared during processing")
-                    segment = job.segments[index]
-                    segment.asset = asset
-                    segment.start_ms, segment.end_ms = 0, int(speech.duration_ms)
-                    segment.status = "ready"
-                    segment.error_code = segment.error_message = None
-                    commit()
-                    emit_diagnostic("voice_stage", phase="synthesis", outcome="success", segment_index=index, asset_id=int(asset.asset_id), persisted=True)
+                    asset_id = persist_audio(speech, asset_context, scene_speed, index)
+                    emit_diagnostic("voice_stage", phase="synthesis", outcome="success", segment_index=index, asset_id=asset_id, persisted=True)
                     active_index = None
                     phase = "synthesis"
             else:
@@ -678,11 +715,11 @@ class StoryVoiceReadingService:
                 phase = "assembly"
                 emit_diagnostic("voice_stage", phase=phase, outcome="started", count=len(paths))
                 speech = assemble_scenes(
-                    paths, {**chapter_context, "text_hash": assembly_hash}, voice_id, speed, on_progress=commit
+                    paths, {**chapter_context, "text_hash": assembly_hash}, voice_id, speed, on_progress=progress
                 )
             else:
                 speech = self.provider.synthesize(
-                    {**chapter_context, "text_hash": text_hash}, voice_id, speed, on_progress=commit
+                    {**chapter_context, "text_hash": text_hash}, voice_id, speed, on_progress=progress
                 )
             if (
                 speech.playback_mode != "audio"
@@ -703,23 +740,8 @@ class StoryVoiceReadingService:
                 for cue in speech.paragraph_cues
             ]
             phase = "persistence"
-            asset = self.repository.create_asset(
-                user_id=user_id,
-                context=asset_context,
-                voice_id=voice_id,
-                speed=speed,
-                provider=speech.provider,
-                model=speech.model,
-                storage_path=speech.storage_path,
-                duration_ms=speech.duration_ms,
-                status="ready",
-            )
-            job = self.repository.get_job(job_id, user_id)
-            if job is None:
-                raise RuntimeError("voice reading job disappeared during processing")
-            self._attach_ready_asset(job, asset, speech.paragraph_cues)
-            commit(primary_asset_id=int(asset.asset_id), terminal_status="ready")
-            emit_diagnostic("voice_job", phase="delivery", outcome="success", asset_id=int(asset.asset_id), persisted=True)
+            asset_id = persist_audio(speech, asset_context, speed)
+            emit_diagnostic("voice_job", phase="delivery", outcome="success", asset_id=asset_id, persisted=True)
         except TTSSynthesisCancelled:
             emit_diagnostic("voice_job", phase="shutdown", outcome="cancelled", segment_index=active_index, retryable=True)
             # Cancellation is recoverable, not a generation failure. Roll back

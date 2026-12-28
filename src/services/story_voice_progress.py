@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 import time
 from typing import Any
 
@@ -10,7 +9,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from src.database.models import VoiceReadingProgress
-from src.services.story_voice_repository import StoryVoiceReadingRepository
+from src.services.story_voice_repository import StoryVoiceReadingRepository, is_sqlite_contention
 
 
 class ProgressStoreBusy(RuntimeError):
@@ -47,12 +46,7 @@ def save_voice_progress(db: Session, **values: Any) -> VoiceReadingProgress:
                         return progress
                     except OperationalError as error:
                         write_db.rollback()
-                        code = getattr(error.orig, "sqlite_errorcode", None)
-                        if not isinstance(error.orig, sqlite3.OperationalError) or (
-                            code is None
-                            or code & 0xFF
-                            not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-                        ):
+                        if not is_sqlite_contention(error):
                             raise
                         if attempt == 2:
                             raise ProgressStoreBusy(
