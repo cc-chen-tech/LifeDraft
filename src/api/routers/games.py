@@ -24,11 +24,11 @@ from src.api.schemas import (CreateSavePointRequest, GameListItem,
                              ReplaceStoryOriginRequest,
                              ReplaceStoryOriginResponse)
 from src.api.services.daily_worker_save import _mark_orphaned_generation_interrupted  # noqa: F401
-from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
+from src.api.services.daily_worker_save import bind_daily_worker
 from src.api.services.save_point_preview import (
     confirm_preview, open_preview, resume_committed_session, save_current_snapshot,
 )
-from src.api.services.session_service import require_confirmed_session, session_service
+from src.api.services.session_service import bind_cold_session, require_confirmed_session, session_service
 from src.api.session_store import session_store
 from src.database.models import Game, SessionLocal
 from src.game.game_initializer import GameInitializer
@@ -251,17 +251,16 @@ async def get_active_game(
         constraint_level = state_data.get("constraint_level", "expert") if state_data else "expert"
         game_loop = GameLoop(language=language, quality_level=constraint_level)
         bind_daily_worker(game_loop, active_game_id)
-        game_loop.load_game(state_data)
-        recover_interrupted_generation(game_loop, active_game_id)
+        game_loop.load_game(state_data, resume_workers=False)
+        owner = bind_cold_session(active_game_id, user_id, game_loop, language, state_data)
+        if owner.game_loop is not game_loop:
+            return _response_from_live_session(active_game_id, owner.game_loop)
         logger.info("[get_active_game] GameLoop loaded successfully")
     except HTTPException:
         raise
     except Exception as e:
         logger.exception(f"[get_active_game] Failed to load game: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to load game state: {str(e)}")
-
-    # 存储到会话
-    session_store.put(active_game_id, game_loop, user_id=user_id, language=language)
 
     try:
         state = game_loop.get_state()
@@ -306,14 +305,13 @@ async def load_game(
     constraint_level = state_data.get("constraint_level", "expert") if state_data else "expert"
     game_loop = GameLoop(language=language, quality_level=constraint_level)
     bind_daily_worker(game_loop, game_id)
-    game_loop.load_game(state_data)
-    recover_interrupted_generation(game_loop, game_id)
-
-    # Store in session
-    session_store.put(game_id, game_loop, user_id=user_id, language=language)
+    game_loop.load_game(state_data, resume_workers=False)
+    owner = bind_cold_session(game_id, user_id, game_loop, language, state_data)
 
     # ★ 服务端会话管理：记录活跃游戏
     db.set_active_game(user_id, game_id)
+    if owner.game_loop is not game_loop:
+        return _response_from_live_session(game_id, owner.game_loop)
 
     state = game_loop.get_state()
     return GameStateResponse(
