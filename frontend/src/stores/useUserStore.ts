@@ -26,6 +26,64 @@ function setAuthSessionHint(authenticated: boolean): void {
   }
 }
 
+// WebKit can reject new requests between beforeunload and pagehide.
+// An outgoing page should not start session discovery during hydration.
+export function checkSessionOnNextFrame(
+  verify: () => Promise<void>,
+  onSettled: () => void,
+): () => void {
+  const revision = authRevision;
+  let active = true;
+  let frame: number | undefined;
+  let resumeTimer: number | undefined;
+
+  function pause() {
+    if (frame !== undefined) window.cancelAnimationFrame(frame);
+    if (resumeTimer !== undefined) window.clearTimeout(resumeTimer);
+    frame = undefined;
+    resumeTimer = undefined;
+  }
+
+  function leave(event: BeforeUnloadEvent) {
+    pause();
+    // A later handler may ask the user to stay. pagehide cancels this
+    // timer if the navigation commits, pageshow handles a cached return.
+    resumeTimer = window.setTimeout(() => {
+      if (event.defaultPrevented || (typeof event.returnValue === "string" && event.returnValue !== "")) schedule();
+    }, 0);
+  }
+
+  function detach() {
+    pause();
+    window.removeEventListener("beforeunload", leave);
+    window.removeEventListener("pagehide", pause);
+    window.removeEventListener("pageshow", schedule);
+  }
+
+  function schedule() {
+    if (frame !== undefined) return;
+    frame = window.requestAnimationFrame(() => {
+      detach();
+      if (revision !== authRevision) {
+        onSettled();
+        return;
+      }
+      void Promise.resolve(verify()).catch(() => {}).finally(() => {
+        if (active) onSettled();
+      });
+    });
+  }
+
+  window.addEventListener("beforeunload", leave);
+  window.addEventListener("pagehide", pause);
+  window.addEventListener("pageshow", schedule);
+  schedule();
+  return () => {
+    active = false;
+    detach();
+  };
+}
+
 interface UserState {
   // Auth
   user: UserInfo | null;
