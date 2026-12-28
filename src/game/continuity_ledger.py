@@ -229,30 +229,33 @@ def _date_parts(match: re.Match[str]) -> tuple[Optional[int], Optional[int]]:
 def anchored_date_conflict(clause: re.Match[str], today: date, *, source: str) -> bool:
     """Direct narration only. The caller already excludes quoted and uncertain clauses."""
     text = clause.string
-    for anchor in _DATE_ANCHOR.finditer(text, clause.start(), clause.end()):
-        # Only the anchor comes from direct narration. A quoted title or
-        # alternative can complete the predicate without asserting a date.
-        match = _DIRECT_DATE.match(source, anchor.end())
-        if not match:
-            continue
-        year, month = _date_parts(match)
-        day = _NUMERIC_DAY.match(source, match.end("point")) if match[2] and match[3].isdecimal() else None
-        if (
-            year in (None, today.year)
-            and month in (None, today.month)
-            and (not day or int(day[1]) == today.day)
-        ):
-            continue
-        # Include an adjacent calendar qualifier ("按农历，今天…"), but don't
-        # rescan the entire story for each explicit return to the present.
-        start = clause.start()
-        while start and text[start - 1] in "，, \t\n":
-            start -= 1
-        while start and not _DATE_CLAUSE_BOUNDARY.match(text, start - 1):
-            start -= 1
-        if _is_date_assertion(match, text[start:anchor.start()], anchored=True, unquoted=True):
-            return True
-    return False
+    # Require the temporal subject itself. A date embedded in someone
+    # else's report, belief or written text is not a narrator assertion.
+    subject = clause.start() + len(clause[0]) - len(clause[0].lstrip())
+    anchor = _DATE_ANCHOR.match(text, subject, clause.end())
+    if not anchor:
+        return False
+    # Only the anchor comes from direct narration. A quoted title or
+    # alternative can complete the predicate without asserting a date.
+    match = _DIRECT_DATE.match(source, anchor.end())
+    if not match:
+        return False
+    year, month = _date_parts(match)
+    day = _NUMERIC_DAY.match(source, match.end("point")) if match[2] and match[3].isdecimal() else None
+    if (
+        year in (None, today.year)
+        and month in (None, today.month)
+        and (not day or int(day[1]) == today.day)
+    ):
+        return False
+    # Include an adjacent calendar qualifier ("按农历，今天…"), but don't
+    # rescan the entire story for each explicit return to the present.
+    start = clause.start()
+    while start and text[start - 1] in "，, \t\n":
+        start -= 1
+    while start and not _DATE_CLAUSE_BOUNDARY.match(text, start - 1):
+        start -= 1
+    return _is_date_assertion(match, text[start:anchor.start()], anchored=True, unquoted=True)
 
 
 def _is_current_date_claim(text: str, match: re.Match[str]) -> bool:

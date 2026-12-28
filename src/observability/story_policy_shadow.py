@@ -188,23 +188,10 @@ def _era(settings: dict[str, Any]) -> str:
     from src.ai.harness.era_validator import _HISTORICAL_ERA
     from src.ai.quick_validator import QuickValidator
 
-    # This projection avoids handing the validator a full save, family tree,
-    # historical text or mutable world object.
-    compact: dict[str, Any] = {}
-    start = settings.get("start_date")
-    if type(start) is str and len(start) == 10:
-        compact["start_date"] = start
-    for key in ("story_origin", "era", "world"):
-        section = settings.get(key)
-        if isinstance(section, str):
-            compact[key] = section[:256]
-        elif isinstance(section, dict):
-            compact[key] = {
-                k: str(section[k])[:256]
-                for k in ("start_date", "year", "era_description", "era_name", "world_context")
-                if type(section.get(k)) in (int, str)
-            }
-    context = QuickValidator.extract_era_context(compact)
+    # Classify before taking the immutable snapshot. The same extractor
+    # handles nested world descriptions and realistic-era defaults. Only
+    # the resulting category can enter the queue, never the settings.
+    context = QuickValidator.extract_era_context(settings)
     return context["era_type"] or ("ancient" if _HISTORICAL_ERA.search(context["era"]) else "")
 
 

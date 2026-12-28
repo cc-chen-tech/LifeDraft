@@ -464,3 +464,61 @@ def test_elision_and_plural_possession_cannot_hide_a_direct_assertion(text):
     from datetime import date
 
     assert decide(text, "en", current_date=date(1421, 3, 31)).primary.code == "fact"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "旧信上写着今天是1421年3月10日。",
+        "她误以为今天是1421年3月10日。",
+        "他在心里默念今天是1421年3月10日。",
+        "据说，今天是三月。",
+        "据说，林岚今年16岁。",
+        "如果她记得没错，林岚今年16岁。",
+        "据说，他掏出手机。",
+        "如果一切顺利，等到天亮，他掏出手机。",
+        "Perhaps, Lin is 16 years old.",
+        "Reportedly, he opened his smartphone.",
+    ],
+)
+def test_a_qualified_statement_is_not_direct_evidence(text):
+    from datetime import date
+
+    result = decide(
+        text, player="林岚" if "林" in text else "Lin", age=28, era="ancient",
+        current_date=date(1421, 4, 10),
+    )
+    assert result.action in ("accept", "warn")
+
+
+@pytest.mark.parametrize("boundary", ["。", "！", "？", "；", "\n", ". ", "; "])
+def test_an_independent_statement_does_not_inherit_uncertainty(boundary):
+    from datetime import date
+
+    first = "如果她记得没错，月亮正圆" + boundary
+    assert decide(first + "林岚今年16岁。", player="林岚", age=28).action == "block"
+    assert decide(first + "他掏出手机。", era="ancient").action == "local_edit"
+    assert decide(first + "  今天是三月十日。", current_date=date(1421, 4, 10)).action == "block"
+
+
+@pytest.mark.parametrize(
+    "settings,expected,action",
+    [
+        ({"world": {"world_description": "古代中国", "technology_level": "古代科技"}}, "ancient", "他掏出手机。"),
+        ({"world": {"nested": ["", {"detail": "古代中国"}]}}, "ancient", "他掏出手机。"),
+        ({"occupation": {"title": "画家"}}, "modern", "他付了三枚铜钱。"),
+        ({"relationships": {"key_people": []}}, "modern", "他付了三枚铜钱。"),
+        ({"era": {"name": "古代中国"}}, "ancient", "他掏出手机。"),
+    ],
+)
+def test_shadow_retains_the_existing_era_classification(settings, expected, action):
+    from copy import deepcopy
+
+    from src.ai.quick_validator import QuickValidator
+    from src.observability.story_policy_shadow import _era
+
+    source = deepcopy(settings)
+    assert QuickValidator.extract_era_context(settings)["era_type"] == expected
+    assert _era(settings) == expected
+    assert decide(action, era=_era(settings)).action == "local_edit"
+    assert settings == source
