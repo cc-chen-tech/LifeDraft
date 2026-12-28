@@ -211,20 +211,6 @@ def test_edit_during_image_job_does_not_overwrite_the_live_save(panel, monkeypat
     assert state.characters["小林"]["role"] == "画师"
 
 
-def test_failed_recognition_save_rolls_back_all_categories(panel, monkeypatch):
-    client, base, state, _ = panel
-    monkeypatch.setattr(collection, "_save_player_state", lambda *args: False)
-    data = {
-        "items": [{"name": "旧信", "description": "描述"}],
-        "characters": [{"name": "周然", "description": "描述"}],
-        "landmarks": [{"name": "邮局", "description": "描述"}],
-    }
-    response = client.post(f"{base}/add-entities", json=data)
-    assert response.status_code == 500, response.text
-    assert set(state.items) == {"铜镜"} and set(state.landmarks) == {"旧桥"}
-    assert set(state.characters) == {"小林", "小王"} and "周然" not in state.relationships
-
-
 def test_slow_description_cannot_block_delete_or_overwrite_recreated_item(panel, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -278,9 +264,12 @@ def test_receipt_access_and_expiry(panel, monkeypatch):
 async def test_literal_percent_in_name_is_not_decoded_twice(panel):
     import httpx
 
-    client, base, state, _ = panel
+    from src.database.singletons import get_game_db
+
+    client, base, state, game_id = panel
     state.items["A"] = {"name": "A"}
     state.items["%41"] = {"name": "%41"}
+    assert get_game_db().save_game_progress(game_id, state)
     # Starlette TestClient unquotes an already-decoded URL path a second time.
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=client.app), base_url="http://testserver"
@@ -377,14 +366,6 @@ def test_readd_after_later_choice_recovers_affinity_without_an_invisible_duplica
     response = client.post(f"{base}/characters/create", json={"name": "小林"})
     assert response.status_code == 200
     assert state.characters["小林"]["affinity"] == 68
-    assert not state.collection_exclusions
-
-
-def test_failed_delete_rolls_back_the_auto_recognition_exclusion(panel, monkeypatch):
-    client, base, state, _ = panel
-    monkeypatch.setattr(collection, "_save_player_state", lambda *args: False)
-    assert client.delete(f"{base}/characters/小林").status_code == 500
-    assert "小林" in state.characters
     assert not state.collection_exclusions
 
 

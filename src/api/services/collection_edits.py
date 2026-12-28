@@ -17,6 +17,7 @@ from src.database.models import Game, GameState, SessionLocal
 from src.database.state_repository import StateRepository
 from src.game.state import PlayerState
 from src.services.entity_recognition_service import item_description_contexts
+from src.utils.legacy_data import strip_retired_wealth_keys
 
 logger = logging.getLogger(__name__)
 _Key = tuple[str, str]
@@ -30,19 +31,23 @@ def _conflict() -> HTTPException:
 
 
 @contextmanager
-def _reserve(game_id: int, keys: set[_Key], creating: bool) -> Iterator[None]:
+def _reserve(game_id: int, keys: set[_Key], generating: bool, creating: bool) -> Iterator[None]:
     # The synchronous worker owns its slot even if the ASGI caller disconnects.
     slots = {(game_id, field, name) for field, name in keys}
     with _lock:
-        if slots.intersection(_pending):
+        # A reader is allowed to delete and recreate a record while a description
+        # is in flight. The old worker must then fail its object identity check.
+        if any(generating or _pending[slot] for slot in slots.intersection(_pending)):
             raise HTTPException(409, "该条目正在生成中，请稍后重试")
-        _pending.update(dict.fromkeys(slots, creating))
+        if generating:
+            _pending.update(dict.fromkeys(slots, creating))
     try:
         yield
     finally:
-        with _lock:
-            for slot in slots:
-                _pending.pop(slot, None)
+        if generating:
+            with _lock:
+                for slot in slots:
+                    _pending.pop(slot, None)
 
 
 def _head(
@@ -117,6 +122,41 @@ def _excluded(data: dict[str, list[str]], keys: set[_Key]) -> set[_Key]:
     return {(field, name) for field, name in keys if name in data.get(field, [])}
 
 
+def entry_still_deleted(
+    db: Session, game: int, user: int, branch: Optional[str], field: str, name: str
+) -> bool:
+    """A same-name replacement after the state commit owns the current pictures."""
+    _, saved, _ = _head(db, game, user, branch, lock=True)
+    return name not in saved.get(field, {})
+
+
+def _merge_exclusions(
+    original: dict[str, list[str]], changes: dict[_Key, Any]
+) -> dict[str, list[str]]:
+    """Merge only affected names. Automatic recognition must respect deletions."""
+    result = dict(original)
+    for field in {f for f, _ in changes} - {"relationships"}:
+        excluded = set(result.get(field, []))
+        for (group, name), value in changes.items():
+            if field == group:
+                if value is None:
+                    excluded.add(name)
+                else:
+                    excluded.discard(name)
+        if excluded:
+            result[field] = sorted(excluded)
+        else:
+            result.pop(field, None)
+    return result
+
+
+def _apply(target: dict[str, Any], name: str, value: Any) -> None:
+    if value is None:
+        target.pop(name, None)
+    else:
+        target[name] = value
+
+
 def _fragments(item: str, history: Any, limit: int) -> list[str]:
     if not isinstance(history, list):
         raise _conflict()
@@ -134,6 +174,7 @@ def collection_edit(
     keys: set[_Key],
     *,
     creating: bool = False,
+    generating: bool = True,
 ) -> Iterator[PlayerState]:
     """Take a private copy, wait for the SDK without a DB connection, then compare and merge."""
     loop, user, branch = session.game_loop, session.user_id, player.save_branch
@@ -144,12 +185,16 @@ def collection_edit(
         before = deepcopy(references)
         excluded = _excluded(player.collection_exclusions, keys)
         draft = copy(player)
-        for field in {f for f, _ in keys}:
+        draft.collection_exclusions = deepcopy(player.collection_exclusions)
+        fields = {f for f, _ in keys}
+        if "characters" in fields:
+            draft.character_settings = deepcopy(player.character_settings)
+        for field in fields:
             setattr(draft, field, dict(getattr(player, field)))
         for (field, name), entry in before.items():
             if entry is not None:
                 getattr(draft, field)[name] = deepcopy(entry)
-        if creating:
+        if creating and generating:
             draft.round_history = deepcopy(player.round_history)
             item = next(name for field, name in keys if field == "items")
             limit = len(draft.round_history)
@@ -173,7 +218,12 @@ def collection_edit(
             or session.user_id != user
             or loop.get_state() is not player
             or player.save_branch != branch
-            or (creating and player.week != draft.week)
+            or (dated and player.week != draft.week)
+            or (
+                "characters" in fields
+                and (player.player_name, player.character_settings)
+                != (draft.player_name, draft.character_settings)
+            )
             or _excluded(player.collection_exclusions, keys) != excluded
             or any(
                 getattr(player, f).get(k) is not entry or entry != before[f, k]
@@ -184,25 +234,53 @@ def collection_edit(
 
     def check_saved(saved: dict[str, Any]) -> None:
         check_history(saved.get("round_history", []))
-        if (
-            (creating and saved.get("week", 0) != draft.week)
-            or _excluded(saved.get("collection_exclusions", {}), keys) != excluded
-            or any(saved.get(f, {}).get(k) != before[f, k] for f, k in keys)
-        ):
+        if dated and saved.get("week", 0) != draft.week:
             raise _conflict()
+        if "characters" in fields:
+            settings = saved.get("character_settings", {})
+            if (
+                saved.get("player_name", "") != draft.player_name
+                or not isinstance(settings, dict)
+                or PlayerState.normalize_legacy_cast(strip_retired_wealth_keys(settings))
+                != draft.character_settings
+            ):
+                raise _conflict()
+        if _excluded(saved.get("collection_exclusions", {}), keys) != excluded:
+            raise _conflict()
+        for (field, name), old in before.items():
+            current = saved.get(field, {}).get(name)
+            if current != old and not (
+                field == "relationships" and current is None and name in revived
+            ):
+                raise _conflict()
 
-    with _reserve(game_id, keys, creating):
-        check_live()
-        with SessionLocal() as db:
-            _, source, origin = _head(db, game_id, user, branch, lock=False)
-            check_saved(source)
-        del source
+    dated = creating
+    revived: set[str] = set()
+    with _reserve(game_id, keys, generating, creating):
+        if generating:
+            check_live()
+            with SessionLocal() as db:
+                _, source, origin = _head(db, game_id, user, branch, lock=False)
+                check_saved(source)
+            del source
         yield draft
         changes = {
             (f, k): getattr(draft, f).get(k)
             for f, k in keys
             if getattr(draft, f).get(k) != before[f, k]
         }
+        # A later choice can set an affinity before the reader restores a
+        # deleted NPC. Carry that score with the NPC, never over a different saved score.
+        for (field, name), value in list(changes.items()):
+            if (
+                value is not None
+                and field in ("items", "landmarks")
+                and before[field, name] is None
+            ):
+                dated = True
+            if field == "characters" and value is not None and (field, name) in excluded:
+                revived.add(name)
+                changes["relationships", name] = draft.relationships[name]
         try:
             with loop._daily_mutation_lock, SessionLocal() as db:
                 game, saved, head = _head(db, game_id, user, branch, lock=True)
@@ -210,22 +288,18 @@ def collection_edit(
                 check_saved(saved)
                 if not changes:
                     return
-                _check_target_history(db, game_id, origin, head, before, excluded)
+                if generating:
+                    _check_target_history(db, game_id, origin, head, before, excluded)
                 payload = dict(saved)
                 for field in {f for f, _ in changes}:
                     payload[field] = dict(saved.get(field, {}))
                 for (field, name), value in changes.items():
-                    payload[field][name] = value
-                if excluded:
-                    exclusions = dict(saved["collection_exclusions"])
-                    for field, name in excluded:
-                        exclusions[field] = [key for key in exclusions[field] if key != name]
-                        if not exclusions[field]:
-                            del exclusions[field]
-                    if exclusions:
-                        payload["collection_exclusions"] = exclusions
-                    else:
-                        payload.pop("collection_exclusions", None)
+                    _apply(payload[field], name, value)
+                exclusions = _merge_exclusions(saved.get("collection_exclusions", {}), changes)
+                if exclusions:
+                    payload["collection_exclusions"] = exclusions
+                else:
+                    payload.pop("collection_exclusions", None)
                 db.add(
                     GameState(
                         game_id=game_id,
@@ -240,12 +314,10 @@ def collection_edit(
                     check_live()
                     db.commit()
                     for (field, name), value in changes.items():
-                        getattr(player, field)[name] = value
-                    if excluded:
-                        for field, name in excluded:
-                            player.collection_exclusions[field].remove(name)
-                            if not player.collection_exclusions[field]:
-                                del player.collection_exclusions[field]
+                        _apply(getattr(player, field), name, value)
+                    player.collection_exclusions = _merge_exclusions(
+                        player.collection_exclusions, changes
+                    )
         except SQLAlchemyError as exc:
             logger.warning("Collection save failed: %s", type(exc).__name__)
             raise HTTPException(500, "收集变更未能保存，已恢复原状态，请重试") from exc
