@@ -13,7 +13,6 @@ import yaml
 pytestmark = [pytest.mark.unit]
 
 
-
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 DEPLOY_WORKFLOW = WORKFLOW_DIR / "deploy-production.yml"
@@ -166,6 +165,8 @@ def test_maintained_backend_suite_covers_projection_repair_surfaces() -> None:
     )
 
     for required_test in (
+        "tests/test_daily_world_projection_service.py",
+        "tests/test_daily_world_projection_repository.py",
         "tests/test_daily_world_projection_repair_scan.py",
         "tests/test_daily_world_projection_backup.py",
         "tests/test_daily_world_projection_repair_audit.py",
