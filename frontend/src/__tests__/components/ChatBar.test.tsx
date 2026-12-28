@@ -1333,6 +1333,32 @@ describe('ChatBar', () => {
       expect(global.fetch).toHaveBeenCalledTimes(4);
     }, 10000);
 
+    it.each([
+      ['branch', { save_branch: 'a'.repeat(32) }],
+      ['day', { event_id: 'day:2', story_date: '1421-04-12' }],
+    ] as const)('discards a delayed summary after the %s changes even with identical prose', async (_, change) => {
+      const previous = useGameStore.getState().currentEvent;
+      const currentEvent = {
+        story: '相同正文', options: [], event_id: 'day:1', story_date: '1421-04-11', save_branch: 'original',
+      };
+      useGameStore.setState({ currentEvent });
+      try {
+        let finish!: (response: Response) => void;
+        (global.fetch as jest.Mock).mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve; }));
+        render(<ChatBar gameId={1} storyText={currentEvent.story} showLauncher={false} command={{ id: 1, action: 'summary' }} />);
+        expect(await screen.findByText('正在生成总结...')).toBeVisible();
+        act(() => useGameStore.setState({ currentEvent: { ...currentEvent, ...change } }));
+        await act(async () => finish(jsonResponse({ summary_text: '旧进度总结', start_week: 1, end_week: 3 })));
+        expect(screen.queryByText('旧进度总结')).not.toBeInTheDocument();
+        const headers = new Headers((global.fetch as jest.Mock).mock.calls[0][1].headers);
+        expect(headers.get('X-Story-Source-Branch')).toBe('original');
+        expect(screen.queryByTestId('life-summary-panel')).not.toBeInTheDocument();
+        expect(global.fetch).toHaveBeenCalledTimes(1);
+      } finally {
+        act(() => useGameStore.setState({ currentEvent: previous }));
+      }
+    });
+
     it('discards a delayed life summary after switching saves', async () => {
       let finish!: (response: Response) => void;
       (global.fetch as jest.Mock)

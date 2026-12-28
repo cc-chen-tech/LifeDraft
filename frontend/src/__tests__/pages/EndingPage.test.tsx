@@ -418,6 +418,26 @@ describe('EndingPage', () => {
   });
 
   describe('Request ownership', () => {
+    it('keeps an old branch response out of the same saved game after a rewind', async () => {
+      const old = deferred<Response>();
+      const nextBranch = 'c'.repeat(32);
+      (global.fetch as jest.Mock)
+        .mockReturnValueOnce(old.promise)
+        .mockResolvedValueOnce(jsonResponse({ ending_name: '回溯后的结局', summary: '新的故事' }));
+      const snapshots: string[] = [];
+      renderWithCommitSnapshots(snapshots);
+      await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        useGameStore.setState({ playerState: { player_name: 'TestHero', save_branch: nextBranch } });
+        old.resolve(jsonResponse({ ending_name: '原分支的结局', summary: '旧的故事' }));
+      });
+      expect(await screen.findByText('回溯后的结局')).toBeVisible();
+      expect(snapshots.join('')).not.toContain('原分支的结局');
+      expect((global.fetch as jest.Mock).mock.calls.map(([, options]) =>
+        new Headers(options.headers).get('X-Story-Source-Branch')
+      )).toEqual(['original', nextBranch]);
+    });
+
     it('stops polling when the ending page is closed', async () => {
       (global.fetch as jest.Mock).mockResolvedValue(jsonResponse({
         status: 'summarizing', job_id: 'old', total_parts: 5, completed_parts: 0,

@@ -306,3 +306,67 @@ async def test_stale_summary_cleanup_cannot_discard_a_pending_rewind():
                 assert confirm.status_code == 200
             finally:
                 pending.game_loop.shutdown()
+
+
+def rewind_save(game, user, loop):
+    from src.database.save_point_repository import SavePointRepository
+    from src.game.state import PlayerState
+
+    database = get_game_db()
+    point = database.create_save_point(game, user, loop.player_state)
+    source, data = SavePointRepository().select_save_point(point, user)
+    restored = PlayerState.from_dict(data)
+    assert database.save_game_progress(game, restored, restore=source)
+    assert restored.save_branch
+    return restored
+
+
+@pytest.mark.parametrize("review", ["summary", "ending"])
+async def test_an_old_tab_cannot_start_a_review_on_another_confirmed_branch(review):
+    from tests.test_ending_full_history import REPLY as ending_reply, await_ending, finish_game
+
+    with saved_story(ending_reply, current=False) as (game, user, loop, calls):
+        finish_game(game, loop)
+        restored = rewind_save(game, user, loop)
+        loop.player_state = restored
+        url = f"/api/games/{game}/{review}"
+        async with client_for(user) as api:
+            async def request(branch):
+                headers = {"X-Story-Source-Branch": branch}
+                if review == "summary":
+                    return await api.post(url, json={"weeks": None}, headers=headers)
+                return await api.get(url, headers=headers)
+
+            stale = await request("original")
+            assert stale.status_code == 409
+            assert stale.json()["detail"] == ("stale_life_summary" if review == "summary" else "stale_ending")
+            assert (await request("bad-branch")).status_code == 400
+            assert session_store.get(game, user).game_loop is loop and not calls
+            accepted = await request(restored.save_branch)
+            if review == "summary":
+                assert (await finish(api, url, accepted))["summary_text"] == ending_reply[0]
+            else:
+                assert (await await_ending(api, url, accepted)).json()["summary"] == ending_reply[0]
+            assert len(calls) == 1
+
+
+@pytest.mark.parametrize("review", ["summary", "ending"])
+async def test_current_tab_can_reload_after_hitting_a_worker_from_before_the_rewind(review):
+    with saved_story(REPLY, current=False) as (game, user, loop, calls):
+        settle(game, loop)
+        restored = rewind_save(game, user, loop)
+        url = f"/api/games/{game}"
+        async with client_for(user) as api:
+            headers = {"X-Story-Source-Branch": restored.save_branch}
+            if review == "summary":
+                response = await api.post(url + "/summary", json={"weeks": None}, headers=headers)
+            else:
+                response = await api.get(url + "/ending", headers=headers)
+            assert response.status_code == 409
+            assert session_store.get(game, user) is None
+            assert (await api.get(url)).status_code == 200
+            loaded = session_store.get(game, user).game_loop
+            try:
+                assert loaded.player_state.save_branch == restored.save_branch and not calls
+            finally:
+                loaded.shutdown()

@@ -19,6 +19,7 @@ from src.ai.narrative.style_manifest import get_style
 from src.api.deps import (
     get_current_user_optional,
     get_db,
+    requested_story_branch,
     require_session as _require_session,
 )  # noqa: N813
 from src.api.schemas import (
@@ -30,6 +31,7 @@ from src.api.schemas import (
 from src.api.services.ending_review import EndingReview
 from src.api.services.life_summary_source import LifeSummarySource, discard_stale_session
 from src.api.services.save_point_preview import resume_committed_session
+from src.api.services.session_service import discard_rewound_session
 from src.api.session_store import GameLoopSession, session_store
 from src.game.endings import EndingEvaluator
 from src.game.game_loop import GameLoop
@@ -132,6 +134,19 @@ def _language(session: GameLoopSession) -> str:
     return "en" if getattr(session, "language", None) == "en" else "zh"
 
 
+async def _require_review_branch(
+    session: GameLoopSession, loop: GameLoop, requested: Optional[str], detail: str,
+) -> None:
+    if requested is not None and (
+        loop.player_state is None or (loop.player_state.save_branch or "original") != requested
+    ):
+        # Either the tab or this worker could predate the rewind. Evict only
+        # a worker that still disagrees with the database, never a preview.
+        if session.preview is None:
+            await asyncio.to_thread(discard_rewound_session, session, loop)
+        raise HTTPException(status_code=409, detail=detail)
+
+
 def _verified_signature(
     source: LifeSummarySource, language: str, session: GameLoopSession, loop: GameLoop,
     job: Optional[LifeSummaryJob] = None,
@@ -168,10 +183,12 @@ async def generate_summary(
     req: GenerateSummaryRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
     prefer: Annotated[Optional[str], Header()] = None,
+    source_branch: Annotated[Optional[str], Depends(requested_story_branch)] = None,
 ) -> Union[JSONResponse, dict[str, Any]]:
     """Start only on explicit request. Older clients can still await one response."""
     session = _require_session(game_id, user_id)
     game_loop = session.game_loop
+    await _require_review_branch(session, game_loop, source_branch, "stale_life_summary")
     player = game_loop.player_state
     language = _language(session)
     source = LifeSummarySource.capture(game_id, user_id, req.weeks, player)
@@ -302,6 +319,7 @@ async def get_ending(
     user_id: Optional[int] = Depends(get_current_user_optional),
     prefer: Annotated[Optional[str], Header()] = None,
     job_id: Optional[str] = None,
+    source_branch: Annotated[Optional[str], Depends(requested_story_branch)] = None,
 ) -> JSONResponse:
     """Only the initial request may start work or restore a game session."""
     session = session_store.get(game_id, user_id) if job_id is not None else _require_session(game_id, user_id)
@@ -309,6 +327,7 @@ async def get_ending(
     if session is None or (job_id is not None and (job is None or job.job_id != job_id)):
         raise HTTPException(status_code=404, detail="ending_not_found")
     loop = session.game_loop
+    await _require_review_branch(session, loop, source_branch, "stale_ending")
     if not loop.is_game_over():
         raise HTTPException(status_code=400, detail="Game is not over yet")
 

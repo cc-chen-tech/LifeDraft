@@ -31,7 +31,7 @@ interface EndingData {
   };
 }
 
-type EndingRequestState =
+type EndingRequestState = { saveBranch?: string } & (
   | { status: "idle"; gameId: null; requestId: 0; data: null }
   | { status: "loading" | "failed" | "stale" | "unfinished"; gameId: number; requestId: number; data: null }
   | {
@@ -39,7 +39,8 @@ type EndingRequestState =
       gameId: number;
       requestId: number;
       data: EndingData;
-    };
+    }
+);
 
 function isNonBlankString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -254,6 +255,8 @@ function normalizeEndingResponse(value: unknown): EndingData | null {
 export default function EndingPage() {
   const router = useRouter();
   const { gameId, playerState, resetGame } = useGameStore();
+  // A full page reload may restore just the game ID, with no known branch.
+  const saveBranch = playerState ? playerState.save_branch ?? "original" : undefined;
   const [requestState, setRequestState] = useState<EndingRequestState>({
     status: "idle",
     gameId: null,
@@ -268,23 +271,22 @@ export default function EndingPage() {
   const loadEnding = useCallback(async () => {
     if (!gameId) return;
 
-    const targetGameId = gameId;
     requestController.current?.abort();
     const controller = new AbortController();
     requestController.current = controller;
     const requestId = ++requestIdRef.current;
+    const target = { gameId, saveBranch, requestId };
     setRequestState({
       status: "loading",
-      gameId: targetGameId,
-      requestId,
+      ...target,
       data: null,
     });
 
     try {
-      const response = await api.gameplay.getEnding(targetGameId, controller.signal);
+      const response = await api.gameplay.getEnding(gameId, controller.signal, saveBranch);
       if (
         requestId !== requestIdRef.current ||
-        useGameStore.getState().gameId !== targetGameId
+        useGameStore.getState().gameId !== gameId
       ) {
         return;
       }
@@ -293,8 +295,7 @@ export default function EndingPage() {
       if (!endingData) {
         setRequestState({
           status: "failed",
-          gameId: targetGameId,
-          requestId,
+          ...target,
           data: null,
         });
         return;
@@ -302,28 +303,26 @@ export default function EndingPage() {
 
       setRequestState({
         status: "ready",
-        gameId: targetGameId,
-        requestId,
+        ...target,
         data: endingData,
       });
     } catch (error) {
       if (
         requestId === requestIdRef.current &&
-        useGameStore.getState().gameId === targetGameId
+        useGameStore.getState().gameId === gameId
       ) {
         const detail = error instanceof Error ? error.message : "";
         setRequestState({
           status: detail === "stale_ending" ? "stale" :
             detail === "Game is not over yet" ? "unfinished" : "failed",
-          gameId: targetGameId,
-          requestId,
+          ...target,
           data: null,
         });
       }
     }
-  }, [gameId]);
+  }, [gameId, saveBranch]);
 
-  const isCurrentRequest = requestState.gameId === gameId;
+  const isCurrentRequest = requestState.gameId === gameId && requestState.saveBranch === saveBranch;
   const isEndingDelayed = useDelayedLoading({
     isLoading: isCurrentRequest && requestState.status === "loading",
     delay: getNarrativeLoadingDelay("ending"),

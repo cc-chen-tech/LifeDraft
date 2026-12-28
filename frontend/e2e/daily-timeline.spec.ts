@@ -72,6 +72,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   const summaryRequests: unknown[] = [];
   let polls = 0;
   await page.route(`**/api/games/${gameId}/summary`, async route => {
+    expect(route.request().headers()['x-story-source-branch']).toBe('original');
     summaryRequests.push(route.request().postDataJSON());
     await route.fulfill({ status: 202, json: {
       job_id: 'life', status: 'summarizing', completed_parts: 1, total_parts: 3,

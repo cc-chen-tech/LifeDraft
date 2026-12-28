@@ -151,6 +151,11 @@ export function ChatBar({
   const [summaryProgress, setSummaryProgress] = useState<LifeSummaryProgress | null>(null);
   const summaryRequest = useRef<AbortController | null>(null);
   const sessionId = useGameStore(state => state.sessionId);
+  const summaryBranch = useGameStore(state =>
+    (state.currentEvent ? state.currentEvent.save_branch : state.playerState?.save_branch) ?? "original"
+  );
+  const summaryEventId = useGameStore(state => state.currentEvent?.event_id);
+  const summaryDate = useGameStore(state => state.currentEvent?.story_date);
   const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
   const [isRewriting, setIsRewriting] = useState(false);
   const [rewriteProgressMessage, setRewriteProgressMessage] = useState("");
@@ -306,7 +311,7 @@ export function ChatBar({
       summaryRequest.current?.abort();
       summaryRequest.current = null;
     };
-  }, [gameId, sessionId, storyText]);
+  }, [gameId, sessionId, summaryBranch, summaryEventId, summaryDate, storyText]);
 
   const handleGenerateSummary = useCallback(async () => {
     if (!gameId || isStoryBusy) return;
@@ -324,6 +329,7 @@ export function ChatBar({
     
     try {
       const result = await api.gameplay.generateSummary(gameId, { weeks: null }, {
+        saveBranch: summaryBranch,
         signal: request.signal,
         onProgress: (progress) => {
           if (!request.signal.aborted) setSummaryProgress(progress);
@@ -354,7 +360,7 @@ export function ChatBar({
         setIsGeneratingSummary(false);
       }
     }
-  }, [gameId, isStoryBusy, reportUnifiedSurfaceOpen]);
+  }, [gameId, isStoryBusy, reportUnifiedSurfaceOpen, summaryBranch]);
 
   useEffect(() => {
     if (!command || handledCommandIdRef.current === command.id) return;
