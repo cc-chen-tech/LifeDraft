@@ -188,10 +188,12 @@ def _era(settings: dict[str, Any]) -> str:
     from src.ai.harness.era_validator import _HISTORICAL_ERA
     from src.ai.quick_validator import QuickValidator
 
-    # Classify before taking the immutable snapshot. The same extractor
-    # handles nested world descriptions and realistic-era defaults. Only
-    # the resulting category can enter the queue, never the settings.
-    context = QuickValidator.extract_era_context(settings)
+    # Retain complete era sources. Other sections supply presence only:
+    # an occupation can imply a realistic setting, a relative's name or
+    # a hobby cannot date the story. Only the category enters the queue.
+    sources = {"story_origin", "era", "world", "start_date"}
+    projection = {k: v if k in sources else None for k, v in settings.items()}
+    context = QuickValidator.extract_era_context(projection)
     return context["era_type"] or ("ancient" if _HISTORICAL_ERA.search(context["era"]) else "")
 
 

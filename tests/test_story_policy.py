@@ -522,3 +522,39 @@ def test_shadow_retains_the_existing_era_classification(settings, expected, acti
     assert _era(settings) == expected
     assert decide(action, era=_era(settings)).action == "local_edit"
     assert settings == source
+
+
+@pytest.mark.parametrize("text", [
+    "据说，按“虚岁”算，林岚今年16岁。",
+    "如果她记得的是「启程日」，今天是三月。",
+    "据说，在“东市”，他掏出手机。",
+    "旧信上写着，今天是三月。",
+    "他听说，林岚今年16岁。",
+    "她误以为他掏出手机。",
+    "据传，林岚今年16岁。",
+])
+def test_inline_titles_do_not_reset_a_report(text):
+    from datetime import date
+
+    result = decide(text, player="林岚", age=28, current_date=date(1421, 4, 10), era="ancient")
+    assert result.action in ("accept", "warn")
+
+
+@pytest.mark.parametrize("text", [
+    "据说，那条街叫“东市”。林岚今年16岁。",
+    "她想起母亲的话：“小心。”林岚今年16岁。",
+    "她在信中写着：“也许下雨。”林岚今年16岁。",
+])
+def test_quoted_sentence_end_allows_a_new_direct_claim(text):
+    assert decide(text, player="林岚", age=28).action == "block"
+
+
+@pytest.mark.parametrize("settings,expected", [
+    ({"occupation": {"note": "喜欢古代文学"}}, "modern"),
+    ({"relationships": {"key_people": [{"name": "洛阳"}]}}, "modern"),
+    ({"round_history": ["现代都市"]}, ""),
+])
+def test_unrelated_text_cannot_supply_an_era_to_the_snapshot(settings, expected):
+    from src.observability.story_policy_shadow import _era
+
+    assert _era(settings) == expected

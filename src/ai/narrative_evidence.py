@@ -101,7 +101,7 @@ _DENIED = re.compile(r"(?:没[有能]?|未曾?|不曾?|并非|\b(?:not|never|no 
 _CLAUSE = re.compile(r"[^，,。；;！？.!?\n]+")
 _STATEMENT_END = re.compile(r"[。；;！？.!?\n]")
 _NON_ASSERTION = re.compile(
-    r"如果|假如|假设|倘若|仿佛|好像|如同|犹如|似乎|也许|据说|可能|梦见|想象|想起"
+    r"如果|假如|假设|倘若|仿佛|好像|如同|犹如|似乎|也许|据[说传]|听说|传闻|写[着道]|以为|可能|梦见|想象|想起"
     r"|\b(?:if|might|perhaps|reportedly|imagined|dreamed|as though)\b",
     re.I,
 )
@@ -162,13 +162,14 @@ def _direct_control(body: str, direct: str) -> bool:
     return False
 
 
-def asserted_clause_matches(text: str) -> Iterator[re.Match[str]]:
+def asserted_clause_matches(text: str, source: str) -> Iterator[re.Match[str]]:
     # A comma separates predicates, but does not end a report or condition.
-    # Scan each gap once. Independent statements start with fresh evidence.
+    # Look at the original punctuation. Dots masking a quoted name are
+    # placeholders, not evidence of an independent statement.
     end = 0
     qualified = False
     for clause in _CLAUSE.finditer(text):
-        if _STATEMENT_END.search(text, end, clause.start()):
+        if _STATEMENT_END.search(source, end, clause.start()):
             qualified = False
         end = clause.end()
         qualified = qualified or bool(_NON_ASSERTION.search(clause[0]))
@@ -176,8 +177,8 @@ def asserted_clause_matches(text: str) -> Iterator[re.Match[str]]:
             yield clause
 
 
-def asserted_clauses(text: str) -> Iterator[str]:
-    for clause in asserted_clause_matches(text):
+def asserted_clauses(text: str, source: str) -> Iterator[str]:
+    for clause in asserted_clause_matches(text, source):
         yield clause.group()
 
 
@@ -206,7 +207,7 @@ def sentence_evidence(text: str, era: str) -> Iterator[tuple[str, tuple[int, int
         if era in _ERA_USE:
             if any(
                 not _DENIED.search(clause, max(0, match.start() - 24), match.start())
-                for clause in asserted_clauses(direct)
+                for clause in asserted_clauses(direct, body)
                 for match in _ERA_USE[era].finditer(clause)
             ):
                 yield "era_action", span, True

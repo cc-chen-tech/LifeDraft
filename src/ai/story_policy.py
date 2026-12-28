@@ -81,7 +81,7 @@ def _conflicts(candidate: StoryCandidate) -> bool:
     if not today and not (name and candidate.age is not None):
         return False
     direct = mask_quoted_passages(candidate.text)
-    for part in asserted_clause_matches(direct):
+    for part in asserted_clause_matches(direct, candidate.text):
         if direct.startswith(("?", "？"), part.end()):
             continue
         clause = part.group().strip()
