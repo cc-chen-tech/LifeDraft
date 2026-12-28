@@ -81,6 +81,7 @@ class EndingEvaluator:
         life_review = review_generator.generate(review_player, achievement_objects)
 
         return {
+            "player_name": player_state.player_name,
             "ending_type": ending_type,
             "ending_name": self.ENDING_TYPES[ending_type][language],
             "summary": summary,

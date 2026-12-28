@@ -17,6 +17,7 @@ import api from "@/lib/api";
 import { Home, RotateCcw, Award, ChevronDown, ChevronUp } from "lucide-react";
 
 interface EndingData {
+  player_name?: string;
   ending_name?: string;
   summary?: string;
   achievements?: { list: string[] };
@@ -245,7 +246,9 @@ function normalizeEndingResponse(value: unknown): EndingData | null {
   const finalStats = normalizeFinalStats(response.final_stats);
   if (finalStats) normalized.final_stats = finalStats;
 
-  return Object.keys(normalized).length > 0 ? normalized : null;
+  if (Object.keys(normalized).length === 0) return null;
+  if (isNonBlankString(response.player_name)) normalized.player_name = response.player_name.trim();
+  return normalized;
 }
 
 export default function EndingPage() {
@@ -373,7 +376,8 @@ export default function EndingPage() {
 
   const endingData = requestState.data;
 
-  const playerName = (playerState?.player_name as string) || "旅行者";
+  const playerName = endingData.player_name ||
+    (isNonBlankString(playerState?.player_name) ? playerState.player_name.trim() : "旅行者");
   const endingName = endingData.ending_name || "人生落幕";
   const endingStory = endingData.summary || "";
   const achievements = endingData.achievements?.list || [];

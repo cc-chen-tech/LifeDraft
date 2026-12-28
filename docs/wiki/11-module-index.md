@@ -13,8 +13,11 @@
 
 - `src/game/game_loop.py`：游戏主循环编排器  
 - `src/game/round/`：回合生成、选择处理、收尾与插画流程  
-- `src/game/state/`：玩家状态结构与相关逻辑（含 4D resources：energy / mood / knowledge / wealth）
-- `src/game/achievements/`：成就系统（AchievementEngine）
+- `src/game/state/` 定义玩家状态和精力、心情、学识三项资源
+- `src/game/achievements.py` 计算成就
+- `src/game/ending_history.py` 还原旧档和日历档的选择、资源变化与显示周
+- `src/game/endings.py` 生成结局正文，`src/game/life_review.py` 生成回顾卡片
+- `src/api/services/ending_review.py` 校验结局来源和存档版本，管理异步任务
 
 ## AI
 
@@ -22,8 +25,10 @@
 - `src/ai/story_generator.py`：故事文本生成、约束校验、叙事系统接入、风格自动匹配  
 - `src/ai/harness/`：约束系统、验证管线、重试策略（含 era validator、中文规范化）  
 - `src/ai/narrative/`：风格、角色弧线、世界呼吸等叙事子系统
-- `src/ai/life_review.py`：人生回顾生成器（LifeReviewGenerator）
-- `src/ai/ending_evaluator.py`：结局评估器（EndingEvaluator）
+- `src/services/life_history.py` 合并新旧存档中的已结算原文
+- `src/services/life_summary_parts.py` 按时间分段，`src/services/life_summary.py` 调度生成和逐层汇总
+- `src/services/life_summary_grounding.py` 校验时间范围和事实依据
+- `src/ai/summary_generator.py` 生成周期摘要，`src/game/period_summaries.py` 读取及修复归档
 
 ## Data Layer
 

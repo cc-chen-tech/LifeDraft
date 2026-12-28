@@ -62,6 +62,7 @@ async def test_concurrent_open_and_session_restore_reuse_one_ending_and_leave_ot
             assert left.status_code == right.status_code == 200
             assert left.json() == right.json()
             assert left.json()["summary"] == REPLY[0]
+            assert left.json()["player_name"] == loop.player_state.player_name
             assert len(calls) == 1
             assert database.get_active_game(user) == other
             assert session_store.remove(game, user)

@@ -385,6 +385,7 @@ type LifeSummaryResult = components['schemas']['LifeSummaryResult'];
 type LifeSummaryResponse = LifeSummaryProgress | LifeSummaryResult;
 
 type EndingResult = {
+  player_name?: string;
   ending_name: string;
   summary: string;
   achievements: { list: string[] };

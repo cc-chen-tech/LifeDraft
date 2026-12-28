@@ -113,6 +113,27 @@ describe('EndingPage', () => {
   });
 
   describe('With ending data', () => {
+    it('restores the name in the ending and share card with only a persisted game id', async () => {
+      useGameStore.setState({ playerState: null });
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({
+        player_name: '  林舟  ',
+        ending_name: '平衡人生',
+        summary: '他收好了信。',
+        life_review: { total_decisions: 672, play_duration_minutes: 120 },
+      }));
+      render(<EndingPage />);
+      expect(await screen.findByText('林舟的人生旅程到此结束')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '查看人生回顾' }));
+      expect(await screen.findByText('林舟 的人生旅程')).toBeInTheDocument();
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a name-only response in the failed state', async () => {
+      (global.fetch as jest.Mock).mockResolvedValueOnce(jsonResponse({ player_name: '林舟' }));
+      render(<EndingPage />);
+      expect(await screen.findByRole('button', { name: '重试' })).toBeInTheDocument();
+    });
+
     it('shows ending title', async () => {
       render(<EndingPage />);
       await waitFor(() => {
