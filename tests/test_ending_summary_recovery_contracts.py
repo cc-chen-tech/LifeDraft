@@ -148,3 +148,112 @@ def test_migrated_story_turns_are_counted_once_and_only_actual_decisions_count()
     assert result["life_review"]["total_decisions"] == 3
     prompt = generator.calls[0]["prompt"]
     assert all(prompt.count(text) == 1 for text in ("开门。", "出门", "进门", "到达。", "接信。", "回信", "回家。"))
+
+
+def test_complete_calendar_curves_apply_weekly_decay_forward_through_zero():
+    from src.game.daily_timeline import build_daily_timeline
+
+    state = PlayerState(
+        mood=0, timeline=build_daily_timeline(start_date="2024-01-01", day_index=672),
+        day_history=[
+            {"day_index": day, "event_description": "他在等信。", "choice": "等待", "effects_applied": {}}
+            for day in range(672)
+        ],
+    )
+    data = EndingEvaluator().evaluate_ending(state, "zh")
+    assert data["life_review"]["resource_curves"]["mood"] == [max(0, 60 - 2 * i) for i in range(97)]
+    assert all(a["id"] != "enlightened" for a in data["achievements"]["list"])
+
+
+def test_an_enriched_summary_cannot_change_or_invent_a_turning_point():
+    state = PlayerState(day_history=[{
+        "day_index": 0, "event_description": "他交还了城门钥匙。", "choice": "告别",
+        "effects_applied": {"mood": 17}, "summary": "他拔出宝剑。",
+    }])
+    first = EndingEvaluator().evaluate_ending(state, "zh")
+    state.day_history[0]["summary"] = "他接过印信。"
+    second = EndingEvaluator().evaluate_ending(state, "zh")
+    assert first == second
+    assert first["life_review"]["key_turning_points"][0]["description"] == "他交还了城门钥匙。"
+
+
+def test_english_long_ending_uses_english_parts_and_distinguishes_time_from_quantities():
+    from src.game.daily_timeline import build_daily_timeline
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def generate_completion(self, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs["max_tokens"] == 4096:
+                return "After 96 weeks, Lin carried the old letters home."
+            return "Lin reread the letter."
+
+    state = PlayerState(
+        timeline=build_daily_timeline(start_date="2025-01-01", day_index=672),
+        day_history=[
+            {"day_index": day, "event_description": "Reading. " * 1500, "choice": "Wait"}
+            for day in (0, 342, 671)
+        ],
+    )
+    generator = Recorder()
+    evaluator = EndingEvaluator(generator)
+    data = evaluator.evaluate_ending(state, "en")
+    assert evaluator.generated and data["summary"].startswith("After 96 weeks")
+    assert len(generator.calls) == 4
+    assert all(c.get("language") == "en" for c in generator.calls)
+    part = Evidence(7, 8, "She chose to stay.", days=(42, 52))
+    for claim in ("In week 7, Lin waited.", "On day 53, Lin stayed.", "She waited 11 days."):
+        assert validated_summary(claim, part, language="en") == claim
+    for claim in ("In week 1, Lin left.", "On day 54, Lin left.", "She waited 2 weeks.",
+                  "In week 7, she read 7 books.", "She waited 11 days and bought 11 books."):
+        assert validated_summary(claim, part, language="en") is None
+
+
+def test_migrated_round_only_save_recovers_missing_summaries_and_choice_indexes():
+    from src.game.daily_timeline import migrate_legacy_state
+
+    old = PlayerState(week=96, round_history=[
+        {"week": week, "round": turn, "choice": "出门", "choice_option_index": 0,
+         "summary": f"遗存记录[{week}-{turn}]"}
+        for week in range(96) for turn in range(3)
+    ])
+    state = PlayerState.from_dict(migrate_legacy_state(old.to_dict()))
+    generator = _RecordingGenerator()
+    data = EndingEvaluator(generator).evaluate_ending(state, "zh")
+    assert data["life_review"]["total_decisions"] == 288
+    assert all(a["id"] != "contrarian" for a in data["achievements"]["list"])
+    assert generator.calls[0]["prompt"].count("遗存记录[") == 288
+
+
+@pytest.mark.parametrize("year,expected", [(1998, True), (1999, False)])
+def test_chinese_ending_can_reference_the_start_year_only(year, expected):
+    class Recorder:
+        def generate_completion(self, **kwargs):
+            return f"{year}年，他离开小城。"
+
+    evaluator = EndingEvaluator(Recorder())
+    evaluator.evaluate_ending(_state(), "zh")
+    assert evaluator.generated is expected
+
+
+def test_legacy_day_without_choice_or_raw_story_retains_its_only_evidence():
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.api.services.ending_review import ending_signature
+
+    old = PlayerState(week=96, round_history=[
+        {"week": 0, "round": 0, "summary": "他留在小城。"},
+        {"week": 0, "round": 1, "event_description": "新的一天。", "summary": "覆盖失败。"},
+    ])
+    state = PlayerState.from_dict(migrate_legacy_state(old.to_dict()))
+    signature = ending_signature(state, "zh")
+    generator = _RecordingGenerator()
+    EndingEvaluator(generator).evaluate_ending(state, "zh")
+    prompt = generator.calls[0]["prompt"]
+    assert prompt.count("他留在小城。") == 1
+    assert prompt.count("新的一天。") == 1 and "覆盖失败。" not in prompt
+    state.day_history[0]["summary"] = "他已离开。"
+    assert ending_signature(state, "zh") != signature

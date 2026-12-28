@@ -281,8 +281,9 @@ async def get_ending(
         raise HTTPException(status_code=400, detail="Game is not over yet")
 
     if isinstance(job, EndingReview) and job.result:
-        if await asyncio.to_thread(job.available, session, loop):
-            return JSONResponse(job.result, headers={"Cache-Control": "no-store"})
+        saved = await asyncio.to_thread(job.saved_result, session, loop, get_db(), job_id is not None)
+        if saved is not None:
+            return JSONResponse(saved, headers={"Cache-Control": "no-store"})
         if job_id is not None or session.retired or session.game_loop is not loop:
             raise HTTPException(status_code=409, detail="stale_ending")
         job = None if session.ending_review is job else session.ending_review
@@ -292,7 +293,7 @@ async def get_ending(
         job.task = asyncio.create_task(job.generate(
             session, loop, get_db(), EndingEvaluator(ai_generator=loop.ai_generator),
         ))
-    if job.task and not job.task.done():
+    if job.task and not job.task.done() and job.status != "failed":
         if prefer == "respond-async" or job_id is not None:
             return _progress(job)
         await asyncio.shield(job.task)

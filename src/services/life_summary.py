@@ -111,7 +111,7 @@ class LifeSummaryJob:
         cached = self.checkpoints.get(key)
         if not cached and self.user_id is not None:
             cached = read_summary(self.game_id, self.user_id, key)
-        if cached and validated_summary(cached, part) == cached:
+        if cached and validated_summary(cached, part, language=language) == cached:
             return key, cached
 
         for _ in range(attempts):
@@ -121,6 +121,7 @@ class LifeSummaryJob:
             try:
                 text = generator.generate_completion(
                     prompt=prompt,
+                    language=language,
                     system_prompt=system,
                     temperature=0.4,
                     max_tokens=1600,
@@ -131,7 +132,7 @@ class LifeSummaryJob:
             except Exception as exc:
                 logger.warning("Life summary request failed (%s)", type(exc).__name__)
                 continue
-            valid = validated_summary(text, part)
+            valid = validated_summary(text, part, language=language)
             if valid:
                 if self.user_id is not None and current():
                     remember_summary(self.game_id, self.user_id, key, valid)

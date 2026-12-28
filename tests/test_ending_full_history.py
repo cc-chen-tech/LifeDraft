@@ -182,3 +182,98 @@ async def test_failed_ending_insert_rolls_back_game_and_active_save_together(db_
             assert result.status_code == 503
         assert database.get_active_game(user) == game
         assert database.get_game(game, user).ending_summary is None and not saved_endings(game)
+
+
+async def test_cold_load_projects_characters_like_a_live_game_without_persisting_defaults():
+    from src.game.game_loop import GameLoop
+
+    with saved_story(REPLY, current=False) as (game, user, loop, requests):
+        loop.player_state.characters = {}
+        loop.player_state.character_settings["relationships"] = {
+            "key_people": [{"name": "阿明", "relationship": "父亲"}],
+        }
+        finish_game(game, loop)
+        assert session_store.remove(game, user)
+        restored = GameLoop(language="zh", ai_generator=loop.ai_generator)
+        restored.load_game(get_game_db().load_saved_game(game, user))
+        session_store.put(game, restored, user_id=user)
+        try:
+            async with client(user) as api:
+                response = await api.get(f"/api/games/{game}/ending")
+                assert response.status_code == 200
+                assert response.json()["final_stats"]["relationships"] == {"阿明": 50}
+                assert session_store.remove(game, user)
+                cached = await api.get(f"/api/games/{game}/ending")
+                assert cached.json() == response.json()
+                assert len(requests) == 1
+                assert not get_game_db().load_saved_game(game, user)["characters"]
+        finally:
+            restored.shutdown()
+            session = session_store.get(game, user)
+            if session:
+                session.game_loop.shutdown()
+
+
+async def test_rewind_in_another_worker_stops_long_review_after_current_part():
+    with saved_story(*([FRAGMENT] * 4), current=False) as (game, user, loop, calls):
+        finish_game(game, loop, long=True)
+
+        def supersede():
+            newer = loop.player_state.model_copy(deep=True)
+            newer.day_history[-1]["event_description"] = "他下了城楼。"
+            assert get_game_db().save_game_progress(game, newer)
+
+        with before_provider_reply(loop, supersede):
+            async with client(user) as api:
+                response = await api.get(f"/api/games/{game}/ending")
+        assert response.status_code == 409 and not saved_endings(game)
+        assert len(calls) == 1
+
+
+async def test_empty_archive_cannot_generate_or_persist_an_invented_ending():
+    with saved_story(REPLY, current=False) as (game, user, loop, calls):
+        finish_game(game, loop)
+        loop.player_state.day_history = []
+        assert get_game_db().save_game_progress(game, loop.player_state)
+        async with client(user) as api:
+            response = await api.get(f"/api/games/{game}/ending")
+        assert response.status_code >= 400
+        assert not calls and not saved_endings(game)
+
+
+@pytest.mark.parametrize("refusal", [
+    "由于缺少材料，我无法提供总结。",
+    "信息不足，无法准确生成你的人生回顾。",
+    "我没有收到任何故事材料，请提供更多背景。",
+    "There isn't enough information to write a summary.",
+])
+async def test_polite_refusal_never_replaces_an_ending_or_clears_the_active_save(refusal):
+    with saved_story((refusal, "stop"), REPLY, current=False) as (game, user, loop, calls):
+        finish_game(game, loop)
+        database = get_game_db()
+        database.set_active_game(user, game)
+        async with client(user) as api:
+            url = f"/api/games/{game}/ending"
+            assert (await api.get(url)).status_code == 503
+            assert not saved_endings(game)
+            assert database.get_active_game(user) == game
+            assert (await api.get(url)).json()["summary"] == REPLY[0]
+            assert len(calls) == 2
+
+
+async def test_opening_cached_ending_clears_only_its_save_while_polling_is_read_only():
+    with saved_story(REPLY, current=False) as (game, user, loop, calls):
+        finish_game(game, loop)
+        database = get_game_db()
+        url = f"/api/games/{game}/ending"
+        async with client(user) as api:
+            api.headers["Prefer"] = "respond-async"
+            first = await api.get(url)
+            final = await await_ending(api, url, first)
+            assert final.status_code == 200
+            database.set_active_game(user, game)
+            poll = await api.get(url, params={"job_id": first.json()["job_id"]})
+            assert poll.json() == final.json() and database.get_active_game(user) == game
+            reopened = await api.get(url)
+            assert reopened.json() == final.json() and database.get_active_game(user) is None
+            assert len(calls) == 1

@@ -30,7 +30,19 @@ def _original(record: dict[str, Any], *keys: str) -> str:
     return ""
 
 
-def _weekly_history(player: Any) -> list[dict[str, Any]]:
+def _review_fields(record: dict[str, Any], item: dict[str, Any]) -> None:
+    index = record.get("choice_option_index")
+    if _index(index):
+        item.setdefault("choice_option_index", index)
+    effects = record.get("effects_applied", record.get("effects"))
+    if isinstance(effects, dict):
+        item.setdefault("effects", {
+            name: effects[name] for name in ("energy", "knowledge", "mood")
+            if type(effects.get(name)) is int
+        })
+
+
+def _weekly_history(player: Any, for_review: bool) -> list[dict[str, Any]]:
     # The same round can be represented in all three lists. Match by occurrence
     # as well as position for early saves without an explicit round number.
     rounds: dict[tuple[int, int, int], dict[str, Any]] = {}
@@ -43,6 +55,10 @@ def _weekly_history(player: Any) -> list[dict[str, Any]]:
             position = week, turn, seen[week, turn]
             seen[week, turn] += 1
             item = rounds.setdefault(position, {"week": week, "round": turn})
+            if for_review:
+                _review_fields(record, item)
+                if record.get("summary"):
+                    item.setdefault("legacy_summary", record["summary"])
             # decision_history.event is only the first 200 characters.
             for key, text in (
                 ("story_text", _original(record, "event_description", "story", "event")),
@@ -55,14 +71,16 @@ def _weekly_history(player: Any) -> list[dict[str, Any]]:
     for _, item in sorted(rounds.items()):
         continuation = item.pop("continuation", "")
         item["story_text"] = "\n".join(filter(None, (item.get("story_text"), continuation)))
-        if item["story_text"] or item.get("choice_text"):
+        if item["story_text"] or item.get("choice_text") or item.get("legacy_summary"):
             entries.append(item)
     return entries
 
 
-def life_history(player: Any, weeks: Optional[int] = None) -> list[dict[str, Any]]:
+def life_history(
+    player: Any, weeks: Optional[int] = None, *, for_review: bool = False
+) -> list[dict[str, Any]]:
     """Daily records supersede the mirrored weekly history of migrated saves."""
-    weekly = _weekly_history(player)
+    weekly = _weekly_history(player, for_review)
     entries = []
     # Migration only projects round_history. Older story-only chapters and
     # missing choices/continuations can survive exclusively in the v1 lists.
@@ -79,9 +97,20 @@ def life_history(player: Any, weeks: Optional[int] = None) -> list[dict[str, Any
         choice = _original(day, "choice")
         continuation = _original(day, "story_continuation")
         index = day["day_index"]
+        details: dict[str, Any] = {}
+        if for_review:
+            _review_fields(day, details)
         if "legacy_week" in day or "legacy_event_description" in day:
+            if for_review:
+                details["legacy"] = True
+                if day.get("summary"):
+                    details["legacy_summary"] = day["summary"]
             if legacy.get(index):
                 mirror = legacy[index].pop(0)
+                if for_review:
+                    _review_fields(mirror, details)
+                    if mirror.get("legacy_summary"):
+                        details.setdefault("legacy_summary", mirror["legacy_summary"])
                 # Only fill gaps in the migration, never overwrite a later edit.
                 if story == migrated and not (original and resumed):
                     full = mirror["story_text"]
@@ -90,7 +119,7 @@ def life_history(player: Any, weeks: Optional[int] = None) -> list[dict[str, Any
                 choice = choice or mirror.get("choice_text", "")
         elif story or choice or continuation:
             first_native = index if first_native is None else first_native
-        if not (story or choice or continuation):
+        if not (story or choice or continuation or details.get("legacy_summary")):
             continue
         entries.append(
             {
@@ -100,6 +129,7 @@ def life_history(player: Any, weeks: Optional[int] = None) -> list[dict[str, Any
                 "story_text": "\n".join(filter(None, (story, continuation))),
                 "choice_text": choice,
                 "transition_text": _original(day, "transition_text"),
+                **details,
             }
         )
     if not entries:

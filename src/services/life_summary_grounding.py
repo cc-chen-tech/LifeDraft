@@ -27,6 +27,11 @@ _LEGAL_ENDORSEMENTS = ("合规路径", "合法合规", "完全合法", "符合�
 _LABEL = re.compile(r"^第\d+(?:-\d+)?周(?:第\d+(?:天|回合))?(?:（[^）\n]+）)?(?=；|：)", re.M)
 _WEEK_NUMBER = r"[一二两三四五六七八九十\d]+"
 _WEEKS = re.compile(rf"第({_WEEK_NUMBER})(?:[-至到]第?({_WEEK_NUMBER}))?周")
+_EN_POSITION = re.compile(
+    r"\b(week|day)s?\s+(\d+)(?:\s*(?:[-–—]|to|through)\s*(\d+))?\b|"
+    r"\b(\d+)(?:st|nd|rd|th)\s+(week|day)\b", re.I,
+)
+_EN_DURATION = re.compile(r"\b(\d+)[ -](week|day)s?\b", re.I)
 _DATE = re.compile(rf"(\d{{1,4}})[年-]({_WEEK_NUMBER})[月-]({_WEEK_NUMBER})日?")
 _DURATION = re.compile(
     r"(?:半|数|几|[零〇一二两三四五六七八九十百\d]+)个?(?:星期|周|月|年|天)|"
@@ -200,7 +205,21 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     evidence = re.sub(r"；转场：[^\n]*", "", part.text)
     facts = _WEEKS.sub("", _LABEL.sub("", evidence))
     facts = re.sub(r"第\d+(?:天|回合)|\d{4}年|\d{1,2}月\d{1,2}日", "", _DATE.sub("", facts))
+    facts = _EN_DURATION.sub("", _EN_POSITION.sub("", facts))
     body = _WEEKS.sub("", summary)
+    for position in _EN_POSITION.finditer(body):
+        unit, start, end, ordinal, suffix = position.groups()
+        first, last = int(start or ordinal), int(end or start or ordinal)
+        if (unit or suffix).lower() == "week":
+            if not part.start_week <= first <= last <= part.end_week:
+                return True
+        elif not part.days or not part.days[0] < first <= last <= part.days[1] + 1:
+            return True
+    body = _EN_POSITION.sub("", body)
+    for count, unit in _EN_DURATION.findall(body):
+        if not 0 < int(count) * (7 if unit.lower() == "week" else 1) <= part.elapsed_days:
+            return True
+    body = _EN_DURATION.sub("", body)
     body = body.replace("这一天", "").replace("那一天", "")
     for ordinal in re.finditer(rf"第({_WEEK_NUMBER})(天|回合)", body):
         number = _ordinal_number(ordinal[1])

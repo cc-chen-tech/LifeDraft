@@ -345,12 +345,16 @@ class GameRepository:
     def ending_for(
         self, game_id: int, user_id: Optional[int], signature: str,
         guard: Callable[[Session], bool], result: Optional[Dict[str, Any]] = None,
+        *, read_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Read or publish under the same writer lock as choices and rewinds."""
         from src.database.state_repository import StaleGameState, StateRepository
 
         with SessionLocal.begin() as db:
-            game = StateRepository._lock_game_for_projection_merge(db, game_id)
+            if read_only:
+                game, result = db.get(Game, game_id), None
+            else:
+                game = StateRepository._lock_game_for_projection_merge(db, game_id)
             if game is None or game.user_id != user_id or not guard(db):
                 raise StaleGameState("stale_ending")
             existing = game.ending
@@ -378,7 +382,7 @@ class GameRepository:
                     },
                     result["ending_type"], result["summary"], result["achievements"],
                 )
-            if result is not None and user_id is not None:
+            if not read_only and result is not None and user_id is not None:
                 db.query(User).filter(
                     User.user_id == user_id, User.last_active_game_id == game_id
                 ).update({"last_active_game_id": None}, synchronize_session=False)
