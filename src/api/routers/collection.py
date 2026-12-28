@@ -352,10 +352,17 @@ async def _image_request(
             failure = await asyncio.shield(asyncio.wrap_future(submission.completion))
             if failure:
                 raise failure
-        with SessionLocal() as db:
-            result = image_status(db, command.game_id, command.user_id, submission.job_id)
-        if result.status in {"queued", "running"}:
-            raise HTTPException(status_code=409, detail="图片正在生成，请稍后查看")
+        # A retry can join a job started by another request or process. It
+        # has no local Future. Release the DB session between reads and let
+        # image_status enforce the same interruption deadline as the new UI.
+        def read_status() -> CollectionImageStatus:
+            with SessionLocal() as db:
+                return image_status(db, command.game_id, command.user_id, submission.job_id)
+
+        result = await asyncio.to_thread(read_status)
+        while result.status in {"queued", "running"}:
+            await asyncio.sleep(0.5)
+            result = await asyncio.to_thread(read_status)
         if result.status == "cancelled":
             raise ImageWriteConflict()
         if result.status != "succeeded" or not result.image_id:

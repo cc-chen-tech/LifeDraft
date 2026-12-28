@@ -587,3 +587,120 @@ def test_replaced_source_is_never_used_as_feedback_reference(panel, monkeypatch)
     response = client.post(f"{path}/regenerate-image", json={"feedback": "改发型"})
     assert response.status_code == 409
     assert renders == ["小林"]
+
+
+def test_old_client_retry_waits_for_the_existing_job_without_holding_a_lock(panel, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, base, _, _ = panel
+    started, observed, release = threading.Event(), threading.Event(), threading.Event()
+    renders = []
+    read = collection.image_status
+
+    def slow_provider(*args, **kwargs):
+        renders.append("mirror")
+        started.set()
+        assert release.wait(5)
+        return image_bytes(), "mirror"
+
+    def observe_read(*args, **kwargs):
+        receipt = read(*args, **kwargs)
+        if receipt.status == "running":
+            observed.set()
+        return receipt
+
+    monkeypatch.setattr(ImageClient, "generate_item_image", slow_provider)
+    monkeypatch.setattr(collection, "image_status", observe_read)
+    path = f"{base}/items/铜镜/generate-image"
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        try:
+            accepted = client.post(path, headers={"Prefer": "respond-async"})
+            job_id = accepted.json()["data"]["job_id"]
+            assert started.wait(2)
+            # A cached client doesn't send Prefer and has no receipt polling UI.
+            waiting = callers.submit(client.post, path)
+            assert observed.wait(2)
+            assert client.delete(f"{base}/characters/小王").status_code == 200
+        finally:
+            release.set()
+        response = waiting.result(timeout=4)
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["image_id"] == wait_result(client, base, job_id)["image_id"]
+    assert renders == ["mirror"]
+
+
+@pytest.mark.parametrize("use_origin_commit", [True, False])
+def test_first_collection_portrait_cannot_cross_a_story_origin_change(
+    panel, monkeypatch, use_origin_commit
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.database.state_repository import StateRepository
+    from src.game.state import PlayerState
+    from src.game.story_origin import rebase_draft_story_origin
+
+    client, base, state, game_id = panel
+    started, release = threading.Event(), threading.Event()
+    old = {
+        "revision": 1,
+        "start_date": "0960-01-01",
+        "starting_age": 20,
+        "era_description": "北宋初年的州城",
+        "life_stage_description": "初入成年的人生阶段",
+        "world_context": "驿路与坊市连接地方社会",
+    }
+    state.character_settings = {"story_origin": old}
+    with SessionLocal() as db:
+        game = db.get(Game, game_id)
+        game.initial_state = state.to_dict()
+        user_id = game.user_id
+        db.commit()
+    new = PlayerState.from_dict(
+        rebase_draft_story_origin(
+            state.to_dict(),
+            dict(
+                old,
+                start_date="2026-05-01",
+                era_description="现代都市",
+                world_context="科技蓬勃发展的现代城市",
+            ),
+            expected_revision=1,
+        )
+    )
+    assert new.save_branch == state.save_branch
+    assert new.character_settings["story_origin"]["revision"] == 2
+
+    def delayed(self, **request):
+        started.set()
+        assert release.wait(5)
+        return [(image_bytes(), "former origin")], None
+
+    monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+    monkeypatch.setattr(ImageClient, "generate_character_images", delayed)
+    path = f"{base}/characters/主角/generate-image"
+    op = uuid4().hex
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        try:
+            waiting = callers.submit(client.post, path, headers={"X-Operation-ID": op})
+            assert started.wait(2)
+            with SessionLocal() as db:
+                if use_origin_commit:
+                    StateRepository.save_story_origin_progress_in_session(
+                        db, game_id, user_id, new, expected_revision=1
+                    )
+                    assert db.get(CollectionImageJob, op).active_key is None
+                else:
+                    db.add(
+                        GameState(game_id=game_id, week=0, age=new.age, state_json=new.to_dict())
+                    )
+                    db.commit()
+        finally:
+            release.set()
+        response = waiting.result(timeout=5)
+    assert response.status_code == 409
+    assert wait_result(client, base, op)["status"] == "cancelled"
+    # A stale tab must not launch another old-origin job after the change.
+    assert client.post(path, headers={"Prefer": "respond-async"}).status_code == 409
+    with SessionLocal() as db:
+        assert not db.query(Image).filter_by(game_id=game_id).count()
+    assert not client.get(f"{base}/details").json()["pending_images"]

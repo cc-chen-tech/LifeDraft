@@ -138,12 +138,27 @@ def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> Collec
     return CollectionImageStatus.model_validate(job, from_attributes=True)
 
 
+def _same_story(saved: dict[str, Any], state: PlayerState) -> bool:
+    # Older saves acquire revision 1 when first normalized. A draft rebase
+    # increments the revision without changing the save branch.
+    def revision(settings: Any) -> int:
+        origin = settings.get("story_origin") if isinstance(settings, dict) else None
+        value = origin.get("revision") if isinstance(origin, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else 1
+
+    return saved.get("save_branch") == state.save_branch and revision(
+        saved.get("character_settings")
+    ) == revision(state.character_settings)
+
+
 def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerState) -> Submission:
     _expire(db, command.game_id)
     if not lock_image_game(db, command.game_id):
         raise EntityNotFoundError("游戏不存在")
     service = CollectionService(db)
     service.verify_game_ownership(command.game_id, command.user_id)
+    if not _same_story(saved_scene_state(db, command.game_id), state):
+        raise ImageWriteConflict()
     existing = db.get(Job, job_id)
     if existing:
         if existing.request_digest != command.digest:
@@ -313,7 +328,7 @@ def _publish(
         and asset.game_id == command.game_id
         and asset.image_type in collection_image_types(command.kind)
         and candidate.entity_name == command.name
-        and saved.get("save_branch") == state.save_branch
+        and _same_story(saved, state)
         and command.name not in excluded
         and _current_origin(db, command) == origin
     )

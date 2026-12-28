@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from src.database.game_repository import saved_story_settings
 from src.database.models import (
+    CollectionImageJob,
     DailyWorldProjection,
     Game,
     GameState,
@@ -659,6 +660,21 @@ class StateRepository:
                 "status": "failed",
                 "error_code": "story_origin_superseded",
                 "error_message": "故事起点已更新，旧人物形象任务已作废",
+            },
+            synchronize_session=False,
+        )
+        # Collection renders also use the current era. Release the active key
+        # in this transaction so a new draft never joins an old render.
+        db.query(CollectionImageJob).filter(
+            CollectionImageJob.game_id == game_id,
+            CollectionImageJob.user_id == user_id,
+            CollectionImageJob.active_key.isnot(None),
+        ).update(
+            {
+                "active_key": None,
+                "status": "cancelled",
+                "error_code": "story_origin_superseded",
+                "error_message": "故事起点已更新，已取消旧的收集图片任务。",
             },
             synchronize_session=False,
         )
