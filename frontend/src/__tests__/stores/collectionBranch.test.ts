@@ -17,7 +17,7 @@ function details(old: boolean) {
   };
 }
 
-type Call = { url: string; method: string; source?: string; operation?: string; prefer?: string };
+type Call = { url: string; method: string; source?: string; operation?: string; prefer?: string | string[] };
 let calls: Call[];
 let serve: (call: Call) => unknown;
 let stop: () => Promise<void>;
@@ -158,4 +158,56 @@ it("resumes a 202 receipt from the new branch without another image request", as
   await refreshed.wait;
   expect(calls.map(c => c.method)).toEqual(["GET", "GET", "GET"]);
   expect(calls.every(c => c.source === restored)).toBe(true);
+});
+
+it("retires every entry point after a stale response until a new source is confirmed", async () => {
+  const state = collection.getState;
+  serve = () => ({ detail: { code: "stale_collection_source", message: "存档已更新" } });
+  expect(await state().deleteItem(game, "木盒")).toBe(false);
+  // A mixed deployment may still have a worker that ignores the branch.
+  serve = c => c.method === "GET" ? details(false) : { success: true };
+  session.setState({ playerState: { week: 2 } as PlayerState });
+  expect(await state().deleteItem(game, "木盒")).toBe(false);
+  expect(await state().fetchCollection(game, true)).toBe(false);
+  expect(await state().createItem(game, "木盒")).toBe(false);
+  await state().generateItemDescription(game, "木盒");
+  await state().generateItemImage(game, "木盒");
+  await state().autoCollectRecognizedEntities(game);
+  expect(await state().addRecognizedEntities(game, empty)).toBe(false);
+  expect(calls.filter(c => c.url.includes("/collection/"))).toHaveLength(1);
+  selectBranch(restored);
+  expect(await state().fetchCollection(game)).toBe(true);
+  expect(calls.at(-1)?.source).toBe(restored);
+});
+
+it("does not let a stale game entry take over the current save as original", async () => {
+  const state = collection.getState;
+  selectBranch(restored);
+  serve = c => c.method === "DELETE" ? { success: true } : details(true);
+  await state().fetchCollection(game);
+  expect(await state().deleteItem(game + 1, "木盒")).toBe(false);
+  expect(await state().fetchCollection(game + 1)).toBe(false);
+  expect(calls).toHaveLength(1);
+  expect(state().gameId).toBe(game);
+  expect(state().items).toEqual(details(true).items);
+});
+
+it("unlocks the same source only after a successful fresh game load", async () => {
+  const start = gate(), release = gate();
+  const state = collection.getState;
+  const saved = { game_id: game, player_state: { week: 2 }, current_event: null };
+  serve = async c => {
+    if (c.url.endsWith("/games/17")) { start.open(); await release.wait; return saved; }
+    return { detail: { code: "stale_collection_source", message: "存档已更新" } };
+  };
+  const earlier = session.getState().loadGameState(game);
+  await start.wait;
+  expect(await state().fetchCollection(game)).toBe(false);
+  release.open();
+  await earlier;
+  serve = c => c.url.endsWith("/games/17") ? saved : details(false);
+  expect(await state().fetchCollection(game)).toBe(false);
+  await session.getState().loadGameState(game);
+  expect(await state().fetchCollection(game)).toBe(true);
+  expect(calls.filter(c => c.url.endsWith("/details"))).toHaveLength(2);
 });

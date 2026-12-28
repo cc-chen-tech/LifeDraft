@@ -36,6 +36,11 @@ interface CollectionPanelProps {
  */
 export function CollectionPanel({ gameId }: CollectionPanelProps) {
   const source = useSessionStore(collectionSource);
+  const rejected = useCollectionStore(state => state.rejectedAtLoad !== null);
+  const otherGame = useSessionStore(state => state.gameId !== null && state.gameId !== gameId);
+  if (rejected || otherGame) {
+    return <FeedbackNotice tone="danger">存档已更新，请重新载入游戏后查看收集。</FeedbackNotice>;
+  }
   // Close any confirmation, draft or selection owned by the previous save.
   return <CollectionContent key={`${gameId}:${source}`} gameId={gameId} />;
 }

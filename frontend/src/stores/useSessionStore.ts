@@ -177,7 +177,11 @@ function shallowChanged(
   );
 }
 
+// A response to an earlier load cannot acknowledge a later save conflict.
+export let sessionLoadRequest = 0;
+
 export interface SessionState {
+  completedLoad?: number;
   // Game session
   gameId: number | null;
   sessionId: string | null;
@@ -232,6 +236,7 @@ export const useSessionStore = create<SessionState>()(
 
     loadGameState: async (gameId, canCommit) => {
       console.log(`[loadGameState] Loading game ${gameId}...`);
+      const request = ++sessionLoadRequest;
       const state: GameStateResponse = await api.games.load(gameId);
       if (canCommit && !canCommit()) return { event: null, storyText: "", superseded: true };
       const { event, playerState, storyText } = prepareGameSnapshot(state);
@@ -245,6 +250,7 @@ export const useSessionStore = create<SessionState>()(
 
       set({
         gameId: state.game_id,
+        completedLoad: request,
         playerState,
         progress: state.progress,
         roundInfo: state.round_info,
