@@ -32,31 +32,50 @@ def requested_story_branch(request: Request) -> Optional[str]:
 
 
 def require_session(
-    game_id: int, user_id: Optional[int], *, story_request: Optional[Request] = None
+    game_id: int, user_id: Optional[int], *, story_request: Optional[Request] = None,
+    regeneration_source: Optional[str] = None,
 ) -> GameLoopSession:
     """Get a session, restoring it from persistent state when needed.
 
     P4-去重：此前 events/choices/summary/story 四个路由各自复制了一份
     完全相同的实现，统一收敛到这里。
     """
+    # A rewind can restore identical prose, choices and revision. Ordinary
+    # reads are unbound, but legacy story actions still need source checks.
+    if story_request is None and regeneration_source is None:
+        return session_service.get_or_restore(game_id, user_id)
     branch = requested_story_branch(story_request) if story_request is not None else None
     if branch is None:
-        return session_service.get_or_restore(game_id, user_id)
+        return session_service.get_or_restore(
+            game_id, user_id, unbound_story=True, regeneration_source=regeneration_source,
+        )
     return session_service.get_or_restore(game_id, user_id, source_branch=branch)
 
 
-def story_action_loop(session: GameLoopSession, request: Request) -> tuple[GameLoop, Optional[str]]:
+def story_action_loop(
+    session: GameLoopSession, request: Request, *, identified_edit: bool = False,
+) -> tuple[GameLoop, str]:
     """Bind one loop to the validated request, even if a reload reuses the wrapper."""
     loop = session.game_loop
     source = request.headers.get(_STORY_BRANCH)
-    if source is not None and (
-        session.retired
-        or session.preview is not None
-        or loop.player_state is None
-        or (loop.player_state.save_branch or "original") != source
-    ):
+    # Choices have no durable request identity. The event, version and
+    # selected action can all be identical on two different branches.
+    if not identified_edit and branch_replay_only(request, loop):
         raise HTTPException(status_code=409, detail=STALE)
-    return loop, source
+    if session.retired or session.preview is not None or loop.player_state is None:
+        raise HTTPException(status_code=409, detail=STALE)
+    branch = loop.player_state.save_branch or "original"
+    if source is not None and branch != source:
+        raise HTTPException(status_code=409, detail=STALE)
+    # The admitted branch also fences legacy responses. Only the actual
+    # request header can authorize a new action on a restored branch.
+    return loop, branch
+
+
+def branch_replay_only(request: Request, loop: GameLoop) -> bool:
+    """A legacy request on a restored branch needs an independent action receipt."""
+    state = loop.player_state
+    return _STORY_BRANCH not in request.headers and state is not None and bool(state.save_branch)
 
 
 # JWT configuration — 必须从环境变量读取，禁止硬编码回退值

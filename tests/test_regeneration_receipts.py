@@ -481,6 +481,7 @@ async def test_rewound_branch_reusing_the_same_event_and_revision_cannot_revive_
 @pytest.mark.parametrize("reopen", [True, False])
 async def test_confirming_same_result_on_another_branch_retires_old_operation(provider, daily, reopen):
     from src.database.models import RegenerationReceipt, SessionLocal
+    from src.game.story_edit import story_source_digest
     from tests.story_snapshot_fixture import install_newer
 
     requests, _, _ = provider
@@ -509,7 +510,8 @@ async def test_confirming_same_result_on_another_branch_retires_old_operation(pr
                 assert snapshots(game) == saved and len(requests) == 3
                 with SessionLocal() as db:
                     assert db.query(RegenerationReceipt).one().result_digest is None
-                next_event = completed(await regenerate(api, game, new))
+                source = story_source_digest(restored.current_event, saved[-1]["save_branch"])
+                next_event = completed(await regenerate(api, game, new, source=source))
                 assert next_event["revision"] == answer["revision"] + 1
                 assert completed(await regenerate(api, game, new, stream=False)) == next_event
                 assert len(requests) == 6
@@ -875,6 +877,9 @@ async def test_rewind_rejects_a_new_action_from_a_tab_showing_the_identical_stor
                 assert branch and original["player_state"].get("save_branch") != branch
                 before = snapshots(game)
                 stale(await regenerate(tab, game, str(uuid4()), stream=stream, source=source))
+                for identity in (None, str(uuid4())):
+                    stale(await regenerate(tab, game, identity, stream=stream))
+                    stale(await regenerate(tab, game, identity, stream=stream, cursor=-1))
                 assert snapshots(game) == before and not requests
 
                 digest = story_source_digest(restored.current_event, branch)
@@ -888,9 +893,12 @@ async def test_rewind_rejects_a_new_action_from_a_tab_showing_the_identical_stor
                     other, game, operation, cursor=-1, source=digest
                 )) == accepted
                 assert len(requests) == 3
-                # Legacy clients without a source header remain supported.
-                assert completed(await regenerate(other, game, str(uuid4())))["revision"] == 5
-                assert len(requests) == 6
+                # Only the committed operation survives a lost source header and a cold reload.
+                saved = snapshots(game)
+                session_store.remove(game, user)
+                assert completed(await regenerate(other, game, operation, stream=stream)) == accepted
+                stale(await regenerate(other, game, str(uuid4()), stream=stream))
+                assert snapshots(game) == saved and len(requests) == 3
             finally:
                 restored.shutdown()
 

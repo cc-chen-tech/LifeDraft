@@ -11,7 +11,10 @@ from typing import Any, Iterator, Optional
 from sqlalchemy.orm import Session
 
 from src.api.services.event_generation_operation import EventGenerationConflict
-from src.api.services.regeneration_receipts import publish_receipt, require_receipt, supersede_receipt
+from src.api.services.regeneration_receipts import (
+    publish_receipt, release_unstarted_receipt, require_receipt, supersede_receipt,
+)
+from src.api.session_store import session_store
 from src.database.models import Game, GameState, SessionLocal
 from src.database.singletons import get_game_db
 from src.database.state_repository import StaleGameState
@@ -135,8 +138,13 @@ def require_current_event(
                     raise EventGenerationConflict(STALE)
                 if regeneration_digest:
                     require_receipt(db, game_id, session.user_id, regeneration_digest, saved)
+                    if session_store.has_pending_preview(game_id, session.user_id):
+                        raise EventGenerationConflict(STALE)
         except Exception as exc:
             raise EventGenerationConflict(STALE) from exc
+        # A preview can open and be dismissed during either database read.
+        if not _attached(loop, session):
+            raise EventGenerationConflict(STALE)
 
 
 _ENTITY_MAPS = {"relationships", "characters", "items", "landmarks"}
@@ -267,6 +275,11 @@ def private_generation(
     """Bound game sessions publish through a detached generation candidate."""
     if not isinstance(loop, GameLoop):
         return loop, None
+    if regeneration_receipt_id is not None and not _attached(loop, session):
+        # Under the game lock, no provider work has started. Later failures must
+        # keep their tombstone so a lost reply cannot trigger a second attempt.
+        release_unstarted_receipt(game_id, regeneration_receipt_id)
+        raise EventGenerationConflict(STALE)
     transaction = GenerationSnapshot.start(loop, game_id, session)
     # Compare with the detached source, never with a live pointer before the
     # snapshot. A replay has already been verified against its committed result.
