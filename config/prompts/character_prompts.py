@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 from config.prompts._helpers import build_realistic_modern_world_boundary
 from src.ai.budgets import NarrativeKind, resolve_prompt_length_requirement
 from src.ai.prompt_sanitizer import sanitize_life_vision, sanitize_player_name
+from src.game.daily_timeline import build_daily_timeline
 from src.game.story_origin import canonical_story_settings
 
 
@@ -38,7 +39,14 @@ def _season_for_month(month: int) -> str:
     return "冬"
 
 
-def _opening_time_anchor(era: Dict[str, Any], language: str) -> str:
+def _opening_time_anchor(era: Dict[str, Any], language: str, start_date: str = "") -> str:
+    if start_date:
+        if language == "zh":
+            return f"开场发生在{start_date}，与游戏第一天同日。日期和天气应符合当地时节。"
+        return (
+            f"The opening takes place on {start_date}, the first day of play. "
+            "Keep dates and weather consistent with the local season."
+        )
     year = era.get("year", 2024) or 2024
     month = _coerce_month(era.get("start_month") or era.get("month"))
     season = _season_for_month(month)
@@ -792,7 +800,17 @@ def get_opening_story_prompt(
     sanitized_player_name = sanitize_player_name(player_name)
     sanitized_life_vision = sanitize_life_vision(life_vision)
 
+    # A canonical origin replaces compatibility copies of both age and era.
+    # Profiles with just a legacy era still use their original month and week.
+    character_settings = canonical_story_settings(character_settings)
     era = character_settings.get("era", {})
+    start_date = character_settings.get("start_date")
+    if start_date:
+        start_date = build_daily_timeline(start_date=start_date, day_index=0)["current_date"]
+        era = {**era, "year": int(start_date[:4])}
+        # The world-boundary helper reads the entire profile. Give it the
+        # same date authority as the visible opening anchor, on our copy.
+        character_settings["era"] = era
     age_info = character_settings.get("age", {})
     gender = character_settings.get("gender", {})
     world = character_settings.get("world", {})
@@ -819,7 +837,7 @@ def get_opening_story_prompt(
             key_people_lines.append(f"- {name}" + (f"（{detail}）" if detail else ""))
 
     key_people_text = "\n".join(key_people_lines) if key_people_lines else "无"
-    opening_time_anchor = _opening_time_anchor(era if isinstance(era, dict) else {}, language)
+    opening_time_anchor = _opening_time_anchor(era, language, start_date or "")
     modern_world_boundary = build_realistic_modern_world_boundary(character_settings, language)
 
     if language == "zh":

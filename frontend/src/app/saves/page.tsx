@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 import { useHydration } from "@/hooks/useHydration";
 import type { GameListItem } from "@/lib/types";
 import { useGameStore } from "@/stores/useGameStore";
-import { hasAuthSessionHint, useUserStore } from "@/stores/useUserStore";
+import { checkSessionOnNextFrame, hasAuthSessionHint, useUserStore } from "@/stores/useUserStore";
 
 const SAVE_DISPLAY_TIME_ZONE = "Asia/Shanghai";
 
@@ -133,13 +133,7 @@ export default function SavesPage() {
       return;
     }
 
-    let cancelled = false;
-    fetchMe().finally(() => {
-      if (!cancelled) setAuthChecked(true);
-    });
-    return () => {
-      cancelled = true;
-    };
+    return checkSessionOnNextFrame(fetchMe, () => setAuthChecked(true));
   }, [hydrated, isAuthenticated, fetchMe]);
 
   useEffect(() => {
@@ -241,7 +235,7 @@ export default function SavesPage() {
           <p className="mt-2 leading-7 text-[var(--text-secondary)]">
             从上次停下的地方，继续这一页人生。
           </p>
-          <Link href="/plaza/manage" className="mt-4 inline-flex min-h-11 items-center rounded-[var(--radius-control)] border border-[var(--border-interactive)] px-4 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-raised)]">
+          <Link href="/plaza/manage" prefetch={false} className="mt-4 inline-flex min-h-11 items-center rounded-[var(--radius-control)] border border-[var(--border-interactive)] px-4 text-sm text-[var(--text-primary)] hover:bg-[var(--surface-raised)]">
             分享我的故事
           </Link>
         </div>

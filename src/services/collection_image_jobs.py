@@ -18,6 +18,7 @@ from src.api.schemas import CollectionImageStatus
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import CollectionImageJob as Job
 from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SessionLocal
+from src.database.state_repository import with_saved_profile
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
 from src.observability.request_context import bind_current_context
@@ -175,12 +176,10 @@ class _RenderSource:
             return False
         saved = saved_scene_state(db, command.game_id)
         if command.kind == "character" and saved:
-            # Old snapshots may rely on the initial name and derive the
+            # Old snapshots may rely on the initial profile and derive the
             # entire cast at load. Never fill a hole in a populated cast or
             # substitute data from the requesting session.
-            initial = game.initial_state
-            if not saved.get("player_name") and isinstance(initial, dict) and initial.get("player_name"):
-                saved = {**saved, "player_name": initial["player_name"]}
+            saved = with_saved_profile(saved, game.initial_state)
             if not saved.get("characters") and saved.get("character_settings"):
                 restored = PlayerState.from_dict(saved)
                 restored.initialize_characters_from_settings()

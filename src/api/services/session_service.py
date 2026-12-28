@@ -132,6 +132,11 @@ def bind_cold_session(
         current = session_store.get(game_id, user_id)
         if current is None:
             _require_current_branch(game_id, state_data.get("save_branch") or "original")
+            # A cold story request can be a receipt lookup, including one
+            # superseded before delivery. Only a game load owns recovery of
+            # older days. A new settlement queues its own work after commit.
+            if story_action:
+                loop.defer_daily_workers()
             current = session_store.put(
                 game_id, loop, user_id=user_id, language=language, only_if_absent=True
             )
@@ -145,7 +150,8 @@ def bind_cold_session(
         recover_interrupted_generation(loop, game_id, session=owner)
         if owner.retired or owner.game_loop is not loop:
             raise HTTPException(status_code=409, detail=STALE)
-        loop.resume_daily_workers(state_data)
+        if not story_action:
+            loop.resume_daily_workers(state_data)
         return owner
     except Exception:
         if owner is not None:

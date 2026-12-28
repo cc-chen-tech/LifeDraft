@@ -204,7 +204,8 @@ async def result(client, base, job_id):
 
 
 @pytest.mark.parametrize("legacy", ["player", "friend", "people", "people_list", "removed"])
-async def test_cold_render_uses_the_same_legacy_cast_as_the_reader(slow_models, legacy):
+@pytest.mark.parametrize("null_vision", [False, True])
+async def test_cold_render_uses_the_same_legacy_cast_as_the_reader(slow_models, legacy, null_vision):
     from src.database.models import Game, GameState
 
     slow_models[1].set()
@@ -223,6 +224,10 @@ async def test_cold_render_uses_the_same_legacy_cast_as_the_reader(slow_models, 
                 }
                 if legacy == "removed":
                     data["collection_exclusions"] = {"characters": [name]}
+            if null_vision:
+                owner = db.get(Game, game)
+                owner.initial_state = {**(owner.initial_state or {}), "life_vision": "勘探水道"}
+                data["life_vision"] = None
             row.state_json = data
         session_store.remove(game, user)
         base = f"/api/collection/{game}"

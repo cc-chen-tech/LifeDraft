@@ -292,8 +292,10 @@ class ImageGenerator:
         raw_status = base_resp.get("status_code", 0)
         try:
             status_code = int(raw_status)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             status_code = -1
+        if status_code == 2056 and str(raw_status) != "2056":
+            raise self._provider_invalid_response_error()
         if status_code == 0:
             return
 
@@ -746,16 +748,20 @@ class ImageGenerator:
                     "图片请求未通过内容审核，请调整描述或参考图", original_prompt=prompt,
                     api_error_message=f"DataInspectionFailed: {result.get('message', '')}",
                 )
+            self._raise_for_minimax_error(result, str(payload["prompt"]))
             error = result.get("error")
             if isinstance(error, dict):
-                # H3 can return a business code in the message even for HTTP 400.
-                match = re.search(r"\((\d{4})\)\s*$", str(error.get("message", "")))
-                code = match.group(1) if match else str(error.get("code", ""))
-                if code.isdigit() and len(code) == 4:
+                # Structured errors take precedence over prose. H3 sometimes
+                # supplies a legacy reason such as content rejection in the
+                # message. It cannot confirm a quota rejection.
+                code = str(error.get("code", ""))
+                if not re.fullmatch(r"[0-9]{4}", code):
+                    match = re.search(r"\(([0-9]{4})\)\s*$", str(error.get("message", "")))
+                    code = match.group(1) if match and match.group(1) != "2056" else ""
+                if code:
                     self._raise_for_minimax_error({"base_resp": {"status_code": code}}, prompt)
                 if response.status_code == 200:
                     raise self._provider_invalid_response_error()
-            self._raise_for_minimax_error(result, str(payload["prompt"]))
         if response.status_code != 200:
             raise self._provider_error_for_http(response.status_code, operation=operation)
         if not isinstance(result, dict):

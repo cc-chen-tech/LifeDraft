@@ -1260,6 +1260,8 @@ class MiniMaxBusinessError(RuntimeError):
         self.retryable = code in (1002, 1039)
         if self.retryable:
             self.category = "rate_limit"
+        elif code == 2056:
+            self.category = "capacity"
         super().__init__(f"MiniMax TTS provider rejected request (code={code})")
 
 
@@ -1267,7 +1269,10 @@ def _raise_for_base_resp(payload: Mapping[str, Any]) -> None:
     base_resp = payload.get("base_resp")
     if not isinstance(base_resp, Mapping):
         return
-    status_code = int(base_resp.get("status_code") or 0)
+    raw_status = base_resp.get("status_code") or 0
+    status_code = int(raw_status)
+    if status_code == 2056 and str(raw_status) != "2056":
+        raise MiniMaxBusinessError(-1)
     if status_code != 0:
         raise MiniMaxBusinessError(status_code)
 
