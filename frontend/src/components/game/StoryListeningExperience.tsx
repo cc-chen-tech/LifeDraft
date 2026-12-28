@@ -1046,7 +1046,7 @@ function StoryListeningSession({
   };
 
   const handleEnded = (audio: HTMLAudioElement, source: string) => {
-    if (!isCurrentAudio(audio, source)) {
+    if (!isCurrentAudio(audio, source) || !autoPlayRequestedRef.current || queueAdvancePending) {
       audio.pause();
       return;
     }
@@ -1218,6 +1218,21 @@ function StoryListeningSession({
     }
   };
 
+  const pauseNarration = (audio: HTMLAudioElement) => {
+    // During a reconnect load() may already have reset currentTime to zero.
+    const resumeMs = audio.currentTime > 0 ? audio.currentTime * 1000 : pendingResumePositionRef.current ?? 0;
+    const saved = audio.currentTime === 0 ? pendingSavedProgressRef.current : null;
+    const startMs = !mediaIsChapter ? 0 : currentSegment?.start_ms ?? elapsedBeforeCurrent;
+    autoPlayRequestedRef.current = false;
+    cancelActivePlayback();
+    setStatus("paused");
+    if (networkRetryVisible) {
+      setNetworkRetryVisible(false);
+      setErrorMessage("");
+    }
+    persistProgress(saved?.paragraphIndex ?? activeParagraph, saved?.positionMs ?? Math.max(0, resumeMs - startMs));
+  };
+
   const handlePrimaryAction = () => {
     if (browserFallback) {
       if (status === "playing") {
@@ -1243,14 +1258,7 @@ function StoryListeningSession({
     const audio = audioRef.current;
     if (!audio) return;
     if (status === "playing") {
-      cancelActivePlayback();
-      autoPlayRequestedRef.current = false;
-      setStatus("paused");
-      const startMs = !mediaIsChapter ? 0 : currentSegment?.start_ms ?? elapsedBeforeCurrent;
-      persistProgress(
-        activeParagraph,
-        Math.max(0, audio.currentTime * 1000 - startMs),
-      );
+      pauseNarration(audio);
       return;
     }
     autoPlayRequestedRef.current = true;
@@ -1278,36 +1286,48 @@ function StoryListeningSession({
   // An explicit headset or lock-screen pause must cancel recovery just like
   // the page button. Leave ordinary browser interruptions eligible for retry.
   const handleMediaAction = useEffectEvent((action: "play" | "pause") => {
-    if ((action === "pause" && status === "playing") || (action === "play" && status === "paused")) {
-      handlePrimaryAction();
-    }
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (action === "pause" && autoPlayRequestedRef.current) pauseNarration(audio);
+    if (action === "play" && status === "paused") handlePrimaryAction();
   });
   useLayoutEffect(() => {
     const session = navigator.mediaSession;
     const audio = audioRef.current;
     if (!session?.setActionHandler || !audio || !activeAudioSource || previewingVoice || queueAdvancePending) return;
     let ownsControls = false;
+    const bind = (action: "pause" | "play", handler: MediaSessionActionHandler | null) => {
+      try {
+        session.setActionHandler(action, handler);
+      } catch {
+        // Some browsers expose Media Session but support only certain actions.
+      }
+    };
     const release = () => {
       if (!ownsControls) return;
       ownsControls = false;
-      session.setActionHandler("pause", null);
-      session.setActionHandler("play", null);
+      bind("pause", null);
+      bind("play", null);
     };
     const onPlaying = (event: Event) => {
       if (event.target !== audio) {
         // A video or preview took over the page's media session.
         release();
       } else if (!ownsControls && autoPlayRequestedRef.current) {
-        session.setActionHandler("pause", () => handleMediaAction("pause"));
-        session.setActionHandler("play", () => handleMediaAction("play"));
+        bind("pause", () => handleMediaAction("pause"));
+        bind("play", () => handleMediaAction("play"));
         ownsControls = true;
       }
     };
+    const onEnded = () => {
+      // Ignore a stale end event queued just before a media-key pause.
+      if (autoPlayRequestedRef.current) release();
+    };
     document.addEventListener("playing", onPlaying, true);
-    audio.addEventListener("ended", release);
+    audio.addEventListener("ended", onEnded, true);
     return () => {
       document.removeEventListener("playing", onPlaying, true);
-      audio.removeEventListener("ended", release);
+      audio.removeEventListener("ended", onEnded, true);
       release();
     };
   }, [activeAudioSource, previewingVoice, queueAdvancePending]);

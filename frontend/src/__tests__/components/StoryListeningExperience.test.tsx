@@ -1095,12 +1095,15 @@ describe("StoryListeningExperience", () => {
     expect(screen.getByText("第 3 段")).toBeVisible();
   });
 
-  it("honors a headset pause, keeps the next buffer and releases media controls on unmount", async () => {
+  it.each(["playing", "reconnecting", "partial support"])("honors headset pause and releases media controls (%s)", async phase => {
     jest.useFakeTimers();
     const session = Object.getOwnPropertyDescriptor(navigator, "mediaSession");
     const handlers = new Map<string, (() => void) | null>();
     Object.defineProperty(navigator, "mediaSession", { configurable: true, value: {
-      setActionHandler: (key: string, handler: (() => void) | null) => handlers.set(key, handler),
+      setActionHandler: (key: string, handler: (() => void) | null) => {
+        if (phase === "partial support" && key === "play") throw new TypeError("Unsupported action");
+        handlers.set(key, handler);
+      },
     } });
     try {
       voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "failed",
@@ -1114,18 +1117,37 @@ describe("StoryListeningExperience", () => {
       fireEvent.playing(audio);
       const next = document.querySelectorAll("audio")[1];
       audio.currentTime = 1.25;
+      const pending = deferred<void>();
+      const reconnecting = phase === "reconnecting";
+      if (reconnecting) {
+        play.mockImplementationOnce(() => pending.promise);
+        await act(async () => { jest.advanceTimersByTime(8000); });
+        expect(load).toHaveBeenCalledTimes(1);
+        expect(play).toHaveBeenCalledTimes(2);
+        audio.currentTime = 0; // load() resets the clock before metadata.
+      }
       act(() => { handlers.get("pause")?.(); });
+      if (reconnecting) {
+        await act(async () => pending.resolve());
+        fireEvent.loadedMetadata(audio);
+        fireEvent.canPlay(audio);
+        fireEvent.playing(audio);
+        fireEvent.ended(audio);
+        expect(document.querySelector('audio[data-active="true"]')).toBe(audio);
+        expect(audio.currentTime).toBe(1.25);
+      }
       expect(screen.getByText("已暂停")).toBeVisible();
       await act(async () => { jest.advanceTimersByTime(10000); });
-      expect(play).toHaveBeenCalledTimes(1);
-      expect(load).not.toHaveBeenCalled();
-      expect(document.querySelectorAll("audio")[1]).toBe(next);
+      expect(play).toHaveBeenCalledTimes(reconnecting ? 2 : 1);
+      expect(load).toHaveBeenCalledTimes(reconnecting ? 1 : 0);
+      if (!reconnecting) expect(document.querySelectorAll("audio")[1]).toBe(next);
       expect(voiceApi.updateProgress).toHaveBeenCalledWith(expect.objectContaining({ position_ms: 1250 }));
-      act(() => { handlers.get("play")?.(); });
-      expect(play.mock.instances).toEqual([audio, audio]);
+      if (phase === "partial support") fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+      else act(() => { handlers.get("play")?.(); });
+      expect(play).toHaveBeenCalledTimes(reconnecting ? 3 : 2);
       unmount();
       expect(handlers.get("pause")).toBeNull();
-      expect(handlers.get("play")).toBeNull();
+      if (phase !== "partial support") expect(handlers.get("play")).toBeNull();
     } finally {
       if (session) Object.defineProperty(navigator, "mediaSession", session);
       else Reflect.deleteProperty(navigator, "mediaSession");
