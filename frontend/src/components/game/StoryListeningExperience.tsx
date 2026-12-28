@@ -429,6 +429,7 @@ function StoryListeningSession({
 
   // The next URL may arrive after the current scene has exhausted its buffer.
   const checkNewSource = useEffectEvent(() => {
+    if (preloadFrom && !preloadEnabled) setPreloadFrom(null);
     if (audioRef.current && activeAudioSource) maybePreloadNext(audioRef.current, activeAudioSource);
   });
   useEffect(() => { checkNewSource(); }, [activeAudioSource, activeParagraph, candidateSource]);
@@ -1274,14 +1275,20 @@ function StoryListeningSession({
     }
   };
 
-  const pauseNarration = (audio: HTMLAudioElement) => {
+  const currentProgress = (audio: HTMLAudioElement) => {
     // load() resets the clock. After metadata arrives WebKit can still drop
     // the seek to zero, so keep its target until seeked/canplay confirms it.
     const seek = metadataSeekRef.current;
     const resumeMs = audio.currentTime > 0 ? audio.currentTime * 1000
       : pendingResumePositionRef.current ?? (seek?.audio === audio ? seek.positionMs : 0);
     const saved = audio.currentTime === 0 ? pendingSavedProgressRef.current : null;
-    const position = locateChapterPosition(resumeMs);
+    return saved
+      ? { paragraphIndex: saved.paragraphIndex, paragraphPositionMs: saved.positionMs }
+      : locateChapterPosition(resumeMs);
+  };
+
+  const pauseNarration = (audio: HTMLAudioElement) => {
+    const position = currentProgress(audio);
     autoPlayRequestedRef.current = false;
     cancelActivePlayback({ preserveSeek: true });
     setStatus("paused");
@@ -1289,7 +1296,7 @@ function StoryListeningSession({
       setNetworkRetryVisible(false);
       setErrorMessage("");
     }
-    persistProgress(saved?.paragraphIndex ?? position.paragraphIndex, saved?.positionMs ?? position.paragraphPositionMs);
+    persistProgress(position.paragraphIndex, position.paragraphPositionMs);
   };
 
   const handlePrimaryAction = () => {
@@ -1523,11 +1530,9 @@ function StoryListeningSession({
 
   const handleChoice = (index: number) => {
     const audio = audioRef.current;
+    const position = audio && !finalSegmentEndedRef.current ? currentProgress(audio) : null;
     cancelActivePlayback();
-    if (audio && !finalSegmentEndedRef.current) {
-      const position = locateChapterPosition(audio.currentTime * 1000);
-      persistProgress(position.paragraphIndex, position.paragraphPositionMs, false, true);
-    }
+    if (position) persistProgress(position.paragraphIndex, position.paragraphPositionMs, false, true);
     generationRef.current += 1;
     pollControllerRef.current?.abort();
     autoPlayRequestedRef.current = false;

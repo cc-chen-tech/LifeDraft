@@ -934,6 +934,32 @@ describe("StoryListeningExperience", () => {
     expect(voiceApi.updateProgress.mock.calls[1][0]).toMatchObject({ day_index: 8, position_ms: 2000 });
   });
 
+  it.each(["loading", "seek reset"])("keeps the pending cue when choosing during a reconnect (%s)", async phase => {
+    jest.useFakeTimers();
+    const view = renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    fireEvent.loadedMetadata(audio);
+    fireEvent.playing(audio);
+    audio.currentTime = 5.25;
+    fireEvent.timeUpdate(audio);
+    fireEvent.waiting(audio);
+    await act(async () => { await jest.advanceTimersByTimeAsync(8000); });
+    expect(load).toHaveBeenCalledTimes(1);
+    audio.currentTime = 0;
+    if (phase === "seek reset") {
+      fireEvent.loadedMetadata(audio);
+      expect(audio.currentTime).toBe(5.25);
+      audio.currentTime = 0;
+    }
+    fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
+    view.unmount();
+    await act(async () => {});
+    expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({
+      paragraph_index: 1, position_ms: 1250, completed: false,
+    }));
+  });
+
   it("finishes a bounded final-choice progress retry after immediate unmount", async () => {
     jest.useFakeTimers();
     jest.spyOn(console, "warn").mockImplementation();
@@ -1266,6 +1292,28 @@ describe("StoryListeningExperience", () => {
     expect(document.querySelectorAll("audio")[1]).toBe(next);
     fireEvent.playing(audio);
     expect(document.querySelectorAll("audio")[1]).toBe(next);
+  });
+
+  it("waits for a new buffer when returning to a previously preloaded paragraph", async () => {
+    const storyText = "开门。\n\n进屋。\n\n关门。";
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "failed",
+      segments: [0, 1, 2].map(index => ({ ...segments[0], paragraph_index: index, audio_url: `/scene-${index}.mp3` })),
+    } as never);
+    renderExperience(jest.fn(), { storyText, context: { ...context, text: storyText } });
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const first = document.querySelector("audio")!;
+    markFirstSceneBuffered(first);
+    fireEvent.playing(first);
+    expect(document.querySelectorAll("audio")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "关门。" }));
+    expect(document.querySelector("audio")).toHaveAttribute("src", "/scene-2.mp3");
+    fireEvent.click(screen.getByRole("button", { name: "开门。" }));
+    const restarted = document.querySelector("audio")!;
+    expect(restarted).not.toBe(first);
+    expect(document.querySelectorAll("audio")).toHaveLength(1);
+    markFirstSceneBuffered(restarted);
+    fireEvent.playing(restarted);
+    expect(document.querySelectorAll("audio")).toHaveLength(2);
   });
 
   it("rechecks remaining buffer when the next URL arrives late", async () => {
