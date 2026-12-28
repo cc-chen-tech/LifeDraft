@@ -26,6 +26,8 @@ _ZH_CURRENCY_AMOUNT = re.compile(
 _RESOURCE_NUMBER = re.compile(rf"{_ARABIC_NUMBER}(?![\d年月周岁天日个%％])")
 _FINANCIAL_AMOUNT_CONTEXT = re.compile(
     r"(?:工资|薪资|月薪|年薪|奖金|收入|支出|花费|售价|价格|余额|存款|资产|财富|"
+    rf"(?:收到|支付|花了|付了|转账|汇款|赚了|借了|偿还)了?\s*{_ZH_NUMBER}\s*"
+    rf"(?:{_CURRENCY_NAME})(?!二次|关系|组|里|桥)|"
     r"\bsalar(?:y|ies)\b|\bwages?\b|\bbonus(?:es)?\b|\bincome\b|\bexpenses?\b|"
     r"\bprice\b|\bbalance\b|\bsavings\b|\bassets?\b|\bwealth\b)",
     re.IGNORECASE,

@@ -32,6 +32,8 @@ pytestmark = [pytest.mark.unit]
         "月薪八千美元",
         "奖金三万人民币",
         "余额五千欧元",
+        "她收到了五千元。",
+        "他支付三百块钱。",
     ),
 )
 def test_precise_money_formats_are_classified(text: str) -> None:
@@ -76,6 +78,7 @@ def test_qualitative_economic_or_value_statements_are_preserved(text: str) -> No
         "她拓展了3 European markets",
         "她搬到广州三元里",
         "她掌握了一元二次方程",
+        "她收到了一元二次方程的练习册。",
         "他研究三元组的性质",
         "他们讨论二元关系",
         "他们走过三元桥",

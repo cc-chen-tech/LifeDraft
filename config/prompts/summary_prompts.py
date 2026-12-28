@@ -68,6 +68,7 @@ def four_week_material(
         days.append(
             f"[{decision.get('story_date') or ''}] {story}\n"
             f"{label}: {decision.get('choice', '')}"
+            + (f"\n{decision['transition_text']}" if decision.get("transition_text") else "")
         )
     request = (
         f"请总结截至{end_date}的28天，交代时间、主要经历、关键选择和影响。仅返回总结。"

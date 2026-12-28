@@ -108,13 +108,13 @@ Story mentions "Mr. Li's business card" → Options should be "contact Mr. Li"/"
 
 STORY_COMPRESSOR_ZH = (
     "你是一个文本压缩专家。"
-    "请将故事压缩为500字以内的摘要并评估剧情线状态。"
+    "请按用户给出的篇幅要求压缩故事并评估剧情线状态。"
     "返回有效的JSON格式。"
 )
 
 STORY_COMPRESSOR_EN = (
     "You are a text compression expert. "
-    "Compress the story to 500 chars or less and evaluate storyline status. "
+    "Summarize the story within the requested length and evaluate storyline status. "
     "Return valid JSON."
 )
 

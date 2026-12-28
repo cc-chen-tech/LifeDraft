@@ -172,6 +172,9 @@ def test_annual_summary_includes_original_and_choice_for_uncovered_days(language
 
 @pytest.mark.parametrize("period", ["long_term", "yearly"])
 def test_failed_milestone_can_resume_without_reapplying_world_changes(period):
+    from src.ai.daily_scene import pending_causes
+    from src.game.world_constraint_freshness import derive_legacy_freshness
+
     days = 28 if period == "long_term" else 365
     loop = _loop(days, "zh")
     state = loop.player_state
@@ -181,13 +184,23 @@ def test_failed_milestone_can_resume_without_reapplying_world_changes(period):
         postprocessing_status="pending",
         postprocessing={"entities_materialized": {}, "world": {}, "narrative": {}},
     )
-    loop._daily_postprocess_persist_callback = lambda: True
+    record["postprocessing"]["narrative"] = {"narrative_memory": {"consequences": [
+        {"status": "pending", "cause": "带走书", "possible_effect": "未能及时归还"}
+    ]}}
+    persisted = []
+    loop._daily_postprocess_persist_callback = lambda: persisted.append(record["postprocessing_status"]) or True
     name = "generate_four_week_summary" if days == 28 else "generate_yearly_summary"
     placeholder = "这4周平静地度过了。" if days == 28 else "这一年充满了各种经历。"
     attempts = iter((placeholder, "故事主线得以延续。"))
-    setattr(loop.ai_generator, name, lambda *args, **kwargs: next(attempts))
+    def generate(*args, **kwargs):
+        assert persisted and persisted[0] == "complete"
+        return next(attempts)
+
+    setattr(loop.ai_generator, name, generate)
     loop._process_daily_record(record["event_id"])
-    assert record["postprocessing_status"] == "failed"
+    assert record["postprocessing_status"] == "complete"
+    assert pending_causes(state.day_history) == ["带走书"]
+    assert derive_legacy_freshness(state.day_history) == derive_legacy_freshness([])
     assert not state.four_week_summaries and not state.yearly_summaries
     loop._queue_daily_postprocessing = loop._process_daily_record
     loop._retry_pending_daily_postprocessing()
@@ -212,3 +225,117 @@ def test_loading_a_previous_completed_placeholder_only_repairs_its_summary():
     assert saved["summary"] == "four weeks"
     assert record["postprocessing_status"] == "complete"
     assert "postprocessing" not in record
+
+
+@pytest.mark.parametrize("milestone,days", [("long_term", 28), ("yearly", 365)])
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_period_uses_continuations_and_transitions_and_rejects_rewrite(milestone, days, language):
+    loop = _loop(days, language)
+    state = loop.player_state
+    record = state.day_history[-1]
+    record.update(
+        summary_milestones=[milestone], story_continuation="after the gate",
+        transition_text="the keeper left",
+    )
+    original = loop.ai_generator.prompts
+    method = "generate_yearly_summary" if days == 365 else "generate_four_week_summary"
+    generate = getattr(loop.ai_generator, method)
+
+    def changed(*args, **kwargs):
+        result = generate(*args, **kwargs)
+        record["transition_text"] = "the keeper stayed"
+        return result
+
+    setattr(loop.ai_generator, method, changed)
+    saved = loop._generate_daily_milestone_summaries(record)
+    assert "after the gate" in original[0] and "the keeper left" in original[0]
+    assert not saved and not state.four_week_summaries and not state.yearly_summaries
+    assert loop._generate_daily_milestone_summaries(record)
+    assert "the keeper stayed" in original[-1] and "the keeper left" not in original[-1]
+
+
+def test_uncovered_day_with_only_a_synopsis_cannot_be_changed_during_generation():
+    loop = _loop(365, "zh")
+    state = loop.player_state
+    record = state.day_history[-1]
+    record["summary_milestones"] = ["yearly"]
+    first = state.day_history[0]
+    first.update(event_description="", summary="守门员离开了。")
+    generate = loop.ai_generator.generate_yearly_summary
+
+    def changed(*args, **kwargs):
+        result = generate(*args, **kwargs)
+        first["summary"] = "守门员留下了。"
+        return result
+
+    loop.ai_generator.generate_yearly_summary = changed
+    assert not loop._generate_daily_milestone_summaries(record)
+    assert "守门员离开了" in loop.ai_generator.prompts[0]
+    assert not state.yearly_summaries
+
+
+def test_legacy_period_can_never_reintroduce_weekly_placeholders():
+    from src.game.period_summaries import summary_text
+
+    periods = [{"week": 0, "summary": "本周平静地度过了。"}, {"week": 1, "summary": "N/A"}]
+    row = {
+        "summaries": periods,
+        "combined_summary": "\n\n".join(f"Week {s['week']}: {s['summary']}" for s in periods),
+    }
+    assert not summary_text(row)
+    periods.append({"week": 2, "summary": "修补城门。"})
+    assert summary_text(row) == "修补城门。"
+
+
+@pytest.mark.parametrize("entry", [
+    {"start_day": 0, "end_day": 27}, {"timeline_version": 2, "end_day": 27},
+])
+def test_daily_recovery_and_yearly_summary_agree_on_legacy_periods(entry):
+    loop = _loop(365, "en")
+    state = loop.player_state
+    state.four_week_summaries = [dict(entry, summary="Stored weeks.")]
+    monthly, yearly = state.day_history[27], state.day_history[-1]
+    monthly["summary_milestones"] = ["long_term"]
+    yearly["summary_milestones"] = ["yearly"]
+    assert loop._generate_daily_milestone_summaries(monthly)
+    assert loop._generate_daily_milestone_summaries(yearly)
+    (prompt,) = loop.ai_generator.prompts
+    assert prompt.count("Stored weeks.") == 1 and "story[1]" not in prompt
+    assert len(state.four_week_summaries) == 1
+
+
+def test_slow_period_does_not_block_later_world_extraction():
+    from threading import Event
+
+    loop = GameLoop(language="zh", ai_generator=_Summaries())
+    state = loop.player_state = _loop(29, "zh").player_state
+    state.day_history[27].update(summary_milestones=["long_term"], postprocessing_status="complete")
+    state.day_history[28].update(postprocessing_status="pending")
+    started, release, following, completed = Event(), Event(), Event(), Event()
+
+    def generate(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        return "守门员入城。"
+
+    def extract(*args, **kwargs):
+        following.set()
+        return {"summary": "城市苏醒。"}, {}, {}
+
+    def persist():
+        if state.four_week_summaries:
+            completed.set()
+        return True
+
+    loop.ai_generator.generate_four_week_summary = generate
+    loop._extract_daily_enrichment = extract
+    loop._daily_postprocess_persist_callback = persist
+    try:
+        loop._queue_daily_postprocessing("day-27")
+        assert started.wait(2)
+        loop._queue_daily_postprocessing("day-28")
+        assert following.wait(2)
+    finally:
+        release.set()
+        loop.shutdown()
+    assert completed.wait(2)

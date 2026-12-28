@@ -7,6 +7,12 @@ from src.utils.financial_narrative import contains_authoritative_financial_state
 _PLACEHOLDERS = {
     "none",
     "null",
+    "n/a",
+    "[object object]",
+    "review unavailable",
+    "这段经历暂时无法总结",
+    "本周充实而忙碌",
+    "this week was full and busy",
     "暂无总结内容",
     "本周平静地度过了",
     "this week passed quietly",
@@ -32,7 +38,7 @@ def usable_summary(value: object) -> bool:
     text = value.strip().strip("*_#> ~\t\r\n")
     return (
         bool(re.search(r"[^\W\d_]", text))
-        and not text.startswith(("{", "[{", "```"))
+        and not text.startswith(("{", "[", "```"))
         and text.rstrip("。.！!").lower() not in _PLACEHOLDERS
         and not _REFUSAL.search(text)
         and not contains_authoritative_financial_state(text)

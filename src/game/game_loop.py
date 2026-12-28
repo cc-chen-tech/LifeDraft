@@ -115,6 +115,11 @@ class GameLoop(RoundSystemMixin):
         self._daily_postprocessor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="daily-postproc"
         )
+        # Period reductions may take several calls. Serialize them separately
+        # so the next day's world updates never wait behind a year in review.
+        self._period_postprocessor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="period-summary"
+        )
         self._daily_postprocess_persist_callback: Optional[Callable[[], bool]] = None
         # Choice settlement and current-day replacement share one commit lock so
         # a slow rewrite/regeneration cannot resurrect an already-settled day.
@@ -438,7 +443,7 @@ class GameLoop(RoundSystemMixin):
 
     def _queue_daily_postprocessing(self, event_id: str) -> None:
         """Submit non-blocking summary/world extraction for one committed day."""
-        self._daily_postprocessor.submit(self._process_daily_record, event_id)
+        self._daily_postprocessor.submit(self._process_daily_record, event_id, defer_period=True)
 
     def _extract_daily_enrichment(
         self, state: PlayerState, record: dict[str, Any], threads: list[dict[str, Any]]
@@ -483,7 +488,7 @@ class GameLoop(RoundSystemMixin):
             raise ValueError("daily narrative or world extraction failed")
         return narrative, world, entities
 
-    def _process_daily_record(self, event_id: str) -> None:
+    def _process_daily_record(self, event_id: str, *, defer_period: bool = False) -> None:
         state = self.player_state
         if state is None:
             return
@@ -520,7 +525,6 @@ class GameLoop(RoundSystemMixin):
         repair = record.get("postprocessing_status") == "complete"
         if repair and not needs_period_repair(state, record):
             return
-        repair = repair or bool(record.get("postprocessing_milestone_only"))
         try:
             # The daily patch and its receipt were saved together. A later
             # milestone or persistence failure must not replay the patch.
@@ -534,16 +538,11 @@ class GameLoop(RoundSystemMixin):
                     from src.game.daily_enrichment import apply_daily_enrichment
 
                     apply_daily_enrichment(state, record, narrative, world, entities)
-            if not self._generate_daily_milestone_summaries(record, source_state=state):
-                # The work no longer describes this window. Leave it retryable.
-                return
         except Exception as exc:
             with lock:
                 record = find_record()
                 if record is None:
                     return
-                if repair:
-                    record["postprocessing_milestone_only"] = True
                 record["postprocessing_status"] = "failed"
                 record["postprocessing_error"] = str(exc)
             logger.warning("Daily post-processing failed for %s: %s", event_id, exc)
@@ -554,15 +553,15 @@ class GameLoop(RoundSystemMixin):
                     return
                 record["postprocessing_status"] = "complete"
                 record.pop("postprocessing_error", None)
-                record.pop("postprocessing_milestone_only", None)
 
-        if not self._persist_daily_postprocess_state():
+        # Daily world updates and pending consequences are useful immediately.
+        # Commit them before potentially slow period generation. A missing
+        # period is independently retryable, even for old days without receipts.
+        if not repair and not self._persist_daily_postprocess_state():
             with lock:
                 record = find_record()
                 if record is None or record.get("postprocessing_status") != "complete":
                     return
-                if repair:
-                    record["postprocessing_milestone_only"] = True
                 record["postprocessing_status"] = "failed"
                 record["postprocessing_error"] = (
                     "daily post-processing persistence was not confirmed"
@@ -572,6 +571,27 @@ class GameLoop(RoundSystemMixin):
                     "Daily post-processing failure state was not persisted for %s",
                     event_id,
                 )
+            return
+        with lock:
+            record = find_record()
+            if record is None or record.get("postprocessing_status") != "complete":
+                return
+            if not needs_period_repair(state, record):
+                return
+            record = deepcopy(record)
+        if defer_period:
+            self._period_postprocessor.submit(self._process_period, record, state)
+        else:
+            self._process_period(record, state)
+
+    def _process_period(self, record: Dict[str, Any], state: PlayerState) -> None:
+        event_id = record.get("event_id")
+        try:
+            if self._generate_daily_milestone_summaries(record, source_state=state):
+                if self.player_state is state and not self._persist_daily_postprocess_state():
+                    logger.warning("Period summary persistence unconfirmed for %s", event_id)
+        except Exception as exc:
+            logger.warning("Period summary retry deferred for %s (%s)", event_id, type(exc).__name__)
 
     def _persist_daily_postprocess_state(self) -> bool:
         """Persist enrichment state and require an explicit success result."""
@@ -616,7 +636,9 @@ class GameLoop(RoundSystemMixin):
         self, record: Dict[str, Any], *, source_state: Optional[PlayerState] = None
     ) -> bool:
         """Return False when an in-flight summary lost its source window."""
-        from src.game.daily_enrichment import settled_record_identity, summary_source, summary_window
+        from src.game.daily_enrichment import (
+            daily_prose, settled_record_identity, summary_source, summary_window,
+        )
 
         milestones = record.get("summary_milestones") or []
         yearly = "yearly" in milestones
@@ -654,10 +676,11 @@ class GameLoop(RoundSystemMixin):
         }
         if not yearly:
             summary_text = self.ai_generator.generate_four_week_summary(
-                [str(item.get("event_description") or "") for item in records],
+                [daily_prose(item) for item in records],
                 [
                     {
                         "choice": item.get("choice", ""),
+                        "transition_text": item.get("transition_text", ""),
                         "effects": item.get("effects_applied", {}),
                         "story_date": item.get("story_date"),
                     }
@@ -681,13 +704,16 @@ class GameLoop(RoundSystemMixin):
                 day = item["day_index"]
                 if day not in covered:
                     choice_label = "玩家选择" if self.language == "zh" else "Player choice"
-                    event = item.get("event_description") or item.get("summary") or ""
+                    event = daily_prose(item)
                     choice = item.get("choice") or ""
+                    transition = item.get("transition_text") or ""
                     summaries.append(
                         {
                             "start_day": day,
                             "end_day": day,
-                            "summary": f"{event}\n{choice_label}: {choice}" if choice else event,
+                            "summary": "\n".join(filter(None, (
+                                event, f"{choice_label}: {choice}" if choice else "", transition,
+                            ))),
                         }
                     )
                     covered.add(day)
@@ -1061,12 +1087,13 @@ class GameLoop(RoundSystemMixin):
         from src.game.daily_timeline import narrative_week
         from src.services.life_history import life_history
 
-        history = life_history(self.player_state)
+        history = life_history(self.player_state, max(1, weeks))
         current_week = history[-1]["week"] if history else narrative_week(self.player_state)
-        start_week = max(0, current_week - max(1, weeks) + 1)
+        start_week = history[0]["week"] if history else max(0, current_week - max(1, weeks) + 1)
         period_decisions = [
-            {"week": entry["week"], "event": entry["story_text"], "choice": entry.get("choice_text", "")}
-            for entry in history if start_week <= entry["week"] <= current_week
+            {"week": entry["week"], "event": entry["story_text"],
+             "choice": entry.get("choice_text", ""), "transition_text": entry.get("transition_text", "")}
+            for entry in history
         ]
 
         if not period_decisions:
@@ -1230,6 +1257,7 @@ class GameLoop(RoundSystemMixin):
             self._parallel_postprocessor.shutdown()
             self._parallel_postprocessor = None
         self._daily_postprocessor.shutdown(wait=False, cancel_futures=True)
+        self._period_postprocessor.shutdown(wait=False, cancel_futures=True)
 
     def get_state(self) -> Optional[PlayerState]:
         """Get current player state."""

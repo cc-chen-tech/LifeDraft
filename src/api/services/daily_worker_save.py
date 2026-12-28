@@ -41,10 +41,6 @@ def _merge_worker_results(saved: PlayerState, worker: PlayerState) -> None:
                 deepcopy(receipt["world"]),
                 deepcopy(receipt["entities"]),
             )
-        if record.get("postprocessing_milestone_only"):
-            target["postprocessing_milestone_only"] = True
-        else:
-            target.pop("postprocessing_milestone_only", None)
         target["postprocessing_status"] = status
         if status == "failed":
             target["postprocessing_error"] = record.get("postprocessing_error", "")
@@ -59,12 +55,11 @@ def _merge_worker_results(saved: PlayerState, worker: PlayerState) -> None:
             item = stored_period(getattr(worker, field), end, yearly)
             if item is None:
                 continue
-            if yearly:
-                start = max(0, end + 1 - 365)
-                current = summary_source(*summary_window(saved, start, end, True), True)
-                source = summary_source(*summary_window(worker, start, end, True), True)
-                if current != source:
-                    raise StaleGameState("changed_yearly_summary_source")
+            start = max(0, end + 1 - (365 if yearly else 28))
+            current = summary_source(*summary_window(saved, start, end, yearly), yearly)
+            source = summary_source(*summary_window(worker, start, end, yearly), yearly)
+            if current != source:
+                raise StaleGameState("changed_period_summary_source")
             store_period(history, item)
 
 

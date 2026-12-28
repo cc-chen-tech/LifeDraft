@@ -4,6 +4,7 @@ Handles story compression, weekly summaries, four-week summaries,
 and yearly summaries.
 """
 
+import json
 import logging
 import re as _re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -20,6 +21,7 @@ from src.ai.system_prompts import get_system_prompt
 from src.ai.summary_quality import usable_summary
 from src.ai.utils import extract_json
 from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, pack
+from src.utils.financial_narrative import sanitize_authoritative_financial_clauses
 
 if TYPE_CHECKING:
     from src.game.world_projection_schema import WorldProjectionPayload
@@ -215,17 +217,40 @@ class SummaryGenerator:
         return cls(_LegacyCompletionClientAdapter(generator))  # type: ignore[arg-type]
 
     @classmethod
-    def _checked_text(cls, value: Any, budget: InformationBudget) -> str:
+    def _checked_text(
+        cls, value: Any, budget: InformationBudget, *, intermediate: bool = False,
+        allow_envelope: bool = False,
+    ) -> str:
         """Never settle a reward or mark extraction complete on a placeholder."""
         if not isinstance(value, str):
             raise ValueError("invalid summary type")
+        wrapped = _re.sub(r"^```(?:json)?\s*|\s*```$", "", value.strip(), flags=_re.I)
+        if wrapped.startswith(("{", "[")):
+            data = json.loads(wrapped)
+            if (not isinstance(data, dict) or not isinstance(data.get("summary"), str)
+                    or (not allow_envelope and set(data) != {"summary"})):
+                raise ValueError("unexpected nested summary structure")
+            value = data["summary"]
+            if not usable_summary(value):
+                raise ValueError("invalid nested summary")
         cleaned = cls._clean_summary_text(value)
         if not usable_summary(cleaned):
             raise ValueError("invalid summary content")
+        if intermediate:
+            return cleaned
         compact = compact_display_summary(cleaned, budget)
         if not usable_summary(compact):
             raise ValueError("summary exceeds available space")
         return compact
+
+    @classmethod
+    def _safe_fallback(cls, story: str, language: str) -> str:
+        """Preserve qualitative prose even when both structured attempts fail."""
+        safe = sanitize_authoritative_financial_clauses(story)
+        try:
+            return cls._checked_text(safe, resolve_information_budget("week", language))
+        except ValueError:
+            return display_summary_overflow_fallback(language)
 
     def generate_display_summary(
         self,
@@ -236,6 +261,7 @@ class SummaryGenerator:
         fallback: str,
         temperature: float = 0.7,
         evidence: Optional[list[str]] = None,
+        intermediate: bool = False,
     ) -> str:
         """Generate recoverable display prose using the shared localized budget."""
         if evidence:
@@ -252,7 +278,7 @@ class SummaryGenerator:
                 for window in windows:
                     child = self.generate_display_summary(
                         summary_kind="month", prompt=f"{instruction}\n\n{window.text}",
-                        language=language, fallback="", temperature=temperature,
+                        language=language, fallback="", temperature=temperature, intermediate=True,
                     )
                     if not child or len(child) >= EVIDENCE_MAX_CHARS // 2:
                         return fallback
@@ -270,7 +296,9 @@ class SummaryGenerator:
                 max_tokens=2048,
                 language=language,
             )
-            return self._checked_text(summary, budget)
+            return self._checked_text(
+                summary, budget, intermediate=intermediate, allow_envelope=True,
+            )
         except Exception as exc:
             logger.warning(
                 "Display summary generation failed for %s: %s", summary_kind, exc
@@ -377,8 +405,7 @@ class SummaryGenerator:
                     summary_text = self._extract_summary_from_raw(
                         content, story, language
                     )
-                    summary_text = self._clean_summary_text(summary_text)
-                    summary_text = compact_display_summary(
+                    summary_text = self._checked_text(
                         summary_text, resolve_information_budget("week", language)
                     )
                     logger.info(f"Fallback summary: {len(summary_text)} chars")
@@ -396,9 +423,7 @@ class SummaryGenerator:
                 logger.warning(f"Attempt {attempt + 1}/2 failed: {e}")
 
         logger.error("compress_story failed after 2 attempts, using sentence fallback")
-        fallback = compact_display_summary(
-            story, resolve_information_budget("week", language)
-        )
+        fallback = self._safe_fallback(story, language)
         return {
             "summary": fallback,
             "storyline_updates": [],
@@ -490,8 +515,7 @@ class SummaryGenerator:
                     summary_text = self._extract_summary_from_raw(
                         content, story, language
                     )
-                    summary_text = self._clean_summary_text(summary_text)
-                    summary_text = compact_display_summary(
+                    summary_text = self._checked_text(
                         summary_text, resolve_information_budget("week", language)
                     )
                     return {
@@ -508,9 +532,7 @@ class SummaryGenerator:
         logger.error(
             "[Narrative] compress_narrative failed after 2 attempts, using sentence fallback"
         )
-        fallback = compact_display_summary(
-            story, resolve_information_budget("week", language)
-        )
+        fallback = self._safe_fallback(story, language)
         return {
             "extraction_failed": True,
             "summary": fallback,
@@ -756,9 +778,7 @@ class SummaryGenerator:
         logger.error(
             "[CombinedPostprocess] failed after 2 attempts; returning deterministic fallback"
         )
-        fallback = compact_display_summary(
-            story, resolve_information_budget("week", language)
-        )
+        fallback = self._safe_fallback(story, language)
         return {
             "summary": fallback,
             "event_concluded": True,

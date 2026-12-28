@@ -15,14 +15,17 @@ def summary_text(entry: Any) -> str:
         return entry.strip() if usable_summary(entry) else ""
     if not isinstance(entry, dict):
         return ""
-    for field in ("summary", "summary_text", "combined_summary"):
+    for field in ("summary", "summary_text"):
         value = entry.get(field)
         if isinstance(value, str) and usable_summary(value):
             return value.strip()
     children = entry.get("summaries")
-    if not isinstance(children, list):
+    if isinstance(children, list) and children:
+        return "\n".join(text for item in children if (text := summary_text(item)))
+    combined = entry.get("combined_summary")
+    if not isinstance(combined, str):
         return ""
-    return "\n".join(text for item in children if (text := summary_text(item)))
+    return summary_text(combined)
 
 
 def end_week(entry: Record) -> int:
@@ -32,18 +35,21 @@ def end_week(entry: Record) -> int:
 
 
 def stored_period(history: list[Record], end: int, yearly: bool) -> Optional[Record]:
+    """Accept v2 rows from before versions or explicit start days were saved."""
     start = max(0, end + 1 - (365 if yearly else 28))
-    return next(
-        (
-            item
-            for item in history
-            if isinstance(item, dict)
-            and item.get("timeline_version") == 2
+    candidates = (
+        item for item in history
+        if isinstance(item, dict)
+            and item.get("timeline_version", 2) == 2
+            and type(item.get("end_day")) is int
             and item.get("end_day") == end
+            and type(item.get("start_day", start)) is int
             and item.get("start_day", start) == start
             and usable_summary(item.get("summary"))
-        ),
-        None,
+    )
+    return max(
+        candidates, default=None,
+        key=lambda row: ("timeline_version" in row, "start_day" in row),
     )
 
 
@@ -66,7 +72,7 @@ def store_period(history: list[Record], item: Record) -> None:
         row
         for row in history
         if not (
-            isinstance(row, dict) and row.get("timeline_version") == 2 and row.get("end_day") == end
+            isinstance(row, dict) and row.get("timeline_version", 2) == 2 and row.get("end_day") == end
         )
     ]
     index = next(
@@ -90,7 +96,8 @@ def decision_material(decisions: list[Record], language: str) -> list[str]:
         choice = decision.get("choice")
         line = "\n".join(
             str(item)
-            for item in (story, continuation, f"{label}: {choice}" if choice else "")
+            for item in (story, continuation, f"{label}: {choice}" if choice else "",
+                         decision.get("transition_text"))
             if item
         )
         if line:

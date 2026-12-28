@@ -142,7 +142,8 @@ def test_user_summary_handles_empty_history_and_delegates_bounded_decisions() ->
     }
 
     loop.player_state.decision_history = [
-        {"week": 4, "choice": "outside period"},
+        {"week": 1, "choice": "outside period"},
+        {"week": 3, "choice": "first sparse week"},
         {"week": 5, "choice": "inside period"},
         {"week": 7, "choice": "current week"},
     ]
@@ -151,10 +152,11 @@ def test_user_summary_handles_empty_history_and_delegates_bounded_decisions() ->
 
     result = loop.generate_summary(3)
 
-    assert result == {"summary_text": "Player review", "decisions_count": 2}
-    assert summary_generator.calls[0]["start_week"] == 5
+    assert result == {"summary_text": "Player review", "decisions_count": 3}
+    assert summary_generator.calls[0]["start_week"] == 3
     assert summary_generator.calls[0]["end_week"] == 7
     assert [item["choice"] for item in summary_generator.calls[0]["decisions"]] == [
+        "first sparse week",
         "inside period",
         "current week",
     ]
@@ -198,7 +200,8 @@ def test_compatibility_summary_does_not_relabel_short_history_as_an_entire_year(
     loop.player_state = PlayerState(
         week=2,
         day_history=[
-            {"day_index": day, "event_description": f"原文[{day}]", "choice": f"选择[{day}]"}
+            {"day_index": day, "event_description": f"原文[{day}]", "choice": f"选择[{day}]",
+             "transition_text": f"转场[{day}]"}
             for day in range(16)
         ],
     )
@@ -207,3 +210,4 @@ def test_compatibility_summary_does_not_relabel_short_history_as_an_entire_year(
     assert "第1年" not in prompt and "第1-3周" in prompt
     for day in range(16):
         assert prompt.count(f"原文[{day}]") == prompt.count(f"选择[{day}]") == 1
+        assert prompt.count(f"转场[{day}]") == 1
