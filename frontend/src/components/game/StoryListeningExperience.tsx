@@ -331,12 +331,15 @@ function StoryListeningSession({
     segment.start_ms != null && segment.end_ms != null
       ? Math.max(0, segment.end_ms - segment.start_ms)
       : segment.duration_ms ?? 0;
-  const paragraphDurationMs = currentSegment ? segmentDuration(currentSegment) : 0;
+  // Word timestamps belong to the recording still playing, even when the
+  // seek bar has switched to the shorter or longer final chapter cue.
+  const cueScale = currentSegment?.cueScale ?? 1;
+  const recordingDurationMs = currentSegment ? segmentDuration(currentSegment) / cueScale : 0;
   const paragraphText = paragraphs[activeParagraph] ?? "";
   const wordCues = currentSegment?.word_cues;
   const locateCharacter = useMemo(
-    () => createParagraphLocator(paragraphText, paragraphDurationMs, wordCues),
-    [paragraphText, paragraphDurationMs, wordCues],
+    () => createParagraphLocator(paragraphText, recordingDurationMs, wordCues),
+    [paragraphText, recordingDurationMs, wordCues],
   );
   const declaredDurationMs = Math.max(
     0,
@@ -601,6 +604,13 @@ function StoryListeningSession({
           segment.start_ms != null && segment.end_ms != null) {
         const cueDuration = segment.end_ms - segment.start_ms;
         const cueScale = retained.duration_ms && cueDuration > 0 ? cueDuration / retained.duration_ms : 1;
+        const previousScale = buffered?.cueScale ?? 1;
+        if (cueScale !== previousScale && buffered?.audio_url === activeAudioSourceRef.current &&
+            segment.paragraph_index === activeParagraphRef.current && !browserFallbackRef.current &&
+            pendingSavedProgressRef.current === null) {
+          // A paused scene won't emit another timeupdate when the chapter arrives.
+          setPositionMs(ms => ms / previousScale * cueScale);
+        }
         return { ...retained, start_ms: segment.start_ms, end_ms: segment.end_ms, cueScale };
       }
       return retained;
@@ -1880,7 +1890,7 @@ function StoryListeningSession({
           )}
         </div>
         <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
-          characterIndex={locateCharacter(positionMs)}
+          characterIndex={locateCharacter(positionMs / cueScale)}
           playback={status === "playing" || status === "paused" ? status : "idle"}
           open={transcriptOpen} onListen={chooseParagraph}
           onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
