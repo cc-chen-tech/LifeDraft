@@ -18,6 +18,7 @@ import requests
 from cachetools import TTLCache
 
 from config.settings import settings
+from src.ai import h3_image
 from src.ai.image_config import (CHARACTER_VARIANTS, create_retry_session,
                                  get_image_edit_models,
                                  get_text_to_image_models)
@@ -66,6 +67,8 @@ _MINIMAX_ERROR_POLICIES: Dict[int, Tuple[ImageProviderCategory, bool, str]] = {
     1033: ("upstream", True, "图片生成服务暂时不可用，请稍后再试"),
     2013: ("invalid_request", False, "图片生成参数无效，请调整后重试"),
     2049: ("authentication", False, "图片生成服务暂时不可用，请联系管理员"),
+    2061: ("configuration", False, "当前套餐不支持该图片模型，请联系管理员"),
+    2068: ("configuration", False, "当前套餐等级不支持该图片模型，请联系管理员"),
     2056: ("capacity", False, "图片生成额度暂时不可用，请稍后再试"),
 }
 
@@ -136,8 +139,8 @@ class ImageGenerator:
         self.session = create_retry_session(retries=self.max_retries)
 
         # 从配置解析模型降级列表
-        self.text_to_image_models = get_text_to_image_models()
-        self.image_edit_models = get_image_edit_models()
+        self.text_to_image_models = [model] if model else get_text_to_image_models()
+        self.image_edit_models = [model] if model else get_image_edit_models()
 
         if not self.api_key:
             logger.warning(
@@ -388,6 +391,12 @@ class ImageGenerator:
 
     def _minimax_image_sources(self, result: Dict[str, Any]) -> Tuple[str, List[str]]:
         data = result.get("data")
+        if isinstance(data, list):
+            for field, source_type in (("b64_json", "base64"), ("url", "url")):
+                if data and all(isinstance(row, dict) and isinstance(row.get(field), str)
+                                and row[field].strip() for row in data):
+                    return source_type, [row[field] for row in data]
+            raise self._provider_invalid_response_error()
         if not isinstance(data, dict):
             raise ImageProviderError(
                 code="image_provider_invalid_response",
@@ -475,7 +484,7 @@ class ImageGenerator:
             return _LOCAL_E2E_IMAGE_BYTES, prompt
 
         # M-09: 检查缓存
-        cache_key = _get_prompt_hash(prompt, size, extra_params)
+        cache_key = _get_prompt_hash(prompt, size, {"models": self.text_to_image_models, "params": extra_params})
         cached_result = _image_cache.get(cache_key)
         if cached_result is not None:
             logger.info(f"[ImageCache] Cache hit for prompt hash: {cache_key[:8]}...")
@@ -702,55 +711,55 @@ class ImageGenerator:
         # 使用传入的模型或默认模型
         use_model = model or self.model
 
-        provider_params = dict(extra_params or {})
-        payload = self._build_minimax_payload(
-            prompt=prompt,
-            size=size,
-            n=n,
-            response_format=response_format,
-            model=use_model,
-            extra_params=provider_params,
-        )
+        return self._post_image(use_model, prompt, size, n, response_format, extra_params)
 
-        # 构建请求头
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-
-        url = self._image_generation_url()
-
-        logger.debug(f"Calling MiniMax image API: {url}, model: {use_model}, size: {size}")
-
-        try:
-            response = self.session.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=self.timeout,
+    def _post_image(
+        self, model: str, prompt: str, size: str, n: int, response_format: str,
+        extra_params: Optional[Dict[str, Any]], refs: Optional[list[str]] = None,
+    ) -> Dict[str, Any]:
+        operation = "edit" if refs else "generate"
+        if model in h3_image.H3_MODELS:
+            url = h3_image.endpoint(self.base_url or "", editing=bool(refs))
+            payload = h3_image.payload(model, prompt, _parse_size(size), n, response_format,
+                                       extra_params or {}, refs)
+        else:
+            url = self._image_generation_url()
+            payload = self._build_minimax_payload(
+                prompt, size, n, "url" if refs else response_format, model, extra_params,
+                subject_reference=[{"type": "character", "image_file": refs[0]}] if refs else None,
             )
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        try:
+            response = self.session.post(url, json=payload, headers=headers, timeout=self.timeout)
         except requests.exceptions.Timeout as exc:
             raise self._provider_timeout_error() from exc
         except requests.exceptions.RequestException as exc:
             raise self._provider_network_error() from exc
 
-        if response.status_code != 200:
-            logger.error(
-                "MiniMax image API HTTP failure: status=%s operation=generate",
-                response.status_code,
-            )
-            raise self._provider_error_for_http(
-                response.status_code,
-                operation="generate",
-            )
-
         try:
             result = response.json()
-        except (TypeError, ValueError) as exc:
-            raise self._provider_invalid_response_error() from exc
+        except (TypeError, ValueError):
+            result = None
+        if isinstance(result, dict):
+            if result.get("code") == "DataInspectionFailed":
+                raise ContentInspectionError(
+                    "图片请求未通过内容审核，请调整描述或参考图", original_prompt=prompt,
+                    api_error_message=f"DataInspectionFailed: {result.get('message', '')}",
+                )
+            error = result.get("error")
+            if isinstance(error, dict):
+                # H3 can return a business code in the message even for HTTP 400.
+                match = re.search(r"\((\d{4})\)\s*$", str(error.get("message", "")))
+                code = match.group(1) if match else str(error.get("code", ""))
+                if code.isdigit() and len(code) == 4:
+                    self._raise_for_minimax_error({"base_resp": {"status_code": code}}, prompt)
+                if response.status_code == 200:
+                    raise self._provider_invalid_response_error()
+            self._raise_for_minimax_error(result, str(payload["prompt"]))
+        if response.status_code != 200:
+            raise self._provider_error_for_http(response.status_code, operation=operation)
         if not isinstance(result, dict):
             raise self._provider_invalid_response_error()
-        self._raise_for_minimax_error(result, str(payload["prompt"]))
         return result
 
     def _download_image(self, url: str) -> bytes:
@@ -770,7 +779,7 @@ class ImageGenerator:
 
     def edit_image(
         self,
-        reference_image: str,
+        reference_image: h3_image.ReferenceImages,
         prompt: str,
         size: str = "928*1664",
         num_images: int = 1,
@@ -927,7 +936,7 @@ class ImageGenerator:
 
     def _call_edit_api(
         self,
-        reference_image: str,
+        reference_image: h3_image.ReferenceImages,
         prompt: str,
         size: str = "928*1664",
         num_images: int = 1,
@@ -953,78 +962,8 @@ class ImageGenerator:
         # 使用传入的模型或默认模型
         use_model = model or self.image_edit_models[0]
 
-        provider_params = dict(extra_params or {})
-        payload = self._build_minimax_payload(
-            prompt=prompt,
-            size=size,
-            n=num_images,
-            response_format="url",
-            model=use_model,
-            extra_params=provider_params,
-            subject_reference=[{"type": "character", "image_file": reference_image}],
-        )
-
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-
-        url = self._image_generation_url()
-
-        logger.debug(f"Calling MiniMax image edit API: model={use_model}, size={size}")
-
-        try:
-            response = self.session.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=self.timeout,
-            )
-        except requests.exceptions.Timeout as exc:
-            raise self._provider_timeout_error() from exc
-        except requests.exceptions.RequestException as exc:
-            raise self._provider_network_error() from exc
-
-        if response.status_code != 200:
-            logger.error(
-                "MiniMax image API HTTP failure: status=%s operation=edit",
-                response.status_code,
-            )
-
-            # 检测内容审核错误
-            if response.status_code == 400:
-                try:
-                    error_data = response.json()
-                    error_code = error_data.get("code", "")
-                    if error_code == "DataInspectionFailed":
-                        # 提取阿里云返回的完整错误信息
-                        api_message = error_data.get("message", "")
-                        full_error = f"{error_code}: {api_message}"
-                        raise ContentInspectionError(
-                            "您的修改请求触发了内容安全审核，请尝试使用其他描述方式",
-                            original_prompt=prompt,
-                            api_error_message=full_error,
-                        )
-                except ContentInspectionError:
-                    raise
-                except (KeyError, TypeError):
-                    logger.warning("Failed to parse content inspection error response")
-                except Exception:
-                    logger.exception("Unexpected error parsing image API error response")
-
-            raise self._provider_error_for_http(
-                response.status_code,
-                operation="edit",
-            )
-
-        try:
-            result = response.json()
-        except (TypeError, ValueError) as exc:
-            raise self._provider_invalid_response_error() from exc
-        if not isinstance(result, dict):
-            raise self._provider_invalid_response_error()
-        self._raise_for_minimax_error(result, str(payload["prompt"]))
-        return result
+        refs = h3_image.reference_list(reference_image, use_model)
+        return self._post_image(use_model, prompt, size, num_images, "b64_json", extra_params, refs)
 
     def generate_character_images(
         self,

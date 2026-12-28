@@ -28,6 +28,11 @@ const SSE_PATH_PATTERNS = [
 
 const LONG_REQUEST_PATH_PATTERNS = [
   '/api/images/generate',
+  // A synchronous illustration can include one correction and a second visual check.
+  '/api/images/opening-illustration',
+  '/api/images/opening-illustration/regenerate',
+  '/api/images/scene/generate',
+  '/api/images/scene/regenerate',
 ];
 
 function isSSEPath(pathname: string): boolean {

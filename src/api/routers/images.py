@@ -43,6 +43,7 @@ from src.database.models import Image as ImageModel
 from src.database.models import PortraitImageGenerationJob, SceneImage, User
 from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
+from src.services.image.scene_references import Selection as SceneReferenceSelection
 from src.services.image.scene_source import (
     SceneSource, SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_history, scene_source,
 )
@@ -76,10 +77,22 @@ def _get_event_key(
 
 
 def _scene_input_digest(
-    story_text: str, character_settings: dict, player_name: str, player_image_id: Optional[int]
+    story_text: str, character_settings: dict, player_name: str, player_image_id: Optional[int],
+    *, db: Session, game_id: int, week: int, round_number: int,
 ) -> str:
+    # Only terminal moderation failures need this fingerprint. A replacement
+    # portrait or earlier frame allows a new attempt on otherwise unchanged text.
+    names = []
+    for section, field in (("relationships", "key_people"), ("family", "family_members")):
+        group = character_settings.get(section)
+        members = group.get(field) if isinstance(group, dict) else None
+        if isinstance(members, list):
+            names.extend(str(m["name"]) for m in members if isinstance(m, dict) and m.get("name"))
+    revision = SceneReferenceSelection(
+        game_id, story_text, player_name, tuple(names), (week, round_number),
+    ).revision(db)
     inputs = json.dumps(
-        [story_text, character_settings, player_name, player_image_id],
+        [story_text, character_settings, player_name, player_image_id, revision],
         ensure_ascii=False,
         sort_keys=True,
     )
@@ -1490,7 +1503,10 @@ async def get_round_scene_image(
     portrait = selected_portrait(db, game_id)
     player_image_id = int(portrait.image_id) if portrait is not None else None
     if cached_failure is not None:
-        digest = _scene_input_digest(story_text, character_settings, player_name, player_image_id)
+        digest = _scene_input_digest(
+            story_text, character_settings, player_name, player_image_id,
+            db=db, game_id=game_id, week=week, round_number=round_number,
+        )
         if cached_failure.get("_input_digest") == digest:
             raise HTTPException(status_code=422, detail=_scene_failure_detail(cached_failure))
         with _scene_image_state_lock:
@@ -1938,7 +1954,8 @@ def _trigger_scene_generation_in_background(
                 if e.code == "image_content_rejected":
                     failure["player_image_id"] = player_image_id
                     failure["_input_digest"] = _scene_input_digest(
-                        story_text, character_settings, player_name, player_image_id
+                        story_text, character_settings, player_name, player_image_id,
+                        db=db, game_id=game_id, week=week, round_number=round_number,
                     )
                 _publish_scene_image_event(
                     {

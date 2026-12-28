@@ -375,7 +375,7 @@ class TestSceneImageSSEIntegration:
             _scene_image_latest.pop(expected_key, None)
 
 
-@pytest.mark.parametrize("changed", ["story", "reference"])
+@pytest.mark.parametrize("changed", ["story", "reference", "gallery"])
 def test_scene_review_replays_until_input_changes(monkeypatch, changed):
     from threading import Event
     from types import SimpleNamespace
@@ -432,6 +432,11 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
                         **slot, "current_event_data": {"story_text": "新的公园场景"}
                     }
                     db.commit()
+            elif changed == "gallery":
+                with SessionLocal() as db:
+                    db.add(images.ImageModel(game_id=game_id, image_type="location", entity_name="原场景",
+                                             prompt_text="scene", storage_path="reference.png", is_active=True))
+                    db.commit()
             else:
                 portrait.image_id = 11
             published.clear()
@@ -439,11 +444,18 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
             assert published.wait(3)
             assert len(calls) == 2
             assert (calls[-1]["source_key"] != calls[0]["source_key"]) == (changed == "story")
-            assert calls[-1]["story_text"] != calls[0]["story_text"] or calls[-1]["player_image_id"] != calls[0]["player_image_id"]
+            if changed == "gallery":
+                assert calls[-1]["player_image_id"] == calls[0]["player_image_id"]
+            else:
+                assert calls[-1]["story_text"] != calls[0]["story_text"] or calls[-1]["player_image_id"] != calls[0]["player_image_id"]
     finally:
         with images._scene_image_state_lock:
             for cached_key in list(images._scene_image_latest):
                 if cached_key == key or cached_key.startswith(key + ":"):
                     images._scene_image_latest.pop(cached_key, None)
                     images._scene_image_published_at.pop(cached_key, None)
+        if changed == "gallery":
+            with SessionLocal() as db:
+                db.query(images.ImageModel).filter_by(game_id=game_id).delete()
+                db.commit()
         _delete_game(game_id)

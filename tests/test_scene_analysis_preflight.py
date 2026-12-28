@@ -41,6 +41,7 @@ def providers(monkeypatch, tmp_path, caplog):
     }
     with MiniMaxCaptureServer(completion) as text, MiniMaxLoopbackServer() as images:
         monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        monkeypatch.setenv("MINIMAX_IMAGE_REVIEW_ENABLED", "true")
         monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
         monkeypatch.delenv("MINIMAX_E2E_LOCAL_IMAGE", raising=False)
         monkeypatch.setattr(Settings, "IMAGE_API_KEY", None)
@@ -125,7 +126,8 @@ def test_configured_and_local_images_keep_the_selected_quote_then_reuse_saved_ar
         assert ImageStorageService().get_image_data(scene.storage_path, scene.storage_type)
         assert [item["path"] for item in text] == ["/v1/chat/completions"]
         assert STORY in text[0]["body"]["messages"][-1]["content"]
-        assert len(images) == (0 if local else 1)
+        expected = [] if local else ["/v1/images/generations", "/anthropic/v1/messages"]
+        assert [item["path"] for item in images] == expected
         if not local:
             assert QUOTE in images[0]["body"]["prompt"]
         monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
@@ -134,7 +136,7 @@ def test_configured_and_local_images_keep_the_selected_quote_then_reuse_saved_ar
         _generate_round_illustration(JOB)
         assert not any(record.levelno >= logging.ERROR for record in caplog.records)
         assert db.query(SceneImage).one().scene_id == scene.scene_id
-        assert len(text) == 1 and len(images) == (0 if local else 1)
+        assert len(text) == 1 and [item["path"] for item in images] == expected
 
 
 def test_unconfigured_renderer_can_still_reuse_a_cached_local_prompt(
@@ -156,5 +158,5 @@ def test_unconfigured_renderer_can_still_reuse_a_cached_local_prompt(
         cached = db.query(SceneImage).one()
         assert cached.final_prompt == prompt
         assert ImageStorageService().get_image_data(cached.storage_path, cached.storage_type)
-    assert not text and len(images) == 1
+    assert not text and [item["path"] for item in images] == ["/v1/images/generations", "/anthropic/v1/messages"]
     assert QUOTE not in caplog.text
