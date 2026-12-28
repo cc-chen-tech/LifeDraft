@@ -230,8 +230,8 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
   let generation = 0;
   let latestRead = 0;
 
-  function enterGame(gameId: number) {
-    if (get().gameId !== gameId) {
+  function enterGame(gameId: number, replaced = false) {
+    if (replaced || get().gameId !== gameId) {
       generation++;
       _fetchInFlight = null;
       _autoCollectInFlight = null;
@@ -340,6 +340,16 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
             throw new Error("图片任务不匹配");
           }
           if (result.status === "succeeded") break;
+          if (result.status === "cancelled" && (result.error_code === "save_branch_superseded" ||
+              result.error_code === "story_origin_superseded")) {
+            // Same game ID, different story. Never carry the old cache,
+            // selections or pending work into the restored collection.
+            const tab = get().activeTab;
+            enterGame(gameId, true);
+            set({ activeTab: tab });
+            await get().fetchCollection(gameId);
+            return false;
+          }
           if (result.status === "failed" || result.status === "cancelled") {
             report(result.error_message || (result.status === "failed" ? "图片生成失败，请稍后重试。" : "图片生成已取消。"));
             return false;

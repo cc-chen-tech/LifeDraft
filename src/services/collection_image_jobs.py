@@ -38,6 +38,24 @@ from src.services.portrait_selection import selected_portrait
 logger = logging.getLogger(__name__)
 
 
+def _story_scope(branch: Optional[str], settings: Any) -> str:
+    # A rewind changes the branch, a draft rebase only the revision. Older
+    # saves acquire revision 1 when first normalized.
+    origin = settings.get("story_origin") if isinstance(settings, dict) else None
+    revision = origin.get("revision") if isinstance(origin, dict) else None
+    if not isinstance(revision, int) or isinstance(revision, bool):
+        revision = 1
+    return json.dumps([branch, revision]) + ":"
+
+
+def _scope(state: PlayerState) -> str:
+    return _story_scope(state.save_branch, state.character_settings)
+
+
+def _same_story(saved: dict[str, Any], state: PlayerState) -> bool:
+    return _story_scope(saved.get("save_branch"), saved.get("character_settings")) == _scope(state)
+
+
 @dataclass(frozen=True)
 class ImageCommand:
     game_id: int
@@ -47,9 +65,11 @@ class ImageCommand:
     feedback: Optional[str] = None
     image_id: Optional[int] = None
 
-    @property
-    def digest(self) -> str:
-        fields = [self.game_id, self.user_id, self.kind, self.name, self.feedback, self.image_id]
+    def active_key(self, state: PlayerState) -> str:
+        return f"{_scope(state)}{self.game_id}:{self.kind}:{self.name}"
+
+    def digest(self, state: PlayerState) -> str:
+        fields = [self.active_key(state), self.user_id, self.feedback, self.image_id]
         return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
     def render(
@@ -122,12 +142,19 @@ def _expire(db: Session, game_id: int) -> None:
         db.commit()
 
 
-def pending_images(db: Session, game_id: int, user_id: int) -> list[CollectionImageStatus]:
+def pending_images(
+    db: Session, game_id: int, user_id: int, state: PlayerState
+) -> list[CollectionImageStatus]:
     _expire(db, game_id)
     rows = (
         db.query(Job).filter_by(game_id=game_id, user_id=user_id).filter(Job.active_key.isnot(None))
     )
-    return [CollectionImageStatus.model_validate(row, from_attributes=True) for row in rows]
+    prefix = _scope(state)
+    return [
+        CollectionImageStatus.model_validate(row, from_attributes=True)
+        for row in rows
+        if row.active_key and row.active_key.startswith(prefix)
+    ]
 
 
 def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> CollectionImageStatus:
@@ -136,19 +163,6 @@ def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> Collec
     if job is None:
         raise EntityNotFoundError("图片任务不存在")
     return CollectionImageStatus.model_validate(job, from_attributes=True)
-
-
-def _same_story(saved: dict[str, Any], state: PlayerState) -> bool:
-    # Older saves acquire revision 1 when first normalized. A draft rebase
-    # increments the revision without changing the save branch.
-    def revision(settings: Any) -> int:
-        origin = settings.get("story_origin") if isinstance(settings, dict) else None
-        value = origin.get("revision") if isinstance(origin, dict) else None
-        return value if isinstance(value, int) and not isinstance(value, bool) else 1
-
-    return saved.get("save_branch") == state.save_branch and revision(
-        saved.get("character_settings")
-    ) == revision(state.character_settings)
 
 
 def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerState) -> Submission:
@@ -161,14 +175,14 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         raise ImageWriteConflict()
     existing = db.get(Job, job_id)
     if existing:
-        if existing.request_digest != command.digest:
+        if existing.request_digest != command.digest(state):
             raise ImageWriteConflict()
         return Submission(existing.job_id)
 
-    key = f"{command.game_id}:{command.kind}:{command.name}"
+    key = command.active_key(state)
     active = db.query(Job).filter_by(active_key=key).first()
     if active:
-        if active.request_digest != command.digest:
+        if active.request_digest != command.digest(state):
             raise ImageWriteConflict()
         return Submission(active.job_id)
 
@@ -197,7 +211,7 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         name=command.name,
         active_key=key,
         created_at=created,
-        request_digest=command.digest,
+        request_digest=command.digest(state),
         redraw=command.feedback is not None,
     )
     if origin and command.feedback is None:
@@ -322,7 +336,7 @@ def _publish(
         and game is not None
         and game.user_id in (None, command.user_id)
         and job is not None
-        and job.request_digest == command.digest
+        and job.request_digest == command.digest(state)
         and candidate is not None
         and not candidate.is_active
         and asset.game_id == command.game_id

@@ -704,3 +704,79 @@ def test_first_collection_portrait_cannot_cross_a_story_origin_change(
     with SessionLocal() as db:
         assert not db.query(Image).filter_by(game_id=game_id).count()
     assert not client.get(f"{base}/details").json()["pending_images"]
+
+
+@pytest.mark.parametrize("restore_snapshot", [True, False])
+def test_restored_branch_can_render_same_name_before_old_render_finishes(
+    panel, monkeypatch, restore_snapshot
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.database.save_point_repository import SavePointRepository
+    from src.database.state_repository import StateRepository
+
+    client, base, state, game_id = panel
+    with SessionLocal() as db:
+        owner = db.get(Game, game_id).user_id
+    points = SavePointRepository()
+    point = points.create_save_point(game_id, owner, state)
+    source, _ = points.select_save_point(point, owner)
+    started, release = threading.Event(), threading.Event()
+    renders = []
+
+    def provider(self, **request):
+        renders.append(request["name"])
+        if len(renders) == 1:
+            started.set()
+            assert release.wait(8)
+            return [(image_bytes(), "old")], None
+        return [(image_bytes(), "new")], None
+
+    monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+    monkeypatch.setattr(ImageClient, "generate_character_images", provider)
+    path = f"{base}/characters/小林/generate-image"
+    first, second = uuid4().hex, uuid4().hex
+    with ThreadPoolExecutor(max_workers=1) as callers:
+        try:
+            prior = callers.submit(client.post, path, headers={"X-Operation-ID": first})
+            assert started.wait(2)
+            if restore_snapshot:
+                assert StateRepository().save_game_progress(game_id, state, restore=source)
+            else:
+                # A new head can also become visible to another process without
+                # the old in-memory render being interrupted.
+                state.save_branch = uuid4().hex
+                with SessionLocal() as db:
+                    db.add(
+                        GameState(
+                            game_id=game_id,
+                            week=state.week,
+                            age=state.age,
+                            state_json=state.to_dict(),
+                        )
+                    )
+                    db.commit()
+            assert state.save_branch
+            pending = client.get(f"{base}/details").json()["pending_images"]
+            current = client.post(
+                path, headers={"Prefer": "respond-async", "X-Operation-ID": second}
+            )
+            assert current.status_code == 202, current.text
+            assert current.json()["data"]["job_id"] == second
+            assert not pending
+            if restore_snapshot:
+                assert wait_result(client, base, first)["status"] == "cancelled"
+            assert (
+                client.post(
+                    path, headers={"Prefer": "respond-async", "X-Operation-ID": first}
+                ).status_code
+                == 409
+            )
+            assert wait_result(client, base, second)["status"] == "succeeded"
+        finally:
+            release.set()
+        assert prior.result(timeout=4).status_code == 409
+    assert renders == ["小林", "小林"]
+    with SessionLocal() as db:
+        assert db.query(Image).filter_by(game_id=game_id).one().prompt_text == "new"
+        assert db.get(CollectionImageJob, first).status == "cancelled"

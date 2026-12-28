@@ -278,7 +278,7 @@ def get_collection(  # type: ignore
             service = CollectionService(db)
             # Read pending work first: a concurrent completion will appear in
             # the image list or be picked up by the returned job, never missed.
-            pending = pending_images(db, game_id, user_id)
+            pending = pending_images(db, game_id, user_id, player_state)
             result = service.get_collection(game_id, player_state)
             if pending:
                 result.pending_images = pending

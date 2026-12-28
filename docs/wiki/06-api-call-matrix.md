@@ -48,7 +48,8 @@
 ## 收集面板写入与断线恢复
 
 - 在人物、物品或标志物详情里点击生成或重绘时，客户端发送 `Prefer: respond-async` 和本次操作的 `X-Operation-ID`。HTTP 202 的 `data.job_id` 用于查询 `GET /api/collection/{game_id}/image-jobs/{job_id}`。同时点击同一条目可能返回正在运行的任务编号。
-- 提交后断线时只查询原编号。打开面板时，`GET /api/collection/{game_id}/details` 的 `pending_images` 可恢复进度。收到 `succeeded` 后重新读取列表，用返回的 `image_url` 加载图片。旧客户端未发送 `Prefer` 时仍等待相同任务并取得 `data.image_id`。
+- 提交后断线先查本次操作编号。若另一页面已提交相同任务，客户端可从 `GET /api/collection/{game_id}/details` 的 `pending_images` 取得共用编号。重新打开面板也会读取这些任务。收到 `succeeded` 后重新读取列表，用返回的 `image_url` 加载图片。旧客户端未发送 `Prefer` 时仍等待相同任务并取得 `data.image_id`。
+- 确认读档或修改故事起点会取消旧任务。任务编号和重复请求只在原存档分支、原故事起点版本内有效。前端收到 `save_branch_superseded` 或 `story_origin_superseded` 时清空旧图片与任务进度，重新读取当前收集。
 - 删除后断线或遇到 404 时重新读取完整列表。只有列表确认目标消失才关闭确认框。删除与图片生成都禁止自动重发写请求。
 - 面板自动收集调用 `POST /api/collection/{game_id}/add-entities` 时带 `automatic: true`。存档的 `collection_exclusions` 记录各分类中被主动删除的名称，后续自动收集跳过它们。手动添加或勾选识别结果可恢复条目。旧存档缺少记录时按空集合处理。
 

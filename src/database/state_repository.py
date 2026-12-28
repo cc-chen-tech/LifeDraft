@@ -210,6 +210,10 @@ class StateRepository:
             payload = player_state.to_dict()
             if restore is not None:
                 payload["save_branch"] = uuid4().hex
+                self._cancel_collection_images(
+                    db, game_id, restore.user_id, "save_branch_superseded",
+                    "已恢复存档，旧分支的收集图片任务已取消。",
+                )
             self._protect_reused_scene_slot(db, game_id, payload)
             state = GameState(
                 game_id=game_id,
@@ -663,8 +667,17 @@ class StateRepository:
             },
             synchronize_session=False,
         )
-        # Collection renders also use the current era. Release the active key
-        # in this transaction so a new draft never joins an old render.
+        StateRepository._cancel_collection_images(
+            db, game_id, user_id, "story_origin_superseded",
+            "故事起点已更新，已取消旧的收集图片任务。",
+        )
+        db.commit()
+
+    @staticmethod
+    def _cancel_collection_images(
+        db: Session, game_id: int, user_id: int, code: str, message: str
+    ) -> None:
+        # Release old work in the same transaction as the new story head.
         db.query(CollectionImageJob).filter(
             CollectionImageJob.game_id == game_id,
             CollectionImageJob.user_id == user_id,
@@ -673,12 +686,11 @@ class StateRepository:
             {
                 "active_key": None,
                 "status": "cancelled",
-                "error_code": "story_origin_superseded",
-                "error_message": "故事起点已更新，已取消旧的收集图片任务。",
+                "error_code": code,
+                "error_message": message,
             },
             synchronize_session=False,
         )
-        db.commit()
 
     def save_story_origin_progress(
         self,

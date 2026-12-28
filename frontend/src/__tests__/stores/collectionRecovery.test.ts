@@ -230,3 +230,24 @@ it("does not hide a portrait failure when deleting a different character", async
     errorTarget: { type: "character", name: "甲" }, error: "图片未通过审核",
   });
 });
+
+it.each(["save_branch_superseded", "story_origin_superseded"])(
+  "drops old progress and cached images after %s, then accepts a fresh render", async code => {
+    request.mockResolvedValueOnce(details([person("甲", "/old.jpg")]))
+      .mockResolvedValueOnce(accepted)
+      .mockResolvedValueOnce(jsonResponse({ ...running, redraw: true, status: "cancelled", error_code: code }))
+      .mockResolvedValueOnce(details([person("甲")]))
+      .mockResolvedValueOnce(jsonResponse({ success: true, data: { job_id: "fresh" } }, 202))
+      .mockResolvedValueOnce(jsonResponse({ ...running, job_id: "fresh", status: "succeeded" }))
+      .mockResolvedValueOnce(details([person("甲", "/fresh.jpg")]));
+    await store.getState().fetchCollection(13);
+    store.getState().selectCharacter(store.getState().characters[0]);
+    expect(await store.getState().regenerateCharacterImage(13, "甲", "戴帽子")).toBe(false);
+    expect(store.getState().characters).toEqual([person("甲")]);
+    expect(store.getState().selectedCharacter).toBeNull();
+    expect(store.getState().imageTasks).toEqual([]);
+    expect(store.getState().error).toBeNull();
+    await store.getState().generateCharacterImage(13, "甲");
+    expect(store.getState().characters[0].image_url).toBe("/fresh.jpg");
+  },
+);

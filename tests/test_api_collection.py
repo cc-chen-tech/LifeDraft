@@ -47,106 +47,34 @@ class TestGetCollection:
         assert response.status_code == 401
         assert "未登录" in response.json()["detail"]
 
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_get_collection_success(
-        self, mock_cs_class, mock_session_local, mock_session_service, app, client
-    ):
-        """Test successful collection retrieval."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
+    def test_get_collection_success(self, panel):
+        client, base, _, game_id = panel
+        response = client.get(base)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["game_id"] == game_id
+        assert result["pending_images"] == []
+        for group, expected in (
+            ("characters", ["主角", "小林", "小王"]),
+            ("items", ["铜镜"]),
+            ("landmarks", ["旧桥"]),
+        ):
+            assert [row["name"] for row in result[group]] == expected
+            assert result[f"total_{group}"] == len(expected)
 
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}
-        mock_player_state.items = {}
-        mock_player_state.landmarks = {}
-        mock_player_state.player_name = "TestPlayer"
-        mock_player_state.character_settings = {
-            "relationships": {"key_people": []},
-            "family": {"family_members": []},
-        }
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        mock_db = MagicMock()
-        mock_session_local.return_value = mock_db
-
-        mock_service = MagicMock()
-        mock_service.get_collection.return_value = {
-            "game_id": 1,
-            "characters": [],
-            "items": [],
-            "landmarks": [],
-            "total_characters": 0,
-            "total_items": 0,
-            "total_landmarks": 0,
-        }
-        mock_cs_class.return_value = mock_service
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.get("/collection/1")
-            assert response.status_code == 200
-            data = response.json()
-            assert "characters" in data
-            assert "items" in data
-            assert "landmarks" in data
-        finally:
-            app.dependency_overrides.clear()
-
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_get_collection_empty(
-        self, mock_cs_class, mock_session_local, mock_session_service, app, client
-    ):
-        """Test getting empty collection."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}
-        mock_player_state.items = {}
-        mock_player_state.landmarks = {}
-        mock_player_state.player_name = "TestPlayer"
-        mock_player_state.character_settings = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        mock_db = MagicMock()
-        mock_session_local.return_value = mock_db
-
-        mock_service = MagicMock()
-        mock_service.get_collection.return_value = {
-            "game_id": 1,
-            "characters": [],
-            "items": [],
-            "landmarks": [],
-            "total_characters": 0,
-            "total_items": 0,
-            "total_landmarks": 0,
-        }
-        mock_cs_class.return_value = mock_service
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.get("/collection/1")
-            assert response.status_code == 200
-            data = response.json()
-            assert data["total_characters"] == 0
-            assert data["total_items"] == 0
-            assert data["total_landmarks"] == 0
-        finally:
-            app.dependency_overrides.clear()
+    def test_get_collection_empty(self, panel):
+        client, base, state, _ = panel
+        state.characters.clear()
+        state.items.clear()
+        state.landmarks.clear()
+        state.player_name = ""
+        response = client.get(base)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        for group in ("characters", "items", "landmarks"):
+            assert result[group] == []
+            assert result[f"total_{group}"] == 0
+        assert result["pending_images"] == []
 
 
 # ==================== GET /{game_id}/details Tests ====================
