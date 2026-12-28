@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
+import { openPlayTools } from './helpers/play-tools';
 
 const GAME_ID = 880101;
 const AUDIO_DURATION_SECONDS = 12;
@@ -29,6 +30,8 @@ type AudioFixture = {
 
 type FixtureOptions = {
   longStory?: boolean;
+  history?: boolean;
+  autoRead?: boolean;
   firstParagraph?: string;
   separateScenes?: 'distinct' | 'repeated';
   failFirstAudioRequest?: boolean;
@@ -149,9 +152,9 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     version: 2,
     start_date: '2026-08-13',
     current_date: '2026-08-13',
-    day_index: 0,
-    day_number: 1,
-    completed_days: 0,
+    day_index: options.history ? 2 : 0,
+    day_number: options.history ? 3 : 1,
+    completed_days: options.history ? 2 : 0,
     week_number: 1,
     weekday: 4,
     total_days: 672,
@@ -160,6 +163,10 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     game_id: GAME_ID,
     player_state: {
       player_name: '林舟',
+      day_history: options.history ? [0, 1].map(day => ({
+        day_index: day, story_date: `2026-08-1${day + 1}`,
+        event_description: `回顾第${day + 1}天。${story}`,
+      })) : undefined,
       age: 22,
       timeline_version: 2,
       timeline,
@@ -204,7 +211,7 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
     status: 200,
     contentType: 'application/json',
     body: JSON.stringify({
-      auto_read_enabled: true,
+      auto_read_enabled: options.autoRead ?? true,
       selected_voice_color: 'warm_female',
       selected_speed: 1,
       tts_provider: 'minimax',
@@ -249,7 +256,15 @@ async function installFixture(page: Page, options: FixtureOptions = {}): Promise
   await page.route('**/api/voice-reading/read', (route) => route.fulfill({
     status: 200,
     contentType: 'application/json',
-    body: JSON.stringify(options.stallFirstJobPoll
+    body: JSON.stringify(options.history && !options.separateScenes
+      ? {
+        ...readyJob,
+        segments: readyJob.segments.map(segment => ({
+          ...segment,
+          audio_url: `/api/voice-reading/audio/day-${route.request().postDataJSON().context.day_index}.wav`,
+        })),
+      }
+      : options.stallFirstJobPoll
       ? { ...readyJob, status: 'processing', segments: [] }
       : readyJob),
   }));
@@ -346,6 +361,29 @@ async function installScene(page: Page, ready?: Promise<void>) {
   });
 }
 
+// Model WebKit's per-element permission while keeping the real decoder, HTTP
+// range requests and playback clock. A previous click on the page is insufficient.
+async function requireMediaGesture(page: Page) {
+  await page.addInitScript(() => {
+    const allowed = new WeakSet<HTMLMediaElement>();
+    const play = HTMLMediaElement.prototype.play;
+    let click: Event | undefined;
+    window.addEventListener('click', event => { if (event.isTrusted) click = event; }, true);
+    HTMLMediaElement.prototype.play = function () {
+      if (click && click.eventPhase !== Event.NONE) allowed.add(this);
+      if (!allowed.has(this)) return Promise.reject(new DOMException('Tap required', 'NotAllowedError'));
+      return play.call(this);
+    };
+  });
+}
+
+async function selectFirstHistoryChapter(page: Page) {
+  const tools = await openPlayTools(page);
+  await tools.getByRole('button', { name: '打开历史回顾', exact: true }).click();
+  await page.getByRole('button', { name: /第 1 天：阅读正文/ }).click();
+  await expect(page.getByText('历史回顾 · 只读')).toBeVisible();
+}
+
 async function openPausedReader(page: Page) {
   await page.goto(`/play?gameId=${GAME_ID}`);
   const blocked = page.getByText('语音已就绪，点播放继续朗读', { exact: true });
@@ -376,6 +414,63 @@ function characterVisible(row: Locator, index: number) {
 }
 
 test.describe('StoryListeningExperience audio transport', () => {
+  test('a history tap starts saved audio and carries permission through chapter changes', async ({ page }) => {
+    await installFixture(page, { history: true, progress: { paragraphIndex: 1, positionMs: 500 } });
+    await requireMediaGesture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    const blocked = page.getByText('语音已就绪，点播放继续朗读');
+    await expect(blocked).toBeVisible();
+    await selectFirstHistoryChapter(page);
+    const audio = page.locator('audio[data-active=true]');
+    await expect(audio).toHaveAttribute('src', /day-0.wav$/);
+    await expectRealPlayback(page);
+    expect(await audio.evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
+    await audio.evaluate(el => { (el as HTMLAudioElement).currentTime = 11; });
+    await expect(page.getByText('第 2 章 / 共 2 章')).toBeVisible();
+    await expect(audio).toHaveAttribute('src', /day-1.wav$/);
+    await expectRealPlayback(page);
+    await page.getByRole('button', { name: '上一章', exact: true }).click();
+    await expect(audio).toHaveAttribute('src', /day-0.wav$/);
+    await expectRealPlayback(page);
+    await page.getByRole('button', { name: '返回当前', exact: true }).click();
+    await expect(audio).toHaveAttribute('src', /day-2.wav$/);
+    await expectRealPlayback(page);
+    await expect(blocked).toHaveCount(0);
+  });
+
+  test('a history gesture also covers a separately buffered next paragraph', async ({ page }) => {
+    await installFixture(page, { history: true, separateScenes: 'distinct' });
+    await requireMediaGesture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeVisible();
+    await selectFirstHistoryChapter(page);
+    await expectRealPlayback(page);
+    const next = page.locator('audio[src$="scene-1.wav"]');
+    await expect(next).toHaveCount(1);
+    await next.evaluate(node => { node.dataset.warmed = 'yes'; });
+    await page.locator('audio[data-active=true]').evaluate(node => {
+      (node as HTMLAudioElement).currentTime = 11;
+    });
+    await expect(next).toHaveAttribute('data-active', 'true');
+    await expect(next).toHaveAttribute('data-warmed', 'yes');
+    await expectRealPlayback(page);
+  });
+
+  test('selecting a history chapter respects disabled autoplay', async ({ page }) => {
+    const fixture = await installFixture(page, { history: true, autoRead: false });
+    await requireMediaGesture(page);
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expect(page.locator('audio[data-active=true]')).toHaveAttribute('src', /day-2.wav$/);
+    await selectFirstHistoryChapter(page);
+    const audio = page.locator('audio[data-active=true]');
+    await expect(audio).toHaveAttribute('src', /day-0.wav$/);
+    await expect.poll(() => audio.evaluate(el => (el as HTMLAudioElement).readyState)).toBeGreaterThan(1);
+    expect(await audio.evaluate(el => (el as HTMLAudioElement).paused)).toBe(true);
+    expect(fixture.diagnostics.some(entry => entry.mediaState === 'playing')).toBe(false);
+    await page.getByRole('button', { name: '播放朗读', exact: true }).click();
+    await expectRealPlayback(page);
+  });
+
   test('follows word timestamps through a long pause, a fast passage and a backward seek', async ({ page }) => {
     const last = LONG_PARAGRAPH.length - 2;
     await installFixture(page, {

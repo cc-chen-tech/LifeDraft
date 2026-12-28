@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import {
   StoryListeningExperience,
 } from "@/components/game/StoryListeningExperience";
+import { createStoryAudioSession } from "@/components/game/StoryAudioBuffer";
 import { api } from "@/lib/api";
 import { reportDiagnostic } from "@/lib/remote-log";
 jest.mock("@/lib/remote-log", () => ({ reportDiagnostic: jest.fn() }));
@@ -253,7 +254,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "恢复自动匹配" }));
     await waitFor(() => expect(voiceApi.updateCast).toHaveBeenLastCalledWith(42, { revision: 2, actor_id: "father", voice_id: null }));
     await waitFor(() => expect(voiceApi.getProgress).toHaveBeenLastCalledWith(
-      expect.objectContaining({ text_hash: "chapter-text-hash-cast-3" })));
+      expect.objectContaining({ text_hash: "chapter-text-hash-cast-3" }), expect.any(AbortSignal)));
   });
 
   it("keeps the current mode and explains a failed settings update", async () => {
@@ -297,6 +298,32 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(within(choices).getByRole("button", { name: /留在原地/ }));
     expect(onSelectChoice).toHaveBeenCalledWith(1);
     expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ completed: true }));
+  });
+
+  it.each(["resolve", "reject"])("ignores a previous chapter's late play %s on the reused player", async outcome => {
+    const audioSession = createStoryAudioSession();
+    audioSession.prepare();
+    play.mockClear();
+    const previous = deferred<void>();
+    play.mockReturnValueOnce(previous.promise);
+    const props = { audioSession, context: { ...context, source_type: "history_round" as const, stage: "history" } };
+    const view = renderExperience(jest.fn(), props);
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const audio = document.querySelector("audio")!;
+    view.rerender(<StoryListeningExperience {...props}
+      context={{ ...props.context, day_index: 9 }} storyText="另一章故事。" options={[]} onSelectChoice={jest.fn()} />);
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
+    expect(document.querySelector("audio")).toBe(audio);
+    fireEvent.playing(audio);
+    pause.mockClear();
+    await act(async () => {
+      if (outcome === "reject") previous.reject(new DOMException("Old request", "NotAllowedError"));
+      else previous.resolve();
+    });
+    expect(pause).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "暂停朗读" })).toBeVisible();
+    view.unmount();
+    expect(audio.hasAttribute("src")).toBe(false);
   });
 
   it("notifies the history reader once when an automatically-read chapter finishes", async () => {
