@@ -251,8 +251,11 @@ class TestGetEnding:
         mock_db,
     ):
         """Test getting game ending."""
+        from src.game.state import PlayerState
+
         mock_session.game_loop.is_game_over.return_value = True
-        mock_session.game_loop.get_state.return_value = MagicMock()
+        mock_session.game_loop.get_state.return_value = PlayerState(week=96)
+        mock_db.return_value.ending_for.side_effect = lambda *args: args[4] if len(args) == 5 else None
         mock_session_service.return_value = mock_session
 
         with patch("src.api.routers.gameplay.summary.EndingEvaluator") as MockEval:

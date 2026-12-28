@@ -6,6 +6,7 @@ Backend-generated comprehensive life review data.
 from typing import Any, Dict, List
 
 from src.game.achievements import Achievement
+from src.game.ending_history import resource_history
 from src.game.state import PlayerState
 
 
@@ -82,9 +83,10 @@ class LifeReviewGenerator:
                 turning_points.append(
                     {
                         "week": r.get("week", i),
-                        "description": r.get("summary", r.get("event_description", "重要时刻"))[
-                            :50
-                        ],
+                        "description": (
+                            r.get("summary") or r.get("event_description")
+                            or ("重要时刻" if self.language == "zh" else "Turning point")
+                        )[:50],
                         "impact_score": min(impact / 50, 1.0),
                     }
                 )
@@ -95,32 +97,7 @@ class LifeReviewGenerator:
 
     def _build_resource_curves(self, player: PlayerState) -> Dict[str, List[int]]:
         """Build resource curves over time."""
-        from config.settings import settings
-
-        weeks = player.week + 1
-        energy_curve = [settings.INITIAL_ENERGY]
-        mood_curve = [settings.INITIAL_MOOD]
-        knowledge_curve = [settings.INITIAL_KNOWLEDGE]
-
-        for r in player.round_history:
-            effects = r.get("effects", {})
-            energy_curve.append(max(0, min(100, energy_curve[-1] + int(effects.get("energy", 0)))))
-            mood_curve.append(max(0, min(100, mood_curve[-1] + int(effects.get("mood", 0)))))
-            knowledge_curve.append(
-                max(0, min(100, knowledge_curve[-1] + int(effects.get("knowledge", 0))))
-            )
-
-        # Pad to match week count
-        while len(energy_curve) < weeks:
-            energy_curve.append(energy_curve[-1])
-            mood_curve.append(mood_curve[-1])
-            knowledge_curve.append(knowledge_curve[-1])
-
-        return {
-            "energy": energy_curve,
-            "mood": mood_curve,
-            "knowledge": knowledge_curve,
-        }
+        return resource_history(player).curves
 
     def _build_badge_wall(self, achievements: List[Achievement]) -> List[Dict[str, Any]]:
         """Build achievement badge wall data."""

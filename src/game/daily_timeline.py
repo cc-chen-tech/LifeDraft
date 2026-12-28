@@ -170,6 +170,7 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
                 "legacy_story_continuation": story_continuation,
                 "options": deepcopy(entry.get("options") or []),
                 "choice": entry.get("choice", ""),
+                "choice_option_index": entry.get("choice_option_index"),
                 "effects_requested": deepcopy(
                     entry.get("effects_requested") or entry.get("effects") or {}
                 ),

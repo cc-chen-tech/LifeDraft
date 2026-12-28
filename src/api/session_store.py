@@ -10,6 +10,7 @@ from src.api.services.event_generation_operation import EventGenerationCoordinat
 from src.game.game_loop import GameLoop
 
 if TYPE_CHECKING:
+    from src.api.services.ending_review import EndingReview
     from src.api.services.save_point_preview import SavePointPreview
     from src.services.life_summary import LifeSummaryJob
 
@@ -31,6 +32,7 @@ class GameLoopSession:
         "language",
         "event_generation",
         "life_summary",
+        "ending_review",
         "retired",
         "preview",
         "sse_cache",
@@ -58,6 +60,7 @@ class GameLoopSession:
         self.language = language
         self.event_generation = EventGenerationCoordinator()
         self.life_summary: Optional["LifeSummaryJob"] = None
+        self.ending_review: Optional["EndingReview"] = None
         self.retired = False
         self.preview: Optional["SavePointPreview"] = None
         # SSE reconnection support: cache story chunks with event IDs
@@ -257,7 +260,9 @@ class SessionStore:
                         existing_session.game_loop.cancel_period_summaries()
                     existing_session.event_generation = EventGenerationCoordinator()
                     existing_session.life_summary = None
+                    existing_session.ending_review = None
                 existing_session.game_loop = game_loop
+                existing_session.language = language
                 existing_session.touch()
                 logger.info(
                     f"Session updated: {key}, "

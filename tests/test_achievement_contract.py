@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 
 from src.api.main import app
+from src.game.state import PlayerState
 import pytest
 
 pytestmark = [pytest.mark.unit]
@@ -20,13 +21,21 @@ client = TestClient(app)
 class TestAchievementAPIContract:
     """测试成就相关 API 契约"""
 
+    @pytest.fixture(autouse=True)
+    def ending_repository(self):
+        # DTO tests use real player data but no database. SQLite round trips
+        # and guarded rewrites are exercised in test_ending_full_history.py.
+        with patch("src.api.routers.gameplay.summary.get_db") as database:
+            database.return_value.ending_for.side_effect = lambda *args: args[4] if len(args) == 5 else None
+            yield
+
     def test_ending_api_returns_life_review_field(self):
         """结局 API 响应应包含 life_review 字段"""
         with patch("src.api.deps.session_service") as mock_service:
             mock_session = MagicMock()
             mock_game_loop = MagicMock()
             mock_game_loop.is_game_over.return_value = True
-            mock_game_loop.get_state.return_value = MagicMock(
+            mock_game_loop.get_state.return_value = PlayerState(
                 energy=50,
                 mood=50,
                 knowledge=50,
@@ -62,7 +71,7 @@ class TestAchievementAPIContract:
             mock_session = MagicMock()
             mock_game_loop = MagicMock()
             mock_game_loop.is_game_over.return_value = True
-            mock_game_loop.get_state.return_value = MagicMock(
+            mock_game_loop.get_state.return_value = PlayerState(
                 energy=50,
                 mood=50,
                 knowledge=50,
@@ -116,7 +125,7 @@ class TestAchievementAPIContract:
             mock_session = MagicMock()
             mock_game_loop = MagicMock()
             mock_game_loop.is_game_over.return_value = True
-            mock_game_loop.get_state.return_value = MagicMock(
+            mock_game_loop.get_state.return_value = PlayerState(
                 energy=50,
                 mood=50,
                 knowledge=50,
@@ -150,7 +159,7 @@ class TestAchievementAPIContract:
             mock_session = MagicMock()
             mock_game_loop = MagicMock()
             mock_game_loop.is_game_over.return_value = True
-            mock_game_loop.get_state.return_value = MagicMock(
+            mock_game_loop.get_state.return_value = PlayerState(
                 energy=50,
                 mood=50,
                 knowledge=50,
