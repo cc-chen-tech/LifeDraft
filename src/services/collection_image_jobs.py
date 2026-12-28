@@ -214,6 +214,16 @@ def _expire(db: Session, game_id: int) -> None:
         db.commit()
 
 
+def _belongs_to_scope(job: Job, scope: str) -> bool:
+    if job.source_scope is not None and job.source_scope != scope:
+        return False
+    if job.active_key is not None:
+        # Pre-upgrade jobs still in flight have the full source in the
+        # active key. Require the complete key, including the entity.
+        return job.active_key == f"{scope}{job.game_id}:{job.entity_type}:{job.name}"
+    return (job.source_scope or _story_scope(None, None)) == scope
+
+
 def pending_images(
     db: Session, game_id: int, user_id: int, state: PlayerState
 ) -> list[CollectionImageStatus]:
@@ -225,7 +235,7 @@ def pending_images(
     return [
         CollectionImageStatus.model_validate(row, from_attributes=True)
         for row in rows
-        if row.active_key and row.active_key.startswith(prefix)
+        if _belongs_to_scope(row, prefix)
     ]
 
 
@@ -288,7 +298,7 @@ def image_status(
             )
     # Terminal rows have released their active key. Older receipts without a
     # recorded scope are valid only on the original, unrevised story.
-    if (job.source_scope or _story_scope(None, None)) != _saved_scope(db, game_id, source_branch):
+    if not _belongs_to_scope(job, _saved_scope(db, game_id, source_branch)):
         raise ImageWriteConflict()
     return result
 
@@ -306,14 +316,14 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         raise ImageWriteConflict()
     existing = db.get(Job, job_id)
     if existing:
-        if existing.request_digest != command.digest(state):
+        if existing.request_digest != command.digest(state) or not _belongs_to_scope(existing, _scope(state)):
             raise ImageWriteConflict()
         return Submission(existing.job_id)
 
     key = command.active_key(state)
     active = db.query(Job).filter_by(active_key=key).first()
     if active:
-        if active.request_digest != command.digest(state):
+        if active.request_digest != command.digest(state) or not _belongs_to_scope(active, _scope(state)):
             raise ImageWriteConflict()
         return Submission(active.job_id)
 
@@ -497,6 +507,7 @@ def _publish(
         and source.persisted(db, command)
         and job is not None
         and job.request_digest == command.digest(source.state)
+        and _belongs_to_scope(job, _scope(source.state))
         and candidate is not None
         and not candidate.is_active
         and asset.game_id == command.game_id
@@ -521,6 +532,7 @@ def _publish(
             ).update({"image_id": asset.image_id}, synchronize_session=False)
             candidate.is_primary = previous.is_primary
     candidate.is_active = True
+    job.source_scope = _scope(source.state)
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None
     job.result_fingerprint = asset.fingerprint()
     db.flush()

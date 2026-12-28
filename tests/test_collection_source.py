@@ -1,5 +1,6 @@
 """Collection requests must address the story the reader actually saw."""
 
+import asyncio
 from uuid import uuid4
 
 import pytest
@@ -85,6 +86,52 @@ def test_original_remains_compatible_but_not_if_a_different_worker_restored_the_
     save(game, newer)
     assert client.delete(base + "/items/铜镜").status_code == 409
     assert "铜镜" in state.items
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["rewind", "revision"])
+async def test_a_running_legacy_receipt_keeps_its_original_scope_across_completion(
+    slow_models, change,
+):
+    started, release, expired = slow_models
+    with receipts.reader() as (game, user, auth):
+        state = session_store.get(game, user).game_loop.get_state()
+        if change == "rewind":
+            state.save_branch = uuid4().hex
+        else:
+            state.character_settings["story_origin"] = {"revision": 2}
+        save(game, state)
+        base = f"/api/collection/{game}"
+        path = base + "/items/木盒/generate-image"
+        op = receipts.headers()
+        async with receipts.asgi({**auth, BRANCH: state.save_branch or "original"}) as client:
+            first = await client.post(path, headers=op)
+            job = first.json()["data"]["job_id"]
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                with SessionLocal.begin() as db:
+                    row = db.get(CollectionImageJob, job)
+                    scope = row.source_scope
+                    assert row.active_key.startswith(scope)
+                    # An old worker records the scope only inside its active key.
+                    row.source_scope = None
+                detail = await client.get(base + "/details")
+                assert job in detail.text
+                replay = await client.post(path, headers=op)
+                assert replay.status_code == 202 and replay.json()["data"]["job_id"] == job
+                current = await client.get(base + "/image-jobs/" + job)
+                assert current.status_code == 200 and current.json()["status"] == "running"
+            finally:
+                release.set()
+            assert (await receipts.result(client, base, job))["status"] == "succeeded"
+            with SessionLocal() as db:
+                row = db.get(CollectionImageJob, job)
+                assert row.source_scope == scope and row.active_key is None
+            assert not expired.is_set()
+            state.save_branch = uuid4().hex
+            save(game, state)
+            moved = await client.get(base + "/image-jobs/" + job, headers={BRANCH: state.save_branch})
+            assert moved.status_code == 409 and "image_id" not in moved.text
 
 
 @pytest.mark.asyncio

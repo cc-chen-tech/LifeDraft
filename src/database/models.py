@@ -1095,6 +1095,42 @@ def init_db() -> None:
         )
 
 
+def _restore_live_image_scopes(connection: Connection) -> None:
+    # Only the active key on an in-flight job records the original branch
+    # and revision. An old worker can still finish and clear it after upgrade.
+    rows = connection.execute(
+        text(
+            "SELECT job_id, game_id, entity_type, name, active_key FROM collection_image_jobs "
+            "WHERE source_scope IS NULL AND active_key IS NOT NULL AND status IN ('queued', 'running')"
+        )
+    ).all()
+    for job_id, game_id, kind, name, key in rows:
+        suffix = f":{game_id}:{kind}:{name}"
+        if not isinstance(key, str) or not key.endswith(suffix):
+            continue
+        prefix = key[:-len(suffix)]
+        try:
+            source = json.loads(prefix)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(source, list) or len(source) != 2:
+            continue
+        branch, revision = source
+        if branch is not None and not isinstance(branch, str):
+            continue
+        if type(revision) is not int or revision < 1 or json.dumps(source) != prefix:
+            continue
+        # Leave updated_at unchanged so stale tasks still expire on time.
+        connection.execute(
+            text(
+                "UPDATE collection_image_jobs SET source_scope = :scope "
+                "WHERE job_id = :job AND active_key = :key AND source_scope IS NULL "
+                "AND status IN ('queued', 'running')"
+            ),
+            {"job": job_id, "key": key, "scope": prefix + ":"},
+        )
+
+
 def _ensure_legacy_columns() -> None:
     """Add compatible columns to existing SQLite and PostgreSQL databases."""
     legacy_columns = {
@@ -1155,6 +1191,12 @@ def _ensure_legacy_columns() -> None:
                         + column_type
                     )
                     connection.execute(text(alter_query))
+            if (
+                table_name == "collection_image_jobs"
+                and "source_scope" not in existing
+                and {"job_id", "game_id", "entity_type", "name", "active_key", "status"} <= existing
+            ):
+                _restore_live_image_scopes(connection)
         connection.execute(
             text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS "
