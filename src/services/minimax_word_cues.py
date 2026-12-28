@@ -121,9 +121,13 @@ def join_cast_words(
         except KeyError:
             return ()
         rate = sample_rates[i]
-        if not rate or not 0 < kept <= head <= original:
+        # A silenceremove pass can add one boundary sample when there
+        # is no silence to cut. Only allow it at an edge we processed.
+        if not rate or min(original, head, kept) <= 0:
             return ()
-        cut_ms = (original - head) * 1000 / rate
+        if head > original + int(i > 0) or kept > head + int(i < len(clips) - 1):
+            return ()
+        cut_ms = max(0, original - head) * 1000 / rate
         for ms, index in words:
             joined.append((round(elapsed + max(0, ms - cut_ms)), offsets[i] + index))
         elapsed += kept * 1000 / rate
