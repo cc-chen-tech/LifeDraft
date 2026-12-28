@@ -28,6 +28,94 @@ def test_tts_smoke_reports_only_word_count_and_allows_estimation(words):
     assert "word_cues" not in report
 
 
+@pytest.mark.parametrize("voice_code", [2056, 2061])
+def test_minimax_capacity_is_terminal_and_scoped_to_one_smoke_job(
+    voice_code, tmp_path, story_edit_db, monkeypatch
+):
+    from src.ai.image_generator import ImageGenerator
+    from src.services.minimax_config import MiniMaxConfig
+    from src.services.minimax_story_tts_provider import MiniMaxBusinessError, MiniMaxTTSProvider
+    from src.services.story_tts_provider import TTSProviderUnavailableError
+    from tests.test_minimax_image_generation_contract import MiniMaxCaptureServer
+    from tests.test_minimax_tts_receive_deadlines import provider_server
+
+    for name in ("MINIMAX_E2E_LOCAL_AUDIO", "MINIMAX_E2E_LOCAL_IMAGE"):
+        monkeypatch.setenv(name, "0")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1")
+    secret = "private-2056 sk-fake-marker https://private.invalid/secret"
+    starts = []
+
+    def reject(socket):
+        socket.send(json.dumps({"event": "connected_success"}))
+        starts.append(json.loads(socket.recv(timeout=3))["event"])
+        socket.send(json.dumps({"base_resp": {"status_code": voice_code, "status_msg": secret}}))
+
+    checks = []
+    with MiniMaxCaptureServer({"error": {"message": secret + " (2056)"}}) as http, provider_server(reject) as ws:
+        image = ImageGenerator(api_key="local-image", model="MiniMax-H3-Image", base_url=http.base_url)
+        voice = MiniMaxTTSProvider(config=MiniMaxConfig.from_env(
+            env={"MINIMAX_API_KEY": "local-voice", "MINIMAX_TTS_WEBSOCKET_URL": ws,
+                 "MINIMAX_TIMEOUT_SECONDS": "3"}, voice_asset_dir=tmp_path,
+        ))
+        # Check the actual wrapper chain before the durable job hides it.
+        with pytest.raises(TTSProviderUnavailableError) as caught:
+            voice.synthesize_scene({"text": "合成场景", "text_hash": "synthetic"}, "warm_female", 1.0)
+        assert isinstance(caught.value.__cause__, MiniMaxBusinessError)
+        logger = logging.getLogger("model")
+        previous = logger.level
+        collector = model_smoke.ModelEventCollector()
+        logger.addHandler(collector)
+        logger.setLevel(logging.INFO)
+        try:
+            model_smoke._check(
+                checks, "image_generation_persistence_and_resource", "minimax", image.model,
+                lambda: model_smoke._run_image_check(image, tmp_path, None),
+            )
+            model_smoke._check(
+                checks, "tts_generation_persistence_and_playability", "minimax", voice.model,
+                lambda: model_smoke._run_tts_check(voice, None, collector),
+            )
+        finally:
+            image.session.close()
+            logger.removeHandler(collector)
+            logger.setLevel(previous)
+            collector.close()
+        assert [r["path"] for r in http.requests_seen] == ["/v1/images/generations"]
+        assert starts == ["task_start", "task_start"]
+
+    report = model_smoke._build_report(checks, collector.events, "2026-12-01T00:00:00Z")
+    expected = ["provider_capacity", "provider_capacity" if voice_code == 2056 else "unknown"]
+    assert [e["provider_code"] for e in collector.events] == ["minimax_2056", str(voice_code)]
+    assert [e["error_kind"] for e in collector.events] == expected
+    assert [c["error_kind"] for c in report["checks"]] == expected
+    assert model_smoke._safe_error(caught.value)["error_kind"] == expected[1]
+    assert model_smoke._safe_error(RuntimeError(secret))["error_kind"] == "unknown"
+    assert model_smoke._safe_error(MiniMaxBusinessError(1002))["error_kind"] == "rate_limit"
+    assert report["status"] == "failed" and not report["warnings"]
+    assert "provider_capacity_exhausted" in report["errors"]
+    assert "one_or_more_smoke_checks_failed" in report["errors"]
+    assert report["model_events"]["unknown_error_count"] == int(voice_code != 2056)
+    for check in report["checks"]:
+        assert check["outcome"] == "failed"
+        if check["error_kind"] == "provider_capacity":
+            assert check["provider_code"] == "2056" and check["retryable"] is False
+    for marker in secret.split() + ["local-image", "local-voice", "127.0.0.1", "观星台"]:
+        assert marker not in json.dumps([report, collector.events], ensure_ascii=False)
+    assert all(key not in json.dumps(report) for key in ("user_id", "game_id", "job_id"))
+
+
+def test_smoke_capacity_cannot_be_cleared_by_an_unrelated_success():
+    report = model_smoke._build_report(
+        [{"name": "other", "outcome": "passed"}],
+        [{"outcome": "failure", "phase": "provider", "error_kind": "provider_capacity"}],
+        "2026-12-01T00:00:00Z",
+    )
+    assert report["status"] == "failed"
+    assert report["errors"] == ["provider_capacity_exhausted"]
+    assert not report["warnings"]
+
+
 def test_model_smoke_requires_explicit_real_provider_mode(monkeypatch):
     monkeypatch.delenv("MODEL_SMOKE_ENABLED", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-live-openai")

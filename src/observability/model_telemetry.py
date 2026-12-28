@@ -106,6 +106,13 @@ def _classify_single_model_error(error: BaseException) -> str:
     if budget_error_type and isinstance(error, budget_error_type):
         return "budget_exceeded"
 
+    # A confirmed MiniMax business rejection can be wrapped as HTTP 503.
+    if getattr(error, "category", None) == "capacity" and (
+        getattr(error, "code", None) == "minimax_2056"
+        or getattr(error, "provider_code", None) == "2056"
+    ):
+        return "provider_capacity"
+
     status_code = _status_code(error)
     if status_code == 429:
         return "rate_limit"

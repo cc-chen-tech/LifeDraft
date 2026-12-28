@@ -1260,6 +1260,8 @@ class MiniMaxBusinessError(RuntimeError):
         self.retryable = code in (1002, 1039)
         if self.retryable:
             self.category = "rate_limit"
+        elif code == 2056:
+            self.category = "capacity"
         super().__init__(f"MiniMax TTS provider rejected request (code={code})")
 
 
