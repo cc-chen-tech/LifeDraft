@@ -25,8 +25,9 @@ export function DeleteConfirmDialog({
   error,
 }: DeleteConfirmDialogProps) {
   return (
-    <Dialog open={open} onOpenChange={onClose}>
+    <Dialog open={open} onOpenChange={isDeleting ? undefined : onClose}>
       <DialogContent
+        showCloseButton={!isDeleting}
         className="z-[91] max-w-sm"
         overlayClassName="z-[90]"
         onCloseAutoFocus={onCloseAutoFocus}
@@ -50,7 +51,7 @@ export function DeleteConfirmDialog({
         {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
 
         <div className="flex gap-2 pt-4">
-          <Button variant="outline" onClick={onClose} className="flex-1">
+          <Button variant="outline" onClick={onClose} disabled={isDeleting} className="flex-1">
             取消
           </Button>
           <Button

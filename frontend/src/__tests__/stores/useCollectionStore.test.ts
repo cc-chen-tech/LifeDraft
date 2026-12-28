@@ -10,6 +10,7 @@ describe('useCollectionStore', () => {
   beforeEach(() => {
     // Reset store to initial state
     useCollectionStore.setState({
+      gameId: null,
       characters: [],
       items: [],
       landmarks: [],

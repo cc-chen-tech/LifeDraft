@@ -19,7 +19,7 @@ class BaseExtractionService:
     提供通用的 AI 调用和响应解析功能。
     """
 
-    def __init__(self, ai_client):
+    def __init__(self, ai_client: Any) -> None:
         """
         Args:
             ai_client: AIClient 实例

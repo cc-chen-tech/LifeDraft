@@ -1,9 +1,13 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { CollectionImage } from "./CollectionImage";
+import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Textarea } from "@/components/ui/textarea";
+import { LengthIndicator } from "@/components/ui/length-indicator";
+import { isWithinInputLimit } from "@/lib/inputLimits";
+import { INPUT_LIMITS } from "@/types/input-limits.generated";
 import {
   Dialog,
   DialogContent,
@@ -40,11 +44,10 @@ export function CharacterDetail({
   regenerateFeedback,
   onRegenerateFeedbackChange,
   isDeleting,
+  error,
 }: CharacterDetailProps) {
-  const [imageError, setImageError] = useState(false);
-  const handleImageError = useCallback(() => setImageError(true), []);
-
   if (!character) return null;
+  const insufficientAffinity = character.can_delete === true && character.affinity < 50;
 
   return (
     <Dialog open={!!character} onOpenChange={onClose}>
@@ -54,9 +57,9 @@ export function CharacterDetail({
         closeButtonLabel={`关闭${character.name}人物详情`}
         onCloseAutoFocus={onCloseAutoFocus}
       >
-        <DialogHeader className="px-6 pt-6 pb-2 flex-shrink-0">
-          <div className="flex items-start justify-between">
-            <div>
+        <DialogHeader className="pl-6 pr-14 pt-5 pb-2 flex-shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 [overflow-wrap:anywhere]">
               <DialogTitle className="flex items-center gap-2">
                 <User className="w-5 h-5" />
                 {character.name}
@@ -70,7 +73,7 @@ export function CharacterDetail({
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
+                className="h-9 w-9 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
                 onClick={() => onOpenDeleteConfirm(character.name)}
                 disabled={isDeleting}
                 aria-label={`删除人物${character.name}`}
@@ -85,13 +88,12 @@ export function CharacterDetail({
           <div className="space-y-4">
             {/* 图片 - 使用 object-top 确保显示头部 */}
             <div className="aspect-[3/4] rounded-lg bg-muted overflow-hidden">
-              {character.image_url && !imageError ? (
-                <img
+              {character.image_url ? (
+                <CollectionImage
+                  key={character.image_url}
                   src={character.image_url}
-                  alt={character.name}
+                  name={character.name}
                   className="w-full h-full object-cover object-top"
-                  loading="lazy"
-                  onError={handleImageError}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
@@ -102,6 +104,8 @@ export function CharacterDetail({
                 </div>
               )}
             </div>
+
+            {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
 
             {/* 生成按钮 */}
             {!character.image_generated ? (
@@ -130,7 +134,7 @@ export function CharacterDetail({
                     variant="outline"
                     className="w-full"
                     onClick={onStartRegenerate}
-                    disabled={regeneratingImageFor === character.name}
+                    disabled={insufficientAffinity || regeneratingImageFor === character.name}
                   >
                     {regeneratingImageFor === character.name ? (
                       <>
@@ -154,6 +158,7 @@ export function CharacterDetail({
                       className="min-h-[80px] resize-none"
                       disabled={regeneratingImageFor === character.name}
                     />
+                    <LengthIndicator value={regenerateFeedback} limit={INPUT_LIMITS.feedback} />
                     <div className="flex gap-2">
                       <Button
                         variant="outline"
@@ -167,7 +172,7 @@ export function CharacterDetail({
                       <Button
                         className="flex-1"
                         onClick={onSubmitRegenerate}
-                        disabled={!regenerateFeedback.trim() || regeneratingImageFor === character.name}
+                        disabled={!regenerateFeedback.trim() || !isWithinInputLimit(regenerateFeedback, INPUT_LIMITS.feedback) || regeneratingImageFor === character.name}
                       >
                         {regeneratingImageFor === character.name ? (
                           <>
@@ -188,9 +193,9 @@ export function CharacterDetail({
             )}
 
             {/* 亲密度提示 */}
-            {character.image_generated && character.affinity <= 50 && character.role !== "主角" && (
+            {character.image_generated && insufficientAffinity && (
               <p className="text-xs text-muted-foreground text-center">
-                亲密度需大于50才能修改画像
+                亲密度达到 50 后可以修改画像
               </p>
             )}
 

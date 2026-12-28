@@ -4212,13 +4212,70 @@
         }
       }
     },
+    "/api/collection/{game_id}/image-jobs/{job_id}": {
+      "get": {
+        "tags": [
+          "Collection"
+        ],
+        "summary": "Get Image Job",
+        "description": "查询本人存档下的收集图片任务。",
+        "operationId": "get_image_job_api_collection__game_id__image_jobs__job_id__get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          },
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Job Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionImageStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/collection/{game_id}/characters/{name}/generate-image": {
       "post": {
         "tags": [
           "Collection"
         ],
         "summary": "Generate Character Image",
-        "description": "生成人物图片",
+        "description": "生成人物画像。",
         "operationId": "generate_character_image_api_collection__game_id__characters__name__generate_image_post",
         "security": [
           {
@@ -4243,11 +4300,51 @@
               "type": "string",
               "title": "Name"
             }
+          },
+          {
+            "name": "prefer",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "发送 respond-async 立即获取任务编号",
+              "default": "",
+              "title": "Prefer"
+            },
+            "description": "发送 respond-async 立即获取任务编号"
+          },
+          {
+            "name": "x-operation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "同一操作的唯一编号，可在断线后查询",
+              "title": "X-Operation-Id"
+            },
+            "description": "同一操作的唯一编号，可在断线后查询"
           }
         ],
         "responses": {
           "200": {
             "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已受理，使用 data.job_id 查询生成进度",
             "content": {
               "application/json": {
                 "schema": {
@@ -4332,7 +4429,7 @@
           "Collection"
         ],
         "summary": "Generate Item Image",
-        "description": "生成物品图片",
+        "description": "生成物品图片。",
         "operationId": "generate_item_image_api_collection__game_id__items__item_name__generate_image_post",
         "security": [
           {
@@ -4357,11 +4454,51 @@
               "type": "string",
               "title": "Item Name"
             }
+          },
+          {
+            "name": "prefer",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "发送 respond-async 立即获取任务编号",
+              "default": "",
+              "title": "Prefer"
+            },
+            "description": "发送 respond-async 立即获取任务编号"
+          },
+          {
+            "name": "x-operation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "同一操作的唯一编号，可在断线后查询",
+              "title": "X-Operation-Id"
+            },
+            "description": "同一操作的唯一编号，可在断线后查询"
           }
         ],
         "responses": {
           "200": {
             "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已受理，使用 data.job_id 查询生成进度",
             "content": {
               "application/json": {
                 "schema": {
@@ -4446,7 +4583,7 @@
           "Collection"
         ],
         "summary": "Generate Landmark Image",
-        "description": "生成标志物图片",
+        "description": "生成标志物图片。",
         "operationId": "generate_landmark_image_api_collection__game_id__landmarks__landmark_name__generate_image_post",
         "security": [
           {
@@ -4471,11 +4608,51 @@
               "type": "string",
               "title": "Landmark Name"
             }
+          },
+          {
+            "name": "prefer",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "发送 respond-async 立即获取任务编号",
+              "default": "",
+              "title": "Prefer"
+            },
+            "description": "发送 respond-async 立即获取任务编号"
+          },
+          {
+            "name": "x-operation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "同一操作的唯一编号，可在断线后查询",
+              "title": "X-Operation-Id"
+            },
+            "description": "同一操作的唯一编号，可在断线后查询"
           }
         ],
         "responses": {
           "200": {
             "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已受理，使用 data.job_id 查询生成进度",
             "content": {
               "application/json": {
                 "schema": {
@@ -4560,7 +4737,7 @@
           "Collection"
         ],
         "summary": "Regenerate Character Image",
-        "description": "基于用户文字描述重新生成人物画像",
+        "description": "根据修改意见重绘人物画像。",
         "operationId": "regenerate_character_image_api_collection__game_id__characters__name__regenerate_image_post",
         "security": [
           {
@@ -4585,6 +4762,36 @@
               "type": "string",
               "title": "Name"
             }
+          },
+          {
+            "name": "prefer",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "发送 respond-async 立即获取任务编号",
+              "default": "",
+              "title": "Prefer"
+            },
+            "description": "发送 respond-async 立即获取任务编号"
+          },
+          {
+            "name": "x-operation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "同一操作的唯一编号，可在断线后查询",
+              "title": "X-Operation-Id"
+            },
+            "description": "同一操作的唯一编号，可在断线后查询"
           }
         ],
         "requestBody": {
@@ -4600,6 +4807,16 @@
         "responses": {
           "200": {
             "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已受理，使用 data.job_id 查询生成进度",
             "content": {
               "application/json": {
                 "schema": {
@@ -4627,7 +4844,7 @@
           "Collection"
         ],
         "summary": "Regenerate Item Image",
-        "description": "基于用户文字描述重新生成物品图片",
+        "description": "根据修改意见重绘物品图片。",
         "operationId": "regenerate_item_image_api_collection__game_id__items__item_name__regenerate_image_post",
         "security": [
           {
@@ -4652,6 +4869,36 @@
               "type": "string",
               "title": "Item Name"
             }
+          },
+          {
+            "name": "prefer",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "发送 respond-async 立即获取任务编号",
+              "default": "",
+              "title": "Prefer"
+            },
+            "description": "发送 respond-async 立即获取任务编号"
+          },
+          {
+            "name": "x-operation-id",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "同一操作的唯一编号，可在断线后查询",
+              "title": "X-Operation-Id"
+            },
+            "description": "同一操作的唯一编号，可在断线后查询"
           }
         ],
         "requestBody": {
@@ -4667,6 +4914,16 @@
         "responses": {
           "200": {
             "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "已受理，使用 data.job_id 查询生成进度",
             "content": {
               "application/json": {
                 "schema": {
@@ -5008,7 +5265,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
               }
             }
           },
@@ -5063,7 +5322,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
               }
             }
           },
@@ -5118,7 +5379,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/MessageResponse"
+                }
               }
             }
           },
@@ -5740,6 +6003,12 @@
     "schemas": {
       "AddEntitiesRequest": {
         "properties": {
+          "automatic": {
+            "type": "boolean",
+            "title": "Automatic",
+            "description": "自动收集时跳过用户已删除的条目",
+            "default": false
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/RecognizedEntityWrite"
@@ -6069,6 +6338,84 @@
         "type": "object",
         "title": "ClientLogEntry"
       },
+      "CollectionImageStatus": {
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "title": "Job Id"
+          },
+          "entity_type": {
+            "type": "string",
+            "enum": [
+              "character",
+              "item",
+              "landmark"
+            ],
+            "title": "Entity Type"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "redraw": {
+            "type": "boolean",
+            "title": "Redraw"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "title": "Status"
+          },
+          "image_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Id"
+          },
+          "error_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Code"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "job_id",
+          "entity_type",
+          "name",
+          "redraw",
+          "status"
+        ],
+        "title": "CollectionImageStatus"
+      },
       "CollectionResponse": {
         "properties": {
           "game_id": {
@@ -6108,6 +6455,13 @@
             "type": "integer",
             "title": "Total Landmarks",
             "default": 0
+          },
+          "pending_images": {
+            "items": {
+              "$ref": "#/components/schemas/CollectionImageStatus"
+            },
+            "type": "array",
+            "title": "Pending Images"
           }
         },
         "type": "object",

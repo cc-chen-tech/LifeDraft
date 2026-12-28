@@ -6,6 +6,7 @@
 import { create } from "zustand";
 import type { CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem, CollectionResponse, RecognizedEntity, EntityRecognitionResponse } from "@/lib/types";
 import api from "@/lib/api";
+import { createSSEOperationId } from "@/lib/sse";
 
 type DeletingEntity = { type: "character" | "item" | "landmark"; name: string };
 
@@ -30,7 +31,11 @@ function mergeVisibleEntityData<T extends CollectionEntity>(nextItems: T[], curr
 
 function appendUniqueEntities<T extends CollectionEntity>(current: T[], additions: T[]): T[] {
   const knownNames = new Set(current.map((entity) => entity.name));
-  return [...current, ...additions.filter((entity) => !knownNames.has(entity.name))];
+  return [...current, ...additions.filter(({ name }) => {
+    if (knownNames.has(name)) return false;
+    knownNames.add(name);
+    return true;
+  })];
 }
 
 function upsertEntity<T extends CollectionEntity>(current: T[], entity: T): T[] {
@@ -109,11 +114,52 @@ function recognizedLandmarkToCollection(entity: RecognizedEntity): LandmarkColle
 
 // Request de-dupe and short-lived cache keep the collection panel responsive.
 let _fetchInFlight: { gameId: number; promise: Promise<boolean> } | null = null;
-let _collectionCache: { gameId: number; timestamp: number } | null = null;
+let _collectionCache: {
+  gameId: number;
+  timestamp: number;
+  pending: CollectionResponse["pending_images"];
+} | null = null;
 let _autoCollectInFlight: { gameId: number; promise: Promise<void> } | null = null;
 const CACHE_TTL_MS = 30000;
 
+type Kind = DeletingEntity["type"];
+type Recognition = Pick<EntityRecognitionResponse, "items" | "characters" | "landmarks">;
+type ImageTask = DeletingEntity & { redraw: boolean };
+const collectionKey = { character: "characters", item: "items", landmark: "landmarks" } as const;
+
+function httpStatus(error: unknown) {
+  return (error as { status?: number } | null)?.status;
+}
+
+function ambiguousResponse(error: unknown) {
+  const status = httpStatus(error);
+  return error instanceof TypeError || error instanceof SyntaxError ||
+    (error instanceof Error && (error.name === "AbortError" ||
+      /load failed|failed to fetch|networkerror|network request failed/i.test(error.message))) ||
+    status === 502 || status === 504 || status === 408;
+}
+
+function readableError(error: unknown, fallback: string) {
+  if (ambiguousResponse(error)) return "网络连接中断，请稍后重新打开收集查看。";
+  return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function imageState(imageTasks: ImageTask[]) {
+  return {
+    imageTasks,
+    generatingImageFor: imageTasks.find(task => !task.redraw)?.name ?? null,
+    regeneratingImageFor: imageTasks.find(task => task.redraw)?.name ?? null,
+  };
+}
+
+function sameEntity(left: DeletingEntity, right: DeletingEntity) {
+  return left.name === right.name && left.type === right.type;
+}
+
 interface CollectionState {
+  gameId: number | null;
+  imageTasks: ImageTask[];
+  batchRunning: boolean;
   // 数据
   characters: CharacterCollectionItem[];
   items: ItemCollectionItem[];
@@ -142,6 +188,7 @@ interface CollectionState {
 
   // 错误
   error: string | null;
+  errorTarget: DeletingEntity | null;
 
   // Actions
   fetchCollection: (gameId: number, isRefresh?: boolean) => Promise<boolean>;
@@ -156,12 +203,12 @@ interface CollectionState {
   generateCharacterDescription: (gameId: number, name: string) => Promise<void>;
   generateItemDescription: (gameId: number, itemName: string) => Promise<void>;
   generateLandmarkDescription: (gameId: number, landmarkName: string) => Promise<void>;
-  regenerateCharacterImage: (gameId: number, name: string, feedback: string, imageId?: number) => Promise<void>;
-  regenerateItemImage: (gameId: number, itemName: string, feedback: string) => Promise<void>;
+  regenerateCharacterImage: (gameId: number, name: string, feedback: string, imageId?: number) => Promise<boolean>;
+  regenerateItemImage: (gameId: number, itemName: string, feedback: string) => Promise<boolean>;
 
   // 识别相关 Actions
   recognizeEntities: (gameId: number, minAppearances?: number) => Promise<EntityRecognitionResponse | null>;
-  addRecognizedEntities: (gameId: number, entities: { items: RecognizedEntity[]; characters: RecognizedEntity[]; landmarks: RecognizedEntity[] }) => Promise<void>;
+  addRecognizedEntities: (gameId: number, entities: Recognition, automatic?: boolean) => Promise<boolean>;
   autoCollectRecognizedEntities: (gameId: number) => Promise<void>;
   clearRecognizedEntities: () => void;
 
@@ -179,622 +226,500 @@ interface CollectionState {
   clearError: () => void;
 }
 
-export const useCollectionStore = create<CollectionState>((set, get) => ({
-  // 初始数据
-  characters: [],
-  items: [],
-  landmarks: [],
+export const useCollectionStore = create<CollectionState>((set, get, store) => {
+  let generation = 0;
+  let latestRead = 0;
 
-  // 初始UI状态
-  isLoading: false,
-  isRefreshing: false,
-  activeTab: "characters",
-  selectedCharacter: null,
-  selectedItem: null,
-  selectedLandmark: null,
-
-  // 初始生成状态
-  generatingImageFor: null,
-  generatingDescriptionFor: null,
-  regeneratingImageFor: null,
-
-  // 初始识别状态
-  isRecognizing: false,
-  recognizedEntities: null,
-
-  // 初始删除状态
-  isDeleting: false,
-  deletingEntity: null,
-
-  // 初始错误
-  error: null,
-
-  // 获取收集数据
-  fetchCollection: async (gameId: number, isRefresh: boolean = false) => {
-    if (!gameId) {
-      set({ error: "游戏ID不存在" });
-      return false;
+  function enterGame(gameId: number, replaced = false) {
+    if (replaced || get().gameId !== gameId) {
+      generation++;
+      _fetchInFlight = null;
+      _autoCollectInFlight = null;
+      _collectionCache = null;
+      if (get().gameId !== null) set(store.getInitialState());
+      set({ gameId });
     }
-
-    if (!isRefresh && _fetchInFlight?.gameId === gameId) {
-      console.log("[fetchCollection] 复用已有请求 gameId=", gameId);
-      return _fetchInFlight.promise;
-    }
-
-    if (!isRefresh) {
-      const now = Date.now();
-      const state = get();
-      const hasData = state.characters.length > 0 || state.items.length > 0 || state.landmarks.length > 0;
-      if (
-        _collectionCache?.gameId === gameId &&
-        now - _collectionCache.timestamp < CACHE_TTL_MS &&
-        hasData
-      ) {
-        console.log("[fetchCollection] 命中缓存，跳过请求 gameId=", gameId);
-        return true;
-      }
-    }
-
-    // 保存当前选中的人物/物品/标志物名称，以便刷新后恢复选中状态
-    const currentSelected = get();
-    const selectedCharacterName = currentSelected.selectedCharacter?.name;
-    const selectedItemName = currentSelected.selectedItem?.name;
-    const selectedLandmarkName = currentSelected.selectedLandmark?.name;
-
-    // 区分初始加载和刷新：初始加载显示加载状态，刷新不隐藏已有内容
-    // 刷新时完全保留现有数据，只更新数据不改变UI状态
-    if (isRefresh) {
-      // 刷新模式：不改变 isLoading，不隐藏已有内容
-      console.log("[fetchCollection] 刷新模式 - 保持列表可见");
-      set({ isRefreshing: true, error: null });
-    } else {
-      // 初始加载模式：显示加载状态
-      console.log("[fetchCollection] 初始加载模式 - 显示加载中");
-      set({ isLoading: true, error: null });
-    }
-
-    try {
-      const fetchPromise = api.collection.get(gameId);
-      if (!isRefresh) {
-        const wrappedPromise = fetchPromise
-          .then(() => true)
-          .catch(() => false)
-          .finally(() => {
-            if (_fetchInFlight?.gameId === gameId) {
-              _fetchInFlight = null;
-            }
-          });
-        _fetchInFlight = { gameId, promise: wrappedPromise };
-      }
-
-      const result: CollectionResponse = await fetchPromise;
-      if (_fetchInFlight?.gameId === gameId) {
-        _fetchInFlight = null;
-      }
-
-      const newCharacters = result.characters || [];
-      const newItems = result.items || [];
-      const newLandmarks = result.landmarks || [];
-
-      const mergedCharacters = isRefresh
-        ? mergeVisibleEntityData(newCharacters, get().characters)
-        : newCharacters;
-      const mergedItems = isRefresh
-        ? mergeVisibleEntityData(newItems, get().items)
-        : newItems;
-      const mergedLandmarks = isRefresh
-        ? mergeVisibleEntityData(newLandmarks, get().landmarks)
-        : newLandmarks;
-
-      // 恢复选中状态（从新数据中找到对应的人物/物品/标志物）
-      const newSelectedCharacter = selectedCharacterName
-        ? mergedCharacters.find(c => c.name === selectedCharacterName) || null
-        : null;
-      const newSelectedItem = selectedItemName
-        ? mergedItems.find(i => i.name === selectedItemName) || null
-        : null;
-      const newSelectedLandmark = selectedLandmarkName
-        ? mergedLandmarks.find(l => l.name === selectedLandmarkName) || null
-        : null;
-
-      console.log("[fetchCollection] 数据更新完成:", {
-        charactersCount: newCharacters.length,
-        itemsCount: newItems.length,
-        landmarksCount: newLandmarks.length,
-        isRefresh,
-      });
-
-      _collectionCache = { gameId, timestamp: Date.now() };
-
-      set({
-        characters: mergedCharacters,
-        items: mergedItems,
-        landmarks: mergedLandmarks,
-        selectedCharacter: newSelectedCharacter,
-        selectedItem: newSelectedItem,
-        selectedLandmark: newSelectedLandmark,
-        isLoading: false,
-        isRefreshing: false,
-      });
-      return true;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "获取收集数据失败";
-      console.error("[fetchCollection] 错误:", errorMsg);
-      set({ error: errorMsg, isLoading: false, isRefreshing: false });
-      return false;
-    }
-  },
-
-  // 设置活动标签
-  setActiveTab: (tab) => set({ activeTab: tab }),
-
-  // 选择人物
-  selectCharacter: (character) => set({ selectedCharacter: character, selectedItem: null, selectedLandmark: null }),
-
-  // 选择物品
-  selectItem: (item) => set({ selectedItem: item, selectedCharacter: null, selectedLandmark: null }),
-
-  // 选择标志物
-  selectLandmark: (landmark) => set({ selectedLandmark: landmark, selectedCharacter: null, selectedItem: null }),
-
-  // 生成人物图片
-  generateCharacterImage: async (gameId: number, name: string) => {
-    if (!gameId || !name) return;
-
-    set({ generatingImageFor: name, error: null });
-
-    try {
-      await api.collection.generateCharacterImage(gameId, name);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ generatingImageFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "生成人物图片失败";
-      set({ error: errorMsg, generatingImageFor: null });
-    }
-  },
-
-  // 生成物品图片
-  generateItemImage: async (gameId: number, itemName: string) => {
-    if (!gameId || !itemName) return;
-
-    set({ generatingImageFor: itemName, error: null });
-
-    try {
-      await api.collection.generateItemImage(gameId, itemName);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ generatingImageFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "生成物品图片失败";
-      set({ error: errorMsg, generatingImageFor: null });
-    }
-  },
-
-  // 生成人物描述
-  generateCharacterDescription: async (gameId: number, name: string) => {
-    if (!gameId || !name) return;
-
-    set({ generatingDescriptionFor: name, error: null });
-
-    try {
-      await api.collection.generateCharacterDescription(gameId, name);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ generatingDescriptionFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "生成人物描述失败";
-      set({ error: errorMsg, generatingDescriptionFor: null });
-    }
-  },
-
-  // 生成物品描述
-  generateItemDescription: async (gameId: number, itemName: string) => {
-    if (!gameId || !itemName) return;
-
-    set({ generatingDescriptionFor: itemName, error: null });
-
-    try {
-      await api.collection.generateItemDescription(gameId, itemName);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ generatingDescriptionFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "生成物品描述失败";
-      set({ error: errorMsg, generatingDescriptionFor: null });
-    }
-  },
-
-  // 重新生成人物画像
-  regenerateCharacterImage: async (gameId: number, name: string, feedback: string, imageId?: number) => {
-    if (!gameId || !name || !feedback) return;
-
-    set({ regeneratingImageFor: name, error: null });
-
-    try {
-      await api.collection.regenerateCharacterImage(gameId, name, feedback, imageId);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ regeneratingImageFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "修改人物画像失败";
-      set({ error: errorMsg, regeneratingImageFor: null });
-    }
-  },
-
-  // 重新生成物品图片
-  regenerateItemImage: async (gameId: number, itemName: string, feedback: string) => {
-    if (!gameId || !itemName || !feedback) return;
-
-    set({ regeneratingImageFor: itemName, error: null });
-
-    try {
-      await api.collection.regenerateItemImage(gameId, itemName, feedback);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ regeneratingImageFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "修改物品图片失败";
-      set({ error: errorMsg, regeneratingImageFor: null });
-    }
-  },
-
-  // 生成标志物图片
-  generateLandmarkImage: async (gameId: number, landmarkName: string) => {
-    if (!gameId || !landmarkName) return;
-
-    set({ generatingImageFor: landmarkName, error: null });
-
-    try {
-      await api.collection.generateLandmarkImage(gameId, landmarkName);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ generatingImageFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "生成标志物图片失败";
-      set({ error: errorMsg, generatingImageFor: null });
-    }
-  },
-
-  // 批量生成所有待生成标志物图片
-  batchGenerateLandmarkImages: async (gameId: number) => {
-    if (!gameId) return;
-
-    const pendingLandmarks = get().landmarks.filter((landmark) => !landmark.image_generated);
-    if (pendingLandmarks.length === 0) return;
-
-    set({ error: null });
-
-    for (const landmark of pendingLandmarks) {
-      set({ generatingImageFor: landmark.name });
-      try {
-        await api.collection.generateLandmarkImage(gameId, landmark.name);
-      } catch (err) {
-        const errorMsg = err instanceof Error ? err.message : "批量生成标志物图片失败";
-        set({ error: errorMsg, generatingImageFor: null });
-        break;
-      }
-    }
-
-    await get().fetchCollection(gameId, true);
-    set({ generatingImageFor: null });
-  },
-
-  // 生成标志物描述
-  generateLandmarkDescription: async (gameId: number, landmarkName: string) => {
-    if (!gameId || !landmarkName) return;
-
-    set({ generatingDescriptionFor: landmarkName, error: null });
-
-    try {
-      await api.collection.generateLandmarkDescription(gameId, landmarkName);
-
-      // 刷新数据，使用 isRefresh=true 不隐藏已有内容
-      await get().fetchCollection(gameId, true);
-
-      set({ generatingDescriptionFor: null });
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "生成标志物描述失败";
-      set({ error: errorMsg, generatingDescriptionFor: null });
-    }
-  },
-
-  // 清除选择
-  clearSelection: () => set({ selectedCharacter: null, selectedItem: null, selectedLandmark: null }),
-
-  // 清除错误
-  clearError: () => set({ error: null }),
-
-  // ==================== 实体识别 Actions ====================
-
-  // 识别实体
-  recognizeEntities: async (gameId: number, minAppearances: number = 3) => {
-    set({ isRecognizing: true, isLoading: false, error: null });
-
-    try {
-      const result = await api.collection.recognizeEntities(gameId, {
-        entity_types: ["item", "character", "landmark"],
-        min_appearances: minAppearances,
-      });
-
-      set({ recognizedEntities: result, isRecognizing: false });
-      return result;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "实体识别失败";
-      console.error("[recognizeEntities] 错误:", errorMsg);
-      set({ error: errorMsg, isRecognizing: false });
-      return null;
-    }
-  },
-
-  // 添加识别出的实体
-  addRecognizedEntities: async (gameId: number, entities: { items: RecognizedEntity[]; characters: RecognizedEntity[]; landmarks: RecognizedEntity[] }) => {
-    set({ isLoading: true, error: null });
-
-    try {
-      await api.collection.addEntities(gameId, entities);
-
-      // The durable POST completes the blocking action. Detail hydration can be slow,
-      // so keep it in the existing non-blocking refresh state.
-      const current = get();
-      set({
-        characters: appendUniqueEntities(
-          current.characters,
-          entities.characters.map(recognizedCharacterToCollection),
-        ),
-        items: appendUniqueEntities(
-          current.items,
-          entities.items.map(recognizedItemToCollection),
-        ),
-        landmarks: appendUniqueEntities(
-          current.landmarks,
-          entities.landmarks.map(recognizedLandmarkToCollection),
-        ),
-        recognizedEntities: null,
-        isLoading: false,
-      });
-      void get().fetchCollection(gameId, true);
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "添加实体失败";
-      console.error("[addRecognizedEntities] 错误:", errorMsg);
-      set({ error: errorMsg, isLoading: false });
-    }
-  },
-
-  autoCollectRecognizedEntities: async (gameId: number) => {
-    if (!gameId) return;
-
-    if (_autoCollectInFlight?.gameId === gameId) {
-      return _autoCollectInFlight.promise;
-    }
-
-    const autoCollectPromise = (async () => {
-      const recognized = await get().recognizeEntities(gameId, 1);
-      if (!recognized) return;
-
-      const current = get();
-      const existingItems = new Set(current.items.map((item) => item.name));
-      const existingCharacters = new Set(current.characters.map((character) => character.name));
-      const existingLandmarks = new Set(current.landmarks.map((landmark) => landmark.name));
-      const entities = {
-        items: (recognized.items || []).filter((item) => !existingItems.has(item.name)),
-        characters: (recognized.characters || []).filter((character) => !existingCharacters.has(character.name)),
-        landmarks: (recognized.landmarks || []).filter((landmark) => !existingLandmarks.has(landmark.name)),
-      };
-      const hasRecognized =
-        entities.items.length > 0 ||
-        entities.characters.length > 0 ||
-        entities.landmarks.length > 0;
-      if (!hasRecognized) return;
-
-      await get().addRecognizedEntities(gameId, entities);
-    })().finally(() => {
-      if (_autoCollectInFlight?.gameId === gameId) {
-        _autoCollectInFlight = null;
-      }
+    const scope = generation;
+    return () => generation === scope && get().gameId === gameId;
+  }
+
+  async function load(gameId: number, refresh: boolean, current: () => boolean) {
+    const read = ++latestRead;
+    set({
+      isLoading: !refresh, isRefreshing: refresh,
+      ...(!refresh || !get().errorTarget ? { error: null, errorTarget: null } : {}),
     });
-
-    _autoCollectInFlight = { gameId, promise: autoCollectPromise };
-    return autoCollectPromise;
-  },
-
-  // 清除识别结果
-  clearRecognizedEntities: () => set({ recognizedEntities: null }),
-
-  // ==================== 手动添加 Actions ====================
-
-  // 手动创建人物
-  createCharacter: async (gameId: number, name: string) => {
-    set({ isLoading: true, error: null });
-
     try {
-      const result = await api.collection.createCharacter(gameId, { name });
-      const refreshed = await get().fetchCollection(gameId, true);
-      if (!refreshed) {
-        const refreshError = get().error;
-        const character: CharacterCollectionItem = {
-          name: result.character.name,
-          role: result.character.role,
-          can_delete: true,
-          description: result.character.relationship_desc,
-          affinity: result.character.affinity,
-          age: null,
-          gender: null,
-          occupation: null,
-          personality_traits: [],
-          image_url: null,
-          image_generated: result.character.image_generated,
-          description_generated: true,
-        };
-        set((state) => ({
-          characters: upsertEntity(state.characters, character),
-          error: mutationSyncWarning("保存", refreshError),
-        }));
+      const result: CollectionResponse = await api.collection.get(gameId);
+      if (!current()) return false;
+      if (read !== latestRead) return _fetchInFlight?.promise ?? !!_collectionCache;
+      // An interrupted write can only be confirmed by a complete list from this save.
+      if ((result?.game_id !== undefined && result.game_id !== gameId) ||
+          !Array.isArray(result?.characters) || !Array.isArray(result.items) || !Array.isArray(result.landmarks)) {
+        throw new Error("收集列表不完整，请重新打开收集查看。");
       }
-      set({ isLoading: false });
+      // Use selection at delivery time. The reader may have opened another
+      // detail or dismissed the dialog while the refresh was in flight.
+      const state = get();
+      const characters = refresh ? mergeVisibleEntityData(result.characters, state.characters) : result.characters;
+      const items = refresh ? mergeVisibleEntityData(result.items, state.items) : result.items;
+      const landmarks = refresh ? mergeVisibleEntityData(result.landmarks, state.landmarks) : result.landmarks;
+      _collectionCache = { gameId, timestamp: Date.now(), pending: result.pending_images };
+      set({
+        characters, items, landmarks,
+        selectedCharacter: characters.find(c => c.name === state.selectedCharacter?.name) ?? null,
+        selectedItem: items.find(i => i.name === state.selectedItem?.name) ?? null,
+        selectedLandmark: landmarks.find(l => l.name === state.selectedLandmark?.name) ?? null,
+        isLoading: false, isRefreshing: false,
+      });
+      for (const job of result.pending_images ?? []) {
+        void runImage(gameId, job.entity_type, job.name, { resume: job.job_id, redraw: job.redraw });
+      }
       return true;
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "创建人物失败";
-      console.error("[createCharacter] 错误:", errorMsg);
-      set({ error: errorMsg, isLoading: false });
+      if (!current()) return false;
+      if (read !== latestRead) return _fetchInFlight?.promise ?? !!_collectionCache;
+      _collectionCache = null;
+      set({ error: readableError(err, "获取收集数据失败"), errorTarget: null, isLoading: false, isRefreshing: false });
       return false;
+    } finally {
+      if (read === latestRead && current()) _fetchInFlight = null;
     }
-  },
+  }
 
-  // 手动创建物品
-  createItem: async (gameId: number, name: string, generateDescription: boolean = true) => {
-    set({ isLoading: true, error: null });
-
+  async function runImage(
+    gameId: number, type: Kind, name: string,
+    options: { feedback?: string; imageId?: number; resume?: string; redraw?: boolean; batch?: boolean } = {},
+  ): Promise<boolean> {
+    if (!gameId || !name || (options.redraw && !options.resume && !options.feedback?.trim())) return false;
+    const current = enterGame(gameId);
+    const task = { type, name, redraw: !!options.redraw };
+    if (get().imageTasks.some(other => sameEntity(other, task))) return false;
+    const active = () => current() && get().imageTasks.includes(task);
+    const report = (message: string) => {
+      const deleting = get().deletingEntity;
+      if (active() && (!deleting || !sameEntity(deleting, task))) {
+        set({ error: message, errorTarget: { type, name } });
+      }
+    };
+    set({ ...imageState([...get().imageTasks, task]), ...(!options.resume && { error: null, errorTarget: null }) });
+    const previousUrl = get()[collectionKey[type]].find(entity => entity.name === name)?.image_url;
     try {
-      const result = await api.collection.createItem(gameId, {
-        name,
-        generate_description: generateDescription,
+      let jobId = options.resume;
+      let missingReceipt = false;
+      if (!jobId) {
+        const operationId = createSSEOperationId();
+        const { feedback, imageId } = options;
+        const submit = () => {
+          if (type === "landmark") return api.collection.generateLandmarkImage(gameId, name, operationId);
+          if (type === "item") return feedback
+            ? api.collection.regenerateItemImage(gameId, name, feedback, operationId)
+            : api.collection.generateItemImage(gameId, name, operationId);
+          return feedback
+            ? api.collection.regenerateCharacterImage(gameId, name, feedback, imageId, operationId)
+            : api.collection.generateCharacterImage(gameId, name, operationId);
+        };
+        try {
+          const result = await submit();
+          if (result.success === false) throw new Error("图片任务提交失败，请稍后重试。");
+          jobId = result.data?.job_id;
+        } catch (error) {
+          if (!ambiguousResponse(error)) throw error;
+          // The POST may have reached the server. Only query its original ID.
+          missingReceipt = true;
+          jobId = operationId;
+        }
+      }
+
+      let failures = 0;
+      while (jobId && active()) {
+        try {
+          const result = await api.collection.getImageJob(gameId, jobId);
+          if (!active()) return false;
+          if ((result.name && result.name !== name) || (result.entity_type && result.entity_type !== type)) {
+            throw new Error("图片任务不匹配");
+          }
+          if (result.status === "succeeded") break;
+          if (result.status === "cancelled" && (result.error_code === "save_branch_superseded" ||
+              result.error_code === "story_origin_superseded")) {
+            // Same game ID, different story. Never carry the old cache,
+            // selections or pending work into the restored collection.
+            const tab = get().activeTab;
+            enterGame(gameId, true);
+            set({ activeTab: tab });
+            await get().fetchCollection(gameId);
+            return false;
+          }
+          if (result.status === "failed" || result.status === "cancelled") {
+            report(result.error_message || (result.status === "failed" ? "图片生成失败，请稍后重试。" : "图片生成已取消。"));
+            return false;
+          }
+          if (result.status !== "queued" && result.status !== "running") throw new Error("图片任务状态异常");
+          failures = 0;
+        } catch (err) {
+          if (!active()) return false;
+          if (httpStatus(err) === 401 || httpStatus(err) === 403) throw err;
+          if (++failures >= 3) {
+            const refreshed = await get().fetchCollection(gameId, true);
+            if (!active()) return false;
+            const url = get()[collectionKey[type]].find(entity => entity.name === name)?.image_url;
+            if (refreshed && url && url !== previousUrl) return true;
+            // Another tab may already have submitted this request. Its receipt
+            // has the original tab's ID, not the one lost with this POST.
+            const pending = _collectionCache?.pending?.find(job =>
+              job.entity_type === type && job.name === name && job.redraw === task.redraw
+            );
+            if (missingReceipt && refreshed && pending?.job_id && pending.job_id !== jobId) {
+              jobId = pending.job_id;
+              missingReceipt = false;
+              failures = 0;
+              continue;
+            }
+            _collectionCache = null;
+            report("暂时无法确认图片进度，请稍后重新打开收集查看，无需重复生成。");
+            return false;
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 2000));
+      }
+
+      if (!active()) return false;
+      // Older servers finish synchronously and return an image ID without a job.
+      if (!options.batch && !await get().fetchCollection(gameId, true) && active()) {
+        report("图片已生成，但列表同步失败。请重新打开收集查看，无需重复生成。");
+      }
+      return true;
+    } catch (err) {
+      report(readableError(err, "图片生成失败，请稍后重试。"));
+      return false;
+    } finally {
+      if (active()) set(imageState(get().imageTasks.filter(other => other !== task)));
+    }
+  }
+
+  async function remove(gameId: number, type: Kind, name: string): Promise<boolean> {
+    if (!gameId || !name || get().isDeleting) return false;
+    const current = enterGame(gameId);
+    const target = { type, name };
+    set({ isDeleting: true, deletingEntity: target, error: null, errorTarget: null });
+    const request = { character: api.collection.deleteCharacter, item: api.collection.deleteItem,
+      landmark: api.collection.deleteLandmark }[type];
+    try {
+      const response = await request(gameId, name);
+      if (response?.success === false) throw new Error(response.message || "删除失败");
+      if (!current()) return false;
+      set(state => ({
+        ...imageState(state.imageTasks.filter(task => !sameEntity(task, target))),
+        [collectionKey[type]]: state[collectionKey[type]].filter(entity => entity.name !== name),
+        ...(type === "character" && state.selectedCharacter?.name === name && { selectedCharacter: null }),
+        ...(type === "item" && state.selectedItem?.name === name && { selectedItem: null }),
+        ...(type === "landmark" && state.selectedLandmark?.name === name && { selectedLandmark: null }),
+      }));
+      if (!await get().fetchCollection(gameId, true) && current()) {
+        set({ error: mutationSyncWarning("删除", get().error) });
+      }
+      return true;
+    } catch (err) {
+      if (!current()) return false;
+      if (ambiguousResponse(err) || httpStatus(err) === 404) {
+        const refreshed = await get().fetchCollection(gameId, true);
+        if (!current()) return false;
+        if (refreshed && !get()[collectionKey[type]].some(entity => entity.name === name)) {
+          set(imageState(get().imageTasks.filter(task => !sameEntity(task, target))));
+          return true;
+        }
+        _collectionCache = null;
+        set({ error: "暂时无法确认删除结果，请稍后重新打开收集核对。", errorTarget: null });
+      } else {
+        set({ error: readableError(err, "删除失败，请稍后重试。"), errorTarget: null });
+      }
+      return false;
+    } finally {
+      if (current()) set({ isDeleting: false, deletingEntity: null });
+    }
+  }
+
+  async function describe(gameId: number, type: Kind, name: string) {
+    if (!gameId || !name || get().generatingDescriptionFor) return;
+    const current = enterGame(gameId);
+    set({ generatingDescriptionFor: name, error: null, errorTarget: null });
+    try {
+      const request = {
+        character: api.collection.generateCharacterDescription,
+        item: api.collection.generateItemDescription,
+        landmark: api.collection.generateLandmarkDescription,
+      }[type];
+      await request(gameId, name);
+      if (current()) await get().fetchCollection(gameId, true);
+    } catch (error) {
+      if (current()) set({ error: readableError(error, "描述生成失败"), errorTarget: { type, name } });
+    } finally {
+      if (current()) set({ generatingDescriptionFor: null });
+    }
+  }
+
+  async function createEntity(gameId: number, type: Kind, name: string, generateDescription = true) {
+    if (!gameId || !name.trim()) return false;
+    const current = enterGame(gameId);
+    const exists = () => get()[collectionKey[type]].some(row => row.name === name.trim());
+    const known = exists();
+    set({ isLoading: true, error: null, errorTarget: null });
+    try {
+      const result = type === "character"
+        ? await api.collection.createCharacter(gameId, { name })
+        : type === "item" ? await api.collection.createItem(gameId, { name, generate_description: generateDescription })
+        : await api.collection.createLandmark(gameId, { name });
+      if (!current()) return false;
+      const refreshed = await get().fetchCollection(gameId, true);
+      if (!current()) return false;
+      if (!refreshed) {
+        const warning = mutationSyncWarning("保存", get().error);
+        if ("character" in result) {
+          const { name, role, relationship_desc, affinity, image_generated } = result.character;
+          set({ characters: upsertEntity(get().characters, {
+            name, role, description: relationship_desc, affinity, image_generated, can_delete: true,
+            age: null, gender: null, occupation: null, personality_traits: [], image_url: null,
+            description_generated: true,
+          }), error: warning });
+        } else if ("item" in result) {
+          set({ items: upsertEntity(get().items, {
+            ...result.item, image_url: result.item.image_url ?? null, metadata: result.item.metadata ?? {},
+          }), error: warning });
+        } else if ("landmark" in result) {
+          set({ landmarks: upsertEntity(get().landmarks, {
+            ...result.landmark, image_url: null, metadata: {},
+          }), error: warning });
+        }
+      }
+      return true;
+    } catch (error) {
+      if (!current()) return false;
+      if (!known && ambiguousResponse(error)) {
+        const refreshed = await get().fetchCollection(gameId, true);
+        if (!current()) return false;
+        if (refreshed && exists()) return true;
+        _collectionCache = null;
+        set({ error: "暂时无法确认添加结果，请稍后重新打开收集核对。" });
+      } else {
+        set({ error: readableError(error, "添加失败，请稍后重试。") });
+      }
+      return false;
+    } finally {
+      if (current()) set({ isLoading: false });
+    }
+  }
+
+  return {
+    gameId: null,
+    imageTasks: [],
+    batchRunning: false,
+    // 初始数据
+    characters: [],
+    items: [],
+    landmarks: [],
+
+    // 初始UI状态
+    isLoading: false,
+    isRefreshing: false,
+    activeTab: "characters",
+    selectedCharacter: null,
+    selectedItem: null,
+    selectedLandmark: null,
+
+    // 初始生成状态
+    generatingImageFor: null,
+    generatingDescriptionFor: null,
+    regeneratingImageFor: null,
+
+    // 初始识别状态
+    isRecognizing: false,
+    recognizedEntities: null,
+
+    // 初始删除状态
+    isDeleting: false,
+    deletingEntity: null,
+
+    // 初始错误
+    error: null,
+    errorTarget: null,
+
+    fetchCollection: async (gameId, refresh = false) => {
+      if (!gameId) {
+        set({ error: "游戏ID不存在" });
+        return false;
+      }
+      const current = enterGame(gameId);
+      if (!refresh && _fetchInFlight?.gameId === gameId) return _fetchInFlight.promise;
+      const state = get();
+      if (!refresh && _collectionCache?.gameId === gameId &&
+          Date.now() - _collectionCache.timestamp < CACHE_TTL_MS &&
+          (state.characters.length || state.items.length || state.landmarks.length)) return true;
+      const promise = load(gameId, refresh, current);
+      _fetchInFlight = { gameId, promise };
+      return promise;
+    },
+
+    // 设置活动标签
+    setActiveTab: (tab) => set({ activeTab: tab }),
+
+    // 选择人物
+    selectCharacter: (character) => set({ selectedCharacter: character, selectedItem: null, selectedLandmark: null }),
+
+    // 选择物品
+    selectItem: (item) => set({ selectedItem: item, selectedCharacter: null, selectedLandmark: null }),
+
+    // 选择标志物
+    selectLandmark: (landmark) => set({ selectedLandmark: landmark, selectedCharacter: null, selectedItem: null }),
+
+    generateCharacterImage: async (gameId, name) => { await runImage(gameId, "character", name); },
+    generateItemImage: async (gameId, name) => { await runImage(gameId, "item", name); },
+    generateLandmarkImage: async (gameId, name) => { await runImage(gameId, "landmark", name); },
+
+    generateCharacterDescription: (id, name) => describe(id, "character", name),
+    generateItemDescription: (id, name) => describe(id, "item", name),
+    generateLandmarkDescription: (id, name) => describe(id, "landmark", name),
+
+    regenerateCharacterImage: async (gameId, name, feedback, imageId) => {
+      return runImage(gameId, "character", name, { redraw: true, feedback, imageId });
+    },
+    regenerateItemImage: async (gameId, name, feedback) => {
+      return runImage(gameId, "item", name, { redraw: true, feedback });
+    },
+
+    batchGenerateLandmarkImages: async (gameId) => {
+      if (!gameId || get().batchRunning) return;
+      const current = enterGame(gameId);
+      const pending = get().landmarks.filter(l => !l.image_generated);
+      if (!pending.length) return;
+      set({ batchRunning: true, error: null });
+      try {
+        for (const landmark of pending) {
+          if (!current()) return;
+          const name = landmark.name;
+          if (!get().landmarks.some(l => l.name === name && !l.image_generated)) continue;
+          if (!await runImage(gameId, "landmark", name, { batch: true })) break;
+        }
+        if (!current()) return;
+        const failure = get().error;
+        await get().fetchCollection(gameId, true);
+        if (current() && failure) set({ error: failure });
+      } finally {
+        if (current()) set({ batchRunning: false });
+      }
+    },
+
+    // 清除选择
+    clearSelection: () => set({ selectedCharacter: null, selectedItem: null, selectedLandmark: null }),
+
+    // 清除错误
+    clearError: () => set({ error: null, errorTarget: null }),
+
+    // ==================== 实体识别 Actions ====================
+
+    // 识别实体
+    recognizeEntities: async (gameId: number, minAppearances: number = 3) => {
+      const current = enterGame(gameId);
+      set({ isRecognizing: true, error: null, errorTarget: null });
+
+      try {
+        const result = await api.collection.recognizeEntities(gameId, {
+          entity_types: ["item", "character", "landmark"],
+          min_appearances: minAppearances,
+        });
+
+        if (!current()) return null;
+        set({ recognizedEntities: result, isRecognizing: false });
+        return result;
+      } catch (err) {
+        if (current()) set({ error: readableError(err, "实体识别失败"), isRecognizing: false });
+        return null;
+      }
+    },
+
+    // 添加识别出的实体
+    addRecognizedEntities: async (gameId, entities, automatic = false) => {
+      const stillCurrent = enterGame(gameId);
+      set({ isLoading: true, error: null, errorTarget: null });
+      try {
+        const result = await api.collection.addEntities(gameId, automatic ? { ...entities, automatic } : entities);
+        if (!stillCurrent()) return false;
+        const accepted = (rows: RecognizedEntity[], names: string[]) =>
+          rows.filter(row => !Array.isArray(names) || names.includes(row.name));
+
+        // The durable POST completes the blocking action. Detail hydration can be slow,
+        // so keep it in the existing non-blocking refresh state.
+        const current = get();
+        set({
+          characters: appendUniqueEntities(
+            current.characters,
+            accepted(entities.characters, result.added_characters).map(recognizedCharacterToCollection),
+          ),
+          items: appendUniqueEntities(
+            current.items,
+            accepted(entities.items, result.added_items).map(recognizedItemToCollection),
+          ),
+          landmarks: appendUniqueEntities(
+            current.landmarks,
+            accepted(entities.landmarks, result.added_landmarks).map(recognizedLandmarkToCollection),
+          ),
+          recognizedEntities: null,
+          isLoading: false,
+        });
+        void get().fetchCollection(gameId, true);
+        return true;
+      } catch (err) {
+        if (stillCurrent()) set({ error: readableError(err, "添加实体失败"), isLoading: false });
+        return false;
+      }
+    },
+
+    autoCollectRecognizedEntities: async (gameId: number) => {
+      if (!gameId) return;
+
+      const stillCurrent = enterGame(gameId);
+      if (_autoCollectInFlight?.gameId === gameId) {
+        return _autoCollectInFlight.promise;
+      }
+
+      const autoCollectPromise = (async () => {
+        const recognized = await get().recognizeEntities(gameId, 1);
+        if (!stillCurrent() || !recognized) return;
+
+        const current = get();
+        const existingItems = new Set(current.items.map((item) => item.name));
+        const existingCharacters = new Set(current.characters.map((character) => character.name));
+        const existingLandmarks = new Set(current.landmarks.map((landmark) => landmark.name));
+        const entities = {
+          items: (recognized.items || []).filter((item) => !existingItems.has(item.name)),
+          characters: (recognized.characters || []).filter((character) => !existingCharacters.has(character.name)),
+          landmarks: (recognized.landmarks || []).filter((landmark) => !existingLandmarks.has(landmark.name)),
+        };
+        const hasRecognized =
+          entities.items.length > 0 ||
+          entities.characters.length > 0 ||
+          entities.landmarks.length > 0;
+        if (!hasRecognized) return;
+
+        await get().addRecognizedEntities(gameId, entities, true);
+      })().finally(() => {
+        if (stillCurrent() && _autoCollectInFlight?.gameId === gameId) {
+          _autoCollectInFlight = null;
+        }
       });
 
-      const refreshed = await get().fetchCollection(gameId, true);
-      if (!refreshed) {
-        const refreshError = get().error;
-        const item: ItemCollectionItem = {
-          ...result.item,
-          image_url: result.item.image_url ?? null,
-          metadata: result.item.metadata ?? {},
-        };
-        set((state) => ({
-          items: upsertEntity(state.items, item),
-          error: mutationSyncWarning("保存", refreshError),
-        }));
-      }
+      _autoCollectInFlight = { gameId, promise: autoCollectPromise };
+      return autoCollectPromise;
+    },
 
-      set({ isLoading: false });
-      return true;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "创建物品失败";
-      console.error("[createItem] 错误:", errorMsg);
-      set({ error: errorMsg, isLoading: false });
-      return false;
-    }
-  },
+    // 清除识别结果
+    clearRecognizedEntities: () => set({ recognizedEntities: null }),
 
-  // 手动创建标志物
-  createLandmark: async (gameId: number, name: string) => {
-    set({ isLoading: true, error: null });
+    createCharacter: (id, name) => createEntity(id, "character", name),
+    createItem: (id, name, generateDescription) => createEntity(id, "item", name, generateDescription),
+    createLandmark: (id, name) => createEntity(id, "landmark", name),
 
-    try {
-      const result = await api.collection.createLandmark(gameId, { name });
-      const refreshed = await get().fetchCollection(gameId, true);
-      if (!refreshed) {
-        const refreshError = get().error;
-        const landmark: LandmarkCollectionItem = {
-          ...result.landmark,
-          image_url: null,
-          metadata: {},
-        };
-        set((state) => ({
-          landmarks: upsertEntity(state.landmarks, landmark),
-          error: mutationSyncWarning("保存", refreshError),
-        }));
-      }
-      set({ isLoading: false });
-      return true;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "创建标志物失败";
-      console.error("[createLandmark] 错误:", errorMsg);
-      set({ error: errorMsg, isLoading: false });
-      return false;
-    }
-  },
-
-  // ==================== 删除 Actions ====================
-
-  // 删除物品
-  deleteItem: async (gameId: number, itemName: string) => {
-    set({ isDeleting: true, deletingEntity: { type: "item", name: itemName }, error: null });
-
-    try {
-      await api.collection.deleteItem(gameId, itemName);
-
-      set((state) => ({
-        items: state.items.filter((item) => item.name !== itemName),
-        selectedItem: state.selectedItem?.name === itemName ? null : state.selectedItem,
-      }));
-      const refreshed = await get().fetchCollection(gameId, true);
-      if (!refreshed) {
-        set({ error: mutationSyncWarning("删除", get().error) });
-      }
-
-      set({ isDeleting: false, deletingEntity: null });
-      return true;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "删除物品失败";
-      console.error("[deleteItem] 错误:", errorMsg);
-      set({ error: errorMsg, isDeleting: false, deletingEntity: null });
-      return false;
-    }
-  },
-
-  // 删除人物
-  deleteCharacter: async (gameId: number, characterName: string) => {
-    set({ isDeleting: true, deletingEntity: { type: "character", name: characterName }, error: null });
-
-    try {
-      await api.collection.deleteCharacter(gameId, characterName);
-
-      set((state) => ({
-        characters: state.characters.filter((character) => character.name !== characterName),
-        selectedCharacter: state.selectedCharacter?.name === characterName ? null : state.selectedCharacter,
-      }));
-      const refreshed = await get().fetchCollection(gameId, true);
-      if (!refreshed) {
-        set({ error: mutationSyncWarning("删除", get().error) });
-      }
-
-      set({ isDeleting: false, deletingEntity: null });
-      return true;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "删除人物失败";
-      console.error("[deleteCharacter] 错误:", errorMsg);
-      set({ error: errorMsg, isDeleting: false, deletingEntity: null });
-      return false;
-    }
-  },
-
-  // 删除标志物
-  deleteLandmark: async (gameId: number, landmarkName: string) => {
-    set({ isDeleting: true, deletingEntity: { type: "landmark", name: landmarkName }, error: null });
-
-    try {
-      await api.collection.deleteLandmark(gameId, landmarkName);
-
-      set((state) => ({
-        landmarks: state.landmarks.filter((landmark) => landmark.name !== landmarkName),
-        selectedLandmark: state.selectedLandmark?.name === landmarkName ? null : state.selectedLandmark,
-      }));
-      const refreshed = await get().fetchCollection(gameId, true);
-      if (!refreshed) {
-        set({ error: mutationSyncWarning("删除", get().error) });
-      }
-
-      set({ isDeleting: false, deletingEntity: null });
-      return true;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : "删除标志物失败";
-      console.error("[deleteLandmark] 错误:", errorMsg);
-      set({ error: errorMsg, isDeleting: false, deletingEntity: null });
-      return false;
-    }
-  },
-}));
+    deleteCharacter: (gameId, name) => remove(gameId, "character", name),
+    deleteItem: (gameId, name) => remove(gameId, "item", name),
+    deleteLandmark: (gameId, name) => remove(gameId, "landmark", name),
+  };
+});

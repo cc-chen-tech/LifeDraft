@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 pytestmark = pytest.mark.api
 
 from src.api.routers.collection import router  # noqa: E402
+from src.ai.image_client import ImageClient  # noqa: E402
+from tests.collection_panel import image_bytes, panel as panel  # noqa: E402
 from src.game.state import PlayerState  # noqa: E402
 from src.game.state.item_state import ItemState  # noqa: E402
 from src.services.collection_service import (CollectionService,  # noqa: E402
@@ -452,393 +454,39 @@ class TestRegenerateCharacterImageEndpoint:
         )
         assert response.status_code == 401
 
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    def test_regenerate_character_image_character_not_found(
-        self, mock_session_local, mock_session_service, client
-    ):
-        """Test regenerate_character_image returns 404 when character not found anywhere."""
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from src.api.routers.collection import router
-
-        app = FastAPI()
-        app.include_router(router, prefix="/collection")
-
-        TestClient(app)
-
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}  # No characters
-        mock_player_state.player_name = "主角"
-        mock_player_state.character_settings = {}  # No key_people or family
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        # Need to mock dependency injection for user
-        # This test demonstrates the scenario but would need proper DI
-
-    def test_character_in_key_people_allowed(self, app):
-        """Test that character in key_people (not in characters) is allowed to regenerate image."""
-        from src.api.deps import get_current_user_optional
-        from src.services.image_service import ImageService
-
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}  # Not in characters
-        mock_player_state.player_name = "主角"
-        mock_player_state.character_settings = {
-            "relationships": {"key_people": [{"name": "赵灵儿", "role": "青梅竹马"}]}
-        }
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-
-        mock_db_session = MagicMock()
-        mock_image = MagicMock()
-        mock_image.image_id = 456
-        mock_game = MagicMock()
-        mock_game.user_id = 1  # Same as mock_user.user_id
-        mock_db_session.query.return_value.filter.return_value.first.return_value = mock_image
-        # For verify_game_ownership
-        mock_db_session.query.return_value.filter.return_value.order_by.return_value.first.return_value = (
-            mock_image
+    @pytest.mark.parametrize(("name", "affinity", "preset", "expected"), [
+        ("赵灵儿", None, "key_people", 200),
+        ("父亲", None, "family_members", 200),
+        ("李四", 49, None, 403),
+        ("王五", 50, None, 200),
+        ("主角", None, None, 200),
+        ("陌生人", None, None, 404),
+        ("林月如", 45, "key_people", 403),
+    ])
+    def test_redraw_checks_identity_and_affinity(self, panel, monkeypatch, name, affinity, preset, expected):
+        """Use actual persisted sources so redraw tests cross the ownership boundary."""
+        client, base, state, _ = panel
+        if affinity is not None:
+            state.characters[name] = {"name": name, "affinity": affinity}
+        if preset:
+            key = "family" if preset == "family_members" else "relationships"
+            state.character_settings = {key: {preset: [{"name": name, "role": "好友"}]}}
+        monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+        monkeypatch.setattr(
+            ImageClient, "generate_character_images", lambda *a, **kw: ([(image_bytes(), "portrait")], None)
         )
-
-        with patch("src.api.routers.collection.session_service") as mock_ss:
-            with patch("src.api.routers.collection.SessionLocal") as mock_db_class:
-                with patch.object(CollectionService, "verify_game_ownership") as mock_verify:
-                    with patch.object(ImageService, "regenerate_image") as mock_regenerate:
-                        mock_ss.get_or_restore.return_value = mock_session
-                        mock_db_class.return_value = mock_db_session
-                        mock_verify.return_value = mock_game  # Pass ownership check
-                        mock_regenerate.return_value = [mock_image]
-
-                        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-
-                        test_client = TestClient(app)
-                        response = test_client.post(
-                            "/collection/1/characters/赵灵儿/regenerate-image",
-                            json={"feedback": "裙子变长"},
-                        )
-
-                        # key_people should be allowed without affinity check
-                        assert response.status_code == 200
-                        assert response.json()["success"] is True
-
-                        app.dependency_overrides.clear()
-
-    def test_character_in_family_members_allowed(self, app):
-        """Test that character in family_members is allowed to regenerate image."""
-        from src.api.deps import get_current_user_optional
-        from src.services.image_service import ImageService
-
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}  # Not in characters
-        mock_player_state.player_name = "主角"
-        mock_player_state.character_settings = {
-            "family": {"family_members": [{"name": "父亲", "role": "父亲"}]}
-        }
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-
-        mock_db_session = MagicMock()
-        mock_image = MagicMock()
-        mock_image.image_id = 789
-        mock_db_session.query.return_value.filter.return_value.order_by.return_value.first.return_value = (
-            mock_image
+        if expected != 404:
+            original = client.post(f"{base}/characters/{name}/generate-image")
+            assert original.status_code == 200
+        response = client.post(
+            f"{base}/characters/{name}/regenerate-image", json={"feedback": "戴眼镜"}
         )
-
-        with patch("src.api.routers.collection.session_service") as mock_ss:
-            with patch("src.api.routers.collection.SessionLocal") as mock_db_class:
-                with patch.object(CollectionService, "verify_game_ownership") as mock_verify:
-                    with patch.object(ImageService, "regenerate_image") as mock_regenerate:
-                        mock_ss.get_or_restore.return_value = mock_session
-                        mock_db_class.return_value = mock_db_session
-                        mock_verify.return_value = mock_game  # Pass ownership check
-                        mock_regenerate.return_value = [mock_image]
-
-                        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-
-                        test_client = TestClient(app)
-                        response = test_client.post(
-                            "/collection/1/characters/父亲/regenerate-image",
-                            json={"feedback": "戴眼镜"},
-                        )
-
-                        # family_members should be allowed without affinity check
-                        assert response.status_code == 200
-                        assert response.json()["success"] is True
-
-                        app.dependency_overrides.clear()
-
-    def test_character_in_characters_affinity_49_rejected(self, app):
-        """Test that character in player_state.characters with affinity 49 is rejected."""
-        from src.api.deps import get_current_user_optional
-        from src.services.image_service import ImageService
-
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {"李四": {"name": "李四", "affinity": 49}}
-        mock_player_state.player_name = "主角"
-        mock_player_state.character_settings = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-
-        mock_db_session = MagicMock()
-        mock_image = MagicMock()
-        mock_image.image_id = 123
-        mock_db_session.query.return_value.filter.return_value.order_by.return_value.first.return_value = (
-            mock_image
-        )
-
-        with patch("src.api.routers.collection.session_service") as mock_ss:
-            with patch("src.api.routers.collection.SessionLocal") as mock_db_class:
-                with patch.object(CollectionService, "verify_game_ownership") as mock_verify:
-                    with patch.object(ImageService, "regenerate_image") as mock_regenerate:
-                        mock_ss.get_or_restore.return_value = mock_session
-                        mock_db_class.return_value = mock_db_session
-                        mock_verify.return_value = mock_game
-                        mock_regenerate.return_value = [mock_image]
-
-                        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-
-                        test_client = TestClient(app)
-                        response = test_client.post(
-                            "/collection/1/characters/李四/regenerate-image",
-                            json={"feedback": "头发变长"},
-                        )
-
-                        # affinity < 50 should be rejected with 403
-                        assert response.status_code == 403
-                        assert "亲密度" in response.json()["detail"]
-
-                        app.dependency_overrides.clear()
-
-    def test_character_in_characters_affinity_50_allowed(self, app):
-        """Test that character in player_state.characters with affinity 50 is allowed."""
-        from src.api.deps import get_current_user_optional
-        from src.services.image_service import ImageService
-
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {"王五": {"name": "王五", "affinity": 50}}
-        mock_player_state.player_name = "主角"
-        mock_player_state.character_settings = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-
-        # Mock database and image service
-        mock_db_session = MagicMock()
-        mock_image = MagicMock()
-        mock_image.image_id = 123
-        mock_db_session.query.return_value.filter.return_value.order_by.return_value.first.return_value = (
-            mock_image
-        )
-
-        with patch("src.api.routers.collection.session_service") as mock_ss:
-            with patch("src.api.routers.collection.SessionLocal") as mock_db_class:
-                with patch.object(CollectionService, "verify_game_ownership") as mock_verify:
-                    with patch.object(ImageService, "regenerate_image") as mock_regenerate:
-                        mock_ss.get_or_restore.return_value = mock_session
-                        mock_db_class.return_value = mock_db_session
-                        mock_verify.return_value = mock_game
-                        mock_regenerate.return_value = [mock_image]
-
-                        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-
-                        test_client = TestClient(app)
-                        response = test_client.post(
-                            "/collection/1/characters/王五/regenerate-image",
-                            json={"feedback": "头发变长"},
-                        )
-
-                        # affinity >= 50 should be allowed
-                        assert response.status_code == 200
-                        assert response.json()["success"] is True
-
-                        app.dependency_overrides.clear()
-
-    def test_player_can_regenerate_own_image(self, app):
-        """Test that player can regenerate their own image without affinity check."""
-        from src.api.deps import get_current_user_optional
-        from src.services.image_service import ImageService
-
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}
-        mock_player_state.player_name = "李逍遥"
-        mock_player_state.character_settings = {"player_name": "李逍遥"}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-
-        mock_db_session = MagicMock()
-        mock_image = MagicMock()
-        mock_image.image_id = 999
-        mock_db_session.query.return_value.filter.return_value.order_by.return_value.first.return_value = (
-            mock_image
-        )
-
-        with patch("src.api.routers.collection.session_service") as mock_ss:
-            with patch("src.api.routers.collection.SessionLocal") as mock_db_class:
-                with patch.object(CollectionService, "verify_game_ownership") as mock_verify:
-                    with patch.object(ImageService, "regenerate_image") as mock_regenerate:
-                        mock_ss.get_or_restore.return_value = mock_session
-                        mock_db_class.return_value = mock_db_session
-                        mock_verify.return_value = mock_game
-                        mock_regenerate.return_value = [mock_image]
-
-                        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-
-                        test_client = TestClient(app)
-                        response = test_client.post(
-                            "/collection/1/characters/李逍遥/regenerate-image",
-                            json={"feedback": "换个发型"},
-                        )
-
-                        # Player should always be allowed
-                        assert response.status_code == 200
-                        assert response.json()["success"] is True
-
-                        app.dependency_overrides.clear()
-
-    def test_character_not_found_anywhere_returns_404(self, app):
-        """Test that character not found anywhere returns 404."""
-        from src.api.deps import get_current_user_optional
-
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {}
-        mock_player_state.player_name = "主角"
-        mock_player_state.character_settings = {}  # No key_people or family
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-
-        with patch("src.api.routers.collection.session_service") as mock_ss:
-            with patch("src.api.routers.collection.SessionLocal"):
-                mock_ss.get_or_restore.return_value = mock_session
-
-                app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-
-                test_client = TestClient(app)
-                response = test_client.post(
-                    "/collection/1/characters/陌生人/regenerate-image",
-                    json={"feedback": "头发变长"},
-                )
-
-                # Character not found should return 404
-                assert response.status_code == 404
-                assert "不存在" in response.json()["detail"]
-
-                app.dependency_overrides.clear()
-
-    def test_character_in_characters_priority_over_key_people(self, app):
-        """Test that player_state.characters is checked first and affinity is validated."""
-        from src.api.deps import get_current_user_optional
-        from src.services.image_service import ImageService
-
-        # Character exists in BOTH characters (with low affinity) AND key_people
-        # Should use characters data and apply affinity check
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.characters = {
-            "林月如": {"name": "林月如", "affinity": 45}  # Low affinity
-        }
-        mock_player_state.player_name = "主角"
-        mock_player_state.character_settings = {
-            "relationships": {
-                "key_people": [{"name": "林月如", "role": "好友"}]  # Also in key_people
-            }
-        }
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-
-        mock_db_session = MagicMock()
-        mock_image = MagicMock()
-        mock_image.image_id = 123
-        mock_db_session.query.return_value.filter.return_value.order_by.return_value.first.return_value = (
-            mock_image
-        )
-
-        with patch("src.api.routers.collection.session_service") as mock_ss:
-            with patch("src.api.routers.collection.SessionLocal") as mock_db_class:
-                with patch.object(CollectionService, "verify_game_ownership") as mock_verify:
-                    with patch.object(ImageService, "regenerate_image") as mock_regenerate:
-                        mock_ss.get_or_restore.return_value = mock_session
-                        mock_db_class.return_value = mock_db_session
-                        mock_verify.return_value = mock_game
-                        mock_regenerate.return_value = [mock_image]
-
-                        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-
-                        test_client = TestClient(app)
-                        response = test_client.post(
-                            "/collection/1/characters/林月如/regenerate-image",
-                            json={"feedback": "换个发型"},
-                        )
-
-                        # Should check affinity from characters, not bypass
-                        assert response.status_code == 403
-                        assert "亲密度" in response.json()["detail"]
-
-                        app.dependency_overrides.clear()
+        assert response.status_code == expected, response.text
+        if expected == 200:
+            assert response.json()["success"] is True
+            assert response.json()["data"]["image_id"] != original.json()["data"]["image_id"]
+        else:
+            assert ("亲密度" if expected == 403 else "不存在") in response.json()["detail"]
 
 
 class TestRegenerateItemImageEndpoint:

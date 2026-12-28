@@ -1,8 +1,12 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { CollectionImage } from "./CollectionImage";
+import { FeedbackNotice } from "@/components/story101";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { LengthIndicator } from "@/components/ui/length-indicator";
+import { isWithinInputLimit } from "@/lib/inputLimits";
+import { INPUT_LIMITS } from "@/types/input-limits.generated";
 import {
   Dialog,
   DialogContent,
@@ -44,10 +48,8 @@ export function ItemDetail({
   regenerateFeedback,
   onRegenerateFeedbackChange,
   isDeleting,
+  error,
 }: ItemDetailProps) {
-  const [imageError, setImageError] = useState(false);
-  const handleImageError = useCallback(() => setImageError(true), []);
-
   if (!item) return null;
 
   return (
@@ -57,9 +59,9 @@ export function ItemDetail({
         overlayClassName="z-[80]"
         onCloseAutoFocus={onCloseAutoFocus}
       >
-        <DialogHeader className="px-6 pt-6 pb-2 flex-shrink-0">
-          <div className="flex items-start justify-between">
-            <div>
+        <DialogHeader className="pl-6 pr-14 pt-5 pb-2 flex-shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 [overflow-wrap:anywhere]">
               <DialogTitle className="flex items-center gap-2">
                 <Package className="w-5 h-5" />
                 {item.name}
@@ -76,7 +78,8 @@ export function ItemDetail({
             <Button
               variant="ghost"
               size="icon"
-              className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
+              className="h-9 w-9 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
+              aria-label={`删除物品${item.name}`}
               onClick={() => onOpenDeleteConfirm(item.name)}
               disabled={isDeleting}
             >
@@ -89,13 +92,12 @@ export function ItemDetail({
           <div className="space-y-4">
             {/* 图片 */}
             <div className="aspect-square rounded-lg bg-muted overflow-hidden">
-              {item.image_url && !imageError ? (
-                <img
+              {item.image_url ? (
+                <CollectionImage
+                  key={item.image_url}
                   src={item.image_url}
-                  alt={item.name}
+                  name={item.name}
                   className="w-full h-full object-cover"
-                  loading="lazy"
-                  onError={handleImageError}
                 />
               ) : (
                 <div className="w-full h-full flex items-center justify-center">
@@ -106,6 +108,8 @@ export function ItemDetail({
                 </div>
               )}
             </div>
+
+            {error && <FeedbackNotice tone="danger">{error}</FeedbackNotice>}
 
             {/* 生成按钮 */}
             <div className="space-y-2">
@@ -181,6 +185,7 @@ export function ItemDetail({
                     className="min-h-[80px] resize-none"
                     disabled={regeneratingImageFor === item.name}
                   />
+                  <LengthIndicator value={regenerateFeedback} limit={INPUT_LIMITS.feedback} />
                   <div className="flex gap-2">
                     <Button
                       variant="outline"
@@ -194,7 +199,7 @@ export function ItemDetail({
                     <Button
                       className="flex-1"
                       onClick={onSubmitRegenerate}
-                      disabled={!regenerateFeedback.trim() || regeneratingImageFor === item.name}
+                      disabled={!regenerateFeedback.trim() || !isWithinInputLimit(regenerateFeedback, INPUT_LIMITS.feedback) || regeneratingImageFor === item.name}
                     >
                       {regeneratingImageFor === item.name ? (
                         <>

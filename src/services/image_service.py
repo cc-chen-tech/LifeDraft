@@ -149,6 +149,8 @@ class ImageService:
         new_description: Optional[str] = None,
         defer_activation: bool = False,
         expected_origin: Optional[ImageWriteOrigin] = None,
+        *,
+        era_override: Optional[str] = None,
     ) -> List[ImageModel]:
         """重新生成图片（保持人物一致性）"""
         return self._character_service.regenerate_image(
@@ -158,7 +160,9 @@ class ImageService:
             defer_activation=defer_activation,
             expected_origin=expected_origin,
             build_description_func=self._build_description_from_settings,
-            extract_era_func=self._extract_era_from_settings,
+            extract_era_func=(
+                (lambda _: era_override) if era_override else self._extract_era_from_settings
+            ),
         )
 
     def regenerate_fresh_image(
@@ -580,6 +584,8 @@ class ImageService:
         description: str,
         era: str = "现代",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        defer_activation: bool = False,
     ) -> ImageModel:
         """生成地点图片"""
         logger.info(f"Generating location image: {name} for game {game_id}")
@@ -607,11 +613,15 @@ class ImageService:
                 storage_path=storage_path,
                 storage_type=storage_type,
                 metadata_json=metadata,
+                is_active=not defer_activation,
             )
 
             self.db.add(image_model)
+            self.db.flush()
+            asset = StoredImage.capture(image_model)
             self.db.commit()
-            self.db.refresh(image_model)
+            if asset.reload(self.db) is None:
+                raise ImageServiceError("图片已变更，请刷新后重试")
 
             return image_model
 
@@ -634,6 +644,8 @@ class ImageService:
         description: str,
         era: str = "现代",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        defer_activation: bool = False,
     ) -> ImageModel:
         """生成物品图片"""
         logger.info(f"Generating item image: {name} for game {game_id}")
@@ -661,11 +673,15 @@ class ImageService:
                 storage_path=storage_path,
                 storage_type=storage_type,
                 metadata_json=metadata,
+                is_active=not defer_activation,
             )
 
             self.db.add(image_model)
+            self.db.flush()
+            asset = StoredImage.capture(image_model)
             self.db.commit()
-            self.db.refresh(image_model)
+            if asset.reload(self.db) is None:
+                raise ImageServiceError("图片已变更，请刷新后重试")
 
             return image_model
 
