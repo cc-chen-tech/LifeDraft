@@ -22,7 +22,9 @@ def panel(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "IMAGE_LOCAL_PATH", tmp_path)
     monkeypatch.setattr(settings, "IMAGE_STORAGE_TYPE", "local")
     state = PlayerState(
-        player_name="主角", week=2, age=25,
+        player_name="主角",
+        week=2,
+        age=25,
         characters={"小林": {"name": "小林", "role": "画师"}, "小王": {"name": "小王"}},
         items={"铜镜": {"name": "铜镜"}},
         landmarks={"旧桥": {"name": "旧桥"}},
@@ -50,5 +52,3 @@ def image_bytes():
     output = io.BytesIO()
     PillowImage.new("RGB", (16, 16), color="blue").save(output, "PNG")
     return output.getvalue()
-
-

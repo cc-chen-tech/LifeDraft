@@ -7,20 +7,22 @@ import json
 import logging
 from concurrent.futures import Future
 from copy import deepcopy
-from typing import Any, Optional
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
 from src.api.schemas import CollectionImageStatus
-from src.database.models import (
-    CollectionImageJob as Job, Game, Image, PortraitCandidateSlot, PortraitSelection, SessionLocal,
-)
+from src.database.models import CollectionImageJob as Job
+from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SessionLocal
 from src.game.state import PlayerState
 from src.observability.request_context import bind_current_context
 from src.services.collection_service import (
-    CollectionService, EntityNotFoundError, PermissionDeniedError, collection_image_types,
+    CollectionService,
+    EntityNotFoundError,
+    PermissionDeniedError,
+    collection_image_types,
 )
 from src.services.image import ImageContentError, ImageProviderServiceError
 from src.services.image.ownership import ImageWriteConflict, StoredImage, lock_image_game
@@ -69,9 +71,11 @@ class ImageCommand:
             return {self.name: deepcopy(group[self.name])} if self.name in group else {}
 
         return PlayerState.model_construct(
-            player_name=state.player_name, save_branch=state.save_branch,
+            player_name=state.player_name,
+            save_branch=state.save_branch,
             character_settings=deepcopy(state.character_settings),
-            characters=selected(state.characters), items=selected(state.items),
+            characters=selected(state.characters),
+            items=selected(state.items),
             landmarks=selected(state.landmarks),
         )
 
@@ -89,14 +93,23 @@ def _expire(db: Session, game_id: int) -> None:
         Job.game_id == game_id, Job.active_key.isnot(None), Job.updated_at < cutoff
     )
     if expired.first():
-        expired.update({"active_key": None, "status": "failed", "error_code": "interrupted",
-                        "error_message": "图片生成中断，请重新生成。"}, synchronize_session=False)
+        expired.update(
+            {
+                "active_key": None,
+                "status": "failed",
+                "error_code": "interrupted",
+                "error_message": "图片生成中断，请重新生成。",
+            },
+            synchronize_session=False,
+        )
         db.commit()
 
 
 def pending_images(db: Session, game_id: int, user_id: int) -> list[CollectionImageStatus]:
     _expire(db, game_id)
-    rows = db.query(Job).filter_by(game_id=game_id, user_id=user_id).filter(Job.active_key.isnot(None))
+    rows = (
+        db.query(Job).filter_by(game_id=game_id, user_id=user_id).filter(Job.active_key.isnot(None))
+    )
     return [CollectionImageStatus.model_validate(row, from_attributes=True) for row in rows]
 
 
@@ -143,9 +156,17 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         raise ImageWriteConflict()
 
     created = datetime.utcnow()
-    job = Job(job_id=job_id, game_id=command.game_id, user_id=command.user_id,
-              entity_type=command.kind, name=command.name, active_key=key, created_at=created,
-              request_digest=command.digest, redraw=command.feedback is not None)
+    job = Job(
+        job_id=job_id,
+        game_id=command.game_id,
+        user_id=command.user_id,
+        entity_type=command.kind,
+        name=command.name,
+        active_key=key,
+        created_at=created,
+        request_digest=command.digest,
+        redraw=command.feedback is not None,
+    )
     if source and command.feedback is None:
         # A fresh click after a lost response can arrive after the first job already succeeded.
         job.status, job.image_id, job.active_key = "succeeded", source.image_id, None
@@ -153,9 +174,9 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     db.commit()
     if source is None or command.feedback is not None:
         try:
-            future = get_image_thread_pool().submit(bind_current_context(
-                _run, job_id, created, command, snapshot, source
-            ))
+            future = get_image_thread_pool().submit(
+                bind_current_context(_run, job_id, created, command, snapshot, source)
+            )
             return Submission(job_id, future)
         except RuntimeError as exc:
             _fail(db, job_id, created, exc)
@@ -167,10 +188,17 @@ def _source(db: Session, command: ImageCommand) -> Optional[StoredImage]:
         chosen = selected_portrait(db, command.game_id)
         if chosen is not None and chosen.entity_name == command.name:
             return StoredImage.capture(chosen)
-    image = db.query(Image).filter(
-        Image.game_id == command.game_id, Image.entity_name == command.name,
-        Image.image_type.in_(collection_image_types(command.kind)), Image.is_active.is_(True),
-    ).order_by(Image.created_at.desc(), Image.image_id.desc()).first()
+    image = (
+        db.query(Image)
+        .filter(
+            Image.game_id == command.game_id,
+            Image.entity_name == command.name,
+            Image.image_type.in_(collection_image_types(command.kind)),
+            Image.is_active.is_(True),
+        )
+        .order_by(Image.created_at.desc(), Image.image_id.desc())
+        .first()
+    )
     return StoredImage.capture(image) if image else None
 
 
@@ -185,20 +213,29 @@ def _fail(db: Session, job_id: str, created: datetime, error: Exception) -> None
     else:
         code, message = "image_generation_failed", "图片生成失败，请稍后重试。"
     logger.warning("Collection image job failed: code=%s error=%s", code, type(error).__name__)
-    db.query(Job).filter_by(job_id=job_id, created_at=created).filter(Job.active_key.isnot(None)).update(
+    db.query(Job).filter_by(job_id=job_id, created_at=created).filter(
+        Job.active_key.isnot(None)
+    ).update(
         {"active_key": None, "status": "failed", "error_code": code, "error_message": message},
         synchronize_session=False,
     )
     db.commit()
 
 
-def _run(job_id: str, created: datetime, command: ImageCommand,
-         state: PlayerState, source: Optional[StoredImage]) -> Optional[Exception]:
+def _run(
+    job_id: str,
+    created: datetime,
+    command: ImageCommand,
+    state: PlayerState,
+    source: Optional[StoredImage],
+) -> Optional[Exception]:
     with SessionLocal() as db:
         try:
-            claimed = db.query(Job).filter_by(
-                job_id=job_id, created_at=created, status="queued"
-            ).update({"status": "running"}, synchronize_session=False)
+            claimed = (
+                db.query(Job)
+                .filter_by(job_id=job_id, created_at=created, status="queued")
+                .update({"status": "running"}, synchronize_session=False)
+            )
             db.commit()
             if not claimed:
                 return None
@@ -219,21 +256,38 @@ def _run(job_id: str, created: datetime, command: ImageCommand,
         return None
 
 
-def _publish(db: Session, service: CollectionService, job_id: str, created: datetime,
-             command: ImageCommand, state: PlayerState, source: Optional[StoredImage],
-             asset: StoredImage) -> None:
+def _publish(
+    db: Session,
+    service: CollectionService,
+    job_id: str,
+    created: datetime,
+    command: ImageCommand,
+    state: PlayerState,
+    source: Optional[StoredImage],
+    asset: StoredImage,
+) -> None:
     # The provider wrote only an inactive candidate. Re-check the receipt, game
     # and exact image under the same lock as deletion before showing anything.
     db.expire_all()
     locked = lock_image_game(db, command.game_id)
     game = db.get(Game, command.game_id)
-    job = db.query(Job).filter_by(job_id=job_id, created_at=created, status="running").with_for_update().first()
+    job = (
+        db.query(Job)
+        .filter_by(job_id=job_id, created_at=created, status="running")
+        .with_for_update()
+        .first()
+    )
     candidate = asset.reload(db, for_update=True)
     valid = (
-        locked and game is not None and game.user_id in (None, command.user_id)
-        and job is not None and job.request_digest == command.digest
-        and candidate is not None and not candidate.is_active
-        and asset.game_id == command.game_id and asset.image_type in collection_image_types(command.kind)
+        locked
+        and game is not None
+        and game.user_id in (None, command.user_id)
+        and job is not None
+        and job.request_digest == command.digest
+        and candidate is not None
+        and not candidate.is_active
+        and asset.game_id == command.game_id
+        and asset.image_type in collection_image_types(command.kind)
         and candidate.entity_name == command.name
         and saved_scene_state(db, command.game_id).get("save_branch") == state.save_branch
         and _source(db, command) == source
@@ -254,12 +308,12 @@ def _publish(db: Session, service: CollectionService, job_id: str, created: date
             raise ImageWriteConflict()
         previous.is_active = False
         if source.entity_key == "player_main":
-            db.query(PortraitCandidateSlot).filter_by(image_id=source.image_id, status="ready").update(
-                {"image_id": asset.image_id}, synchronize_session=False
-            )
-            db.query(PortraitSelection).filter_by(game_id=command.game_id, image_id=source.image_id).update(
-                {"image_id": asset.image_id}, synchronize_session=False
-            )
+            db.query(PortraitCandidateSlot).filter_by(
+                image_id=source.image_id, status="ready"
+            ).update({"image_id": asset.image_id}, synchronize_session=False)
+            db.query(PortraitSelection).filter_by(
+                game_id=command.game_id, image_id=source.image_id
+            ).update({"image_id": asset.image_id}, synchronize_session=False)
             candidate.is_primary = previous.is_primary
     candidate.is_active = True
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None

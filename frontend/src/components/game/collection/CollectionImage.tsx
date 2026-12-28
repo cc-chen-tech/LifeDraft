@@ -21,5 +21,7 @@ export function CollectionImage({ src, name, className, fallback }: {
       </div>
     );
   }
+  // The same-origin file route needs the reader's session cookie.
+  // eslint-disable-next-line @next/next/no-img-element
   return <img src={src} alt={name} className={className} loading="lazy" onError={() => setFailed(true)} />;
 }

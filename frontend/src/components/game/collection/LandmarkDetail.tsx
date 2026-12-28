@@ -45,9 +45,9 @@ export function LandmarkDetail({
         overlayClassName="z-[80]"
         onCloseAutoFocus={onCloseAutoFocus}
       >
-        <DialogHeader className="px-6 pt-6 pb-2 flex-shrink-0">
-          <div className="flex items-start justify-between">
-            <div>
+        <DialogHeader className="pl-6 pr-14 pt-5 pb-2 flex-shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 [overflow-wrap:anywhere]">
               <DialogTitle className="flex items-center gap-2">
                 <MapPin className="w-5 h-5" />
                 {landmark.name}
@@ -64,7 +64,7 @@ export function LandmarkDetail({
             <Button
               variant="ghost"
               size="icon"
-              className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
+              className="h-9 w-9 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
               aria-label={`删除标志物${landmark.name}`}
               onClick={() => onOpenDeleteConfirm(landmark.name)}
               disabled={isDeleting}

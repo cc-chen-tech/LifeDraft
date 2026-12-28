@@ -57,6 +57,13 @@
 - 服务：`src/services/image_service.py`  
 - 存储：`src/services/image_storage.py`
 
+### 收集面板报错或图片迟迟不出现
+
+1. 遇到 Safari `Load failed`，先核对浏览器请求、Nginx 499 和应用完成时间。连接断开后，服务端仍可能已经保存图片或删除条目。
+2. 用同一用户和存档查询图片任务。正在生成时可以关闭面板，重新打开后会继续查询。任务中断超过 15 分钟后，下一次查询会标记失败，不会自动发起可能付费的生成。
+3. 任务成功但图片无法显示时，点“重新加载图片”重读已有文件。排查 `/api/images/file/` 的 HTTP 状态、存储路径和文件可读性。标志物兼容 `location` 与历史 `landmark` 两种记录。
+4. 删除后人物再次出现时，核对存档的 `collection_exclusions` 和对应日期 `postprocessing.entities_materialized`。历史记录只用于排查，禁止根据网络错误批量重放删除。
+
 ## 5) 故事朗读生成失败或不可播放
 
 先检查 MiniMax TTS 配置和章节任务状态：

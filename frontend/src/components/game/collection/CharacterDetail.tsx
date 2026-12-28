@@ -57,9 +57,9 @@ export function CharacterDetail({
         closeButtonLabel={`关闭${character.name}人物详情`}
         onCloseAutoFocus={onCloseAutoFocus}
       >
-        <DialogHeader className="px-6 pt-6 pb-2 flex-shrink-0">
-          <div className="flex items-start justify-between">
-            <div>
+        <DialogHeader className="pl-6 pr-14 pt-5 pb-2 flex-shrink-0">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0 [overflow-wrap:anywhere]">
               <DialogTitle className="flex items-center gap-2">
                 <User className="w-5 h-5" />
                 {character.name}
@@ -73,7 +73,7 @@ export function CharacterDetail({
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
+                className="h-9 w-9 shrink-0 text-destructive hover:text-destructive hover:bg-destructive/10"
                 onClick={() => onOpenDeleteConfirm(character.name)}
                 disabled={isDeleting}
                 aria-label={`删除人物${character.name}`}

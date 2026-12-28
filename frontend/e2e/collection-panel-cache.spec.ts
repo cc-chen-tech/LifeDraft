@@ -385,3 +385,52 @@ test.describe('真实游戏页收集自动识别', () => {
     expect(collectionDetailsCalls).toBeGreaterThanOrEqual(2);
   });
 });
+
+test('收集在服务器成功但生图和删除回包丢失时只写一次', async ({ page, context }) => {
+  const gameId = await ensureActiveGame(page, context, { player_name: '收集测试角色' });
+  const base = `/api/collection/${gameId}`;
+  // The normal E2E backend supplies the local image provider. Keep authentication,
+  // the API proxy, storage and both writes real. Only drop their responses.
+  const name = '林画师';
+  for (const [type, entry] of [['characters', name], ['items', '铜镜']]) {
+    const created = await page.request.post(`${base}/${type}/create`, { data: { name: entry } });
+    expect(created.status(), await created.text()).toBe(200);
+  }
+
+  let operation = '';
+  const writes: number[] = [];
+  const reads: string[] = [];
+  await page.route(`**${base}/characters/**`, async (route) => {
+    const request = route.request();
+    if (request.method() === 'POST') operation = request.headers()['x-operation-id'];
+    const response = await route.fetch();
+    writes.push(response.status());
+    await route.abort('failed');
+  });
+  page.on('request', request => {
+    if (request.url().includes(`${base}/image-jobs/`)) reads.push(new URL(request.url()).pathname);
+  });
+
+  await page.goto(`/play?gameId=${gameId}`);
+  const panel = await openCollectionPanel(page);
+  const row = panel.getByRole('button', { name: `查看人物：${name}` });
+  await row.click();
+  await page.getByRole('button', { name: '生成图片', exact: true }).click();
+  const portrait = page.getByRole('dialog', { name, exact: true }).getByRole('img', { name });
+  await expect(portrait).toBeVisible({ timeout: 20_000 });
+  await expect.poll(() => portrait.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+  expect(operation).toBeTruthy();
+  expect(reads).toContain(`${base}/image-jobs/${operation}`);
+  await page.getByRole('button', { name: `关闭${name}人物详情` }).click();
+  await expect(row.getByText('有图')).toBeVisible();
+  await panel.getByRole('button', { name: `删除人物${name}` }).click();
+  const confirm = page.getByRole('dialog', { name: '确认删除' });
+  await confirm.getByRole('button', { name: '删除', exact: true }).click();
+  await expect(confirm).toBeHidden();
+  await expect(row).toHaveCount(0);
+  await expect(panel.getByRole('alert')).toHaveCount(0);
+  expect(writes).toEqual([202, 200]);
+  const after = await page.request.get(`${base}/details`);
+  expect(after.ok()).toBeTruthy();
+  expect((await after.json()).characters.map((entry: { name: string }) => entry.name)).not.toContain(name);
+});
