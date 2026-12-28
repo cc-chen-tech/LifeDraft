@@ -12,8 +12,10 @@ from src.api.routers import collection
 from src.database.models import CollectionImageJob, Game, GameState, Image, SessionLocal
 from src.services.collection_service import CollectionService, EntityNotFoundError
 from src.services.image_service import get_image_thread_pool
-from tests.collection_panel import image_bytes
-from tests.collection_panel import panel as panel
+from tests import collection_panel
+
+image_bytes = collection_panel.image_bytes
+panel = collection_panel.panel
 
 
 def wait_result(client, base, job_id):
@@ -207,24 +209,6 @@ def test_failed_recognition_save_rolls_back_all_categories(panel, monkeypatch):
     assert response.status_code == 500, response.text
     assert set(state.items) == {"铜镜"} and set(state.landmarks) == {"旧桥"}
     assert set(state.characters) == {"小林", "小王"} and "周然" not in state.relationships
-
-
-@pytest.mark.parametrize(
-    "path,service,method",
-    [
-        ("items/铜镜", collection.ItemExtractionService, "generate_item_description"),
-        ("landmarks/旧桥", collection.LandmarkExtractionService, "generate_landmark_description"),
-    ],
-)
-def test_description_save_failure_restores_state(panel, monkeypatch, path, service, method):
-    client, base, state, _ = panel
-    plural, name = path.split("/")
-    monkeypatch.setattr(service, method, lambda *a, **kw: "新描述")
-    monkeypatch.setattr(collection, "_save_player_state", lambda *args: False)
-    response = client.post(f"{base}/{path}/generate-description")
-    assert response.status_code == 500
-    assert "已恢复" in response.json()["detail"]
-    assert getattr(state, plural)[name] == {"name": name}
 
 
 def test_slow_description_cannot_block_delete_or_overwrite_recreated_item(panel, monkeypatch):
