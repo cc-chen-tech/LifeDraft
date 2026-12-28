@@ -24,6 +24,7 @@ from src.api.schemas import (GenerateAttributesRequest,
                              RelationshipsSummaryRequest)
 from src.game.character_creation import CharacterCreator
 from src.observability.request_context import bind_current_context
+from src.observability.story_policy_shadow import observe_story
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -194,7 +195,19 @@ def _opening_frame(event: str, data: Any) -> str:
 
 
 def _opening_error(
-    story: str, budget: NarrativeBudget, finish_reason: Optional[str] = None
+    story: str, budget: NarrativeBudget, finish_reason: Optional[str] = None,
+    *, phase: str = "assembled",
+) -> Optional[str]:
+    error = _check_opening(story, budget, finish_reason)
+    observe_story(
+        story, entry="opening", phase=phase, old_action="reject" if error else "accept",
+        language=budget.language, budget=budget,
+    )
+    return error
+
+
+def _check_opening(
+    story: str, budget: NarrativeBudget, finish_reason: Optional[str]
 ) -> Optional[str]:
     if not is_plain_narrative(story, "opening_story"):
         return "Opening story stream completed without story text"
@@ -259,7 +272,7 @@ def _cached_opening(key: str, budget: NarrativeBudget) -> Optional[str]:
         not entry.get("generating")
         and isinstance(result, str)
         and time.time() - entry.get("timestamp", 0) < 300
-        and not _opening_error(result, budget)
+        and not _opening_error(result, budget, phase="cache_read")
     ):
         return result
     return None

@@ -66,6 +66,7 @@ from src.ai.story_validation import (
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
+from src.observability.story_policy_shadow import observe_story
 
 if TYPE_CHECKING:
     from src.ai.cache import EventCache
@@ -319,6 +320,8 @@ class StoryGenerator:
         *,
         language: str,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        shadow_state: Optional[Dict[str, Any]] = None,
+        shadow_settings: Optional[Dict[str, Any]] = None,
         **call_kwargs: Any,
     ) -> str:
         """Generate required round prose in non-thinking mode and reject blanks."""
@@ -334,6 +337,13 @@ class StoryGenerator:
             narrative_body(provider_story),
             language=language,
         )
+        if not story_text or story_text != provider_story:
+            observe_story(
+                provider_story or "", entry="round", phase="normalize",
+                old_action="normalize" if story_text else "reject", language=language,
+                owner=self, budget=generation_tracker.budget if generation_tracker else None,
+                state=shadow_state, settings=shadow_settings,
+            )
         if not story_text.strip():
             raise _EmptyStoryProviderOutput("Story provider returned empty text")
         return story_text
@@ -656,12 +666,24 @@ class StoryGenerator:
                     generation_tracker=generation_tracker,
                 )
 
-                story_text = normalize_generated_story(narrative_body(story_text), language=language)
+                raw_story = story_text
+                story_text = normalize_generated_story(narrative_body(raw_story), language=language)
+                if not story_text or story_text != raw_story:
+                    observe_story(
+                        raw_story, entry="legacy", phase="normalize", language=language,
+                        old_action="normalize" if story_text else "reject",
+                        owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+                    )
                 if not story_text:
                     raise _EmptyStoryProviderOutput("Story provider returned empty text")
                 if narrative_budget is not None:
                     correction = length_correction(story_text, narrative_budget)
                     if correction:
+                        observe_story(
+                            story_text, entry="legacy", phase="length", old_action="reject",
+                            language=language, owner=self, state=player_state,
+                            settings=character_settings, budget=narrative_budget,
+                        )
                         raise ValueError(f"story_too_long. {correction}")
                 logger.info(f"Generated story with {len(story_text)} characters")
 
@@ -675,6 +697,11 @@ class StoryGenerator:
                     character_settings=character_settings,
                     available_people=available_people_names,
                     language=language,
+                )
+                observe_story(
+                    story_text, entry="legacy", phase="quick", language=language,
+                    old_action="accept" if quick_result.passed else "reject",
+                    owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
                 )
                 if not quick_result.passed:
                     raise ValueError("; ".join(quick_result.issues))
@@ -1056,6 +1083,13 @@ class StoryGenerator:
                 warnings=result.warnings,
                 source="quick_validator",
             )
+            if model_draft:
+                observe_story(
+                    candidate, entry="round", phase="quick", language=language,
+                    old_action="accept" if result.passed else "reject", owner=self,
+                    state=player_state, settings=character_settings, budget=narrative_budget,
+                    required_people=required_people_names,
+                )
             emit_diagnostic("story_validation", phase="quick", outcome="passed" if result.passed else "rejected",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, finding_codes=[f.code for f in result.findings])
@@ -1131,7 +1165,9 @@ class StoryGenerator:
                 emit_diagnostic("story_candidate", phase="provider", outcome="started",
                                 attempt=provider_requests_used, max_attempts=max_story_requests)
                 try:
-                    candidate = self._call_required_round_story(**kwargs)
+                    candidate = self._call_required_round_story(
+                        shadow_state=player_state, shadow_settings=character_settings, **kwargs
+                    )
                 except Exception as exc:
                     emit_diagnostic("story_candidate", phase="provider", outcome="failed", error=exc,
                                     attempt=provider_requests_used, max_attempts=max_story_requests)
@@ -1140,7 +1176,13 @@ class StoryGenerator:
                                 attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
             return candidate
 
-        def _emit_selected_story(candidate: str) -> None:
+        def _emit_selected_story(candidate: str, *, local_opening: bool = False) -> None:
+            observe_story(
+                candidate, entry="safe_first_day" if local_opening else "round", phase="selected",
+                old_action="accept", language=language, owner=None if local_opening else self,
+                state=player_state, settings=character_settings, budget=narrative_budget,
+                required_people=required_people_names,
+            )
             emit_diagnostic("story_generation", phase="accepted", outcome="passed",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, persisted=False)
@@ -1987,6 +2029,12 @@ class StoryGenerator:
                             diagnostic_report=diagnostic_report,
                             attempt=attempt,
                         )
+                    observe_story(
+                        story_text, entry="round", phase="harness", language=language,
+                        old_action="reject" if terminal_validation_failed else "accept",
+                        owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+                        required_people=required_people_names,
+                    )
                     if should_retry:
                         emit_diagnostic("story_retry", phase="harness", outcome="retrying",
                                         game_id=player_state.get("game_id"), operation_id=generation_operation_id,
@@ -2346,7 +2394,7 @@ class StoryGenerator:
                     emit_diagnostic("story_fallback", phase="selection", outcome="accepted",
                                     game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                     attempt=provider_requests_used, used_fallback=True, reason="safe_first_day")
-                    _emit_selected_story(safe_opening)
+                    _emit_selected_story(safe_opening, local_opening=True)
                     return event
                 logger.warning("Safe first-day opening rejected count=%d", len(safe_result.issues))
 
@@ -2566,6 +2614,7 @@ class StoryGenerator:
         story_call: Optional[Callable[..., str]] = None,
         validation_observer: Optional[Callable[[Any, str, str], None]] = None,
         selection_only: bool = False,
+        shadow_entry: str = "round",
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2608,6 +2657,11 @@ class StoryGenerator:
 
             if validation_observer is not None:
                 validation_observer(validation, "initial", story_text)
+            observe_story(
+                story_text, entry=shadow_entry, phase="review", language=language,
+                old_action="accept" if validation.passed or not validation.has_critical_issues else "reject",
+                review=validation, owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+            )
             if validation.passed:
                 return story_text
 
@@ -2735,6 +2789,11 @@ class StoryGenerator:
                 )
                 if validation_observer is not None:
                     validation_observer(repaired_validation, "repair", retry_story)
+                observe_story(
+                    retry_story, entry=shadow_entry, phase="review", language=language,
+                    old_action="accept" if repaired_validation.passed or not repaired_validation.has_critical_issues else "reject",
+                    review=repaired_validation, owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+                )
                 if (
                     repaired_validation.passed
                     or not repaired_validation.has_critical_issues

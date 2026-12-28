@@ -235,8 +235,17 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
         )
         return str(result or "").strip()
 
+    def observe_fixture(text: str, issue: str) -> None:
+        from src.observability.story_policy_shadow import observe_story
+
+        observe_story(
+            text, entry="smoke_opening" if opening else "smoke_continuation", phase="fixture",
+            old_action="reject" if issue else "accept", language="en", owner=generator,
+        )
+
     text = sample(prompt)
     issue = _english_fixture_issue(text, opening=opening)
+    observe_fixture(text, issue)
     if not issue:
         return text
     # Retry just this stage once, keeping the accepted opening for a continuation.
@@ -248,6 +257,7 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
     )
     text = sample(f"Try again. {correction} Finish each sentence with punctuation.\n\n{prompt}")
     issue = _english_fixture_issue(text, opening=opening)
+    observe_fixture(text, issue)
     if issue:
         raise ValueError(issue)
     return text

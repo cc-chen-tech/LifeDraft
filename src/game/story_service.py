@@ -13,12 +13,13 @@ from src.ai.budgets import (
     resolve_scene_budget,
 )
 from src.ai.generator import EventGenerator
-from src.ai.narrative_body import require_narrative
+from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
+from src.observability.story_policy_shadow import observe_story, shadow_source
 
 logger = logging.getLogger(__name__)
 
@@ -61,12 +62,25 @@ class StoryService:
                 request_timeout=tracker.cap_timeout(STORY_CONTINUATION_REQUEST_TIMEOUT_SECONDS),
                 generation_tracker=tracker,
             )
-            body = require_narrative(text, "story_continuation")
-            normalized = normalize_generated_story(body, language=self.language)
-            return require_narrative(normalized, "story_continuation")
+            try:
+                body = require_narrative(text, "story_continuation")
+                normalized = normalize_generated_story(body, language=self.language)
+                result = require_narrative(normalized, "story_continuation")
+            except MissingNarrativeBody:
+                observe_story(
+                    text, entry="choice", phase="normalize", old_action="reject",
+                    language=self.language, owner=self.ai_generator, budget=tracker.budget,
+                )
+                raise
+            if text != normalized:
+                observe_story(
+                    text, entry="choice", phase="normalize", old_action="normalize",
+                    language=self.language, owner=self.ai_generator, budget=tracker.budget,
+                )
+            return result
 
         return generate_bounded_prose(
-            prompt, tracker, generate, status_callback=status_callback
+            prompt, tracker, generate, status_callback=status_callback, shadow_owner=self.ai_generator
         )
 
     def generate_story_continuation(
@@ -122,32 +136,33 @@ class StoryService:
             )
 
             sys_prompt = get_system_prompt("story_continuation", self.language)
-            continuation = self._continuation_draft(
-                prompt, sys_prompt, generation_tracker, 0.8, status_callback
-            )
-            logger.debug(f"Generated story continuation: {len(continuation)} chars")
+            with shadow_source("custom_choice" if is_custom else "choice"):
+                continuation = self._continuation_draft(
+                    prompt, sys_prompt, generation_tracker, 0.8, status_callback
+                )
+                logger.debug(f"Generated story continuation: {len(continuation)} chars")
 
-            continuation = self._quick_validate_and_retry_continuation(
-                continuation=continuation,
-                character_settings=character_settings or {},
-                player_name=str((player_state or {}).get("player_name") or "").strip(),
-                original_prompt=prompt,
-                sys_prompt=sys_prompt,
-                status_callback=status_callback,
-                generation_tracker=generation_tracker,
-            )
-
-            # ★ 一致性校验：检查结果故事是否与世界模型一致
-            if player_state and continuation:
-                continuation = self._validate_and_retry_continuation(
+                continuation = self._quick_validate_and_retry_continuation(
                     continuation=continuation,
-                    player_state=player_state,
                     character_settings=character_settings or {},
+                    player_name=str((player_state or {}).get("player_name") or "").strip(),
                     original_prompt=prompt,
                     sys_prompt=sys_prompt,
                     status_callback=status_callback,
                     generation_tracker=generation_tracker,
                 )
+
+                # ★ 一致性校验：检查结果故事是否与世界模型一致
+                if player_state and continuation:
+                    continuation = self._validate_and_retry_continuation(
+                        continuation=continuation,
+                        player_state=player_state,
+                        character_settings=character_settings or {},
+                        original_prompt=prompt,
+                        sys_prompt=sys_prompt,
+                        status_callback=status_callback,
+                        generation_tracker=generation_tracker,
+                    )
 
             continuation = normalize_generated_story(continuation, language=self.language)
             check_prose_limit(continuation, budget)
@@ -200,14 +215,26 @@ class StoryService:
             available_people=available_people_names,
             language=self.language,
         )
+
+        def observe_quick(text: str, action: str) -> None:
+            observe_story(
+                text, entry="choice", phase="quick", language=self.language, old_action=action,
+                owner=self.ai_generator, player=player_name, settings=character_settings,
+                budget=generation_tracker.budget,
+            )
+
         if result.passed:
+            observe_quick(continuation, "accept")
             return continuation
 
         logger.warning("Continuation quick validation failed count=%d", len(result.issues))
         if not allow_retry:
             if self._has_only_perspective_issues(result.issues):
+                observe_quick(continuation, "accept")
                 return continuation
+            observe_quick(continuation, "reject")
             raise StoryContinuationFailure("Choice revision failed quick validation")
+        observe_quick(continuation, "reject")
         if status_callback:
             status_callback("retrying")
             status_callback("retry")
@@ -242,6 +269,7 @@ class StoryService:
             language=self.language,
         )
         if retry_result.passed:
+            observe_quick(retry_continuation, "accept")
             return retry_continuation
 
         logger.warning("Continuation quick retry failed count=%d", len(retry_result.issues))
@@ -252,7 +280,9 @@ class StoryService:
             logger.warning(
                 "[StoryContinuation] Accepting retry with perspective-only issues"
             )
+            observe_quick(retry_continuation, "accept")
             return retry_continuation
+        observe_quick(retry_continuation, "reject")
         raise ValueError(
             "Choice continuation quick validation failed: "
             + "; ".join(retry_result.issues)
@@ -356,7 +386,7 @@ class StoryService:
         budget = generation_tracker.budget
 
         def judge(story: str) -> ValidationResult:
-            return validator.validate_story(
+            result = validator.validate_story(
                 story_text=story,
                 world_model=world_model,
                 player_state_dict=player_state if isinstance(player_state, dict) else state.to_dict(),
@@ -366,6 +396,12 @@ class StoryService:
                 generation_tracker=generation_tracker,
                 max_output_tokens=budget.max_output_tokens,
             )
+            observe_story(
+                story, entry="choice", phase="review", language=self.language,
+                old_action="reject" if result.has_critical_issues else "accept", review=result,
+                owner=self.ai_generator, state=player_state, settings=character_settings, budget=budget,
+            )
+            return result
 
         validation = judge(continuation)
         if not validation.has_critical_issues:
@@ -629,15 +665,35 @@ class StoryService:
                     ),
                 )
                 if result:
-                    body = require_narrative(result.get("story_continuation"), "story_continuation")
+                    raw_body = result.get("story_continuation")
+                    try:
+                        body = require_narrative(raw_body, "story_continuation")
+                    except MissingNarrativeBody:
+                        observe_story(
+                            raw_body if isinstance(raw_body, str) else "", entry="custom_choice",
+                            phase="normalize", old_action="reject", language=self.language,
+                            owner=self.ai_generator, state=current_state, settings=character_settings,
+                            budget=budget,
+                        )
+                        raise
                     result["story_continuation"] = body
                     correction = length_correction(body, budget)
                     if correction:
+                        observe_story(
+                            body, entry="custom_choice", phase="length", old_action="reject",
+                            language=self.language, owner=self.ai_generator, state=current_state,
+                            settings=character_settings, budget=budget,
+                        )
                         last_error = f"story_too_long. {correction}"
                         continue
                     validation_error = self._validate_custom_choice_result_story(
                         result,
                         character_settings or {},
+                    )
+                    observe_story(
+                        result.get("story_continuation", ""), entry="custom_choice", phase="quick",
+                        old_action="reject" if validation_error else "accept", language=self.language,
+                        owner=self.ai_generator, state=current_state, settings=character_settings, budget=budget,
                     )
                     if validation_error:
                         last_error = validation_error

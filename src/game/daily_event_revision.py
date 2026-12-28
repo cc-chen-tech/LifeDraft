@@ -10,6 +10,7 @@ from typing import Any, Optional
 from src.ai.models import GameEvent
 from src.game.story_edit import StoryEdit, StoryEditConflict, require_source_event
 from src.game.story_scene_version import mark_scene_replacement
+from src.observability.story_policy_shadow import shadow_source
 
 
 def _require_current(loop: Any) -> GameEvent:
@@ -100,11 +101,12 @@ def regenerate_daily_event_atomically(
         replacement_operation_id = operation_id or uuid.uuid4().hex
         loop._active_daily_replacement_operation_id = replacement_operation_id
         try:
-            candidate: Optional[GameEvent] = loop.generate_round_event(
-                force_regenerate=True,
-                operation_id=replacement_operation_id,
-                **generation_kwargs,
-            )
+            with shadow_source("daily_regenerate"):
+                candidate: Optional[GameEvent] = loop.generate_round_event(
+                    force_regenerate=True,
+                    operation_id=replacement_operation_id,
+                    **generation_kwargs,
+                )
             if candidate is None:
                 raise ValueError("invalid_daily_event_candidate")
             if not candidate.event_description or len(candidate.options) < 2:
