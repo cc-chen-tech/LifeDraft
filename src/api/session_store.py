@@ -242,6 +242,8 @@ class SessionStore:
             pass
 
         with self._lock:
+            if isinstance(game_loop, GameLoop):
+                game_loop.resume_period_summaries()
             existing_session = self._sessions.get(key)
             if (
                 existing_session is not None
@@ -251,6 +253,8 @@ class SessionStore:
             ):
                 # ★ Preserve cache: Update game_loop reference but keep cached options
                 if existing_session.game_loop is not game_loop:
+                    if isinstance(existing_session.game_loop, GameLoop):
+                        existing_session.game_loop.cancel_period_summaries()
                     existing_session.event_generation = EventGenerationCoordinator()
                     existing_session.life_summary = None
                 existing_session.game_loop = game_loop
@@ -327,7 +331,10 @@ class SessionStore:
 
     def _retire_locked(self, key: str) -> None:
         # A worker can hold the old wrapper after logout, restore or eviction.
-        self._sessions.pop(key).retired = True
+        session = self._sessions.pop(key)
+        session.retired = True
+        if isinstance(session.game_loop, GameLoop):
+            session.game_loop.cancel_period_summaries()
 
     def _maybe_cleanup(self):
         """Periodically remove expired sessions."""

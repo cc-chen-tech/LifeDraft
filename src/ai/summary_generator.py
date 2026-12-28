@@ -4,9 +4,10 @@ Handles story compression, weekly summaries, four-week summaries,
 and yearly summaries.
 """
 
+import json
 import logging
 import re as _re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from src.ai.budgets import (
     InformationBudget,
@@ -17,7 +18,10 @@ from src.ai.budgets import (
 from src.ai.client import AIClient
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.system_prompts import get_system_prompt
+from src.ai.summary_quality import usable_summary
 from src.ai.utils import extract_json
+from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, pack
+from src.utils.financial_narrative import sanitize_authoritative_financial_clauses
 
 if TYPE_CHECKING:
     from src.game.world_projection_schema import WorldProjectionPayload
@@ -212,6 +216,42 @@ class SummaryGenerator:
             return cls(client)
         return cls(_LegacyCompletionClientAdapter(generator))  # type: ignore[arg-type]
 
+    @classmethod
+    def _checked_text(
+        cls, value: Any, budget: InformationBudget, *, intermediate: bool = False,
+        allow_envelope: bool = False,
+    ) -> str:
+        """Never settle a reward or mark extraction complete on a placeholder."""
+        if not isinstance(value, str):
+            raise ValueError("invalid summary type")
+        wrapped = _re.sub(r"^```(?:json)?\s*|\s*```$", "", value.strip(), flags=_re.I)
+        if wrapped.startswith("{") or (wrapped.startswith("[") and wrapped.endswith("]")):
+            data = json.loads(wrapped)
+            if (not isinstance(data, dict) or not isinstance(data.get("summary"), str)
+                    or (not allow_envelope and set(data) != {"summary"})):
+                raise ValueError("unexpected nested summary structure")
+            value = data["summary"]
+            if not usable_summary(value):
+                raise ValueError("invalid nested summary")
+        cleaned = cls._clean_summary_text(value)
+        if not usable_summary(cleaned):
+            raise ValueError("invalid summary content")
+        if intermediate:
+            return cleaned
+        compact = compact_display_summary(cleaned, budget)
+        if not usable_summary(compact):
+            raise ValueError("summary exceeds available space")
+        return compact
+
+    @classmethod
+    def _safe_fallback(cls, story: str, language: str) -> str:
+        """Preserve qualitative prose even when both structured attempts fail."""
+        safe = sanitize_authoritative_financial_clauses(story)
+        try:
+            return cls._checked_text(safe, resolve_information_budget("week", language))
+        except ValueError:
+            return display_summary_overflow_fallback(language)
+
     def generate_display_summary(
         self,
         *,
@@ -220,8 +260,35 @@ class SummaryGenerator:
         language: str,
         fallback: str,
         temperature: float = 0.7,
+        evidence: Optional[list[str]] = None,
+        intermediate: bool = False,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """Generate recoverable display prose using the shared localized budget."""
+        if evidence:
+            # A missing four-week review may expose a whole year of original
+            # chapters. Reduce only the overflow, preserving their input order.
+            windows = pack(Evidence(0, 0, text) for text in evidence)
+            while len(windows) > 1:
+                children = []
+                instruction = (
+                    "依时间总结这一段已发生的故事，保留主要人物、选择、转折、后果与未决事项。只返回正文。"
+                    if language == "zh" else
+                    "Summarize this part chronologically. Keep the people, choices, consequences and open questions. Return only the text."
+                )
+                for window in windows:
+                    child = self.generate_display_summary(
+                        summary_kind="month", prompt=f"{instruction}\n\n{window.text}",
+                        language=language, fallback="", temperature=temperature, intermediate=True,
+                        is_current=is_current,
+                    )
+                    if not child or len(child) >= EVIDENCE_MAX_CHARS // 2:
+                        return fallback
+                    children.append(Evidence(0, 0, child))
+                windows = pack(children)
+            prompt = f"{prompt}\n\n{windows[0].text}"
+        if is_current and not is_current():
+            return fallback
         budget = resolve_information_budget(summary_kind, language)
         user_prompt = f"{prompt}\n\n{format_information_budget_requirement(summary_kind, language)}"
         try:
@@ -233,8 +300,9 @@ class SummaryGenerator:
                 max_tokens=2048,
                 language=language,
             )
-            cleaned = self._clean_summary_text(summary)
-            return compact_display_summary(cleaned, budget) or fallback
+            return self._checked_text(
+                summary, budget, intermediate=intermediate, allow_envelope=True,
+            )
         except Exception as exc:
             logger.warning(
                 "Display summary generation failed for %s: %s", summary_kind, exc
@@ -304,9 +372,8 @@ class SummaryGenerator:
                 # Try to parse as JSON
                 data = extract_json(content)
                 if data and "summary" in data:
-                    summary = self._clean_summary_text(data["summary"])
-                    summary = compact_display_summary(
-                        summary, resolve_information_budget("week", language)
+                    summary = self._checked_text(
+                        data["summary"], resolve_information_budget("week", language)
                     )
                     storyline_updates = data.get("storyline_updates", [])
                     fact_updates = data.get("fact_updates", [])
@@ -342,8 +409,7 @@ class SummaryGenerator:
                     summary_text = self._extract_summary_from_raw(
                         content, story, language
                     )
-                    summary_text = self._clean_summary_text(summary_text)
-                    summary_text = compact_display_summary(
+                    summary_text = self._checked_text(
                         summary_text, resolve_information_budget("week", language)
                     )
                     logger.info(f"Fallback summary: {len(summary_text)} chars")
@@ -361,9 +427,7 @@ class SummaryGenerator:
                 logger.warning(f"Attempt {attempt + 1}/2 failed: {e}")
 
         logger.error("compress_story failed after 2 attempts, using sentence fallback")
-        fallback = compact_display_summary(
-            story, resolve_information_budget("week", language)
-        )
+        fallback = self._safe_fallback(story, language)
         return {
             "summary": fallback,
             "storyline_updates": [],
@@ -424,11 +488,8 @@ class SummaryGenerator:
 
                 data = extract_json(content)
                 if isinstance(data, dict) and isinstance(data.get("summary"), str):
-                    summary = self._clean_summary_text(data["summary"])
-                    if not summary.strip():
-                        raise ValueError("empty narrative summary")
-                    summary = compact_display_summary(
-                        summary, resolve_information_budget("week", language)
+                    summary = self._checked_text(
+                        data["summary"], resolve_information_budget("week", language)
                     )
                     storyline_updates = data.get("storyline_updates", [])
                     if not isinstance(storyline_updates, list) or not all(
@@ -458,8 +519,7 @@ class SummaryGenerator:
                     summary_text = self._extract_summary_from_raw(
                         content, story, language
                     )
-                    summary_text = self._clean_summary_text(summary_text)
-                    summary_text = compact_display_summary(
+                    summary_text = self._checked_text(
                         summary_text, resolve_information_budget("week", language)
                     )
                     return {
@@ -476,9 +536,7 @@ class SummaryGenerator:
         logger.error(
             "[Narrative] compress_narrative failed after 2 attempts, using sentence fallback"
         )
-        fallback = compact_display_summary(
-            story, resolve_information_budget("week", language)
-        )
+        fallback = self._safe_fallback(story, language)
         return {
             "extraction_failed": True,
             "summary": fallback,
@@ -685,9 +743,8 @@ class SummaryGenerator:
 
                 data = extract_json(content)
                 if data and isinstance(data, dict) and "summary" in data:
-                    summary = self._clean_summary_text(data["summary"])
-                    summary = compact_display_summary(
-                        summary, resolve_information_budget("week", language)
+                    summary = self._checked_text(
+                        data["summary"], resolve_information_budget("week", language)
                     )
                     result = {
                         "summary": summary,
@@ -725,9 +782,7 @@ class SummaryGenerator:
         logger.error(
             "[CombinedPostprocess] failed after 2 attempts; returning deterministic fallback"
         )
-        fallback = compact_display_summary(
-            story, resolve_information_budget("week", language)
-        )
+        fallback = self._safe_fallback(story, language)
         return {
             "summary": fallback,
             "event_concluded": True,
@@ -791,27 +846,17 @@ class SummaryGenerator:
                 )
                 # Extract JSON
                 data = extract_json(content)
-                if data:
-                    summary = data.get(
-                        "summary",
-                        (
-                            "本周平静地度过了。"
-                            if language == "zh"
-                            else "This week passed quietly."
-                        ),
+                if isinstance(data, dict):
+                    summary = self._checked_text(
+                        data.get("summary"), resolve_information_budget("week", language)
                     )
-                    summary = compact_display_summary(
-                        self._clean_summary_text(str(summary)),
-                        resolve_information_budget("week", language),
-                    )
-                    bonus_effects = data.get("bonus_effects", {})
-
-                    # Validate bonus_effects
+                    bonus_effects = data.get("bonus_effects")
                     valid_bonus = {}
-                    for key in ["energy", "mood", "knowledge"]:
-                        val = bonus_effects.get(key, 0)
-                        if isinstance(val, (int, float)) and -20 <= val <= 20:
-                            valid_bonus[key] = int(val)
+                    if isinstance(bonus_effects, dict):
+                        for key in ("energy", "mood", "knowledge"):
+                            val = bonus_effects.get(key)
+                            if type(val) in (int, float) and -20 <= val <= 20:
+                                valid_bonus[key] = int(val)
 
                     return {"summary": summary, "bonus_effects": valid_bonus}
 
@@ -841,6 +886,7 @@ class SummaryGenerator:
         character_settings: Optional[Dict[str, Any]] = None,
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """
         Generate a summary for the past 4 weeks.
@@ -855,13 +901,19 @@ class SummaryGenerator:
         Returns:
             Summary text
         """
-        from config.prompts import get_four_week_summary_prompt
+        from config.prompts.summary_prompts import four_week_material, get_four_week_summary_prompt
 
-        prompt = get_four_week_summary_prompt(
-            stories, decisions, character_settings, language, game_date_info
-        )
+        evidence = None
+        if game_date_info and game_date_info.get("timeline_version") == 2:
+            prompt, evidence = four_week_material(stories, decisions, language, game_date_info)
+        else:
+            prompt = get_four_week_summary_prompt(
+                stories, decisions, character_settings, language, game_date_info
+            )
         return self.generate_display_summary(
             summary_kind="month",
+            evidence=evidence,
+            is_current=is_current,
             prompt=prompt,
             language=language,
             fallback=(
@@ -881,6 +933,7 @@ class SummaryGenerator:
         end_week: int = 47,
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
+        is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
         """
         Generate a yearly summary based on 4-week summaries.
@@ -896,18 +949,19 @@ class SummaryGenerator:
         Returns:
             Yearly summary text
         """
-        from config.prompts import get_yearly_summary_prompt
+        from config.prompts.summary_prompts import get_yearly_summary_prompt, yearly_material
 
-        prompt = get_yearly_summary_prompt(
-            four_week_summaries,
-            character_settings,
-            start_week,
-            end_week,
-            language,
-            game_date_info,
-        )
+        evidence = None
+        if game_date_info and game_date_info.get("timeline_version") == 2:
+            prompt, evidence = yearly_material(four_week_summaries, language, game_date_info)
+        else:
+            prompt = get_yearly_summary_prompt(
+                four_week_summaries, character_settings, start_week, end_week, language, game_date_info,
+            )
         return self.generate_display_summary(
             summary_kind="year",
+            evidence=evidence,
+            is_current=is_current,
             prompt=prompt,
             language=language,
             fallback=(

@@ -374,3 +374,126 @@ async def test_next_generation_failure_keeps_an_independent_summary(mode):
         assert latest["day_history"][0]["postprocessing_status"] == "complete"
         assert state.day_history == latest["day_history"]
         assert latest["day_history"][0]["summary"] == "关内已换防。"
+
+
+async def test_repair_of_completed_milestone_replaces_only_its_invalid_database_row():
+    async with loaded_story() as (game_id, _user, loop, calls, _):
+        state = loop.player_state
+        state.day_history = [{**pending(), "day_index": 27, "summary_milestones": ["long_term"],
+                              "postprocessing_status": "complete"}]
+        state.four_week_summaries = [
+            {"timeline_version": 2, "start_day": 0, "end_day": 27, "summary": "这4周平静地度过了。"}
+        ]
+        assert get_game_db().save_game_progress(game_id, state)
+        loop._process_daily_record("prior")
+        loop._process_daily_record("prior")
+        assert len(calls) == 1
+        current = snapshots(game_id)[-1]
+        (period,) = current["four_week_summaries"]
+        assert "守军" in period["summary"]
+        assert "postprocessing" not in current["day_history"][0]
+        assert current["day_history"][0]["postprocessing_status"] == "complete"
+
+
+async def test_period_save_cannot_erase_a_new_daily_receipt_at_lock_handoff():
+    from threading import Event, current_thread
+
+    with saved_story(*([REPLY] * 4)) as (game_id, _user, loop, _):
+        state = loop.player_state
+        state.day_history = [pending()]
+        assert get_game_db().save_game_progress(game_id, state)
+        bind_daily_worker(loop, game_id)
+        lock = loop._daily_mutation_lock
+        handoff, persisted = Event(), Event()
+
+        class Handoff:
+            def __enter__(self):
+                lock.acquire()
+
+            def __exit__(self, *args):
+                ready = (
+                    current_thread().name.startswith("daily-postproc")
+                    and "postprocessing" in state.day_history[0] and not handoff.is_set()
+                )
+                lock.release()
+                if ready:
+                    handoff.set()
+                    assert persisted.wait(5)
+
+        loop._daily_mutation_lock = Handoff()
+
+        def period_save():
+            try:
+                assert handoff.wait(5)
+                assert loop._persist_daily_postprocess_state()
+            finally:
+                persisted.set()
+
+        period = loop._period_postprocessor.submit(period_save)
+        day = loop._daily_postprocessor.submit(loop._process_daily_record, "prior")
+        day.result(timeout=10)
+        period.result(timeout=10)
+        for row in (state.day_history[0], snapshots(game_id)[-1]["day_history"][0]):
+            assert row["postprocessing_status"] == "complete"
+            assert row.get("summary") == "城楼有守军。"
+            assert "entities_materialized" in row["postprocessing"]
+
+
+@pytest.mark.parametrize("status", ["failed", "complete"])
+async def test_competing_milestone_worker_cannot_downgrade_a_day_or_block_the_next(status):
+    with saved_story() as (game_id, _user, loop, _):
+        state = loop.player_state
+        state.day_history = [
+            {**pending(), "day_index": 27, "summary_milestones": ["long_term"],
+             "postprocessing_status": "complete", "summary": "最先写入的摘要。"},
+            {**pending(), "day_index": 28, "event_id": "next"},
+        ]
+        if status == "complete":
+            state.day_history[0]["postprocessing"] = {"narrative": {"summary": "最先写入的摘要。"}}
+        assert get_game_db().save_game_progress(game_id, state)
+        bind_daily_worker(loop, game_id)
+        state.day_history[0]["postprocessing_status"] = status
+        if status == "complete":
+            state.day_history[0]["postprocessing"] = {"narrative": {"summary": "迟到的摘要。"}}
+        state.day_history[1].update(
+            postprocessing_status="complete",
+            postprocessing={"entities_materialized": {}, "world": {}, "entities": {},
+                            "narrative": {"summary": "隔日开城。"}},
+        )
+        assert loop._persist_daily_postprocess_state()
+        first, second = snapshots(game_id)[-1]["day_history"]
+        assert first["postprocessing_status"] == "complete"
+        assert first["summary"] == "最先写入的摘要。"
+        assert second["postprocessing_status"] == "complete" and second["summary"] == "隔日开城。"
+
+
+@pytest.mark.parametrize("action", ["retire", "replace", "shutdown"])
+async def test_retired_period_worker_stops_before_another_segment(action):
+    with saved_story(*([REPLY] * 5)) as (game_id, user, loop, calls):
+        state = loop.player_state
+        state.day_history = [
+            {**pending(), "day_index": i, "event_id": f"settled-{i}", "postprocessing_status": "complete",
+             "event_description": "门楼传来一阵响动。" * 200}
+            for i in range(28)
+        ]
+        last = state.day_history[-1]
+        last["summary_milestones"] = ["long_term"]
+        assert get_game_db().save_game_progress(game_id, state)
+        bind_daily_worker(loop, game_id)
+
+        def retire():
+            if action == "replace":
+                from src.game.game_loop import GameLoop
+
+                replacement = GameLoop(ai_generator=loop.ai_generator)
+                session_store.put(game_id, replacement, user_id=user)
+                replacement.shutdown()
+            elif action == "shutdown":
+                loop.shutdown()
+            else:
+                assert session_store.remove(game_id, user)
+
+        with before_provider_reply(loop, retire):
+            loop._process_daily_record(last["event_id"])
+        assert len(calls) == 1
+        assert not state.four_week_summaries and not snapshots(game_id)[-1]["four_week_summaries"]
