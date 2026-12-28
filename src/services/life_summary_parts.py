@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Optional
 
 EVIDENCE_MAX_CHARS = 24_000
 
@@ -14,6 +15,13 @@ class Evidence:
     # Bind reductions to their exact sources even when the model returns identical text.
     sources: tuple[str, ...] = ()
     fragment: str = ""
+    days: Optional[tuple[int, int]] = None
+
+    @property
+    def elapsed_days(self) -> int:
+        if self.days is None:
+            return (self.end_week - self.start_week + 1) * 7
+        return self.days[1] - self.days[0] + 1
 
 
 def range_label(start: int, end: int) -> str:
@@ -35,7 +43,7 @@ def chapter(item: Mapping[str, object]) -> Evidence:
         value = item.get(key)
         if isinstance(value, str) and value:
             label += f"；{name}：{value}"
-    return Evidence(number, number, label)
+    return Evidence(number, number, label, days=(day, day) if isinstance(day, int) else None)
 
 
 def _fragments(entry: Evidence) -> Iterator[Evidence]:
@@ -51,6 +59,7 @@ def _fragments(entry: Evidence) -> Iterator[Evidence]:
             entry.start_week,
             entry.end_week,
             text[start:end],
+            days=entry.days,
             fragment=f"原章节位置为{label}，本段从第{start + 1}个字符开始。位置仅用于排序。",
         )
 
@@ -80,6 +89,11 @@ def pack(entries: Iterable[Evidence]) -> list[Evidence]:
                 group[-1].end_week,
                 "\n".join(e.text for e in group),
                 tuple(key for e in group for key in e.sources),
+                days=(
+                    (group[0].days[0], group[-1].days[1])
+                    if group[0].days and group[-1].days
+                    else None
+                ),
             )
         )
         group.clear()

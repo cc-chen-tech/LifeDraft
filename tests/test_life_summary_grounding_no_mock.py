@@ -439,3 +439,21 @@ def test_overflow_does_not_leave_the_model_a_single_punctuation_mark():
     parts = pack([Evidence(1, 1, original)])
     assert "".join(p.text for p in parts) == original
     assert all("书" in p.text and len(p.text) <= EVIDENCE_MAX_CHARS for p in parts)
+
+
+def test_short_daily_window_cannot_be_extended_to_a_full_week_even_after_reduction():
+    from dataclasses import replace
+    from src.services.life_summary_grounding import validated_summary
+
+    history = [
+        {"week": 0, "day_index": 0, "story_date": "2026-12-31", "story_text": "抵达车站。"},
+        {"week": 0, "day_index": 1, "story_date": "2027-01-01", "story_text": "离开车站。"},
+    ]
+    (window,) = split_history(history)
+    parent = replace(
+        window, text="第1周：2026年12月31日抵达，2027年1月1日离开。", sources=("first",)
+    )
+    for item in (window, parent):
+        for claim in ("她整整等了七天。", "她等了一周。", "2027年十二月三十一日，她离开车站。"):
+            assert validated_summary(claim, item) is None
+        assert validated_summary("2027年一月一日，她离开车站。", item)

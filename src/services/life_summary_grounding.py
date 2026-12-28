@@ -27,7 +27,7 @@ _LEGAL_ENDORSEMENTS = ("合规路径", "合法合规", "完全合法", "符合�
 _LABEL = re.compile(r"^第\d+(?:-\d+)?周(?:第\d+(?:天|回合))?(?:（[^）\n]+）)?(?=；|：)", re.M)
 _WEEK_NUMBER = r"[一二两三四五六七八九十\d]+"
 _WEEKS = re.compile(rf"第({_WEEK_NUMBER})(?:[-至到]第?({_WEEK_NUMBER}))?周")
-_DATE = re.compile(r"(\d{1,4})[年-](\d{1,2})[月-](\d{1,2})日?")
+_DATE = re.compile(rf"(\d{{1,4}})[年-]({_WEEK_NUMBER})[月-]({_WEEK_NUMBER})日?")
 _DURATION = re.compile(
     r"(?:半|数|几|[零〇一二两三四五六七八九十百\d]+)个?(?:星期|周|月|年|天)|"
     r"half a year|one year|several years",
@@ -81,7 +81,7 @@ def evidence_prompt(part: Evidence, *, final: bool) -> str:
 
 【事实与时间硬约束】
 - 只使用下方{heading}和选择，不得补写未出现的人物身份、事件、数字、法律结论或资源状态。转场不作为新事实。
-- 时间范围只能写成“{label}”或等价的{part.end_week - part.start_week + 1}周。不要将周次、天数或回合编号当作事实中的数量。
+- 时间范围为“{label}”，覆盖最多{part.elapsed_days}天，首尾周可能不完整。不要将周次、天数或回合编号当作事实中的数量。
 - 遇到冲突必须保留为冲突或未决，仅在证据明确时关联因果，不得自行推断。
 - 对“规避竞业”、借用亲属名义或类似行为，不得称为合规路径、合法方案或已经解决的法律风险。
 - 不要提及精力、情绪、学识等游戏资源指标。不要给出财富、账户余额、存款等精确数字或跟踪状态，可保留定性经济叙事。
@@ -176,7 +176,6 @@ def _ordinal_number(label: str) -> int:
 
 
 def _unsupported_fact(summary: str, part: Evidence) -> bool:
-    span = part.end_week - part.start_week + 1
     for week in _WEEKS.finditer(summary):
         first, last = week.groups()
         if (
@@ -193,7 +192,6 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     facts = _WEEKS.sub("", _LABEL.sub("", evidence))
     facts = re.sub(r"第\d+(?:天|回合)|\d{4}年|\d{1,2}月\d{1,2}日", "", _DATE.sub("", facts))
     body = _WEEKS.sub("", summary)
-    body = re.sub(rf"(?<![\d.]){span}周", "", body)
     body = body.replace("这一天", "").replace("那一天", "")
     for ordinal in re.finditer(rf"第({_WEEK_NUMBER})(天|回合)", body):
         number = _ordinal_number(ordinal[1])
@@ -202,9 +200,9 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
         body = body.replace(ordinal[0], "")
     # Validate entire dates first. Independent year and month/day matches
     # must not authorize moving an event to a different year.
-    dates = {tuple(map(int, date.groups())) for date in _DATE.finditer(evidence)}
+    dates = {tuple(map(_ordinal_number, date.groups())) for date in _DATE.finditer(evidence)}
     for complete in _DATE.finditer(body):
-        if tuple(map(int, complete.groups())) not in dates:
+        if tuple(map(_ordinal_number, complete.groups())) not in dates:
             return True
     body = _DATE.sub("", body)
     for written in re.finditer(rf"({_WEEK_NUMBER})月({_WEEK_NUMBER})日", body):
@@ -219,10 +217,11 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     for duration in _DURATION.findall(body):
         if duration in facts:
             continue
-        if duration.endswith("周") and 0 < _ordinal_number(duration[:-1]) <= span:
-            continue
-        if duration.endswith("天") and 0 < _ordinal_number(duration[:-1]) <= span * 7:
-            continue
+        if duration.endswith(("周", "天")):
+            days = _ordinal_number(duration[:-1]) * (7 if duration.endswith("周") else 1)
+            if 0 < days <= part.elapsed_days:
+                body = body.replace(duration, "")
+                continue
         return True
     return bool(set(_NUMBER_PATTERN.findall(body)) - set(_NUMBER_PATTERN.findall(facts)))
 

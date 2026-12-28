@@ -176,6 +176,7 @@ class LifeSummaryJob:
                                     part.end_week,
                                     f"{label}：{text}",
                                     (key,),
+                                    days=part.days,
                                 )
                             )
                     self.completed_parts += 1
