@@ -263,13 +263,32 @@ def get_image_job(
     """查询本人存档下的收集图片任务。"""
     user_id = _require_user(user_id)
     response.headers["Cache-Control"] = "no-store"
-    _get_player_state(game_id, user_id, story_request)
+    try:
+        return _read_image_receipt(game_id, user_id, job_id, story_request)
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except EntityNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+def _read_image_receipt(
+    game_id: int, user_id: int, job_id: str, request: Request,
+) -> CollectionImageStatus:
+    """Legacy synchronous responses and polling must belong to the same live view."""
+    session, state = _get_player_state(game_id, user_id, request)
+    loop = session.game_loop
     with SessionLocal() as db:
-        try:
-            CollectionService(db).verify_game_ownership(game_id, user_id)
-            return image_status(db, game_id, user_id, job_id)
-        except EntityNotFoundError as e:
-            raise HTTPException(status_code=404, detail=str(e))
+        CollectionService(db).verify_game_ownership(game_id, user_id)
+        result = image_status(
+            db, game_id, user_id, job_id, source_branch=request.headers.get(_BRANCH, "original")
+        )
+    # A preview changes ownership without changing the saved branch. Never
+    # hold the connection or the session lock across the render or poll wait.
+    with session.commit_lock:
+        if (session.retired or session.preview is not None or session.game_loop is not loop
+                or loop.get_state() is not state):
+            raise _stale_collection()
+        return result
 
 
 _IMAGE_RESPONSES: dict[Union[int, str], dict[str, Any]] = {
@@ -314,9 +333,9 @@ async def _image_request(
         # has no local Future. Release the DB session between reads and let
         # image_status enforce the same interruption deadline as the new UI.
         def read_status() -> CollectionImageStatus:
-            _get_player_state(command.game_id, command.user_id, story_request)
-            with SessionLocal() as db:
-                return image_status(db, command.game_id, command.user_id, submission.job_id)
+            return _read_image_receipt(
+                command.game_id, command.user_id, submission.job_id, story_request
+            )
 
         result = await asyncio.to_thread(read_status)
         while result.status in {"queued", "running"}:

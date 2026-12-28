@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Event, Thread
@@ -193,6 +194,20 @@ def headers():
     return {"Prefer": "respond-async", "X-Operation-ID": uuid4().hex}
 
 
+def wait_cancelled(job_id):
+    # An old receipt can no longer be read from the current branch.
+    # Check the worker's actual terminal state on a separate connection.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with SessionLocal() as db:
+            job = db.get(CollectionImageJob, job_id)
+            if job.status not in ("queued", "running"):
+                assert job.status == "cancelled" and job.image_id is None
+                return
+        time.sleep(0.025)
+    pytest.fail("superseded image was not cancelled")
+
+
 async def result(client, base, job_id):
     async with asyncio.timeout(5):
         while True:
@@ -308,10 +323,14 @@ async def test_only_matching_entry_is_published(slow_models, kind, name, change)
                     assert saved.save_game_progress(game, player)
             finally:
                 release.set()
-                completed = await result(client, base, key)
+                if change == "origin":
+                    await asyncio.to_thread(wait_cancelled, key)
+                    assert (await client.get(f"{base}/image-jobs/{key}")).status_code == 409
+                else:
+                    completed = await result(client, base, key)
+                    expected = "succeeded" if change == "unrelated" else "cancelled"
+                    assert completed["status"] == expected
             assert not expired.is_set()
-            expected = "succeeded" if change == "unrelated" else "cancelled"
-            assert completed["status"] == expected
             with SessionLocal() as db:
                 assert db.query(Image).filter_by(game_id=game).count() == (
                     1 if change == "unrelated" else 0

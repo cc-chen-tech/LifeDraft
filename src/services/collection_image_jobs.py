@@ -11,12 +11,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional, cast
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from config.prompts._helpers import scene_era_label
 from src.api.schemas import CollectionImageStatus
 from src.api.session_store import GameLoopSession, session_store
-from src.database.models import CollectionImageJob as Job
+from src.database.models import CollectionImageJob as Job, GameState
 from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SessionLocal
 from src.database.state_repository import with_saved_profile
 from src.game.game_loop import GameLoop
@@ -224,6 +225,16 @@ def _expire(db: Session, game_id: int) -> None:
         db.commit()
 
 
+def _belongs_to_scope(job: Job, scope: str) -> bool:
+    if job.source_scope is not None and job.source_scope != scope:
+        return False
+    if job.active_key is not None:
+        # Pre-upgrade jobs still in flight have the full source in the
+        # active key. Require the complete key, including the entity.
+        return job.active_key == f"{scope}{job.game_id}:{job.entity_type}:{job.name}"
+    return (job.source_scope or _story_scope(None, None)) == scope
+
+
 def pending_images(
     db: Session, game_id: int, user_id: int, state: PlayerState
 ) -> list[CollectionImageStatus]:
@@ -235,11 +246,38 @@ def pending_images(
     return [
         CollectionImageStatus.model_validate(row, from_attributes=True)
         for row in rows
-        if row.active_key and row.active_key.startswith(prefix)
+        if _belongs_to_scope(row, prefix)
     ]
 
 
-def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> CollectionImageStatus:
+def _saved_scope(db: Session, game_id: int, source_branch: str) -> str:
+    # Polling must also work across workers. Project the two source fields
+    # instead of loading a full story every two seconds.
+    # SQLite may otherwise extract JSON from every old snapshot before
+    # ORDER BY/LIMIT, including damaged saves that are no longer current.
+    state = GameState.state_json
+    head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).scalar_subquery()
+    row = (
+        db.query(state["save_branch"].as_string(), state["character_settings"]["story_origin"])
+        .filter(GameState.state_id == head)
+        .first()
+    )
+    if row is None:
+        initial = Game.initial_state
+        row = db.query(
+            initial["save_branch"].as_string(), initial["character_settings"]["story_origin"]
+        ).filter(Game.game_id == game_id).first()
+    if row is None:
+        raise EntityNotFoundError("游戏不存在")
+    # A restore can commit between admission and a read on another connection.
+    if (row[0] or "original") != source_branch:
+        raise ImageWriteConflict()
+    return _story_scope(row[0], {"story_origin": row[1]})
+
+
+def image_status(
+    db: Session, game_id: int, user_id: int, job_id: str, *, source_branch: str,
+) -> CollectionImageStatus:
     _expire(db, game_id)
     job = db.query(Job).filter_by(game_id=game_id, user_id=user_id, job_id=job_id).first()
     if job is None:
@@ -262,13 +300,17 @@ def image_status(db: Session, game_id: int, user_id: int, job_id: str) -> Collec
             or image.entity_name != job.name
             or StoredImage.capture(image).fingerprint() != job.result_fingerprint
         ):
-            return result.model_copy(
+            result = result.model_copy(
                 update={
                     "status": "cancelled",
                     "image_id": None,
                     "error_message": "原图片已变更，请刷新后重试。",
                 }
             )
+    # Terminal rows have released their active key. Older receipts without a
+    # recorded scope are valid only on the original, unrevised story.
+    if not _belongs_to_scope(job, _saved_scope(db, game_id, source_branch)):
+        raise ImageWriteConflict()
     return result
 
 
@@ -285,14 +327,14 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         raise ImageWriteConflict()
     existing = db.get(Job, job_id)
     if existing:
-        if existing.request_digest != command.digest(state):
+        if existing.request_digest != command.digest(state) or not _belongs_to_scope(existing, _scope(state)):
             raise ImageWriteConflict()
         return Submission(existing.job_id)
 
     key = command.active_key(state)
     active = db.query(Job).filter_by(active_key=key).first()
     if active:
-        if active.request_digest != command.digest(state):
+        if active.request_digest != command.digest(state) or not _belongs_to_scope(active, _scope(state)):
             raise ImageWriteConflict()
         return Submission(active.job_id)
 
@@ -331,6 +373,7 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         active_key=key,
         created_at=created,
         request_digest=command.digest(state),
+        source_scope=_scope(state),
         redraw=command.feedback is not None,
     )
     if origin and command.feedback is None:
@@ -475,6 +518,7 @@ def _publish(
         and source.persisted(db, command)
         and job is not None
         and job.request_digest == command.digest(source.state)
+        and _belongs_to_scope(job, _scope(source.state))
         and candidate is not None
         and not candidate.is_active
         and asset.game_id == command.game_id
@@ -499,6 +543,7 @@ def _publish(
             ).update({"image_id": asset.image_id}, synchronize_session=False)
             candidate.is_primary = previous.is_primary
     candidate.is_active = True
+    job.source_scope = _scope(source.state)
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None
     job.result_fingerprint = asset.fingerprint()
     db.flush()
