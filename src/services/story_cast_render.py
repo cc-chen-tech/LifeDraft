@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import Optional, Protocol, TypeGuard
 
+from src.observability.diagnostics import emit_diagnostic
+from src.services.narration_controls import effective_controls
 from src.services.story_cast import Record, fingerprint
 from src.services.story_dialogue import clips, resolve_unknown
-from src.services.story_tts_provider import GeneratedSpeech, ProgressCallback
+from src.services.story_tts_provider import GeneratedSpeech, ProgressCallback, TTSProviderUnavailableError
+from src.services.story_voice_design import VoiceDesigner
 
 
 class CastProvider(Protocol):
@@ -40,7 +43,7 @@ def supports_cast(provider: object) -> TypeGuard[CastProvider]:
     )
 
 
-def render_plan(context: Record, narrator: str, speed: float) -> tuple[list[list[Record]], str]:
+def resolve_cast(context: Record) -> None:
     cast = context["cast_plan"]
     if not cast.get("resolved"):
         choices = context.get("speaker_choices", {})
@@ -52,9 +55,75 @@ def render_plan(context: Record, narrator: str, speed: float) -> tuple[list[list
         if any(not part["speaker"] for group in cast["groups"] for part in group):
             resolve_unknown(cast)
         cast["resolved"] = True
+
+
+def render_plan(
+    context: Record, narrator: str, speed: float, designs: Optional[dict[str, Record]] = None,
+) -> tuple[list[list[Record]], str]:
+    resolve_cast(context)
+    cast = context["cast_plan"]
+    if designs:
+        # Do not copy private provider IDs into the persisted job context.
+        voices = dict(cast["voices"])
+        for key, choice in designs.items():
+            voices[key] = {**voices[key], "designed": choice}
+        cast = {**cast, "voices": voices}
     entries = context["narration_plan"]["segments"]
-    scenes = [clips(cast, i, narrator, speed, entry) for i, entry in enumerate(entries)]
+    controls = context.get("speech_controls") or {}
+    scenes = [clips(cast, i, narrator, speed, entry,
+                    separate_narrator=bool(controls.get("mix_voice_id"))) for i, entry in enumerate(entries)]
+    for group in scenes:
+        for part in group:
+            effective = effective_controls(
+                controls, part["text"], part["voice"], narrator=part.pop("narrator", False),
+            )
+            # Narrator controls and a role's own blend never stack.
+            if blend := part.pop("blend", None):
+                part["character_blend"] = True
+                effective.update(blend)
+            if effective:
+                part["speech_controls"] = effective
     return scenes, fingerprint(["cast-chapter-v5", scenes])
+
+
+_VOICE_ERRORS = {"20132", "2042", "2043", "2054", "2061"}
+
+
+def synthesize_role(
+    provider: CastProvider, clip: Record, voice: str, speed: float,
+    commit: Optional[ProgressCallback] = None, designer: Optional[VoiceDesigner] = None,
+) -> GeneratedSpeech:
+    """A declined voice can use the normal recipe. Never retry a content or rate rejection."""
+    custom = clip.get("designed")
+    if custom and (designer is None or designer.can_use(custom)):
+        try:
+            sound = provider.synthesize_scene(clip, voice, speed, on_progress=commit)
+        except TTSProviderUnavailableError as error:
+            if getattr(error.__cause__, "provider_code", None) not in _VOICE_ERRORS:
+                raise
+            if designer is not None:
+                designer.record(custom, False)
+            emit_diagnostic("voice_stage", phase="design", outcome="fallback", reason="voice_unavailable")
+        else:
+            if designer is not None and sound.storage_path and sound.playback_mode == "audio":
+                designer.record(custom, True)
+            return sound
+    if custom:
+        clip = dict(clip)
+        clip.pop("designed")
+        clip["text_hash"] = fingerprint(["voice-fallback-v1", clip["text_hash"]])
+    try:
+        return provider.synthesize_scene(clip, voice, speed, on_progress=commit)
+    except TTSProviderUnavailableError as error:
+        if not clip.get("character_blend") or getattr(error.__cause__, "provider_code", None) not in _VOICE_ERRORS:
+            raise
+        controls = dict(clip.get("speech_controls", {}))
+        controls.pop("mix_percent", None)
+        controls.pop("mix_voice_id", None)
+        emit_diagnostic("voice_stage", phase="synthesis", outcome="fallback", reason="blend_unavailable")
+        plain = {**clip, "text_hash": fingerprint(["base-voice-v1", clip["text_hash"]]),
+                 "speech_controls": controls}
+        return provider.synthesize_scene(plain, voice, speed, on_progress=commit)
 
 
 def render_scene(
@@ -64,6 +133,7 @@ def render_scene(
     narrator: str,
     speed: float,
     commit: Optional[ProgressCallback],
+    designer: Optional[VoiceDesigner] = None,
 ) -> GeneratedSpeech:
     if "".join(part["text"] for part in parts) != context["text"]:
         raise ValueError("Cast plan does not match the original paragraph")
@@ -80,7 +150,7 @@ def render_scene(
             "text_hash": fingerprint(["cast-clip-v1", part]),
             "paragraphs": [part["text"]],
         }
-        audio = provider.synthesize_scene(clip, part["voice"], part["speed"], on_progress=commit)
+        audio = synthesize_role(provider, clip, part["voice"], part["speed"], commit, designer)
         if not audio.storage_path or audio.playback_mode != "audio":
             raise RuntimeError("Missing dialogue audio")
         paths.append(audio.storage_path)

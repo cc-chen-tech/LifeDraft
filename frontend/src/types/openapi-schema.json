@@ -8052,6 +8052,30 @@
         ],
         "title": "PresetInfo"
       },
+      "Pronunciation": {
+        "properties": {
+          "word": {
+            "type": "string",
+            "maxLength": 12,
+            "minLength": 1,
+            "pattern": "^[\\u3400-\\u9fff]+$",
+            "title": "Word"
+          },
+          "pinyin": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 2,
+            "title": "Pinyin"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "word",
+          "pinyin"
+        ],
+        "title": "Pronunciation"
+      },
       "PublicChapter": {
         "properties": {
           "number": {
@@ -9023,6 +9047,72 @@
         ],
         "title": "SelectPortraitRequest"
       },
+      "SpeechControls": {
+        "properties": {
+          "pronunciations": {
+            "items": {
+              "$ref": "#/components/schemas/Pronunciation"
+            },
+            "type": "array",
+            "maxItems": 32,
+            "title": "Pronunciations"
+          },
+          "mix_voice_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mix Voice Id"
+          },
+          "mix_percent": {
+            "type": "integer",
+            "maximum": 99.0,
+            "minimum": 1.0,
+            "title": "Mix Percent",
+            "default": 30
+          },
+          "pauses": {
+            "items": {
+              "$ref": "#/components/schemas/SpeechPause"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "title": "Pauses"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "SpeechControls"
+      },
+      "SpeechPause": {
+        "properties": {
+          "after": {
+            "type": "string",
+            "maxLength": 24,
+            "minLength": 1,
+            "pattern": "^[^<>\\r\\n#]+$",
+            "title": "After"
+          },
+          "ms": {
+            "type": "integer",
+            "multipleOf": 10.0,
+            "maximum": 3000.0,
+            "minimum": 50.0,
+            "title": "Ms"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "after",
+          "ms"
+        ],
+        "title": "SpeechPause"
+      },
       "StateSnapshotItem": {
         "properties": {
           "state_id": {
@@ -9118,6 +9208,61 @@
       },
       "StoryCastActor": {
         "properties": {
+          "design_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Design Status"
+          },
+          "tone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tone"
+          },
+          "pitch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pitch"
+          },
+          "mix_voice_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mix Voice Id"
+          },
+          "mix_percent": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mix Percent"
+          },
           "id": {
             "type": "string",
             "title": "Id"
@@ -9170,6 +9315,39 @@
       },
       "StoryCastResponse": {
         "properties": {
+          "design_max": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Design Max"
+          },
+          "design_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Design Limit"
+          },
+          "design_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Design Count"
+          },
           "enabled": {
             "type": "boolean",
             "title": "Enabled"
@@ -9196,6 +9374,19 @@
       },
       "StoryCastUpdate": {
         "properties": {
+          "design_limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 32.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Design Limit"
+          },
           "revision": {
             "type": "integer",
             "minimum": 0.0,
@@ -9769,6 +9960,21 @@
       },
       "VoicePreviewRequest": {
         "properties": {
+          "as_preset": {
+            "type": "boolean",
+            "title": "As Preset",
+            "default": false
+          },
+          "speech_controls": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpeechControls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "voice_id": {
             "type": "string",
             "title": "Voice Id"
@@ -10239,6 +10445,9 @@
       },
       "VoiceReadingSettingsResponse": {
         "properties": {
+          "speech_controls": {
+            "$ref": "#/components/schemas/SpeechControls"
+          },
           "member_required": {
             "type": "boolean",
             "title": "Member Required",
@@ -10321,6 +10530,16 @@
       },
       "VoiceReadingSettingsUpdateRequest": {
         "properties": {
+          "speech_controls": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SpeechControls"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "selected_voice_color": {
             "anyOf": [
               {

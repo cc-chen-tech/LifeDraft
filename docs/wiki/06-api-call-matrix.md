@@ -42,7 +42,7 @@
 - `api.images.*` -> `/api/images/*`
 - `api.collection.*` -> `/api/collection/*`（含批量生成地标图）
 - `api.auth.*` -> `/api/auth/*`
-- `api.voiceReading.*` -> `/api/voice-reading/*`
+- `api.voice_reading.*` -> `/api/voice-reading/*`（含 `GET/PATCH settings` 和 `POST preview`，见[朗读设置](03-api-and-session.md#朗读设置)）
 - `api.achievements.*` -> `/api/achievements/*`
 
 ## 收集面板写入与断线恢复

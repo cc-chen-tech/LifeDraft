@@ -81,6 +81,7 @@ function deferred<T>() {
 function setupApi() {
   voiceApi.getCast.mockResolvedValue({ enabled: false, revision: 0, actors: [] });
   voiceApi.getSettings.mockResolvedValue({
+    speech_controls: { pronunciations: [], mix_voice_id: null, mix_percent: 30, pauses: [] },
     member_required: false,
     enabled: true,
     available_voice_colors: ["warm_female", "calm_male", "clear_neutral"],
@@ -217,6 +218,133 @@ describe("StoryListeningExperience", () => {
     await waitFor(() => expect(voiceApi.requestReading).toHaveBeenLastCalledWith(
       expect.objectContaining({ cast_revision: 2, force_retry: false }), expect.any(AbortSignal)));
     expect(voiceApi.requestReading).toHaveBeenCalledTimes(2);
+  });
+
+  it("previews draft speech controls, saves once and requests the updated reading", async () => {
+    const controls = {
+      pronunciations: [{ word: "重庆", pinyin: "chong2 qing4" }],
+      mix_voice_id: "female-chengshu", mix_percent: 35, pauses: [{ after: "银行", ms: 420 }],
+    };
+    voiceApi.updateSettings.mockResolvedValueOnce({ speech_controls: controls } as never);
+    voiceApi.preview.mockResolvedValue({ audio_url: "/preview.mp3" } as never);
+    renderExperience();
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByText("发音、混音与停顿").closest("summary")!);
+    const change = (name: string, value: string) =>
+      fireEvent.change(screen.getByLabelText(name), { target: { value } });
+    fireEvent.click(screen.getByRole("button", { name: "添加读音" }));
+    change("词语 1", "重庆");
+    change("拼音 1", "Chong2  qing4");
+    change("混入音色", "female-chengshu");
+    change("混入比例", "35");
+    expect(screen.getByText(/65%.*35%/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "添加停顿" }));
+    change("停顿位置 1", "银行");
+    change("停顿毫秒 1", "420");
+    fireEvent.click(screen.getByRole("button", { name: "试听效果" }));
+    await waitFor(() => expect(voiceApi.preview).toHaveBeenCalledWith("female-shaonv", { speech_controls: controls }));
+    expect(voiceApi.updateSettings).not.toHaveBeenCalled();
+    expect(voiceApi.requestReading).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(2));
+    expect(voiceApi.updateSettings).toHaveBeenCalledWith({ speech_controls: controls });
+    expect(screen.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "关闭朗读设置" }));
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByText("发音、混音与停顿").closest("summary")!);
+    expect(screen.getByLabelText("拼音 1")).toHaveValue("chong2 qing4");
+    expect(screen.getByLabelText("停顿毫秒 1")).toHaveValue(420);
+  });
+
+  it("keeps invalid or unsaved speech controls out of the active reading", async () => {
+    renderExperience();
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByText("发音、混音与停顿").closest("summary")!);
+    fireEvent.click(screen.getByRole("button", { name: "添加读音" }));
+    fireEvent.change(screen.getByLabelText("词语 1"), { target: { value: "单明" } });
+    fireEvent.change(screen.getByLabelText("拼音 1"), { target: { value: "shan4" } });
+    fireEvent.click(screen.getByRole("button", { name: "试听效果" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("每个汉字");
+    expect(voiceApi.preview).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("拼音 1"), { target: { value: "shan4 ming2" } });
+    voiceApi.updateSettings.mockRejectedValueOnce(new Error("offline"));
+    fireEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("保存失败");
+    expect(screen.getByLabelText("词语 1")).toHaveValue("单明");
+    expect(voiceApi.requestReading).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "恢复默认" }));
+    expect(screen.queryByLabelText("词语 1")).toBeNull();
+    expect(screen.getByRole("button", { name: "保存并应用" })).toBeDisabled();
+  });
+
+  it("requires a deliberate budget decision and does not offer design without entitlement", async () => {
+    const basic = { enabled: true, revision: 1, actors: [] };
+    const granted = { ...basic, design_max: 3, design_limit: 0, design_count: 0 };
+    voiceApi.getCast.mockResolvedValue(granted);
+    renderExperience();
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByText("原创音色设计").closest("summary")!);
+    fireEvent.change(screen.getByLabelText("本存档设计人数上限"), { target: { value: "2" } });
+    expect(screen.getByText(/19\.80/)).toBeVisible();
+    expect(voiceApi.updateCast).not.toHaveBeenCalled();
+    const active = { ...granted, design_limit: 2, design_count: 1, revision: 2 };
+    voiceApi.getCast.mockResolvedValue(active);
+    voiceApi.updateCast.mockResolvedValueOnce(active);
+    fireEvent.click(screen.getByRole("button", { name: "确认启用，最多 2 人" }));
+    await waitFor(() => expect(voiceApi.updateCast).toHaveBeenCalledWith(42, { revision: 1, design_limit: 2 }));
+    await waitFor(() => expect(screen.getByText("已占用 1 / 2")).toBeInTheDocument());
+    fireEvent.click(screen.getByText("原创音色设计").closest("summary")!);
+    voiceApi.getCast.mockResolvedValue({ ...basic, revision: 3 });
+    voiceApi.updateCast.mockResolvedValueOnce({ ...basic, revision: 3 });
+    fireEvent.click(screen.getByRole("button", { name: "停用原创音色" }));
+    await waitFor(() => expect(voiceApi.updateCast).toHaveBeenLastCalledWith(42, { revision: 2, design_limit: 0 }));
+    await waitFor(() => expect(screen.queryByText("原创音色设计")).toBeNull());
+  });
+
+  it("identifies designed voices separately from unsupported voice fallbacks", async () => {
+    const base = { voice_id: "female-chengshu", manual: false, suggestions: [], tone: "温润" };
+    voiceApi.getCast.mockResolvedValue({
+      enabled: true, revision: 2,
+      actors: [
+        { ...base, id: "zhou", name: "周芸", sample: "“走吧。”", design_status: "ready" },
+        { ...base, id: "lin", name: "林岚", sample: "“等等。”", design_status: "unsupported" },
+      ],
+    });
+    renderExperience();
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    expect(screen.getByText("周芸").closest("summary")).toHaveTextContent("原创");
+    fireEvent.click(screen.getByText("林岚").closest("summary")!);
+    expect(screen.getByText(/当前套餐不支持音色设计/)).toBeVisible();
+    expect(screen.queryByText("原创音色设计")).toBeNull();
+  });
+
+  it("previews the automatic character blend separately from its unmixed primary", async () => {
+    const actor = {
+      id: "an", name: "周芸", age: 28, sample: "“我看到灯塔了。”",
+      voice_id: "female-chengshu", manual: false, suggestions: ["female-chengshu"],
+      tone: "温润", pitch: -1, mix_voice_id: "female-yujie", mix_percent: 24,
+    };
+    voiceApi.getCast.mockResolvedValue({ enabled: true, revision: 1, actors: [actor] });
+    voiceApi.preview.mockResolvedValue({ audio_url: "/preview.mp3" } as never);
+    renderExperience();
+    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+    fireEvent.click(screen.getByText("周芸").closest("summary")!);
+    expect(screen.getByText(/成熟女性音色 76%.*御姐音色 24%/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "使用此声音" })).toBeDisabled();
+    fireEvent.click(screen.getByLabelText("试听周芸"));
+    expect(voiceApi.preview).toHaveBeenLastCalledWith("female-chengshu", { game_id: 42, actor_id: "an" });
+    fireEvent.change(screen.getByLabelText("周芸的音色"), { target: { value: "female-chengshu" } });
+    fireEvent.click(screen.getByLabelText("试听周芸"));
+    expect(voiceApi.preview).toHaveBeenLastCalledWith("female-chengshu", {
+      game_id: 42, actor_id: "an", as_preset: true,
+    });
+    expect(voiceApi.updateCast).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "使用此声音" })).toBeEnabled();
   });
 
   it("enables cast mode, previews the actor's line, overrides and resets the voice", async () => {
@@ -2448,7 +2576,7 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     fireEvent.click(screen.getByRole("button", { name: "查看全部中文音色" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "全部中文音色" })).getByRole("button", { name: "选择青涩青年音色" }));
-    fireEvent.change(within(screen.getByRole("dialog", { name: "朗读设置" })).getByRole("combobox"), { target: { value: "1.25" } });
+    fireEvent.change(within(screen.getByRole("dialog", { name: "朗读设置" })).getByRole("combobox", { name: "语速" }), { target: { value: "1.25" } });
 
     expect(voiceApi.updateSettings).toHaveBeenCalledWith({ selected_voice_color: "male-qn-qingse" });
     expect(voiceApi.updateSettings).toHaveBeenCalledWith({ selected_speed: 1.25 });
