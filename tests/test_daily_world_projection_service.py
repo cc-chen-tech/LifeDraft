@@ -26,7 +26,6 @@ from src.game.world_projection_schema import (
 pytestmark = [pytest.mark.unit]
 
 
-
 class FakeSession:
     def __init__(self, state: "WorkerState") -> None:
         self.state = state
@@ -1024,8 +1023,6 @@ def test_file_sqlite_typed_failure_commits_retry_and_finished_attempt(tmp_path) 
 
 
 def test_fifth_provider_failure_becomes_terminal_unknown_without_retry() -> None:
-    from src.services.daily_world_projection import DailyWorldProjectionService
-
     now = datetime(2026, 8, 17, 10, 0, 0)
     row = _row(now)
     row.attempt_count = 5
@@ -1664,135 +1661,259 @@ def test_stop_heartbeat_retries_locked_release_then_allows_reclaim(tmp_path) -> 
         assert claimed.lease_owner == "new-worker"
 
 
-def test_stop_before_claim_permit_rolls_back_old_generation_claim(tmp_path) -> None:
-    """A stop before the claim commit permit leaves no old-generation lease."""
-    from src.services.daily_world_projection import DailyWorldProjectionService
+def _claim_fixture(tmp_path, *, expired: bool = False, timeout: float = 1):
     from src.services.daily_world_projection_repository import (
         DailyWorldProjectionRepository,
         ProjectionIdentity,
     )
 
     engine = create_engine(
-        f"sqlite:///{tmp_path / 'claim-stop-before-permit.sqlite'}",
-        connect_args={"check_same_thread": False, "timeout": 1},
+        f"sqlite:///{tmp_path / 'claim-stop.sqlite'}",
+        connect_args={"check_same_thread": False, "timeout": timeout},
     )
     Base.metadata.create_all(engine)
     sessions = sessionmaker(bind=engine)
     now = datetime(2026, 8, 17, 10, 0, 0)
-    with sessions() as session:
+    with sessions.begin() as session:
         session.add(Game(game_id=9, initial_state={}))
         row = DailyWorldProjectionRepository(session).ensure_projection(
             ProjectionIdentity(game_id=9, event_id="event-1", revision=1, day_index=0),
             compute_projection_source_hash("故事", ["选项"]),
         )
         row.next_attempt_at = now
-        row_id = row.projection_id
-        session.commit()
+        if expired:
+            row.status = "running"
+            row.lease_owner = "expired-worker"
+            row.lease_expires_at = now
+        row_id = int(row.projection_id)
+    return engine, sessions, now, row_id
 
-    flushed, release_commit = threading.Event(), threading.Event()
+
+def _exercise_stop_during_claim(tmp_path, caplog, *, after_permit: bool) -> None:
+    import time
+
+    from src.services.daily_world_projection import DailyWorldProjectionService
+    from src.services.daily_world_projection_repository import DailyWorldProjectionRepository
+
+    engine, sessions, now, row_id = _claim_fixture(tmp_path)
+    paused, release = threading.Event(), threading.Event()
+
+    def pause_first_scan() -> None:
+        if not paused.is_set():
+            paused.set()
+            release.wait()
+
+    # start() already creates the claiming thread. Only that thread may signal
+    # the barrier, and its exit proves the rollback or compensation has finished.
     service = DailyWorldProjectionService(
         session_factory=sessions,
         worker_id="worker-a",
-        claim_limit=0,
+        claim_limit=1,
         now_fn=lambda: now,
-        before_claim_guard=lambda: (flushed.set(), release_commit.wait()),
+        before_claim_guard=None if after_permit else pause_first_scan,
+        before_claim_commit=pause_first_scan if after_permit else None,
     )
     service.start()
-    old_cancel, old_generation = service._cancel_event, service._generation
-    assert old_cancel is not None
-    service.claim_limit = 1
-    worker = threading.Thread(
-        target=service.run_once,
-        args=(now,),
-        kwargs={"_generation": old_generation, "_cancel": old_cancel},
+    scanner = service._scanner
+    try:
+        assert scanner is not None and paused.wait(2)
+        owner = service._owner_for(service._cancel_event)
+        started = time.monotonic()
+        service.stop(wait=False)
+        assert time.monotonic() - started < 0.2
+        # Only the replacement generation has claiming disabled. Leave the
+        # released row available for the independent worker assertion below.
+        service.claim_limit = 0
+        service.start()
+        assert service._scanner is not scanner
+        release.set()
+        scanner.join(2)
+        assert not scanner.is_alive()
+
+        with sessions() as session:
+            stored = session.get(DailyWorldProjection, row_id)
+            if after_permit:
+                assert stored.status == "running"
+                assert stored.lease_owner == owner
+                assert stored.lease_expires_at == now
+            else:
+                assert stored.status == "pending"
+                assert stored.lease_owner is None
+            [claimed] = DailyWorldProjectionRepository(session).claim_due(
+                now, "new-worker", 1
+            )
+            assert claimed.lease_owner == "new-worker"
+            assert claimed.status == "running"
+            assert claimed.projection_id == row_id
+    finally:
+        release.set()
+        service.stop(wait=True)
+        if scanner is not None and scanner.is_alive():
+            scanner.join(2)
+        engine.dispose()
+    assert "daily world projection scan failed" not in caplog.text
+    assert "daily_world_projection_claim_release_failed" not in caplog.text
+
+
+def test_stop_before_claim_permit_rolls_back_old_generation_claim(tmp_path, caplog) -> None:
+    """A stop before the claim commit permit leaves no old-generation lease."""
+    _exercise_stop_during_claim(tmp_path, caplog, after_permit=False)
+
+
+def test_stop_after_claim_permit_releases_old_generation_lease(tmp_path, caplog) -> None:
+    """A claim permitted before stop compensates its committed old lease."""
+    _exercise_stop_during_claim(tmp_path, caplog, after_permit=True)
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_single_scanner_rechecks_expired_lease_after_a_short_sqlite_write(
+    tmp_path, caplog, replacement
+) -> None:
+    """A short save must not lose a claim pass or let it steal a newer lease."""
+    from sqlalchemy import event
+
+    from src.services.daily_world_projection import DailyWorldProjectionService
+    from src.services.daily_world_projection_repository import DailyWorldProjectionRepository
+
+    engine, sessions, now, row_id = _claim_fixture(tmp_path, expired=True)
+    # Earlier in queue, same event and content, but a live lease in a different game.
+    live_until = now + timedelta(minutes=3)
+    with sessions.begin() as setup:
+        setup.add(Game(game_id=10, initial_state={}))
+        setup.flush()
+        live = DailyWorldProjection(
+            game_id=10, event_id="event-1", revision=1, day_index=0,
+            source_hash=compute_projection_source_hash("故事", ["选项"]),
+            next_attempt_at=now - timedelta(minutes=1), status="running",
+            lease_owner="live-worker", lease_expires_at=live_until,
+        )
+        setup.add(live)
+        setup.flush()
+        live_id = live.projection_id
+
+    entered, permitted, release = threading.Event(), threading.Event(), threading.Event()
+    service = DailyWorldProjectionService(
+        session_factory=sessions,
+        worker_id="scanner",
+        claim_limit=1,
+        scan_seconds=60,
+        now_fn=lambda: now,
+        before_claim_commit=lambda: (permitted.set(), release.wait()),
     )
-    worker.start()
-    assert flushed.wait(1)
-    import time
 
-    started = time.monotonic()
-    service.stop(wait=False)
-    assert time.monotonic() - started < 0.2
-    service.claim_limit = 0
-    service.start()
-    release_commit.set()
-    worker.join(1)
-    assert not worker.is_alive()
+    @event.listens_for(engine, "before_cursor_execute")
+    def observe_scan(conn, cursor, statement, parameters, context, executemany):
+        if threading.current_thread() is service._scanner and statement.startswith(
+            "UPDATE daily_world_projections"
+        ):
+            entered.set()
 
+    scanner = None
+    try:
+        with sessions.begin() as writer:
+            if replacement:
+                [other] = DailyWorldProjectionRepository(writer).claim_due(now, "other", 1)
+                assert other.projection_id == row_id
+            else:
+                writer.connection().exec_driver_sql(
+                    "UPDATE games SET updated_at = CURRENT_TIMESTAMP WHERE game_id = 10"
+                )
+            service.start()
+            scanner = service._scanner
+            assert scanner is not None and entered.wait(2)
+            # Keep the writer longer than 10 + 20 ms of backoff but shorter
+            # than SQLite's timeout. Only the scanner's first pass can run.
+            assert not permitted.wait(0.15)
+        assert permitted.wait(2)
+    finally:
+        service.stop(wait=False)
+        release.set()
+        if scanner is not None:
+            scanner.join(2)
+            assert not scanner.is_alive()
+
+    assert "daily world projection scan failed" not in caplog.text
     with sessions() as session:
         stored = session.get(DailyWorldProjection, row_id)
-        assert stored.status == "pending"
-        assert stored.lease_owner is None
-        [claimed] = DailyWorldProjectionRepository(session).claim_due(
-            now, "new-worker", 1
-        )
-        assert claimed.lease_owner == "new-worker"
-    service.stop(wait=False)
+        live = session.get(DailyWorldProjection, live_id)
+        assert live.lease_owner == "live-worker" and live.lease_expires_at == live_until
+        repo = DailyWorldProjectionRepository(session)
+        if replacement:
+            assert stored.lease_owner == "other"
+            assert stored.lease_expires_at > now
+            assert not repo.claim_due(now, "next-worker", 1)
+        else:
+            assert stored.lease_owner.startswith("scanner:")
+            assert stored.lease_expires_at == now
+            [claimed] = repo.claim_due(now, "next-worker", 1)
+            assert claimed.projection_id == row_id and claimed.lease_owner == "next-worker"
+    engine.dispose()
 
 
-def test_stop_after_claim_permit_releases_old_generation_lease(tmp_path) -> None:
-    """A claim permitted before stop compensates its committed old lease."""
+@pytest.mark.parametrize("blocker", ["writer", "exclusive", "reader"])
+def test_stopped_claim_does_not_wait_for_the_application_sqlite_timeout(
+    tmp_path, caplog, blocker
+) -> None:
+    """A game transaction kept open across stop must not strand the scanner."""
+    from sqlalchemy import event
+
     from src.services.daily_world_projection import DailyWorldProjectionService
-    from src.services.daily_world_projection_repository import (
-        DailyWorldProjectionRepository,
-        ProjectionIdentity,
-    )
+    from src.services.daily_world_projection_repository import DailyWorldProjectionRepository
 
-    engine = create_engine(
-        f"sqlite:///{tmp_path / 'claim-stop-after-permit.sqlite'}",
-        connect_args={"check_same_thread": False, "timeout": 1},
-    )
-    Base.metadata.create_all(engine)
-    sessions = sessionmaker(bind=engine)
-    now = datetime(2026, 8, 17, 10, 0, 0)
-    with sessions() as session:
-        session.add(Game(game_id=9, initial_state={}))
-        row = DailyWorldProjectionRepository(session).ensure_projection(
-            ProjectionIdentity(game_id=9, event_id="event-1", revision=1, day_index=0),
-            compute_projection_source_hash("故事", ["选项"]),
-        )
-        row.next_attempt_at = now
-        row_id = row.projection_id
-        session.commit()
-
-    permitted, release_commit = threading.Event(), threading.Event()
+    engine, sessions, now, row_id = _claim_fixture(tmp_path, expired=True, timeout=30)
+    blocked = threading.Event()
     service = DailyWorldProjectionService(
         session_factory=sessions,
-        worker_id="worker-a",
-        claim_limit=0,
+        scan_seconds=60,
         now_fn=lambda: now,
-        before_claim_commit=lambda: (permitted.set(), release_commit.wait()),
+        before_claim_commit=blocked.set if blocker == "reader" else None,
     )
-    service.start()
-    old_cancel, old_generation = service._cancel_event, service._generation
-    assert old_cancel is not None
-    service.claim_limit = 1
-    worker = threading.Thread(
-        target=service.run_once,
-        args=(now,),
-        kwargs={"_generation": old_generation, "_cancel": old_cancel},
-    )
-    worker.start()
-    assert permitted.wait(1)
-    import time
+    starts = 0
 
-    started = time.monotonic()
-    service.stop(wait=False)
-    assert time.monotonic() - started < 0.2
-    service.claim_limit = 0
-    service.start()
-    release_commit.set()
-    worker.join(1)
-    assert not worker.is_alive()
+    @event.listens_for(engine, "before_cursor_execute")
+    def observe_scan(conn, cursor, statement, parameters, context, executemany):
+        nonlocal starts
+        if threading.current_thread() is not service._scanner:
+            return
+        if statement.startswith("BEGIN"):
+            starts += 1
+            if blocker == "writer" and starts == 2:
+                blocked.set()
+        if blocker == "exclusive" and "FROM daily_world_projections" in statement:
+            blocked.set()
 
-    with sessions() as session:
-        [claimed] = DailyWorldProjectionRepository(session).claim_due(
-            now, "new-worker", 1
-        )
-        assert claimed.lease_owner == "new-worker"
-        assert claimed.status == "running"
-        assert claimed.projection_id == row_id
-    service.stop(wait=False)
+    scanner = None
+    try:
+        with engine.connect() as other:
+            if blocker == "reader":
+                other.exec_driver_sql("BEGIN")
+                other.exec_driver_sql("SELECT * FROM games").all()
+            else:
+                other.exec_driver_sql(
+                    "BEGIN EXCLUSIVE" if blocker == "exclusive" else "BEGIN IMMEDIATE"
+                )
+            service.start()
+            scanner = service._scanner
+            assert scanner is not None and blocked.wait(2)
+            service.stop(wait=False)
+            scanner.join(1)
+            assert not scanner.is_alive()
+            # With the original connection still occupied, reuse the worker's
+            # connection and check that ordinary game writes retain their timeout.
+            with engine.connect() as reused:
+                assert not reused.connection.driver_connection.in_transaction
+                assert reused.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 30_000
+        assert "daily world projection scan failed" not in caplog.text
+        with sessions() as session:
+            stored = session.get(DailyWorldProjection, row_id)
+            assert stored.lease_owner == "expired-worker"
+            [claimed] = DailyWorldProjectionRepository(session).claim_due(now, "new-worker", 1)
+            assert claimed.projection_id == row_id and claimed.lease_owner == "new-worker"
+    finally:
+        service.stop(wait=True)
+        if scanner is not None:
+            scanner.join(2)
+        engine.dispose()
 
 
 def test_cancelled_queued_claim_future_releases_its_old_lease(tmp_path) -> None:
@@ -2529,6 +2650,7 @@ def test_recovered_projection_rebuilds_owner_context_for_provider():
     state = WorkerState(_row(now))
     state.rows[9] = SimpleNamespace(user_id=71)
     contexts = []
+
     def extractor(*_args):
         contexts.append(current_request_context())
         return SimpleNamespace(no_change=True)

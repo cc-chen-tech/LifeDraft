@@ -94,6 +94,8 @@ maintained_tests=(
   tests/test_world_model_lifecycle_contracts.py
   tests/test_database_runner_isolation_no_mock.py
   tests/test_ci_workflow_governance_no_mock.py
+  tests/test_daily_world_projection_service.py
+  tests/test_daily_world_projection_repository.py
   tests/test_daily_world_projection_repair_scan.py
   tests/test_daily_world_projection_backup.py
   tests/test_daily_world_projection_repair_audit.py

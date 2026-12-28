@@ -11,18 +11,20 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import sqlite3
 import threading
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from src.database.models import (
@@ -66,6 +68,7 @@ MAX_DAILY_MODEL_CALLS = 8
 MAX_FAILED_EXTRACTION_ATTEMPTS = 5
 DEFAULT_TIME_ZONE = "Asia/Shanghai"
 LOCK_RETRY_ATTEMPTS = 3
+SQLITE_CLAIM_BUSY_MS = 200
 MAX_LEASE_OWNER_BYTES = 96
 _GENERATION_OWNER_SUFFIX_BYTES = 43
 _BASE_OWNER_SUFFIX_BYTES = 18
@@ -73,6 +76,37 @@ _BASE_OWNER_SUFFIX_BYTES = 18
 
 class GenerationCancelled(RuntimeError):
     """A guarded post-provider transaction lost the lifecycle race to stop()."""
+
+
+@contextmanager
+def _claim_connection(session: Any) -> Iterator[None]:
+    """Bound SQLite lock waits through COMMIT without changing the shared pool."""
+    bind = session.get_bind()
+    if bind.dialect.name != "sqlite":
+        yield
+        return
+
+    # Session.commit() normally returns its connection to the pool immediately.
+    # Own the checkout until its original timeout has been restored. Use the
+    # driver for the PRAGMA so it cannot start a SQLAlchemy transaction.
+    with ExitStack() as stack:
+        if isinstance(bind, Engine):
+            connection = stack.enter_context(bind.connect())
+            stack.callback(setattr, session, "bind", session.bind)
+            session.bind = connection
+        else:
+            connection = bind
+        driver = connection.connection.driver_connection
+        previous = int(driver.execute("PRAGMA busy_timeout").fetchone()[0])
+        if previous <= SQLITE_CLAIM_BUSY_MS:
+            yield
+            return
+        driver.execute(f"PRAGMA busy_timeout={SQLITE_CLAIM_BUSY_MS}")
+        try:
+            yield
+        finally:
+            if not connection.invalidated:
+                driver.execute(f"PRAGMA busy_timeout={previous}")
 
 
 class DailyWorldProjectionService:
@@ -628,6 +662,7 @@ class DailyWorldProjectionService:
         after_commit: Optional[Callable[[], None]] = None,
         before_commit: Optional[Callable[[], None]] = None,
         before_guard: Optional[Callable[[], None]] = None,
+        claim: bool = False,
     ) -> Any:
         """Commit one DB transition, optionally linearized against stop()."""
 
@@ -664,10 +699,20 @@ class DailyWorldProjectionService:
                     # explicit outer transaction exists. Repositories use
                     # begin_nested() for uniqueness races, so establish the
                     # outer boundary before their callbacks can create one.
-                    with begin():
+                    scope = _claim_connection(session) if claim else nullcontext()
+                    with scope, begin():
                         connection = session.connection()
                         if connection.dialect.name == "sqlite":
-                            connection.exec_driver_sql("BEGIN")
+                            # SQLite can reject a read-to-write lock upgrade
+                            # immediately, bypassing the connection's busy timeout.
+                            # Only a contended claim retries as a writer: wait before
+                            # re-reading eligibility, not while holding a stale read.
+                            if claim and attempt:
+                                if cancel_guard is not None and cancel_guard.is_set():
+                                    raise GenerationCancelled()
+                                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                            else:
+                                connection.exec_driver_sql("BEGIN")
                         result = callback(session, self.repository_factory(session))
                         commit_boundary()
                 else:
@@ -684,10 +729,16 @@ class DailyWorldProjectionService:
             except OperationalError as exc:
                 session.rollback()
                 last_error = exc
+                if "locked" not in str(exc).lower():
+                    raise
                 if (
-                    "locked" not in str(exc).lower()
-                    or attempt + 1 == LOCK_RETRY_ATTEMPTS
+                    claim
+                    and isinstance(exc.orig, sqlite3.OperationalError)
+                    and cancel_guard is not None
+                    and cancel_guard.is_set()
                 ):
+                    raise GenerationCancelled() from exc
+                if attempt + 1 == LOCK_RETRY_ATTEMPTS:
                     raise
                 self.lock_retry_wait(attempt)
             except Exception:
@@ -855,6 +906,7 @@ class DailyWorldProjectionService:
                     )
                 ],
                 cancel_guard=_cancel,
+                claim=True,
                 before_guard=(self.before_claim_guard if _cancel is not None else None),
                 before_commit=(
                     self.before_claim_commit if _cancel is not None else None
