@@ -7,7 +7,7 @@ import json
 import logging
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -25,7 +25,12 @@ from src.services.collection_service import (
     collection_image_types,
 )
 from src.services.image import ImageContentError, ImageProviderServiceError
-from src.services.image.ownership import ImageWriteConflict, StoredImage, lock_image_game
+from src.services.image.ownership import (
+    ImageWriteConflict,
+    ImageWriteOrigin,
+    StoredImage,
+    lock_image_game,
+)
 from src.services.image.scene_source import saved_scene_state
 from src.services.image_service import get_image_thread_pool
 from src.services.portrait_selection import selected_portrait
@@ -47,14 +52,24 @@ class ImageCommand:
         fields = [self.game_id, self.user_id, self.kind, self.name, self.feedback, self.image_id]
         return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
-    def render(self, service: CollectionService, state: PlayerState) -> int:
+    def render(
+        self,
+        service: CollectionService,
+        state: PlayerState,
+        origin: Optional[ImageWriteOrigin],
+    ) -> int:
         if self.kind == "character":
             if self.feedback is None:
                 result = service.generate_character_image(self.game_id, self.name, state)
             else:
                 service.validate_character_for_regenerate(self.name, state)
                 result = service.regenerate_character_image(
-                    self.game_id, self.name, self.feedback, self.image_id
+                    self.game_id,
+                    self.name,
+                    self.feedback,
+                    origin.image.image_id if origin else self.image_id,
+                    player_state=state,
+                    expected_origin=origin,
                 )
             if not result:
                 raise ValueError("未生成图片")
@@ -62,7 +77,9 @@ class ImageCommand:
         if self.kind == "landmark":
             return service.generate_landmark_image(self.game_id, self.name, state)
         if self.feedback is not None:
-            return service.regenerate_item_image(self.game_id, self.name, self.feedback, state)
+            return service.regenerate_item_image(
+                self.game_id, self.name, self.feedback, state, expected_origin=origin
+            )
         return service.generate_item_image(self.game_id, self.name, state)
 
     def snapshot(self, state: PlayerState) -> PlayerState:
@@ -149,9 +166,10 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         raise EntityNotFoundError("收集记录不存在")
 
     snapshot = command.snapshot(state)
-    source = _source(db, command)
+    origin = _current_origin(db, command)
     if command.feedback is not None and (
-        source is None or (command.image_id is not None and source.image_id != command.image_id)
+        origin is None
+        or (command.image_id is not None and origin.image.image_id != command.image_id)
     ):
         raise ImageWriteConflict()
 
@@ -167,15 +185,15 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         request_digest=command.digest,
         redraw=command.feedback is not None,
     )
-    if source and command.feedback is None:
+    if origin and command.feedback is None:
         # A fresh click after a lost response can arrive after the first job already succeeded.
-        job.status, job.image_id, job.active_key = "succeeded", source.image_id, None
+        job.status, job.image_id, job.active_key = "succeeded", origin.image.image_id, None
     db.add(job)
     db.commit()
-    if source is None or command.feedback is not None:
+    if origin is None or command.feedback is not None:
         try:
             future = get_image_thread_pool().submit(
-                bind_current_context(_run, job_id, created, command, snapshot, source)
+                bind_current_context(_run, job_id, created, command, snapshot, origin)
             )
             return Submission(job_id, future)
         except RuntimeError as exc:
@@ -183,11 +201,14 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     return Submission(job_id)
 
 
-def _source(db: Session, command: ImageCommand) -> Optional[StoredImage]:
+def _current_origin(db: Session, command: ImageCommand) -> Optional[ImageWriteOrigin]:
+    game = db.get(Game, command.game_id)
+    if game is None:
+        return None
     if command.kind == "character":
         chosen = selected_portrait(db, command.game_id)
         if chosen is not None and chosen.entity_name == command.name:
-            return StoredImage.capture(chosen)
+            return ImageWriteOrigin.capture(chosen, game)
     image = (
         db.query(Image)
         .filter(
@@ -199,7 +220,7 @@ def _source(db: Session, command: ImageCommand) -> Optional[StoredImage]:
         .order_by(Image.created_at.desc(), Image.image_id.desc())
         .first()
     )
-    return StoredImage.capture(image) if image else None
+    return ImageWriteOrigin.capture(image, game) if image else None
 
 
 def _fail(db: Session, job_id: str, created: datetime, error: Exception) -> None:
@@ -227,7 +248,7 @@ def _run(
     created: datetime,
     command: ImageCommand,
     state: PlayerState,
-    source: Optional[StoredImage],
+    origin: Optional[ImageWriteOrigin],
 ) -> Optional[Exception]:
     with SessionLocal() as db:
         try:
@@ -241,15 +262,14 @@ def _run(
                 return None
 
             service = CollectionService(db, defer_activation=True)
-            if source and _source(db, command) != source:
+            if origin and _current_origin(db, command) != origin:
                 raise ImageWriteConflict()
-            render = replace(command, image_id=source.image_id) if source else command
-            image_id = render.render(service, state)
+            image_id = command.render(service, state, origin)
             image = db.get(Image, image_id)
             if not image or image.is_active or image.entity_name != command.name:
                 raise ImageWriteConflict()
             asset = StoredImage.capture(image)
-            _publish(db, service, job_id, created, command, state, source, asset)
+            _publish(db, service, job_id, created, command, state, origin, asset)
         except Exception as exc:
             _fail(db, job_id, created, exc)
             return exc
@@ -263,7 +283,7 @@ def _publish(
     created: datetime,
     command: ImageCommand,
     state: PlayerState,
-    source: Optional[StoredImage],
+    origin: Optional[ImageWriteOrigin],
     asset: StoredImage,
 ) -> None:
     # The provider wrote only an inactive candidate. Re-check the receipt, game
@@ -278,6 +298,10 @@ def _publish(
         .first()
     )
     candidate = asset.reload(db, for_update=True)
+    saved = saved_scene_state(db, command.game_id)
+    # Removing inventory and recording the exclusion is one save. Image cleanup is
+    # best effort, so a missed cancellation alone must never authorize publication.
+    excluded = (saved.get("collection_exclusions") or {}).get(f"{command.kind}s", [])
     valid = (
         locked
         and game is not None
@@ -289,8 +313,9 @@ def _publish(
         and asset.game_id == command.game_id
         and asset.image_type in collection_image_types(command.kind)
         and candidate.entity_name == command.name
-        and saved_scene_state(db, command.game_id).get("save_branch") == state.save_branch
-        and _source(db, command) == source
+        and saved.get("save_branch") == state.save_branch
+        and command.name not in excluded
+        and _current_origin(db, command) == origin
     )
     if not valid or job is None or candidate is None:
         if candidate is not None and not candidate.is_active:
@@ -302,21 +327,21 @@ def _publish(
         service.image_service.delete_image_files([asset])
         return
 
-    if source:
-        previous = source.reload(db, for_update=True)
+    if origin:
+        previous = origin.reload(db, for_update=True)
         if previous is None:
             raise ImageWriteConflict()
         previous.is_active = False
-        if source.entity_key == "player_main":
+        if origin.image.entity_key == "player_main":
             db.query(PortraitCandidateSlot).filter_by(
-                image_id=source.image_id, status="ready"
+                image_id=origin.image.image_id, status="ready"
             ).update({"image_id": asset.image_id}, synchronize_session=False)
             db.query(PortraitSelection).filter_by(
-                game_id=command.game_id, image_id=source.image_id
+                game_id=command.game_id, image_id=origin.image.image_id
             ).update({"image_id": asset.image_id}, synchronize_session=False)
             candidate.is_primary = previous.is_primary
     candidate.is_active = True
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None
     db.commit()
-    if source and source.entity_key != "player_main":
-        service.image_service.delete_image_files([source])
+    if origin and origin.image.entity_key != "player_main":
+        service.image_service.delete_image_files([origin.image])

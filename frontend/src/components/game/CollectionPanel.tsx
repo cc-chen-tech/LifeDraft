@@ -380,7 +380,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
   const handleCloseDeleteConfirm = () => {
     setShowDeleteConfirm(false);
     setEntityToDelete(null);
-    clearError();
+    if (!errorTarget) clearError();
   };
 
   const handleConfirmDelete = async () => {

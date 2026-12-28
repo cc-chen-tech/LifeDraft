@@ -10,14 +10,16 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
+from sqlalchemy import case, select
 from sqlalchemy.orm import Session
+
+from config.prompts._helpers import scene_era_label
 
 from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
 from src.database.models import CollectionImageJob, Game, PortraitSelection
-from sqlalchemy import case, select
-from src.services.image.ownership import lock_image_game, StoredImage
+from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
 from src.game.state.character_state import CharacterState
@@ -492,8 +494,8 @@ class CollectionService:
     def _get_era_from_settings(self, character_settings: Dict[str, Any]) -> str:
         """从角色设定中获取时代背景。"""
         era_setting = character_settings.get("era", {})
-        if isinstance(era_setting, dict):
-            return era_setting.get("era_name") or era_setting.get("era_description") or "现代"
+        if isinstance(era_setting, dict) or character_settings.get("story_origin"):
+            return scene_era_label(character_settings).strip() or "现代"
         return "现代"
 
     # ==================== 生成图片 ====================
@@ -542,7 +544,7 @@ class CollectionService:
                 if person.get("age"):
                     description_parts.append(f"{person['age']}岁")
                 for value in (
-                    person.get("gender"), person.get("role"),
+                    person.get("gender"), person.get("role"), person.get("occupation"),
                     person.get("relationship_desc") or person.get("relationship"),
                 ):
                     if isinstance(value, str) and value and value not in description_parts:
@@ -694,6 +696,9 @@ class CollectionService:
         name: str,
         feedback: str,
         image_id: Optional[int] = None,
+        *,
+        player_state: Optional[PlayerState] = None,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> Optional[int]:
         """重新生成人物图片。
 
@@ -730,9 +735,21 @@ class CollectionService:
         if not current_image:
             raise EntityNotFoundError(f"人物 {name} 暂无图片，请先生成图片")
 
+        # Legacy collection portraits do not store characterSettings. The old
+        # fallback would redraw every such NPC as a modern-day stranger.
+        info = self.get_character_info_for_image(name, player_state) if player_state else None
+        metadata = current_image.metadata_json
+        use_stored_profile = (
+            info and info.is_player and isinstance(metadata, dict) and metadata.get("characterSettings")
+        )
+        settings = (player_state.character_settings or {}) if player_state else {}
+        has_era = settings.get("story_origin") or settings.get("era")
         image_models = self.image_service.regenerate_image(
             image_id=int(current_image.image_id),
             feedback=feedback,
+            new_description=info.description if info and not use_stored_profile else None,
+            era_override=info.era if info and has_era else None,
+            expected_origin=expected_origin,
             defer_activation=self.defer_activation,
         )
 
@@ -744,6 +761,8 @@ class CollectionService:
         item_name: str,
         feedback: str,
         player_state: PlayerState,
+        *,
+        expected_origin: Optional[ImageWriteOrigin] = None,
     ) -> int:
         """重新生成物品图片。
 
@@ -768,6 +787,12 @@ class CollectionService:
 
         if not current_image:
             raise EntityNotFoundError(f"物品 {item_name} 暂无图片，请先生成图片")
+
+        if expected_origin and (
+            StoredImage.capture(current_image) != expected_origin.image
+            or not expected_origin.matches_game(self.db)
+        ):
+            raise ImageWriteConflict()
 
         # 获取参考图片数据
         reference_url = self._get_image_reference_url(current_image)

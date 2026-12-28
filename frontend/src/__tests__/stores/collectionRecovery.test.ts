@@ -195,3 +195,38 @@ it("recovers a lost creation response without adding a person twice", async () =
   expect(request.mock.calls.map(([, init]) => init.method ?? "GET")).toEqual(["POST", "GET"]);
   expect(store.getState().characters[0].name).toBe("甲");
 });
+
+it("finds the existing job when a deduplicated submission loses its response", async () => {
+  request.mockRejectedValueOnce(new TypeError("Load failed"))
+    .mockResolvedValueOnce(errorResponse(404)).mockResolvedValueOnce(errorResponse(404))
+    .mockResolvedValueOnce(errorResponse(404))
+    .mockResolvedValueOnce(details([person("甲")], { pending_images: [running] }))
+    .mockResolvedValueOnce(success)
+    .mockResolvedValueOnce(details([person("甲", "/restored.jpg")]));
+  const image = store.getState().generateCharacterImage(13, "甲");
+  await jest.advanceTimersByTimeAsync(12000);
+  await image;
+  expect(request.mock.calls.filter(([, init]) => init.method === "POST")).toHaveLength(1);
+  expect(request.mock.calls[5]?.[0]).toBe("/api/collection/13/image-jobs/draw-13");
+  expect(store.getState().characters[0].image_url).toBe("/restored.jpg");
+  expect(store.getState().error).toBeNull();
+});
+
+it("does not hide a portrait failure when deleting a different character", async () => {
+  let finishDelete!: (response: Response) => void;
+  request.mockResolvedValueOnce(accepted)
+    .mockResolvedValueOnce(jsonResponse(running))
+    .mockReturnValueOnce(new Promise(resolve => { finishDelete = resolve; }))
+    .mockResolvedValueOnce(jsonResponse({ ...running, status: "failed", error_message: "图片未通过审核" }))
+    .mockResolvedValueOnce(details([person("甲")]));
+  const image = store.getState().generateCharacterImage(13, "甲");
+  await jest.advanceTimersByTimeAsync(0);
+  const remove = store.getState().deleteCharacter(13, "乙");
+  await jest.advanceTimersByTimeAsync(3000);
+  await image;
+  finishDelete(jsonResponse({ success: true }));
+  expect(await remove).toBe(true);
+  expect(store.getState()).toMatchObject({
+    errorTarget: { type: "character", name: "甲" }, error: "图片未通过审核",
+  });
+});

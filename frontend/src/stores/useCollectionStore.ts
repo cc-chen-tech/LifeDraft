@@ -114,7 +114,11 @@ function recognizedLandmarkToCollection(entity: RecognizedEntity): LandmarkColle
 
 // Request de-dupe and short-lived cache keep the collection panel responsive.
 let _fetchInFlight: { gameId: number; promise: Promise<boolean> } | null = null;
-let _collectionCache: { gameId: number; timestamp: number } | null = null;
+let _collectionCache: {
+  gameId: number;
+  timestamp: number;
+  pending: CollectionResponse["pending_images"];
+} | null = null;
 let _autoCollectInFlight: { gameId: number; promise: Promise<void> } | null = null;
 const CACHE_TTL_MS = 30000;
 
@@ -260,7 +264,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
       const characters = refresh ? mergeVisibleEntityData(result.characters, state.characters) : result.characters;
       const items = refresh ? mergeVisibleEntityData(result.items, state.items) : result.items;
       const landmarks = refresh ? mergeVisibleEntityData(result.landmarks, state.landmarks) : result.landmarks;
-      _collectionCache = { gameId, timestamp: Date.now() };
+      _collectionCache = { gameId, timestamp: Date.now(), pending: result.pending_images };
       set({
         characters, items, landmarks,
         selectedCharacter: characters.find(c => c.name === state.selectedCharacter?.name) ?? null,
@@ -293,12 +297,16 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
     if (get().imageTasks.some(other => sameEntity(other, task))) return false;
     const active = () => current() && get().imageTasks.includes(task);
     const report = (message: string) => {
-      if (active() && !get().isDeleting) set({ error: message, errorTarget: { type, name } });
+      const deleting = get().deletingEntity;
+      if (active() && (!deleting || !sameEntity(deleting, task))) {
+        set({ error: message, errorTarget: { type, name } });
+      }
     };
     set({ ...imageState([...get().imageTasks, task]), ...(!options.resume && { error: null, errorTarget: null }) });
     const previousUrl = get()[collectionKey[type]].find(entity => entity.name === name)?.image_url;
     try {
       let jobId = options.resume;
+      let missingReceipt = false;
       if (!jobId) {
         const operationId = createSSEOperationId();
         const { feedback, imageId } = options;
@@ -318,6 +326,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
         } catch (error) {
           if (!ambiguousResponse(error)) throw error;
           // The POST may have reached the server. Only query its original ID.
+          missingReceipt = true;
           jobId = operationId;
         }
       }
@@ -345,6 +354,17 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
             if (!active()) return false;
             const url = get()[collectionKey[type]].find(entity => entity.name === name)?.image_url;
             if (refreshed && url && url !== previousUrl) return true;
+            // Another tab may already have submitted this request. Its receipt
+            // has the original tab's ID, not the one lost with this POST.
+            const pending = _collectionCache?.pending?.find(job =>
+              job.entity_type === type && job.name === name && job.redraw === task.redraw
+            );
+            if (missingReceipt && refreshed && pending?.job_id && pending.job_id !== jobId) {
+              jobId = pending.job_id;
+              missingReceipt = false;
+              failures = 0;
+              continue;
+            }
             _collectionCache = null;
             report("暂时无法确认图片进度，请稍后重新打开收集查看，无需重复生成。");
             return false;
@@ -399,9 +419,9 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
           return true;
         }
         _collectionCache = null;
-        set({ error: "暂时无法确认删除结果，请稍后重新打开收集核对。" });
+        set({ error: "暂时无法确认删除结果，请稍后重新打开收集核对。", errorTarget: null });
       } else {
-        set({ error: readableError(err, "删除失败，请稍后重试。") });
+        set({ error: readableError(err, "删除失败，请稍后重试。"), errorTarget: null });
       }
       return false;
     } finally {

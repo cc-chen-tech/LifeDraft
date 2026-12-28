@@ -149,6 +149,8 @@ class ImageService:
         new_description: Optional[str] = None,
         defer_activation: bool = False,
         expected_origin: Optional[ImageWriteOrigin] = None,
+        *,
+        era_override: Optional[str] = None,
     ) -> List[ImageModel]:
         """重新生成图片（保持人物一致性）"""
         return self._character_service.regenerate_image(
@@ -158,7 +160,9 @@ class ImageService:
             defer_activation=defer_activation,
             expected_origin=expected_origin,
             build_description_func=self._build_description_from_settings,
-            extract_era_func=self._extract_era_from_settings,
+            extract_era_func=(
+                (lambda _: era_override) if era_override else self._extract_era_from_settings
+            ),
         )
 
     def regenerate_fresh_image(

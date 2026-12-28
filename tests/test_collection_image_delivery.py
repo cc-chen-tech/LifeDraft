@@ -416,3 +416,174 @@ def test_late_image_never_publishes_across_a_rewind(panel, monkeypatch):
     result = wait_result(client, base, job.json()["data"]["job_id"])
     assert result["status"] == "cancelled"
     assert not client.get(f"{base}/details").json()["items"][0]["image_generated"]
+
+
+def test_portrait_and_feedback_share_the_current_story_and_npc(panel, monkeypatch):
+    client, base, state, _ = panel
+    state.character_settings = {
+        "story_origin": {"start_date": "0698-01-01", "era_description": "唐代"},
+        "era": {"era_name": "旧设定"},
+    }
+    state.characters["小林"]["occupation"] = "宫廷画工"
+    renders = []
+
+    def capture(self, **request):
+        renders.append(request)
+        return [(image_bytes(), "portrait")], None
+
+    monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+    monkeypatch.setattr(ImageClient, "generate_character_images", capture)
+    path = f"{base}/characters/小林"
+    first = client.post(f"{path}/generate-image")
+    assert first.status_code == 200, first.text
+    redraw = client.post(f"{path}/regenerate-image", json={"feedback": "戴帽子"})
+    assert redraw.status_code == 200, redraw.text
+    assert len(renders) == 2
+    for request in renders:
+        assert "唐代" in request["era"] and "698年" in request["era"]
+        assert "画师" in request["description"] and "宫廷画工" in request["description"]
+    assert renders[1]["feedback"] == "戴帽子"
+    assert renders[1]["reference_image_url"]
+
+
+def test_saved_deletion_blocks_late_image_even_when_cleanup_is_unavailable(panel, monkeypatch):
+    client, base, _, game_id = panel
+    started, release = threading.Event(), threading.Event()
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("transient cleanup error")
+
+    def slow_provider(self, **request):
+        started.set()
+        assert release.wait(4)
+        return image_bytes(), "bridge"
+
+    monkeypatch.setattr(CollectionService, "_delete_entity_image_records", fail_cleanup)
+    monkeypatch.setattr(ImageClient, "generate_location_image", slow_provider)
+    path = f"{base}/landmarks/旧桥"
+    try:
+        job = client.post(f"{path}/generate-image", headers={"Prefer": "respond-async"})
+        job_id = job.json()["data"]["job_id"]
+        assert started.wait(2)
+        assert client.delete(path).status_code == 200
+    finally:
+        release.set()
+    assert wait_result(client, base, job_id)["status"] == "cancelled"
+    with SessionLocal() as db:
+        assert not db.query(Image).filter_by(game_id=game_id).count()
+
+
+@pytest.mark.parametrize("change_selection", [False, True])
+def test_collection_redraw_uses_only_the_selected_portrait_slot(
+    panel, monkeypatch, change_selection
+):
+    import base64
+
+    from src.database.models import (
+        PortraitCandidateBatch,
+        PortraitCandidateSlot,
+        PortraitImageGenerationJob,
+        PortraitSelection,
+    )
+    from src.services.image_storage import ImageStorageService
+
+    client, base, _, game_id = panel
+    with SessionLocal() as db:
+        owner = db.get(Game, game_id).user_id
+        job = PortraitImageGenerationJob(
+            game_id=game_id, user_id=owner, request_json={}, status="succeeded"
+        )
+        db.add(job)
+        db.flush()
+        batch = PortraitCandidateBatch(
+            game_id=game_id, user_id=owner, job_id=job.job_id, mode="initial"
+        )
+        db.add(batch)
+        db.flush()
+        batch_id = batch.batch_id
+        ids = []
+        for i in range(2):
+            path, storage = ImageStorageService().save_image(
+                image_bytes() if i == 0 else b"sibling", game_id, "character", f"variant-{i}"
+            )
+            if i == 0:
+                reference = ImageStorageService().get_image_data(path, storage)
+            portrait = Image(
+                game_id=game_id,
+                image_type="character",
+                entity_name="主角",
+                entity_key="player_main",
+                storage_path=path,
+                storage_type=storage,
+                is_primary=i == 1,
+                is_active=True,
+                prompt_text="candidate",
+                metadata_json={"batch_id": batch_id, "slot_index": i},
+            )
+            db.add(portrait)
+            db.flush()
+            ids.append(portrait.image_id)
+            db.add(
+                PortraitCandidateSlot(
+                    batch_id=batch_id, slot_index=i, image_id=portrait.image_id, status="ready"
+                )
+            )
+        db.add(PortraitSelection(game_id=game_id, image_id=ids[0], is_user_selected=True))
+        db.commit()
+
+    assert "variant-0" in client.get(f"{base}/details").json()["characters"][0]["image_url"]
+    refs = []
+
+    def redraw(self, **request):
+        refs.append(base64.b64decode(request["reference_image_url"].split(",")[1]))
+        if change_selection:
+            with SessionLocal() as db:
+                db.get(PortraitSelection, game_id).image_id = ids[1]
+                db.commit()
+        return [(image_bytes(), "new")], None
+
+    monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+    monkeypatch.setattr(ImageClient, "generate_character_images", redraw)
+    response = client.post(f"{base}/characters/主角/regenerate-image", json={"feedback": "束发"})
+    assert reference and refs == [reference]
+    assert response.status_code == (409 if change_selection else 200), response.text
+    with SessionLocal() as db:
+        current = db.get(PortraitSelection, game_id)
+        slot0 = ids[0] if change_selection else response.json()["data"]["image_id"]
+        assert current.is_user_selected
+        assert current.image_id == (ids[1] if change_selection else slot0)
+        assert db.get(PortraitCandidateSlot, (batch_id, 0)).image_id == slot0
+        assert db.get(PortraitCandidateSlot, (batch_id, 1)).image_id == ids[1]
+        assert {
+            img.image_id for img in db.query(Image).filter_by(game_id=game_id, is_active=True)
+        } == {slot0, ids[1]}
+        assert db.get(Image, ids[0]).is_active == change_selection
+
+
+def test_replaced_source_is_never_used_as_feedback_reference(panel, monkeypatch):
+    from src.services.image_service import ImageService
+
+    client, base, _, _ = panel
+    renders = []
+
+    def capture(self, **request):
+        renders.append(request["name"])
+        return [(image_bytes(), "portrait")], None
+
+    monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
+    monkeypatch.setattr(ImageClient, "generate_character_images", capture)
+    path = f"{base}/characters/小林"
+    source_id = client.post(f"{path}/generate-image").json()["data"]["image_id"]
+    redraw = ImageService.regenerate_image
+
+    def replace_after_lookup(self, **request):
+        with SessionLocal() as db:
+            source = db.get(Image, source_id)
+            source.version += 1
+            db.commit()
+        return redraw(self, **request)
+
+    monkeypatch.setattr(ImageService, "regenerate_image", replace_after_lookup)
+    response = client.post(f"{path}/regenerate-image", json={"feedback": "改发型"})
+    assert response.status_code == 409
+    assert renders == ["小林"]
