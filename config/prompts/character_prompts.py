@@ -47,7 +47,13 @@ def _opening_time_anchor(era: Dict[str, Any], language: str, start_date: str = "
             f"The opening takes place on {start_date}, the first day of play. "
             "Keep dates and weather consistent with the local season."
         )
-    year = era.get("year", 2024) or 2024
+    year = era.get("year")
+    if not year:
+        return (
+            "遵循故事设定的年代和当地时节，不自行指定年份。"
+            if language == "zh"
+            else "Respect the stated period and local season without inventing a year."
+        )
     month = _coerce_month(era.get("start_month") or era.get("month"))
     season = _season_for_month(month)
     if language == "zh":
@@ -842,6 +848,10 @@ def get_opening_story_prompt(
 
     key_people_text = "\n".join(key_people_lines) if key_people_lines else ("无" if language == "zh" else "None")
     opening_time_anchor = _opening_time_anchor(era, language, start_date or "")
+    era_heading = str(era.get("era_description") or "")
+    if era.get("year"):
+        year = str(era["year"])
+        era_heading = (era_heading + " " + (year + "年" if language == "zh" else "Year " + year)).strip()
     modern_world_boundary = build_realistic_modern_world_boundary(character_settings, language)
 
     if language == "zh":
@@ -861,7 +871,7 @@ def get_opening_story_prompt(
 {modern_world_boundary}
 
 【时代背景】
-{era.get('era_description', '')}，{era.get('year', '')}年
+{era_heading}
 {era.get('world_context', '')}
 
 【开场时间硬约束】
@@ -915,7 +925,7 @@ Keep the stated occupation, era and central conflict. Make the protagonist act o
 {modern_world_boundary}
 
 【Era】
-{era.get('era_description', '')}, Year {era.get('year', '')}
+{era_heading}
 {era.get('world_context', '')}
 
 [Opening Time Hard Constraint]

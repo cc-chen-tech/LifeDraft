@@ -353,6 +353,8 @@ async def test_opening_prompt_limits_description_without_changing_the_requested_
     modern = era == "modern"
     year = {"historic": 1421, "modern": 1988, "requested_future": 2090}[era]
     background = "海港" if language == "zh" else "Harbour"
+    if modern:
+        background = "现代都市写实" if language == "zh" else "Contemporary realism"
     if era == "requested_future":
         background = "科幻海港" if language == "zh" else "Sci-fi harbour"
     cast = "沈云" if language == "zh" else "Robin"
@@ -391,3 +393,37 @@ async def test_opening_prompt_limits_description_without_changing_the_requested_
         assert "2020s common sense" not in prompt
         assert ("Realistic Modern World Boundary" in prompt) == modern
         assert "Return only the story text" in prompt and "Never exceed 400 words" in prompt
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize(
+    "era",
+    [
+        {"year": 2090, "era_description": "Science fiction on a lunar colony"},
+        {"year": 1851, "era_description": "Victorian London"},
+        {"year": 2024, "era_description": "An orbital outpost"},
+        {"year": 1988, "era_description": "Harbour"},
+        {},
+    ],
+)
+async def test_opening_world_is_not_selected_by_someone_elses_job(monkeypatch, language, era):
+    req = _request(language)
+    replies = ["魏宁收起信。" if language == "zh" else "Mara folded the letter."] * 2
+    with _wire(monkeypatch, *replies) as calls:
+        for role in ("Guard", "Officer at a shipping company 现代公司"):
+            profile = {
+                "era": era,
+                "relationships": {"key_people": [{"name": "Robin", "role": role}]},
+            }
+            rows = await _events(await character.generate_opening_story(
+                req.model_copy(update={"character_settings": profile})
+            ))
+            assert rows[-1][0] == "complete"
+    assert len(calls) == 2
+    for call in calls:
+        prompt = call["messages"][-1]["content"]
+        assert "现实主义世界边界" not in prompt
+        assert "Realistic Modern World Boundary" not in prompt
+        assert "Night City" not in prompt
+        if not era:
+            assert "2024" not in prompt

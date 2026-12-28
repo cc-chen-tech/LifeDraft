@@ -995,60 +995,44 @@ def build_realistic_modern_world_boundary(
     character_settings: Optional[Dict[str, Any]], language: str
 ) -> str:
     """Build hard constraints that stop ordinary modern settings drifting into sci-fi/IP worlds."""
-    if not character_settings or dated_story_era(character_settings) == "ancient":
+    if not character_settings:
         return ""
 
-    text = _flatten_setting_text(character_settings).lower()
-    modern_cues = [
-        "现代",
-        "当代",
-        "现实",
-        "写实",
-        "都市",
-        "职场",
-        "互联网",
-        "公司",
-        "产品经理",
-        "2020",
-        "2021",
-        "2022",
-        "2023",
-        "2024",
-        "modern",
-        "contemporary",
-        "realistic",
-        "office",
-        "company",
-    ]
-    speculative_cues = [
-        "赛博",
-        "cyberpunk",
-        "科幻",
-        "sci-fi",
-        "未来",
-        "2077",
-        "夜之城",
-        "荒坂",
-        "night city",
-        "arasaka",
-    ]
-
-    if not any(cue in text for cue in modern_cues):
+    # A job title, a biography or a year alone does not establish genre.
+    # Only the era and world descriptions can justify a realism directive.
+    era = character_settings.get("story_origin") or character_settings.get("era")
+    world = character_settings.get("world")
+    if not isinstance(era, dict):
         return ""
-    if any(cue in text for cue in speculative_cues):
+    start = era.get("start_date") or character_settings.get("start_date")
+    year = str(start or era.get("year") or "").split("-")[0].strip()
+    if year and (not re.fullmatch(r"[0-9]{4}", year) or not 1950 <= int(year) <= date.today().year):
+        return ""
+    if dated_story_era(character_settings) == "ancient":
+        return ""
+
+    descriptions = [era.get(k) for k in ("era_description", "era_name", "world_context")]
+    if isinstance(world, dict):
+        descriptions.extend(
+            world.get(k) for k in ("world_description", "technology_level", "social_system")
+        )
+    text = " ".join(v for v in descriptions if isinstance(v, str)).lower()
+    if not re.search(r"现代都市|当代都市|现实主义|写实|\b(?:realism|realistic|contemporary)\b", text):
+        return ""
+    if re.search(r"赛博|科幻|未来|cyberpunk|sci-fi|science fiction|夜之城|荒坂|night city|arasaka", text):
         return ""
 
     if language == "zh":
         return """
 [MUST] 【现实主义世界边界 - 违反即重新生成】
-- 当前角色设定是现代/当代现实主义背景；必须保留现实城市、现实公司、现实社会制度和故事发生年代的生活常识。
+- 以玩家指定的时代和世界观为准。现代现实主义故事须遵循当时当地的生活常识和社会制度。
 - 禁止赛博朋克、未来都市、科幻黑帮、反乌托邦公司战争、黑客义体、霓虹废土等未被玩家明确要求的题材漂移。
 - 禁止引入外部游戏/IP世界或其专有名词，包括但不限于：夜之城、荒坂集团、Cyberpunk 2077、Night City、Arasaka。
 - 如果需要公司、导师、同事、投资人、债主等角色，必须使用角色设定和故事历史中已有的现实主义身份，不得套用知名游戏世界观。"""
 
     return """
 [MUST] [Realistic Modern World Boundary - violation means regeneration]
-- The current character setting is modern/contemporary realism; preserve real-world cities, companies, social systems, and everyday details of the stated period.
+- Follow the player's stated era and world. In a realistic modern setting, keep institutions and daily life consistent with that place and period.
 - Do not drift into cyberpunk, future-city, sci-fi gang, dystopian corporate war, hacker implant, or neon wasteland genres unless explicitly requested by the player.
 - Do not introduce external game/IP worlds or proper nouns, including: Night City, Arasaka, Cyberpunk 2077, 夜之城, 荒坂集团.
 - If the story needs companies, mentors, peers, investors, or creditors, use realistic identities from the character settings and established story history."""
