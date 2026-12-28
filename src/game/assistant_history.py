@@ -144,12 +144,13 @@ def _terms(text: str) -> set[str]:
     return words
 
 
-_NUM = r"[零〇一二两三四五六七八九十百\d]{1,5}"
+_NUM_CHARS = r"零〇一二两三四五六七八九十百\d"
+_NUM = rf"[{_NUM_CHARS}]{{1,5}}"
 _DATE = re.compile(rf"(?<!\d)(?:({_NUM})\s*[年/-]\s*)?({_NUM})\s*[月/-]\s*({_NUM})\s*[日号]?")
 _DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
 
 
-def _number(label: str) -> int:
+def story_number(label: str) -> int:
     digits = label.translate(_DIGITS)
     if digits.isdecimal():
         return int(digits)
@@ -162,7 +163,7 @@ def _number(label: str) -> int:
 
 def _date_parts(match: re.Match[str]) -> tuple[int, int, int]:
     year, month, day = match.groups()
-    return _number(year or "0"), _number(month), _number(day)
+    return story_number(year or "0"), story_number(month), story_number(day)
 
 
 def is_calendar_answer(reply: str) -> bool:
@@ -189,16 +190,21 @@ def unsupported_values(reply: str, support: str) -> list[str]:
 
     # Match stand-alone components by unit. The 08 in 0690-08-14
     # supports "8月", not "8号", "8年", or "8封信".
-    component = re.compile(rf"(?<![第\d])({_NUM})\s*([年月日号])")
+    # 前一日 is relative, not the first of the month. Nor is the tail
+    # of 第十一日 a standalone 一日; the full ordinal is checked below.
+    relative_day = re.compile(r"([前后上下同])[一1]日")
+    reply = relative_day.sub(r"\1日", reply)
+    support = relative_day.sub(r"\1日", support)
+    component = re.compile(rf"(?<![第{_NUM_CHARS}])({_NUM})\s*([年月日号])")
     if dates:
         components = {(idx, n) for d in dates for idx, n in enumerate(d) if n}
         units = {"年": 0, "月": 1, "日": 2, "号": 2}
         components.update(
-            (units[unit], _number(n)) for n, unit in component.findall(_DATE.sub("", support))
+            (units[unit], story_number(n)) for n, unit in component.findall(_DATE.sub("", support))
         )
         reply = _DATE.sub("", reply)
         for match in component.finditer(reply):
-            if (units[match[2]], _number(match[1])) not in components:
+            if (units[match[2]], story_number(match[1])) not in components:
                 return [match[0]]
         reply = component.sub("", reply)
 
@@ -206,7 +212,7 @@ def unsupported_values(reply: str, support: str) -> list[str]:
         text = _DATE.sub("", text)
         text = re.sub(
             rf"({_NUM})(?=年|月|日|周|岁|元|%|％)",
-            lambda m: str(_number(m[1])),
+            lambda m: str(story_number(m[1])),
             text,
         )
         return set(re.findall(r"\d+(?:\.\d+)?", text))
@@ -221,7 +227,7 @@ def unsupported_values(reply: str, support: str) -> list[str]:
 def _target_days(question: str, clock: dict[str, Any]) -> set[int]:
     if not clock:
         return set()
-    targets = {_number(n) for n in re.findall(rf"第\s*({_NUM})\s*[天日章]", question)}
+    targets = {story_number(n) for n in re.findall(rf"第\s*({_NUM})\s*[天日章]", question)}
     targets.update(int(n) for n in re.findall(r"\bday\s+(\d{1,3})\b", question, re.I))
     if re.search(r"开局|一开始|最初|first day", question, re.I):
         targets.add(1)
@@ -310,12 +316,21 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
             history.current["recommendation_skipped_count"] = flags.count(False)
     terms = _terms(question)
     targets = _target_days(question, clock)
-    weeks = {_number(n) for n in re.findall(rf"第\s*({_NUM})\s*周", question)}
+    weeks = {story_number(n) for n in re.findall(rf"第\s*({_NUM})\s*周", question)}
     weeks.update(int(n) for n in re.findall(r"\bweek\s+(\d{1,3})\b", question, re.I))
-    rounds = {_number(n) for n in re.findall(rf"第\s*({_NUM})\s*(?:回合|轮)", question)}
+    rounds = {story_number(n) for n in re.findall(rf"第\s*({_NUM})\s*(?:回合|轮)", question)}
     rounds.update(int(n) for n in re.findall(r"\bround\s+(\d{1,3})\b", question, re.I))
     if weeks and targets and not rounds and clock and re.search(r"周\s*第", question):
         rounds, targets = targets, set()
+    # The outcome of a choice is often narrated in the next chapter. Rank
+    # that scene too, but never let it authorize a choice for the earlier day.
+    follow_up = None
+    if len(targets) == 1 and re.search(
+        r"接下来|后来|随后|之后|结果|次日|当天|哪天|什么时候|what happened next|afterward",
+        question,
+        re.I,
+    ):
+        follow_up = next(iter(targets)) + 1
     if targets or weeks or rounds:
         history.target_events = set()
     ordered = sorted(
@@ -347,6 +362,7 @@ def history_for_question(timeline: Any, days: Any, entries: Any, question: str) 
         text = ((ch.story or ch.summary) + "\n" + ch.choice).lower()
         scores[ch.event_id] = (
             hit,
+            type(number) is int and number == follow_up,
             skipped and ch.decision.get("recommendation_selected") is False,
             -index if first and skipped else 0,
             len(_terms(text) & terms) if len(terms) > 64 else sum(term in text for term in terms),
