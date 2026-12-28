@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.params import Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from starlette.concurrency import run_in_threadpool
 
 from src.api.deps import get_current_user, get_current_user_optional, get_session
@@ -1242,14 +1242,19 @@ async def get_game_images(
 def _visible_gallery_file(
     db: Session, storage: ImageStorageService, game_id: int, user: int, relative: str,
 ) -> bool:
-    """Only a live local URL in this game's gallery can authorize file access."""
+    """Match an active gallery URL, including shares between saves of the same owner."""
+    directory = aliased(Game)
     expected_url = storage.get_image_url(relative, "local")
     candidates = (
         db.query(ImageModel.storage_path, ImageModel.storage_type)
         .join(Game, Game.game_id == ImageModel.game_id)
+        .join(directory, directory.game_id == game_id)
         .filter(
-            ImageModel.game_id == game_id,
-            or_(Game.user_id == user, Game.user_id.is_(None)),
+            or_(directory.user_id == user, directory.user_id.is_(None)),
+            or_(
+                ImageModel.game_id == game_id,
+                (directory.user_id == user) & (Game.user_id == user),
+            ),
             ImageModel.is_active.is_(True),
             ImageModel.storage_path.endswith(relative, autoescape=True),
         )
@@ -1285,9 +1290,8 @@ async def get_image_file(
 
         # C-01: 路径遍历防护
         base_path = storage_service.local_path.resolve()
-        requested_path = (
-            storage_service.local_path / str(game_id) / image_type / filename
-        ).resolve()
+        link = storage_service.local_path / str(game_id) / image_type / filename
+        requested_path = link.resolve()
         if not requested_path.is_relative_to(base_path):
             raise HTTPException(status_code=403, detail="Access denied")
 
@@ -1324,6 +1328,7 @@ async def get_image_file(
             raise HTTPException(status_code=404, detail="图片不存在")
 
         # 读取图片数据
+        before = requested_path.stat()
         image_data = storage_service.get_image_data(storage_path, "local")
 
         # 确定内容类型
@@ -1338,6 +1343,15 @@ async def get_image_file(
         # A redraw or a restore can retire a row while the file is being read.
         if image_type != "round_scene" and not _visible_gallery_file(
             db, storage_service, game_id, user, published,
+        ):
+            raise HTTPException(status_code=404, detail="图片不存在")
+        # A gallery row can retain its URL while the underlying file or
+        # symbolic link is replaced. Do not return bytes of the former file.
+        after = link.stat()
+        if (
+            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            or link.resolve() != requested_path
         ):
             raise HTTPException(status_code=404, detail="图片不存在")
         return Response(

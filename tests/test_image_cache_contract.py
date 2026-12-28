@@ -42,9 +42,9 @@ async def test_gallery_bytes_follow_current_status_not_file_lifetime(slow_models
             assert "expires" not in first.headers
 
 
-@pytest.mark.parametrize("reference", ["same", "different", "inactive", "oss", "missing"])
+@pytest.mark.parametrize("reference", ["same", "shared_owner", "different", "inactive", "oss", "missing"])
 async def test_only_same_games_active_local_reference_authorizes_a_file(slow_models, reference):
-    with receipts.reader() as (game, _, auth), receipts.reader() as (other, _, other_auth):
+    with receipts.reader() as (game, user, auth), receipts.reader() as (other, _, other_auth):
         storage = ImageStorageService()
         identity = receipts.seed_image(game, "item", "木盒")
         with SessionLocal.begin() as db:
@@ -52,9 +52,11 @@ async def test_only_same_games_active_local_reference_authorizes_a_file(slow_mod
             key = row.storage_path
             url = storage.get_image_url(key, "local")
             db.delete(row)
+            if reference == "shared_owner":
+                db.get(Game, other).user_id = user
             if reference != "missing":
                 db.add(Image(
-                    game_id=other if reference == "different" else game,
+                    game_id=other if reference in {"different", "shared_owner"} else game,
                     image_type="item", entity_name="另一件物品", prompt_text="新图",
                     storage_type="oss" if reference == "oss" else "local",
                     storage_path="/previous/data/images/" + key,
@@ -62,8 +64,8 @@ async def test_only_same_games_active_local_reference_authorizes_a_file(slow_mod
                 ))
         async with receipts.asgi(auth) as client:
             response = await client.get(url)
-            assert response.status_code == (200 if reference == "same" else 404)
-            if reference == "same":
+            assert response.status_code == (200 if reference in {"same", "shared_owner"} else 404)
+            if reference in {"same", "shared_owner"}:
                 assert response.content == storage.get_full_path(key).read_bytes()
                 assert response.headers["cache-control"] == "private, no-store"
         async with receipts.asgi(other_auth) as client:
@@ -89,7 +91,7 @@ async def test_reader_uses_the_authorized_url_even_for_a_linked_file(slow_models
             assert response.headers["cache-control"] == "private, no-store"
 
 
-@pytest.mark.parametrize("changed", ["owner", "active"])
+@pytest.mark.parametrize("changed", ["owner", "active", "file", "link"])
 async def test_gallery_file_rechecks_visibility_before_returning_bytes(slow_models, changed):
     engine = SessionLocal.kw["bind"]
     with engine.connect() as connection:
@@ -97,13 +99,33 @@ async def test_gallery_file_rechecks_visibility_before_returning_bytes(slow_mode
     rival = create_engine(engine.url, connect_args={"timeout": 1})
     with receipts.reader() as (game, _, auth), receipts.reader() as (_, other_user, _):
         identity = receipts.seed_image(game, "item", "木盒")
-        with SessionLocal() as db:
-            url = ImageStorageService().get_image_url(db.get(Image, identity).storage_path, "local")
+        storage = ImageStorageService()
+        with SessionLocal.begin() as db:
+            row = db.get(Image, identity)
+            path = storage.get_full_path(row.storage_path)
+            if changed == "link":
+                alias = path.with_name("linked.png")
+                alias.symlink_to(path.resolve())
+                row.storage_path = str(alias)
+            url = storage.get_image_url(row.storage_path, "local")
         changed_during_read = False
+        reads = 0
 
         def retire(conn, cursor, statement, params, context, many):
-            nonlocal changed_during_read
+            nonlocal changed_during_read, reads
             if changed_during_read or not statement.startswith("SELECT images.storage_path"):
+                return
+            reads += 1
+            if changed in {"link", "file"}:
+                if reads == 2:
+                    new = path.with_name("replacement.png")
+                    new.write_bytes(b"other edition")
+                    if changed == "link":
+                        alias.unlink()
+                        alias.symlink_to(new.resolve())
+                    else:
+                        new.replace(path)
+                    changed_during_read = True
                 return
             changed_during_read = True
             with Session(rival) as writer, writer.begin():
