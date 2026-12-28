@@ -296,6 +296,9 @@ class MiniMaxAsyncTTSClient:
         )
 
 
+_SCENE_BACKOFF = (3, 9, 18, 30)
+
+
 class SceneRateGate:
     """Pace chapter synthesis across both workers in this backend process."""
 
@@ -314,13 +317,17 @@ class SceneRateGate:
             self._next_slot = max(self._next_slot, time.monotonic() + seconds)
 
     def acquire(
-        self, deadline: float, on_progress: ProgressCallback, *, prefetch: bool = False
+        self, on_progress: ProgressCallback, *, prefetch: bool = False
     ) -> None:
         # Prefer playback during contention. Age prefetch into the normal
         # queue after two intervals so a long read cannot starve the next day.
         ticket = object()
         with self._changed:
-            self._waiting[ticket] = time.monotonic() + (2 * self._interval if prefetch else 0)
+            priority = time.monotonic() + (2 * self._interval if prefetch else 0)
+            self._waiting[ticket] = priority
+            # Allow a full rolling window, a slot for each waiter and a
+            # shared cooldown after aging. Socket timeouts start separately.
+            deadline = priority + 60 + len(self._waiting) * self._interval + max(_SCENE_BACKOFF)
         try:
             while True:
                 with self._changed:
@@ -350,7 +357,6 @@ class SceneRateGate:
 
 
 _scene_gate = SceneRateGate()
-_SCENE_BACKOFF = (3, 9, 18, 30)
 
 
 class MiniMaxTTSProvider:
@@ -635,12 +641,11 @@ class MiniMaxTTSProvider:
             try:
                 # Only background jobs have a renewable lease. Interactive
                 # voice previews must not block an HTTP request on backoff.
-                deadline = attempt_started_at + min(100.0, self.config.request_timeout_seconds)
                 retry_index = 0
                 while True:
                     if on_progress is not None:
                         _scene_gate.acquire(
-                            deadline, on_progress,
+                            on_progress,
                             prefetch=scene_context.get("source_type") == "recommended_prefetch",
                         )
                     attempt_started_at = time.monotonic()
@@ -659,7 +664,7 @@ class MiniMaxTTSProvider:
                             raise
                         delay = _SCENE_BACKOFF[min(retry_index, len(_SCENE_BACKOFF) - 1)]
                         _scene_gate.defer(delay)
-                        if retry_index == len(_SCENE_BACKOFF) or time.monotonic() + delay >= deadline:
+                        if retry_index == len(_SCENE_BACKOFF):
                             raise
                         emit_model_call(
                             telemetry_context, "failure", attempt_started_at, error=rejection

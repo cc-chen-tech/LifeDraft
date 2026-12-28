@@ -66,13 +66,12 @@ def socket_handler(reply):
     return handler
 
 
-def test_throttled_clip_resumes_in_same_job_without_regenerating_ready_audio(
-    tmp_path, voice_db, clock
-):
+@pytest.fixture
+def sample():
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         pytest.skip("ffmpeg required for MP3 assembly")
-    sample = subprocess.check_output(
+    return subprocess.check_output(
         [
             ffmpeg,
             "-nostdin",
@@ -90,6 +89,11 @@ def test_throttled_clip_resumes_in_same_job_without_regenerating_ready_audio(
         ],
         timeout=5,
     )
+
+
+def test_throttled_clip_resumes_in_same_job_without_regenerating_ready_audio(
+    tmp_path, voice_db, clock, sample
+):
     requests = []
 
     def reply(text):
@@ -179,7 +183,7 @@ def test_current_chapter_and_prefetch_share_burst_allowance(tmp_path, clock):
 def test_burst_and_refill_never_exceed_20_requests_in_a_rolling_minute(clock):
     starts = []
     for _ in range(62):
-        tts._scene_gate.acquire(clock.monotonic() + 100, lambda: None)
+        tts._scene_gate.acquire(lambda: None)
         starts.append(clock.monotonic())
     assert all(later - earlier >= 60 for earlier, later in zip(starts, starts[20:]))
     assert starts[5] == starts[0]  # The first paragraph can still start promptly.
@@ -191,7 +195,7 @@ def test_account_rpm_can_be_configured_for_a_different_quota(clock, monkeypatch)
     gate = tts.SceneRateGate()
     start = clock.monotonic()
     for _ in range(11):
-        gate.acquire(start + 100, lambda: None)
+        gate.acquire(lambda: None)
     assert 60 <= clock.monotonic() - start < 65
 
 
@@ -270,3 +274,37 @@ def test_foreground_gets_first_slot_after_shared_cooldown(tmp_path, clock, monke
         assert first_waiter.wait(3)
         current = pool.submit(read, "current_story")
         assert len(current.result(timeout=5)) < len(background.result(timeout=5))
+
+
+def test_slow_quota_does_not_expire_a_healthy_prefetch(tmp_path, monkeypatch, clock, sample):
+    monkeypatch.setenv("MINIMAX_TTS_RPM", "1")
+    monkeypatch.setattr(tts, "_scene_gate", tts.SceneRateGate())
+    start = clock.monotonic()
+    arrivals = []
+
+    def reply(text):
+        arrivals.append((text, round(clock.monotonic() - start)))
+        return sample
+
+    with provider_server(socket_handler(reply)) as url:
+        current, upcoming = provider(tmp_path, url), provider(tmp_path, url)
+
+        def read(index):
+            ctx = {"text_hash": str(index), "text": f"当前段落{index}。"}
+            current.synthesize_scene(ctx, "warm_female", 1, on_progress=lambda: None)
+
+        read(1)
+        renewed = []
+
+        def heartbeat():
+            # The foreground queues its next clip while the prefetch waits.
+            if clock.monotonic() == start:
+                return
+            if not renewed:
+                read(2)
+            renewed.append(clock.monotonic())
+
+        ctx = {"source_type": "recommended_prefetch", "text_hash": "next", "text": "下一章预读。"}
+        upcoming.synthesize_scene(ctx, "warm_female", 1, on_progress=heartbeat)
+        assert len(renewed) >= 12
+    assert arrivals == [("当前段落1。", 0), ("当前段落2。", 60), ("下一章预读。", 120)]
