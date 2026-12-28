@@ -9,6 +9,7 @@ from secrets import token_hex
 from typing import Optional, Union
 
 from fastapi import HTTPException
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -88,15 +89,8 @@ def _read_current_session(
 ) -> GameLoopSession:
     """Another worker may have confirmed a rewind before this reader ever writes."""
     game_id, user_id = session.game_id, session.user_id
-    saved = None
     with SessionLocal() as db:
         branch = latest_snapshot_branch(db, game_id)
-        if branch is not None and explicit_load and loop.has_deferred_workers:
-            try:
-                saved = _saved_state(db, game_id)
-            except StaleGameState as exc:
-                raise HTTPException(status_code=409, detail=STALE) from exc
-            branch = saved.save_branch or "original"
 
     current = session_store.get(game_id, user_id)
     require_confirmed_session(current)
@@ -108,19 +102,30 @@ def _read_current_session(
     state = loop.player_state
     if branch is None or state is None:
         return current
-    if branch == (state.save_branch or "original"):
-        if saved is not None:
-            # Match the order used by generation commits. No database I/O
-            # while holding the session's commit lock.
-            with loop._daily_mutation_lock, current.commit_lock:
+    if branch == (state.save_branch or "original") and explicit_load and loop.has_deferred_workers:
+        # A remote worker can finish the day while we wait for an in-flight
+        # local commit. Check the saved work *after* this wait. Release the
+        # connection before acquiring the owner lock, as in generation commits.
+        with loop._daily_mutation_lock:
+            try:
+                with SessionLocal() as db:
+                    saved = _saved_state(db, game_id)
+            except (StaleGameState, ValidationError) as exc:
+                raise HTTPException(status_code=409, detail=STALE) from exc
+            branch = saved.save_branch or "original"
+            with current.commit_lock:
+                if current.retired or current.preview is not None:
+                    raise HTTPException(status_code=409, detail=STALE)
+                if current.game_loop is not loop:
+                    return current
                 claimed = (
-                    not current.retired and current.game_loop is loop
-                    and current.preview is None and loop.player_state is state
+                    loop.player_state is state
                     and _same_chapter(state, saved)
                     and loop.resume_deferred_daily_workers(saved)
                 )
-            if claimed:
-                loop._reconcile_daily_world_projections({"_game_id": game_id})
+        if claimed:
+            loop._reconcile_daily_world_projections({"_game_id": game_id})
+    if branch == (state.save_branch or "original"):
         return current
     if user_id is None:
         raise HTTPException(status_code=409, detail=STALE)

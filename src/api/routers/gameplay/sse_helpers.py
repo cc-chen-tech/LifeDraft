@@ -1047,6 +1047,7 @@ def _daily_choice_snapshot(
     game_loop: Any, game_id: int, event: Any, event_id: Optional[str],
 ) -> tuple[int, Any]:
     from src.database.models import GameState, SessionLocal
+    from src.database.state_repository import snapshot_profile
     from src.game.round.daily_choice_processor import matches_daily_source
     from src.game.state import PlayerState
 
@@ -1057,9 +1058,9 @@ def _daily_choice_snapshot(
             .order_by(GameState.state_id.desc())
             .first()
         )
-    if latest is None or not isinstance(latest.state_json, dict) or game_loop.game_id != game_id:
-        raise ValueError("stale_event_revision")
-    saved = latest.state_json
+        if latest is None or not isinstance(latest.state_json, dict) or game_loop.game_id != game_id:
+            raise ValueError("stale_event_revision")
+        saved = snapshot_profile(session, game_id, latest.state_json)
     # Never let a queued worker adopt a new branch from an identical saved chapter.
     if saved.get("save_branch") != game_loop.player_state.save_branch:
         raise ValueError("stale_event_revision")

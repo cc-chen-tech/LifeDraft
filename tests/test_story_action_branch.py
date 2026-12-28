@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
+from copy import deepcopy
 from functools import partial
 from threading import Event
 from uuid import uuid4
@@ -19,7 +20,7 @@ from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest, RewriteStory
 from src.api.services.ending_review import EndingReview
 from src.api.services.save_point_preview import open_preview
 from src.api.session_store import SessionStore, session_store
-from src.database.models import Game, RegenerationReceipt, SessionLocal
+from src.database.models import Game, GameState, RegenerationReceipt, SessionLocal
 from src.database.save_point_repository import SavePointRepository
 from src.database.singletons import get_game_db
 from src.game.game_loop import GameLoop
@@ -1247,14 +1248,69 @@ def assert_stale_delivery(result, route):
 
 
 @pytest.mark.parametrize("provider", [(REPLY,) * 12], indirect=True)
+@pytest.mark.parametrize("field", ["player_name", "life_vision"])
+@pytest.mark.parametrize("legacy", ["missing", "blank", "null", "current"])
+async def test_daily_recovery_preserves_the_profile_used_by_the_loader(provider, field, legacy):
+    with game_session(True) as (game, user, _):
+        async with client(user) as api:
+            path = f"/api/games/{game}/choice-sync"
+            payload = action("choice-sync")
+            headers = {BRANCH: "original"}
+            first = await api.post(path, json=payload, headers=headers)
+            assert first.status_code == 200
+            original = session_store.get(game, user).game_loop
+            original._daily_postprocessor.shutdown(wait=True)
+            assert session_store.remove(game, user)
+            expected = getattr(original.player_state, field)
+            assert expected and get_game_db().set_active_game(user, game)
+            with SessionLocal.begin() as db:
+                row = db.get(Game, game)
+                row.initial_state = {
+                    **row.initial_state, field: "旧值" if legacy == "current" else expected,
+                }
+                last = db.query(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc()).first()
+                raw = deepcopy(last.state_json)
+                if legacy == "missing":
+                    del raw[field]
+                elif legacy != "current":
+                    raw[field] = None if legacy == "null" else ""
+                record = raw["day_history"][-1]
+                record["postprocessing_status"] = "pending"
+                for key in ("postprocessing", "summary", "postprocessing_error"):
+                    record.pop(key, None)
+                last.state_json = raw
+            before = len(provider[0])
+            stored = snapshots(game)
+            replay = await api.post(path, json=payload, headers=headers)
+            try:
+                owner = session_store.get(game, user).game_loop
+                owner._daily_postprocessor.submit(int).result(timeout=5)
+                assert len(provider[0]) == before and snapshots(game) == stored
+                response = await api.get(_read_path("active", game))
+                assert response.status_code == 200 and replay.status_code == 200
+                assert replay.json() == first.json()
+                owner._daily_postprocessor.submit(int).result(timeout=5)
+                result = snapshots(game)[-1]
+                assert result["day_history"][-1]["postprocessing_status"] == "complete"
+                assert result[field] == getattr(owner.player_state, field) == expected
+            finally:
+                current = session_store.get(game, user)
+                if current:
+                    current.game_loop.shutdown()
+
+
+@pytest.mark.parametrize("provider", [(REPLY,) * 12], indirect=True)
 @pytest.mark.parametrize("bound", [True, False])
 @pytest.mark.parametrize("route", ["choice-sync", "choice"])
 @pytest.mark.parametrize("status", ["failed", "pending"])
-@pytest.mark.parametrize("resume", ["cold", "load", "active", "peer"])
-async def test_cold_story_receipt_cannot_authorize_daily_recovery(provider, bound, route, status, resume):
+@pytest.mark.parametrize("resume", ["cold", "load", "active", "peer", "removed"])
+async def test_cold_story_receipt_cannot_authorize_daily_recovery(
+    provider, bound, route, status, resume, request,
+):
     """Race-independent version of a cold replay after enrichment failed."""
     from src.services.entity_recognition_service import clear_entity_recognition_cache
 
+    engine = request.getfixturevalue("db_engine")
     clear_entity_recognition_cache()
     with game_session(True) as (game, user, _):
         path = f"/api/games/{game}/{route}"
@@ -1292,22 +1348,62 @@ async def test_cold_story_receipt_cannot_authorize_daily_recovery(provider, boun
                 assert poll.status_code == 200
                 cold._daily_postprocessor.submit(int).result(timeout=5)
                 assert len(provider[0]) == count and snapshots(game) == stored
+                if resume == "removed":
+                    seen = 0
+
+                    def remove_after_branch_lookup(conn, cursor, statement, *args):
+                        nonlocal seen
+                        if "FROM game_states" in statement:
+                            seen += 1
+                            if seen == 2:
+                                assert session_store.remove(game, user)
+
+                    event.listen(engine, "after_cursor_execute", remove_after_branch_lookup)
+                    try:
+                        response = await api.get(_read_path("active", game))
+                        assert seen >= 2 and response.status_code == 409
+                        cold._daily_postprocessor.submit(int).result(timeout=5)
+                        assert len(provider[0]) == count and snapshots(game) == stored
+                    finally:
+                        event.remove(engine, "after_cursor_execute", remove_after_branch_lookup)
+                        cold.shutdown()
+                    return
                 if resume == "peer":
                     from src.api.services.daily_worker_save import bind_daily_worker
 
+                    # Finish on another worker after the branch lookup while
+                    # the explicit load is waiting for the local mutation lock.
                     peer = GameLoop(language="zh")
+                    bind_daily_worker(peer, game)
+                    data = get_game_db().load_saved_game(game, user)
+                    entered, released = Event(), Event()
+
+                    def observed(conn, cursor, statement, *args):
+                        if "FROM game_states" in statement:
+                            entered.set()
+
+                    def checked_in(*args):
+                        if entered.is_set():
+                            released.set()
+
+                    event.listen(engine, "after_cursor_execute", observed)
+                    event.listen(engine, "checkin", checked_in)
                     try:
-                        bind_daily_worker(peer, game)
-                        peer.load_game(get_game_db().load_saved_game(game, user))
-                        peer._daily_postprocessor.submit(int).result(timeout=5)
-                        completed = snapshots(game)
-                        assert completed[-1]["day_history"][-1]["postprocessing_status"] == "complete"
-                        settled = len(provider[0])
-                        assert settled > count
-                        assert (await api.get(_read_path("load", game))).status_code == 200
+                        with cold._daily_mutation_lock:
+                            read = asyncio.create_task(api.get(_read_path("load", game)))
+                            assert await asyncio.to_thread(released.wait, 5)
+                            peer.load_game(data)
+                            peer._daily_postprocessor.submit(int).result(timeout=5)
+                            completed = snapshots(game)
+                            assert completed[-1]["day_history"][-1]["postprocessing_status"] == "complete"
+                            settled = len(provider[0])
+                            assert settled > count
+                        assert (await asyncio.wait_for(read, 5)).status_code == 200
                         cold._daily_postprocessor.submit(int).result(timeout=5)
                         assert len(provider[0]) == settled and snapshots(game) == completed
                     finally:
+                        event.remove(engine, "after_cursor_execute", observed)
+                        event.remove(engine, "checkin", checked_in)
                         peer.shutdown()
                     return
                 if resume == "cold":

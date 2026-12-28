@@ -17,7 +17,7 @@ from src.api.services.regeneration_receipts import (
 from src.api.session_store import session_store
 from src.database.models import Game, GameState, SessionLocal
 from src.database.singletons import get_game_db
-from src.database.state_repository import StaleGameState
+from src.database.state_repository import StaleGameState, snapshot_profile
 from src.game.daily_enrichment import settled_record_identity
 from src.game.daily_generation_intent import is_complete_daily_event
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
@@ -114,6 +114,10 @@ def _saved_state(db: Session, game_id: int) -> PlayerState:
     data = latest[0] if latest else db.query(Game.initial_state).filter_by(game_id=game_id).scalar()
     if not isinstance(data, dict):
         raise StaleGameState(STALE)
+    # Use the same profile as a normal game load. Otherwise a background
+    # worker can clear the restored fields as it persists a summary.
+    if latest:
+        data = snapshot_profile(db, game_id, data)
     return PlayerState.from_dict(data)
 
 
