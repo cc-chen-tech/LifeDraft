@@ -372,3 +372,26 @@ def test_filtered_recent_choice_is_not_replaced_by_an_older_decision():
     answer = AssistantGroundingService(provider).answer("最近一次我选了什么？", game)
     assert provider.calls and answer.uncertain
     assert "10元" not in str(provider.calls)
+
+
+@pytest.mark.parametrize("separator", ["、", "，", ","])
+def test_retold_lists_still_match_when_the_model_changes_the_separator(separator):
+    game = _game()
+    game["continuity_ledger"]["timeline"][0]["summary"] = (
+        "苏敏点头：“手记我来写。”林岚抬头：“请把手记抄好，纸坊存一份，书院存一份。”"
+    )
+    reply = f"苏敏说“手记我来写”，并说会抄好手记，纸坊存一份{separator}书院存一份。"
+    provider = _Provider(reply, "苏敏说“手记我来写”。")
+    answer = AssistantGroundingService(provider).answer("谁写的手记？", game)
+    assert len(provider.calls) == 2 and answer.reply == "苏敏说“手记我来写”。"
+
+
+def test_a_clause_repeated_by_both_speakers_is_ambiguous_even_with_different_separators():
+    game = _game()
+    game["continuity_ledger"]["timeline"][0]["summary"] = (
+        "苏敏点头：“手记我来写。纸坊存一份、书院存一份。”"
+        "林岚抬头：“请把手记抄好，纸坊存一份，书院存一份。”"
+    )
+    reply = "苏敏说“手记我来写”，并说会抄好手记，纸坊存一份，书院存一份。"
+    provider = _Provider(reply)
+    assert AssistantGroundingService(provider).answer("苏敏说了什么？", game).reply == reply

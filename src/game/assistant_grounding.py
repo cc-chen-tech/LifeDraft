@@ -609,15 +609,21 @@ def _conflicting_speech(reply: str, evidence: AssistantEvidence) -> bool:
         matches = {name for name in names if name in text}
         return next(iter(matches)) if len(matches) == 1 else None
 
+    def normalize_list(text: str) -> str:
+        return text.replace("、", "，").replace(",", "，")
+
+    scenes = [normalize_list(r.fact) for r in records if r.kind == "committed_event"]
+
     def unique_source(words: str) -> Optional[str]:
+        words = normalize_list(words)
         origins: set[Optional[str]] = set()
-        for record in records:
-            if record.kind != "committed_event" or words not in record.fact:
+        for scene in scenes:
+            if words not in scene:
                 continue
-            for line in _QUOTED.finditer(record.fact):
+            for line in _QUOTED.finditer(scene):
                 if words not in line[1]:
                     continue
-                lead = re.split(r'[。！？\n”」"]', record.fact[:line.start()])[-1].strip()
+                lead = re.split(r'[。！？\n”」"]', scene[:line.start()])[-1].strip()
                 source = named_lead(lead)
                 verb = _SPEECH.search(lead)
                 if (
@@ -648,7 +654,10 @@ def _conflicting_speech(reply: str, evidence: AssistantEvidence) -> bool:
                 and not any(name in continuation[1] for name in names)
                 and unique_source(words) == speaker
             ):
-                for part in re.split(r"[，,]", continuation[1]):
+                # Two short list items may form one distinctive instruction.
+                parts = normalize_list(continuation[1]).split("，")
+                pairs = [f"{a}，{b}" for a, b in zip(parts, parts[1:]) if a and b]
+                for part in parts + pairs:
                     source = unique_source(part) if len(part) >= 8 else None
                     if source and source != speaker:
                         return True
