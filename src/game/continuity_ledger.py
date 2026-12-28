@@ -52,7 +52,7 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 # Quoted documents have their own time frame, including words such as 今天.
 # Quotes are bounded separately so their temporal markers cannot leak into
 # the enclosing narration after the closing quote.
-_QUOTE_PAIRS = ("“”", "‘’", "「」", "『』", '""')
+_QUOTE_PAIRS = (("“", "”"), ("‘", "’"), ("「", "」"), ("『", "』"), ('"', '"'))
 _QUOTED_TEXT = re.compile("|".join(
     opening + "[^" + closing + (r"\n" if opening == closing else "") + "]*" + closing
     for opening, closing in _QUOTE_PAIRS
@@ -153,9 +153,9 @@ _DATE_DETAILS = (
     + rf"(?:[^\S\n]*{_CLOCK})?"
 )
 # Do not backtrack from HH:MM:SS to a shorter date at the middle
-# colon. Colons introducing a separate numeric clause are punctuation.
+# colon. A minute or second field requires exactly two digits.
 _DATE_END = re.compile(
-    _DATE_DETAILS + rf"了?[^\S\n]*(?=$|[，,。.!！；;\n{_QUOTE_ENDINGS}（(…]|(?<!\d)[:：]|[:：](?!\d)|——)"
+    _DATE_DETAILS + rf"了?[^\S\n]*(?=$|[，,。.!！；;\n{_QUOTE_ENDINGS}（(…]|(?<!\d)[:：]|[:：](?!\d{{2}}(?!\d))|——)"
 )
 _TODAY_WORDING = r"(?:今天|今日|现在|此刻|如今|眼下)(?:已经是?|已是|正是|是|到了|仍是)?"
 _TODAY = re.compile(_TODAY_WORDING + r"\s*(?:[，,]\s*)?$")
