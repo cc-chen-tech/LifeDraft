@@ -173,7 +173,19 @@ class _RenderSource:
         game = db.get(Game, command.game_id)
         if game is None or game.user_id != self.owner_id or game.created_at != self.created_at:
             return False
-        return self.matches(command, saved_scene_state(db, command.game_id))
+        saved = saved_scene_state(db, command.game_id)
+        if command.kind == "character" and saved:
+            # Old snapshots may rely on the initial name and derive the
+            # entire cast at load. Never fill a hole in a populated cast or
+            # substitute data from the requesting session.
+            initial = game.initial_state
+            if not saved.get("player_name") and isinstance(initial, dict) and initial.get("player_name"):
+                saved = {**saved, "player_name": initial["player_name"]}
+            if not saved.get("characters") and saved.get("character_settings"):
+                restored = PlayerState.from_dict(saved)
+                restored.initialize_characters_from_settings()
+                saved = {**saved, "characters": restored.characters}
+        return self.matches(command, saved)
 
 
 @dataclass(frozen=True)

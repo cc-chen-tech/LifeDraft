@@ -203,6 +203,52 @@ async def result(client, base, job_id):
             await asyncio.sleep(0.01)
 
 
+@pytest.mark.parametrize("legacy", ["player", "friend", "people", "people_list", "removed"])
+async def test_cold_render_uses_the_same_legacy_cast_as_the_reader(slow_models, legacy):
+    from src.database.models import Game, GameState
+
+    slow_models[1].set()
+    name = "陆明" if legacy == "player" else "友人"
+    with reader() as (game, user, auth):
+        with SessionLocal.begin() as db:
+            row = db.query(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc()).first()
+            data = row.state_json.copy()
+            if legacy in ("player", "friend"):
+                db.get(Game, game).initial_state = {"player_name": data.pop("player_name")}
+            else:
+                people = [{"name": name, "role": "好友"}]
+                data["characters"] = {}
+                data["character_settings"] = {
+                    "relationships": people if legacy == "people_list" else {"key_people": people}
+                }
+                if legacy == "removed":
+                    data["collection_exclusions"] = {"characters": [name]}
+            row.state_json = data
+        session_store.remove(game, user)
+        base = f"/api/collection/{game}"
+        try:
+            async with asgi(auth) as client:
+                details = await client.get(base + "/details")
+                assert details.status_code == 200
+                if legacy != "removed":
+                    assert name in details.text
+                request = await client.post(
+                    f"{base}/characters/{name}/generate-image", headers=headers()
+                )
+                if legacy == "removed":
+                    assert request.status_code in (404, 409)
+                    assert not slow_models[0].is_set()
+                    return
+                assert request.status_code == 202
+                done = await result(client, base, request.json()["data"]["job_id"])
+                assert done["status"] == "succeeded"
+        finally:
+            session = session_store.get(game, user)
+            if session:
+                session.game_loop.shutdown()
+                session.game_loop.ai_generator.ai_client.client.close()
+
+
 @pytest.mark.parametrize(
     "kind,name,change",
     [
