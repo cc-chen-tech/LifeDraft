@@ -2283,13 +2283,19 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "关闭朗读设置" }));
     fireEvent.click(screen.getByRole("button", { name: /推开那扇门/ }));
     play.mockClear();
+    const nextJob = deferred<Awaited<ReturnType<typeof voiceApi.getJob>>>();
+    voiceApi.getJob.mockReturnValueOnce(nextJob.promise);
     view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
       storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
     await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(2));
     expect(voiceApi.requestReading).toHaveBeenLastCalledWith(expect.objectContaining({
       auto_play: enabled,
     }), expect.any(AbortSignal));
-    expect(play).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    expect(play).not.toHaveBeenCalled();
+    await act(async () => nextJob.resolve({ job_id: 19, status: "ready", segments } as never));
+    await screen.findByText("已就绪");
+    if (enabled) await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    else expect(play).not.toHaveBeenCalled();
     await act(async () => saving.resolve({ ...settings, auto_read_enabled: enabled }));
     expect(play).toHaveBeenCalledTimes(enabled ? 1 : 0);
   });
@@ -2314,7 +2320,7 @@ describe("StoryListeningExperience", () => {
     await act(async () => stale.resolve(off));
     await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
     view.rerender(chapter(9));
-    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(3));
+    await screen.findByText("已就绪");
     expect(voiceApi.requestReading).toHaveBeenLastCalledWith(
       expect.objectContaining({ auto_play: false }), expect.any(AbortSignal),
     );
@@ -2338,7 +2344,7 @@ describe("StoryListeningExperience", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("自动播放设置未保存");
     view.rerender(<StoryListeningExperience context={{ ...context, game_id: 100 }}
       storyText={context.text} options={[]} onSelectChoice={jest.fn()} />);
-    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(2));
+    await screen.findByText("已就绪");
     fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
     expect(screen.queryByRole("alert")).toBeNull();
   });
@@ -2356,7 +2362,7 @@ describe("StoryListeningExperience", () => {
     play.mockClear();
     view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
       storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
-    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(2));
+    await screen.findByText("已就绪");
     expect(screen.getByRole("alert")).toHaveTextContent("自动播放设置未保存");
     expect(play).not.toHaveBeenCalled();
   });
@@ -2490,6 +2496,35 @@ describe("StoryListeningExperience", () => {
     }
   });
 
+  it.each([false, true])("preserves a nonzero seek across a late permission denial (paused: %s)", async paused => {
+    voiceApi.requestReading.mockResolvedValueOnce({ job_id: 19, status: "ready",
+      segments: [0, 1].map(i => ({ ...segments[0], paragraph_index: i, audio_url: `/scene-${i}.mp3` })),
+    } as never);
+    renderExperience();
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    const first = document.querySelector("audio")!;
+    markFirstSceneBuffered(first);
+    fireEvent.playing(first);
+    const next = document.querySelector<HTMLAudioElement>("audio:not([data-active])")!;
+    const late = deferred<void>();
+    play.mockClear();
+    play.mockReturnValueOnce(late.promise);
+    fireEvent.change(screen.getByRole("slider"), { target: { value: "4712" } });
+    fireEvent.loadedMetadata(next);
+    expect(next.currentTime).toBeCloseTo(0.712);
+    if (paused) fireEvent.click(screen.getByRole("button", { name: "暂停朗读" }));
+    await act(async () => late.reject(new DOMException("Tap required", "NotAllowedError")));
+    if (paused) {
+      expect(play.mock.instances).toEqual([next]);
+      expect(screen.getByRole("button", { name: "播放朗读" })).toBeEnabled();
+    } else {
+      expect(play.mock.instances).toEqual([next, first]);
+      fireEvent.loadedMetadata(first);
+      expect(first.currentTime).toBeCloseTo(0.712);
+    }
+    expect(screen.getByRole("slider")).toHaveValue("4712");
+  });
+
   it("never plays a story if an early choice is followed by disabled settings", async () => {
     const off = { ...await voiceApi.getSettings(), auto_read_enabled: false };
     const loading = deferred<typeof off>();
@@ -2501,7 +2536,7 @@ describe("StoryListeningExperience", () => {
     view.rerender(<StoryListeningExperience context={{ ...context, day_index: 8 }}
       storyText={"清晨。\n\n他下了楼。"} options={[]} onSelectChoice={jest.fn()} />);
     await act(async () => loading.resolve(off));
-    await waitFor(() => expect(voiceApi.getJob).toHaveBeenCalledTimes(1));
+    await screen.findByText("已就绪");
     expect(play).not.toHaveBeenCalled();
   });
 
