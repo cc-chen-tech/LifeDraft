@@ -69,7 +69,7 @@ def validated_word_cues(raw: object, duration_ms: int) -> WordCues:
         ms, index = pair
         if type(ms) is not int or type(index) is not int or not 0 <= ms < duration_ms or index < 0:
             return ()
-        if words and (ms < words[-1][0] or index <= words[-1][1]):
+        if words and (ms <= words[-1][0] or index <= words[-1][1]):
             return ()
         words.append((ms, index))
     return tuple(words)

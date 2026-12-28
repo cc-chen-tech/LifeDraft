@@ -8,6 +8,26 @@ import pytest
 from scripts import model_smoke
 
 
+@pytest.mark.parametrize("words", [(), ((70, 0), (450, 2))])
+def test_tts_smoke_reports_only_word_count_and_allows_estimation(words):
+    from dataclasses import replace
+
+    from src.services.story_tts_provider import DeterministicTTSProvider
+
+    class FixtureProvider(DeterministicTTSProvider):
+        def is_valid_cached_asset(self, path):
+            return path.endswith(".wav")
+
+        def synthesize(self, *args, **kwargs):
+            audio = super().synthesize(*args, **kwargs)
+            cue = replace(audio.paragraph_cues[0], word_cues=words)
+            return replace(audio, paragraph_cues=(cue,))
+
+    report = model_smoke._run_tts_check(FixtureProvider())
+    assert report["playable"] and report["word_cue_count"] == len(words)
+    assert "word_cues" not in report
+
+
 def test_model_smoke_requires_explicit_real_provider_mode(monkeypatch):
     monkeypatch.delenv("MODEL_SMOKE_ENABLED", raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-live-openai")

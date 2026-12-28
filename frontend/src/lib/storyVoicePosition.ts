@@ -22,7 +22,7 @@ export function createParagraphLocator(
   for (const cue of cues) {
     if (!Array.isArray(cue) || cue.length !== 2) return estimate;
     const [ms, index] = cue;
-    if (!Number.isInteger(ms) || ms < 0 || ms < previousTime || ms >= durationMs ||
+    if (!Number.isInteger(ms) || ms <= previousTime || ms >= durationMs ||
         !Number.isInteger(index) || index <= previousIndex || index >= offsets.length) return estimate;
     previousTime = ms;
     previousIndex = index;

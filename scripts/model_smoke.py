@@ -541,7 +541,11 @@ def _run_tts_check(provider: Any, base_url: Optional[str] = None) -> Dict[str, A
             if base_url:
                 _read_owned_resource(base_url, asset.storage_path, user_id)
             duration_ms = int(asset.duration_ms)
-    return {"duration_ms": duration_ms, "persisted": True, "playable": True, "job_status": "ready"}
+            word_cue_count = sum(len(segment.word_cues) for segment in completed.segments)
+    return {
+        "duration_ms": duration_ms, "persisted": True, "playable": True, "job_status": "ready",
+        "word_cue_count": word_cue_count,
+    }
 
 
 def _run_projection_check(generator: Any, collector: ModelEventCollector) -> Dict[str, Any]:

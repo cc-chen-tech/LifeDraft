@@ -908,19 +908,33 @@ def _assemble_cast(
         if measure:
             reports.append(report)
 
-    def filters(start: int) -> list[str]:
+    def encode_batch(start: int, options: list[str], destination: Path) -> None:
+        nonlocal measure
         batch = paths[start:start + batch_size]
         gains = [_cast_gain(binary, path, timeout, progress) for path in batch]
-        return _cast_join_args(batch, gains, start, len(paths), measure=measure)
+        args = _cast_join_args(batch, gains, start, len(paths), measure=measure)
+        try:
+            run([*args, *options], destination)
+        except subprocess.CalledProcessError as error:
+            # Some FFmpeg builds lack the optional sample counter. Retry only
+            # this batch with the original filters and discard partial timing.
+            if not measure or not re.search(
+                rb"(?:no such filter|error|option)[^\n]*astats|astats[^\n]*(?:error|option|unable)",
+                error.stderr or b"", re.IGNORECASE,
+            ):
+                raise
+            measure = False
+            reports.clear()
+            run([*_cast_join_args(batch, gains, start, len(paths)), *options], destination)
 
     if len(paths) <= batch_size:
-        run([*filters(0), "-b:a", "128k"], output)
+        encode_batch(0, ["-b:a", "128k"], output)
         return b"\n".join(reports)
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".cast-") as folder:
         entries = []
         for start in range(0, len(paths), batch_size):
             part = Path(folder) / f"{start}.wav"
-            run([*filters(start), "-ar", "32000", "-ac", "1", "-c:a", "pcm_s16le"], part)
+            encode_batch(start, ["-ar", "32000", "-ac", "1", "-c:a", "pcm_s16le"], part)
             entries.append(f"file {part.name}\n")
         playlist = Path(folder) / "parts.txt"
         playlist.write_text("".join(entries), encoding="utf-8")

@@ -12,6 +12,7 @@ test("holds a word during pauses and follows the audio on seeks in either direct
 
 test("old recordings and invalid timestamps keep proportional scrolling", () => {
   const bad: [number, number][][] = [
+    [[0, 0], [0, 5]],
     [], [[0, 1], [10, 0]], [[0, 0], [200, 12]], [[0, 0], [1100, 2]],
     [[0, 0], [Number.NaN, 1]], [[900, 1], [100, 2]], [[0, -1]], [[0, 0.5]],
   ];

@@ -60,6 +60,7 @@ def test_scene_word_cues_survive_cache_and_ignore_vocal_cue_and_spaces(
         "malformed",
         [None],
         [word("雨", 0, 0, 200)],
+        [word("雨", 0, 0, 200), word("停", 1, 0, 200)],
         [word("雨", 0, 100, 200), word("停", 1, 50, 90)],
         [word("雨", 0, float("nan"), 200), word("停", 1, 400, 600)],
         [word("雨", 0, 100, 200), word("停", 1, 1200, 1500)],
@@ -123,3 +124,46 @@ def test_cast_word_times_follow_trimmed_audio_then_remain_paragraph_relative(pro
         [cast.storage_path] * 2, {"text_hash": "chapter"}, "warm_female", 1
     )
     assert cached.paragraph_cues == chapter.paragraph_cues
+
+
+def test_cast_without_sample_measurement_still_assembles(monkeypatch, tmp_path):
+    attempted = []
+
+    def run(argv, **kwargs):
+        graph = argv[argv.index("-filter_complex") + 1]
+        attempted.append("astats@" in graph)
+        if attempted[-1]:
+            raise subprocess.CalledProcessError(1, argv, stderr=b"No such filter: astats")
+        Path(argv[-1]).write_bytes(b"assembled")
+        return b""
+
+    monkeypatch.setattr(tts, "_run_ffmpeg", run)
+    monkeypatch.setattr(tts, "_cast_gain", lambda *_: 0.0)
+    output = tmp_path / "dialogue.mp3"
+    report = tts._assemble_cast(
+        "ffmpeg", [tmp_path / "a.mp3", tmp_path / "b.mp3"], output, 10, None, measure=True
+    )
+    assert attempted == [True, False]
+    assert output.read_bytes() == b"assembled" and report == b""
+
+
+def test_cast_decode_error_with_sample_logs_is_not_retried(monkeypatch, tmp_path):
+    attempts = []
+
+    def run(argv, **kwargs):
+        attempts.append(argv)
+        stderr = b"[astats@head1 @ foo] Number of samples: 123\nError decoding input stream"
+        raise subprocess.CalledProcessError(1, argv, stderr=stderr)
+
+    monkeypatch.setattr(tts, "_run_ffmpeg", run)
+    monkeypatch.setattr(tts, "_cast_gain", lambda *_: 0.0)
+    with pytest.raises(subprocess.CalledProcessError):
+        tts._assemble_cast(
+            "ffmpeg",
+            [tmp_path / "a.mp3", tmp_path / "b.mp3"],
+            tmp_path / "out.mp3",
+            10,
+            None,
+            measure=True,
+        )
+    assert len(attempts) == 1
