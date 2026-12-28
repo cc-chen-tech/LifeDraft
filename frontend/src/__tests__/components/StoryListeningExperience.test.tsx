@@ -428,6 +428,20 @@ describe("StoryListeningExperience", () => {
     expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ completed: true }));
   });
 
+  it("keeps chapter taps and playback working when play returns no promise", async () => {
+    const session = createStoryAudioSession();
+    play.mockReturnValueOnce(undefined).mockImplementationOnce(() => {
+      throw new DOMException("Not ready", "InvalidStateError");
+    });
+    expect(() => session.prepare()).not.toThrow();
+    expect(load).toHaveBeenCalledTimes(2);
+    play.mockClear().mockReturnValueOnce(undefined);
+    renderExperience(jest.fn(), { audioSession: session });
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    fireEvent.playing(document.querySelector("audio")!);
+    expect(screen.getByRole("button", { name: "暂停朗读" })).toBeVisible();
+  });
+
   it.each(["resolve", "reject"])("ignores a previous chapter's late play %s on the reused player", async outcome => {
     const audioSession = createStoryAudioSession();
     audioSession.prepare();
