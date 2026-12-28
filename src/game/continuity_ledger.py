@@ -55,7 +55,7 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 _QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"')
 _DOCUMENT_ATTRIBUTION = re.compile(
     r"(?:卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记)"
-    r"[^。！？\n]*(?:写|记|字|笔迹|落款|标|刻)[^。！？\n，,；;]*$"
+    r"[^。！？\n]*(?:写|记|字迹|笔迹|落款|标|刻|字(?=[：:—\s]*$))[^。！？\n，,；;]*$"
 )
 
 
@@ -86,29 +86,38 @@ _DAY = r"(?:(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})(?:日|号)?)?"
 _SCENE_DATE = re.compile(
     rf"(?P<point>{_MONTH})(?P<interval>{_DAY}\s*(?P<link>到|至|——?|[-–~～])\s*{_MONTH})?"
 )
-# A double dash can also separate a present date from a new clause.
-_NEXT_DATE_PREDICATE = re.compile(_DAY + r"\s*(?:才|将|会|再|就|已|还|方|要)")
-_DATE_END = re.compile(
+# Use the same grammar for the date being asserted and either alternative
+# in a question, including ordinals, weekdays and clock times.
+_DATE_DETAILS = (
     _DAY
     + r"(?:(?:的)?(?:最后|第)[\d一二三四五六七八九十廿]{1,3}天)?"
-    + r"(?:(?:星期|周)[一二三四五六日天])?"
+    + r"(?:[^\S\n]*(?:星期|周)[一二三四五六日天])?"
     + r"(?:(?:的一个)?(?:凌晨|清晨|早晨|早上|上午|中午|下午|傍晚|夜里|晚上|深夜))?"
     + r"(?:[子丑寅卯辰巳午未申酉戌亥]时|[\d一二两三四五六七八九十]{1,3}[点时])?"
-    + r"了?[^\S\n]*(?=$|[，,。.!！；;：:\n”’」』（(…]|——)"
 )
-_ALTERNATIVE_DATE = re.compile(rf"[，,]\s*还是\s*{_MONTH}{_DAY}\s*[？?]")
+_DATE_END = re.compile(_DATE_DETAILS + r"了?[^\S\n]*(?=$|[，,。.!！；;：:\n”’」』（(…]|——)")
+_ALTERNATIVE_DATE = re.compile(rf"[，,]\s*还是\s*{_MONTH}{_DATE_DETAILS}\s*[？?]")
+# A dash can introduce a new predicate, but a single ambiguous character
+# after the second date is not evidence of a new clause.
+_NEXT_DATE_PREDICATE = re.compile(
+    _DATE_DETAILS + r"\s*(?:[你我他她]们?)?(?:是|[才将就还再][会要能是可])"
+)
 _TODAY = re.compile(r"(?:今天|今日|现在|此刻|如今|眼下)(?:已经是?|已是|正是|是|到了|仍是)?\s*(?:[，,]\s*)?$")
-_LUNAR_DATE = re.compile(
-    r"(?:^|[。！？；;，,.!?\n])\s*(?:按照?|依|据)?(?:农历|阴历)(?:算)?[，,\s]*$"
-)
+_LUNAR_DATE = re.compile(r"(?:农历|阴历)(?:算)?$")
+
+
+def _uses_lunar_calendar(prefix: str) -> bool:
+    # Only the immediately preceding calendar qualifier can change the frame.
+    clause = re.split(r"[。！？.!?\n；;，,]", prefix.rstrip("，, \t\n"))[-1]
+    return bool(_LUNAR_DATE.search(clause) and not re.search(r"非|不|并未|没有", clause))
 
 
 def _is_current_date_claim(text: str, match: re.Match[str]) -> bool:
     start, end = match.span("point")
+    prefix = text[:start]
+    anchor = _TODAY.search(prefix)
     if match["interval"] and not (
-        match["link"] == "——"
-        and _TODAY.search(text[:start])
-        and _NEXT_DATE_PREDICATE.match(text, match.end())
+        anchor and match["link"] == "——" and _NEXT_DATE_PREDICATE.match(text, match.end())
     ):
         return False
     # Require a complete predicate or a dateline. A date modifying a noun
@@ -116,14 +125,12 @@ def _is_current_date_claim(text: str, match: re.Match[str]) -> bool:
     tail = _DATE_END.match(text, end)
     if not tail or _ALTERNATIVE_DATE.match(text, tail.end()):
         return False
-    prefix = text[:start]
-    anchor = _TODAY.search(prefix)
     before = prefix[:anchor.start()] if anchor else prefix
     if not anchor and not re.search(r"(?:^|[。！？.!?\n])\s*$", before):
         return False
     if not anchor and _OTHER_YEAR_PREFIX.search(before):
         return False
-    if _LUNAR_DATE.search(before) or _inside_document_quote(text, start):
+    if _uses_lunar_calendar(before) or _inside_document_quote(text, start):
         return False
     if not _narrative_is_current(text, end):
         return False

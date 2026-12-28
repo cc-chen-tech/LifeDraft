@@ -66,6 +66,10 @@ def test_month_references_do_not_imply_a_current_scene(text):
     [
         ("今天是三月，到四月再议。", "三月"),
         ("今天是三月——四月才会开始征粮。", "三月"),
+        ("今天是三月——四月一日我们就要出发。", "三月"),
+        ("今天是三月——四月是下个月。", "三月"),
+        ("今天是1420年4月15日 星期一。", "1420年4月"),
+        ("今天是1420年4月的最后一天 星期一。", "1420年4月"),
         ("三月到四月的记录都在这里；今天是五月——六月才会开始征粮。", "五月"),
         ("按公历而非农历，今天是1420年4月15日。", "1420年4月"),
         ("这里说的是公历，不是农历，今天是三月。", "三月"),
@@ -99,6 +103,12 @@ def test_explicit_current_claims_and_scene_datelines_are_still_checked(text, exp
         "旧信上写着：\n‘今天是三月。’",
         "按农历算，今天是三月初五。",
         "按阴历，今日是三月初五。",
+        "换算成农历，今天是三月初五。",
+        "按当地的农历，今天是三月初五。",
+        "老人按农历算，今天是三月初五。",
+        "今天是三月——四月会费的缴纳截止日。",
+        "他问：“今天是三月最后一天，还是四月第一天？”",
+        "他问：“今天是三月三十一日星期一，还是四月一日星期二？”",
         "今天是1420年3月15日至1420年4月10日那场战事结束一周年。",
         "今天是三月——四月的账册归档日。",
         "今天是三月最后一天那封旧信的落款日。",
@@ -128,6 +138,7 @@ def test_nonassertions_do_not_force_a_new_draft(text):
         "今天是\n三月十五日清晨。",
         "日记上的字迹已经模糊，他抬头对我说：‘今天是三月。’",
         "他收起写过的日记，抬头说，“今天是三月。”",
+        "他把旧信收好，一字一句地说，“今天是三月。”",
         "于谦把日记写完，抬头答道：‘今天是三月。’",
         "旧信上写着：\n‘今天是三月。’如今已是五月。",
     ],
@@ -139,6 +150,8 @@ def test_complete_scene_dates_and_attributed_speech_are_checked(text):
 def test_document_attribution_does_not_widen_its_scope_across_speakers():
     ledger = ContinuityLedger({"immutable_identities": {"于谦": {"relationships": ["主角"]}}})
     text = "旧信上写着：‘于谦现在三十岁。’日记上的字迹已经模糊，他抬头说：‘于谦现在三十岁。’"
+    direct = "他把旧信收好，一字一句地说，“于谦现在三十岁。”"
+    assert [i.observed for i in ledger._validate_ages(direct, {"age": 23})] == ["30"]
     assert [i.observed for i in ledger._validate_ages(text, {"age": 23})] == ["30"]
 
 
