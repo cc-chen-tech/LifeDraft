@@ -433,6 +433,18 @@ export function useChoiceHandler({
       if (!isLive() || isAbortError(error)) return;
       clearWatchdog();
 
+      if ((error as { code?: unknown } | null)?.code === "STALE_EVENT_REVISION") {
+        // Chunks preceding a rejected settlement were never committed.
+        if (storyChunkReceived && useGameStore.getState().currentEvent === storedEvent) setStoryText(baseStory);
+        onStoryConflict?.();
+        generatingRef.current = false;
+        setProcessing(false);
+        setConnectionStatus("error");
+        setTransport("failed");
+        setPhase("error");
+        return;
+      }
+
       const errorMessage = parseSSEError(error);
       const isSessionExpired = errorMessage.includes("404") ||
         errorMessage.includes("No active game session");

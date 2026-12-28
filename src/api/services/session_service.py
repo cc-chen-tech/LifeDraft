@@ -9,13 +9,16 @@ Usage:
     session = session_service.get_or_restore(game_id, user_id)
 """
 
+import asyncio
 import logging
 import threading
-from typing import Any, Dict, Optional
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Dict, Optional
 
 from fastapi import HTTPException
 
 from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
+from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import GameState, SessionLocal  # ★ 添加 SessionLocal 导入
@@ -63,6 +66,31 @@ def _require_current_branch(
         if owner is not None:
             session_store.remove_if_current(*owner)
         raise HTTPException(status_code=409, detail=STALE)
+
+
+@asynccontextmanager
+async def story_delivery(
+    session: GameLoopSession, loop: GameLoop, source_branch: Optional[str],
+) -> AsyncIterator[None]:
+    """A rewind may supersede a saved result or a provider error before delivery."""
+    try:
+        yield
+    finally:
+        if source_branch is not None:
+            if session.retired or session.game_loop is not loop:
+                raise EventGenerationConflict(STALE)
+            try:
+                await asyncio.to_thread(
+                    _require_current_branch, session.game_id, source_branch, owner=(session, loop)
+                )
+            except HTTPException as exc:
+                raise EventGenerationConflict(STALE) from exc
+            # put() can reuse the wrapper while the branch lookup is in flight.
+            if (
+                session.retired or session.preview is not None or session.game_loop is not loop
+                or loop.player_state is None or (loop.player_state.save_branch or "original") != source_branch
+            ):
+                raise EventGenerationConflict(STALE)
 
 
 def discard_rewound_session(session: Optional[GameLoopSession], loop: GameLoop) -> None:

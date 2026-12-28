@@ -6,7 +6,7 @@ import { startLoopback } from "@/__tests__/helpers/loopback";
 import { useChoiceHandler } from "@/hooks/game/useChoiceHandler";
 import type { Phase } from "@/hooks/game/usePhaseManager";
 import api from "@/lib/api";
-import { useGameStore } from "@/stores/useGameStore";
+import { useGameStore, useSessionStore } from "@/stores/useGameStore";
 
 const old = "a".repeat(32);
 const restored = "b".repeat(32);
@@ -17,10 +17,20 @@ const options = [{ text: choice }, { text: "回家" }];
 const event = { ...version, story, options };
 const calls: Array<{ path: string; branch?: string | string[]; cursor?: string | string[]; body: string }> = [];
 const nextTimeline = { version: 2, day_index: 2, current_date: "1449-10-12" };
-let mode: "weekly-ending" | "daily-rewind" | "daily-rewind-pending" | "daily-rewind-ending" | "expired-unavailable" | "daily-complete" | "weekly-complete" | "expired" | "expired-receipt" | "expired-ending" | "expired-invalid" |
-  "expired-missing" | "expired-options" | "expired-story" | "empty" | "conflict" | "sync";
+let mode: "assistant-edit" | "weekly-stale" | "expired-one" | "expired-blank" | "daily-edit-refresh" | "weekly-edit-refresh" | "weekly-ending" | "daily-rewind" | "daily-rewind-pending" | "daily-rewind-ending" | "expired-unavailable" | "daily-complete" | "weekly-complete" | "expired" | "expired-receipt" | "expired-ending" | "expired-invalid" |
+  "expired-absent" | "expired-effects" | "expired-incomplete" | "expired-missing" | "expired-options" | "expired-story" | "empty" | "conflict" | "sync";
 let savedBranch: string;
 let readError: number | undefined;
+const revised = {
+  ...version, event_description: "于谦走下城楼。", revision: 4, options: [options[0], { text: "去驿站" }],
+};
+let pendingRead: { start: () => void; wait: Promise<void>; empty: boolean; status: number } | undefined;
+function pauseNextRead(empty = false, status = 200) {
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(start => { pendingRead = { start, wait, empty, status }; });
+  return { started, release };
+}
 const server = createServer(async (req, res) => {
   const path = req.url?.replace("/api/games/17", "") ?? "";
   if (!req.url?.startsWith("/api/games/17")) {
@@ -30,6 +40,44 @@ const server = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
   calls.push({ path, body, branch: req.headers["x-story-source-branch"], cursor: req.headers["last-event-id"] });
+  if (path === "" && !readError && pendingRead) {
+    const read = pendingRead;
+    pendingRead = undefined;
+    read.start();
+    await read.wait;
+    return void res.writeHead(read.status, { "Content-Type": "application/json" }).end(JSON.stringify({
+      game_id: 17, player_state: { save_branch: old, energy: 91 }, progress: { week: 91 },
+      current_event: read.empty ? null : { ...version, event_description: story, options },
+    }));
+  }
+  if (path === "/chat") {
+    if (calls.filter(x => x.path === path).length === 1) return void res.writeHead(404).end();
+    return void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ reply: "回复" }));
+  }
+  if (mode === "assistant-edit" && path === "/rewrite-stream") {
+    const payload = { request_id: JSON.parse(body).request_id, persisted: true, event: revised, new_story: revised.event_description };
+    return void res.writeHead(200, { "Content-Type": "text/event-stream" })
+      .end("event: complete\ndata: " + JSON.stringify(payload) + "\n\n");
+  }
+  if (mode === "weekly-stale" && (path === "/choice" || path === "/custom-choice")) {
+    return void res.writeHead(200, { "Content-Type": "text/event-stream" })
+      .end('event: story\ndata: "他展开舆图。"\n\nevent: error\ndata: {"code":"STALE_EVENT_REVISION","error":"版本变化"}\n\n');
+  }
+  if (mode === "daily-edit-refresh" || mode === "weekly-edit-refresh") {
+    if (req.method !== "GET") return void res.writeHead(path === "/rewrite-stream" ? 404 : 409).end();
+    const daily = mode === "daily-edit-refresh";
+    const timeline = daily ? nextTimeline : undefined;
+    return void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+      game_id: 17,
+      player_state: { save_branch: savedBranch, player_name: "于谦", character_settings: {}, timeline },
+      current_event: {
+        ...version, story_date: timeline?.current_date,
+        ...(savedBranch === old
+          ? { event_description: story, options }
+          : { event_description: "于谦走下城楼。", revision: 4, options: [options[0], { text: "去驿站" }] }),
+      },
+    }));
+  }
   if (req.method === "GET") {
     if (readError) {
       const status = readError;
@@ -51,7 +99,10 @@ const server = createServer(async (req, res) => {
     const continuation = "他展开舆图。";
     const result = { story_continuation: continuation, summary: "巡查粮道" };
     const custom = calls[0].path === "/custom-choice";
-    const pending = ["expired", "expired-options", "expired-story"].includes(mode);
+    const pending = [
+      "expired", "expired-incomplete", "expired-options", "expired-story",
+      "expired-one", "expired-blank", "expired-absent", "expired-effects",
+    ].includes(mode);
     const record = {
       ...version, ...result, event_description: story, choice: mode === "expired-invalid" ? "别的选择" : choice,
       is_custom: custom, choice_option_index: custom ? null : 0,
@@ -60,7 +111,12 @@ const server = createServer(async (req, res) => {
     return void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
       current_event: pending ? {
         ...version, event_description: mode === "expired-story" ? "另一段正文。" : story,
-        options: mode === "expired-options" ? [options[0], { text: "去驿站" }] : options,
+        options: mode === "expired-absent" ? undefined
+          : mode === "expired-incomplete" ? []
+          : mode === "expired-effects" ? [options[0], { ...options[1], effects: { energy: -3 } }]
+          : mode === "expired-one" ? [options[0]]
+          : mode === "expired-blank" ? [options[0], { text: " " }]
+          : mode === "expired-options" ? [options[0], { text: "去驿站" }] : options,
       } : null,
       player_state: {
         save_branch: savedBranch,
@@ -92,6 +148,7 @@ afterAll(async () => { await stop(); });
 beforeEach(() => {
   calls.length = 0;
   readError = undefined;
+  pendingRead = undefined;
   savedBranch = restored;
   useGameStore.setState({
     gameId: 17, storyText: story, currentEvent: { ...event, save_branch: old },
@@ -298,7 +355,7 @@ it("sends the source on sync choices and edits without putting a branch in the p
   const source = { ...version, save_branch: old };
   await api.gameplay.makeChoiceSync(17, { ...source, option_index: 0 });
   await api.gameplay.makeCustomChoiceSync(17, { ...source, custom_text: choice });
-  await api.story.rewrite(17, { ...source, full_story: story, user_instruction: "写得更具体" });
+  await api.story.rewrite(17, { ...source, full_story: story, user_instruction: "写得更具体", language: "zh" });
   await api.gameplay.makeChoiceSync(17, { ...version, option_index: 0 });
   expect(calls.map(x => x.branch)).toEqual([old, old, old, "original"]);
   for (const call of calls) expect(JSON.parse(call.body)).not.toHaveProperty("save_branch");
@@ -342,3 +399,258 @@ it.each([
     expect(calls.some(x => /^\/(?:event|regenerate|choice-sync)/.test(x.path))).toBe(false);
   },
 );
+
+it.each(["daily-edit-refresh", "weekly-edit-refresh"] as const)(
+  "keeps displayed options and the submitted choice together after a rewrite 404 (%s)", async response => {
+    mode = response;
+    savedBranch = old;
+    useGameStore.getState().setGameId(17);
+    render(createElement(PlayPage));
+    const oldChoice = { name: /选择 2：回家/ };
+    await screen.findByRole("button", oldChoice);
+    fireEvent.click(screen.getByRole("button", { name: "打开工具" }));
+    fireEvent.click(await screen.findByRole("button", { name: /改写今天|改写当前故事/ }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "改写要求" }), {
+      target: { value: "写得更具体" },
+    });
+    savedBranch = restored;
+    fireEvent.click(screen.getByRole("button", { name: "改写故事" }));
+    await waitFor(() => expect(useGameStore.getState().currentEvent?.save_branch).toBe(restored));
+    const close = screen.getByRole("button", { name: "关闭故事调整" });
+    await waitFor(() => expect(close).toBeEnabled());
+    fireEvent.click(close);
+    expect(calls.filter(x => x.path === "/rewrite-stream").map(x => x.branch)).toEqual([old]);
+    expect(screen.getByText("于谦走下城楼。")).toBeInTheDocument();
+    const second = screen.getByRole("button", { name: /选择 2：/ });
+    const label = second.getAttribute("aria-label");
+    fireEvent.click(second);
+    await waitFor(() => expect(calls.some(x => x.path === "/choice")).toBe(true));
+    expect(calls.filter(x => x.path === "/choice").map(x => [
+      label, x.branch, JSON.parse(x.body),
+    ])).toEqual([["选择 2：去驿站", restored, { event_id: "tower", revision: 4, option_index: 1 }]]);
+  },
+);
+
+it("keeps a weekly custom draft only while the same choice source is visible", async () => {
+  mode = "expired";
+  savedBranch = old;
+  useGameStore.getState().setGameId(17);
+  render(createElement(PlayPage));
+  const custom = { name: "写下自己的选择" };
+  const input = await screen.findByRole("textbox", custom);
+  fireEvent.change(input, { target: { value: "我亲自守城" } });
+  await act(() => useGameStore.getState().syncState());
+  expect(screen.getByRole("textbox", custom)).toHaveValue("我亲自守城");
+  savedBranch = restored;
+  await act(() => useGameStore.getState().syncState());
+  expect(useGameStore.getState().currentEvent?.save_branch).toBe(restored);
+  expect(screen.getByRole("textbox", custom)).toHaveValue("");
+  expect(screen.getByRole("button", { name: "提交自定义选择" })).toBeDisabled();
+});
+
+it.each(["expired-missing", "expired-incomplete", "expired-absent", "expired"] as const)(
+  "rechecks a saved event before replaying a rewrite 404 (%s)", async saved => {
+    await openWeekly();
+    mode = saved;
+    await rewrite();
+    await waitFor(() => expect(calls.some(x => x.path === "")).toBe(true));
+    if (saved === "expired") {
+      await waitFor(() => expect(screen.getByRole("button", { name: "关闭故事调整" })).toBeEnabled());
+      const writes = calls.filter(x => x.path === "/rewrite-stream");
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toEqual(writes[0]);
+    } else {
+      const reopen = await screen.findByRole("button", { name: "读取已保存的章节" });
+      expect(screen.getByRole("alert")).toHaveTextContent(story);
+      expect(screen.getByRole("alert")).toHaveTextContent("暂时无法确认当前章节的选项");
+      expect(screen.queryByRole("button", { name: /选择 2：回家/ })).toBeNull();
+      expect(screen.queryByRole("button", { name: "改写故事" })).toBeNull();
+      mode = "expired";
+      fireEvent.click(reopen);
+      await screen.findByRole("button", { name: /选择 2：回家/ });
+      expect(calls.filter(x => x.path === "/rewrite-stream")).toHaveLength(1);
+      expect(calls.some(x => /^\/(?:event|regenerate|choice)/.test(x.path))).toBe(false);
+    }
+  },
+);
+
+it.each(["transition", "initialization"])(
+  "does not infer a save conflict when %s clears the current event", async action => {
+    mode = "expired";
+    savedBranch = old;
+    useGameStore.getState().setGameId(17);
+    render(createElement(PlayPage));
+    await screen.findByRole("button", { name: /选择 2：回家/ });
+    if (action === "transition") {
+      act(() => useGameStore.getState().setCurrentEvent(null));
+    } else {
+      mode = "expired-missing";
+      await act(() => useGameStore.getState().syncState({ gameId: 17 }));
+    }
+    expect(screen.queryByRole("button", { name: /选择 2：回家/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "读取已保存的章节" })).toBeNull();
+  },
+);
+
+async function openWeekly() {
+  mode = "expired";
+  savedBranch = old;
+  useGameStore.getState().setGameId(17);
+  render(createElement(PlayPage));
+  await screen.findByRole("button", { name: /选择 2：回家/ });
+  calls.length = 0;
+}
+
+async function rewrite() {
+  fireEvent.click(screen.getByRole("button", { name: "打开工具" }));
+  fireEvent.click(await screen.findByRole("button", { name: "改写当前故事" }));
+  fireEvent.change(await screen.findByRole("textbox", { name: "改写要求" }), {
+    target: { value: "写得更具体" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "改写故事" }));
+}
+
+async function askAssistant() {
+  fireEvent.click(screen.getByRole("button", { name: "打开工具" }));
+  fireEvent.click(await screen.findByRole("button", { name: "打开剧情助手" }));
+  fireEvent.change(await screen.findByPlaceholderText("向剧情助手提问..."), {
+    target: { value: "接下来去哪儿？" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "发送消息" }));
+}
+
+it.each(["old", "empty", "reload"] as const)(
+  "keeps a committed edit and player state when a pre-edit assistant read arrives late (%s)", async response => {
+    await openWeekly();
+    const previous = useSessionStore.getState();
+    mode = "assistant-edit";
+    if (response === "reload") readError = 404;
+    const read = pauseNextRead(response === "empty");
+    try {
+      await askAssistant();
+      await read.started;
+      fireEvent.click(screen.getByRole("button", { name: "关闭剧情助手" }));
+      await rewrite();
+      await waitFor(() => expect(useGameStore.getState().currentEvent?.revision).toBe(4));
+      read.release();
+      await waitFor(() => expect(calls.filter(x => x.path === "/chat")).toHaveLength(2));
+      expect(useGameStore.getState().currentEvent).toMatchObject({
+        revision: 4, story: revised.event_description, options: revised.options,
+      });
+      expect(useGameStore.getState().storyText).toBe(revised.event_description);
+      for (const state of [useGameStore.getState(), useSessionStore.getState()]) {
+        expect(state.playerState).toEqual(previous.playerState);
+        expect(state.progress).toEqual(previous.progress);
+      }
+    } finally {
+      read.release();
+    }
+  },
+);
+
+it.each(["ok", "failed"] as const)(
+  "does not replay a rewrite from an overtaken read of the same save (%s)", async response => {
+    await openWeekly();
+    const read = pauseNextRead(false, response === "ok" ? 200 : 409);
+    try {
+      await rewrite();
+      await read.started;
+      await act(() => useGameStore.getState().syncState());
+      read.release();
+      await waitFor(() => expect(screen.getByRole("button", { name: "关闭故事调整" })).toBeEnabled());
+      expect(calls.filter(x => x.path === "/rewrite-stream")).toHaveLength(1);
+      expect(useSessionStore.getState().playerState?.energy).not.toBe(91);
+    } finally {
+      read.release();
+    }
+  },
+);
+
+it.each(["expired-one", "expired-blank", "expired-options", "expired-effects"] as const)(
+  "never replays a rewrite after the saved options change (%s)", async response => {
+    await openWeekly();
+    mode = response;
+    await rewrite();
+    await waitFor(() => expect(calls.some(x => x.path === "")).toBe(true));
+    if (response === "expired-blank") {
+      await screen.findByRole("button", { name: "读取已保存的章节" });
+    } else {
+      await waitFor(() => expect(screen.getByRole("button", { name: "关闭故事调整" })).toBeEnabled());
+    }
+    expect(calls.filter(x => x.path === "/rewrite-stream")).toHaveLength(1);
+  },
+);
+
+it.each([false, true])("discards an uncommitted weekly continuation on STALE_EVENT_REVISION (custom=%s)", async custom => {
+  mode = "weekly-stale";
+  useGameStore.getState().setCurrentEvent({ ...event, save_branch: old });
+  const { result, ui } = reader();
+  await act(() => custom ? result.current.handleCustomChoice(choice) : result.current.handleChoice(0));
+  expect(ui.phase).toBe("error");
+  expect(useGameStore.getState().storyText).toBe(story);
+  expect(calls.map(x => x.path)).toEqual([custom ? "/custom-choice" : "/choice"]);
+});
+
+it("does not erase a committed edit or resend chat when the late fallback read fails", async () => {
+  await openWeekly();
+  readError = 404;
+  const read = pauseNextRead(false, 404);
+  try {
+    await askAssistant();
+    await read.started;
+    fireEvent.click(screen.getByRole("button", { name: "关闭剧情助手" }));
+    mode = "assistant-edit";
+    await rewrite();
+    await waitFor(() => expect(useGameStore.getState().currentEvent?.revision).toBe(4));
+    read.release();
+    fireEvent.click(screen.getByRole("button", { name: "关闭故事调整" }));
+    fireEvent.click(screen.getByRole("button", { name: "打开工具" }));
+    fireEvent.click(await screen.findByRole("button", { name: "打开剧情助手" }));
+    await screen.findByText("抱歉，出了点问题，请稍后再试。");
+    expect(calls.filter(x => x.path === "/chat")).toHaveLength(1);
+    expect(useSessionStore.getState().gameId).toBe(17);
+    expect(useGameStore.getState().currentEvent?.revision).toBe(4);
+  } finally {
+    read.release();
+  }
+});
+
+it("keeps a single saved choice usable, and permits an identical edit retry", async () => {
+  mode = "expired-one";
+  savedBranch = old;
+  useGameStore.getState().setGameId(17);
+  render(createElement(PlayPage));
+  await screen.findByRole("button", { name: /选择 1：查看粮道/ });
+  expect(screen.queryByRole("button", { name: /选择 2：/ })).toBeNull();
+  calls.length = 0;
+  await rewrite();
+  await waitFor(() => expect(calls.filter(x => x.path === "/rewrite-stream")).toHaveLength(2));
+  expect(calls.filter(x => x.path === "/rewrite-stream")[1]).toEqual(calls[0]);
+});
+
+it("does not reinstate a blank option when explicitly reading the saved chapter", async () => {
+  await openWeekly();
+  mode = "expired-blank";
+  await rewrite();
+  fireEvent.click(await screen.findByRole("button", { name: "读取已保存的章节" }));
+  await waitFor(() => expect(calls.filter(x => x.path === "")).toHaveLength(2));
+  await screen.findByRole("button", { name: "读取已保存的章节" });
+  expect(screen.queryByRole("button", { name: /选择 1：/ })).toBeNull();
+  expect(calls.filter(x => x.path === "/rewrite-stream")).toHaveLength(1);
+});
+
+it("keeps a newer player update even if its chapter has not changed", async () => {
+  await openWeekly();
+  const read = pauseNextRead();
+  try {
+    const first = useGameStore.getState().syncState();
+    await read.started;
+    act(() => useSessionStore.setState(state => ({ playerState: { ...state.playerState!, energy: 43 } })));
+    read.release();
+    await act(() => first);
+    expect(useSessionStore.getState().playerState?.energy).toBe(43);
+    expect(useGameStore.getState().playerState?.energy).toBe(43);
+  } finally {
+    read.release();
+  }
+});

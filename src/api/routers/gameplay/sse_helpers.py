@@ -19,6 +19,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
 from weakref import WeakValueDictionary
 
 from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
 
 from config.settings import settings
 from src.ai.models import EventOption
@@ -44,12 +45,13 @@ from src.api.services.generation_snapshot import (
     STALE,
     GenerationSnapshot,
     private_generation,
+    story_commit_owner,
     require_current_event,
 )
 from src.api.services.regeneration_receipts import fail_receipt, keep_reservation, reserve_or_replay
 from src.database.state_repository import StaleGameState
 from src.api.session_store import session_store
-from src.api.services.session_service import discard_rewound_session
+from src.api.services.session_service import discard_rewound_session, story_delivery
 from src.api.services.weekly_choice import WeeklyChoice, saved_weekly_result, settle_weekly_choice
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
@@ -180,6 +182,7 @@ def persist_rewritten_current_event(
     game_loop, game_id: int, rewritten_story: str, *,
     rewrite_receipt: Optional[Dict[str, str]] = None,
     options: Optional[List[EventOption]] = None,
+    session: Any = None,
 ) -> None:
     """Only expose weekly prose after its matching snapshot has been committed."""
     original = game_loop.current_event
@@ -210,7 +213,10 @@ def persist_rewritten_current_event(
         staged.current_event_data = event.model_dump(exclude_none=True)
     mark_scene_replacement(staged)
     staged.last_story_rewrite = rewrite_receipt
-    if not get_db().save_game_progress(game_id, staged, expected_event=original):
+    if not get_db().save_game_progress(
+        game_id, staged, expected_event=original,
+        commit_guard=story_commit_owner(game_loop, session, game_id),
+    ):
         raise StoryGenerationFailure(
             "story_edit_persistence_failed", failure_code=GenerationFailureCode.PERSISTENCE_FAILED
         )
@@ -1088,6 +1094,7 @@ def _settle_daily_choice(
             raise ValueError("stale_event_revision")
         persisted = get_db().save_game_progress(
             game_id, candidate, expected_state_id=source_id, snapshot_guard=guard,
+            commit_guard=story_commit_owner(game_loop, session, game_id),
         )
         return persisted
 
@@ -1136,6 +1143,7 @@ async def stream_choice(
     event_id: Optional[str] = None,
     revision: Optional[int] = None,
     weekly_request: Optional[WeeklyChoice] = None,
+    source_branch: Optional[str] = None,
 ):
     """Stream progress while the worker runs, then deliver only a verified saved choice."""
     from src.api.session_store import GameLoopSession
@@ -1179,7 +1187,8 @@ async def stream_choice(
                     session=session, reconnect=last_event_id is not None,
                 )
         except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
-            discard_rewound_session(session, game_loop)
+            if source_branch is None:
+                discard_rewound_session(session, game_loop)
             logger.warning(f"[stream_choice] Data error in run(): {e}")
             error_holder[0] = e
         except Exception as e:
@@ -1216,7 +1225,7 @@ async def stream_choice(
             # Check if overall timeout exceeded
             elapsed = asyncio.get_event_loop().time() - last_event_time
             if elapsed > SSE_STREAM_TIMEOUT:
-                yield make_sse_event("error", {"error": "Timeout processing choice"})
+                error_holder[0] = TimeoutError("Timeout processing choice")
                 break
             # Send heartbeat to keep connection alive
             yield make_sse_event("status", {"phase": "processing", "heartbeat": True})
@@ -1227,31 +1236,46 @@ async def stream_choice(
 
         yield make_sse_event(event_type, data)
 
-    if error_holder[0] is not None:
-        yield make_sse_event("error", {"error": str(error_holder[0])})
-        return
-
     result = result_holder[0]
-    if result is None:
-        yield make_sse_event("error", {"error": "No result from choice processing"})
-        return
-    if weekly_request is not None:
-        try:
-            saved = await asyncio.to_thread(
-                saved_weekly_result, game_loop, game_id, session, weekly_request
-            )
-            if saved != result:
-                raise EventGenerationConflict(STALE)
-            if (last_event_id is None or last_event_id < 0) and saved.get("story_continuation"):
-                yield make_sse_event("story", saved["story_continuation"], event_id=0)
+    try:
+        async with story_delivery(session, game_loop, source_branch):
+            if error_holder[0] is None and result is not None and weekly_request is not None:
+                saved = await asyncio.to_thread(
+                    saved_weekly_result, game_loop, game_id, session, weekly_request
+                )
+                if saved != result:
+                    raise EventGenerationConflict(STALE)
+
+        if error_holder[0] is not None:
+            yield make_sse_event("error", {"error": str(error_holder[0])})
+            return
+        if result is None:
+            yield make_sse_event("error", {"error": "No result from choice processing"})
+            return
+        if (
+            weekly_request is not None and (last_event_id is None or last_event_id < 0)
+            and result.get("story_continuation")
+        ):
+            yield make_sse_event("story", result["story_continuation"], event_id=0)
+            async with story_delivery(session, game_loop, source_branch):
                 if result != await asyncio.to_thread(
                     saved_weekly_result, game_loop, game_id, session, weekly_request
                 ):
                     raise EventGenerationConflict(STALE)
-        except EventGenerationConflict as exc:
+    except EventGenerationConflict as exc:
+        if source_branch is None:
             await asyncio.to_thread(discard_rewound_session, session, game_loop)
-            yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
-            return
+        yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
+        return
+    except SQLAlchemyError as exc:
+        # A receipt may already be committed. Keep its owner for a safe retry.
+        logger.warning("Choice delivery check unavailable error_type=%s", type(exc).__name__)
+        yield make_sse_event("error", {
+            "error": "Unable to verify the saved choice. Please retry.",
+            "status": 503,
+            "retryable": True,
+        })
+        return
     yield make_sse_event("complete", result)
 
 
@@ -1687,7 +1711,8 @@ def rewrite_current_story(
                 game_loop,
                 **fields,
                 persist_callback=lambda candidate: db.save_game_progress(
-                    game_id, candidate, expected_event=original
+                    game_id, candidate, expected_event=original,
+                    commit_guard=story_commit_owner(game_loop, session, game_id),
                 ),
             )
             if event.revision != original.revision:
@@ -1732,9 +1757,9 @@ def rewrite_current_story(
                 require_source_event(original, state.current_event_data)
                 persist_rewritten_current_event(
                     game_loop, game_id, story, rewrite_receipt=edit.receipt(original, story),
-                    options=options_event.options,
+                    options=options_event.options, session=session,
                 )
-                if session is not None:
+                if session is not None and session.game_loop is game_loop and not session.retired:
                     session.clear_options_cache()
                     session.clear_sse_cache()
             event = game_loop.current_event
@@ -1765,7 +1790,7 @@ def _after_daily_edit(game_id: int, game_loop, event, session) -> None:
 
 
 def rewrite_error(exc: Exception) -> tuple[int, str]:
-    if isinstance(exc, (StoryEditConflict, StaleGameState)):
+    if isinstance(exc, (StoryEditConflict, StaleGameState, EventGenerationConflict)):
         return 409, "故事版本已更新，请刷新后重新选择要改写的内容。"
     if isinstance(exc, InvalidStoryEdit):
         return 422, "请输入改写要求，并选择唯一的原文片段。"
@@ -1787,6 +1812,7 @@ async def stream_rewrite(
     event_id: Optional[str] = None,
     revision: Optional[int] = None,
     request_id: Optional[str] = None,
+    source_branch: Optional[str] = None,
 ):
     """Only a committed result can update the reader, including after reconnect."""
     yield make_sse_event("status", {"phase": "rewriting"})
@@ -1802,7 +1828,8 @@ async def stream_rewrite(
             done, _ = await asyncio.wait({work}, timeout=HEARTBEAT_INTERVAL)
             if not done:
                 yield make_sse_event("status", {"phase": "processing", "heartbeat": True})
-        result = work.result()
+        async with story_delivery(session, game_loop, source_branch):
+            result = work.result()
     except Exception as exc:
         status, message = rewrite_error(exc)
         yield make_sse_event("error", {"error": message, "status": status})

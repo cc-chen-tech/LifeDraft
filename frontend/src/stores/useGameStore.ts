@@ -45,6 +45,8 @@ export { useSceneImageStore } from "./useSceneImageStore";
 
 // ==================== Backward Compatible Combined Store ====================
 
+let latestStateRead = 0;
+
 export type GenerateHistorySceneImage = (
   week: number, round: number, storyText: string, stage?: string,
   day?: Pick<DayHistoryEntry, "story_date" | "day_index">,
@@ -100,7 +102,7 @@ interface GameState {
   setGameId: (gameId: number) => void;
   setGameSession: (gameId: number, sessionId: string) => void;
   loadGameState: (gameId: number) => Promise<void>;
-  syncState: (options?: { gameId?: number; signal?: AbortSignal }) => Promise<void>;
+  syncState: (options?: { gameId?: number; signal?: AbortSignal }) => Promise<"applied" | "superseded" | void>;
   syncPlayerState: () => Promise<unknown>;
   saveGame: () => Promise<void>;
   resetGame: () => void;
@@ -315,27 +317,41 @@ export const useGameStore = create<GameState>()(
     },
 
     syncState: async (options) => {
-      const expectedGameId = options?.gameId ?? get().gameId;
+      const request = ++latestStateRead;
+      const start = get();
+      const expectedGameId = options?.gameId ?? start.gameId;
       const isRunOwnedRequest =
         options?.gameId !== undefined || options?.signal !== undefined;
       const isCurrentRequest = () =>
-        !options?.signal?.aborted &&
+        request === latestStateRead && !options?.signal?.aborted &&
         get().gameId === expectedGameId &&
         (options?.gameId === undefined || useSessionStore.getState().gameId === expectedGameId);
+      // The session store writes player progress before this facade installs the event.
+      // Guard both writes, including the second GET after a session 404.
+      const ownsEvent = () => get().currentEvent === start.currentEvent && get().storyText === start.storyText;
+      const canCommit = () => isCurrentRequest() && ownsEvent() &&
+        get().playerState === start.playerState && get().progress === start.progress &&
+        get().roundInfo === start.roundInfo;
       try {
-        const result = await useSessionStore.getState().syncState(options);
-        if (!isCurrentRequest()) return;
-        if (result && result.event) {
-          const story = result.event.story || result.eventStory || "";
-          if (result.event.options?.length && story.trim()) {
-            useEventStore.getState().setCurrentEvent({ ...result.event, story });
-          } else if (result.event.options?.length) {
-            useEventStore.getState().setCurrentEvent(null);
-          } else if (!useEventStore.getState().storyText && story.trim()) {
-            useEventStore.getState().setStoryText(story);
+        const result = await useSessionStore.getState().syncState({ ...options, canCommit });
+        if (!isCurrentRequest() || !result) return;
+        if (result === "superseded" || !ownsEvent()) return "superseded";
+        const story = result.event?.story || result.eventStory || "";
+        const events = useEventStore.getState();
+        if (result.event?.options?.length && story.trim()) {
+          events.setCurrentEvent({ ...result.event, story });
+        } else {
+          // An empty save cannot authorize actions on the last displayed chapter.
+          // Keep its prose readable, but invalidate its choices and pending edits.
+          if (!isRunOwnedRequest && events.currentEvent?.options?.length) {
+            useEventStore.setState({ currentEvent: null, unconfirmedChoiceGameId: expectedGameId });
+          } else if (events.currentEvent || isRunOwnedRequest) {
+            events.setCurrentEvent(null);
           }
+          if (!events.storyText && story.trim()) events.setStoryText(story);
         }
         if (isCurrentRequest()) get()._syncFromSubStores();
+        return "applied";
       } catch (err) {
         const sessionGameId = useSessionStore.getState().gameId;
         const legacyRequestClearedSession =
@@ -401,7 +417,7 @@ export const useGameStore = create<GameState>()(
       set({ isGameOver: over });
     },
 
-    generateSummary: async (weeks = 52) => {
+    generateSummary: async (weeks?: number) => {
       const gameId = useSessionStore.getState().gameId;
       if (!gameId) return;
       await useEventStore.getState().generateSummary(gameId, weeks);

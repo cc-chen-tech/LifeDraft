@@ -39,7 +39,7 @@ def require_session(
     return session_service.get_or_restore(game_id, user_id, source_branch=values[0])
 
 
-def story_action_loop(session: GameLoopSession, request: Request) -> GameLoop:
+def story_action_loop(session: GameLoopSession, request: Request) -> tuple[GameLoop, Optional[str]]:
     """Bind one loop to the validated request, even if a reload reuses the wrapper."""
     loop = session.game_loop
     source = request.headers.get(_STORY_BRANCH)
@@ -50,7 +50,7 @@ def story_action_loop(session: GameLoopSession, request: Request) -> GameLoop:
         or (loop.player_state.save_branch or "original") != source
     ):
         raise HTTPException(status_code=409, detail=STALE)
-    return loop
+    return loop, source
 
 
 # JWT configuration — 必须从环境变量读取，禁止硬编码回退值

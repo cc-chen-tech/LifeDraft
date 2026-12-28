@@ -2561,9 +2561,10 @@ export interface components {
         GenerateSummaryRequest: {
             /**
              * Weeks
+             * @description 最近的周数，null 表示全部已完成历史
              * @default 10
              */
-            weeks: number;
+            weeks: number | null;
         };
         /** HTTPValidationError */
         HTTPValidationError: {

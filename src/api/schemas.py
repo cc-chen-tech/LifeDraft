@@ -276,7 +276,7 @@ class CustomChoiceRequest(BaseModel):
 
 
 class GenerateSummaryRequest(BaseModel):
-    weeks: int = Field(default=10, ge=1)
+    weeks: Optional[int] = Field(default=10, ge=1, description="最近的周数，null 表示全部已完成历史")
 
 
 class ChoiceResultResponse(BaseModel):

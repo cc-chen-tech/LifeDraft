@@ -6702,9 +6702,17 @@
       "GenerateSummaryRequest": {
         "properties": {
           "weeks": {
-            "type": "integer",
-            "minimum": 1.0,
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Weeks",
+            "description": "最近的周数，null 表示全部已完成历史",
             "default": 10
           }
         },

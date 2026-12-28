@@ -30,6 +30,7 @@ class GameLoopSession:
         "language",
         "event_generation",
         "retired",
+        "commit_lock",
         "preview",
         "sse_cache",
         "_sse_event_id",
@@ -56,6 +57,7 @@ class GameLoopSession:
         self.language = language
         self.event_generation = EventGenerationCoordinator()
         self.retired = False
+        self.commit_lock = threading.RLock()
         self.preview: Optional["SavePointPreview"] = None
         # SSE reconnection support: cache story chunks with event IDs
         self.sse_cache: list[str] = []
@@ -251,9 +253,10 @@ class SessionStore:
                 and preview is None
             ):
                 # ★ Preserve cache: Update game_loop reference but keep cached options
-                if existing_session.game_loop is not game_loop:
-                    existing_session.event_generation = EventGenerationCoordinator()
-                existing_session.game_loop = game_loop
+                with existing_session.commit_lock:
+                    if existing_session.game_loop is not game_loop:
+                        existing_session.event_generation = EventGenerationCoordinator()
+                    existing_session.game_loop = game_loop
                 existing_session.touch()
                 logger.info(
                     f"Session updated: {key}, "
@@ -334,7 +337,8 @@ class SessionStore:
 
     def _retire_locked(self, key: str) -> None:
         # A worker can hold the old wrapper after logout, restore or eviction.
-        self._sessions.pop(key).retired = True
+        with self._sessions[key].commit_lock:
+            self._sessions.pop(key).retired = True
 
     def _maybe_cleanup(self):
         """Periodically remove expired sessions."""

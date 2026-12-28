@@ -11,7 +11,6 @@ from src.services.life_summary_grounding import (
 pytestmark = [pytest.mark.unit]
 
 
-
 STORY_HISTORY = [
     {
         "week": 0,
@@ -51,7 +50,7 @@ def test_prompt_uses_exact_range_evidence_rules_and_no_resource_metrics() -> Non
         assert removed_metric not in prompt
 
 
-def test_prompt_bounds_long_history_while_retaining_timeline_endpoints() -> None:
+def test_prompt_bounds_long_history_while_retaining_every_chapter() -> None:
     long_history = [
         {
             "week": week,
@@ -67,7 +66,10 @@ def test_prompt_bounds_long_history_while_retaining_timeline_endpoints() -> None
     assert len(prompt) <= 25_000
     assert "第1周" in prompt
     assert "第100周选择" in prompt
-    assert "完整事件正文保存在原始记录中" in prompt
+    for week in range(1, 101):
+        assert f"第{week}周故事证据" in prompt
+        assert f"第{week}周选择" in prompt
+    assert "完整事件正文保存在原始记录中" not in prompt
     assert "..." not in prompt
 
 
@@ -242,3 +244,48 @@ def test_deterministic_fallback_uses_source_excerpts_without_metrics_or_legal_en
     assert "合规路径" not in result
     for removed_metric in ("精力", "情绪", "学识", "财富"):
         assert removed_metric not in result
+
+
+def test_long_chapters_keep_the_turning_point_and_the_choice() -> None:
+    history = [
+        {
+            "week": i,
+            "story_text": "清晨，他打开了窗户。" * 100 + "他终于收到录取通知。" + "夜幕降临。" * 100,
+            "choice_text": "带上录取通知前往学校",
+        }
+        for i in range(60)
+    ]
+    prompt = build_life_summary_prompt(history, 1, 60)
+    assert prompt.count("他终于收到录取通知。") == 60
+    assert prompt.count("带上录取通知前往学校") == 60
+
+
+def test_partial_fallback_is_identified_as_excerpts() -> None:
+    history = [
+        {"week": i, "story_text": f"他去第{i + 1}家学校报名。"}
+        for i in range(20)
+    ]
+    result = build_grounded_fallback(history, 1, 20)
+    assert "历史摘录" in result
+    assert "经济处境" not in result
+    assert "第1家学校" in result and "第20家学校" in result
+
+
+def test_short_event_leaves_room_for_the_complete_choice_in_a_long_history() -> None:
+    history = [
+        {
+            "week": i // 7,
+            "story_text": "他等了很久，终于等到这一天。她离开了。",
+            "choice_text": "告别同伴，去外地和张萍会合",
+        }
+        for i in range(672)
+    ]
+    prompt = build_life_summary_prompt(history, 1, 96)
+    assert prompt.count("告别同伴，去外地和张萍会合") == 672
+
+
+def test_fallback_keeps_choice_only_history_without_inventing_an_event() -> None:
+    history = [{"week": 0, "choice_text": "搬去学校附近"}]
+    result = build_grounded_fallback(history, 1, 1)
+    assert "搬去学校附近" in result
+    assert "经济处境" not in result

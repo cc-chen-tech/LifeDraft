@@ -10,6 +10,7 @@ import api from "@/lib/api";
 interface EventState {
   // Current event
   currentEvent: GameEvent | null;
+  unconfirmedChoiceGameId: number | null;
   storyText: string; // Accumulated streaming text
   lastSummary: Record<string, unknown> | null; // 年度总结数据
 
@@ -26,12 +27,13 @@ interface EventState {
 
 export const useEventStore = create<EventState>((set, get) => ({
   currentEvent: null,
+  unconfirmedChoiceGameId: null,
   storyText: "",
   lastSummary: null,
 
   setCurrentEvent: (event) => {
     if (event === null) {
-      set({ currentEvent: null });
+      set({ currentEvent: null, unconfirmedChoiceGameId: null });
       return;
     }
     
@@ -49,7 +51,7 @@ export const useEventStore = create<EventState>((set, get) => ({
     // 只在值变化时才更新
     const currentEvent = get().currentEvent;
     if (JSON.stringify(newEvent) !== JSON.stringify(currentEvent) || newStory !== currentStory) {
-      set({ currentEvent: newEvent, storyText: newStory });
+      set({ currentEvent: newEvent, storyText: newStory, unconfirmedChoiceGameId: null });
     }
   },
 
@@ -69,11 +71,11 @@ export const useEventStore = create<EventState>((set, get) => ({
     }
   },
 
-  clearCurrentEvent: () => set({ currentEvent: null, storyText: "" }),
+  clearCurrentEvent: () => set({ currentEvent: null, storyText: "", unconfirmedChoiceGameId: null }),
 
-  generateSummary: async (gameId: number, weeks = 52) => {
+  generateSummary: async (gameId: number, weeks?: number) => {
     try {
-      const result = await api.gameplay.generateSummary(gameId, { weeks });
+      const result = await api.gameplay.generateSummary(gameId, { weeks: weeks ?? null });
       set({ lastSummary: result as unknown as Record<string, unknown> });
     } catch (err) {
       console.error("[generateSummary] Failed:", err);

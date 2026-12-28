@@ -82,6 +82,7 @@ export default function PlayPage() {
   const [narrativeStyleId, setNarrativeStyleId] = useState<string>("");
   const [narrativeStyleOptions, setNarrativeStyleOptions] = useState<Array<{ style_id: string; style_name: string; description: string }>>([]);
   const [styleLoading, setStyleLoading] = useState(false);
+  const assistantCommandId = useRef(0);
   const [assistantCommand, setAssistantCommand] = useState<ChatBarCommand | null>(null);
   const [assistantSurfaceOpen, setAssistantSurfaceOpen] = useState(false);
   const [toolsSurfaceOpen, setToolsSurfaceOpen] = useState(false);
@@ -201,8 +202,14 @@ export default function PlayPage() {
     phase === "error" && gameplayTransport === "failed";
   const hasInlineStoryError =
     phase === "error" && !isUnifiedGameplayFailure;
+  const unconfirmedChoiceGameId = useEventStore(state => state.unconfirmedChoiceGameId);
+  const missingChoiceSource = !currentEvent && gameId !== null && unconfirmedChoiceGameId === gameId;
+  const showStoryConflict = !isViewingHistory && (
+    dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" ||
+    (phase === "options" && missingChoiceSource)
+  );
   const shouldRenderGameplayLoading =
-    isCurrentStoryBusy || isUnifiedGameplayFailure;
+    isCurrentStoryBusy || isUnifiedGameplayFailure || showStoryConflict;
   const hasCompetingSurfaceOpen =
     assistantSurfaceOpen ||
     toolsSurfaceOpen ||
@@ -374,10 +381,12 @@ export default function PlayPage() {
   }, [gameId, hydrated, phase, router]);
 
   const requestAssistantAction = useCallback((action: ChatBarAction) => {
-    setAssistantCommand((current) => ({
-      id: (current?.id ?? 0) + 1,
-      action,
-    }));
+    setAssistantCommand({ id: ++assistantCommandId.current, action });
+  }, []);
+
+  // The chat bar unmounts between chapters. Do not replay a consumed action on remount.
+  const consumeAssistantCommand = useCallback((id: number) => {
+    setAssistantCommand((current) => current?.id === id ? null : current);
   }, []);
 
   const closeAssistantAndSound = useCallback(() => {
@@ -899,9 +908,12 @@ export default function PlayPage() {
             </div>
           </section>
         )}
-        {dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" && !isViewingHistory ? (
+        {showStoryConflict ? (
           <section role="alert" className="space-y-4 py-6">
-            <p>当前正文和已保存的章节不一致，已暂停选择。重新读取不会生成新故事。</p>
+            <p>
+              {missingChoiceSource ? "暂时无法确认当前章节的选项" : "当前正文和已保存的章节不一致"}
+              ，已暂停选择。重新读取不会生成新故事。
+            </p>
             <Button variant="outline" onClick={() => void generateEvent({ restoreOnly: true })}>
               读取已保存的章节
             </Button>
@@ -1006,6 +1018,9 @@ export default function PlayPage() {
           media={sceneMedia}
           roundSummary={roundSummary}
           options={options}
+          choiceSourceKey={JSON.stringify([
+            gameId, currentEvent?.save_branch, currentEvent?.event_id, currentEvent?.revision,
+          ])}
           onSelectChoice={handleChoice}
           onCustomChoice={isDailyTimeline ? undefined : handleCustomChoice}
           isDailyTimeline={isDailyTimeline}
@@ -1079,6 +1094,7 @@ export default function PlayPage() {
         isViewingHistory={isViewingHistory}
         showLauncher={false}
         command={assistantCommand}
+        onCommandHandled={consumeAssistantCommand}
         onSurfaceOpenChange={setAssistantSurfaceOpen}
         isDailyTimeline={isDailyTimeline}
         className="play-chat-surface"

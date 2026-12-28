@@ -32,6 +32,7 @@ from src.api.schemas import (
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import require_current_event
 from src.api.services.regeneration_receipts import regeneration_digest
+from src.api.services.session_service import story_delivery
 from src.api.session_store import GameLoopSession
 from src.game.assistant_grounding import AssistantGroundingService
 from src.observability.request_context import provided_operation_id
@@ -82,11 +83,12 @@ async def rewrite_story(
 ):
     """Rewrite only the requested part of the current story."""
     session = _require_session(game_id, user_id, story_request=request)
-    game_loop = story_action_loop(session, request)
+    game_loop, source_branch = story_action_loop(session, request)
     try:
-        return await asyncio.to_thread(
-            rewrite_current_story, game_loop, game_id, session=session, **_rewrite_fields(req, session)
-        )
+        async with story_delivery(session, game_loop, source_branch):
+            return await asyncio.to_thread(
+                rewrite_current_story, game_loop, game_id, session=session, **_rewrite_fields(req, session)
+            )
     except Exception as exc:
         status, message = rewrite_error(exc)
         raise HTTPException(status_code=status, detail=message) from exc
@@ -148,9 +150,11 @@ async def rewrite_story_stream(
 ):
     """Send progress and one complete, durably saved edit over SSE."""
     session = _require_session(game_id, user_id, story_request=request)
-    game_loop = story_action_loop(session, request)
+    game_loop, source_branch = story_action_loop(session, request)
     return StreamingResponse(
-        stream_rewrite(game_loop, game_id, session=session, **_rewrite_fields(req, session)),
+        stream_rewrite(
+            game_loop, game_id, session=session, source_branch=source_branch, **_rewrite_fields(req, session)
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
