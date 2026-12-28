@@ -297,6 +297,9 @@ class MiniMaxAsyncTTSClient:
 
 
 _SCENE_BACKOFF = (3, 9, 18, 30)
+# The server sees arrivals after a WebSocket handshake. Leave one second
+# for varying connection times when a full minute of quota was used.
+_SCENE_WINDOW_SECONDS = 61.0
 
 
 class SceneRateGate:
@@ -327,14 +330,17 @@ class SceneRateGate:
             self._waiting[ticket] = priority
             # Allow a full rolling window, a slot for each waiter and a
             # shared cooldown after aging. Socket timeouts start separately.
-            deadline = priority + 60 + len(self._waiting) * self._interval + max(_SCENE_BACKOFF)
+            deadline = (
+                priority + _SCENE_WINDOW_SECONDS
+                + len(self._waiting) * self._interval + max(_SCENE_BACKOFF)
+            )
         try:
             while True:
                 with self._changed:
                     now = time.monotonic()
                     available = self._next_slot
                     if len(self._starts) == self._starts.maxlen:
-                        available = max(available, self._starts[0] + 60.0)
+                        available = max(available, self._starts[0] + _SCENE_WINDOW_SECONDS)
                     if max(now, available) >= deadline:
                         raise TimeoutError("MiniMax scene rate limit wait exceeded budget")
                     wait = available - now

@@ -191,6 +191,17 @@ def test_burst_and_refill_never_exceed_20_requests_in_a_rolling_minute(clock):
     assert starts[-1] - starts[0] < 190
 
 
+def test_faster_handshake_does_not_put_the_next_request_in_the_previous_window(clock):
+    arrivals = []
+    for i in range(21):
+        tts._scene_gate.acquire(lambda: None)
+        # The provider counts arrivals. A new connection can be faster
+        # than the one which opened the preceding minute.
+        clock.sleep(0.5 if i == 0 else 0.05)
+        arrivals.append(clock.monotonic())
+    assert arrivals[20] - arrivals[0] >= 60
+
+
 def test_account_rpm_can_be_configured_for_a_different_quota(clock, monkeypatch):
     monkeypatch.setenv("MINIMAX_TTS_RPM", "10")
     gate = tts.SceneRateGate()
@@ -308,4 +319,4 @@ def test_slow_quota_does_not_expire_a_healthy_prefetch(tmp_path, monkeypatch, cl
         ctx = {"source_type": "recommended_prefetch", "text_hash": "next", "text": "下一章预读。"}
         upcoming.synthesize_scene(ctx, "warm_female", 1, on_progress=heartbeat)
         assert len(renewed) >= 12
-    assert arrivals == [("当前段落1。", 0), ("当前段落2。", 60), ("下一章预读。", 120)]
+    assert arrivals == [("当前段落1。", 0), ("当前段落2。", 61), ("下一章预读。", 122)]
