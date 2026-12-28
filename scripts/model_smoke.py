@@ -98,10 +98,13 @@ def _safe_error(error: BaseException) -> Dict[str, Any]:
     try:
         from src.observability.model_telemetry import classify_model_error, sanitize_error_message
 
-        return {
+        details: Dict[str, Any] = {
             "error_kind": classify_model_error(error),
             "error_message": sanitize_error_message(error),
         }
+        if details["error_kind"] == "provider_capacity":
+            details.update(provider_code="2056", retryable=False)
+        return details
     except Exception:
         # Startup failures must still produce a report, without raw error text.
         return {"error_kind": "unknown", "error_message": type(error).__name__}
@@ -509,7 +512,9 @@ def _run_image_check(generator: Any, storage_dir: Path, base_url: Optional[str])
     return {"bytes": len(image_bytes), "persisted": True, "resource_accessible": bool(base_url)}
 
 
-def _run_tts_check(provider: Any, base_url: Optional[str] = None) -> Dict[str, Any]:
+def _run_tts_check(
+    provider: Any, base_url: Optional[str] = None, collector: Optional[ModelEventCollector] = None,
+) -> Dict[str, Any]:
     from src.api.schemas import StoryVoiceReadingRequest
     from src.database.models import GeneratedVoiceAsset, SessionLocal
     from src.services.story_voice_reading import StoryVoiceReadingService, normalize_text_hash
@@ -532,8 +537,23 @@ def _run_tts_check(provider: Any, base_url: Optional[str] = None) -> Dict[str, A
                 "round_number": 1, "stage": "event", "attempt_id": "release-smoke",
                 "text_hash": normalize_text_hash(text), "text": text,
             }))
+            start = len(collector.events) if collector is not None else 0
             completed = service.process_job(user_id, int(queued.job_id))
             if completed.status != "ready" or completed.asset_id is None:
+                # The job returns a safe generic failure. Only recover a business
+                # code from the last provider event of this exact job invocation.
+                if (collector is not None and completed.status == "failed"
+                        and completed.error_code == "tts_generation_failed"):
+                    terminal = next((
+                        event for event in reversed(collector.events[start:])
+                        if event.get("job_type") == "voice" and event.get("job_id") == queued.job_id
+                        and event.get("provider") == "minimax" and event.get("phase") == "provider"
+                    ), {})
+                    if (terminal.get("outcome") == "failure" and terminal.get("provider_code") == "2056"
+                            and terminal.get("error_kind") == "provider_capacity"):
+                        from src.services.minimax_story_tts_provider import MiniMaxBusinessError
+
+                        raise MiniMaxBusinessError(2056)
                 raise RuntimeError("production scene narration job did not finish ready")
             asset = session.query(GeneratedVoiceAsset).filter_by(asset_id=completed.asset_id).one()
             if asset.status != "ready" or not provider.is_valid_cached_asset(asset.storage_path):
@@ -709,7 +729,10 @@ def _build_report(
     unknown_events = [event for event in failed_events if event.get("error_kind") == "unknown"]
     warnings: List[str] = []
     errors: List[str] = []
-    if provider_failures and not unknown_events:
+    capacity_failures = [event for event in provider_failures if event.get("error_kind") == "provider_capacity"]
+    if capacity_failures:
+        errors.append("provider_capacity_exhausted")
+    if len(provider_failures) > len(capacity_failures) and not unknown_events:
         warnings.append("provider_retry_observed")
     if any(check.get("name") == "daily_opening_delivery"
            and (check.get("details") or {}).get("delivery_mode") == "safe_first_day" for check in checks):
@@ -767,7 +790,7 @@ def run(
     _check(checks, "daily_opening_delivery", "openai-compatible", generator.ai_client.model, lambda: _run_daily_opening_check(generator, artifact_dir, base_url))
     _check(checks, "story_origin_generation", "openai-compatible", generator.ai_client.model, lambda: _run_story_origin_check(generator, collector))
     _check(checks, "image_generation_persistence_and_resource", "minimax", image_generator.model, lambda: _run_image_check(image_generator, artifact_dir / "images", base_url))
-    _check(checks, "tts_generation_persistence_and_playability", "minimax", tts_provider.model, lambda: _run_tts_check(tts_provider, base_url))
+    _check(checks, "tts_generation_persistence_and_playability", "minimax", tts_provider.model, lambda: _run_tts_check(tts_provider, base_url, collector))
     _check(checks, "daily_world_projection_persistence", "openai-compatible", generator.ai_client.model, lambda: _run_projection_check(generator, collector))
 
     report = _build_report(checks, collector.events, started_at)
