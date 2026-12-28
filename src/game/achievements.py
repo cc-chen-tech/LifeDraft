@@ -6,6 +6,7 @@ Six dimensions, 25+ achievements, 4 rarity tiers.
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
+from src.game.ending_history import resource_history
 from src.game.state import PlayerState
 
 
@@ -327,15 +328,7 @@ class AchievementEngine:
 
     def _phoenix_check(self, player: PlayerState) -> bool:
         """Check if player recovered from low energy."""
-        if player.energy < 80:
-            return False
-        # Effects are deltas, not an observed energy score.
-        energy = player.energy
-        for r in reversed(player.round_history):
-            energy -= r.get("effects", {}).get("energy", 0)
-            if energy < 30:
-                return True
-        return False
+        return player.energy >= 80 and resource_history(player).minimum_energy < 30
 
     def _risk_ratio(self, player: PlayerState) -> float:
         """Estimate risk-taking ratio from decisions."""

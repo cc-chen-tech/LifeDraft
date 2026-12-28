@@ -159,15 +159,16 @@ class LifeSummaryJob:
         current: Callable[[], bool],
         *,
         legacy: bool,
+        language: str = "zh",
     ) -> None:
         """A parent consumes every validated child, or no result is published."""
         result = None
         one_shot = legacy and len(parts) == 1
         try:
             reduction = SummaryReduction(parts)
-            part = await reduction.prepare(self, generator, current)
+            part = await reduction.prepare(self, generator, current, language)
             value = await summary_step(
-                self.generate_part, generator, part, True, 1 if one_shot else 2, current,
+                self.generate_part, generator, part, True, 1 if one_shot else 2, current, language,
             )
             if not current():
                 return

@@ -351,3 +351,58 @@ async def test_long_ending_yields_a_worker_after_each_window(monkeypatch):
                 response = await await_ending(api, url, initial)
                 assert response.status_code == 200 and len(calls) == 4
                 assert await short_job == 1
+
+
+async def test_anonymous_explicit_retry_reuses_successful_windows_only_in_this_session():
+    import httpx
+
+    from src.api.main import app
+
+    refusal = ("信息不足，无法准确生成你的人生回顾。", "stop")
+    replies = [FRAGMENT, refusal, refusal, FRAGMENT, FRAGMENT, REPLY, REPLY]
+    with saved_story(*replies, current=False) as (game, user, loop, calls):
+        finish_game(game, loop, long=True)
+        assert session_store.remove(game, user)
+        with SessionLocal.begin() as db:
+            db.get(Game, game).user_id = None
+        session_store.put(game, loop, user_id=None, language="zh")
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test",
+            ) as api:
+                url = f"/api/games/{game}/ending"
+                assert (await api.get(url)).status_code == 503
+                assert not saved_endings(game) and len(calls) == 3
+                assert (await api.get(url)).json()["summary"] == REPLY[0]
+                assert len(calls) == 6
+                assert calls[0][0]["messages"] != calls[3][0]["messages"]
+        finally:
+            session_store.remove(game, None)
+
+
+async def test_english_manual_summary_can_feed_an_english_ending_but_not_a_chinese_review():
+    from tests.test_segmented_life_summary import finish
+
+    english = ("He kept the old letters.", "stop")
+    with saved_story(*([english] * 5 + [FRAGMENT] * 4), current=False) as (game, user, loop, calls):
+        finish_game(game, loop, long=True)
+        loop.language = "en"
+        session_store.put(game, loop, user_id=user, language="en")
+        url = f"/api/games/{game}/summary"
+        async with client(user) as api:
+            api.headers["Prefer"] = "respond-async"
+            first = await api.post(url, json={"weeks": None})
+            manual = await finish(api, url, first)
+            assert manual["summary_text"] == english[0] and len(calls) == 4
+            assert all("factual life reviews" in payload["messages"][0]["content"] for payload, _ in calls)
+            assert "final life" in calls[-1][0]["messages"][-1]["content"].lower()
+            ending = f"/api/games/{game}/ending"
+            final = await await_ending(api, ending, await api.get(ending))
+            assert final.status_code == 200 and len(calls) == 5
+            assert final.json()["summary"] == english[0]
+            loop.language = "zh"
+            session_store.put(game, loop, user_id=user, language="zh")
+            outdated = await api.get(url + "/" + first.json()["job_id"])
+            assert outdated.status_code == 409
+            chinese = await finish(api, url, await api.post(url, json={"weeks": None}))
+            assert chinese["summary_text"] == FRAGMENT[0] and len(calls) == 9

@@ -262,6 +262,7 @@ class SessionStore:
                     existing_session.life_summary = None
                     existing_session.ending_review = None
                 existing_session.game_loop = game_loop
+                existing_session.language = language
                 existing_session.touch()
                 logger.info(
                     f"Session updated: {key}, "

@@ -311,3 +311,71 @@ def test_native_week_end_never_replays_a_superseded_weekly_bonus():
     )
     curves = EndingEvaluator().evaluate_ending(state, "zh")["life_review"]["resource_curves"]
     assert curves["mood"] == [60, 58, 56] and curves["knowledge"] == [50, 50, 50]
+
+
+@pytest.mark.parametrize("field", ["weekly_summaries", "four_week_summaries", "yearly_summaries"])
+def test_only_surviving_archive_drives_ending_and_resource_endpoint(field):
+    from src.api.services.ending_review import ending_signature
+
+    state = PlayerState(week=96, energy=19, mood=21, knowledge=89)
+    setattr(state, field, [{"week": 0, "summary": "他在档案室找到了信。"}])
+    original = ending_signature(state, "zh")
+    generator = _RecordingGenerator()
+    result = EndingEvaluator(generator).evaluate_ending(state, "zh")
+    assert len(generator.calls) == 1
+    assert generator.calls[0]["prompt"].count("他在档案室找到了信。") == 1
+    for key, values in result["life_review"]["resource_curves"].items():
+        assert len(values) == 97 and values[-1] == result["final_stats"][key]
+    getattr(state, field)[0]["summary"] = "他又打开抽屉。"
+    assert ending_signature(state, "zh") != original
+
+
+def test_old_periods_are_only_a_fallback_and_unused_archives_do_not_expire_a_review():
+    from src.api.services.ending_review import ending_signature
+
+    state = PlayerState(
+        week=96,
+        weekly_summaries=[{"week": 0, "summary": "他在档案室找到了信。"}],
+        yearly_summaries=[{"summary": "他从未见过信。"}],
+    )
+    original = ending_signature(state, "zh")
+    state.yearly_summaries[0]["summary"] = "他离开了。"
+    assert ending_signature(state, "zh") == original
+    generator = _RecordingGenerator()
+    EndingEvaluator(generator).evaluate_ending(state, "zh")
+    prompt = generator.calls[0]["prompt"]
+    assert "他在档案室找到了信。" in prompt and "他离开了。" not in prompt
+
+
+@pytest.mark.parametrize("migrate", [False, True])
+@pytest.mark.parametrize("low", [True, False])
+def test_phoenix_uses_real_round_and_weekly_energy_with_clamping(migrate, low):
+    from src.game.daily_timeline import migrate_legacy_state
+
+    state = PlayerState(
+        week=96, energy=100,
+        weekly_summaries=[{"week": i, "summary": "继续向前。", "bonus_effects": {"energy": 1}}
+                          for i in range(96)],
+        round_history=[
+            {"week": week, "round": turn, "event_description": "穿过山口。", "choice": "继续",
+             "effects": {"energy": (-60 if low else -40) if week == turn == 0 else 0}}
+            for week in range(96) for turn in range(3)
+        ],
+    )
+    if migrate:
+        state = PlayerState.from_dict(migrate_legacy_state(state.to_dict()))
+    result = EndingEvaluator().evaluate_ending(state, "zh")
+    assert result["life_review"]["resource_curves"]["energy"][1] == (11 if low else 31)
+    assert any(a["id"] == "phoenix" for a in result["achievements"]["list"]) == low
+
+
+def test_phoenix_notices_a_brief_dip_before_the_end_of_the_week():
+    state = PlayerState(
+        energy=82, day_history=[
+            {"day_index": index, "choice": "前行。", "effects_applied": {"energy": effect}}
+            for index, effect in enumerate([-41, 53])
+        ],
+    )
+    result = EndingEvaluator().evaluate_ending(state, "zh")
+    assert result["life_review"]["resource_curves"]["energy"] == [70, 82]
+    assert any(a["id"] == "phoenix" for a in result["achievements"]["list"])

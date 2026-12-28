@@ -1,6 +1,6 @@
 """Adapt settled chapters to the final review without modifying a playable save."""
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from config.settings import settings
 from src.game.daily_timeline import is_daily_timeline, legacy_position_day_index
@@ -78,28 +78,44 @@ def weekly_rewards(player: PlayerState) -> dict[int, dict[str, int]]:
     }
 
 
+def archived_text(player: PlayerState, history: list[Record]) -> list[str]:
+    """Without chapter prose use the most detailed surviving archive once."""
+    if any(row.get("story_text") for row in history):
+        return []
+    for entries in (player.weekly_summaries, player.four_week_summaries, player.yearly_summaries):
+        periods = [text for entry in entries if (text := summary_text(entry))]
+        if periods:
+            return periods
+    return []
+
+
 def ending_parts(player: PlayerState) -> list[Evidence]:
     history = review_history(player)
     inputs = [chapter(row) for row in history]
-    # Some early saves have only a choice log, plus an archive of period
-    # summaries. Use it when no original chapter text survived.
-    if not any(row.get("story_text") for row in history):
-        for entries in (player.four_week_summaries, player.yearly_summaries):
-            periods = [text for entry in entries if (text := summary_text(entry))]
-            if periods:
-                weeks = max(1, (review_days(player) + 6) // 7)
-                inputs.extend(Evidence(1, weeks, text) for text in periods)
-                break
+    weeks = max(1, (review_days(player) + 6) // 7)
+    inputs.extend(Evidence(1, weeks, text) for text in archived_text(player, history))
     return pack(inputs)
 
 
-def daily_curves(player: PlayerState) -> dict[str, list[int]]:
+class ResourceHistory(NamedTuple):
+    curves: dict[str, list[int]]
+    minimum_energy: int
+
+
+def resource_history(player: PlayerState) -> ResourceHistory:
     """Replay settled changes in order. Clamped weekly decay cannot be undone."""
+    # Direct achievement and review callers can also supply an unprojected save.
+    if (
+        (player.round_history and "weekly_decay" not in player.round_history[0])
+        or (not player.round_history and player.day_history)
+    ):
+        player = review_state(player)
     values = {
         "energy": settings.INITIAL_ENERGY, "mood": settings.INITIAL_MOOD,
         "knowledge": settings.INITIAL_KNOWLEDGE,
     }
     curves = {key: [value] for key, value in values.items()}
+    minimum = values["energy"]
     by_week: dict[int, list[Record]] = {}
     rewards = weekly_rewards(player)
     for record in player.round_history:
@@ -109,8 +125,11 @@ def daily_curves(player: PlayerState) -> dict[str, list[int]]:
         for record in records:
             for key, delta in record["effects"].items():
                 values[key] = max(0, min(100, values[key] + delta))
+            # An intra-week dip may be gone by the end-of-week chart sample.
+            minimum = min(minimum, values["energy"])
         for key, delta in rewards.get(week, {}).items():
             values[key] = max(0, min(100, values[key] + delta))
+        minimum = min(minimum, values["energy"])
         if week in rewards or any(record["weekly_decay"] for record in records):
             values["mood"] = max(0, values["mood"] - 2)
         for key, value in values.items():
@@ -118,4 +137,4 @@ def daily_curves(player: PlayerState) -> dict[str, list[int]]:
     # Some old saves omit changes. The saved endpoint remains authoritative.
     for key, points in curves.items():
         points[-1] = int(getattr(player, key))
-    return curves
+    return ResourceHistory(curves, minimum)

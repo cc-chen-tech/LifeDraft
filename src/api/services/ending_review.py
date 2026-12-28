@@ -14,7 +14,7 @@ from src.database.db import GameDatabase
 from src.database.life_summary_repository import prune_summaries
 from src.database.models import Game, GameState, SessionLocal
 from src.database.state_repository import StaleGameState
-from src.game.ending_history import ending_parts, review_history, weekly_rewards
+from src.game.ending_history import archived_text, ending_parts, review_history, weekly_rewards
 from src.game.endings import EndingEvaluator
 from src.game.state import PlayerState
 from src.services.life_summary import LifeSummaryJob, SummaryReduction, fingerprint, summary_step
@@ -43,9 +43,7 @@ def ending_signature(player: PlayerState, language: str) -> str:
         "ending-v2", language, player.save_branch, timeline.get("start_date"),
         timeline.get("day_index"), player.week, player.age, player.character_settings,
         player.energy, player.mood, player.knowledge,
-        history, weekly_rewards(player),
-        None if any(item.get("story_text") for item in history)
-        else (player.four_week_summaries, player.yearly_summaries),
+        history, weekly_rewards(player), archived_text(player, history),
     )
 
 
@@ -116,7 +114,10 @@ class EndingReview(LifeSummaryJob):
                 if source is None or loop.get_state() is not source:
                     raise StaleGameState("stale_ending")
                 player: PlayerState = source.model_copy(deep=True)
-            self.signature = ending_signature(player, language)
+            signature = ending_signature(player, language)
+            if self.signature != signature:
+                self.checkpoints.clear()
+            self.signature = signature
             return player
 
         def current() -> bool:

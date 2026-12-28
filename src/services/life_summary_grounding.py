@@ -74,10 +74,16 @@ def evidence_prompt(part: Evidence, *, final: bool, language: str = "zh") -> str
     if len(part.text) > EVIDENCE_MAX_CHARS:
         raise ValueError("Split life history before generating a summary")
     if language == "en":
+        purpose = (
+            "Write a coherent final life summary in chronological order, connecting early "
+            "events to later changes. " + format_information_budget_requirement("life", "en")
+            if final else "Write an intermediate summary in at most 120 English words."
+        )
         return (
             f"Review this part of the story from weeks {part.start_week} to {part.end_week} "
             f"(at most {part.elapsed_days} days). {part.fragment} "
-            "In at most 120 English words, keep key decisions, consequences, relationships and "
+            f"{purpose} Short material can be summarized briefly. "
+            "Keep key decisions, consequences, relationships and "
             "unresolved events. Do not invent facts, amounts, metrics or legal outcomes. "
             "Transitions are not facts. The week and day labels are for ordering only.\n\n"
             f"{part.text}"
