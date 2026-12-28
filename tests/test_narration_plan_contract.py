@@ -5,9 +5,17 @@ import pytest
 from src.ai.narration_plan import (
     NarrationPlanValidationError,
     NarrationPlanGenerator,
+    build_legacy_narration_plan,
     parse_narration_plan,
 )
 from src.services.story_voice_reading import StoryVoiceReadingService
+
+
+def test_default_plan_adds_only_a_short_pause_between_paragraphs() -> None:
+    plan = build_legacy_narration_plan(["城门开了。", "一阵风吹来。", "他笑了。"])
+
+    assert [item["pause_after_ms"] for item in plan["segments"]] == [120, 120, 0]
+    assert build_legacy_narration_plan(["风停了。"])["segments"][0]["pause_after_ms"] == 0
 
 
 def test_narration_plan_accepts_only_minimax_native_emotions() -> None:
@@ -27,6 +35,7 @@ def test_narration_plan_accepts_only_minimax_native_emotions() -> None:
     )
 
     assert plan.segments[0].emotion == "fearful"
+    assert plan.segments[0].pause_after_ms == 280
     assert plan.segments[0].vocal_cue == "(whispers)"
 
 

@@ -464,5 +464,24 @@ def test_identical_first_and_last_paragraphs_have_different_default_pauses(audio
         first, last = db.query(GeneratedVoiceAsset).filter(
             GeneratedVoiceAsset.asset_id != service.get_job(user, job.job_id).asset_id
         ).order_by(GeneratedVoiceAsset.asset_id).all()
-        assert first.context_json["pause_after_ms"] > last.context_json["pause_after_ms"]
+        assert first.context_json["pause_after_ms"] == 120
+        assert last.context_json["pause_after_ms"] == 0
         assert first.storage_path != last.storage_path
+
+
+def test_new_default_pause_cannot_reuse_an_old_assembly_with_longer_silence(audio_db, local_audio):
+    sessions, user = audio_db
+    request = _request(OLD)
+    request.speed = 1.0
+    # A file from an older render may survive without a corresponding DB asset.
+    context = {**request.context.model_dump(), "text_hash": FIRST_LAYOUT, "paragraphs": OLD.split("\n\n")}
+    original = local_audio.synthesize(context, request.voice_id, request.speed)
+    assert original.storage_path is not None
+    with sessions() as db:
+        service = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider=local_audio)
+        job = service.request_reading(user, request)
+        db.commit()
+        ready = service.process_job(user, job.job_id)
+        assert ready.status == "ready"
+        assert db.get(GeneratedVoiceAsset, ready.asset_id).storage_path != original.storage_path
+        assert service.request_reading(user, request).job_id == job.job_id
