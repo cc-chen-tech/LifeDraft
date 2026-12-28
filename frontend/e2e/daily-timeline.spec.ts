@@ -287,7 +287,9 @@ async function installDailyChoiceFixture(page: Page) {
     get dayIndex() { return dayIndex; },
     get choiceCalls() { return choiceCalls; },
     get narrationCalls() { return narrationCalls; },
-    get musicCalls() { return musicCalls; },
+    expectNoMusic() {
+      expect(musicCalls).toBe(0);
+    },
     get polls() { return polls; },
   };
 }
@@ -295,7 +297,7 @@ async function installDailyChoiceFixture(page: Page) {
 for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
   test(`a choice starts the next day's audio without another tap (${scenario})`, async ({ page }) => {
     const listenFirst = scenario !== 'skipped';
-    const { gameId } = await installDailyChoiceFixture(page);
+    const { gameId, expectNoMusic } = await installDailyChoiceFixture(page);
     // Only simulate per-element permission. Decode, play, timeupdate and end
     // each WAV with the native player, through the real transition screen.
     await page.addInitScript((requiresSource: boolean) => {
@@ -335,6 +337,7 @@ for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
     const files = listenFirst ? ['0-0', '0-1', '1-0', '1-1'] : ['1-0', '1-1'];
     await expect(page.locator('html')).toHaveAttribute('data-played',
       files.map(id => `/api/voice-reading/audio/day-${id}.wav`).join(','));
+    expectNoMusic();
   });
 }
 
@@ -437,7 +440,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   await expect(summary).toBeHidden();
   expect(summaryRequests).toEqual([{ weeks: null }]);
   expect(fixture.polls).toBe(1);
-  expect(fixture.musicCalls).toBe(0);
+  fixture.expectNoMusic();
   expect(narratedTexts).not.toContain('信封尚未拆尽沉默，时间已携着余韵走向明日。');
 
   // Another session changes this save during the second explicit review.
@@ -451,6 +454,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
   expect(summaryRequests).toEqual([{ weeks: null }, { weeks: null }]);
   expect(fixture.polls).toBe(2);
   expect(fixture.choiceCalls).toBe(1);
+  fixture.expectNoMusic();
 });
 
 test('migrated save resumes on its mapped calendar date without legacy controls', async ({ page }) => {
