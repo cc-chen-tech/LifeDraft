@@ -510,6 +510,10 @@ class StoryVoiceReadingService:
                 render_key = _solo_audio_key(self.provider, assembly_hash, speed, plan)
                 if render_key != assembly_hash:
                     assembly_hash = text_hash = render_key
+                if len(paragraphs) > 1 and plan.get("source") == "deterministic-fallback":
+                    # Existing jobs keep their recorded cues. New assemblies must
+                    # not reuse a file with a different amount of baked-in silence.
+                    assembly_hash = story_cast.fingerprint(["solo-assembly-v1", assembly_hash, plan["segments"]])
             # JSON and heartbeat update share the exact lease comparison. Never
             # flush a job mutation that changes updated_at before this check.
             commit(context_json=chapter_context)
