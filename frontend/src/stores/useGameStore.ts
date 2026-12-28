@@ -270,6 +270,7 @@ export const useGameStore = create<GameState>()(
 
     loadGameState: async (gameId) => {
       const result = await useSessionStore.getState().loadGameState(gameId);
+      if (result.superseded) return;
 
       // Update event store
       if (result.event) {

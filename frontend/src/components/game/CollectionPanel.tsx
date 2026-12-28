@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { FeedbackNotice } from "@/components/story101";
 import { Package, Wand2, Loader2, Plus, Image as ImageIcon } from "lucide-react";
-import { useCollectionStore } from "@/stores/useCollectionStore";
+import { useSessionStore } from "@/stores/useSessionStore";
+import { collectionSource, useCollectionStore } from "@/stores/useCollectionStore";
 import type { CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem, RecognizedEntity } from "@/lib/types";
 
 // 导入子组件
@@ -34,8 +35,14 @@ interface CollectionPanelProps {
  * 这是一个容器组件，组织和协调各个子组件
  */
 export function CollectionPanel({ gameId }: CollectionPanelProps) {
+  const source = useSessionStore(collectionSource);
+  const rejected = useCollectionStore(state => state.rejectedAtLoad !== null);
+  const otherGame = useSessionStore(state => state.gameId !== null && state.gameId !== gameId);
+  if (rejected || otherGame) {
+    return <FeedbackNotice tone="danger">存档已更新，请重新载入游戏后查看收集。</FeedbackNotice>;
+  }
   // Close any confirmation, draft or selection owned by the previous save.
-  return <CollectionContent key={gameId} gameId={gameId} />;
+  return <CollectionContent key={`${gameId}:${source}`} gameId={gameId} />;
 }
 
 function CollectionContent({ gameId }: CollectionPanelProps) {

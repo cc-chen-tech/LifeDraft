@@ -179,7 +179,17 @@ function shallowChanged(
   );
 }
 
+// A response to an earlier load cannot acknowledge a later save conflict.
+let sessionLoadRequest = 0;
+let pendingLoad: { gameId: number; request: number } | null = null;
+
+export function rejectPendingLoad(gameId: number): number {
+  if (pendingLoad?.gameId === gameId) pendingLoad = null;
+  return sessionLoadRequest;
+}
+
 export interface SessionState {
+  completedLoad?: number;
   // Game session
   gameId: number | null;
   sessionId: string | null;
@@ -234,8 +244,13 @@ export const useSessionStore = create<SessionState>()(
 
     loadGameState: async (gameId, canCommit) => {
       console.log(`[loadGameState] Loading game ${gameId}...`);
+      const load = { gameId, request: ++sessionLoadRequest };
+      pendingLoad = load;
       const state: GameStateResponse = await api.games.load(gameId);
-      if (canCommit && !canCommit()) return { event: null, storyText: "", superseded: true };
+      if (pendingLoad !== load || (canCommit && !canCommit())) {
+        return { event: null, storyText: "", superseded: true };
+      }
+      pendingLoad = null;
       const { event, playerState, storyText } = prepareGameSnapshot(state);
 
       console.log(`[loadGameState] Backend event: hasEvent=${!!event}, storyLen=${event?.story.length || 0}`);
@@ -247,6 +262,7 @@ export const useSessionStore = create<SessionState>()(
 
       set({
         gameId: state.game_id,
+        completedLoad: load.request,
         playerState,
         progress: state.progress,
         roundInfo: state.round_info,

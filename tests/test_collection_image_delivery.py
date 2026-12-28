@@ -30,6 +30,20 @@ def wait_result(client, base, job_id):
     pytest.fail("collection image job did not finish")
 
 
+def wait_cancelled(job_id):
+    # An old receipt can no longer be read from the current branch.
+    # Check the worker's actual terminal state on a separate connection.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with SessionLocal() as db:
+            job = db.get(CollectionImageJob, job_id)
+            if job.status not in ("queued", "running"):
+                assert job.status == "cancelled" and job.image_id is None
+                return
+        time.sleep(0.025)
+    pytest.fail("superseded image was not cancelled")
+
+
 def test_portrait_does_not_block_delete_or_run_twice(panel, monkeypatch):
     client, base, _, game_id = panel
     started, release = threading.Event(), threading.Event()
@@ -397,8 +411,10 @@ def test_late_image_never_publishes_across_a_rewind(panel, monkeypatch):
             db.commit()
     finally:
         release.set()
-    result = wait_result(client, base, job.json()["data"]["job_id"])
-    assert result["status"] == "cancelled"
+    key = job.json()["data"]["job_id"]
+    assert client.get(f"{base}/image-jobs/{key}").status_code == 409
+    client.headers["X-Story-Source-Branch"] = state.save_branch
+    wait_cancelled(key)
     assert not client.get(f"{base}/details").json()["items"][0]["image_generated"]
 
 
@@ -741,6 +757,7 @@ def test_restored_branch_can_render_same_name_before_old_render_finishes(
                     )
                     db.commit()
             assert state.save_branch
+            client.headers["X-Story-Source-Branch"] = state.save_branch
             pending = client.get(f"{base}/details").json()["pending_images"]
             current = client.post(
                 path, headers={"Prefer": "respond-async", "X-Operation-ID": second}
@@ -749,7 +766,7 @@ def test_restored_branch_can_render_same_name_before_old_render_finishes(
             assert current.json()["data"]["job_id"] == second
             assert not pending
             if restore_snapshot:
-                assert wait_result(client, base, first)["status"] == "cancelled"
+                wait_cancelled(first)
             assert (
                 client.post(
                     path, headers={"Prefer": "respond-async", "X-Operation-ID": first}
