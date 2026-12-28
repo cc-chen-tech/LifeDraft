@@ -13,6 +13,7 @@ from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.api.deps import (
     get_current_user_optional,
     require_session as _require_session,
+    story_action_loop,
 )  # noqa: N813
 from src.api.routers.gameplay.sse_helpers import (
     get_or_start_regeneration,
@@ -31,6 +32,7 @@ from src.api.schemas import (
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import require_current_event
 from src.api.services.regeneration_receipts import regeneration_digest
+from src.api.services.session_service import story_delivery
 from src.api.session_store import GameLoopSession
 from src.game.assistant_grounding import AssistantGroundingService
 from src.observability.request_context import provided_operation_id
@@ -76,14 +78,17 @@ def _rewrite_fields(req: RewriteStoryRequest, session: GameLoopSession) -> dict[
 async def rewrite_story(
     game_id: int,
     req: RewriteStoryRequest,
+    request: Request,
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Rewrite only the requested part of the current story."""
-    session = _require_session(game_id, user_id)
+    session = _require_session(game_id, user_id, story_request=request)
+    game_loop, source_branch = story_action_loop(session, request)
     try:
-        return await asyncio.to_thread(
-            rewrite_current_story, session.game_loop, game_id, session=session, **_rewrite_fields(req, session)
-        )
+        async with story_delivery(session, game_loop, source_branch):
+            return await asyncio.to_thread(
+                rewrite_current_story, game_loop, game_id, session=session, **_rewrite_fields(req, session)
+            )
     except Exception as exc:
         status, message = rewrite_error(exc)
         raise HTTPException(status_code=status, detail=message) from exc
@@ -144,9 +149,12 @@ async def rewrite_story_stream(
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Send progress and one complete, durably saved edit over SSE."""
-    session = _require_session(game_id, user_id)
+    session = _require_session(game_id, user_id, story_request=request)
+    game_loop, source_branch = story_action_loop(session, request)
     return StreamingResponse(
-        stream_rewrite(session.game_loop, game_id, session=session, **_rewrite_fields(req, session)),
+        stream_rewrite(
+            game_loop, game_id, session=session, source_branch=source_branch, **_rewrite_fields(req, session)
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

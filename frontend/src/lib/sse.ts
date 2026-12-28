@@ -3,6 +3,7 @@
  */
 
 import { reportDiagnostic } from './remote-log';
+import { storyBranchHeaders } from './storySource';
 import type { components } from '@/types/api-generated';
 
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "error" | null;
@@ -339,15 +340,31 @@ async function fetchSSEWithRetry(
   throw lastError || new Error('SSE retry exhausted');
 }
 
+interface ChoiceStreamOptions {
+  signal?: AbortSignal;
+  eventId?: string;
+  revision?: number;
+  saveBranch?: string;
+  lastEventId?: number;
+}
+
+function choiceHeaders(options?: ChoiceStreamOptions) {
+  return {
+    'Content-Type': 'application/json',
+    ...storyBranchHeaders(options?.saveBranch),
+    ...(options?.lastEventId === undefined ? {} : { 'Last-Event-ID': String(options.lastEventId) }),
+  };
+}
+
 export async function streamChoice(
   gameId: number,
   choiceIndex: number,
   callbacks: StreamCallbacks,
-  options?: { signal?: AbortSignal; eventId?: string; revision?: number }
+  options?: ChoiceStreamOptions
 ): Promise<void> {
   const response = await fetchSSEWithRetry(`/api/games/${gameId}/choice`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: choiceHeaders(options),
     credentials: 'include',
     body: JSON.stringify({
       option_index: choiceIndex,
@@ -373,11 +390,11 @@ export async function streamCustomChoice(
   gameId: number,
   customChoice: string,
   callbacks: StreamCallbacks,
-  options?: { signal?: AbortSignal; eventId?: string; revision?: number }
+  options?: ChoiceStreamOptions
 ): Promise<void> {
   const response = await fetchSSEWithRetry(`/api/games/${gameId}/custom-choice`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: choiceHeaders(options),
     credentials: 'include',
     body: JSON.stringify({
       custom_text: customChoice,
@@ -470,7 +487,7 @@ export async function streamRewrite(
   segmentToReplace: string,
   language: "zh" | "en",
   callbacks: RewriteCallbacks,
-  options?: { signal?: AbortSignal; eventId?: string; revision?: number; requestId?: string }
+  options?: { signal?: AbortSignal; eventId?: string; revision?: number; requestId?: string; saveBranch?: string }
 ): Promise<{ completed: boolean; error?: Error }> {
   const request: components["schemas"]["RewriteStoryRequest"] = {
     full_story: storyContext,
@@ -483,7 +500,7 @@ export async function streamRewrite(
   };
   const response = await fetchSSEWithRetry(`/api/games/${gameId}/rewrite-stream`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...storyBranchHeaders(options?.saveBranch) },
     credentials: 'include',
     body: JSON.stringify(request),
     signal: options?.signal,
