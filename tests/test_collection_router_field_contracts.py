@@ -19,7 +19,6 @@ from src.game.state import PlayerState
 pytestmark = [pytest.mark.api]
 
 
-
 def _session_loop(player_state: PlayerState) -> GameLoop:
     game_loop = GameLoop(language="zh")
     game_loop.player_state = player_state
@@ -118,7 +117,7 @@ async def test_existing_description_commands_do_not_call_generation_providers() 
 
     try:
         character = await generate_character_description(game_id, "导师", user_id=user_id)
-        item = await generate_item_description(game_id, "旧%20书", user_id=user_id)
+        item = await generate_item_description(game_id, item_name, user_id=user_id)
 
         assert character.success is True
         assert character.message == "人物 导师 描述已存在"

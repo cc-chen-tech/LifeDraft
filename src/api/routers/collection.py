@@ -5,16 +5,16 @@ import logging
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from typing import Any, Dict, Iterator, List, Optional, Union
-from urllib.parse import unquote
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
-from src.api.deps import get_current_user_optional
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from src.api.deps import get_current_user_optional, require_session, story_action_loop
 from src.api.routers.image_failures import image_failure_http_exception
 from src.api.schemas import (AddEntitiesRequest, CollectionImageStatus, CollectionResponse,
                              CreateCollectionEntityRequest, CreateItemRequest,
                              MessageResponse,
                              RegenerateCharacterImageRequest,
                              RegenerateItemImageRequest)
+from src.api.services.collection_edits import collection_edit
 from src.api.services.session_service import session_service
 from src.database.models import SessionLocal
 from src.database.singletons import get_game_db
@@ -43,10 +43,15 @@ def _require_user(user_id: Optional[int]) -> int:
     return user_id
 
 
-def _get_player_state(game_id: int, user_id: int) -> tuple:  # type: ignore
+def _get_player_state(game_id: int, user_id: int, request: Optional[Request] = None) -> tuple:  # type: ignore
     """获取游戏会话和玩家状态。"""
-    session = session_service.get_or_restore(game_id, user_id)
-    player_state = session.game_loop.get_state()
+    if request is not None and "X-Story-Source-Branch" in request.headers:
+        session = require_session(game_id, user_id, story_request=request)
+        owner, _ = story_action_loop(session, request)
+        player_state = owner.get_state()
+    else:
+        session = session_service.get_or_restore(game_id, user_id)
+        player_state = session.game_loop.get_state()
     if not player_state:
         raise HTTPException(status_code=400, detail="游戏状态不存在")
     return session, player_state
@@ -352,6 +357,7 @@ async def _image_request(
             failure = await asyncio.shield(asyncio.wrap_future(submission.completion))
             if failure:
                 raise failure
+
         # A retry can join a job started by another request or process. It
         # has no local Future. Release the DB session between reads and let
         # image_status enforce the same interruption deadline as the new UI.
@@ -422,14 +428,12 @@ async def generate_item_description(  # type: ignore
     game_id: int,
     item_name: str,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ):
     """生成物品描述"""
     user_id = _require_user(user_id)
-    session, player_state = _get_player_state(game_id, user_id)
+    session, player_state = await asyncio.to_thread(_get_player_state, game_id, user_id, story_request)
 
-    # Preserve callers that pass an encoded name directly to this command.
-    if item_name not in player_state.items:
-        item_name = unquote(item_name)
     item_data = player_state.items.get(item_name)
     if not item_data:
         raise HTTPException(status_code=404, detail=f"物品 {item_name} 不存在")
@@ -439,32 +443,30 @@ async def generate_item_description(  # type: ignore
 
     try:
         item_service = ItemExtractionService(session.game_loop.ai_generator.ai_client)
-        old_description = item_data.get("description")
-        new_description = await asyncio.to_thread(
-            item_service.generate_item_description,
-            item_name=item_name,
-            item_category=item_data.get("category", "other"),
-            acquired_context=item_data.get("acquired_context", ""),
-            story_context=item_data.get("acquired_context", ""),
-            language=session.language,
-        )
 
-        if new_description:
-            with _locked_collection(game_id, user_id) as current:
-                if (current is not player_state or current.items.get(item_name) is not item_data
-                        or item_data.get("description") != old_description):
-                    raise HTTPException(status_code=409, detail="物品已变更，请刷新后重试")
-                snapshot = _collection_state_snapshot(player_state, "items")
-                player_state.update_item(
-                    item_name, description=new_description, description_generated=True
+        def generate() -> str:
+            with collection_edit(game_id, session, player_state, {("items", item_name)}) as draft:
+                if player_state.items.get(item_name) is not item_data:
+                    raise HTTPException(409, "条目已变化，请重新读取存档")
+                entry = draft.items[item_name]
+                description = item_service.generate_item_description(
+                    item_name=item_name,
+                    item_category=entry.get("category", "other"),
+                    acquired_context=entry.get("acquired_context", ""),
+                    story_context=entry.get("acquired_context", ""),
+                    language=session.language,
                 )
-                _persist_collection_mutation(game_id, player_state, snapshot)
-            return MessageResponse(
-                message=f"物品 {item_name} 描述生成成功",
-                success=True,
-                data={"description": new_description},
-            )
-        raise HTTPException(status_code=500, detail="描述生成失败")
+                if not description:
+                    raise HTTPException(status_code=500, detail="描述生成失败")
+                draft.update_item(item_name, description=description, description_generated=True)
+                return description
+
+        new_description = await asyncio.to_thread(generate)
+        return MessageResponse(
+            message=f"物品 {item_name} 描述生成成功",
+            success=True,
+            data={"description": new_description},
+        )
 
     except HTTPException:
         raise
@@ -499,14 +501,12 @@ async def generate_landmark_description(  # type: ignore
     game_id: int,
     landmark_name: str,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ):
     """生成标志物描述"""
     user_id = _require_user(user_id)
-    session, player_state = _get_player_state(game_id, user_id)
+    session, player_state = await asyncio.to_thread(_get_player_state, game_id, user_id, story_request)
 
-    # Preserve callers that pass an encoded name directly to this command.
-    if landmark_name not in player_state.landmarks:
-        landmark_name = unquote(landmark_name)
     landmark_data = player_state.landmarks.get(landmark_name)
     if not landmark_data:
         raise HTTPException(status_code=404, detail=f"标志物 {landmark_name} 不存在")
@@ -516,30 +516,30 @@ async def generate_landmark_description(  # type: ignore
 
     try:
         landmark_service = LandmarkExtractionService(session.game_loop.ai_generator.ai_client)
-        old_description = landmark_data.get("description")
-        new_description = await asyncio.to_thread(
-            landmark_service.generate_landmark_description,
-            landmark_name=landmark_name,
-            landmark_category=landmark_data.get("category", "other"),
-            context=landmark_data.get("context", ""),
-            story_context=landmark_data.get("context", ""),
-            language=session.language,
-        )
 
-        if new_description:
-            with _locked_collection(game_id, user_id) as current:
-                if (current is not player_state or current.landmarks.get(landmark_name) is not landmark_data
-                        or landmark_data.get("description") != old_description):
-                    raise HTTPException(status_code=409, detail="标志物已变更，请刷新后重试")
-                snapshot = _collection_state_snapshot(player_state, "landmarks")
-                player_state.update_landmark(landmark_name, description=new_description)
-                _persist_collection_mutation(game_id, player_state, snapshot)
-            return MessageResponse(
-                message=f"标志物 {landmark_name} 描述生成成功",
-                success=True,
-                data={"description": new_description},
-            )
-        raise HTTPException(status_code=500, detail="描述生成失败")
+        def generate() -> str:
+            with collection_edit(game_id, session, player_state, {("landmarks", landmark_name)}) as draft:
+                if player_state.landmarks.get(landmark_name) is not landmark_data:
+                    raise HTTPException(409, "条目已变化，请重新读取存档")
+                entry = draft.landmarks[landmark_name]
+                description = landmark_service.generate_landmark_description(
+                    landmark_name=landmark_name,
+                    landmark_category=entry.get("category", "other"),
+                    context=entry.get("context", ""),
+                    story_context=entry.get("context", ""),
+                    language=session.language,
+                )
+                if not description:
+                    raise HTTPException(status_code=500, detail="描述生成失败")
+                draft.update_landmark(landmark_name, description=description)
+                return description
+
+        new_description = await asyncio.to_thread(generate)
+        return MessageResponse(
+            message=f"标志物 {landmark_name} 描述生成成功",
+            success=True,
+            data={"description": new_description},
+        )
 
     except HTTPException:
         raise
@@ -738,30 +738,29 @@ async def create_item(  # type: ignore
     game_id: int,
     request: CreateItemRequest,
     user_id: Optional[int] = Depends(get_current_user_optional),
+    story_request: Request = None,  # type: ignore[assignment]
 ):
     """手动创建物品，可选从历史中提取描述"""
     user_id = _require_user(user_id)
-    session, player_state = _get_player_state(game_id, user_id)
+    session, player_state = await asyncio.to_thread(_get_player_state, game_id, user_id, story_request)
+
+    name = request.name.strip()
+
+    def generate() -> Dict[str, Any]:
+        with collection_edit(game_id, session, player_state, {("items", name)}, creating=True) as draft:
+            return CollectionService.create_item(
+                draft, name, ai_client=session.game_loop.ai_generator.ai_client,
+                language=session.language, generate_description=True,
+            )
 
     try:
-        # The optional history extraction can take a full model call. Only copy
-        # the inputs it reads and merge the new item after rechecking the save.
-        draft = PlayerState.model_construct(
-            week=player_state.week, items=player_state.items.copy(),
-            round_history=deepcopy(player_state.round_history) if request.generate_description else [],
-        )
-        item_info = await asyncio.to_thread(
-            CollectionService.create_item, draft, request.name,
-            ai_client=session.game_loop.ai_generator.ai_client,
-            language=session.language, generate_description=request.generate_description,
-        )
-        name = item_info["name"]
-        with _locked_collection(game_id, user_id) as current:
-            if current is not player_state or name in current.items:
-                raise HTTPException(status_code=409, detail="收集记录已变更，请刷新后重试")
-            snapshot = _collection_state_snapshot(current, "items")
-            current.items[name] = draft.items[name]
-            _persist_collection_mutation(game_id, current, snapshot)
+        if request.generate_description:
+            item_info = await asyncio.to_thread(generate)
+        else:
+            with _locked_collection(game_id, user_id) as current:
+                snapshot = _collection_state_snapshot(current, "items")
+                item_info = CollectionService.create_item(current, name)
+                _persist_collection_mutation(game_id, current, snapshot)
 
         return {
             "message": f"物品 '{item_info['name']}' 创建成功",

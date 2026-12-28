@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 
 from config.prompts import get_result_generation_prompt
 from src.ai.generator import EventGenerator
+from src.ai.narrative_body import require_narrative
 from src.ai.system_prompts import get_system_prompt
 from src.game.state import PlayerState
 from src.game.effects import normalize_gameplay_effects
@@ -237,6 +238,7 @@ def process_decision(
                     temperature=0.7,
                     max_tokens=4096,
                 )
+                result_text = require_narrative(result_text, "story_continuation")
             except Exception as e:
                 logger.warning(f"Failed to generate result text: {e}")
                 result_text = _generate_fallback_result(effects, language)

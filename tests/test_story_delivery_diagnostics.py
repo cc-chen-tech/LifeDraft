@@ -9,6 +9,10 @@ from src.ai.story_exceptions import StoryGenerationFailure
 from src.api.routers.gameplay import sse_helpers
 from src.api.services.event_generation_operation import EventGenerationKey, EventGenerationOperation
 from src.game.state import PlayerState
+from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+from tests import story_snapshot_fixture
+
+db_engine = story_snapshot_fixture.db_engine
 
 
 @pytest.mark.parametrize('priority', list(Priority))
@@ -402,22 +406,46 @@ def test_real_sqlite_save_failure_retains_original_and_safe_root_cause(file_stor
 
 
 @pytest.mark.asyncio
-async def test_legacy_regeneration_save_failure_never_emits_complete_and_restores_event(monkeypatch):
-    from src.ai.models import GameEvent, EventOption
-    old = GameEvent(event_description='old accepted story', options=[EventOption(text='go', effects={}), EventOption(text='stay', effects={})])
-    new = old.model_copy(update={'event_description': 'uncommitted candidate'})
-    state = PlayerState(player_name='林岚', current_event_data=old.model_dump())
-    loop = SimpleNamespace(player_state=state, current_event=old, get_state=lambda: state)
+@pytest.mark.usefixtures("isolated_story_settings")
+async def test_legacy_regeneration_save_failure_never_emits_complete_and_restores_event(
+    db_engine,
+):
+    from sqlalchemy import event
 
-    def generate(**kwargs):
-        kwargs['stream_callback'](new.event_description)
-        state.current_event_data = new.model_dump()
-        loop.current_event = new
-        return new
-    loop.generate_round_event = generate
-    monkeypatch.setattr(sse_helpers, 'get_db', lambda: SimpleNamespace(save_game_progress=lambda *args: False))
-    frames = [frame async for frame in sse_helpers.stream_regenerate(loop, 772)]
-    assert all('event: complete' not in frame and 'uncommitted candidate' not in frame for frame in frames)
-    assert any('PERSISTENCE_FAILED' in frame for frame in frames)
-    assert loop.current_event == old
-    assert state.current_event_data == old.model_dump()
+    from src.api.session_store import session_store
+    from tests.story_commit_fixture import GENERATION, PROSE, refuse_write, saved_story
+    from tests.story_snapshot_fixture import client, snapshots
+
+    with saved_story(*GENERATION, daily=False) as (game, user, loop, calls):
+        session = session_store.get(game, user)
+        assert session.game_loop is loop
+        original = loop.current_event.model_dump()
+        saved = snapshots(game)
+        refused_events = []
+
+        # A stale session can also leave the old chapter intact. Require
+        # that SQLite actually refused the generated replacement.
+        def record_failure(context):
+            if getattr(context.original_exception, "sqlite_errorname", None) == "SQLITE_CONSTRAINT_TRIGGER":
+                params = context.execution_context.compiled_parameters[0]
+                refused_events.append(params["state_json"]["current_event_data"])
+
+        event.listen(db_engine, "handle_error", record_failure)
+        try:
+            with refuse_write(game):
+                async with client(user) as api:
+                    response = await api.get(f"/api/games/{game}/regenerate-stream")
+        finally:
+            event.remove(db_engine, "handle_error", record_failure)
+
+        assert len(calls) == len(GENERATION)
+        assert len(refused_events) == 1
+        assert refused_events[0]["event_description"] == PROSE
+        assert refused_events[0]["revision"] == original["revision"] + 1
+        assert response.status_code == 200
+        assert response.text.count("event: error") == 1 and "PERSISTENCE_FAILED" in response.text
+        assert "event: story" not in response.text and "event: complete" not in response.text
+        assert not any(part in response.text for part in PROSE.splitlines() if part)
+        assert session_store.get(game, user) is session
+        assert loop.current_event.model_dump() == loop.player_state.current_event_data == original
+        assert snapshots(game) == saved

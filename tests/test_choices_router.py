@@ -101,34 +101,25 @@ class TestRestoreCurrentEventIfNeeded:
 class TestMakeChoiceEndpoint:
     """测试选择端点"""
 
-    @patch("src.api.routers.gameplay.choices._require_session")
-    def test_make_choice_game_over(self, mock_require, client):
-        """测试游戏已结束时做选择"""
-        mock_session = MagicMock()
-        mock_game_loop = MagicMock()
-        mock_game_loop.is_game_over.return_value = True
-        mock_session.game_loop = mock_game_loop
-        mock_require.return_value = mock_session
+    @pytest.mark.usefixtures("isolated_story_settings")
+    @pytest.mark.parametrize("finished", [True, False])
+    def test_choice_requires_an_open_event(self, client, finished):
+        from config.settings import settings
+        from src.api.deps import create_token
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import saved_story
 
-        response = client.post("/games/1/choice", json={"option_index": 0})
-
-        assert response.status_code == 400
-
-    @patch("src.api.routers.gameplay.choices._require_session")
-    @patch("src.api.routers.gameplay.choices._restore_current_event_if_needed")
-    def test_make_choice_no_current_event(self, mock_restore, mock_require, client):
-        """测试无当前事件时做选择"""
-        mock_session = MagicMock()
-        mock_game_loop = MagicMock()
-        mock_game_loop.is_game_over.return_value = False
-        mock_session.game_loop = mock_game_loop
-        mock_require.return_value = mock_session
-
-        mock_restore.side_effect = HTTPException(status_code=400, detail="No current event")
-
-        response = client.post("/games/1/choice", json={"option_index": 0})
-
-        assert response.status_code == 400
+        with saved_story(daily=False, current=False) as (game_id, user, loop, calls):
+            if finished:
+                loop.player_state.week = settings.TOTAL_WEEKS
+                assert get_game_db().save_game_progress(game_id, loop.player_state)
+            assert loop.is_game_over() is finished
+            response = client.post(
+                f"/games/{game_id}/choice", json={"option_index": 0},
+                headers={"Authorization": f"Bearer {create_token(user)}"},
+            )
+            assert response.status_code == 400
+            assert "No current event" in response.json()["detail"] and not calls
 
     @pytest.mark.usefixtures("isolated_story_settings")
     def test_choice_sync_cannot_assume_the_last_round_was_the_requested_choice(self, client):
@@ -148,28 +139,26 @@ class TestMakeChoiceEndpoint:
             assert response.status_code == 409
             assert "旧结果" not in response.text and not calls
 
-    @patch("src.api.routers.gameplay.choices.get_db")
-    @patch("src.api.routers.gameplay.choices._require_session")
-    def test_choice_sync_does_not_return_processed_history_to_anonymous_user(
-        self, mock_require, mock_get_db, client
-    ):
-        """匿名重复 choice-sync 不能返回已保存历史，避免跨用户数据泄漏。"""
-        mock_session = MagicMock()
-        mock_game_loop = MagicMock()
-        mock_game_loop.current_event = None
-        mock_session.game_loop = mock_game_loop
-        mock_require.return_value = mock_session
+    @pytest.mark.usefixtures("isolated_story_settings")
+    def test_choice_sync_does_not_return_processed_history_to_anonymous_user(self, client):
+        from src.api.session_store import session_store
+        from src.database.models import Game, SessionLocal
+        from src.database.singletons import get_game_db
+        from tests.story_commit_fixture import saved_story
 
-        mock_db = MagicMock()
-        mock_db.load_saved_game.return_value = {
-            "round_history": [{"story_continuation": "private saved result"}]
-        }
-        mock_get_db.return_value = mock_db
-
-        response = client.post("/games/1/choice-sync", json={"option_index": 0})
-
-        assert response.status_code == 422
-        assert "choice_already_processed" in str(response.json()["detail"])
+        with saved_story(daily=False, current=False) as (game_id, user, loop, calls):
+            loop.player_state.round_history = [{"story_continuation": "private saved result"}]
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+            with SessionLocal.begin() as db:
+                db.get(Game, game_id).user_id = None
+            session_store.put(game_id, loop, user_id=None, language="zh")
+            try:
+                response = client.post(f"/games/{game_id}/choice-sync", json={"option_index": 0})
+                assert response.status_code == 422
+                assert "choice_already_processed" in str(response.json()["detail"])
+                assert "private saved result" not in response.text and not calls
+            finally:
+                session_store.remove(game_id, None)
 
 
 class TestCustomChoiceEndpoint:

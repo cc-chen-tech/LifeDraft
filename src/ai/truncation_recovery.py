@@ -19,6 +19,7 @@ from src.ai.budgets import (
     NarrativeKind,
     measure_narrative_length,
 )
+from src.ai.narrative_body import narrative_body
 
 logger = logging.getLogger(__name__)
 
@@ -523,7 +524,12 @@ class TruncationRecovery:
                 )
                 if not part.text.strip() or part.finish_reason not in {"length", "stop"}:
                     raise AIResponseTruncatedError(part.max_tokens)
-                suffix = _recovery_suffix(full_text, part.text, language, budget)
+                fragment = part.text
+                if budget and _tracks_story_length(budget):
+                    fragment = narrative_body(fragment, "story_continuation", fragment=True)
+                    if not fragment:
+                        raise AIResponseTruncatedError(part.max_tokens)
+                suffix = _recovery_suffix(full_text, fragment, language, budget)
                 if suffix is None:
                     logger.warning("Ambiguous continuation without requested overlap")
                     # After a sentence boundary the model may keep skipping

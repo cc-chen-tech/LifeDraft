@@ -13,6 +13,7 @@ import openai
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
+from src.ai.narrative_body import is_plain_narrative
 from src.ai.story_cache import contains_interface_instruction
 from src.ai.budgets import NarrativeBudget, NarrativeKind, length_correction, resolve_scene_budget
 from src.ai.truncation_recovery import AIResponseTruncatedError, TruncationRecovery
@@ -195,7 +196,7 @@ def _opening_frame(event: str, data: Any) -> str:
 def _opening_error(
     story: str, budget: NarrativeBudget, finish_reason: Optional[str] = None
 ) -> Optional[str]:
-    if not story.strip():
+    if not is_plain_narrative(story, "opening_story"):
         return "Opening story stream completed without story text"
     if length_correction(story, budget):
         return "Opening story exceeds length limit"

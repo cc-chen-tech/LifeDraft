@@ -43,6 +43,17 @@ class StaleGameState(ValueError):
     """Another transaction replaced the source or fenced the candidate."""
 
 
+def latest_snapshot_branch(db: Session, game_id: int) -> Optional[str]:
+    """Distinguish a legacy snapshot from a save with no snapshots yet."""
+    row = (
+        db.query(GameState.state_json["save_branch"].as_string())
+        .filter(GameState.game_id == game_id)
+        .order_by(GameState.state_id.desc())
+        .first()
+    )
+    return (row[0] or "original") if row is not None else None
+
+
 class StateRepository:
     """Repository for game state read/write operations."""
 
