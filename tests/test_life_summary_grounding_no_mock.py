@@ -457,3 +457,66 @@ def test_short_daily_window_cannot_be_extended_to_a_full_week_even_after_reducti
         for claim in ("她整整等了七天。", "她等了一周。", "2027年十二月三十一日，她离开车站。"):
             assert validated_summary(claim, item) is None
         assert validated_summary("2027年一月一日，她离开车站。", item)
+
+
+@pytest.mark.parametrize("month", ("九月", "9月", "2026年九月", "2026年9月"))
+def test_a_supported_calendar_month_can_survive_reduction_without_becoming_a_quantity(month):
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    (window,) = split_history([
+        {"week": 0, "day_index": 0, "story_date": "2026-09-15", "story_text": "小云修好水泵。"}
+    ])
+    text = f"{month}，小云修好水泵。"
+    assert validated_summary(text, window) == text
+    parent = Evidence(1, 1, f"第1周：{text}", sources=("child",))
+    assert validated_summary(text, parent) == text
+    for claim in ("她修了9台水泵。", "修了9个月。", "历时九月。", "她在十月修好了水泵。"):
+        assert validated_summary(claim, parent) is None
+        assert validated_summary(claim, window) is None
+
+
+def test_calendar_month_cannot_be_moved_to_another_source_year():
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    parent = Evidence(1, 1, "2026年12月抵达，2027年1月离开。", sources=("child",))
+    assert validated_summary("2027年一月，她离开车站。", parent)
+    assert validated_summary("2027年12月，她离开车站。", parent) is None
+    assert validated_summary("2026年1月，她抵达车站。", parent) is None
+
+
+def test_partial_dates_use_calendar_pairs_instead_of_substrings():
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    parent = Evidence(1, 1, "11月2日她离开车站。", sources=("child",))
+    assert validated_summary("十一月二日，她离开车站。", parent)
+    assert validated_summary("1月2日，她离开车站。", parent) is None
+
+
+def test_narrative_energy_and_knowledge_are_not_scores_in_either_language():
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    for language, text in (
+        ("zh", "她把精力放在修理水泵上，学识日渐丰富。"),
+        ("zh", "她把精力放在修好80号水泵上。"),
+        ("zh", "她把精力都投入到一个项目中。"),
+        ("en", "She put her energy into repairing pumps and shared her knowledge."),
+        ("en", "She used her energy to repair 80 pumps."),
+    ):
+        assert validated_summary(text, Evidence(1, 1, text), language=language) == text
+
+
+@pytest.mark.parametrize("metric", (
+    "她的精力恢复到了80。", "他的学识为80分。", "情绪+80。", "当前精力很低。",
+    "精力下降至80。", "精力只剩下80点。", "精力达80。", "学识从80降到了零。",
+    "学识增加了五点。", "精力值较低。", "Energy +80.", "Her knowledge rose to 80.",
+    "Mood: 80.", "She has 80 energy points.",
+))
+def test_metric_values_remain_forbidden_even_when_the_number_is_in_the_story(metric):
+    from src.services.life_summary_grounding import validated_summary
+    from src.services.life_summary_parts import Evidence
+
+    assert validated_summary(metric, Evidence(1, 1, "他在80号门牌前停下。")) is None

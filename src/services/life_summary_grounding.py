@@ -18,9 +18,18 @@ from src.utils.financial_narrative import (
 
 StoryItem = Mapping[str, object]
 _NUMBER_PATTERN = re.compile(r"\d+(?:\.\d+)?")
+# Ordinary prose can mention energy or knowledge. Reject score labels, deltas
+# and values even when the underlying numeral appears elsewhere in the story.
 _METRICS = re.compile(
-    r"(?:当前|剩余)?(?:精力|学识|energy|knowledge)|(?:当前|剩余)情绪|"
-    r"(?:情绪|mood)\s*(?:值|指数|点数|[+＋\-−:=：\d]|(?:升至|降至|达到|增加|减少)\s*\d)",
+    r"(?:当前|剩余)(?:精力|学识|情绪)|"
+    r"(?:精力|学识|情绪)\s*(?:值|指数|点数|分数|[+＋\-−:=：\d]|"
+    r"[\u4e00-\u9fff]{0,4}(?:恢复|提高|升|降|增加?|减少?|达|变成|剩下?|为|是|从|至|到|消耗|扣)"
+    r"[至到]?了?\s*(?:\d|[零一二两三四五六七八九十百]+(?=[点分，。；\s]|$)))|"
+    r"(?:\d+|[零一二两三四五六七八九十百]+)点(?:精力|学识|情绪)|"
+    r"\b(?:current|remaining|\d+)\s+(?:energy|knowledge|mood)\b|"
+    r"\b(?:energy|knowledge|mood)\b\s*(?:points?\b|level\b|score\b|value\b|"
+    r"(?:(?:is|was|at|of|rose|fell|dropped|increased|decreased|reached|to|by)\s+){0,3}"
+    r"(?:[+−:=\d]|-\d))",
     re.I,
 )
 _LEGAL_ENDORSEMENTS = ("合规路径", "合法合规", "完全合法", "符合法律规定", "compliant path")
@@ -32,7 +41,11 @@ _EN_POSITION = re.compile(
     r"\b(\d+)(?:st|nd|rd|th)\s+(week|day)\b", re.I,
 )
 _EN_DURATION = re.compile(r"\b(\d+)[ -](week|day)s?\b", re.I)
-_DATE = re.compile(rf"(\d{{1,4}})[年-]({_WEEK_NUMBER})[月-]({_WEEK_NUMBER})日?")
+_DATE_NUMBER = r"[一二两三四五六七八九十\d]{1,3}"
+_DATE = re.compile(rf"(\d{{1,4}})[年-]({_DATE_NUMBER})[月-]({_DATE_NUMBER})日?")
+_MONTH_DAY = re.compile(rf"({_DATE_NUMBER})月({_DATE_NUMBER})日")
+_MONTH = re.compile(rf"(?:(\d{{4}})年)?({_DATE_NUMBER})月")
+_DURATION_PREFIX = re.compile(r"(?:历时|耗时|持续|经过|长达|整整|花了|用了|等了)$")
 _DURATION = re.compile(
     r"(?:半|数|几|[零〇一二两三四五六七八九十百\d]+)个?(?:星期|周|月|年|天)|"
     r"half a year|one year|several years",
@@ -195,6 +208,45 @@ def _ordinal_number(label: str) -> int:
     return digits.get(label, -1)
 
 
+def _without_dates(body: str, evidence: str) -> Optional[str]:
+    """Validate the most precise calendar expression first, then remove its numbers."""
+    dates = {tuple(map(_ordinal_number, date.groups())) for date in _DATE.finditer(evidence)}
+    for complete in _DATE.finditer(body):
+        if tuple(map(_ordinal_number, complete.groups())) not in dates:
+            return None
+    body = _DATE.sub("", body)
+    month_days = {(month, day) for _, month, day in dates}
+    month_days.update(
+        (_ordinal_number(month), _ordinal_number(day))
+        for month, day in _MONTH_DAY.findall(evidence)
+    )
+    for written in _MONTH_DAY.finditer(body):
+        if (_ordinal_number(written[1]), _ordinal_number(written[2])) not in month_days:
+            return None
+    body = _MONTH_DAY.sub("", body)
+    # A child can legitimately shorten an ISO date to a month. Keep the
+    # source year paired with that month so different years cannot be spliced.
+    months = {(year, month) for year, month, _ in dates}
+    months.update(
+        (int(year or 0), _ordinal_number(month))
+        for year, month in _MONTH.findall(evidence)
+    )
+    for match in _MONTH.finditer(body):
+        year, month = int(match[1] or 0), _ordinal_number(match[2])
+        if not 1 <= month <= 12 or _DURATION_PREFIX.search(body[:match.start()]):
+            return None
+        if not any(m == month and (not year or y == year) for y, m in months):
+            return None
+    body = _MONTH.sub("", body)
+    for year, _ in months:
+        if year:
+            body = re.sub(rf"(?<!\d){year}年", "", body)
+    for label in re.findall(r"\d{4}年", body):
+        if label in evidence:
+            body = body.replace(label, "")
+    return body
+
+
 def _unsupported_fact(summary: str, part: Evidence) -> bool:
     for week in _WEEKS.finditer(summary):
         first, last = week.groups()
@@ -210,7 +262,8 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     # those ordinals nor generated transition copy is evidence of a quantity.
     evidence = re.sub(r"；转场：[^\n]*", "", part.text)
     facts = _WEEKS.sub("", _LABEL.sub("", evidence))
-    facts = re.sub(r"第\d+(?:天|回合)|\d{4}年|\d{1,2}月\d{1,2}日", "", _DATE.sub("", facts))
+    facts = _MONTH.sub("", _MONTH_DAY.sub("", _DATE.sub("", facts)))
+    facts = re.sub(r"第\d+(?:天|回合)|\d{4}年", "", facts)
     facts = _EN_DURATION.sub("", _EN_POSITION.sub("", facts))
     body = _WEEKS.sub("", summary)
     for position in _EN_POSITION.finditer(body):
@@ -232,22 +285,10 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
         if ordinal[0] not in evidence and f"第{number}{ordinal[2]}" not in evidence:
             return True
         body = body.replace(ordinal[0], "")
-    # Validate entire dates first. Independent year and month/day matches
-    # must not authorize moving an event to a different year.
-    dates = {tuple(map(_ordinal_number, date.groups())) for date in _DATE.finditer(evidence)}
-    for complete in _DATE.finditer(body):
-        if tuple(map(_ordinal_number, complete.groups())) not in dates:
-            return True
-    body = _DATE.sub("", body)
-    for written in re.finditer(rf"({_WEEK_NUMBER})月({_WEEK_NUMBER})日", body):
-        month, day = (_ordinal_number(label) for label in written.groups())
-        if any(date[1:] == (month, day) for date in dates) or written[0] in evidence:
-            body = body.replace(written[0], "")
-    for year, _, _ in dates:
-        body = re.sub(rf"(?<!\d){year}年", "", body)
-    for date in re.findall(r"\d{4}年|\d{1,2}月\d{1,2}日", body):
-        if date in evidence:
-            body = body.replace(date, "")
+    without_dates = _without_dates(body, evidence)
+    if without_dates is None:
+        return True
+    body = without_dates
     for duration in _DURATION.findall(body):
         if duration in facts:
             continue
