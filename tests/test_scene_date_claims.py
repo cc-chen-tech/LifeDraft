@@ -223,6 +223,10 @@ def test_unrelated_question_does_not_cancel_a_conflicting_date(text):
 @pytest.mark.parametrize(
     ("lead", "current"),
     [
+        ("他看完旧信上写着的那句话便说", True),
+        ("他看完旧信上的字后回答", True),
+        ("他看完日记里写着的字低声回答", True),
+        ("他看完旧信上写着的那句话后开口说", True),
         ("他看完旧信上的字后说了一句", True),
         ("他看完旧信上的字后低声补充", True),
         ("我看清纸上的字便答了一声", True),
@@ -234,6 +238,10 @@ def test_unrelated_question_does_not_cancel_a_conflicting_date(text):
         ("我看清纸上写着的字便答了一声", True),
         ("他看清信上的字轻声说道", True),
         ("他看完信上的字问了一句", True),
+        ("旧信上写着战后近况", False),
+        ("日记里记着午后见闻", False),
+        ("卷宗记着战后问答", False),
+        ("日记上写着午后的回答", False),
         ("旧信上写着父亲当年的回答", False),
         ("日记上记着他当时的回答", False),
         ("卷宗记下了当日的问答", False),
@@ -260,3 +268,7 @@ def test_written_content_and_later_speech_use_distinct_clocks(lead, current, cla
         date_info={"year": 1421, "month": 4, "age": 23}, week=0, round_number=0,
     )
     assert [issue.code for issue in result.issues] == ([code] if current else [])
+
+
+def test_written_modifiers_do_not_override_the_final_speaker_of_a_year():
+    assert observed("他看完旧信上写着的那句话便说：“今天是1420年4月。”") == ["1420年4月"]

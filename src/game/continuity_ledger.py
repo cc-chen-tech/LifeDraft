@@ -55,7 +55,13 @@ _AGE_TIME_MARKERS = re.compile("|".join(re.escape(marker) for marker in (
 _QUOTED_TEXT = re.compile(r'“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"')
 _DOCUMENT_SOURCE = re.compile(r"卷宗|封皮|纸上|页上|日记|旧信|书信|信上|档案|碑文|账册|笔记")
 _WRITTEN_QUOTE = re.compile(r"写|记|字|笔迹|落款|标|刻")
-_NEXT_ACTION = re.compile(r"(?<!最)后[^的]+$|[说问答喊](?:道|着|了)")
+# A writing attribution holds until there is positive evidence of speech
+# at the quote boundary. Neither a temporal noun nor a possessive anywhere
+# in the written content decides who is speaking.
+_SPOKEN_QUOTE = re.compile(
+    r"(?:[说问答喊](?:道|着|了(?:[^说问答喊]*[句声话])?)"
+    r"|(?:^|[便后地声]|开口|抬头|转身)(?:[说问答喊]|回答|补充))$"
+)
 
 
 def _inside_document_quote(text: str, position: int) -> bool:
@@ -73,13 +79,8 @@ def _inside_document_quote(text: str, position: int) -> bool:
                 lead == clause and re.search(r"[写记标刻]在$", introduction[:source.start()])
             ):
                 return False
-            # Scope the attribution to the writing predicate and its object.
-            # A possessive can introduce a noun such as 当年的回答. A new
-            # action after a completed one does not require a comma.
             content = clause[writing.end():] if writing else clause
-            if _NEXT_ACTION.search(content):
-                return False
-            return "的" in content or not re.search(r"[说问答喊]$", content)
+            return _SPOKEN_QUOTE.search(content) is None
     return False
 
 
