@@ -65,7 +65,7 @@ class DeepSeekTokenCounter:
             logger.info("Loaded configured official DeepSeek tokenizer")
         except Exception as exc:  # pragma: no cover - depends on deployment artifact
             logger.warning(
-                "Could not load DeepSeek tokenizer; using conservative counter: %s", exc
+                "Tokenizer fallback error_type=%s", type(exc).__name__
             )
 
     def count(self, text: str) -> int:

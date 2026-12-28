@@ -18,6 +18,8 @@ from src.utils.image_compressor import compress_image
 from src.observability.diagnostics import emit_diagnostic
 
 logger = logging.getLogger(__name__)
+# Keep cleanup outcomes observable without including user-controlled file names.
+_cleanup_logger = logging.getLogger(f"{__name__}.cleanup")
 
 
 class ImageStorageError(Exception):
@@ -516,7 +518,7 @@ class ImageStorageService:
                 raise ImageStorageError(f"不支持的存储类型: {storage_type}")
 
         except FileNotFoundError:
-            logger.warning(f"Image not found for deletion: {storage_path}")
+            _cleanup_logger.warning("Image not found for deletion")
             return False  # 文件不存在，返回删除失败
         except PermissionError as e:
             logger.error(f"Permission denied deleting image: {e}")

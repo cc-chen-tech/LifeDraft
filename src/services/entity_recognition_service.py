@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from src.observability.diagnostics import emit_diagnostic
 from src.services.base_extraction import BaseExtractionService
 from src.services.collection_entity_types import (
     KNOWN_ITEM_NAMES,
@@ -237,7 +238,15 @@ class EntityRecognitionService(BaseExtractionService):
             return result
 
         except Exception as e:
-            logger.error(f"Entity recognition failed: {e}", exc_info=True)
+            # This local configuration failure has no provider response.
+            # Keep the failed attempt and the deterministic fallback distinct.
+            if isinstance(e, ValueError) and e.args == ("OpenAI API key is required",):
+                emit_diagnostic(
+                    "entity_recognition_key_missing", phase="configuration", outcome="failed",
+                    error_code="missing_api_key",
+                )
+            else:
+                logger.exception("Entity recognition failed")
             try:
                 fallback_story = self._truncate_recognition_story(
                     self._build_story_text(round_history)
@@ -250,11 +259,8 @@ class EntityRecognitionService(BaseExtractionService):
                     min_appearances=min_appearances,
                     eligible_character_names=eligible_character_names,
                 )
-            except Exception as fallback_error:
-                logger.error(
-                    f"Deterministic entity recognition fallback failed: {fallback_error}",
-                    exc_info=True,
-                )
+            except Exception:
+                logger.exception("Deterministic entity recognition fallback failed")
                 return {"items": [], "characters": [], "landmarks": []}
 
     def extract_item_description(
@@ -326,8 +332,8 @@ class EntityRecognitionService(BaseExtractionService):
 
             return None
 
-        except Exception as e:
-            logger.error(f"Failed to extract item description: {e}")
+        except Exception:
+            logger.exception("Failed to extract item description")
             return None
 
     def _build_story_text(self, round_history: List[Dict[str, Any]]) -> str:
@@ -414,8 +420,8 @@ class EntityRecognitionService(BaseExtractionService):
 
             return result
 
-        except Exception as e:
-            logger.error(f"Failed to parse recognition response: {e}")
+        except Exception:
+            logger.exception("Failed to parse recognition response")
             return {"items": [], "characters": [], "landmarks": []}
 
     def _supplement_with_story_entities(

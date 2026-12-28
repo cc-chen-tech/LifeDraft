@@ -9,6 +9,7 @@ import binascii
 import hashlib
 import logging
 import os
+import re
 import time
 from math import gcd
 from typing import Any, Dict, List, Optional, Tuple
@@ -312,13 +313,21 @@ class ImageGenerator:
             status_code,
             ("upstream", True, "图片生成服务暂时不可用，请稍后再试"),
         )
-        trace_id = result.get("trace_id") or result.get("id")
+        # A generic response id can echo the request. Use only the provider's
+        # explicit, bounded trace field for support diagnostics.
+        trace_id = result.get("trace_id")
+        if (
+            not isinstance(trace_id, str)
+            or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", trace_id)
+            or trace_id in prompt
+        ):
+            trace_id = None
         raise ImageProviderError(
             code=f"minimax_{status_code}",
             category=category,
             retryable=retryable,
             public_message=public_message,
-            provider_trace_id=str(trace_id) if trace_id else None,
+            provider_trace_id=trace_id,
         )
 
     def _provider_error_for_http(

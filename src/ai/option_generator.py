@@ -676,9 +676,7 @@ class OptionGenerator:
                                 if name.lower() == valid_name.lower():
                                     fixed_relationships[valid_name] = value
                                     found_match = True
-                                    logger.warning(
-                                        f"Fixed relationship name: '{name}' -> '{valid_name}'"
-                                    )
+                                    logger.warning("Matched option relationship by normalized name")
                                     break
 
                             # If not found, try to match by role
@@ -692,19 +690,14 @@ class OptionGenerator:
                                         if person_name in valid_names:
                                             fixed_relationships[person_name] = value
                                             found_match = True
-                                            logger.warning(
-                                                f"Fixed relationship name by role: "
-                                                f"'{name}' -> '{person_name}'"
-                                            )
+                                            logger.warning("Matched option relationship by role")
                                             break
 
                             # If no match in key_people/family, keep as-is
                             # Non-key_people characters can still have relationship changes
                             if not found_match:
                                 fixed_relationships[name] = value
-                                logger.info(
-                                    f"Keeping non-key_people relationship: '{name}'"
-                                )
+                                logger.info("Keeping additional relationship from option")
 
                     # Update relationships in effects
                     option.effects["relationships"] = fixed_relationships
@@ -815,7 +808,7 @@ class OptionGenerator:
                             name.lower() in story_text_lower
                             or name in story_description
                         ):
-                            logger.info(f"允许非列表人物「{name}」：已在故事文本中出现")
+                            logger.info("Option relationship already appears in story")
                             continue
                         # 其他情况记录警告，但不阻止生成
                         if language == "zh":
@@ -845,7 +838,7 @@ class OptionGenerator:
                         )
 
         if issues:
-            logger.warning(f"Options consistency issues: {issues}")
+            logger.warning("Options consistency issues count=%d", len(issues))
 
         return issues
 

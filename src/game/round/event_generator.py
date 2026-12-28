@@ -271,7 +271,7 @@ class RoundEventGenerator:
                 getattr(live_state, "game_id", None),
                 getattr(self._current_event, "event_id", None),
                 getattr(self._current_event, "revision", None),
-                sorted(introduced_people),
+                len(introduced_people),
             )
             if stream_callback is not None:
                 stream_callback(self._current_event.event_description)
@@ -532,10 +532,7 @@ class RoundEventGenerator:
                     return generated_event
 
                 except Exception as e:
-                    logger.error(
-                        f"Failed to generate options for existing story: {e}",
-                        exc_info=True,
-                    )
+                    logger.error("Options for existing story failed error_type=%s", type(e).__name__, exc_info=True)
                     # Fall through to normal generation
                     self._clear_generating_flag()
 
@@ -632,10 +629,7 @@ class RoundEventGenerator:
                     )
                 )
                 if new_character:
-                    intro_ctx = pending_entry.get("introduction_context", "random")
-                    logger.info(
-                        f"本轮引入待引入人物: {new_character.get('name')} - {new_character.get('role')} (场景: {intro_ctx})"
-                    )
+                    logger.info("Introduced pending character")
 
             # 获取最新的状态（可能已包含新引入的人物）
             # P2-性能优化：生成 prompt 只需近期上下文，使用字段投影避免全量序列化。
@@ -657,11 +651,9 @@ class RoundEventGenerator:
                     player_state, era=era, max_events=2
                 )
                 if relationship_events:
-                    logger.info(
-                        f"检测到{len(relationship_events)}个关系事件: {[e['event_type'] for e in relationship_events]}"
-                    )
+                    logger.info("Relationship events count=%d", len(relationship_events))
             except Exception as e:
-                logger.warning(f"关系事件检测失败: {e}")
+                logger.warning("Relationship event detection failed error_type=%s", type(e).__name__)
 
             # 构建世界模型用于约束和校验
             if status_callback:
@@ -713,7 +705,7 @@ class RoundEventGenerator:
                     f"{len(world_model.causal_chains)} causal chains"
                 )
             except Exception as e:
-                logger.warning(f"WorldModel 构建失败，将跳过一致性校验: {e}")
+                logger.warning("World model unavailable error_type=%s", type(e).__name__)
 
             # 发送开始生成故事的状态
             if status_callback:
@@ -780,11 +772,9 @@ class RoundEventGenerator:
                             rel_event["character_name"],
                             rel_event["event_type"],
                         )
-                        logger.info(
-                            f"标记事件已触发: {rel_event['event_type']} for {rel_event['character_name']}"
-                        )
+                        logger.info("Relationship event marked as triggered")
                     except Exception as e:
-                        logger.warning(f"标记事件触发失败: {e}")
+                        logger.warning("Relationship update failed error_type=%s", type(e).__name__)
 
             if not ai_event:
                 raise StoryGenerationFailure("AI generator returned no round event")
@@ -809,7 +799,7 @@ class RoundEventGenerator:
             self._clear_generating_flag()
             raise
         except Exception as e:
-            logger.error(f"Failed to generate round event: {str(e)}", exc_info=True)
+            logger.error("Round generation failed error_type=%s", type(e).__name__, exc_info=True)
             self._clear_generating_flag()
             raise StoryGenerationFailure(f"Round event generation failed: {e}") from e
 
@@ -896,18 +886,10 @@ class RoundEventGenerator:
             quick_result.passed = False
         if quick_result.passed:
             if quick_result.warnings:
-                logger.info(
-                    "[Resume Check] Existing story warnings from %s: %s",
-                    resume_source,
-                    quick_result.warnings,
-                )
+                logger.info("Resume warnings count=%d", len(quick_result.warnings))
             return True
 
-        logger.warning(
-            "[Resume Check] Rejecting existing story from %s because it violates quick constraints: %s",
-            resume_source,
-            quick_result.issues,
-        )
+        logger.warning("Resume rejected count=%d", len(quick_result.issues))
         return False
 
     def _generate_fallback_event(self, is_round: bool = True) -> GameEvent:
@@ -1085,14 +1067,12 @@ class RoundEventGenerator:
         attempts_used = 0
 
         # 合并多个预定事件的信息（如果有多个）
-        descriptions = []
         all_parties = set()
         event_hints = []
         max_importance = "normal"
         from src.game.constants import IMPORTANCE_ORDER
 
         for se in scheduled_events:
-            descriptions.append(se.get("description", ""))
             parties = se.get("parties")
             if isinstance(parties, list):
                 all_parties.update(item for item in parties if isinstance(item, str))
@@ -1105,13 +1085,7 @@ class RoundEventGenerator:
             ):
                 max_importance = se_importance
 
-        # 构建强制事件的提示
-        combined_description = "；".join(descriptions)
-        parties_str = "、".join(all_parties) if all_parties else ""
-
-        logger.info(
-            f"生成预定事件: {combined_description[:60]}... (涉及: {parties_str})"
-        )
+        logger.info("Generating scheduled event commitments=%d", len(scheduled_events))
 
         try:
             # 使用AI生成事件内容，但必须包含承诺的核心元素
@@ -1284,8 +1258,7 @@ class RoundEventGenerator:
                             last_rejected_story = event_desc
                             last_validation_findings = list(quick_result.hard_findings)
                             logger.warning(
-                                "Scheduled event quick validation failed: %s",
-                                quick_result.issues,
+                                "Scheduled event quick validation failed count=%d", len(quick_result.issues)
                             )
                             continue
 
@@ -1295,7 +1268,7 @@ class RoundEventGenerator:
                         )
                         if narrative_budget is not None and stream_callback:
                             stream_callback(event_desc)
-                        logger.info(f"成功生成预定事件: {event_desc[:60]}...")
+                        logger.info("Scheduled event generated length=%d", len(event_desc))
                         return event
 
             if daily_mode:
@@ -1312,7 +1285,7 @@ class RoundEventGenerator:
         except StoryGenerationFailure:
             raise
         except Exception as e:
-            logger.error(f"生成预定事件失败: {e}")
+            logger.error("Scheduled event failed error_type=%s", type(e).__name__)
             if daily_mode:
                 raise StoryGenerationFailure(
                     f"scheduled event generation failed: {type(e).__name__}",

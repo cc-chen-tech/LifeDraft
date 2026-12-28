@@ -662,8 +662,6 @@ class StoryGenerator:
                     if correction:
                         raise ValueError(f"story_too_long. {correction}")
                 logger.info(f"Generated story with {len(story_text)} characters")
-                logger.debug(f"Story preview (first 200 chars): {story_text[:200]}...")
-                logger.debug(f"Story preview (last 200 chars): ...{story_text[-200:]}")
 
                 from src.ai.quick_validator import quick_validate_story
 
@@ -696,9 +694,7 @@ class StoryGenerator:
                     history_prefix=history_prefix,
                     generation_tracker=generation_tracker,
                 )
-                logger.info(f"Generated {len(event.options)} options")
-                for i, opt in enumerate(event.options):
-                    logger.info(f"Option {i+1}: {opt.text}")
+                logger.info("Generated %d options", len(event.options))
 
                 # Validate and fix relationship names
                 option_generator.validate_and_fix_relationships(
@@ -727,7 +723,7 @@ class StoryGenerator:
 
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
                 last_error = str(e)
-                logger.warning(f"Attempt {attempt + 1} failed: {e}")
+                logger.warning("Event attempt %d failed error_type=%s", attempt + 1, type(e).__name__)
                 if attempt == retry_count - 1:
                     raise ValueError(
                         f"Failed to generate valid event after {retry_count} attempts: {e}"
@@ -736,7 +732,7 @@ class StoryGenerator:
 
             except Exception as e:
                 last_error = str(e)
-                logger.error(f"Unexpected error during event generation: {e}")
+                logger.error("Unexpected event generation failure error_type=%s", type(e).__name__, exc_info=True)
                 if attempt == retry_count - 1:
                     raise ValueError(f"Event generation failed: {e}")
                 continue
@@ -1140,17 +1136,6 @@ class StoryGenerator:
                     raise
                 emit_diagnostic("story_candidate", phase="provider", outcome="passed",
                                 attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
-            candidate_hash = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:12]
-            logger.info(
-                "story_candidate operation_id=%s game_id=%s quality=%s request=%d "
-                "length=%d hash=%s",
-                generation_operation_id,
-                player_state.get("game_id"),
-                self.quality_level.value,
-                provider_requests_used,
-                len(candidate),
-                candidate_hash,
-            )
             return candidate
 
         def _emit_selected_story(candidate: str) -> None:
@@ -1179,18 +1164,6 @@ class StoryGenerator:
                                 game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                 attempt=provider_requests_used, finding_codes=[finding.code],
                                 severity=finding.severity.value, disposition=disposition)
-                logger.info(
-                    "story_finding operation_id=%s game_id=%s request=%d code=%s "
-                    "severity=%s confidence=%.2f disposition=%s fingerprint=%s",
-                    generation_operation_id,
-                    player_state.get("game_id"),
-                    provider_requests_used,
-                    finding.code,
-                    finding.severity.value,
-                    finding.confidence,
-                    disposition,
-                    finding.fingerprint,
-                )
 
         def _hard_findings(
             findings: list[ValidationFinding],
@@ -1595,10 +1568,7 @@ class StoryGenerator:
                     emit_diagnostic("story_circuit", phase="quick", outcome="stopped",
                                     game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                     attempt=provider_requests_used, reason="repeated_hard_finding")
-                    logger.warning(
-                        "Story validation circuit breaker: repeated hard fingerprint(s)=%s",
-                        sorted(repeated_from_previous_candidate),
-                    )
+                    logger.warning("Repeated hard findings count=%d", len(repeated_from_previous_candidate))
                     if (
                         len(best_soft_story_text) > 20
                         and provider_requests_used < max_story_requests
@@ -1618,7 +1588,7 @@ class StoryGenerator:
                     previous_hard_fingerprints = set()
 
                 if not quick_result.passed and allow_quick_regeneration:
-                    logger.warning(f"Quick validation failed: {quick_result.issues}")
+                    logger.warning("Quick validation failed count=%d", len(quick_result.issues))
                     retry_prompt = _build_targeted_repair_prompt(
                         attempt_prompt,
                         story_text,
@@ -1663,10 +1633,7 @@ class StoryGenerator:
                     )
 
                     if not retry_result.passed:
-                        logger.warning(
-                            "Quick validation retry still failed: %s",
-                            retry_result.issues,
-                        )
+                        logger.warning("Quick validation retry failed count=%d", len(retry_result.issues))
                         repeated_hard_fingerprints = (
                             first_hard_fingerprints.intersection(
                                 finding.fingerprint
@@ -1674,10 +1641,7 @@ class StoryGenerator:
                             )
                         )
                         if repeated_hard_fingerprints:
-                            logger.warning(
-                                "Story validation circuit breaker: repeated hard fingerprint(s)=%s",
-                                sorted(repeated_hard_fingerprints),
-                            )
+                            logger.warning("Repeated hard findings count=%d", len(repeated_hard_fingerprints))
                             if (
                                 len(best_soft_story_text) > 20
                                 and provider_requests_used < max_story_requests
@@ -1727,21 +1691,15 @@ class StoryGenerator:
                     else:
                         previous_hard_fingerprints = set()
                     if retry_result.warnings:
-                        logger.info(
-                            "Quick validation retry warnings: %s",
-                            retry_result.warnings,
-                        )
+                        logger.info("Quick validation retry warnings count=%d", len(retry_result.warnings))
 
                 elif not quick_result.passed:
-                    logger.warning(
-                        "Fast generation rejected deterministic hard validation issues without a second provider call: %s",
-                        quick_result.issues,
-                    )
+                    logger.warning("Fast validation rejected count=%d", len(quick_result.issues))
                     raise ValueError(
                         "Quick validation failed: " + "; ".join(quick_result.issues)
                     )
                 elif quick_result.warnings:
-                    logger.info(f"Quick validation warnings: {quick_result.warnings}")
+                    logger.info("Quick validation warnings count=%d", len(quick_result.warnings))
 
                 hard_shape_issues = _hard_shape_issues(story_text)
                 final_shape_issues = hard_shape_issues
@@ -1754,9 +1712,7 @@ class StoryGenerator:
                     and requires_shape_retry
                     and provider_requests_used < max_story_requests
                 ):
-                    logger.warning(
-                        "Story shape validation failed: %s", hard_shape_issues
-                    )
+                    logger.warning("Story shape validation failed count=%d", len(hard_shape_issues))
                     if status_callback:
                         status_callback("retry")
                     instruction = _build_shape_retry_instruction(hard_shape_issues, story_text)
@@ -2043,12 +1999,8 @@ class StoryGenerator:
 
                     if self._soft_narrative_lengths and not validation_result.passed:
                         logger.warning(
-                            "Non-terminal Harness diagnostics retained: %s",
-                            [
-                                str(getattr(failure, "constraint_type", failure))
-                                for failure in validation_failures
-                                if failure not in hard_validation_failures
-                            ],
+                            "Non-terminal harness findings count=%d",
+                            sum(1 for failure in validation_failures if failure not in hard_validation_failures),
                         )
 
                     if hard_validation_failures or (
@@ -2113,7 +2065,7 @@ class StoryGenerator:
                                 game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                 attempt=provider_requests_used, count=len(option_issues))
                 if option_issues:
-                    logger.warning(f"Options consistency issues found: {option_issues}")
+                    logger.warning("Options consistency issues count=%d", len(option_issues))
                     option_generator.ensure_options_consistency(
                         event=event,
                         story_description=story_text,
@@ -2141,13 +2093,13 @@ class StoryGenerator:
             except _EmptyStoryProviderOutput as e:
                 if not self._soft_narrative_lengths:
                     best_valid_story_text = best_story_before_attempt
-                logger.warning(f"Round event attempt {attempt + 1} failed: {e}")
+                logger.warning("Empty story on attempt %d", attempt + 1)
                 last_generation_error = e
             except GenerationBudgetError as e:
                 emit_diagnostic("story_circuit", phase="budget", outcome="stopped", error=e,
                                 game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                 attempt=provider_requests_used, max_attempts=max_story_requests)
-                logger.warning("Round request budget exhausted: %s", e)
+                logger.warning("Round request budget exhausted error_type=%s", type(e).__name__)
                 best_valid_story_text = ""
                 if not _hard_findings(last_findings) and last_hard_rejection:
                     last_findings = list(last_hard_rejection)
@@ -2183,9 +2135,8 @@ class StoryGenerator:
                 last_generation_error = e
                 retry_hint = _build_findings_retry_hint(last_findings)
                 logger.warning(
-                    "Round event attempt %d failed hard consistency validation: %s",
-                    attempt + 1,
-                    e,
+                    "Round event attempt %d failed hard consistency count=%d",
+                    attempt + 1, len(last_findings),
                 )
                 if e.circuit_break:
                     if len(best_soft_story_text) <= 20:
@@ -2208,7 +2159,9 @@ class StoryGenerator:
                         continue
                     break
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
-                logger.warning(f"Round event attempt {attempt + 1} failed: {e}")
+                logger.warning(
+                    "Round event attempt %d failed error_type=%s", attempt + 1, type(e).__name__
+                )
                 last_generation_error = e
             except StopIteration:
                 # Deterministic test providers may intentionally expose a
@@ -2219,7 +2172,8 @@ class StoryGenerator:
                 break
             except Exception as e:
                 logger.error(
-                    f"Unexpected error in round event attempt {attempt + 1}: {e}"
+                    "Unexpected round event failure on attempt %d error_type=%s",
+                    attempt + 1, type(e).__name__, exc_info=True,
                 )
                 last_generation_error = e
 
@@ -2392,10 +2346,7 @@ class StoryGenerator:
                                     attempt=provider_requests_used, used_fallback=True, reason="safe_first_day")
                     _emit_selected_story(safe_opening)
                     return event
-                logger.warning(
-                    "Safe first-day opening rejected by required checks: %s",
-                    safe_result.issues,
-                )
+                logger.warning("Safe first-day opening rejected count=%d", len(safe_result.issues))
 
         emit_diagnostic("story_generation", phase="terminal", outcome="failed",
                         error=last_generation_error, game_id=player_state.get("game_id"),
@@ -2465,11 +2416,9 @@ class StoryGenerator:
                     self._style_manifest.style_id,
                 )
             else:
-                logger.warning(
-                    "Style %r not found, style engine disabled", requested_style_id
-                )
+                logger.warning("Style not found, style engine disabled")
         except Exception as exc:
-            logger.warning("Failed to initialize narrative style systems: %s", exc)
+            logger.warning("Failed to initialize narrative style error_type=%s", type(exc).__name__)
         finally:
             self._narrative_systems_initialized = True
             self._initialized_style_id = requested_style_id
@@ -2740,7 +2689,7 @@ class StoryGenerator:
                     "★★★ stream_callback is None in retry! This should not happen."
                 )
             else:
-                logger.info(f"★ stream_callback is present in retry: {stream_callback}")
+                logger.info("Stream callback present in retry")
 
             # ★ 优化：重试时使用固定的低温度 0.7，确保更保守、更符合约束
             logger.info(
@@ -2925,5 +2874,5 @@ class StoryGenerator:
             world_model.continuity_source_state = player_state
             return cast("WorldModel", world_model)
         except Exception as exc:
-            logger.warning(f"Failed to build world model from player_state dict: {exc}")
+            logger.warning("World model unavailable error_type=%s", type(exc).__name__)
             return None

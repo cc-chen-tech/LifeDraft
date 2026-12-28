@@ -227,5 +227,5 @@ async def story_assistant_chat(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Story chat failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Story chat failed")
+        raise HTTPException(status_code=500, detail="Story chat failed") from e

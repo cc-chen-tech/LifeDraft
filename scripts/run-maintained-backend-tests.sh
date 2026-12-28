@@ -55,6 +55,7 @@ maintained_tests=(
   tests/test_voice_enqueue_trace.py
   tests/test_voice_audio_ownership.py
   tests/test_story_delivery_diagnostics.py
+  tests/test_story_log_privacy.py
   tests/test_gate_preflight_no_mock.py
   tests/test_gate_gameplay_behavior_no_mock.py
   tests/test_gate_static_no_mock.py

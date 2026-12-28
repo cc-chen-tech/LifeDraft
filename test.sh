@@ -426,6 +426,7 @@ run_mypy() {
     echo -e "${YELLOW}运行 mypy 严格静态类型检查...${NC}"
     MYPY_STRICT_TARGETS=(
         src/observability/diagnostics.py
+        src/observability/story_logging.py
         src/observability/request_context.py
         src/observability/model_telemetry.py
         src/ai/text_quality.py
