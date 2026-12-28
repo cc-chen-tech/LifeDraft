@@ -10,9 +10,10 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, NamedTuple, Optional
 
-from src.ai.image_exceptions import ContentInspectionError
+from src.ai.image_exceptions import ContentInspectionError, ImageProviderError
 from src.observability.diagnostics import emit_diagnostic
 from src.observability.request_context import bind_current_context
+from src.services.image.scene_references import ReferenceSnapshot
 
 
 class RenderedScene(NamedTuple):
@@ -41,6 +42,8 @@ class PreparedScene:
     portrait_id: Optional[int]
     # A rejected prompt must reach the normal review handler without another call.
     rendered: Optional[RenderedScene]
+    quality_failure: Optional[str] = None
+    references: Optional[ReferenceSnapshot] = None
 
 
 class ScenePrefetch:
@@ -92,6 +95,7 @@ class ScenePrefetch:
         self,
         scene: DailyScene,
         current_portrait: Callable[[], Optional[int]],
+        matches: Optional[Callable[[ReferenceSnapshot], bool]] = None,
     ) -> Optional[RenderedScene]:
         with self._lock:
             self._expire()
@@ -109,6 +113,13 @@ class ScenePrefetch:
             return None
         if result is None or result.portrait_id != current_portrait():
             return None
+        if result.references and (matches is None or not matches(result.references)):
+            return None
+        if result.quality_failure:
+            raise ImageProviderError(
+                code="image_quality_rejected", category="invalid_response",
+                public_message=result.quality_failure, retryable=True,
+            )
         if result.rendered is None:
             raise ContentInspectionError("场景插画未通过内容审核，请调整场景描述或更换参考图。")
         return result.rendered

@@ -57,7 +57,7 @@ def portraits(tmp_path):
                     }],
                 }
             else:
-                payload = {"data": {"image_urls": [url + "/asset.png"]}, "base_resp": {"status_code": 0}}
+                payload = {"data": [{"url": url + "/asset.png"}]}
             self.send_payload("application/json", json.dumps(payload).encode())
 
     with HTTPServer(("127.0.0.1", 0), Endpoint) as server:
@@ -158,7 +158,7 @@ def test_legacy_save_preserves_authenticated_portrait_jobs_until_superseded(
                 assert db.get(Image, source).is_active
             return
         assert job.status == "succeeded" and job.user_id == 1 and job.image_id != source
-        assert requests.count("/v1/image_generation") == 1
+        assert requests.count(("/v1/images/edits" if operation == "regenerate" else "/v1/images/generations")) == 1
         saved = db.get(Image, job.image_id)
         assert saved.game_id == game and saved.is_active
         assert storage.get_full_path(saved.storage_path).is_file()
@@ -170,7 +170,7 @@ def test_worker_persists_image_result_with_an_independent_session(portraits):
     _, storage, requests, game, _, service = portraits
     job_id = _enqueue(game)
     run_portrait_image_job(job_id, image_service_factory=service)
-    assert requests == ["/v1/chat/completions", "/v1/image_generation", "/v1/asset.png"]
+    assert requests == ["/v1/chat/completions", "/v1/images/generations", "/v1/asset.png"]
     with SessionLocal() as db:
         job = db.get(PortraitImageGenerationJob, job_id)
         assert job.status == "succeeded" and job.attempt_count == 1 and job.error_code is None
@@ -187,7 +187,7 @@ def test_late_callback_cannot_publish_or_remove_a_reused_image_id(portraits, rep
     swapped = {}
 
     def replace():
-        if swapped or "/v1/image_generation" not in requests:
+        if swapped or "/v1/images/generations" not in requests:
             return
         with SessionLocal() as db:
             generated = db.query(Image).order_by(Image.image_id.desc()).first()
@@ -282,7 +282,7 @@ def test_job_commit_failure_is_reported_as_persistence(portraits, caplog):
             "BEGIN SELECT RAISE(ABORT, 'private story sk-private-test-secret'); END"
         )
     run_portrait_image_job(job_id, image_service_factory=service)
-    assert "/v1/image_generation" in requests
+    assert "/v1/images/generations" in requests
     records = [json.loads(JsonLogFormatter().format(record)) for record in caplog.records]
     assert "private story" not in json.dumps(records)
     assert "sk-private-test-secret" not in json.dumps(records)
@@ -310,7 +310,7 @@ def test_duplicate_delivery_cannot_publish_or_charge_a_second_attempt(portraits)
     finally:
         event.remove(SessionLocal, "after_commit", deliver_again)
     assert redelivered
-    assert requests.count("/v1/image_generation") == 1
+    assert requests.count("/v1/images/generations") == 1
     with SessionLocal() as db:
         job = db.get(PortraitImageGenerationJob, job_id)
         assert job.status == "succeeded" and job.attempt_count == 1
@@ -327,7 +327,7 @@ def test_redraw_cannot_retire_a_source_replaced_during_generation(portraits, que
 
     def swap_source(_session):
         nonlocal swapped
-        if swapped or "/v1/image_generation" not in requests:
+        if swapped or "/v1/images/generations" not in requests:
             return
         swapped = True
         with SessionLocal.begin() as db:
@@ -359,7 +359,7 @@ def test_late_failure_cannot_clear_a_newer_successful_attempt(portraits):
     @event.listens_for(engine, "before_cursor_execute")
     def finish_new_attempt(conn, cursor, statement, parameters, context, executemany):
         if (finished or not statement.startswith("UPDATE games SET game_id=games.game_id")
-                or "/v1/image_generation" not in requests):
+                or "/v1/images/generations" not in requests):
             return
         live, _ = _portrait(storage, game)
         finished.append(live)
@@ -401,11 +401,11 @@ def test_redraw_keeps_the_other_games_portrait_and_publishes_only_its_own(portra
         assert not db.get(Image, source).is_active and not storage.get_full_path(path).exists()
         live = db.query(Image).filter_by(game_id=game, is_active=True).one()
         assert live.image_id == image_id and storage.get_full_path(live.storage_path).is_file()
-    assert requests.count("/v1/image_generation") == 1
+    assert requests.count("/v1/images/generations") == 1
 
 
 @pytest.fixture
-def write_image(portraits):
+def write_image(portraits, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -419,9 +419,11 @@ def write_image(portraits):
     secret = os.environ.get("JWT_SECRET")
     os.environ["JWT_SECRET"] = uuid4().hex
     key, url = Settings.IMAGE_API_KEY, Settings.IMAGE_API_BASE_URL
-    kind, path = Settings.IMAGE_STORAGE_TYPE, Settings.IMAGE_LOCAL_PATH
     Settings.IMAGE_API_KEY, Settings.IMAGE_API_BASE_URL = "loopback", settings.SCENE_ANALYZER_BASE_URL
-    Settings.IMAGE_STORAGE_TYPE, Settings.IMAGE_LOCAL_PATH = "local", storage.local_path
+    # ImageStorageService reads the instance. A prior test can leave instance
+    # defaults masking class attributes and silently drop the edit reference.
+    monkeypatch.setattr(settings, "IMAGE_STORAGE_TYPE", "local")
+    monkeypatch.setattr(settings, "IMAGE_LOCAL_PATH", storage.local_path)
     try:
         with TestClient(app) as client:
             def submit(operation, image_id, actor=1):
@@ -435,7 +437,6 @@ def write_image(portraits):
             yield submit
     finally:
         Settings.IMAGE_API_KEY, Settings.IMAGE_API_BASE_URL = key, url
-        Settings.IMAGE_STORAGE_TYPE, Settings.IMAGE_LOCAL_PATH = kind, path
         if secret is None:
             os.environ.pop("JWT_SECRET", None)
         else:
@@ -465,7 +466,7 @@ def test_only_owner_can_write_a_portrait(portraits, write_image, operation):
             [created] = response.json()["images"]
             assert db.get(Image, created["image_id"]).is_active
             assert created["game_id"] == game and created["image_id"] != image_id
-            assert requests.count("/v1/image_generation") == 1
+            assert requests.count(("/v1/images/edits" if operation == "regenerate" else "/v1/images/generations")) == 1
             assert requests.count("/v1/chat/completions") == (2 if operation == "regenerate-fresh" else 1)
 
 
@@ -517,7 +518,7 @@ def test_redraw_checks_game_owner_again_before_publish(portraits, write_image, o
 
     def transfer(_session):
         nonlocal transferred
-        if transferred or "/v1/image_generation" not in requests:
+        if transferred or ("/v1/images/edits" if operation == "regenerate" else "/v1/images/generations") not in requests:
             return
         transferred = True
         with SessionLocal.begin() as db:
@@ -532,7 +533,7 @@ def test_redraw_checks_game_owner_again_before_publish(portraits, write_image, o
     with SessionLocal() as db:
         [live] = db.query(Image).filter_by(is_active=True).all()
         assert live.image_id == image_id and storage.get_full_path(path).is_file()
-    assert requests.count("/v1/image_generation") == 1
+    assert requests.count(("/v1/images/edits" if operation == "regenerate" else "/v1/images/generations")) == 1
 
 
 def test_legacy_unowned_image_still_allows_authenticated_delete(portraits, write_image):

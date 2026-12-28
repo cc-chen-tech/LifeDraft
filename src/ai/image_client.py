@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.ai.image_exceptions import ContentInspectionError  # noqa: F401
 from src.ai.image_exceptions import ImageGenerationError, ImageProviderError
 # Import internal modules
+from src.ai.h3_image import ReferenceImages
 from src.ai.image_generator import ImageGenerator
 from src.ai.image_prompt_builder import (DeepSeekPromptEnhancer,
                                          ImagePromptBuilder)
@@ -249,7 +250,7 @@ class ImageClient:  # noqa: E303
 
     def edit_image(
         self,
-        reference_image: str,
+        reference_image: ReferenceImages,
         prompt: str,
         size: str = "928*1664",
         num_images: int = 1,
@@ -260,7 +261,7 @@ class ImageClient:  # noqa: E303
 
     def _call_edit_api(
         self,
-        reference_image: str,
+        reference_image: ReferenceImages,
         prompt: str,
         size: str = "928*1664",
         num_images: int = 1,

@@ -67,6 +67,7 @@ class StoryVoiceReadingRepository:
         selected_voice_color: Optional[str],
         auto_read_enabled: Optional[bool],
         selected_speed: Optional[float] = None,
+        speech_controls: Optional[Dict[str, Any]] = None,
     ) -> VoiceReadingSetting:
         setting = self.get_settings(user_id)
         if setting is None:
@@ -77,6 +78,8 @@ class StoryVoiceReadingRepository:
             setattr(setting, "selected_voice_color", selected_voice_color)
         if auto_read_enabled is not None:
             setattr(setting, "auto_read_enabled", auto_read_enabled)
+        if speech_controls is not None:
+            setattr(setting, "speech_controls", speech_controls)
         if selected_speed is not None:
             setattr(setting, "selected_speed", selected_speed)
         self.db.flush()

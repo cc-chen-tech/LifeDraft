@@ -17,6 +17,8 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from src.api.schemas import StoryCastUpdate
 from src.database.models import Game, GameState, StoryCast
+from src.services import story_voice_design as design
+from src.services.character_timbre import active_recipe, recipe
 from src.services.minimax_voice_catalog import (
     MINIMAX_VOICES,
     canonical_voice_id,
@@ -238,6 +240,8 @@ def number(value: Any) -> Optional[int]:
 
 def people(state: Record, years: int = 0) -> Roster:
     settings = state.get("character_settings") or {}
+    world = state.get("world_model_data")
+    profiles = world.get("character_profiles") if isinstance(world, dict) else None
     family = settings.get("family") or {}
     if isinstance(family, list):
         family = {"members": family}
@@ -277,7 +281,10 @@ def people(state: Record, years: int = 0) -> Roster:
     rows[hero] = dict(
         gender=settings.get("gender"),
         age=settings.get("age") if settings.get("age") is not None else state.get("age"),
-        personality_traits=settings.get("traits"),
+        personality_traits=settings.get("traits") or settings.get("personality_traits"),
+        voice_description=settings.get("voice_description"),
+        speech_style=settings.get("speech_style"),
+        description=settings.get("description"),
         occupation=settings.get("occupation") or settings.get("profession"),
         temperament=settings.get("temperament"),
         personality=settings.get("personality"),
@@ -294,6 +301,8 @@ def people(state: Record, years: int = 0) -> Roster:
             " ".join(
                 str(row.get(k) or "")
                 for k in (
+                    "voice_description",
+                    "speech_style",
                     "description",
                     "relationship_desc",
                     "background",
@@ -309,6 +318,12 @@ def people(state: Record, years: int = 0) -> Roster:
             + " "
             + role
         )
+        # Only supplement known speakers with repeated evidence, respecting
+        # explicit biography and current-save chronology.
+        profile = profiles.get(name) if isinstance(profiles, dict) else None
+        if (isinstance(profile, dict) and isinstance(profile.get("evidence_count"), int)
+                and profile["evidence_count"] >= 2 and not (row.get("voice_description") or row.get("speech_style"))):
+            desc += f" {profile.get('speech_style', '')} {profile.get('behavioral_traits', '')}"
         gender = row.get("gender")
         if isinstance(gender, dict):
             gender = gender.get("gender") or gender.get("value")
@@ -404,9 +419,29 @@ def save(db: Session) -> None:
         raise HTTPException(409, "配音已更新，请刷新后重试") from error
 
 
-def view(row: Optional[StoryCast]) -> Record:
-    actors = row.actors if row else {}
+def public_sound(actor: Record, designed: bool) -> Record:
+    sound = active_recipe(actor)
+    if not sound:
+        return {}
+    current = actor.get("design", {}).get("status") if designed else None
+    if current == "ready":
+        custom = design.selected(actor, sound["phase"], preview=True)
+        if custom:
+            return dict(tone=sound["color"], pitch=custom["pitch"], design_status=current)
     return dict(
+        design_status=current,
+        tone=sound["color"], pitch=actor.get("active_pitch", sound["pitch"]),
+        **sound.get("blend", {}),
+    )
+
+
+def view(row: Optional[StoryCast], design_max: int = 0) -> Record:
+    actors = row.actors if row else {}
+    limit = row.design_limit if row else 0
+    settings = (dict(design_max=design_max, design_limit=limit, design_count=design.count(row) if row else 0)
+                if design_max or limit else {})
+    return dict(
+        **settings,
         enabled=bool(row and row.enabled),
         revision=row.revision if row else 0,
         actors=[
@@ -416,6 +451,7 @@ def view(row: Optional[StoryCast]) -> Record:
                 age=a["age"],
                 voice_id=a.get("manual") or a["voice"],
                 manual=bool(a.get("manual")),
+                **public_sound(a, 0 < limit <= design_max),
                 sample=a["sample"],
                 suggestions=a["suggestions"],
             )
@@ -432,12 +468,20 @@ def edit(db: Session, user_id: int, game_id: int, request: StoryCastUpdate) -> R
         db.add(row)
     if request.revision != row.revision:
         raise HTTPException(409, "配音已更新，请刷新后重试")
-    if (request.enabled is None) == (not request.actor_id) or (
-        request.voice_id is not None and not request.actor_id
-    ):
-        raise HTTPException(422, "请指定朗读模式或需要换声的角色")
+    ceiling = design.allowance(db, user_id)
+    if (sum([request.enabled is not None, bool(request.actor_id), request.design_limit is not None]) != 1
+            or (request.voice_id is not None and not request.actor_id)):
+        raise HTTPException(422, "请单独设置朗读模式、人物配音或音色设计人数")
+    if request.design_limit is not None:
+        if request.design_limit and (not row.enabled or request.design_limit > ceiling):
+            raise HTTPException(403, "本存档未获相应音色设计额度")
+        if request.design_limit and request.design_limit < design.count(row):
+            raise HTTPException(422, "人数不能低于已使用的设计名额")
+        row.design_limit = request.design_limit
     if request.enabled is not None:
         row.enabled = request.enabled
+        if not request.enabled:
+            row.design_limit = 0
     if request.actor_id:
         actors = deepcopy(row.actors)
         a = actors.get(request.actor_id)
@@ -447,12 +491,13 @@ def edit(db: Session, user_id: int, game_id: int, request: StoryCastUpdate) -> R
             raise HTTPException(422, "音色不可用")
         a["manual"] = canonical_voice_id(request.voice_id) if request.voice_id else None
         voice = a["manual"] or a["voice"]
-        a["active_pitch"] = voice_pitch(actors, request.actor_id, voice)
+        automatic = active_recipe(a)
+        a["active_pitch"] = automatic["pitch"] if automatic else voice_pitch(actors, request.actor_id, voice)
         a.setdefault("pitches", {})[voice] = a["active_pitch"]
         row.actors = actors
     row.revision += 1
     save(db)
-    return view(row)
+    return view(row, ceiling)
 
 
 def voice_pitch(actors: Roster, key: str, voice: str) -> int:
@@ -573,6 +618,30 @@ def assign(
         voice = previous.get("manual") or auto
         pitch = voice_pitch(actors, key, voice)
         pitches = {**previous.get("pitches", {}), voice: pitch}
+        timbres = dict(previous.get("timbres", {}))
+        sound = timbres.get(phase)
+        if phase == "unknown" and not sound:
+            sound = timbres.get(previous.get("current_phase"))
+            if sound and sound["primary"] == auto:
+                timbres[phase] = sound
+        first_line = key in speaking and not previous.get("sample")
+        if (not sound or sound["primary"] != auto or first_line) and auto in PROFILES and not key.startswith("extra:"):
+            profile = PROFILES[auto]
+            # The scoring pool already excludes unsuitable ages and specialties.
+            alternatives = [
+                v for v in candidates(p, set(), narrator)
+                if v != auto and PROFILES[v].gender == profile.gender
+                and max(PROFILES[v].low, profile.low) <= min(PROFILES[v].high, profile.high)
+            ]
+            sound = recipe(
+                key, phase, p, auto, profile.gender, profile.pitch, alternatives, actors,
+                voice_pitch(actors, key, auto), profile.pace,
+            )
+            timbres[phase] = sound
+        if previous.get("manual"):
+            sound = None
+        if sound:
+            pitch = sound["pitch"]
         # A narrator change may temporarily overlap a saved role. Never overwrite
         # the actor's original voice or its normal pitch to resolve that overlap.
         if voice == narrator and not pitch:
@@ -587,6 +656,11 @@ def assign(
             pitch=pitch,
             pace=PROFILES[voice].pace if voice in PROFILES else 1.0,
         )
+        if sound:
+            if sound.get("blend"):
+                voices[key]["blend"] = dict(sound["blend"])
+            if "pace" in sound:
+                voices[key]["pace"] = sound["pace"]
         if not key.startswith("extra:"):
             actors[key] = {
                 **previous,
@@ -596,6 +670,8 @@ def assign(
                 "voice": auto,
                 "pitches": pitches,
                 "active_pitch": pitch,
+                "timbres": timbres,
+                "current_phase": phase,
                 "suggestions": list(dict.fromkeys([auto] + options))[:4],
             }
     plan = dict(groups=groups, voices=voices)
@@ -681,6 +757,7 @@ def prepare(
             )
     if actors != row.actors:
         row.actors = actors
+    design.plan_request(db, user_id, row, context)
     save(db)
 
 

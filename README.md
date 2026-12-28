@@ -109,6 +109,13 @@ Model Smoke 会以 `daily_opening_used_safe_fallback` 拒绝自动发布。
 - `STORY_TTS_AUTO_READ_DEFAULT_ENABLED`（默认 `true`，用户可在播放器中关闭）
 - `ENABLE_*` 叙事与实验开关（feature flags：constraint_harness, narrative_style_engine, creative_enhancement, epic_narrative, model_fallback, truncation_recovery, reactive_compression, parallel_postprocessing, generation_state_tracking）
 
+### 故事插画
+
+同一存档里，沈安和周芸再次来到望海码头时，插画会优先参考两人的肖像、码头图和此前在这里发生的场景。人物以选中的剧情片段为准。另一段里出现的角色不会仅因当天见过就被带进这个镜头。
+
+- 新环境默认使用 [MiniMax H3 Image](https://platform.minimax.cn/docs/guides/image-generation)。已有环境若显式固定了旧模型，升级时把 `IMAGE_MODEL`、`TEXT_TO_IMAGE_MODELS` 和 `IMAGE_EDIT_MODELS` 一起设为 `MiniMax-H3-Image`。参考图自动取自现有图库和历史插画。
+- 质检默认使用 `MiniMax-M3.1-Flash`。可用 `MINIMAX_IMAGE_REVIEW_MODEL=MiniMax-M4` 切换，也可用 `MINIMAX_IMAGE_REVIEW_ENABLED=false` 关闭。发现明确的变脸、漏人或穿帮时，最多额外重画一次并复检。复检仍拒绝时保留已有图片。质检服务不可用时记录未检查，允许交付生成成功的图片。重画会额外消耗出图额度。
+
 ### 会员故事短片（内测）
 
 功能默认关闭。内测时，在后端 `.env` 中设置 `ENABLE_STORY_VIDEO=true`、
@@ -119,6 +126,14 @@ Model Smoke 会以 `daily_opening_used_safe_fallback` 拒绝自动发布。
 每个账号每天最多提交一次，北京时间零点重置。相同剧情版本复用已有任务。
 为了避免重复计费，提交失败或结果不明也会占用当天额度。任务记录保存在数据库中，
 页面会显示该故事最新一次生成的短片。播放使用 MiniMax 返回的链接，视频文件由供应商保管。
+
+### 故事朗读与人物配音
+
+- 打开「朗读设置 → 发音、混音与停顿」。例如给「重庆」指定 `chong2 qing4`，给旁白混入 30% 另一种声音，在「银行」后停顿 420 毫秒。先点「试听效果」，再点「保存并应用」。设置随账号保存，角色自己的音色不参与旁白混音。
+- 「听故事 → 朗读设置 → 多人配音」会根据人物设定匹配主声线和副声线，按存档和年龄阶段保留混音比例。展开角色即可按实际台词试听，也可以单独选用原始音色。可选的 [MiniMax 原创音色设计](docs/story-cast.md#可选的原创音色设计) 有独立费用，默认关闭。
+- 朗读使用 [MiniMax 实时语音合成](https://platform.minimax.cn/docs/api-reference/speech-t2a-websocket)。后端结合逐词时间戳与 FFmpeg 检测的静音间隔校准停顿。缺少时间戳、FFmpeg 或无法确定静音边界时保留原声。系统朗读不使用这些合成设置。
+
+接口字段、限制和缓存行为见[朗读设置](docs/wiki/03-api-and-session.md#朗读设置)。
 
 ## 开发与测试
 

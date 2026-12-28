@@ -36,8 +36,8 @@ jobs:
       OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL || 'https://api.deepseek.com/v1' }}
       OPENAI_MODEL: ${{ vars.OPENAI_MODEL || 'deepseek-v4-flash' }}
       IMAGE_API_KEY: ${{ secrets.IMAGE_API_KEY || secrets.MINIMAX_API_KEY }}
-      IMAGE_API_BASE_URL: ${{ vars.IMAGE_API_BASE_URL || 'https://api.minimaxi.com/v1' }}
-      IMAGE_MODEL: ${{ vars.IMAGE_MODEL || 'image-01' }}
+      IMAGE_API_BASE_URL: ${{ vars.IMAGE_API_BASE_URL || 'https://api.minimax.cn/v1' }}
+      IMAGE_MODEL: ${{ vars.IMAGE_MODEL || 'MiniMax-H3-Image' }}
       MINIMAX_API_KEY: ${{ secrets.MINIMAX_API_KEY }}
       MINIMAX_TTS_MODEL: ${{ vars.MINIMAX_TTS_MODEL || 'speech-2.8-hd' }}
       ENABLE_CONSTRAINT_HARNESS: "true"

@@ -2,6 +2,16 @@
 
 import { useEffectEvent, useLayoutEffect, useRef, type RefObject } from "react";
 
+// Keep play() inside the tap. Some media implementations return nothing or
+// throw synchronously, both of which must be safe for a best-effort warmup.
+export function playStoryAudio(audio: HTMLAudioElement): Promise<void> {
+  try {
+    return Promise.resolve(audio.play());
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
 // WebKit can grant playback to an element, not to every future player in
 // the document. Keep the two buffers (current + lookahead) on the play page,
 // across asynchronous settings, saved-position reads and keyed chapter swaps.
@@ -38,7 +48,7 @@ export function createStoryAudioSession() {
         // Start inside the chapter tap. Reset the source-less request
         // synchronously, so nothing can start before preferences are known.
         // load() normally rejects the pending play() with AbortError.
-        void audio.play().catch(() => {});
+        void playStoryAudio(audio).catch(() => {});
         audio.load();
       }
     },

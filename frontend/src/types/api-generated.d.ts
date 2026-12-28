@@ -2995,6 +2995,13 @@ export interface components {
             /** Created At */
             created_at?: string | null;
         };
+        /** Pronunciation */
+        Pronunciation: {
+            /** Word */
+            word: string;
+            /** Pinyin */
+            pinyin: string;
+        };
         /** PublicChapter */
         PublicChapter: {
             /** Number */
@@ -3438,6 +3445,27 @@ export interface components {
             /** Image Id */
             image_id: number;
         };
+        /** SpeechControls */
+        SpeechControls: {
+            /** Pronunciations */
+            pronunciations?: components["schemas"]["Pronunciation"][];
+            /** Mix Voice Id */
+            mix_voice_id?: string | null;
+            /**
+             * Mix Percent
+             * @default 30
+             */
+            mix_percent: number;
+            /** Pauses */
+            pauses?: components["schemas"]["SpeechPause"][];
+        };
+        /** SpeechPause */
+        SpeechPause: {
+            /** After */
+            after: string;
+            /** Ms */
+            ms: number;
+        };
         /**
          * StateSnapshotItem
          * @description 状态快照信息（包括自动快照和手动存档）
@@ -3479,6 +3507,16 @@ export interface components {
         };
         /** StoryCastActor */
         StoryCastActor: {
+            /** Design Status */
+            design_status?: string | null;
+            /** Tone */
+            tone?: string | null;
+            /** Pitch */
+            pitch?: number | null;
+            /** Mix Voice Id */
+            mix_voice_id?: string | null;
+            /** Mix Percent */
+            mix_percent?: number | null;
             /** Id */
             id: string;
             /** Name */
@@ -3496,6 +3534,12 @@ export interface components {
         };
         /** StoryCastResponse */
         StoryCastResponse: {
+            /** Design Max */
+            design_max?: number | null;
+            /** Design Limit */
+            design_limit?: number | null;
+            /** Design Count */
+            design_count?: number | null;
             /** Enabled */
             enabled: boolean;
             /** Revision */
@@ -3505,6 +3549,8 @@ export interface components {
         };
         /** StoryCastUpdate */
         StoryCastUpdate: {
+            /** Design Limit */
+            design_limit?: number | null;
             /** Revision */
             revision: number;
             /** Enabled */
@@ -3702,6 +3748,12 @@ export interface components {
         };
         /** VoicePreviewRequest */
         VoicePreviewRequest: {
+            /**
+             * As Preset
+             * @default false
+             */
+            as_preset: boolean;
+            speech_controls?: components["schemas"]["SpeechControls"] | null;
             /** Voice Id */
             voice_id: string;
             /** Game Id */
@@ -3868,6 +3920,7 @@ export interface components {
         };
         /** VoiceReadingSettingsResponse */
         VoiceReadingSettingsResponse: {
+            speech_controls?: components["schemas"]["SpeechControls"];
             /**
              * Member Required
              * @default true
@@ -3929,6 +3982,7 @@ export interface components {
         };
         /** VoiceReadingSettingsUpdateRequest */
         VoiceReadingSettingsUpdateRequest: {
+            speech_controls?: components["schemas"]["SpeechControls"] | null;
             /** Selected Voice Color */
             selected_voice_color?: string | null;
             /** Auto Read Enabled */

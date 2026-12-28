@@ -19,6 +19,7 @@ from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError)
 from src.database.models import Image as ImageModel
 from src.database.models import SceneImage
+from src.services.image import scene_references
 from src.services.image_service import get_image_thread_pool  # C-05: 使用共享线程池
 from src.services.image_storage import ImageStorageService
 from src.services.image.scene_source import (SceneVersionConflict, commit_scene, saved_scene_state,
@@ -185,13 +186,14 @@ class RoundIllustrationService:
             )
 
             # Step 2: 检查并获取参考图片
+            multi = scene_references.uses_h3(self.image_client)
             reference_urls = []
             referenced_image_ids = []
 
             # Several active player_main rows may be portrait candidates. Use
             # the persisted choice for both the first reference and any later
             # protagonist-name lookup; keep unrelated entity images intact.
-            if any(img.get("entity_key") == "player_main" for img in existing_images):
+            if not multi and any(img.get("entity_key") == "player_main" for img in existing_images):
                 selected = selected_portrait(self.db, game_id)
                 if selected is not None:
                     existing_images = [
@@ -209,7 +211,7 @@ class RoundIllustrationService:
 
             # 优先使用玩家主形象作为参考
             player_image = self._get_player_image(existing_images)
-            if player_image:
+            if player_image and not multi:
                 ref_url = self._get_image_url_as_base64(
                     player_image, game_id=game_id
                 )  # ★ 传递 game_id 验证归属
@@ -219,7 +221,7 @@ class RoundIllustrationService:
 
             # 检查故事中涉及的其他人物/物件/地点
             involved_entities = self._extract_involved_entities(
-                story_text,
+                scene_desc if multi else story_text,
                 character_settings,
                 world_model_data=world_model_data,
                 established_facts=established_facts,
@@ -231,6 +233,8 @@ class RoundIllustrationService:
 
                 entity_image = self._find_entity_image(existing_images, entity_name or "")
                 if entity_image:
+                    if multi:
+                        continue
                     ref_url = self._get_image_url_as_base64(
                         entity_image, game_id=game_id
                     )  # ★ 传递 game_id 验证归属
@@ -250,7 +254,7 @@ class RoundIllustrationService:
                             description=entity_desc,
                             era=char_info["era"],
                         )
-                        if new_image:
+                        if new_image and not multi:
                             # 生成成功，加入参考列表（新图片已属于当前游戏，无需再验证）
                             ref_url = self._get_image_url_as_base64(
                                 {
@@ -276,12 +280,25 @@ class RoundIllustrationService:
                     )
 
             # Step 3: 生成场景插画
-            image_data, final_prompt = self._generate_scene_image(
-                scene_desc=scene_desc,
-                illustration_prompt=f"{illustration_prompt}\n{scene_wardrobe_guidance(story_date)}",
-                reference_urls=reference_urls,
-                era=char_info["era"],
-            )
+            if multi:
+                refs = scene_references.collect(
+                    self.db, self.image_storage, game_id, scene_desc, player_name,
+                    slot=(week, round_number),
+                    people=tuple(str(e["name"]) for e in involved_entities if e.get("name")),
+                )
+                referenced_image_ids = refs.ids
+                prompt = (
+                    f"电影感写实故事插画。时代背景：{char_info['era']}。场景：{scene_desc}\n"
+                    f"{illustration_prompt}\n{scene_wardrobe_guidance(story_date)}"
+                )
+                image_data, final_prompt = scene_references.draw(self.image_client, refs, prompt, {})
+            else:
+                image_data, final_prompt = self._generate_scene_image(
+                    scene_desc=scene_desc,
+                    illustration_prompt=f"{illustration_prompt}\n{scene_wardrobe_guidance(story_date)}",
+                    reference_urls=reference_urls,
+                    era=char_info["era"],
+                )
 
             # A rewrite/regeneration may have replaced this event while image
             # generation was running. Never write media derived from a stale
@@ -367,8 +384,7 @@ class RoundIllustrationService:
 风格：写实风格，光影自然，故事感强，电影构图。"""
 
         if reference_urls:
-            # 使用第一个参考图片进行图生图
-            # 如果有多个人物，可以叠加使用
+            # Explicit legacy providers accept one subject only.
             edit_prompt = f"""基于参考图片，重新绘制以下场景：
 {scene_desc}
 {illustration_prompt}
@@ -376,7 +392,7 @@ class RoundIllustrationService:
 
             try:
                 results = self.image_client.edit_image(
-                    reference_image=reference_urls[0],  # 使用主参考图
+                    reference_image=reference_urls[0],
                     prompt=edit_prompt,
                     size="1664*928",  # 16:9 宽屏
                     num_images=1,

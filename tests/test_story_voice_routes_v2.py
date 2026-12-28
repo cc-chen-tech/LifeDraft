@@ -229,3 +229,40 @@ def test_cast_routes_queue_replay_preview_and_isolate_audio(monkeypatch) -> None
         assert client.get(cast_url).status_code == 404
         assert client.get(job["audio_url"]).status_code == 404
         assert client.get(url).status_code == 404
+
+
+def test_speech_control_routes_persist_per_user_and_preview_without_saving(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MINIMAX_E2E_LOCAL_AUDIO", "true")
+    monkeypatch.setenv("STORY_TTS_ASSET_DIR", str(tmp_path))
+    owner, other = _create_user(), _create_user()
+    settings = "/api/voice-reading/settings"
+    preview = "/api/voice-reading/preview"
+    rules = {
+        "pronunciations": [{"word": "单明", "pinyin": "shan4 ming2"}],
+        "mix_voice_id": "female-chengshu", "mix_percent": 35,
+        "pauses": [{"after": "单明", "ms": 420}],
+    }
+    app.dependency_overrides[get_current_user] = lambda: owner
+    try:
+        with TestClient(app) as client:
+            defaults = client.get(settings).json()["speech_controls"]
+            assert defaults == {"pronunciations": [], "mix_voice_id": None, "mix_percent": 30, "pauses": []}
+            draft = {"voice_id": "female-shaonv", "speech_controls": rules}
+            first = client.post(preview, json=draft)
+            assert first.status_code == 200
+            url = first.json()["audio_url"]
+            assert client.get(url).status_code == 200
+            assert client.post(preview, json=draft).json()["audio_url"] == url
+            assert client.get(settings).json()["speech_controls"] == defaults
+            assert client.patch(settings, json={"speech_controls": rules}).json()["speech_controls"] == rules
+            assert client.patch(settings, json={"selected_speed": 1.25}).json()["speech_controls"] == rules
+            assert client.patch(settings, json={"speech_controls": {"mix_percent": 100}}).status_code == 422
+            assert client.post(preview, json={**draft, "speech_controls": {"mix_voice_id": "bogus"}}).status_code == 422
+            assert client.get(settings).json()["speech_controls"] == rules
+            app.dependency_overrides[get_current_user] = lambda: other
+            assert client.get(settings).json()["speech_controls"] == defaults
+            assert client.get(url).status_code in (403, 404)
+            app.dependency_overrides[get_current_user] = lambda: owner
+            assert client.patch(settings, json={"speech_controls": {}}).json()["speech_controls"] == defaults
+    finally:
+        app.dependency_overrides.clear()

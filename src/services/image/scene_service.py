@@ -22,6 +22,7 @@ from src.database.models import SceneImage
 from src.services.image import (ImageContentError,
                                 ImageProviderServiceError,
                                 ImageServiceError)
+from src.services.image import scene_references
 from src.services.image.appearance_anchor import CharacterAppearanceAnchor
 from src.services.image.style_manager import style_manager
 from src.services.image_storage import ImageStorageService
@@ -101,7 +102,7 @@ class SceneImageService:
 - 人物比例：必须符合真实人类比例，禁止九头身、过大眼睛等非自然比例
 
 【人物面部一致性 - 最高优先级，绝对不可违反】
-- 这是同一个人物（IDENTICAL PERSON），面部特征必须100%保持一致
+- 逐人匹配各自的参考肖像，只把主角的外貌特征用于主角。人物之间不能互换五官或共用一张脸。
 - 必须保持：完全相同的脸型轮廓、完全相同的五官比例和位置、完全相同的眼型/鼻型/嘴型、完全相同的发型（包括发际线、刘海方向、发梢形态）、完全相同的肤色和肤质
 - 仅允许改变：姿势、角度、表情、服装、所处环境
 - 绝对禁止：改变任何面部结构、改变任何五官形状、换脸成另一个人、与其他人物面部混淆
@@ -132,6 +133,8 @@ class SceneImageService:
         player_name: str, player_image_id: Optional[int], week: Optional[int],
         get_player_image_func: Optional[Callable[[int, Optional[int]], tuple[Optional[str], Optional[int]]]],
         speculative: bool = False,
+        remember: Optional[Callable[[scene_references.ReferenceSnapshot], None]] = None,
+        round_number: Optional[int] = None,
         story_date: Optional[str] = None,
     ) -> RenderedScene:
         """Render without writing a file or making the branch visible."""
@@ -169,6 +172,7 @@ class SceneImageService:
 
             # Step 2: 获取玩家形象图片作为参考
             reference_url = None
+            img_id = None
             referenced_image_ids = []
             appearance_anchor = None
 
@@ -215,6 +219,15 @@ class SceneImageService:
             story_characters = self._extract_story_characters(
                 scene_desc, character_settings, player_name
             )
+            refs = None
+            if scene_references.uses_h3(self.image_client):
+                refs = scene_references.collect(
+                    self.db, self.storage_service, game_id, scene_desc, player_name,
+                    portrait=(reference_url, img_id if reference_url else None) if get_player_image_func else None,
+                    slot=(week, round_number) if week is not None and round_number is not None else None,
+                    people=tuple(c["name"] for c in story_characters), remember=remember,
+                )
+                referenced_image_ids = refs.ids
             character_manifest = self._build_character_manifest(
                 story_characters,
                 appearance_anchor=appearance_anchor,
@@ -232,7 +245,7 @@ class SceneImageService:
                 scene_desc=scene_desc,
                 character_manifest=character_manifest,
                 lighting_desc=lighting_desc,
-                illustration_prompt=enhanced_illustration,
+                illustration_prompt=illustration_prompt if refs is not None else enhanced_illustration,
                 color_palette=palette.build_prompt_segment(),
             )
 
@@ -294,6 +307,12 @@ class SceneImageService:
                 return final_prompt
 
             def generate_image(prompt: str, use_reference: bool):
+                if refs is not None:
+                    params = {"negative_prompt": self.SCENE_EDIT_NEGATIVE_PROMPT} if use_reference else {"prompt_extend": True}
+                    return scene_references.draw(
+                        self.image_client, refs if use_reference else scene_references.SceneReferences(),
+                        prompt, params,
+                    )
                 if use_reference and reference_url:
                     results = self.image_client.edit_image(
                         reference_image=reference_url,
@@ -313,8 +332,8 @@ class SceneImageService:
                     extra_params={"prompt_extend": True},
                 )
 
-            prompt = scene_prompt()
-            use_reference = bool(reference_url)
+            prompt = final_prompt if refs is not None else scene_prompt()
+            use_reference = bool(refs.ordered) if refs is not None else bool(reference_url)
             try:
                 try:
                     image_data, used_prompt = generate_image(prompt, use_reference)
@@ -340,7 +359,7 @@ class SceneImageService:
                     revised_prompt = f"{wardrobe}\n{revised_prompt}"
                 image_data, used_prompt = generate_image(revised_prompt, use_reference)
 
-            return RenderedScene(image_data, scene_desc, used_prompt, referenced_image_ids)
+            return RenderedScene(image_data, scene_desc, used_prompt, referenced_image_ids if use_reference else [])
 
     def generate_round_scene_image(
         self,
@@ -438,14 +457,14 @@ class SceneImageService:
                 rendered = scene_prefetch.take(
                     DailyScene(game_id, day_index, story_date, story_text,
                                character_settings, player_name),
-                    current_portrait,
+                    current_portrait, lambda snapshot: snapshot.matches(self.db),
                 )
             if rendered is None:
                 rendered = self.render_round_scene(
                     game_id=game_id, story_text=story_text, character_settings=character_settings,
                     player_name=player_name, player_image_id=player_image_id, week=week,
                     get_player_image_func=get_player_image_func,
-                    story_date=story_date,
+                    story_date=story_date, round_number=round_number,
                 )
             image_data, scene_desc, used_prompt, referenced_image_ids = rendered
 
@@ -539,18 +558,31 @@ class SceneImageService:
 
         # 获取参考图片URL
         reference_url = None
+        loaded_id = None
         if player_image_id and get_player_image_func:
-            reference_url, _ = get_player_image_func(game_id, player_image_id)
+            reference_url, loaded_id = get_player_image_func(game_id, player_image_id)
 
         diagnostic_phase = "generation"
         try:
-            image_data, prompt_used, scene_desc = self.image_client.generate_opening_illustration(
-                story_text=story_text,
-                character_info=char_info,
-                reference_image_url=reference_url,
-                size="1664*928",
-                era_constraints=era_constraints,
-            )
+            reference_ids = [player_image_id] if reference_url and player_image_id else []
+            if scene_references.uses_h3(self.image_client):
+                scene_desc, illustration = self.image_client.analyze_story_for_illustration(story_text, char_info)
+                refs = scene_references.collect(
+                    self.db, self.storage_service, game_id, scene_desc, player_name,
+                    portrait=(reference_url, loaded_id) if reference_url else None,
+                )
+                reference_ids = refs.ids
+                image_data, prompt_used = scene_references.draw(
+                    self.image_client, refs, f"开场镜头：{scene_desc}\n{illustration}\n{era_constraints}", {},
+                )
+            else:
+                image_data, prompt_used, scene_desc = self.image_client.generate_opening_illustration(
+                    story_text=story_text,
+                    character_info=char_info,
+                    reference_image_url=reference_url,
+                    size="1664*928",
+                    era_constraints=era_constraints,
+                )
 
             diagnostic_phase = "storage"
             storage_path, storage_type = self.storage_service.save_image(
@@ -573,6 +605,7 @@ class SceneImageService:
                     "character_settings": character_settings,
                     "player_name": player_name,
                     "reference_image_id": player_image_id,
+                    **({"reference_image_ids": reference_ids} if scene_references.uses_h3(self.image_client) else {}),
                 },
                 version=1,
                 is_active=True,
@@ -670,8 +703,10 @@ class SceneImageService:
                 logger.warning(f"Failed to get current illustration: {e}")
 
         has_scene_reference = bool(reference_url)
-        if not reference_url and player_image_id and get_player_image_func:
-            reference_url, _ = get_player_image_func(game_id, player_image_id)
+        portrait = None
+        if player_image_id and get_player_image_func and (not reference_url or scene_references.uses_h3(self.image_client)):
+            portrait = get_player_image_func(game_id, player_image_id)
+            reference_url = reference_url or portrait[0]
 
         try:
             if not scene_desc.strip():
@@ -684,7 +719,17 @@ class SceneImageService:
                 has_scene_reference=has_scene_reference,
             ) + "\n" + _build_image_era_constraints(character_settings, "zh")
 
-            if reference_url:
+            reference_ids = [player_image_id] if portrait and portrait[0] and player_image_id else []
+            if scene_references.uses_h3(self.image_client):
+                refs = scene_references.collect(
+                    self.db, self.storage_service, game_id, scene_desc, player_name,
+                    portrait=portrait, base=reference_url if has_scene_reference else None,
+                )
+                reference_ids = refs.ids
+                image_data, prompt_used = scene_references.draw(
+                    self.image_client, refs, combined_prompt, {"prompt_optimizer": False},
+                )
+            elif reference_url:
                 results = self.image_client.edit_image(
                     reference_image=reference_url,
                     prompt=combined_prompt,
@@ -728,6 +773,7 @@ class SceneImageService:
                     "character_settings": character_settings,
                     "player_name": player_name,
                     "reference_image_id": player_image_id,
+                    **({"reference_image_ids": reference_ids} if scene_references.uses_h3(self.image_client) else {}),
                     "user_prompt": user_prompt,
                     "regenerated_from": current_illustration_id,
                 },

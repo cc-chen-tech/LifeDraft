@@ -23,7 +23,7 @@ const RECOMMENDED_VOICE_IDS = [
   "female-yujie",
   "female-chengshu",
 ];
-const FALLBACK_VOICES: MiniMaxVoiceOption[] = [
+export const FALLBACK_VOICES: MiniMaxVoiceOption[] = [
   { voice_id: "female-shaonv", label: "少女音色", language: "普通话", group: "标准音色", recommended: true },
   { voice_id: "male-qn-qingse", label: "青涩青年音色", language: "普通话", group: "标准音色", recommended: true },
   { voice_id: "female-yujie", label: "御姐音色", language: "普通话", group: "标准音色", recommended: true },
