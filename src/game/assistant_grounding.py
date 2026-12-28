@@ -51,12 +51,12 @@ _GENERIC_PERSON_TERMS = {
 }
 _ZH_QUERY_PATTERNS = (
     re.compile(
-        r"([\u4e00-\u9fff]{2,4})(?:是谁|的职业|多大|住在哪里|去世了吗|结婚了吗)"
+        r"(?:请问|你知道|故事里|剧情里)?([\u4e00-\u9fff]{2,4})\s*(?:是谁|的职业|多大|住在哪里|去世了吗|结婚了吗)"
     ),
-    re.compile(r"(?:我和|我与)([\u4e00-\u9fff]{2,4})(?:是什么|的)?关系"),
+    re.compile(r"(?:我和|我与)([\u4e00-\u9fff]{2,4}?)(?:是什么|的)?关系"),
 )
 _EN_QUERY_PATTERN = re.compile(
-    r"\b(?:who is|what happened to|do i know)\s+([A-Z][A-Za-z'-]+(?:\s+[A-Z][A-Za-z'-]+)?)",
+    r"\b(?:who is|what happened to|do i know)\s+([A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+)?)",
     re.IGNORECASE,
 )
 _CONCRETE_TOKEN = re.compile(
@@ -89,6 +89,20 @@ class EvidenceRecord:
     effective_round: Optional[int] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
+    def mentions(self, person: str) -> bool:
+        """Search player-facing facts, never IDs, field paths or source metadata."""
+        if not person:
+            return False
+        texts = [self.fact]
+        if self.kind in {"identity", "state", "completed"}:
+            texts.append(self.subject)
+        if self.kind == "identity":
+            texts.extend(self.metadata.get("aliases", []))
+        if person.isascii():
+            pattern = re.compile(r"(?<![a-z])" + re.escape(person) + r"(?![a-z])", re.I)
+            return any(pattern.search(text) for text in texts)
+        return any(person in text for text in texts)
+
     def to_dict(self) -> Dict[str, Any]:
         result: Dict[str, Any] = {
             "kind": self.kind,
@@ -109,18 +123,16 @@ class EvidenceRecord:
 @dataclass
 class AssistantEvidence:
     records: Dict[str, EvidenceRecord] = field(default_factory=dict)
-    known_people: List[str] = field(default_factory=list)
+    queried_person: str = ""
 
     @classmethod
-    def from_player_state(cls, player_state: Any) -> "AssistantEvidence":
-        evidence = cls()
-        settings = _value(player_state, "character_settings", {})
-        if isinstance(settings, Mapping):
-            evidence._add_setting_scalars(settings)
-
+    def from_player_state(
+        cls, player_state: Any, *, queried_person: str = ""
+    ) -> "AssistantEvidence":
+        evidence = cls(queried_person=queried_person)
         life_vision = _clean(_value(player_state, "life_vision", ""))
         if life_vision:
-            evidence._add_authoritative(
+            evidence._add(
                 EvidenceRecord(
                     evidence_id="initial:life_vision",
                     kind="initial_premise",
@@ -129,6 +141,10 @@ class AssistantEvidence:
                     metadata={"authoritative_field": "player_state.life_vision"},
                 )
             )
+
+        settings = _value(player_state, "character_settings", {})
+        if isinstance(settings, Mapping):
+            evidence._add_setting_scalars(settings)
 
         ledger = _value(player_state, "continuity_ledger", {})
         if not isinstance(ledger, Mapping):
@@ -146,6 +162,14 @@ class AssistantEvidence:
                     *list(raw_identity.get("roles") or []),
                     *list(raw_identity.get("relationships") or []),
                 ]
+                description = _clean(raw_identity.get("description"))
+                if description and not contains_authoritative_financial_state(description):
+                    facts.append(description)
+                aliases = [
+                    alias
+                    for alias in _unique(raw_identity.get("aliases") or [])
+                    if not contains_authoritative_financial_state(alias)
+                ]
                 if raw_identity.get("life_status") == "deceased":
                     facts.append("已去世")
                 age = raw_identity.get("age_baseline")
@@ -158,12 +182,11 @@ class AssistantEvidence:
                         subject=canonical,
                         fact="；".join(_unique(facts)) or "权威角色身份",
                         metadata={
+                            "aliases": aliases,
                             "source": copy.deepcopy(raw_identity.get("source") or {})
                         },
                     )
                 )
-                evidence.known_people.append(canonical)
-                evidence.known_people.extend(_unique(raw_identity.get("aliases") or []))
 
         timeline = ledger.get("timeline") or []
         if isinstance(timeline, Sequence) and not isinstance(timeline, (str, bytes)):
@@ -212,12 +235,11 @@ class AssistantEvidence:
                     record_key = key if category == "facts" else f"{category}:{key}"
                     evidence._add_ledger_record("state", record_key, raw_record)
 
-        evidence.known_people = _unique(evidence.known_people)
         return evidence
 
     def _add_setting_scalars(self, settings: Mapping[str, Any]) -> None:
         def visit(value: Any, path: List[str]) -> None:
-            if len(self.records) >= MAX_EVIDENCE_RECORDS:
+            if len(self.records) >= MAX_EVIDENCE_RECORDS and not self.queried_person:
                 return
             if isinstance(value, Mapping):
                 for key, child in value.items():
@@ -269,21 +291,19 @@ class AssistantEvidence:
             record.fact,
         ):
             return
-        if len(self.records) < MAX_EVIDENCE_RECORDS:
-            self.records[record.evidence_id] = record
-
-    def _add_authoritative(self, record: EvidenceRecord) -> None:
-        """Keep numeric authorities even when verbose settings fill the evidence cap."""
+        # A full settings section must not crowd out the person being asked about.
         if len(self.records) >= MAX_EVIDENCE_RECORDS:
-            removable = next(
-                (key for key in reversed(self.records) if key.startswith("setting:")),
-                None,
-            )
-            if removable is None:
-                removable = next(reversed(self.records), None)
-            if removable is not None:
-                del self.records[removable]
-        self._add(record)
+            if not record.mentions(self.queried_person):
+                return
+            for key in reversed(self.records):
+                if key != "initial:life_vision" and not self.records[key].mentions(
+                    self.queried_person
+                ):
+                    del self.records[key]
+                    break
+            else:
+                return
+        self.records[record.evidence_id] = record
 
     def render(self, language: str = "zh") -> str:
         heading = (
@@ -317,15 +337,15 @@ class AssistantGroundingService:
     def answer(
         self, message: str, player_state: Any, *, language: str = "zh"
     ) -> GroundedAssistantAnswer:
-        evidence = AssistantEvidence.from_player_state(player_state)
-        unknown = _unknown_queried_person(message, evidence.known_people)
-        if unknown:
+        person = _queried_person(message)
+        evidence = AssistantEvidence.from_player_state(player_state, queried_person=person)
+        if person and not any(
+            record.mentions(person) for record in evidence.records.values()
+        ):
             if language == "zh":
-                reply = f"当前权威记录中没有找到“{unknown}”，我无法把这个人物当作已发生事实。"
+                reply = f"当前权威记录中没有找到“{person}”，我无法把这个人物当作已发生事实。"
             else:
-                reply = (
-                    f'I could not find "{unknown}" in the authoritative game records.'
-                )
+                reply = f'I could not find "{person}" in the authoritative game records.'
             return GroundedAssistantAnswer(reply=reply, citations=[], uncertain=True)
 
         validation_feedback = ""
@@ -352,6 +372,7 @@ class AssistantGroundingService:
         evidence_text = evidence.render(language)
         if language == "zh":
             return f"""你是只读的游戏事实助手。只能依据下面带 ID 的权威结构化证据回答。
+人物的字、号、别称可能写在关系或描述中。优先引用明确说明称谓与本名关系的证据，只有提及不能推断身份。
 禁止把故事草稿、猜测、未来计划或常识补全成已经发生的事实。
 证据不足时必须明确说无法确认。不要修改或建议修改游戏状态。
 只返回 JSON 对象：{{"reply":"给玩家的简洁回答","citations":["证据ID"],"uncertain":false}}。
@@ -390,6 +411,11 @@ specific person, event, date, and number must be directly supported by cited rec
         missing = [value for value in citations if value not in evidence.records]
         if missing:
             return None, f"unknown evidence IDs: {', '.join(missing)}"
+        cited = [evidence.records[value] for value in citations]
+        if evidence.queried_person and not any(
+            record.mentions(evidence.queried_person) for record in cited
+        ):
+            return None, "citations did not mention the person asked about"
         cited_text = "\n".join(
             json.dumps(
                 evidence.records[value].to_dict(), ensure_ascii=False, sort_keys=True
@@ -401,7 +427,7 @@ specific person, event, date, and number must be directly supported by cited rec
         ]
         if unsupported_tokens:
             return None, f"unsupported concrete values: {', '.join(unsupported_tokens)}"
-        unknown_people = _unknown_people_in_reply(reply, evidence.known_people)
+        unknown_people = _unknown_people_in_reply(reply, cited)
         if unknown_people:
             return None, f"unsupported people: {', '.join(unknown_people)}"
         if not _has_lexical_support(reply, cited_text):
@@ -424,24 +450,16 @@ specific person, event, date, and number must be directly supported by cited rec
         return GroundedAssistantAnswer(reply=reply, citations=[], uncertain=True)
 
 
-def _unknown_queried_person(message: str, known_people: Iterable[str]) -> str:
-    known = set(known_people)
+def _queried_person(message: str) -> str:
     for pattern in _ZH_QUERY_PATTERNS:
         match = pattern.search(message)
-        if match:
-            candidate = match.group(1).strip()
-            if candidate not in known and candidate not in _GENERIC_PERSON_TERMS:
-                return candidate
+        if match and match.group(1) not in _GENERIC_PERSON_TERMS:
+            return match.group(1)
     match = _EN_QUERY_PATTERN.search(message)
-    if match:
-        candidate = match.group(1).strip()
-        if candidate.casefold() not in {name.casefold() for name in known}:
-            return candidate
-    return ""
+    return match.group(1).rstrip(".") if match else ""
 
 
-def _unknown_people_in_reply(reply: str, known_people: Iterable[str]) -> List[str]:
-    known = set(known_people)
+def _unknown_people_in_reply(reply: str, cited: Sequence[EvidenceRecord]) -> List[str]:
     candidates: List[str] = []
     pattern = re.compile(
         r"([\u4e00-\u9fff]{2,3})(?=已经|曾经|目前|现在|是|与|和|住|去|来|说|结婚|去世)"
@@ -450,7 +468,7 @@ def _unknown_people_in_reply(reply: str, known_people: Iterable[str]) -> List[st
         candidate = match.group(1)
         if (
             candidate[0] in _COMMON_SURNAMES
-            and candidate not in known
+            and not any(record.mentions(candidate) for record in cited)
             and candidate not in _GENERIC_PERSON_TERMS
         ):
             candidates.append(candidate)
