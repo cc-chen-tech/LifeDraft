@@ -259,12 +259,16 @@ export default function EndingPage() {
   });
   const [showReview, setShowReview] = useState(false);
   const requestIdRef = useRef(0);
+  const requestController = useRef<AbortController | null>(null);
   const hydrated = useHydration();
 
   const loadEnding = useCallback(async () => {
     if (!gameId) return;
 
     const targetGameId = gameId;
+    requestController.current?.abort();
+    const controller = new AbortController();
+    requestController.current = controller;
     const requestId = ++requestIdRef.current;
     setRequestState({
       status: "loading",
@@ -274,7 +278,7 @@ export default function EndingPage() {
     });
 
     try {
-      const response = await api.gameplay.getEnding(targetGameId);
+      const response = await api.gameplay.getEnding(targetGameId, controller.signal);
       if (
         requestId !== requestIdRef.current ||
         useGameStore.getState().gameId !== targetGameId
@@ -333,6 +337,7 @@ export default function EndingPage() {
 
     return () => {
       requestIdRef.current += 1;
+      requestController.current?.abort();
     };
   }, [hydrated, gameId, loadEnding, router]);
 

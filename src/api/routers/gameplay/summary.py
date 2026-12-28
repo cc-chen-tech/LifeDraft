@@ -26,6 +26,7 @@ from src.api.schemas import (
     LifeSummaryProgress,
     LifeSummaryResult,
 )
+from src.api.services.ending_review import EndingReview
 from src.api.services.save_point_preview import resume_committed_session
 from src.api.session_store import session_store
 from src.game.endings import EndingEvaluator
@@ -263,41 +264,43 @@ def _generate_fallback_summary(story_history: list[dict[str, Any]], player: Any)
     return build_grounded_fallback(story_history, min(weeks) + 1, max(weeks) + 1)
 
 
-@router.get("/{game_id}/ending")
+@router.get("/{game_id}/ending", responses={202: {"model": LifeSummaryProgress}})
 async def get_ending(
     game_id: int,
     user_id: Optional[int] = Depends(get_current_user_optional),
-):
-    """Evaluate and return the game ending."""
-    session = _require_session(game_id, user_id)
-    game_loop = session.game_loop
-
-    if not game_loop.is_game_over():
+    prefer: Annotated[Optional[str], Header()] = None,
+    job_id: Optional[str] = None,
+) -> JSONResponse:
+    """Only the initial request may start work or restore a game session."""
+    session = session_store.get(game_id, user_id) if job_id is not None else _require_session(game_id, user_id)
+    job = session.ending_review if session else None
+    if session is None or (job_id is not None and (job is None or job.job_id != job_id)):
+        raise HTTPException(status_code=404, detail="ending_not_found")
+    loop = session.game_loop
+    if not loop.is_game_over():
         raise HTTPException(status_code=400, detail="Game is not over yet")
 
-    evaluator = EndingEvaluator(ai_generator=game_loop.ai_generator)
-    ending_data = evaluator.evaluate_ending(game_loop.get_state(), session.language)
-
-    # Save ending to database
-    db = get_db()
-    try:
-        # Merge life_review and achievements into final_state for persistence
-        final_state = dict(ending_data["final_stats"])
-        final_state["life_review"] = ending_data.get("life_review")
-        final_state["achievements"] = ending_data.get("achievements")
-        db.save_ending(
-            game_id,
-            final_state,
-            ending_data["ending_type"],
-            ending_data["summary"],
-            ending_data.get("achievements"),
+    if isinstance(job, EndingReview) and job.result:
+        if await asyncio.to_thread(job.available, session, loop):
+            return JSONResponse(job.result, headers={"Cache-Control": "no-store"})
+        if job_id is not None or session.retired or session.game_loop is not loop:
+            raise HTTPException(status_code=409, detail="stale_ending")
+        job = None if session.ending_review is job else session.ending_review
+    if not isinstance(job, EndingReview) or (job_id is None and job.status == "failed"):
+        job = EndingReview(game_id, user_id, None, "", 1)
+        session.ending_review = job
+        job.task = asyncio.create_task(job.generate(
+            session, loop, get_db(), EndingEvaluator(ai_generator=loop.ai_generator),
+        ))
+    if job.task and not job.task.done():
+        if prefer == "respond-async" or job_id is not None:
+            return _progress(job)
+        await asyncio.shield(job.task)
+    if session.game_loop is not loop or session.retired is True:
+        raise HTTPException(status_code=409, detail="stale_ending")
+    if job.result is None:
+        raise HTTPException(
+            status_code=job.error_status,
+            detail="stale_ending" if job.error_status == 409 else "incomplete_ending",
         )
-
-        # Server session management: game ended, clear active game
-        if user_id:
-            db.clear_active_game(user_id)
-            logger.info(f"Cleared active game for user {user_id} (game ended)")
-    except Exception as e:
-        logger.error(f"Failed to save ending: {e}")
-
-    return ending_data
+    return JSONResponse(job.result, headers={"Cache-Control": "no-store"})

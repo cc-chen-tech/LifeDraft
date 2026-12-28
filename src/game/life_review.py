@@ -6,6 +6,7 @@ Backend-generated comprehensive life review data.
 from typing import Any, Dict, List
 
 from src.game.achievements import Achievement
+from src.game.ending_history import daily_curves
 from src.game.state import PlayerState
 
 
@@ -82,9 +83,10 @@ class LifeReviewGenerator:
                 turning_points.append(
                     {
                         "week": r.get("week", i),
-                        "description": r.get("summary", r.get("event_description", "重要时刻"))[
-                            :50
-                        ],
+                        "description": (
+                            r.get("summary") or r.get("event_description")
+                            or ("重要时刻" if self.language == "zh" else "Turning point")
+                        )[:50],
                         "impact_score": min(impact / 50, 1.0),
                     }
                 )
@@ -96,6 +98,9 @@ class LifeReviewGenerator:
     def _build_resource_curves(self, player: PlayerState) -> Dict[str, List[int]]:
         """Build resource curves over time."""
         from config.settings import settings
+
+        if player.round_history and "weekly_decay" in player.round_history[0]:
+            return daily_curves(player)
 
         weeks = player.week + 1
         energy_curve = [settings.INITIAL_ENERGY]

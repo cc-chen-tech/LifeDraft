@@ -94,6 +94,13 @@ class GameDatabase:
         """Save game ending."""
         return self._game_repo.save_ending(game_id, final_state, ending_type, summary, achievements)  # type: ignore[no-any-return]
 
+    def ending_for(
+        self, game_id: int, user_id: Optional[int], signature: str,
+        guard: Callable[[Session], bool], result: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return only a final review of the current saved story."""
+        return self._game_repo.ending_for(game_id, user_id, signature, guard, result)
+
     # ==================== State Read/Write ====================
 
     def save_state(self, game_id: int, player_state: PlayerState) -> None:

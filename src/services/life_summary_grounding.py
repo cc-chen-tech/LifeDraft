@@ -64,10 +64,19 @@ def _summary_output_limit(history: Sequence[StoryItem]) -> int:
     return min(_LIFE_SUMMARY_OUTPUT_MAX_CHARS, max(500, len(_source_text(history)) // 4))
 
 
-def evidence_prompt(part: Evidence, *, final: bool) -> str:
+def evidence_prompt(part: Evidence, *, final: bool, language: str = "zh") -> str:
     """One bounded request, never a lossy projection of a larger input."""
     if len(part.text) > EVIDENCE_MAX_CHARS:
         raise ValueError("Split life history before generating a summary")
+    if language == "en":
+        return (
+            f"Review this part of the story from weeks {part.start_week} to {part.end_week} "
+            f"(at most {part.elapsed_days} days). {part.fragment} "
+            "In at most 120 English words, keep key decisions, consequences, relationships and "
+            "unresolved events. Do not invent facts, amounts, metrics or legal outcomes. "
+            "Transitions are not facts. The week and day labels are for ordering only.\n\n"
+            f"{part.text}"
+        )
     label = range_label(part.start_week, part.end_week)
     heading = "阶段摘要" if part.sources else "故事证据"
     purpose = (
@@ -226,21 +235,22 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     return bool(set(_NUMBER_PATTERN.findall(body)) - set(_NUMBER_PATTERN.findall(facts)))
 
 
-def validated_summary(summary: str, part: Evidence) -> Optional[str]:
+def validated_summary(summary: str, part: Evidence, *, language: str = "zh") -> Optional[str]:
     """Only a valid provider result may be cached or used by a parent stage."""
     if not isinstance(summary, str):
         return None
     summary = summary.strip()
+    limit = 4096 if language == "en" else _LIFE_SUMMARY_OUTPUT_MAX_CHARS
     if (
         not summary
-        or len(summary) > _LIFE_SUMMARY_OUTPUT_MAX_CHARS
+        or len(summary) > limit
         or not usable_summary(summary)
         or _unsafe_claim(summary)
         or _unsupported_fact(summary, part)
     ):
         return None
-    guarded = apply_professional_risk_guardrail(summary, language="zh")
-    return guarded if len(guarded) <= _LIFE_SUMMARY_OUTPUT_MAX_CHARS else None
+    guarded = apply_professional_risk_guardrail(summary, language=language)
+    return guarded if len(guarded) <= limit else None
 
 
 def validate_or_fallback_life_summary(

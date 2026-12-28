@@ -901,7 +901,7 @@ export interface paths {
         };
         /**
          * Get Ending
-         * @description Evaluate and return the game ending.
+         * @description Only the initial request may start work or restore a game session.
          */
         get: operations["get_ending_api_games__game_id__ending_get"];
         put?: never;
@@ -5443,8 +5443,12 @@ export interface operations {
     };
     get_ending_api_games__game_id__ending_get: {
         parameters: {
-            query?: never;
-            header?: never;
+            query?: {
+                job_id?: string | null;
+            };
+            header?: {
+                prefer?: string | null;
+            };
             path: {
                 game_id: number;
             };
@@ -5459,6 +5463,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Accepted */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifeSummaryProgress"];
                 };
             };
             /** @description Validation Error */

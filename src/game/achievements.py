@@ -215,7 +215,7 @@ class AchievementEngine:
 
     def __init__(self, language: str = "zh"):
         self.language = language
-        self._unlocked: set = set()
+        self._unlocked: set[str] = set()
 
     def evaluate(self, player_state: PlayerState) -> List[Achievement]:
         """Evaluate all achievements against player state."""
@@ -262,7 +262,13 @@ class AchievementEngine:
         if ach_id == "contrarian":
             return self._contrarian_check(player)
         if ach_id == "enlightened":
-            return len(player.decision_history) >= player.week > 0
+            if not len(player.decision_history) == player.week > 0:
+                return False
+            # Early choice logs recorded only the choice text.
+            weeks = [item.get("week") for item in player.decision_history]
+            return all(week is None for week in weeks) or (
+                all(type(week) is int for week in weeks) and len(set(weeks)) == player.week
+            )
 
         # Relationships
         if ach_id == "social_butterfly":
@@ -323,10 +329,11 @@ class AchievementEngine:
         """Check if player recovered from low energy."""
         if player.energy < 80:
             return False
-        # 检查历史中是否有低谷
-        for r in player.round_history[: len(player.round_history) // 2]:
-            effects = r.get("effects", {})
-            if effects.get("energy", 100) < 30:
+        # Effects are deltas, not an observed energy score.
+        energy = player.energy
+        for r in reversed(player.round_history):
+            energy -= r.get("effects", {}).get("energy", 0)
+            if energy < 30:
                 return True
         return False
 
@@ -348,6 +355,11 @@ class AchievementEngine:
         if not player.decision_history:
             return False
         for d in player.decision_history:
+            index = d.get("choice_option_index")
+            if type(index) is int:
+                if index == 0:
+                    return False
+                continue
             choice = str(d.get("choice", ""))
             # 简化：假设第一个选项通常包含 A/1/第一个
             if choice in ["A", "1", "第一个"] or choice.startswith("A."):
