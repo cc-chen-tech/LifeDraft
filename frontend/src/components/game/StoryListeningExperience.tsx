@@ -1705,6 +1705,7 @@ function StoryListeningSession({
         </div>
         <StoryReadingPane key={storyText} id={transcriptId} paragraphs={paragraphs} active={activeParagraph}
           paragraphProgress={paragraphDurationMs > 0 ? positionMs / paragraphDurationMs : 0}
+          playback={status === "playing" || status === "paused" ? status : "idle"}
           open={transcriptOpen} onListen={chooseParagraph}
           onReadingEnd={hasChoices && choiceSheet === "waiting" ? revealChoices : undefined} />
 

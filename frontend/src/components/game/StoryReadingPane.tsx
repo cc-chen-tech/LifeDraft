@@ -8,12 +8,15 @@ interface Props {
   paragraphs: string[];
   active: number;
   paragraphProgress: number;
+  playback: "playing" | "paused" | "idle";
   open: boolean;
   onListen: (index: number) => void;
   onReadingEnd?: () => void;
 }
 
-export function StoryReadingPane({ id, paragraphs, active, paragraphProgress, open, onListen, onReadingEnd }: Props) {
+export function StoryReadingPane({
+  id, paragraphs, active, paragraphProgress, playback, open, onListen, onReadingEnd,
+}: Props) {
   const pane = useRef<HTMLElement>(null);
   const playing = useRef<HTMLButtonElement>(null);
   const [browsing, setBrowsing] = useState(false);
@@ -34,33 +37,73 @@ export function StoryReadingPane({ id, paragraphs, active, paragraphProgress, op
     return () => window.clearTimeout(timer);
   }, [canReveal]);
 
-  useLayoutEffect(() => {
-    if (!open || browsing || !playing.current || !pane.current) return;
-    const box = pane.current.getBoundingClientRect();
-    // Clear the mobile dock once when entering a long paragraph. Subsequent
-    // playback updates should only scroll the text, never pull the page back.
-    if (playing.current.getBoundingClientRect().height > box.height && box.top >= 0 && box.top < window.innerHeight) {
-      pane.current.scrollIntoView({ block: "nearest" });
-    }
-  }, [active, browsing, open]);
+  const followLine = useEffectEvent(() => {
+    const container = pane.current;
+    const row = playing.current;
+    if (!open || browsing || !container || !row || container.scrollHeight <= container.clientHeight) return;
+
+    // The audio clock gives a position within the paragraph. Locate that
+    // character in the actual layout, including wraps and short dialogue lines.
+    const text = row.firstChild;
+    if (!(text instanceof Text) || !text.length) return;
+    const index = Math.max(0, Math.min(text.length - 1, Math.floor(paragraphProgress * text.length)));
+    const range = document.createRange();
+    range.setStart(text, index);
+    range.setEnd(text, index + 1);
+    const glyph = range.getBoundingClientRect();
+    if (!glyph.height) return;
+
+    // Use one grid for the whole transcript. Crossing a paragraph boundary
+    // shouldn't move the next paragraph all the way to the top.
+    const box = container.getBoundingClientRect();
+    const lineHeight = parseFloat(getComputedStyle(row).lineHeight) || glyph.height;
+    const visibleLines = box.height / lineHeight;
+    const step = lineHeight * (visibleLines >= 8 ? 3 : visibleLines >= 4 ? 2 : 1);
+    const center = container.scrollTop + glyph.top - box.top + glyph.height / 2;
+    const target = Math.round((center - box.height / 2) / step) * step;
+    const top = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, target));
+    const distance = top - container.scrollTop;
+    if (Math.abs(distance) < 1) return;
+    const smooth = playback === "playing" && distance > 0 && distance <= step + 1
+      && !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    container.scrollTo({ top, behavior: smooth ? "smooth" : "instant" });
+  });
 
   useLayoutEffect(() => {
-    if (!open || browsing || !playing.current || !pane.current) return;
-    const box = pane.current.getBoundingClientRect();
-    const row = playing.current.getBoundingClientRect();
-    if (row.top >= box.top && row.bottom <= box.bottom) return;
-
-    // Estimate the spoken line from the paragraph clock. Move in whole lines
-    // so the text stays still between lines, and stop at the last screenful.
-    let offset = 0;
-    if (row.height > box.height) {
-      const lineHeight = parseFloat(getComputedStyle(playing.current).lineHeight) || 1;
-      const centered = row.height * paragraphProgress - box.height / 2;
-      offset = Math.max(0, Math.min(row.height - box.height, Math.round(centered / lineHeight) * lineHeight));
-    }
-    const delta = row.top - box.top + offset;
-    if (Math.abs(delta) >= 1) pane.current.scrollTo?.({ top: pane.current.scrollTop + delta });
+    followLine();
   }, [active, browsing, open, paragraphProgress]);
+
+  const started = playback !== "idle";
+  useLayoutEffect(() => {
+    const container = pane.current;
+    const row = playing.current;
+    if (!open || browsing || !container || !row) return;
+    const cover = container.parentElement?.querySelector(".reader-cover");
+    const revealPane = () => {
+      // A late illustration may push even the first line below the screen.
+      // Leave the page alone before playback or while inspecting the cover.
+      if (!started || cover?.querySelector("details[open]")) return;
+      const box = container.getBoundingClientRect();
+      const readerTop = cover?.getBoundingClientRect().top ?? box.top;
+      if (box.top < 0 || readerTop >= window.innerHeight || row.getBoundingClientRect().height <= box.height) return;
+      // scrollIntoView handles the dock margin differently in Chrome and WebKit.
+      // Move only the part hidden by the dock or browser chrome.
+      const viewport = window.visualViewport;
+      const bottom = viewport ? viewport.offsetTop + viewport.height : window.innerHeight;
+      const clearance = parseFloat(getComputedStyle(container).scrollMarginBottom) || 0;
+      const overlap = box.bottom + clearance - bottom;
+      if (overlap > 0) window.scrollBy({ top: Math.ceil(overlap), behavior: "instant" });
+    };
+    revealPane();
+    const observer = new ResizeObserver(() => {
+      revealPane();
+      followLine();
+    });
+    observer.observe(container);
+    observer.observe(row);
+    if (cover) observer.observe(cover);
+    return () => observer.disconnect();
+  }, [active, browsing, open, started]);
 
   function follow(target: HTMLButtonElement | null) {
     target?.focus({ preventScroll: true });

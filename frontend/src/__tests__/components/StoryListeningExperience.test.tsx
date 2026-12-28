@@ -1317,7 +1317,13 @@ describe("StoryListeningExperience", () => {
     };
   }
 
-  it("follows system speech boundaries within a long paragraph and ignores cancelled speech", async () => {
+  it.each([
+    { visibleLines: 3, firstMoveAt: 3, step: 1 },
+    { visibleLines: 6, firstMoveAt: 5, step: 2 },
+    { visibleLines: 9, firstMoveAt: 7, step: 3 },
+  ])("follows system speech by $step lines in a $visibleLines-line pane and ignores cancelled speech", async ({
+    visibleLines, firstMoveAt, step,
+  }) => {
     const { spoken, restore } = captureBrowserNarration();
     voiceApi.requestReading.mockRejectedValueOnce(new Error("unavailable"));
     try {
@@ -1326,13 +1332,31 @@ describe("StoryListeningExperience", () => {
       fireEvent.click(await screen.findByRole("button", { name: "使用系统朗读" }));
       const pane = screen.getByRole("region", { name: "故事正文" });
       const row = screen.getByRole("button", { name: text });
-      jest.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 200));
+      // Twenty lines of twenty characters. Supply the layout that jsdom lacks.
+      const height = visibleLines * 40;
+      row.style.lineHeight = "40px";
+      Object.defineProperties(pane, { clientHeight: { value: height }, scrollHeight: { value: 800 } });
+      jest.spyOn(pane, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, height));
       jest.spyOn(row, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, -pane.scrollTop, 320, 800));
+      const range = document.createRange();
+      range.getBoundingClientRect = () => new DOMRect(0, Math.floor(range.startOffset / 20) * 40 - pane.scrollTop, 16, 40);
+      jest.spyOn(document, "createRange").mockReturnValue(range);
       pane.scrollTo = (({ top }: ScrollToOptions) => { pane.scrollTop = top ?? 0; }) as typeof pane.scrollTo;
       fireEvent.click(row);
       act(() => spoken[0].onstart?.(new Event("start") as SpeechSynthesisEvent));
-      act(() => spoken[0].onboundary?.({ charIndex: 390 } as SpeechSynthesisEvent));
-      expect(pane.scrollTop).toBe(600);
+      const readLine = (line: number) => act(() => {
+        spoken[0].onboundary?.({ charIndex: (line - 1) * 20 } as SpeechSynthesisEvent);
+      });
+      readLine(firstMoveAt - 1);
+      expect(pane.scrollTop).toBe(0);
+      readLine(firstMoveAt);
+      expect(pane.scrollTop).toBe(step * 40);
+      readLine(firstMoveAt + step - 1);
+      expect(pane.scrollTop).toBe(step * 40);
+      readLine(firstMoveAt + step);
+      expect(pane.scrollTop).toBe(2 * step * 40);
+      readLine(20);
+      expect(pane.scrollTop).toBe(800 - height);
       fireEvent.click(row);
       expect(pane.scrollTop).toBe(0);
       act(() => spoken[0].onboundary?.({ charIndex: 399 } as SpeechSynthesisEvent));
