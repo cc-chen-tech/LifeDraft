@@ -595,3 +595,157 @@ def test_option_recovery_does_not_infer_events_from_unconfirmed_context(language
     assert len(event.options) == 3 and sum(bool(o.likely_choice) for o in event.options) == 1
     for option in event.options:
         assert all(fragment not in option.text.lower() for fragment in unfounded)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("slot,command", [
+    (0, "按下保存游戏按钮"),
+    (1, "点击存档按钮，以保存进度"),
+    (2, "点击结束回合；"),
+    (0, "选择存档以保存进度"),
+])
+def test_interface_slot_replaced_locally_without_rewriting_other_choices(
+    caplog, enabled, slot, command,
+):
+    from config.feature_flags import set_feature
+    from src.ai.story_cache import is_interface_option
+    from src.observability.story_delivery import delivery_scope
+
+    set_feature("protect_narrative_candidates", enabled)
+    choices = json.loads(_options())["options"]
+    choices[slot].update(text=command, effects={"energy": 19})
+    with caplog.at_level(logging.INFO, logger="diagnostic"), _round(
+        _STORY, _REVIEW, json.dumps({"options": choices})
+    ) as (generate, args, tracker, requests, chunks), delivery_scope(None, "daily") as delivery:
+        args["player_state"]["day_history"] = [{"choice": "先观察局势变化"}]
+        event = generate(**args)
+        delivery.finish("delivered")
+
+    assert event.event_description == _STORY and chunks == [_STORY]
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (1, 1, 1)
+    assert len(requests) == 3 and len(event.options) == 3
+    assert sum(o.likely_choice for o in event.options) == 1
+    assert all(o.transition_text for o in event.options)
+    if not enabled:
+        assert [o.text for o in event.options] == [o["text"] for o in choices]
+        assert event.delivery_notice is None
+        return
+    assert not any(is_interface_option(o.text) for o in event.options)
+    for i, option in enumerate(event.options):
+        if i != slot:
+            assert option.text == choices[i]["text"] and option.effects == choices[i]["effects"]
+    if slot != 0:
+        assert event.options[0].likely_choice
+    assert event.options[slot].text == "与当事人确认细节"
+    assert event.options[slot].effects == {"mood": 2}
+    assert event.delivery_notice and "1 个选项" in event.delivery_notice.reason
+    assert delivery.counts.option_fallback is True
+    assert any(
+        d.get("reason") == "option_unsafe" and d["used_fallback"] and d["count"] == 1
+        for d in _option_diagnostics(caplog)
+    )
+
+
+def test_interface_choice_in_supplement_cannot_request_a_third_batch_or_change_recommendation():
+    first = json.loads(_options())
+    first["options"].pop()
+    replacement = {"text": "按下保存游戏按钮", "likely_choice": True, "effects": {"energy": 19}}
+    with _round(
+        _STORY, _REVIEW, json.dumps(first), json.dumps({"options": [replacement]})
+    ) as (generate, args, tracker, requests, chunks):
+        event = generate(**args)
+    assert event.event_description == _STORY and chunks == [_STORY]
+    assert (tracker.prose_calls, tracker.validation_calls, tracker.option_calls) == (1, 1, 2)
+    assert len(requests) == 4
+    assert [o.text for o in event.options] == [*_CHOICES[:2], "先观察局势变化"]
+    assert [o.likely_choice for o in event.options] == [True, False, False]
+    assert event.delivery_notice and "1 个选项" in event.delivery_notice.reason
+
+
+@pytest.mark.parametrize("daily", [False, True])
+def test_interface_slot_uses_screened_surplus_even_when_local_pool_is_exhausted(daily, caplog):
+    from src.ai.option_generator import OptionGenerator
+    from src.observability.story_delivery import delivery_scope
+
+    pool = ["先观察局势变化", "与当事人确认细节", "保留余地再做决定"]
+    pool.extend(o.text for o in OptionGenerator._build_diverse_contingency_options("zh"))
+    choices = [
+        {"text": "按下保存游戏按钮", "effects": {"energy": 17}},
+        {"text": pool[12], "effects": {"knowledge": 7}, "likely_choice": True},
+        {"text": pool[13], "effects": {"energy": -10}},
+        *({"text": text, "effects": {}} for text in pool[14:]),
+        {"text": "点击结束回合；", "effects": {"mood": 5}},
+        {"text": pool[12], "effects": {"energy": 20}},
+        {"text": pool[0], "effects": {"mood": 12}},
+        {"text": "将信收进木盒", "effects": {"mood": 3}, "likely_choice": True},
+    ]
+    with caplog.at_level(logging.INFO, logger="diagnostic"), _round(
+        _STORY, _REVIEW, json.dumps({"options": choices})
+    ) as (generate, args, tracker, requests, chunks), delivery_scope(
+        None, "daily" if daily else "weekly"
+    ) as delivery:
+        state = args["player_state"]
+        if not daily:
+            state.pop("timeline")
+            state.pop("timeline_version")
+        state["day_history" if daily else "decision_history"] = [{"choice": t} for t in pool[:12]]
+        event = generate(**args)
+        delivery.finish("delivered")
+
+    assert chunks == [_STORY] and event.event_description == _STORY
+    assert len(requests) == 3 and tracker.prose_calls == tracker.option_calls == 1
+    assert [o.text for o in event.options] == ["将信收进木盒", pool[12], pool[13]]
+    assert [o.effects for o in event.options] == [choices[i]["effects"] for i in (-1, 1, 2)]
+    assert [o.likely_choice for o in event.options] == [False, True, False]
+    assert event.delivery_notice is None and delivery.counts.option_fallback is False
+    assert any(
+        d.get("reason") == "option_unsafe" and not d["used_fallback"] and d["count"] == 0
+        for d in _option_diagnostics(caplog)
+    )
+
+
+@pytest.mark.parametrize("supplement", [False, True])
+def test_interface_slot_retains_surplus_recommendation_and_counts_only_local_fill(supplement):
+    batch = [
+        {"text": "按下保存游戏按钮", "effects": {"energy": 17}},
+        {"text": _CHOICES[1], "effects": {"knowledge": 7}},
+        {"text": "点击结束回合；", "effects": {"mood": 5}},
+        {"text": _CHOICES[2], "effects": {"mood": 3}, "likely_choice": True},
+    ]
+    responses = [batch[:2], batch[2:]] if supplement else [batch]
+    with _round(
+        _STORY, _REVIEW, *(json.dumps({"options": options}) for options in responses)
+    ) as (generate, args, tracker, requests, chunks):
+        event = generate(**args)
+
+    assert chunks == [_STORY] and len(requests) == len(responses) + 2
+    assert tracker.prose_calls == 1 and tracker.option_calls == len(responses)
+    assert [o.text for o in event.options] == [_CHOICES[2], _CHOICES[1], "先观察局势变化"]
+    assert [o.likely_choice for o in event.options] == [True, False, False]
+    assert event.delivery_notice and "1 个选项" in event.delivery_notice.reason
+
+
+@pytest.mark.parametrize("daily", [False, True])
+@pytest.mark.parametrize("mark", ["\ufe0f", "\u200b"])
+def test_interface_surplus_uses_a_check_key_and_keeps_the_authored_emoji(daily, mark):
+    command = "按下保存游戏按钮"
+    masked = command + mark if mark == "\ufe0f" else command[:3] + mark + command[3:]
+    legitimate = "收起带着🕊️印章的信封"
+    batch = json.loads(_options())["options"]
+    batch[0]["text"] = command
+    batch.extend([
+        {"text": masked, "effects": {"energy": 12}},
+        {"text": legitimate, "effects": {"knowledge": 2}},
+    ])
+    with _round(
+        _STORY, _REVIEW, json.dumps({"options": batch})
+    ) as (generate, args, tracker, requests, chunks):
+        if not daily:
+            args["player_state"].pop("timeline")
+            args["player_state"].pop("timeline_version")
+        event = generate(**args)
+
+    assert len(requests) == 3 and tracker.option_calls == 1 and chunks == [_STORY]
+    assert [o.text for o in event.options] == [legitimate, *_CHOICES[1:]]
+    assert event.options[0].effects == {"knowledge": 2}
+    assert event.delivery_notice is None
