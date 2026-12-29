@@ -130,7 +130,19 @@ class _Completion:
     usage: ProviderUsage = field(default_factory=ProviderUsage)
     error: Optional[Exception] = None
 
-    def chunks(self) -> Iterator[Any]:
+    def terminal_error(self, *, has_text: bool, continuation: bool = False) -> Optional[Exception]:
+        # A continuation requires an actual prefix. Empty success is
+        # neither a story nor permission to publish a detached suffix.
+        if not continuation and self.finish_reason in ("stop", "length") and not has_text:
+            return InvalidResponseEmptyText("Invalid response: empty output")
+        if self.finish_reason == "length" or (continuation and (self.finish_reason != "stop" or not has_text)):
+            return AIResponseTruncatedError(self.max_tokens)
+        if self.finish_reason != "stop":
+            return ValueError("AI response missing a normal finish reason")
+        return None
+
+    def chunks(self, *, raw: bool = False) -> Iterator[Any]:
+        has_text = False
         try:
             for chunk in self.response:
                 self.window.remaining()
@@ -161,10 +173,16 @@ class _Completion:
                     ):
                         raise InvalidResponseMessage("Invalid response delta")
                     self.output_size += len(value or "")
+                    if raw and not has_text and value:
+                        has_text = not value.isspace()
                 yield chunk
         except json.JSONDecodeError:
             raise InvalidResponseEnvelope("Invalid response stream JSON") from None
         self.window.remaining()
+        if raw:
+            # A raw caller owns all frames, including stop and usage. Only
+            # classify the attempt after exhaustion, without replay or repair.
+            self.error = self.terminal_error(has_text=has_text)
 
 
 class AIClient:
@@ -448,7 +466,7 @@ class AIClient:
                 # Prime the generator so even close() before the first chunk
                 # releases the provider slot and records cancellation.
                 yield None
-                yield from completion.chunks()
+                yield from completion.chunks(raw=True)
 
         stream = iter_with_telemetry()
         next(stream)
@@ -625,17 +643,11 @@ class AIClient:
                 content = value or ""
                 part.output_size = len(content)
 
-            # A continuation requires an actual prefix. Empty success is
-            # neither a story nor permission to publish a detached suffix.
-            if not continuation_index and part.finish_reason in ("stop", "length") and not content.strip():
-                raise InvalidResponseEmptyText("Invalid response: empty output")
-
-            if part.finish_reason == "length" or (
-                continuation_index and (part.finish_reason != "stop" or not content.strip())
-            ):
-                part.error = AIResponseTruncatedError(part.max_tokens)
-            elif part.finish_reason != "stop":
-                part.error = ValueError("AI response missing a normal finish reason")
+            part.error = part.terminal_error(
+                has_text=bool(content.strip()), continuation=bool(continuation_index)
+            )
+            if isinstance(part.error, InvalidResponseEmptyText):
+                raise part.error
 
         self._emit_usage(part.usage.counts, part.model, streamed, usage_callback)
         if part.finish_reason in ("length", "content_filter"):

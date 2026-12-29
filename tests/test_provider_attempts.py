@@ -1084,6 +1084,47 @@ def test_malformed_terminal_keeps_usage_and_reason(endpoint: Endpoint, reason):
     assert len(endpoint.requests) == tracker.total_calls == 1 and shown == ["序章。"]
 
 
+@pytest.mark.parametrize("fragments,reason,usage,expected", [
+    ([], None, False, "invalid_output"),
+    ([], None, True, "invalid_output"),
+    ([""], "stop", True, "invalid_output"),
+    (["\n", "\u3000\t"], "stop", True, "invalid_output"),
+    ([" "], "length", True, "invalid_output"),
+    (["还没有"], "length", True, "truncated"),
+    (["第一句。"], "content_filter", True, "invalid_output"),
+    (["A private ending."], None, True, "invalid_output"),
+    (["第一句。"], "unlisted-reason", True, "invalid_output"),
+    (["\n", "第一", "句。", "\t"], "stop", True, None),
+    (["A private ending."], "stop", False, None),
+])
+def test_raw_stream_reports_the_text_outcome_without_rewriting_sdk_chunks(
+    endpoint: Endpoint, fragments: list[str], reason: str | None, usage: bool, expected: str | None
+) -> None:
+    frames: list[dict[str, Any]] = [
+        {"choices": [{"index": 0, "delta": {"content": text}}]} for text in fragments
+    ]
+    if reason:
+        frames.append({"choices": [{"index": 0, "finish_reason": reason}]})
+    if usage:
+        frames.append({"choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}})
+    data = "".join(f"data: {json.dumps(f)}\n\n" for f in frames) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=data, error_content_type="text/event-stream"))
+    tracker = tracker_for()
+    chunks = list(endpoint.client.stream("system", "private request", generation_tracker=tracker))
+    assert len(chunks) == len(frames)
+    assert [c.choices[0].delta.content for c in chunks[:len(fragments)]] == fragments
+    if reason:
+        assert chunks[len(fragments)].choices[0].finish_reason == reason
+    event, = endpoint.events
+    assert len(endpoint.requests) == tracker.total_calls == 1
+    assert event["output_size"] == sum(map(len, fragments))
+    assert event["total_tokens"] == (11 if usage else None)
+    assert event["finish_reason"] == ("unknown" if reason == "unlisted-reason" else reason)
+    assert event["outcome"] == ("failure" if expected else "success")
+    assert event["error_kind"] == expected
+    assert "private" not in json.dumps(event) and "unlisted-reason" not in json.dumps(event)
+
+
 @pytest.mark.parametrize("annotated", [False, True])
 def test_opening_accepts_terminal_without_delta_and_annotation(endpoint: Endpoint, annotated):
     from src.ai.narrative_body import opening_stream
