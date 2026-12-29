@@ -16,7 +16,7 @@ from src.ai.narrative import (
     ConflictTower,
     WorldBreathingEngine,
 )
-from src.game.daily_timeline import narrative_week
+from src.game.daily_timeline import is_first_daily_day, narrative_week
 from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
 
 Record = dict[str, Any]
@@ -44,6 +44,8 @@ def daily_records(state: Mapping[str, Any]) -> list[Record]:
 
 
 def recent_decisions(state: Mapping[str, Any]) -> list[Record]:
+    if is_first_daily_day(state.get("timeline")):
+        return []
     days = daily_records(state)
     if not days:
         return _records(state.get("decision_history"))
