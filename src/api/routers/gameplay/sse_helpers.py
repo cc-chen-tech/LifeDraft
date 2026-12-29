@@ -779,13 +779,20 @@ def _generation_failure(
         and isinstance(operation.key, EventGenerationKey) and operation.key.restoring_daily_choices
     ):
         failure.update(_unverified_choices_failure(game_loop))
-    elif isinstance(exc, CurrentStoryRetained):
+    elif isinstance(exc, CurrentStoryRetained) or (
+        isinstance(exc, StoryGenerationFailure) and exc.attempts_used > 0
+        and failure["code"] != GenerationFailureCode.PERSISTENCE_FAILED.value
+        and isinstance(operation.key, EventGenerationKey) and operation.key.stage == "daily"
+        and operation.key.resolved_mode == "replace_current"
+        and operation.key.base_event_id and operation.key.base_revision > 0
+    ):
+        # Both subscribers recheck the saved source before showing this message.
         english = game_loop.language == "en"
         failure.update(
             retained_current=True,
             summary=(
-                "No new story passed the checks. Your original chapter and choices are unchanged."
-                if english else "未生成合格的新故事，已保留原章节和选项。"
+                "A new story could not be generated. Your original chapter and choices are unchanged."
+                if english else "这次未能生成新故事，已保留原章节和选项。"
             ),
             detail=(
                 "Continue reading or try again later."

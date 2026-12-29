@@ -479,6 +479,7 @@ async def test_save_refusal_during_replacement_leaves_a_claimed_prefetch_usable(
                     else await api.get(url)
                 )
         assert response.status_code == 500 or "event: error" in response.text
+        assert "已保留原章节" not in response.text and "retained_current" not in response.text
         assert len(calls) == 3 and snapshots(game_id) == before
         assert _ready(task, token, _next_event())
 

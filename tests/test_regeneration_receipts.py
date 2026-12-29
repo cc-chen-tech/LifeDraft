@@ -1081,11 +1081,12 @@ async def test_model_can_still_replace_the_first_day(provider, stream):
 
 @pytest.mark.parametrize("stream", [True, False])
 @pytest.mark.parametrize("provider", [(("于谦拿出智能手机拍照。", "stop"),)], indirect=True)
-async def test_retained_opening_must_still_be_the_current_version(provider, stream):
+@pytest.mark.parametrize("first_day", [True, False])
+async def test_retained_day_must_still_be_the_current_version(provider, stream, first_day):
     from tests.story_snapshot_fixture import install_newer
 
     requests, entered, release = provider
-    with game_session(True, first_day=True) as (game, user, reload_session):
+    with game_session(True, first_day=first_day) as (game, user, reload_session):
         loop = reload_session().game_loop
         async with client(user) as api:
             release.clear()
@@ -1147,13 +1148,11 @@ async def test_daily_replacement_preserves_a_saved_story_with_partial_choices(
                 assert completed(replay) == event
             else:
                 assert snapshots(game) == before
-                if first_day:
-                    assert "已保留原章节" in result.text
+                assert "已保留原章节" in result.text
                 if stream:
                     assert "event: story" not in result.text and "event: complete" not in result.text
                 else:
-                    # Only a rejected local opening has a distinct retention response.
-                    assert result.status_code == (503 if first_day else 500)
+                    assert result.status_code == 503
                 assert visible == restored.current_event.model_dump() == saved
                 assert reload_session().game_loop.current_event.model_dump() == saved
                 stale(await regenerate(api, game, op, stream=not stream, source=source))
@@ -1248,3 +1247,73 @@ async def test_refresh_must_not_overwrite_a_saved_day_without_verified_choices(
                 assert hint in response.json()["detail"]
             assert saved["event_description"] not in response.text and "旧错误" not in response.text
             assert reload_session().game_loop.player_state.current_event_data == saved
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize(
+    "language,provider,code",
+    [
+        ("en", (("Mara opened the gate. Click End Turn to continue.", "stop"),), "RETRY_EXHAUSTED"),
+        ("zh", (("", "stop"),), "EMPTY_OUTPUT"),
+        ("zh", (("于谦突然听到窗外有人说", "length"),), "RETRY_EXHAUSTED"),
+    ],
+    indirect=["provider"],
+    ids=["instruction", "empty", "truncated"],
+)
+async def test_failed_day_replacement_reports_the_unchanged_saved_chapter(
+    provider, stream, language, code
+):
+    with game_session(True, language=language) as (game, user, reload_session):
+        original = reload_session().game_loop.current_event.model_dump()
+        before = snapshots(game)
+        async with client(user) as api:
+            response = await regenerate(api, game, str(uuid4()), stream=stream)
+        assert provider[0] and snapshots(game) == before
+        assert reload_session().game_loop.current_event.model_dump() == original
+        assert ("original chapter" if language == "en" else "已保留原章节") in response.text
+        if stream:
+            assert "event: story" not in response.text and "event: complete" not in response.text
+            error = json.loads(response.text.split("event: error\ndata: ")[1].splitlines()[0])
+            assert error["code"] == code and error["attempts_used"] > 0
+            assert error["retained_current"] is True and error["retryable"] is True
+        else:
+            assert response.status_code == 503
+
+
+@pytest.mark.parametrize("provider", [GENERATION + (("于谦拿出智能手机拍照。", "stop"),) * 4], indirect=True)
+@pytest.mark.parametrize("signed", [True, False])
+async def test_delayed_failure_cannot_claim_unchanged_choices_after_same_version_restore(
+    provider, signed
+):
+    from src.api.routers.gameplay.sse_helpers import stream_regenerate, wait_for_event_generation
+    from src.api.services.regeneration_receipts import regeneration_digest
+    from src.game.story_edit import story_source_digest
+
+    with game_session(True, current=False) as (game, user, reload_session):
+        loop = reload_session().game_loop
+        async with client(user) as api:
+            original = await api.post(f"/api/games/{game}/event-sync")
+        assert original.status_code == 200 and len(provider[0]) == 3
+        saved = original.json()
+        loop.player_state.current_event_data = {**saved, "options": []}
+        assert get_game_db().save_game_progress(game, loop.player_state)
+        session = reload_session()
+        loop = session.game_loop
+        assert loop.current_event.options == []
+        before = snapshots(game)
+        frames = stream_regenerate(
+            loop, game, session,
+            regeneration_digest=regeneration_digest(str(uuid4()), game, user),
+            source_digest=story_source_digest(loop.current_event) if signed else None,
+        )
+        assert "event: status" in await frames.__anext__()
+        failed = await wait_for_event_generation(session.event_generation.current())
+        assert failed.status == "failed" and snapshots(game) == before
+        assert failed.failure["retained_current"] and len(provider[0]) > 3
+        calls = len(provider[0])
+        async with client(user) as api:
+            restored = await api.post(f"/api/games/{game}/event-sync")
+        assert restored.status_code == 200 and restored.json() == saved
+        reply = "".join([frame async for frame in frames])
+        assert "STALE_EVENT_REVISION" in reply and "已保留" not in reply
+        assert len(provider[0]) == calls and snapshots(game)[-1]["current_event_data"] == saved
