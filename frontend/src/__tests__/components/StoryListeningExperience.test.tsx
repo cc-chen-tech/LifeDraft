@@ -558,6 +558,20 @@ describe("StoryListeningExperience", () => {
       return { ...view, audio, advance, onChapterComplete, openNext };
     }
 
+    it.each([
+      ["warm_female", "female-shaonv"],
+      ["calm_male", "male-qn-qingse"],
+      ["clear_neutral", "female-yujie"],
+    ])("keeps the saved %s voice and speed for both chapters", async (savedVoice, voice) => {
+      const settings = await voiceApi.getSettings();
+      voiceApi.getSettings.mockResolvedValue({ ...settings, selected_voice_color: savedVoice, selected_speed: 1.25 });
+      const { advance } = await startHistory();
+      await advance(35);
+      for (const calls of [voiceApi.getProgress.mock.calls, voiceApi.requestReading.mock.calls]) {
+        expect(calls.map(([input]) => [input.voice_id, input.speed])).toEqual([[voice, 1.25], [voice, 1.25]]);
+      }
+    });
+
     it("waits for the final 12 seconds and sufficient buffered audio, then reuses the ready cast job once", async () => {
       voiceApi.getCast.mockResolvedValue({ enabled: true, revision: 7, actors: [] });
       const { audio, advance, openNext, onChapterComplete } = await startHistory();
