@@ -1134,6 +1134,7 @@ def _restore_live_image_scopes(connection: Connection) -> None:
 def _ensure_legacy_columns() -> None:
     """Add compatible columns to existing SQLite and PostgreSQL databases."""
     legacy_columns = {
+        "game_states": {"collection_images": "JSON"},
         "collection_image_jobs": {"result_fingerprint": "VARCHAR(64)", "source_scope": "TEXT"},
         "story_video_jobs": {"provider_model": "VARCHAR(40)", "playback_url": "TEXT"},
         "games": {
