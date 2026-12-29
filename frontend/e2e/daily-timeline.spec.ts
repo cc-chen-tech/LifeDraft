@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 
 function createPlayableWav(): Buffer {
   const sampleRate = 8_000;
@@ -259,7 +259,7 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
       body: route.request().postData() || '{}',
     });
   });
-  await page.route('**/api/voice-reading/read', async (route) => {
+  const recording = async (route: Route) => {
     narrationCalls += 1;
     const request = route.request().postDataJSON();
     narratedTexts.push(String(request.context.text));
@@ -284,7 +284,9 @@ async function installDailyChoiceFixture(page: Page, promoted = false) {
         })),
       }),
     });
-  });
+  };
+  await page.route('**/api/voice-reading/read', recording);
+  await page.route('**/api/voice-reading/current-cache', recording);
   return {
     gameId, summaryRequests, narratedTexts,
     get dayIndex() { return dayIndex; },

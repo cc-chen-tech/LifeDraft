@@ -280,13 +280,13 @@ describe('PlayPage', () => {
       expect(generate).toHaveBeenCalledTimes(2);
     });
 
-    it.each(['matching', 'revised', 'wrong date'])('warms only the settled daily recording before reveal (%s)', async scenario => {
+    it.each(['matching', 'revised', 'wrong date', 'cast', 'cast revised', 'miss'])('warms only the settled daily recording before reveal (%s)', async scenario => {
       jest.useFakeTimers();
       const timeline = { version: 2, current_date: '2026-08-14', day_index: 1, day_number: 2, total_days: 365 };
       const saved = { event_id: 'day-2', revision: 1, story_date: scenario === 'wrong date' ? '2026-08-13' : timeline.current_date,
         event_description: '第二天。', options: mockUsePlayGame.options };
       const final = { ...saved, story_date: timeline.current_date,
-        ...(scenario === 'revised' ? { revision: 2, event_description: '已改写。' } : {}) };
+        ...(scenario.endsWith('revised') ? { revision: 2, event_description: '已改写。' } : {}) };
       let stage: 'settling' | 'saved' | 'received' = 'settling';
       jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => ({
         ...mockUsePlayGame,
@@ -301,11 +301,19 @@ describe('PlayPage', () => {
       const settings = jest.spyOn(api.voice_reading, 'getSettings').mockResolvedValue({
         auto_read_enabled: true, selected_voice_color: 'warm_female',
       } as never);
+      jest.spyOn(api.voice_reading, 'getCast').mockResolvedValue({
+        enabled: scenario.startsWith('cast'), revision: 2, actors: [],
+      } as never);
+      const recording = (text: string) => ({ job_id: 44, status: 'ready', progress: null, segments: [{
+        paragraph_index: 0, status: 'ready', audio_url: text === saved.event_description ? '/cached' : '/revised', duration_ms: 4000,
+      }] } as never);
+      const lookup = jest.spyOn(api.voice_reading, 'lookupCurrent').mockImplementation(async request => {
+        if (scenario === 'miss') throw Object.assign(new Error('not ready'), { status: 404 });
+        return recording(request.context.text);
+      });
       jest.spyOn(api.voice_reading, 'requestReading').mockImplementation(async request => {
         reads.push(request.context.text);
-        return { job_id: 44, status: 'ready', segments: [{
-          paragraph_index: 0, status: 'ready', audio_url: '/recording-' + reads.length, duration_ms: 4000,
-        }] } as never;
+        return recording(request.context.text);
       });
       const view = render(<PlayPage />);
       act(() => { window.dispatchEvent(new CustomEvent('story2:daily-settlement', {
@@ -315,25 +323,28 @@ describe('PlayPage', () => {
       expect(reads).toEqual([]);
       stage = 'saved';
       view.rerender(<PlayPage />);
-      if (scenario !== 'wrong date') await waitFor(() => expect(document.querySelector('audio')).not.toBeNull());
+      await act(async () => { await jest.advanceTimersByTimeAsync(10); });
+      const hit = !['wrong date', 'miss'].includes(scenario);
+      if (hit) await waitFor(() => expect(document.querySelector('audio')).not.toBeNull());
       const prepared = document.querySelector('audio');
-      expect(reads).toEqual(scenario === 'wrong date' ? [] : [saved.event_description]);
+      if (!hit) expect(prepared).toBeNull();
+      expect(lookup).toHaveBeenCalledTimes(scenario === 'wrong date' ? 0 : 1);
+      expect(reads).toEqual([]);
       expect(screen.getByTestId('daily-transition-layer')).toBeVisible();
       expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
       stage = 'received';
       view.rerender(<PlayPage />);
       await waitFor(() => expect(document.querySelector('audio')).toHaveAttribute('src',
-        scenario === 'revised' ? '/recording-2' : '/recording-1'));
+        scenario.endsWith('revised') ? '/revised' : '/cached'));
       expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
       expect(screen.queryByText(final.event_description)).toBeNull();
       await act(async () => { await jest.advanceTimersByTimeAsync(1100); });
       expect(screen.getByText(final.event_description)).toBeVisible();
       expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
-      expect(reads.at(-1)).toBe(final.event_description);
-      if (scenario === 'matching') {
+      expect(reads).toEqual(scenario === 'matching' ? [] : [final.event_description]);
+      if (scenario === 'matching' || scenario === 'cast') {
         expect(document.querySelector('audio')).toBe(prepared);
         expect(settings).toHaveBeenCalledTimes(1);
-        expect(reads).toHaveLength(1);
       }
     });
 

@@ -249,17 +249,18 @@ def test_worker_recovers_stale_jobs_with_a_persistent_attempt_limit(voice_db):
         worker.stop(wait=True)
 
 
-def _attach_background(db, job_id):
+def _attach_background(db, job_id, status="story_ready"):
     from src.database.models import DailyRecommendedPrefetch
 
     db.add(DailyRecommendedPrefetch(
-        game_id=77, user_id=1, event_id=f"prefetch-{job_id}", day_index=1,
-        option_index=0, state_fingerprint=str(job_id), revision=1, status="story_ready",
-        tts_job_id=job_id, demanded=False,
+        game_id=77, user_id=1, event_id=f"prefetch-{job_id}-{status}", day_index=1,
+        option_index=0, state_fingerprint=str(job_id), revision=1, status=status,
+        tts_job_id=job_id, demanded=status == "consumed",
     ))
 
 
-def test_worker_fills_open_slot_without_waiting_for_periodic_recovery(voice_db):
+@pytest.mark.parametrize("scenario", ["waiting", "invalidated", "shared"])
+def test_worker_fills_open_slot_without_waiting_for_periodic_recovery(voice_db, scenario):
     from threading import Event
     from src.services.story_voice_worker import StoryVoiceWorker
 
@@ -275,10 +276,17 @@ def test_worker_fills_open_slot_without_waiting_for_periodic_recovery(voice_db):
 
     with voice_db() as db:
         service = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider=RecordingProvider())
-        jobs = [service.request_reading(1, request().model_copy(update={"voice_id": voice}))
-                for voice in ("clear_neutral", "warm_female", "calm_male")]
-        _attach_background(db, jobs[0].job_id)
-        _attach_background(db, jobs[1].job_id)
+        jobs = []
+        for i, voice in enumerate(("clear_neutral", "warm_female", "calm_male")):
+            item = request().model_copy(update={"voice_id": voice})
+            if i == 2 and scenario != "shared":
+                jobs.append(service.request_reading(1, item))
+                continue
+            item.context.source_type = "recommended_prefetch"
+            jobs.append(service.request_recommended_prefetch(1, item))
+            _attach_background(db, jobs[-1].job_id, "invalidated" if scenario == "invalidated" else "story_ready")
+        if scenario == "shared":
+            _attach_background(db, jobs[-1].job_id, "consumed")
         db.commit()
         expected = [db.get(VoiceReadingJob, job.job_id).voice_id for job in jobs]
     worker = StoryVoiceWorker(session_factory=voice_db, provider_factory=RecordingProvider,

@@ -5663,6 +5663,53 @@
         ]
       }
     },
+    "/api/voice-reading/current-cache": {
+      "post": {
+        "tags": [
+          "VoiceReading"
+        ],
+        "summary": "Lookup Current Recording",
+        "description": "Read only. The save may be revised before the daily event is confirmed.",
+        "operationId": "lookup_current_recording_api_voice_reading_current_cache_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoryVoiceReadingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoryVoiceReadingResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/voice-reading/read": {
       "post": {
         "tags": [

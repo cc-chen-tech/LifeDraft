@@ -184,6 +184,17 @@ def lookup_history_cast(
     return get_service(db).lookup_history_cast(user_id, request)
 
 
+@router.post("/current-cache", response_model=StoryVoiceReadingResponse)
+def lookup_current_recording(
+    request: StoryVoiceReadingRequest,
+    user_id: int = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> StoryVoiceReadingResponse:
+    """Read only. The save may be revised before the daily event is confirmed."""
+    response = get_service(db).lookup_current_recording(user_id, request)
+    return _attach_progress(db, user_id, request, response)
+
+
 @router.post("/read", response_model=StoryVoiceReadingResponse)
 def request_story_reading(
     request: StoryVoiceReadingRequest,
@@ -222,6 +233,12 @@ def request_story_reading(
     )
     if response.status == "queued":
         background_tasks.add_task(process_story_voice_job, user_id, response.job_id)
+    return _attach_progress(db, user_id, request, response)
+
+
+def _attach_progress(
+    db: Session, user_id: int, request: StoryVoiceReadingRequest, response: StoryVoiceReadingResponse,
+) -> StoryVoiceReadingResponse:
     if request.include_progress:
         # A deduplicated recording may have originated in a different save or
         # speculative branch. Resolve progress against this request, never the job.
@@ -234,11 +251,10 @@ def request_story_reading(
                 layout + suffix, request.voice_id, request.speed, context.text_hash + suffix,
             )
         except SQLAlchemyError as error:
-            # Enqueue has committed. A bookmark storage outage must not fail
-            # the reading or prevent dispatch of its background task.
+            # Bookmark storage must not prevent playback or dispatch.
             db.rollback()
             emit_diagnostic("voice_progress_unavailable", phase="resume", outcome="failure",
-                            error=error, user_id=user_id, game_id=context.game_id, job_id=job_id)
+                            error=error, user_id=user_id, game_id=context.game_id, job_id=response.job_id)
     return response
 
 

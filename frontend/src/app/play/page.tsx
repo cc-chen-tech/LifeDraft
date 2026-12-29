@@ -992,6 +992,7 @@ export default function PlayPage() {
             audioSession={storyAudio}
             key={dailyKey}
             deferPlayback={Boolean(transition)}
+            provisional={!confirmed}
             context={{
               source_type: "current_story",
               game_id: Number(gameId),

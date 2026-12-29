@@ -321,7 +321,7 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
       // Preserve the status for fallback without reporting a playback failure.
       if (response.status === 404 && (
         url.includes('/images/scene/') ||
-        url === '/voice-reading/history-cast-cache' ||
+        url === '/voice-reading/history-cast-cache' || url === '/voice-reading/current-cache' ||
         (url.startsWith('/voice-reading/progress?') && (options?.method ?? 'GET') === 'GET')
       )) {
         throw Object.assign(new Error(errorMessage), {
@@ -810,6 +810,13 @@ export const api = {
     requestReading: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
       fetchJson<StoryVoiceReadingResponse>('/voice-reading/read', {
         timeout: 10_000,
+        signal,
+        method: 'POST',
+        body: JSON.stringify(data),
+      }),
+    lookupCurrent: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
+      fetchJson<StoryVoiceReadingResponse>('/voice-reading/current-cache', {
+        timeout: 2_000,
         signal,
         method: 'POST',
         body: JSON.stringify(data),

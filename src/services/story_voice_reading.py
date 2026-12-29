@@ -294,6 +294,15 @@ class StoryVoiceReadingService:
             allow_recommended_prefetch=False,
         )
 
+    def lookup_current_recording(
+        self, user_id: int, request: StoryVoiceReadingRequest
+    ) -> StoryVoiceReadingResponse:
+        if request.context.source_type != "current_story":
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Expected a daily story")
+        return self._request_reading(
+            user_id, request, allow_recommended_prefetch=False, lookup_only=True
+        )
+
     def lookup_history_cast(
         self, user_id: int, request: StoryVoiceReadingRequest
     ) -> StoryVoiceReadingResponse:
@@ -413,17 +422,19 @@ class StoryVoiceReadingService:
                     job = legacy
         if lookup_only:
             # Stop before creation, retries, asset invalidation or publishing
-            # samples. Recommended previews still need a formal first read.
+            # samples. Only a pending daily transition may warm a recommendation.
+            # Its cast is still published by the confirmed foreground read.
             if (
                 job is None
                 or job.user_id != user_id
                 or job.status != "ready"
-                or job.context_json.get("source_type") == "recommended_prefetch"
+                or (context["source_type"] == "history_round"
+                    and job.context_json.get("source_type") == "recommended_prefetch")
                 or job.asset is None
                 or job.asset.status != "ready"
                 or not self._is_valid_cached_asset(job.asset)
             ):
-                raise HTTPException(404, "History recording unavailable")
+                raise HTTPException(404, "Recording unavailable")
             return self._reading_response(job, provider_metadata.provider, provider_metadata.model)
         if job is None:
             try:

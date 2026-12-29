@@ -121,12 +121,17 @@ class StoryVoiceWorker:
     def scan_once(self) -> None:
         stale_before = datetime.utcnow() - PROCESSING_LEASE_DURATION
         with self._sessions() as db:
-            background = VoiceReadingJob.job_id.in_(
-                select(DailyRecommendedPrefetch.tts_job_id).where(
-                    DailyRecommendedPrefetch.tts_job_id.isnot(None),
-                    DailyRecommendedPrefetch.demanded.is_(False),
-                    DailyRecommendedPrefetch.status == "story_ready",
-                )
+            # An invalidated or deleted speculative reference does not turn
+            # the original job into foreground work. A single actual choice
+            # does, even if other recommendations share this recording.
+            demanded = select(DailyRecommendedPrefetch.prefetch_id).where(
+                DailyRecommendedPrefetch.tts_job_id == VoiceReadingJob.job_id,
+                DailyRecommendedPrefetch.user_id == VoiceReadingJob.user_id,
+                DailyRecommendedPrefetch.demanded.is_(True),
+            ).exists()
+            background = (
+                (VoiceReadingJob.context_json["source_type"].as_string() == "recommended_prefetch")
+                & ~demanded
             ).label("background")
             candidates = (
                 db.query(VoiceReadingJob.user_id, VoiceReadingJob.job_id, background)

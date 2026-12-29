@@ -84,6 +84,8 @@ interface StoryListeningExperienceProps {
   audioSession?: StoryAudioSession;
   /** An accepted daily save can prepare media before its text is revealed. */
   deferPlayback?: boolean;
+  /** Before /event confirmation we may only inspect existing recordings. */
+  provisional?: boolean;
   onChapterComplete?: () => void | Promise<void>;
 }
 
@@ -174,6 +176,7 @@ function StoryListeningSession({
   historyNavigation,
   audioSession,
   deferPlayback = false,
+  provisional = false,
   onChapterComplete,
 }: StoryListeningExperienceProps & { audioSession: StoryAudioSession; entryKey: string }) {
   const paragraphs = useMemo(() => splitStoryVoiceParagraphs(storyText), [storyText]);
@@ -231,7 +234,7 @@ function StoryListeningSession({
   } | null>(null);
   const browserUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const browserFallbackRef = useRef(false);
-  const previousIdentityRef = useRef("");
+  const readingRef = useRef<{ key: string; confirmed: boolean; cached?: boolean } | null>(null);
   const [providerChapterSource, setProviderChapterSource] = useState<string | null>(null);
   const providerSegmentsRef = useRef<PlaybackSegment[]>([]);
   const replacementPendingScenesRef = useRef(new Set<number>());
@@ -745,8 +748,14 @@ function StoryListeningSession({
       speed,
     };
     const identityKey = JSON.stringify([identity, speechControlsKey, context.attempt_id, context.stage, context.week, context.round_number, context.story_date]);
-    const continuing = previousIdentityRef.current === identityKey;
-    if (!continuing) previousIdentityRef.current = "";
+    // A lost POST still belongs to the same listening session. Retrying it
+    // must not displace live browser speech or reset an explicit pause.
+    const continuing = readingRef.current?.key === identityKey;
+    // A complete solo recording is already usable. A cast still needs a
+    // formal read after confirmation to publish actors and their samples.
+    if (continuing && readingRef.current?.cached && !provisional && castRevision == null && retryNonce === 0) return;
+    const confirmed = continuing && readingRef.current?.confirmed === true;
+    readingRef.current = { key: identityKey, confirmed: false };
     setProviderFailed(false);
     setConnectionRetrying(false);
     if (!continuing) {
@@ -790,14 +799,15 @@ function StoryListeningSession({
     initialReading.current = null;
     setSlowRead(false);
     const slowTimer = window.setTimeout(() => {
-      if (active && generation === generationRef.current) setSlowRead(true);
+      if (!provisional && active && generation === generationRef.current) setSlowRead(true);
     }, 2_000);
     const run = async () => {
       try {
         const prefetched = incoming ? await incoming.reading : null;
         if (!active || generation !== generationRef.current) return;
-        const response: StoryVoiceReadingResponse = prefetched?.job ?? await api.voice_reading.requestReading({
-          include_progress: !continuing && !prefetched,
+        const read = provisional ? api.voice_reading.lookupCurrent : api.voice_reading.requestReading;
+        const response: StoryVoiceReadingResponse = prefetched?.job ?? await read({
+          include_progress: !confirmed && !prefetched,
           context: {
             source_type: context.source_type,
             game_id: context.game_id,
@@ -814,14 +824,14 @@ function StoryListeningSession({
           voice_id: selectedVoice,
           speed,
           auto_play: autoReadRef.current,
-          force_retry: continuing && retryNonce > 0,
+          force_retry: confirmed && retryNonce > 0,
         }, controller.signal);
         if (!active || generation !== generationRef.current) return;
         // A lost POST response can hide a healthy job. Until one response is
         // confirmed, a retry must reconcile by identity without force-requeuing.
-        previousIdentityRef.current = identityKey;
+        readingRef.current = { key: identityKey, confirmed: true, cached: provisional };
         let progress = prefetched ? prefetched.progress : response.progress;
-        if (!continuing && progress === undefined) {
+        if (!confirmed && progress === undefined) {
           // Rolling deployments can still return a job without a bookmark.
           progress = await api.voice_reading.getProgress({
             ...identity, legacy_text_hash: legacyProgressHash,
@@ -833,7 +843,7 @@ function StoryListeningSession({
           });
         }
         if (!active || generation !== generationRef.current) return;
-        if (!continuing && progress && !progress.completed && !browserFallbackRef.current && requestedParagraphRef.current === null) {
+        if (!confirmed && progress && !progress.completed && !browserFallbackRef.current && requestedParagraphRef.current === null) {
           const paragraphIndex = Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1));
           setActiveParagraph(paragraphIndex);
           setPositionMs(progress.position_ms);
@@ -855,6 +865,8 @@ function StoryListeningSession({
         if (!active || generation !== generationRef.current) return;
         window.clearTimeout(slowTimer);
         setSlowRead(false);
+        // Cache misses and older servers defer work to the confirmed read.
+        if (provisional) return;
         reportDiagnostic("voice_request_failed", { phase: "request", gameId: context.game_id });
         if ((error as { status?: number })?.status === 409 && castRevision != null) {
           setReloadRequired(true);
@@ -879,6 +891,7 @@ function StoryListeningSession({
   }, [
     applyJob,
     startup,
+    provisional,
     castGame,
     castRevision,
     progressHash,
@@ -1606,10 +1619,10 @@ function StoryListeningSession({
         // Playing the story video is intentional, even on browsers without
         // Media Session. Recovery must not start narration over its audio.
         const other = event.target;
-        if (other instanceof HTMLVideoElement) {
-          if (other.paused || other.muted || other.volume === 0) return;
-          handleMediaAction("pause");
-        }
+        // Capture runs before the preloader can suppress its own event.
+        // Silent decoders must not release the active headset controls.
+        if (!(other instanceof HTMLMediaElement) || other.paused || other.muted || other.volume === 0) return;
+        if (other instanceof HTMLVideoElement) handleMediaAction("pause");
         release();
       } else if (!ownsControls && autoPlayRequestedRef.current) {
         bind("pause", () => handleMediaAction("pause"));
@@ -1707,7 +1720,7 @@ function StoryListeningSession({
 
   const reloadSettings = () => {
     cancelActivePlayback();
-    previousIdentityRef.current = "";
+    readingRef.current = null;
     setErrorMessage("");
     setStatus("preparing");
     setSettingsRetry(value => value + 1);

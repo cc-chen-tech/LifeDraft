@@ -19,8 +19,6 @@ import api, {
 } from '@/lib/api';
 import { reportDiagnostic } from '@/lib/remote-log';
 
-import { reportDiagnostic } from '@/lib/remote-log';
-
 // Helper: create a mock Response-like object
 function mockFetchResponse(body: unknown = {}, status = 200, ok?: boolean) {
   const isOk = ok !== undefined ? ok : status >= 200 && status < 300;

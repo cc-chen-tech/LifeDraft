@@ -264,6 +264,17 @@ describe("StoryListeningExperience", () => {
     }), expect.any(AbortSignal));
   });
 
+  it("consumes retry authority once if the retry response itself is lost", async () => {
+    voiceApi.requestReading.mockResolvedValueOnce({ status: "failed", job_id: 19, segments: [], progress: null } as never)
+      .mockRejectedValueOnce(new DOMException("timeout", "AbortError"));
+    renderExperience();
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(await screen.findByRole("button", { name: "重试高质量语音" }));
+    }
+    await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+    expect(voiceApi.requestReading.mock.calls.map(([request]) => request.force_retry)).toEqual([false, true, false]);
+  });
+
   it("supports a legacy response and waits for its bookmark before playing", async () => {
     const progress = deferred<Awaited<ReturnType<typeof voiceApi.getProgress>>>();
     voiceApi.getProgress.mockReturnValueOnce(progress.promise);
@@ -1784,6 +1795,8 @@ describe("StoryListeningExperience", () => {
       Object.defineProperty(audio, "paused", { configurable: true, value: false });
       fireEvent.playing(audio);
       const next = document.querySelectorAll("audio")[1];
+      fireEvent.playing(next);
+      expect(handlers.get("pause")).toEqual(expect.any(Function));
       audio.currentTime = 1.25;
       const pending = deferred<void>();
       const droppedSeek = phase.startsWith("seek dropped");
@@ -3522,6 +3535,33 @@ describe("StoryListeningExperience", () => {
     await act(async () => { jest.advanceTimersByTime(16_000); });
     expect(load).not.toHaveBeenCalled();
     expect(play).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps system speech as the sole player after retrying an unconfirmed read", async () => {
+    jest.useFakeTimers();
+    const { spoken, restore } = captureBrowserNarration();
+    const late = deferred<Awaited<ReturnType<typeof voiceApi.requestReading>>>();
+    voiceApi.requestReading.mockReturnValueOnce(late.promise);
+    try {
+      renderExperience();
+      await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(1));
+      await act(async () => { jest.advanceTimersByTime(2_000); });
+      fireEvent.click(screen.getByRole("button", { name: "使用系统朗读" }));
+      fireEvent.click(screen.getByRole("button", { name: "播放朗读" }));
+      act(() => spoken[0].onstart?.(new Event("start") as SpeechSynthesisEvent));
+      await act(async () => late.reject(new DOMException("timeout", "AbortError")));
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "重试高质量语音" })); });
+      expect(voiceApi.requestReading).toHaveBeenLastCalledWith(expect.objectContaining({
+        include_progress: true, force_retry: false,
+      }), expect.any(AbortSignal));
+      expect(play).not.toHaveBeenCalled();
+      expect(spoken).toHaveLength(1);
+      fireEvent.click(screen.getByRole("button", { name: "恢复原音色" }));
+      expect(play).not.toHaveBeenCalled();
+      act(() => spoken[0].onend?.(new Event("end") as SpeechSynthesisEvent));
+      expect(play).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("第 2 段")).toBeVisible();
+    } finally { restore(); }
   });
 
   it("offers system speech during a slow read and never starts a second voice on its late response", async () => {
