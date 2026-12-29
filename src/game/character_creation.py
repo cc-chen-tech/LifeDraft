@@ -24,6 +24,7 @@ from src.ai.budgets import (
     resolve_scene_budget,
 )
 from src.ai.prose_length import generate_bounded_prose
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.generator import EventGenerator
 from src.ai.narrative_body import MissingNarrativeBody, hold_preview, opening_stream, require_narrative
 from src.ai.system_prompts import get_system_prompt
@@ -608,15 +609,15 @@ class CharacterCreator:
                     logger.warning(f"Using fallback for {setting_type}: {fallback}")
                     return fallback
             except Exception as e:
-                # Unexpected error - log with stack trace
-                if attempt < max_retries - 1:
+                # The client already decided whether the transport could retry.
+                if attempt < max_retries - 1 and not isinstance(e, PROVIDER_STOP_ERRORS):
                     logger.warning(
                         f"Failed to generate {setting_type} (attempt {attempt + 1}/{max_retries}): {e}, retrying..."
                     )
                     continue
                 else:
                     logger.exception(
-                        f"Unexpected error generating {setting_type} after {max_retries} attempts: {e}"
+                        f"Unexpected error generating {setting_type} on attempt {attempt + 1}: {e}"
                     )
                     logger.error(f"Error type: {type(e).__name__}, Error details: {str(e)}")
                     fallback = self._get_fallback_setting(setting_type)
@@ -639,6 +640,8 @@ class CharacterCreator:
         person_index: int,
         total_needed: int,
         feedback: Optional[str] = None,
+        *,
+        allow_fallback: bool = True,
     ) -> Dict[str, Any]:
         """
         Generate a single relationship person with rich attributes.
@@ -651,6 +654,7 @@ class CharacterCreator:
             person_index: Current person index (0-based)
             total_needed: Total number of people needed
             feedback: Optional feedback for regeneration
+            allow_fallback: Only manual creation may substitute a placeholder.
 
         Returns:
             Rich character dictionary with full CharacterState attributes
@@ -766,6 +770,8 @@ class CharacterCreator:
                         f"Failed to generate relationship person {person_index + 1} (attempt {attempt + 1}/{max_retries}): {e}, retrying..."
                     )
                     continue
+                elif not allow_fallback:
+                    raise
                 else:
                     logger.error(
                         f"Failed to generate relationship person {person_index + 1} after {max_retries} attempts: {e}"
@@ -812,14 +818,16 @@ class CharacterCreator:
             except Exception as e:
                 # Unexpected error - log with stack trace
                 last_error = str(e)
-                if attempt < max_retries - 1:
+                if attempt < max_retries - 1 and not isinstance(e, PROVIDER_STOP_ERRORS):
                     logger.warning(
                         f"Failed to generate relationship person {person_index + 1} (attempt {attempt + 1}/{max_retries}): {e}, retrying..."
                     )
                     continue
+                elif not allow_fallback:
+                    raise
                 else:
                     logger.exception(
-                        f"Unexpected error generating relationship person {person_index + 1} after {max_retries} attempts: {e}"
+                        f"Unexpected error generating relationship person {person_index + 1} on attempt {attempt + 1}: {e}"
                     )
                     # Return a fallback with rich attributes
                     return {

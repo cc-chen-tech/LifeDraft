@@ -35,6 +35,8 @@ maintained_tests=(
   tests/test_weekly_choice_enrichment.py
   tests/test_story_edit_contracts.py
   tests/test_story_origin_generation.py
+  tests/test_character_provider_stop.py
+  tests/test_character_introduction_provider.py
   tests/test_ai_client_thinking_contract.py
   tests/test_daily_recommended_prefetch.py
   tests/test_daily_prefetch_commit.py
