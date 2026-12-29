@@ -731,6 +731,24 @@ describe("StoryListeningExperience", () => {
       expect(play).toHaveBeenCalledTimes(2);
     });
 
+    it("keeps the next history chapter silent through interruptions and unmutes on handoff only", async () => {
+      const { audio, advance, openNext } = await startHistory();
+      voiceApi.requestReading.mockResolvedValueOnce(ready);
+      await advance(37);
+      const warmed = document.querySelector<HTMLAudioElement>('audio[src="/next.mp3"]')!;
+      expect(warmed.muted).toBe(true);
+      fireEvent.playing(warmed);
+      expect(pause.mock.instances).toContain(warmed);
+      expect(audio.muted).toBe(false);
+      fireEvent.ended(audio);
+      openNext();
+      await waitFor(() => expect(play.mock.instances.at(-1)).toBe(warmed));
+      expect(audio.muted).toBe(true);
+      expect(warmed.muted).toBe(false);
+      fireEvent.playing(warmed);
+      expect(screen.getByText("朗读中")).toBeVisible();
+    });
+
     it("never hands off a stale speed while the new preference is saving", async () => {
       const { advance, openNext } = await startHistory();
       await advance(35);
@@ -742,6 +760,7 @@ describe("StoryListeningExperience", () => {
       fireEvent.change(screen.getByRole("combobox", { name: "语速" }), { target: { value: "1.25" } });
       await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(3));
       expect(previous.aborted).toBe(true);
+      await waitFor(() => expect(document.querySelector("audio[data-active]")).toBeInTheDocument());
       const player = document.querySelector<HTMLAudioElement>("audio[data-active]")!;
       Object.defineProperties(player, {
         duration: { value: 40 }, paused: { value: false },
