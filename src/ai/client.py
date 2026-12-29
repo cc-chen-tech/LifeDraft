@@ -310,6 +310,10 @@ class AIClient:
                         exc.message = sanitize_error_message(exc)
                         exc.args = (exc.message,)
                         exc.body = exc.code = exc.param = exc.type = None
+                        # A deadline-bound caller may negotiate only in a later
+                        # reservation. Retain our classification, never upstream text.
+                        if token_error and request_deadline is not None:
+                            exc.code = "invalid_max_tokens"
                     if isinstance(exc, openai.APIConnectionError):
                         # A deadline raised by the HTTP hooks can be wrapped by
                         # the SDK. Preserve the aggregate timeout classification.
@@ -626,6 +630,7 @@ class AIClient:
             thinking: Disable thinking for DeepSeek V4 when False
             allow_truncation_recovery: Whether to recover length-truncated output
             language: Language for continuations inside JSON text values
+            response_format: Opt into a structured provider response with strict finish checks
 
         Returns:
             Parsed JSON dict, or None if extraction fails
