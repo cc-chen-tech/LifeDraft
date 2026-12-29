@@ -19,7 +19,7 @@ from src.ai.budgets import (GenerationCallTracker,
                             round_provider_budget)
 from src.ai.client import AIClient
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
-from src.ai.professional_risk import apply_professional_risk_guardrail
+from src.ai.professional_risk import apply_professional_risk_guardrail, guard_display_claims
 from src.ai.prose_length import (
     StoryTooLongError,
     check_prose_limit,
@@ -27,7 +27,11 @@ from src.ai.prose_length import (
     replacement_length_hint,
 )
 from src.ai.quick_validator import render_quick_retry_issue
-from src.ai.story_exceptions import StoryGenerationFailure, StoryRewriteFailure
+from src.ai.story_exceptions import (
+    StoryGenerationFailure,
+    StoryRewriteFailure,
+    UnresolvedProfessionalClaim,
+)
 from src.ai.system_prompts import get_system_prompt
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_edit import selection_bounds
@@ -37,6 +41,13 @@ if TYPE_CHECKING:
     from src.ai.quick_validator import QuickValidationResult
 
 logger = logging.getLogger(__name__)
+
+
+def _guard_regeneration(text: str, language: str) -> str:
+    guarded = guard_display_claims(text, language)
+    if guarded is None:
+        raise UnresolvedProfessionalClaim("unsafe_professional_guarantee")
+    return guarded
 
 
 def _merge_selection(
@@ -742,10 +753,9 @@ Please generate a brand new story based on the above context, ensuring logical c
                 )
                 if not retry_result.passed:
                     if retry_result.issues == ["unsafe_professional_guarantee"]:
-                        regenerated_story = apply_professional_risk_guardrail(
-                            regenerated_story,
-                            language=language,
-                        )
+                        # Correct the whole bilingual claim in one pass. A
+                        # second edit could repeat the caution and exceed the limit.
+                        regenerated_story = _guard_regeneration(regenerated_story, language)
                     else:
                         raise ValueError(
                             "Story regenerate quick validation failed: "
@@ -778,17 +788,40 @@ Please generate a brand new story based on the above context, ensuring logical c
                             status_callback=status_callback,
                         )
                         if narrative_budget is not None
-                        else None
+                        else partial(
+                            temp_generator._call_required_round_story,
+                            claim_guard=_guard_regeneration,
+                        )
                     ),
                 )
 
-            regenerated_story = apply_professional_risk_guardrail(regenerated_story, language=language)
-            if narrative_budget is not None:
-                check_prose_limit(regenerated_story, narrative_budget)
+            # Late consistency edits can introduce new claims, including
+            # ones in the other language. Check the actual text before callbacks.
+            final = guard_display_claims(regenerated_story, language)
+            try:
+                if final is None:
+                    raise UnresolvedProfessionalClaim("unsafe_professional_guarantee")
+                if narrative_budget is not None:
+                    check_prose_limit(final, narrative_budget)
+            except (UnresolvedProfessionalClaim, StoryTooLongError):
+                observe_story(
+                    final if final is not None else regenerated_story,
+                    entry="regenerate", phase="assembled", old_action="reject",
+                    language=language, owner=self, state=player_state,
+                    settings=character_settings, budget=narrative_budget,
+                )
+                raise
+            observe_story(
+                final, entry="regenerate", phase="assembled", old_action="accept",
+                language=language, owner=self, state=player_state,
+                settings=character_settings, budget=narrative_budget,
+            )
             if stream_callback:
-                stream_callback(regenerated_story)
-            return regenerated_story
+                stream_callback(final)
+            return final
 
+        except UnresolvedProfessionalClaim:
+            raise
         except Exception as e:
             logger.error("Regeneration failed error_type=%s", type(e).__name__)
             if narrative_budget is not None or isinstance(e, MissingNarrativeBody):

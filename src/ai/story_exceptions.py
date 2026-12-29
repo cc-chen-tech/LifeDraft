@@ -68,6 +68,10 @@ class StoryRewriteFailure(RuntimeError):
     """Raised when a requested rewrite cannot be completed."""
 
 
+class UnresolvedProfessionalClaim(StoryRewriteFailure):
+    """A failed final check must never turn into legacy placeholder prose."""
+
+
 class StoryContinuationFailure(RuntimeError):
     """Raised when a selected choice cannot produce a valid narrative outcome."""
 

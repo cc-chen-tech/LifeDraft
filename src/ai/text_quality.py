@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Callable, Optional
 
 from src.ai.professional_risk import apply_professional_risk_guardrail
 
@@ -133,6 +133,8 @@ def normalize_generated_story(
     text: str,
     language: str = "zh",
     perspective: str = "second",
+    *,
+    claim_guard: Callable[[str, str], str] = apply_professional_risk_guardrail,
 ) -> str:
     """Normalize generated prose before it is shown or persisted."""
     normalized = text.strip()
@@ -148,5 +150,5 @@ def normalize_generated_story(
     normalized = re.sub(r"\n{3,}", "\n\n", normalized)
     if language == "zh":
         normalized = _close_unbalanced_chinese_quotes(normalized)
-    normalized = apply_professional_risk_guardrail(normalized, language=language)
+    normalized = claim_guard(normalized, language)
     return normalized.strip()
