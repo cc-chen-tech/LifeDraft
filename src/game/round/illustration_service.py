@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from config.prompts._helpers import scene_era_label, scene_wardrobe_guidance
 from config.settings import settings
 from src.ai.image_client import ImageClient
+from src.services.image.reference_source import read_reference
 from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError)
 from src.database.models import Image as ImageModel
@@ -484,9 +485,7 @@ class RoundIllustrationService:
                 return None
 
             # 读取图片文件
-            image_data = self.image_storage.get_image_data(
-                str(image_model.storage_path), str(image_model.storage_type) if image_model.storage_type else None  # type: ignore[arg-type]
-            )
+            image_data = read_reference(self.db, self.image_storage, image_model)
             if not image_data:
                 return None
 

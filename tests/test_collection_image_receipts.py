@@ -31,8 +31,13 @@ from src.services.image_storage import ImageStorageService
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+_IMAGE_REQUESTS = pytest.StashKey[dict]()
+
+
 @pytest.fixture
 def slow_models(tmp_path, request):
+    # Inspect only a synthetic file match, never retain the provider payload.
+    image_requests = request.node.stash[_IMAGE_REQUESTS] = {"expected": "", "matches": []}
     started, release, expired = Event(), Event(), Event()
 
     class Endpoint(BaseHTTPRequestHandler):
@@ -67,6 +72,8 @@ def slow_models(tmp_path, request):
                     ],
                 }
             elif self.path in {"/v1/image_generation", "/v1/images/generations", "/v1/images/edits"}:
+                expected = image_requests["expected"]
+                image_requests["matches"].append(bool(expected and expected in json.dumps(body)))
                 if not started.is_set():
                     started.set()
                     if not release.wait(5):
@@ -217,6 +224,74 @@ async def result(client, base, job_id):
             if job["status"] not in ("queued", "running"):
                 return job
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("case", ["own", "same_owner", "foreign", "missing"])
+@pytest.mark.parametrize("kind,name", [
+    pytest.param("character", "陆明", id="player"),
+    pytest.param("character", "友人", id="npc"),
+    pytest.param("item", "木盒", id="item"),
+])
+async def test_redraw_only_sends_a_readable_owned_reference(
+    slow_models, request, mode, case, kind, name
+):
+    from src.database.models import Game, PortraitSelection
+
+    image_requests = request.node.stash[_IMAGE_REQUESTS]
+    slow_models[1].set()
+    with reader() as (game, uid, auth), reader() as (other, other_uid, other_auth):
+        assert other != game and other_uid != uid
+        current = seed_image(game, kind, name)
+        shared = case in ("same_owner", "foreign")
+        reference = seed_image(other, kind, name) if shared else current
+        storage = ImageStorageService()
+        with SessionLocal.begin() as db:
+            row = db.get(Image, current)
+            if name == "陆明":
+                row.entity_key = "player_main"
+                db.add(PortraitSelection(game_id=game, image_id=current, is_user_selected=True))
+            source = db.get(Image, reference)
+            if case == "same_owner":
+                db.get(Game, other).user_id = uid
+            if shared:
+                # Simulate a stale path after a save was copied. The original
+                # file cannot account for the bytes observed by the receiver.
+                storage.get_full_path(row.storage_path).unlink()
+                row.storage_path = source.storage_path
+            path = storage.get_full_path(source.storage_path)
+            url = storage.get_image_url(source.storage_path, source.storage_type)
+        image_requests["expected"] = base64.b64encode(path.read_bytes()).decode("ascii")
+        if case == "missing":
+            path.unlink()
+        if case == "foreign":
+            async with asgi(other_auth) as owner:
+                assert (await owner.get(url)).status_code == 200
+
+        allowed = case in ("own", "same_owner")
+        base = f"/api/collection/{game}"
+        async with asgi(auth) as api:
+            assert (await api.get(url)).status_code == (200 if allowed else 404)
+            response = await api.post(
+                f"{base}/{kind}s/{name}/regenerate-image",
+                headers=headers() if mode == "async" else {},
+                json={"feedback": "换成蓝色"},
+            )
+            if response.status_code == 202:
+                job = await result(api, base, response.json()["data"]["job_id"])
+                success = job["status"] == "succeeded"
+                if not success:
+                    assert job["status"] in ("failed", "cancelled") and not job.get("image_id")
+            else:
+                success = response.status_code == 200
+                if not success:
+                    assert response.status_code in (403, 404, 409, 422)
+        assert image_requests["matches"] == ([True] if allowed else [])
+        assert success == allowed
+        with SessionLocal() as db:
+            assert db.get(Image, current).is_active == (not allowed)
+            if shared:
+                assert db.get(Image, reference).is_active and path.is_file()
 
 
 @pytest.mark.parametrize("legacy", ["player", "friend", "people", "people_list", "removed"])

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from src.ai.image_client import ImageClient
+from src.services.image.reference_source import read_reference
 from src.ai.image_exceptions import ImageProviderError
 from src.database.models import Image as ImageModel
 from src.services.image.collection_keys import active_named_image
@@ -138,10 +139,7 @@ class ImageService:
 
     def get_image_data(self, image_model: ImageModel) -> bytes:
         """获取图片二进制数据"""
-        return self.storage_service.get_image_data(
-            str(image_model.storage_path),  # type: ignore[arg-type]
-            str(image_model.storage_type) if image_model.storage_type else None,  # type: ignore[arg-type]
-        )
+        return read_reference(self.db, self.storage_service, image_model)
 
     # ==================== 辅助方法 ====================
 

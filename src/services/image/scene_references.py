@@ -17,6 +17,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from src.ai.h3_image import H3_MODELS
+from src.services.image.reference_source import read_reference
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import ImageGenerationError, ImageProviderError
 from src.ai.illustration_review import CORRECTIONS, rejection_message, review
@@ -191,7 +192,7 @@ def collect(
 
     def load(row: Union[Image, SceneImage], label: str) -> bool:
         try:
-            blob = storage.get_image_data(str(row.storage_path), str(row.storage_type or "local"))
+            blob = read_reference(db, storage, row)
             encoded = base64.b64encode(preview(blob)).decode("ascii")
         except (OSError, ValueError, ImageStorageError, Bitmap.DecompressionBombError):
             logger.warning("Skipping unavailable illustration reference in game %s", game_id)

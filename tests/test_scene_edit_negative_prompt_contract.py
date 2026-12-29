@@ -47,7 +47,8 @@ class TestSceneEditNegativePrompt:
         monkeypatch.setattr(settings, "SCENE_ANALYZER_API_KEY", None)
         monkeypatch.setattr(settings, "OPENAI_API_KEY", None)
         storage = ImageStorageService(storage_type="local", local_path=tmp_path)
-        storage.get_full_path("reference.png").write_bytes(PNG_BYTES)
+        storage.get_full_path("1/character/reference.png").parent.mkdir(parents=True)
+        storage.get_full_path("1/character/reference.png").write_bytes(PNG_BYTES)
         db_session.add(Game(game_id=1, initial_state={}))
         portrait = Image(
             game_id=1,
@@ -55,7 +56,7 @@ class TestSceneEditNegativePrompt:
             entity_key="player_main",
             entity_name="测试玩家",
             prompt_text="",
-            storage_path="reference.png",
+            storage_path="1/character/reference.png",
             storage_type="local",
         )
         db_session.add(portrait)

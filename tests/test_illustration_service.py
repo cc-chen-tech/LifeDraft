@@ -383,44 +383,41 @@ class TestGetImageUrlAsBase64:
         result = service._get_image_url_as_base64({"image_id": 1})
         assert result is None
 
-    def test_get_image_as_base64_success(self):
-        """Test successful base64 conversion."""
-        mock_db = MagicMock()
-        mock_image = MagicMock()
-        mock_image.storage_path = "test/image.png"
-        mock_db.query.return_value.filter.return_value.first.return_value = mock_image
+    @staticmethod
+    def _read_local_reference(db_session, tmp_path, suffix):
+        from PIL import Image as Bitmap
 
-        mock_storage = MagicMock()
-        mock_storage.get_image_data = MagicMock(return_value=b"fake_image_bytes")
+        from src.ai.image_client import ImageClient
+        from src.database.models import Game, Image
+        from src.services.image_storage import ImageStorageService
 
-        service = RoundIllustrationService(
-            image_client=MagicMock(),
-            image_storage=mock_storage,
-            db_session=mock_db,
+        game = Game(initial_state={})
+        db_session.add(game)
+        db_session.flush()
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
+        path = f"{game.game_id}/character/portrait.{suffix}"
+        file = storage.get_full_path(path)
+        file.parent.mkdir(parents=True)
+        Bitmap.new("RGB", (23, 19), "red").save(file)
+        row = Image(
+            game_id=game.game_id, image_type="character", entity_name="友人", prompt_text="portrait",
+            storage_path=path, storage_type="local",
         )
-
-        result = service._get_image_url_as_base64({"image_id": 1})
-        assert result is not None
-        assert result.startswith("data:image/jpeg;base64,")
-
-    def test_get_image_as_base64_jpeg(self):
-        """Test base64 conversion for JPEG."""
-        mock_db = MagicMock()
-        mock_image = MagicMock()
-        mock_image.storage_path = "test/image.jpg"
-        mock_db.query.return_value.filter.return_value.first.return_value = mock_image
-
-        mock_storage = MagicMock()
-        mock_storage.get_image_data = MagicMock(return_value=b"fake_image_bytes")
-
+        db_session.add(row)
+        db_session.flush()
         service = RoundIllustrationService(
-            image_client=MagicMock(),
-            image_storage=mock_storage,
-            db_session=mock_db,
+            image_client=ImageClient(api_key="local", base_url="http://127.0.0.1"),
+            image_storage=storage, db_session=db_session,
         )
+        return service._get_image_url_as_base64({"image_id": row.image_id}, game_id=game.game_id)
 
-        result = service._get_image_url_as_base64({"image_id": 1})
-        assert result.startswith("data:image/jpeg;base64,")
+    def test_get_image_as_base64_success(self, db_session, tmp_path):
+        result = self._read_local_reference(db_session, tmp_path, "png")
+        assert result is not None and result.startswith("data:image/jpeg;base64,")
+
+    def test_get_image_as_base64_jpeg(self, db_session, tmp_path):
+        result = self._read_local_reference(db_session, tmp_path, "jpg")
+        assert result is not None and result.startswith("data:image/jpeg;base64,")
 
 
 class TestGenerateRoundIllustrationAsync:

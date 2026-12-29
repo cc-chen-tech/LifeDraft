@@ -18,6 +18,7 @@ from config.prompts._helpers import scene_era_label
 from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
+from src.services.image.reference_source import read_reference
 from src.database.models import CollectionImageJob, Game, PortraitSelection
 from src.services.image.collection_keys import image_role
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
@@ -802,9 +803,9 @@ class CollectionService:
             raise ImageWriteConflict()
 
         # 获取参考图片数据
-        if self.defer_activation and expected_origin is not None:
-            self.db.close()
-        reference_url = self._get_image_reference_url(current_image)
+        reference_url = self._get_image_reference_url(
+            current_image, release_connection=self.defer_activation and expected_origin is not None,
+        )
         if not reference_url:
             raise EntityNotFoundError("无法获取当前物品图片")
 
@@ -869,11 +870,11 @@ class CollectionService:
             self.image_service.delete_image_files(retired)
         return asset if self.defer_activation else asset.image_id
 
-    def _get_image_reference_url(self, image: ImageModel) -> Optional[str]:
+    def _get_image_reference_url(self, image: ImageModel, *, release_connection: bool = False) -> Optional[str]:
         """获取图片的 base64 data URL。"""
         try:
-            image_data = self.storage_service.get_image_data(
-                str(image.storage_path), str(image.storage_type)
+            image_data = read_reference(
+                self.db, self.storage_service, image, release_connection=release_connection,
             )
             ext = image.storage_path.rsplit(".", 1)[-1].lower()
             mime_type = "image/png" if ext == "png" else "image/jpeg"
