@@ -752,6 +752,7 @@ class SessionService:
                 from src.ai.image_client import ImageClient
                 from src.game.round.illustration_service import \
                     RoundIllustrationService
+                from src.services.image.scene_references import queued_images
                 from src.services.image_storage import ImageStorageService
 
                 # 创建新的数据库会话（在线程中）
@@ -766,24 +767,7 @@ class SessionService:
                         db_session=db,
                     )
 
-                    # 获取已有的图片列表（用于参考）
-                    from src.database.models import Image as ImageModel
-
-                    existing_images = (
-                        db.query(ImageModel).filter(ImageModel.game_id == game_id).all()
-                    )
-
-                    existing_image_list = [
-                        {
-                            "image_id": img.image_id,
-                            "entity_name": img.entity_name,
-                            "image_type": img.image_type,
-                            "storage_path": img.storage_path,
-                            "storage_type": img.storage_type,
-                            "entity_key": img.entity_key,
-                        }
-                        for img in existing_images
-                    ]
+                    existing_image_list = queued_images(db, game_id, active_only=False, include_paths=True)
 
                     # 生成插画
                     illustration_service._generate_round_illustration_sync(

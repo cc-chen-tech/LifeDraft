@@ -378,7 +378,6 @@ class TestSceneImageSSEIntegration:
 @pytest.mark.parametrize("changed", ["story", "reference", "gallery"])
 def test_scene_review_replays_until_input_changes(monkeypatch, changed):
     from threading import Event
-    from types import SimpleNamespace
 
     from src.ai.image_exceptions import ImageProviderError
     from src.api.routers import images
@@ -405,14 +404,27 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
                 public_message="请调整场景描述或更换参考图后再生成。",
             ))
 
-    portrait = SimpleNamespace(image_id=10)
-    monkeypatch.setattr(images, "selected_portrait", lambda *_: portrait)
+    def choose_portrait(version=1):
+        with SessionLocal.begin() as db:
+            db.query(images.ImageModel).filter_by(
+                game_id=game_id, entity_key="player_main",
+            ).update({"is_active": False})
+            image = images.ImageModel(
+                game_id=game_id, image_type="character", entity_key="player_main",
+                entity_name="林岚", is_active=True, is_primary=True,
+                storage_path=f"{game_id}/character/portrait-{version}.png", prompt_text="portrait",
+            )
+            db.add(image)
+            db.flush()
+            return image.image_id
+
     monkeypatch.setattr(images, "ImageService", RejectScene)
     monkeypatch.setattr(images, "_publish_scene_image_event", publish)
     slot = {"week": 2, "current_round": 1}
     _create_game(game_id, initial_state={**slot, "current_event_data": {"story_text": "原场景"}})
     path = f"/api/images/scene/{game_id}/1?week=2&stage=event"
     try:
+        selected_id = choose_portrait()
         with TestClient(app, headers=_auth_headers()) as client:
             assert client.get(path).status_code == 202
             assert published.wait(3)
@@ -423,7 +435,7 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
                 assert response.json()["detail"]["code"] == "image_content_rejected"
             event = client.get(f"/api/images/scene/events/{game_id}?once=true")
             assert "image_content_rejected" in event.text and "_input_digest" not in event.text
-            assert json.loads(event.text.removeprefix("data: "))["player_image_id"] == 10
+            assert json.loads(event.text.removeprefix("data: "))["player_image_id"] == selected_id
             assert len(calls) == 1
 
             if changed == "story":
@@ -438,7 +450,7 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
                                              prompt_text="scene", storage_path="reference.png", is_active=True))
                     db.commit()
             else:
-                portrait.image_id = 11
+                assert choose_portrait(2) != selected_id
             published.clear()
             assert client.get(path).status_code == 202
             assert published.wait(3)
@@ -454,8 +466,6 @@ def test_scene_review_replays_until_input_changes(monkeypatch, changed):
                 if cached_key == key or cached_key.startswith(key + ":"):
                     images._scene_image_latest.pop(cached_key, None)
                     images._scene_image_published_at.pop(cached_key, None)
-        if changed == "gallery":
-            with SessionLocal() as db:
-                db.query(images.ImageModel).filter_by(game_id=game_id).delete()
-                db.commit()
+        with SessionLocal.begin() as db:
+            db.query(images.ImageModel).filter_by(game_id=game_id).delete()
         _delete_game(game_id)

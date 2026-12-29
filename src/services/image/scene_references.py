@@ -13,10 +13,12 @@ from typing import Any, Callable, Optional, Union
 
 from PIL import Image as Bitmap
 from PIL import ImageOps
-from sqlalchemy import and_, or_
+from sqlalchemy import LargeBinary, and_, cast, or_
 from sqlalchemy.orm import Session
 
 from src.ai.h3_image import H3_MODELS
+from src.database.collection_snapshot import CardVisibility
+from src.services.image.collection_keys import card_identity, card_query, image_role, ready_candidate_ids
 from src.services.image.reference_source import read_reference
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import ImageGenerationError, ImageProviderError
@@ -24,13 +26,52 @@ from src.ai.illustration_review import CORRECTIONS, rejection_message, review
 from src.database.models import Image, SceneImage
 from src.services.image.scene_source import saved_scene_state, scene_history, scene_source
 from src.services.image_storage import ImageStorageError, ImageStorageService
-from src.services.portrait_selection import selected_portrait
+from src.services.portrait_selection import scene_reference_scope, scene_portrait
 
 logger = logging.getLogger(__name__)
 
 # Keep the reference set small enough for both generation and visual review.
 _LIMITS = {"character": 4, "location": 2, "item": 1}
 _LABELS = {"character": "人物", "location": "地点", "item": "物件"}
+
+
+def queued_images(
+    db: Session, game_id: int, *, active_only: bool, include_paths: bool = False,
+) -> list[dict[str, Any]]:
+    """Collect queue descriptors without loading unrelated JSON, dates or prompts."""
+    fields = ["entity_name", "image_type", "entity_key"]
+    if include_paths:
+        fields.extend(("storage_path", "storage_type"))
+    columns = [getattr(Image, field) for field in fields]
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite can store invalid UTF-8 in TEXT. Decode per descriptor so a
+        # broken row cannot abort the whole query before we see the others.
+        columns = [cast(col, LargeBinary).label(field) for col, field in zip(columns, fields)]
+    query = db.query(Image.image_id, *columns).filter(Image.game_id == game_id)
+    if active_only:
+        query = query.filter(Image.is_active.is_(True))
+    images = []
+    for row in query:
+        try:
+            images.append({
+                field: value.decode("utf-8") if isinstance(value, bytes) else value
+                for field, value in row._mapping.items()
+            })
+        except UnicodeDecodeError:
+            continue
+    return images
+
+
+def reference_allowed(image: Image, scope: Optional[CardVisibility], gallery_location: bool) -> bool:
+    """Collection cards require branch evidence. Standalone locations have a separate owner."""
+    kind = str(image.image_type)
+    if kind == "character":
+        metadata = image.metadata_json
+        if image.entity_key == "player_main" or (isinstance(metadata, dict) and metadata.get("batch_id") is not None):
+            return False
+    if scope is None or gallery_location:
+        return True
+    return scope.permits("landmark" if kind == "location" else kind, image)
 
 
 def uses_h3(client: ImageClient) -> bool:
@@ -127,12 +168,20 @@ class Selection:
             db.query(Image)
             .filter(Image.game_id == self.game_id, Image.is_active.is_(True),
                     Image.image_type.in_(tuple(_LIMITS)),
-                    or_(Image.entity_key.is_(None), Image.entity_key != "player_main"))
+                    or_(Image.entity_key.is_(None), Image.entity_key != "player_main"),
+                    ~Image.image_id.in_(ready_candidate_ids(self.game_id)))
             .order_by(Image.is_primary.desc(), Image.version.desc(), Image.image_id.desc())
-            .all()
         )
-        assets = [r for r in rows if r.entity_name != self.player_name
-                  and _mentioned(str(r.entity_name), self.passage)]
+        scope = scene_reference_scope(db, self.game_id)
+        assets = []
+        for row in card_query(db, rows).add_columns(image_role("location").label("gallery")):
+            image = card_identity(db, row)
+            if image is None or image.entity_name == self.player_name:
+                continue
+            if not reference_allowed(image, scope, row.gallery):
+                continue
+            if _mentioned(str(image.entity_name), self.passage):
+                assets.append(image)
         anchors = {n for n in self.people if n != self.player_name and _mentioned(n, self.passage)}
         anchors.update(str(row.entity_name) for row in assets)
         anchors.update(_places(self.passage))
@@ -205,7 +254,7 @@ def collect(
 
     label = f"主角 · {player_name}"
     if portrait is None:
-        selected = selected_portrait(db, game_id)
+        selected = scene_portrait(db, game_id)
         if selected is not None:
             load(selected, label)
     elif portrait[0]:

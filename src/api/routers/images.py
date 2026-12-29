@@ -34,7 +34,7 @@ from src.api.schemas import (BatchGenerateCharactersRequest,
 from src.api.schemas import (CreatePortraitCandidatesRequest, PortraitCandidateBatchResponse,
                              PortraitSelectionResponse, SelectPortraitRequest)
 from src.services.portrait_selection import (
-    rewound_character_gallery, select_portrait, selected_portrait, selected_portrait_id,
+    rewound_character_gallery, scene_portrait, select_portrait, selected_portrait_id,
 )
 from src.services.portrait_candidate_jobs import (
     enqueue_candidate_batch, candidate_batch_state, retry_candidate_batch, _batch_state,
@@ -1540,7 +1540,7 @@ async def get_round_scene_image(
             detail="该轮次场景插画尚未生成，且无法获取故事文本进行自动生成",
         )
 
-    portrait = selected_portrait(db, game_id)
+    portrait = scene_portrait(db, game_id)
     player_image_id = int(portrait.image_id) if portrait is not None else None
     if cached_failure is not None:
         digest = _scene_input_digest(

@@ -14,7 +14,7 @@ from src.ai.image_exceptions import ImageProviderError
 from src.database.models import Image as ImageModel
 from src.services.image.collection_keys import active_named_image
 from src.services.image_storage import ImageStorageService
-from src.services.portrait_selection import selected_portrait
+from src.services.portrait_selection import scene_portrait
 from src.observability.diagnostics import emit_diagnostic
 
 logger = logging.getLogger(__name__)
@@ -319,29 +319,7 @@ class ImageService:
         """
         import base64
 
-        player_image = None
-        if player_image_id:
-            player_image = (
-                self.db.query(ImageModel)
-                .filter(
-                    ImageModel.image_id == player_image_id,
-                    ImageModel.game_id == game_id,
-                    ImageModel.image_type == "character",
-                    ImageModel.entity_key == "player_main",
-                    ImageModel.is_active.is_(True),
-                )
-                .first()
-            )
-            if not player_image:
-                logger.warning(
-                    f"player_image_id={player_image_id} does not belong to game_id={game_id}"
-                )
-
-        if not player_image:
-            player_image = selected_portrait(self.db, game_id)
-            if player_image:
-                logger.info(f"Using selected player image: {player_image.image_id}")
-
+        player_image = scene_portrait(self.db, game_id, player_image_id)
         if player_image:
             try:
                 image_data = self.get_image_data(player_image)

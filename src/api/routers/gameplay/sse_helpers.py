@@ -299,10 +299,10 @@ def _generate_round_illustration(job: RoundIllustrationJob) -> None:
     try:
         from src.ai.image_client import ImageClient
         from src.database.models import Game
-        from src.database.models import Image as ImageModel
         from src.database.models import SceneImage
         from src.database.models import SessionLocal
         from src.game.round.illustration_service import RoundIllustrationService
+        from src.services.image.scene_references import queued_images
         from src.services.image_storage import ImageStorageService
 
         db = SessionLocal()
@@ -322,22 +322,7 @@ def _generate_round_illustration(job: RoundIllustrationJob) -> None:
                 )
                 .first()
             )
-            images = (
-                db.query(ImageModel)
-                .filter(
-                    ImageModel.game_id == job.game_id, ImageModel.is_active.is_(True)
-                )
-                .all()
-            )
-            existing_images = [
-                {
-                    "image_id": image.image_id,
-                    "entity_name": image.entity_name,
-                    "image_type": image.image_type,
-                    "entity_key": image.entity_key,
-                }
-                for image in images
-            ]
+            existing_images = queued_images(db, job.game_id, active_only=True)
 
             if existing and scene_source(
                 saved_scene_state(db, job.game_id), job.week, job.round_number
