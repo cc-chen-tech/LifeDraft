@@ -4,6 +4,7 @@ from collections import defaultdict
 from copy import deepcopy
 from typing import Any
 
+from src.ai.professional_risk import is_display_correction
 from src.ai.summary_quality import usable_summary
 from src.ai.daily_scene import assign_consequence_ids
 from src.game.daily_timeline import legacy_position_day_index
@@ -58,6 +59,7 @@ def summary_window(
                 "event_description": entry["story_text"],
                 "story_continuation": "",
                 "choice": entry.get("choice_text", ""),
+                "is_custom": original.get("is_custom", entry.get("is_custom", False)),
                 "transition_text": entry.get("transition_text", ""),
             }
         days = [row for index in sorted(by_day) for row in by_day[index]]
@@ -77,15 +79,26 @@ def summary_window(
     return days, periods
 
 
-def daily_prose(day: dict[str, Any]) -> str:
+def daily_decision(day: dict[str, Any]) -> tuple[str, str]:
+    """Explicitly cleared current fields supersede older aliases."""
+    choice = day.get("choice", day.get("choice_text", ""))
+    continuation = day.get("story_continuation", day.get("continuation", ""))
+    return (
+        choice if isinstance(choice, str) else "",
+        continuation if isinstance(continuation, str) else "",
+    )
+
+
+def daily_prose(day: dict[str, Any], *, allow_summary: bool = True) -> str:
     original = str(day.get("event_description") or "")
     if not original.strip():
         original = "\n\n".join(str(day[key]) for key in (
             "legacy_event_description", "legacy_story_continuation",
         ) if day.get(key))
-    if not original.strip() and usable_summary(day.get("summary")):
+    if (allow_summary and not original.strip() and usable_summary(day.get("summary"))
+            and not is_display_correction(day.get("summary"))):
         original = day["summary"]
-    return "\n".join(filter(None, (original, str(day.get("story_continuation") or ""))))
+    return "\n".join(filter(None, (original, daily_decision(day)[1])))
 
 
 def summary_source(
@@ -96,8 +109,8 @@ def summary_source(
         index for row in periods for index in range(row["start_day"], row["end_day"] + 1)
     } if yearly else set()
     return (
-        [(settled_record_identity(row), row.get("transition_text"),
-          daily_prose(row) if row["day_index"] not in covered else "") for row in days],
+        [(settled_record_identity(row), row.get("transition_text"), daily_decision(row),
+          (daily_prose(row), daily_prose(row, allow_summary=False)) if row["day_index"] not in covered else "") for row in days],
         [(row["start_day"], row["end_day"], row["summary"]) for row in periods],
     )
 

@@ -8,6 +8,7 @@ import json
 import logging
 import re as _re
 import time
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import openai
@@ -19,7 +20,12 @@ from src.ai.budgets import (
     resolve_information_budget,
 )
 from src.ai.client import AIClient, AIResponseTruncatedError
-from src.ai.professional_risk import apply_professional_risk_guardrail
+from src.ai.period_summary import recover_period
+from src.ai.professional_risk import (
+    find_unsafe_professional_claims,
+    guard_summary_claims,
+    is_display_correction,
+)
 from src.ai.system_prompts import get_system_prompt
 from src.ai.summary_quality import usable_summary
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
@@ -35,8 +41,9 @@ logger = logging.getLogger(__name__)
 _PROJECTION_ATTEMPT_SECONDS = 60
 
 
-_ZH_SENTENCE_PATTERN = _re.compile(r"[^。！？!?]+[。！？!?](?:[”’\"']*)", _re.UNICODE)
-_EN_SENTENCE_PATTERN = _re.compile(r"[^.!?]+[.!?](?:[”’\"']*)(?=\s|$)", _re.UNICODE)
+# Match boundaries, not whole sentences. Searching for complete sentences
+# can silently discard the beginning of "2.5 mg" at an internal period.
+_SENTENCE_END = _re.compile(r"""(?:[。！？!?]+[”’"']*|[.][”’"']*(?=\s|$))""")
 
 
 def normalize_narrative_memory(
@@ -169,6 +176,18 @@ class _LegacyCompletionClientAdapter:
         )
 
 
+def _summary_sentences(text: str, language: str) -> list[str]:
+    sentences: list[str] = []
+    start = 0
+    for end in _SENTENCE_END.finditer(text):
+        sentences.append(text[start:end.end()].strip())
+        start = end.end()
+    tail = text[start:].strip()
+    if tail:
+        sentences.append(tail + ("。" if language == "zh" else "."))
+    return sentences
+
+
 def compact_display_summary(text: str, budget: InformationBudget) -> str:
     """Compact display prose without cutting a sentence or event in half."""
     cleaned = str(text or "").strip()
@@ -176,31 +195,19 @@ def compact_display_summary(text: str, budget: InformationBudget) -> str:
         return cleaned
     language = "zh" if budget.unit == "characters" else "en"
     punctuation = "。" if language == "zh" else "."
-    if not cleaned.endswith(("。", "！", "？", ".", "!", "?")):
+    if not cleaned.rstrip("”’\"'").endswith(("。", "！", "？", ".", "!", "?")):
         cleaned += punctuation
     if measure_narrative_length(cleaned, language) <= budget.compression_threshold:
         return cleaned
 
-    pattern = _ZH_SENTENCE_PATTERN if language == "zh" else _EN_SENTENCE_PATTERN
-    sentences = [match.group(0).strip() for match in pattern.finditer(cleaned)]
-    if not sentences:
-        return display_summary_overflow_fallback(language)
-
     selected: list[str] = []
     separator = "" if language == "zh" else " "
-    for sentence in sentences:
+    for sentence in _summary_sentences(cleaned, language):
         candidate = separator.join([*selected, sentence])
         if measure_narrative_length(candidate, language) > budget.compression_threshold:
             break
         selected.append(sentence)
-        if (
-            measure_narrative_length(candidate, language)
-            >= budget.compression_threshold
-        ):
-            break
-    if selected:
-        return separator.join(selected)
-    return display_summary_overflow_fallback(language)
+    return separator.join(selected) or display_summary_overflow_fallback(language)
 
 
 class SummaryGenerator:
@@ -227,6 +234,16 @@ class SummaryGenerator:
         cls, value: Any, budget: InformationBudget, *, intermediate: bool = False,
         allow_envelope: bool = False,
     ) -> str:
+        text, _ = cls._checked_candidate(
+            value, budget, intermediate=intermediate, allow_envelope=allow_envelope,
+        )
+        return text
+
+    @classmethod
+    def _checked_candidate(
+        cls, value: Any, budget: InformationBudget, *, intermediate: bool = False,
+        allow_envelope: bool = False, settling_period: bool = False,
+    ) -> tuple[str, bool]:
         """Never settle a reward or mark extraction complete on a placeholder."""
         if not isinstance(value, str):
             raise ValueError("invalid summary type")
@@ -239,15 +256,37 @@ class SummaryGenerator:
             value = data["summary"]
             if not usable_summary(value):
                 raise ValueError("invalid nested summary")
-        cleaned = cls._clean_summary_text(value)
-        if not usable_summary(cleaned):
+        source = cls._summary_body(value)
+        language = "zh" if budget.unit == "characters" else "en"
+        if settling_period and is_display_correction(source):
+            return "", False
+        cleaned = guard_summary_claims(source, language)
+        if not usable_summary(cleaned) or find_unsafe_professional_claims(cleaned):
             raise ValueError("invalid summary content")
+        if source != cleaned:
+            # A visible redaction is suitable for display. It cannot certify
+            # the whole period, alter the timeline, or grant a reward.
+            if settling_period:
+                return "", False
+            end = source.rstrip().rstrip("”’」』\"'")
+            if not end.endswith(("。", "！", "？", ".", "!", "?")) or end.endswith("..."):
+                return display_summary_overflow_fallback(language), False
+            if intermediate or measure_narrative_length(cleaned, language) <= budget.compression_threshold:
+                return cleaned, False
+            reduced = recover_period(cleaned, cleaned, budget)
+            return reduced or display_summary_overflow_fallback(language), False
         if intermediate:
-            return cleaned
+            return cleaned, True
+
         compact = compact_display_summary(cleaned, budget)
-        if not usable_summary(compact):
-            raise ValueError("summary exceeds available space")
-        return compact
+        if settling_period and not compact.startswith(cleaned):
+            candidate = recover_period(source, cleaned, budget)
+            if not candidate and not usable_summary(compact):
+                raise ValueError("summary exceeds available space")
+            return candidate, False
+        if not usable_summary(compact) or find_unsafe_professional_claims(compact):
+            raise ValueError("invalid summary after compaction")
+        return compact, True
 
     @classmethod
     def _safe_fallback(cls, story: str, language: str) -> str:
@@ -267,6 +306,7 @@ class SummaryGenerator:
         fallback: str,
         temperature: float = 0.7,
         evidence: Optional[list[str]] = None,
+        settling_period: bool = False,
         intermediate: bool = False,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
@@ -306,9 +346,10 @@ class SummaryGenerator:
                 max_tokens=2048,
                 language=language,
             )
-            return self._checked_text(
-                summary, budget, intermediate=intermediate, allow_envelope=True,
+            text, _ = self._checked_candidate(
+                summary, budget, intermediate=intermediate, allow_envelope=True, settling_period=settling_period,
             )
+            return text or fallback
         except Exception as exc:
             logger.warning("Display summary failed error_type=%s", type(exc).__name__)
             return fallback
@@ -846,13 +887,22 @@ class SummaryGenerator:
 
         logger.info(f"Generating weekly summary for {len(rounds)} rounds")
 
+        # A stale answer (including malformed JSON) cannot authorize another
+        # request or a reward on a newly edited record with the same wording.
+        snapshot = deepcopy(rounds)
+        evidence = [
+            {**entry, "summary": ""} if is_display_correction(entry.get("summary")) else entry
+            for entry in snapshot
+        ]
         prompt = get_weekly_summary_prompt(
-            rounds, character_settings, language, game_date_info
+            evidence, character_settings, language, game_date_info
         )
         sys_prompt = get_system_prompt("weekly_summary", language)
 
         last_error: Optional[str] = None
         for attempt in range(2):
+            if rounds != snapshot:
+                break
             try:
                 user_prompt = prompt
                 if attempt > 0 and last_error:
@@ -872,15 +922,17 @@ class SummaryGenerator:
                 # Extract JSON
                 data = extract_json(content)
                 if isinstance(data, dict):
-                    summary = self._checked_text(
-                        data.get("summary"), resolve_information_budget("week", language)
+                    summary, award = self._checked_candidate(
+                        data.get("summary"), resolve_information_budget("week", language), settling_period=True,
                     )
+                    if not summary or rounds != snapshot:
+                        break
                     bonus_effects = data.get("bonus_effects")
                     valid_bonus = {}
-                    if isinstance(bonus_effects, dict):
+                    if award and isinstance(bonus_effects, dict):
                         for key in ("energy", "mood", "knowledge"):
                             val = bonus_effects.get(key)
-                            if type(val) in (int, float) and -20 <= val <= 20:
+                            if (type(val) is int or type(val) is float) and -20 <= val <= 20:
                                 valid_bonus[key] = int(val)
 
                     return {"summary": summary, "bonus_effects": valid_bonus}
@@ -940,6 +992,7 @@ class SummaryGenerator:
         return self.generate_display_summary(
             summary_kind="month",
             evidence=evidence,
+            settling_period=True,
             is_current=is_current,
             prompt=prompt,
             language=language,
@@ -1002,6 +1055,10 @@ class SummaryGenerator:
 
     @staticmethod
     def _clean_summary_text(summary: str) -> str:
+        return guard_summary_claims(SummaryGenerator._summary_body(summary))
+
+    @staticmethod
+    def _summary_body(summary: str) -> str:
         """
         Clean summary text by removing any residual code block markers,
         JSON structural artifacts, or nested format prefixes.
@@ -1032,7 +1089,7 @@ class SummaryGenerator:
         if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
             cleaned = cleaned[1:-1]
 
-        return apply_professional_risk_guardrail(cleaned.strip(), language="auto")
+        return cleaned.strip()
 
     @staticmethod
     def _extract_summary_from_raw(

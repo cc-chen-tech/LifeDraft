@@ -8,7 +8,9 @@ uncertain discussions of law or medicine untouched.
 from __future__ import annotations
 
 import re
-from typing import Literal, Optional
+from typing import Iterator, Literal, Optional
+
+from src.ai.quoted_passages import quoted_passages
 
 RiskDomain = Literal["legal", "medical"]
 
@@ -25,14 +27,20 @@ _MEDICAL_DOMAIN = re.compile(
     r"diagnosis|drug|medication|dialysis)\b",
     re.IGNORECASE,
 )
-_GUARANTEE = re.compile(
+# Explicit risk/safety assertions can continue a qualified statement.
+# General assurances require professional context in their own clause.
+_EXPLICIT_GUARANTEE = (
     r"零风险|无风险|没有风险|几乎(?:没有|不存在).{0,4}风险|风险几乎为零|"
     r"风险可控|保证合法|完全合法|绝对合法|合法合规(?:的路径)?|确保合规|合规路径|"
-    r"绝对安全|万无一失|肯定没问题|保证不会有任何风险|不会有任何风险|"
+    r"绝对安全|保证不会有任何风险|不会有任何风险|"
     r"\b(?:zero[- ]risk|no risk|risk[- ]free|guaranteed (?:legal|compliant|safe)|"
-    r"completely legal|absolutely (?:legal|safe)|compliant path|foolproof)\b",
+    r"completely legal|absolutely (?:legal|safe)|compliant path)\b"
+)
+_GUARANTEE = re.compile(
+    _EXPLICIT_GUARANTEE + r"|万无一失|肯定没问题|\bfoolproof\b",
     re.IGNORECASE,
 )
+
 
 _ZH_LEGAL_CAUTION = (
     "现实中的法律与合规结论取决于具体事实；涉及亲属名义、实际控制、利益冲突或"
@@ -101,16 +109,20 @@ def find_unsafe_professional_claims(text: str, language: str = "auto") -> list[s
     ]
 
 
+def _english(text: str, language: str) -> bool:
+    return language == "en" or (
+        language == "auto"
+        and bool(re.search(r"[A-Za-z]{4}", text))
+        and not re.search(r"[\u4e00-\u9fff]", text)
+    )
+
+
 def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
     """Qualify unsafe professional guarantees while preserving the fictional event."""
     if not text:
         return text
 
-    english = language == "en" or (
-        language == "auto"
-        and bool(re.search(r"[A-Za-z]{4}", text))
-        and not re.search(r"[\u4e00-\u9fff]", text)
-    )
+    english = _english(text, language)
     parts = re.split(r"(?<=[。！？!?；;\n])|(?<=[.])(?=\s)", text)
     guarded: list[str] = []
     for sentence in parts:
@@ -142,3 +154,99 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
         guarded.append(rewritten)
 
     return "".join(guarded)
+
+
+_SENTENCE_END = re.compile(r"[。！？!?]+|\.")
+_GUARD_END = re.compile(r"([。！？!?；;]|\n(?:[^\S\n]*\n)*|\.(?=\s|$))")
+
+
+def summary_passages(text: str) -> Iterator[str]:
+    """Only divide at complete sentences outside quotations."""
+    quotes = quoted_passages(text, closed=True)
+    quote = next(quotes, None)
+    start = 0
+    for stop in _SENTENCE_END.finditer(text):
+        while quote and quote.end() <= stop.start():
+            quote = next(quotes, None)
+        end = stop.end()
+        if quote and quote.start() <= stop.start():
+            if end != quote.end() - 1:
+                continue
+            end = quote.end()
+        if stop[0] == ".":
+            if end < len(text) and not text[end].isspace():
+                continue
+            if end > stop.end():
+                # A quoted period does not end a guard span. Keep a professional
+                # attribution or guarantee on the other side of that boundary.
+                tail = _GUARD_END.search(text, end)
+                context = text[end:tail.end() if tail else len(text)]
+                if _domain_for_sentence(context) or _GUARANTEE.search(context):
+                    continue
+        yield text[start:end]
+        start = end
+    if start < len(text):
+        yield text[start:]
+
+
+# The English word boundaries here may touch CJK prose without a space.
+_SUMMARY_GUARANTEE = re.compile(_GUARANTEE.pattern, re.I | re.ASCII)
+_LINKED_GUARANTEE = re.compile(_EXPLICIT_GUARANTEE, re.I | re.ASCII)
+
+
+_ZH_MASK = "〔已隐去〕"
+_EN_MASK = "(redacted)"
+
+
+def is_display_correction(text: object) -> bool:
+    """Do not promote an earlier display-only qualification to new evidence."""
+    if not isinstance(text, str):
+        return False
+    normalized = "".join(text.split())
+    return any(
+        marker in normalized and "".join(notice.split()) in normalized
+        for marker, notice in (
+            (_ZH_MASK, _ZH_MEDICAL_CAUTION), (_ZH_MASK, _ZH_LEGAL_CAUTION),
+            (_EN_MASK, _EN_MEDICAL_CAUTION), (_EN_MASK, _EN_LEGAL_CAUTION),
+        )
+    )
+
+
+def guard_summary_claims(text: str, language: str = "auto") -> str:
+    """Withhold only the claim, never infer a new opinion or change its speaker."""
+    if not text:
+        return text
+    english = _english(text, language)
+    mask = _EN_MASK if english else _ZH_MASK
+    parts: list[str] = []
+    notices: list[str] = []
+    connected = False
+    for passage in summary_passages(text):
+        # Keep delimiters intact. Only a clause containing both pieces of
+        # evidence can start a correction. A later guarantee in the same
+        # passage may qualify it, but cannot retroactively change the lead.
+        if connected and "\n" in passage[:len(passage) - len(passage.lstrip())]:
+            connected = False
+        for clause in _GUARD_END.split(passage):
+            if clause.count("\n") > 1:
+                connected = False
+            domain = _domain_for_sentence(clause)
+            if domain and _SUMMARY_GUARANTEE.search(clause):
+                connected = True
+                clause = _SUMMARY_GUARANTEE.sub(mask, clause)
+                if domain == "legal":
+                    notice = _EN_LEGAL_CAUTION if english else _ZH_LEGAL_CAUTION
+                else:
+                    notice = _EN_MEDICAL_CAUTION if english else _ZH_MEDICAL_CAUTION
+                if notice not in notices:
+                    notices.append(notice)
+            elif connected:
+                clause = _LINKED_GUARANTEE.sub(mask, clause)
+            parts.append(clause)
+        # Only an attributed quotation can end without a guard boundary.
+        connected = connected and not any(
+            end.end() == len(passage) for end in _GUARD_END.finditer(passage)
+        )
+    if not notices:
+        return text
+    return "".join(parts).rstrip() + "\n" + "".join(notices).lstrip()

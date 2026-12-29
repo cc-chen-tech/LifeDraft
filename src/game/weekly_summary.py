@@ -111,6 +111,7 @@ Generate a vivid weekly summary describing the main changes and feelings."""
                 summary_kind="week",
                 prompt=prompt,
                 evidence=decision_material(decisions, language),
+                settling_period=True,
                 language=language,
                 fallback=self._get_fallback_summary(week, changes, language),
                 temperature=0.7,

@@ -1,9 +1,9 @@
 """Summary generation prompts."""
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
-from config.prompts._helpers import _build_time_context, _format_people_names
+from config.prompts._helpers import _build_time_context
 from config.prompts.world_prompts import _LOCATION_RULES_EN, _LOCATION_RULES_ZH
 from src.ai.budgets import format_information_budget_requirement
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
@@ -57,6 +57,17 @@ Key Decisions: {decision_history[-10:] if len(decision_history) > 10 else decisi
 The summary should review this life journey, highlighting key turning points and final achievements."""
 
 
+def _period_evidence_instruction(language: str) -> str:
+    return (
+        "首句优先交代有记录的时间、人物和实际结果。区分选择意向、引述与已发生事实，"
+        "保留建议的出处和当事人的拒绝或最终决定。没有依据不要推断。"
+        if language == "zh" else
+        "Open with a recorded event, who was involved, when it happened and its outcome. "
+        "Distinguish intentions and quotes from facts. Preserve the speaker and any refusal "
+        "or final decision. Do not invent outcomes."
+    )
+
+
 def four_week_material(
     stories: list, decisions: list, language: str, game_date_info: Dict[str, Any],
 ) -> tuple[str, list[str]]:
@@ -65,6 +76,8 @@ def four_week_material(
     days = []
     for i, story in enumerate(stories):
         decision = decisions[i] if i < len(decisions) else {}
+        if decision.get("_summary_only"):
+            story = ("旧摘要：" if language == "zh" else "Prior summary: ") + story
         days.append(
             f"[{decision.get('story_date') or ''}] {story}\n"
             f"{label}: {decision.get('choice', '')}"
@@ -76,7 +89,7 @@ def four_week_material(
         else f"Summarize the 28 days ending {end_date}. "
         "Include dates, key events, decisions and their effects. Return only the summary."
     )
-    return request, days
+    return f"{request}\n{_period_evidence_instruction(language)}", days
 
 
 def get_four_week_summary_prompt(
@@ -113,6 +126,7 @@ def get_four_week_summary_prompt(
     if language == "zh":
         return f"""请基于以下4周的故事和决策，生成一个简洁的总结：{time_context}
 
+{_period_evidence_instruction(language)}
 【过去4周的故事】
 {stories_text}
 
@@ -123,6 +137,7 @@ def get_four_week_summary_prompt(
     else:
         return f"""Generate a concise summary based on the following 4 weeks of stories and decisions:{time_context}
 
+{_period_evidence_instruction(language)}
 [Stories from the past 4 weeks]
 {stories_text}
 
@@ -1018,14 +1033,21 @@ def get_weekly_summary_prompt(
     rounds_text = ""
     for r in rounds:
         round_idx = r.get("round", 0)
-        continuation = r.get("story_continuation", "")
+        # An explicitly cleared current field supersedes any older spelling.
+        choice = r.get("choice", r.get("choice_text")) or ""
+        event = r.get("event_description", r.get("story", r.get("story_text")))
+        if not event:
+            event = ("旧摘要：" if language == "zh" else "Prior summary: ") + str(r.get("summary", ""))
+        continuation = r.get("story_continuation", r.get("continuation")) or ""
+        if r.get("transition_text"):
+            continuation = f"{continuation}\n{r['transition_text']}".strip()
         if language == "zh":
             round_name = (
                 round_names_zh[round_idx] if round_idx < 3 else f"第{round_idx+1}轮"
             )
             rounds_text += f"""\n【{round_name}】
-经历：{r.get('event_description') or r.get('story') or r.get('summary', '')}
-选择：{r.get('choice', '')}
+经历：{event}
+选择：{choice}
 效果：{_format_effects(r.get('effects', {}), language)}
 """
             if continuation:
@@ -1035,8 +1057,8 @@ def get_weekly_summary_prompt(
                 round_names_en[round_idx] if round_idx < 3 else f"Round {round_idx+1}"
             )
             rounds_text += f"""\n[{round_name}]
-Experience: {r.get('event_description') or r.get('story') or r.get('summary', '')}
-Choice: {r.get('choice', '')}
+Experience: {event}
+Choice: {choice}
 Effects: {_format_effects(r.get('effects', {}), language)}
 """
             if continuation:
@@ -1053,6 +1075,7 @@ Effects: {_format_effects(r.get('effects', {}), language)}
     if language == "zh":
         prompt = f"""你是人生模拟游戏的周总结生成器。{time_context}
 {time_guard}
+{_period_evidence_instruction(language)}
 
 本周经历：{rounds_text}
 
@@ -1077,6 +1100,7 @@ Effects: {_format_effects(r.get('effects', {}), language)}
     else:
         prompt = f"""You are a weekly summary generator for a life simulation game.{time_context}
 {time_guard}
+{_period_evidence_instruction(language)}
 
 This Week's Experience:{rounds_text}
 
@@ -1092,7 +1116,7 @@ Please generate:
 
 [Bonus Rules]
 - If all 3 choices lean toward learning/work -> knowledge +5
-- If all 3 choices lean toward leisure/enjoyment -> mood +5, energy +5  
+- If all 3 choices lean toward leisure/enjoyment -> mood +5, energy +5
 - If choices involve risk/challenge -> random +10/-10
 - If choices focus on relationships -> no direct bonus (relationships settled per round)
 - Mixed choices -> no extra bonus (all zeros)

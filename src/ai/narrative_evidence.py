@@ -10,6 +10,7 @@ from src.ai.harness.era_validator import (
     _MODERN_FORBIDDEN_HISTORICAL,
 )
 from src.ai.quick_validator import QuickValidator
+from src.ai.quoted_passages import quoted_passages
 
 # Inspect each occurrence. An ambiguous mention elsewhere must not exempt
 # an unrelated instruction in the same story.
@@ -86,17 +87,6 @@ _ERA_TERM = {
     "modern": re.compile("|".join(map(re.escape, _MODERN_FORBIDDEN_HISTORICAL))),
 }
 _SENTENCE = re.compile(r"""[^。！？；.!?;\n]+[。！？；.!?;]*[”」』"’']*""")
-
-
-# Single marks can also signal elision. Require a pair before masking prose.
-_CONTRACTION = re.compile(r"(?<=[a-z])['’](?=[a-z])", re.I)
-_POSSESSIVE = re.compile(r"(?<=[a-z]s)['’](?=[ \t]+[a-z]|[.!?])", re.I)
-_SINGLE_MARK = re.compile(r"(?P<open>(?<!\w)['‘](?=\S))|['’]")
-_INTRO = re.compile(r"[,，:：—][ \t]{0,16}$")
-QUOTED_PASSAGE = re.compile(
-    r'“[^”]*”?|「[^」]*」?|『[^』]*』?|‘[^‘’]*’|"[^"]*"?'
-    r"|(?<!\w)'(?=\S)[^']+'(?!\w)"
-)
 _DENIED = re.compile(r"(?:没[有能]?|未曾?|不曾?|并非|\b(?:not|never|no longer)\s+)$", re.I)
 _CLAUSE = re.compile(r"[^，,。；;！？.!?\n]+")
 _STATEMENT_END = re.compile(r"[。；;！？.!?\n]")
@@ -107,39 +97,13 @@ _NON_ASSERTION = re.compile(
 )
 
 
-def _quote_marks(text: str) -> str:
-    # A plural possessive can look exactly like a closing quote. Prefer
-    # a definite closer. For an introduced quotation with none, keep its
-    # last plausible delimiter. Do not pair an elision with a possessive.
-    plain = _CONTRACTION.sub("_", text)
-    marks = list(plain)
-    expected, possible = "", -1
-    for mark in _SINGLE_MARK.finditer(plain):
-        at = mark.start()
-        if mark["open"]:
-            if possible >= 0:
-                marks[possible] = plain[possible]
-            expected, possible = "", -1
-            if _INTRO.search(plain, max(0, at - 17), at):
-                expected = "’" if mark[0] == "‘" else "'"
-        elif _POSSESSIVE.match(plain, at):
-            marks[at] = "_"
-            if mark[0] == expected:
-                possible = at
-        elif mark[0] == expected:
-            expected, possible = "", -1
-    if possible >= 0:
-        marks[possible] = plain[possible]
-    return "".join(marks)
-
-
 def mask_quoted_passages(text: str) -> str:
     """Keep clause offsets aligned with the original narration."""
     # Ignore contractions and plural possessives only while finding pairs.
     # Copy untouched words from the original, including their apostrophes.
     parts: list[str] = []
     start = 0
-    for match in QUOTED_PASSAGE.finditer(_quote_marks(text)):
+    for match in quoted_passages(text):
         parts.extend((text[start:match.start()], "。" * len(match[0])))
         start = match.end()
     return "".join(parts) + text[start:]
