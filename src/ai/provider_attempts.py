@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import ssl
 import threading
 import time
 from contextlib import contextmanager
@@ -17,8 +18,10 @@ import openai
 # OpenAI 2 uses HTTPX, 3 uses HTTPX2. The SDK's response requires its
 # matching public byte-stream interface before it can parse any events.
 if TYPE_CHECKING or issubclass(openai.DefaultHttpxClient, httpx.Client):
+    import httpcore
     from httpx import SyncByteStream, TimeoutException as HTTPTimeout
 else:
+    import httpcore2 as httpcore
     from httpx2 import SyncByteStream, TimeoutException as HTTPTimeout
 
 from src.ai.budgets import (
@@ -196,11 +199,66 @@ def _cap_phase_timeouts(request: Any, remaining: float) -> None:
             timeouts[phase] = remaining
 
 
+def _network_timeout(timeout: Optional[float]) -> Optional[float]:
+    # CONNECT and TLS can each spend part of the same request allowance.
+    window = _active_window.get()
+    return window.timeout(timeout) if window is not None else timeout
+
+
+class _DeadlineConnection(httpcore.NetworkStream):
+    """A pooled connection has no owner between operations. Never store a request's deadline on it."""
+
+    def __init__(self, stream: httpcore.NetworkStream) -> None:
+        self.stream = stream
+
+    def read(self, max_bytes: int, timeout: Optional[float] = None) -> bytes:
+        # HTTP/1.1 otherwise reuses the same idle timeout for every partial
+        # header, chunk boundary or keepalive, before HTTPX can emit a byte.
+        return self.stream.read(max_bytes, timeout=_network_timeout(timeout))
+
+    def write(self, buffer: bytes, timeout: Optional[float] = None) -> None:
+        window = _active_window.get()
+        if window is None or window.remaining() is None:
+            self.stream.write(buffer, timeout=timeout)
+            return
+        # httpcore repeats the same timeout on partial socket writes. Refresh
+        # it between TLS-sized blocks without bypassing the proxy/TLS stream.
+        block = 16 * 1024
+        for start in range(0, len(buffer), block):
+            self.stream.write(buffer[start:start + block], timeout=window.timeout(timeout))
+
+    def start_tls(
+        self, ssl_context: ssl.SSLContext, server_hostname: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> httpcore.NetworkStream:
+        return _DeadlineConnection(
+            self.stream.start_tls(ssl_context, server_hostname, _network_timeout(timeout))
+        )
+
+    def get_extra_info(self, info: str) -> Any:
+        return self.stream.get_extra_info(info)
+
+    def close(self) -> None:
+        self.stream.close()
+
+
+class _DeadlineBackend(httpcore.SyncBackend):
+    def connect_tcp(self, *args: Any, **kwargs: Any) -> httpcore.NetworkStream:
+        return _DeadlineConnection(super().connect_tcp(*args, **kwargs))
+
+
 def provider_http_client() -> openai.DefaultHttpxClient:
-    return _ProviderHttpClient(
+    client = _ProviderHttpClient(
         follow_redirects=False,
         event_hooks={"request": [check_dispatch_time], "response": [bound_response_time]},
     )
+    # HTTPX does not expose network_backend. Configure only this new client's
+    # unused pools, retaining the SDK's connection limits, proxies and TLS settings.
+    for transport in (client._transport, *client._mounts.values()):
+        pool = getattr(transport, "_pool", None)
+        if isinstance(pool, httpcore.ConnectionPool):
+            pool._network_backend = _DeadlineBackend()
+    return client
 
 
 class _DeadlineStream(SyncByteStream):
@@ -209,16 +267,23 @@ class _DeadlineStream(SyncByteStream):
         self.window = window
 
     def __iter__(self) -> Iterator[bytes]:
-        try:
+        chunks = iter(self.stream)
+        while True:
             self.window.remaining()
-            for raw in self.stream:
+            # SDK streams can be read after sending() returns, even on a new
+            # thread. Never leak the active window into a subscriber callback.
+            token = _active_window.set(self.window)
+            try:
+                raw = next(chunks)
+            except StopIteration:
+                return
+            except HTTPTimeout:
                 self.window.remaining()
-                yield raw
-                self.window.remaining()
-        except HTTPTimeout:
-            # The SDK exposes native read timeouts after a stream has opened.
+                raise
+            finally:
+                _active_window.reset(token)
             self.window.remaining()
-            raise
+            yield raw
 
     def close(self) -> None:
         self.stream.close()

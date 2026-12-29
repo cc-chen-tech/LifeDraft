@@ -8,6 +8,7 @@ maintained_tests=(
   tests/test_provider_attempts.py
   tests/test_story_policy_entry_contract.py
   tests/test_story_policy_shadow_contract.py
+  tests/test_provider_read_deadline.py
   tests/test_story_policy_shadow.py
   tests/test_story_policy.py
   tests/test_story_policy_date_intervals.py
