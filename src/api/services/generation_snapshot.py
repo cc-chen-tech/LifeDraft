@@ -10,6 +10,8 @@ from typing import Any, Iterator, Optional
 
 from sqlalchemy.orm import Session
 
+from src.ai.models import GameEvent
+from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.regeneration_receipts import (
     publish_receipt, release_unstarted_receipt, require_receipt, supersede_receipt,
@@ -19,7 +21,7 @@ from src.database.models import Game, GameState, SessionLocal
 from src.database.singletons import get_game_db
 from src.database.state_repository import StaleGameState, snapshot_profile
 from src.game.daily_enrichment import settled_record_identity
-from src.game.daily_generation_intent import is_complete_daily_event
+from src.game.daily_generation_intent import is_complete_daily_event, pending_daily_choices
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
@@ -218,7 +220,60 @@ class GenerationSnapshot:
         self.draft.player_state = self.source.model_copy(deep=True)
         self.draft.current_event = copy.deepcopy(self.loop.current_event)
 
-    def save(self, candidate: PlayerState) -> bool:
+    def restore_daily_choices(self) -> GameEvent:
+        """Restore the exact published set, never guess from a text-only cache."""
+        from src.ai.option_generator import published_option_key
+
+        partial = pending_daily_choices(self.source)
+        if partial is None or partial != self.draft.current_event or self.draft.player_state is None:
+            raise EventGenerationConflict(STALE)
+        with SessionLocal() as db:
+            rows = (
+                db.query(GameState.state_id, GameState.state_json)
+                .join(Game, Game.game_id == GameState.game_id)
+                .filter(GameState.game_id == self.game_id, Game.user_id == self.session.user_id)
+                .order_by(GameState.state_id.desc()).limit(2).all()
+            )
+        if not rows or rows[0].state_json != self.source.to_dict():
+            raise EventGenerationConflict(STALE)
+        previous = rows[1].state_json if len(rows) == 2 else None
+        raw = previous.get("current_event_data") if isinstance(previous, dict) else None
+        try:
+            event = GameEvent.model_validate(raw, strict=True)
+        except ValueError:
+            event = None
+        keys = {published_option_key(o.text) for o in event.options} if event else set()
+        if (
+            not isinstance(previous, dict) or not isinstance(raw, dict)
+            or event is None or event.model_dump() != raw
+            or len(event.options) != 3 or sum(o.likely_choice for o in event.options) != 1
+            or len(keys) != 3 or not all(keys)
+            or not all(o.effects and published_option_key(o.transition_text or "") for o in event.options)
+            or dict(previous, current_event_data=dict(raw, options=[])) != rows[0].state_json
+            or any(
+                not isinstance(day, dict) or type(day.get("day_index")) is not int
+                or day["day_index"] >= (self.source.timeline or {})["day_index"]
+                or day.get("event_id") == partial.event_id or day.get("story_date") == partial.story_date
+                for day in self.source.day_history
+            )
+            or any(
+                isinstance(choice, dict) and choice.get("event_id") == partial.event_id
+                for choice in self.source.decision_history
+            )
+        ):
+            # No marker or replacement was written. Explicit regeneration remains separate.
+            raise StoryGenerationFailure(
+                "Unverified daily choices", failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE
+            )
+        self.draft.current_event = event
+        self.draft.player_state.current_event_data = event.model_dump()
+        if not self.save(self.draft.player_state, restore_ids=(rows[0].state_id, rows[1].state_id)):
+            raise StoryGenerationFailure(
+                "Choices could not be restored", failure_code=GenerationFailureCode.PERSISTENCE_FAILED
+            )
+        return event
+
+    def save(self, candidate: PlayerState, *, restore_ids: Optional[tuple[int, int]] = None) -> bool:
         """Recheck the branch under the database lock, never during provider I/O."""
         live = self.loop.player_state
 
@@ -233,6 +288,20 @@ class GenerationSnapshot:
                 or not _same_chapter(self.source, latest)
             ):
                 return False
+            if restore_ids is not None:
+                # The previous save point can be deleted without moving the head.
+                # Lock that exact row until the restored choices are committed.
+                published = (
+                    db.query(GameState.state_json)
+                    .filter_by(game_id=self.game_id, state_id=restore_ids[1])
+                    .with_for_update().scalar()
+                )
+                if (
+                    published != candidate.to_dict()
+                    or self.loop.current_event != pending_daily_choices(live)
+                    or self.source.to_dict() != live.to_dict()
+                ):
+                    return False
             # Generation can update the cast and storylines. Preserve disjoint
             # worker changes, and fail closed if both sides changed a field.
             for field in type(candidate).model_fields:
@@ -247,7 +316,8 @@ class GenerationSnapshot:
                     return False
                 publish_receipt(db, self.game_id, self.regeneration_receipt_id, candidate)
             elif (
-                candidate.resume_view is None
+                restore_ids is None
+                and candidate.resume_view is None
                 and candidate.current_event_data != self.source.current_event_data
                 and is_complete_daily_event(candidate.current_event_data)
             ):
@@ -259,6 +329,7 @@ class GenerationSnapshot:
             try:
                 success = get_game_db().save_game_progress(
                     self.game_id, candidate, snapshot_guard=guard,
+                    expected_state_id=restore_ids[0] if restore_ids else None,
                     commit_guard=story_commit_owner(self.loop, self.session, self.game_id),
                 )
             except StaleGameState as exc:

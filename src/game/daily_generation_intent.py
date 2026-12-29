@@ -5,7 +5,8 @@ from typing import Any, Literal, Mapping, Optional, Union
 
 from pydantic import ValidationError
 
-from src.ai.models import GameEvent
+from src.ai.models import GameEvent, RecoverableGameEvent
+from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 
 
 RequestedDailyIntent = Literal["ensure_current", "replace_current"]
@@ -48,6 +49,33 @@ def is_complete_daily_event(value: PersistedDailyEvent) -> bool:
         and len(event.options) >= 2
         and all(option.text.strip() for option in event.options)
     )
+
+
+def pending_daily_choices(state: Any) -> Optional[RecoverableGameEvent]:
+    """Only a versioned current-day event with explicitly empty choices can resume."""
+    raw = getattr(state, "current_event_data", None)
+    if (
+        not isinstance(raw, dict) or raw.get("options") != []
+        or raw.keys() != GameEvent.model_fields.keys()
+        or not is_daily_timeline(state) or state.timeline_version != 2
+        or type(state.timeline.get("day_index")) is not int
+        or state.resume_view is not None
+        or getattr(state, "_loaded_weekly_slot", None) is not None
+        or "pending_weekly" in state.scene_versions
+    ):
+        return None
+    try:
+        event = RecoverableGameEvent.model_validate(raw, strict=True)
+        timeline = normalize_daily_timeline(state.timeline)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if (
+        not event.event_id.strip() or not event.event_description.strip()
+        or event.story_date != timeline["current_date"] or timeline.get("game_over")
+        or event.story_date != state.timeline.get("current_date")
+    ):
+        return None
+    return event
 
 
 def resolve_daily_generation_intent(

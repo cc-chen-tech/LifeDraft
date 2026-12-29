@@ -59,6 +59,12 @@ def _normalize_option_text(text: str) -> str:
     return re.sub(r"[\s，。！？、,.!?]+", "", text).lower()
 
 
+def published_option_key(text: str) -> str:
+    """Validate a label's visible base without changing what the reader sees."""
+    key = _normalize_option_text(_replacement_key(text))
+    return key if _OPTION_BASE.isinstance_python(key) else ""
+
+
 # Match generic choices as whole actions. "rest" inside "forest" and the
 # verb in "Study the sealed letter" do not make the choice generic.
 _GENERIC_EN = re.compile(
