@@ -169,6 +169,16 @@ def preview_voice(
     return VoicePreviewResponse(**result)
 
 
+@router.post("/history-cast-cache", response_model=StoryVoiceReadingResponse)
+def lookup_history_cast(
+    request: StoryVoiceReadingRequest,
+    user_id: int = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> StoryVoiceReadingResponse:
+    """Look up recorded history without creating a job or committing cast changes."""
+    return get_service(db).lookup_history_cast(user_id, request)
+
+
 @router.post("/read", response_model=StoryVoiceReadingResponse)
 def request_story_reading(
     request: StoryVoiceReadingRequest,

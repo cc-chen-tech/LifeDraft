@@ -5616,6 +5616,53 @@
         ]
       }
     },
+    "/api/voice-reading/history-cast-cache": {
+      "post": {
+        "tags": [
+          "VoiceReading"
+        ],
+        "summary": "Lookup History Cast",
+        "description": "Look up recorded history without creating a job or committing cast changes.",
+        "operationId": "lookup_history_cast_api_voice_reading_history_cast_cache_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoryVoiceReadingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoryVoiceReadingResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/voice-reading/read": {
       "post": {
         "tags": [

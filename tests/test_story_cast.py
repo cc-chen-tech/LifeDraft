@@ -195,6 +195,63 @@ def test_prefetch_cast_is_private_until_read(story):
     assert len(get_cast(gid, uid, db)["actors"]) == 3
 
 
+def test_history_cache_never_creates_a_job_or_records_unheard_cast(story, monkeypatch):
+    db, uid, gid, service, provider, request = story
+    monkeypatch.setattr("src.services.story_voice_design.allowance", lambda db, user_id: 2)
+    row = db.get(StoryCast, gid)
+    row.design_limit = 2
+    db.commit()
+    version = row.version
+    with pytest.raises(HTTPException) as missing:
+        service.lookup_history_cast(uid, request(source="history_round"))
+    assert missing.value.status_code == 404
+    db.commit()
+    assert not row.actors and not row.dialogue and row.version == version
+    assert db.query(VoiceReadingJob).count() == 0
+    assert not provider.calls
+    # The same request can only create a design plan on actual chapter entry.
+    actual = service.request_reading(uid, request(source="history_round"))
+    assert db.get(VoiceReadingJob, actual.job_id).context_json.get("design_request")
+
+
+@pytest.mark.parametrize("design_limit", [0, 2])
+def test_history_cache_only_reuses_owned_ready_recordings_with_matching_cast(story, monkeypatch, design_limit):
+    from src.api.routers.voice_reading import lookup_history_cast
+
+    db, uid, gid, service, provider, request = story
+    monkeypatch.setattr("src.api.routers.voice_reading.get_service", lambda db: service)
+    monkeypatch.setattr("src.services.story_voice_design.allowance", lambda db, user_id: 2)
+    db.get(StoryCast, gid).design_limit = design_limit
+    db.commit()
+    chapter = request(source="history_round")
+    job = service.request_reading(uid, chapter)
+    db.commit()
+    with pytest.raises(HTTPException) as pending:
+        lookup_history_cast(chapter, uid, db)
+    assert pending.value.status_code == 404
+    final = service.process_job(uid, job.job_id)
+    assert final.status == "ready"
+    provider.assembled.clear()
+    provider.calls.clear()
+    version = db.get(StoryCast, gid).version
+    cached = lookup_history_cast(chapter, uid, db)
+    assert cached.job_id == job.job_id and cached.audio_url == final.audio_url
+    for who, value, expected in [
+        (uid + 1, chapter, 404),
+        (uid, request(), 422),
+        (uid, request(source="history_round", revision=None), 422),
+        (uid, request(source="history_round", revision=0), 409),
+        (uid, request(text=TEXT + "天亮了。", source="history_round"), 404),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            lookup_history_cast(value, who, db)
+        assert error.value.status_code == expected
+    db.commit()
+    assert db.get(StoryCast, gid).version == version
+    assert db.query(VoiceReadingJob).count() == 1
+    assert not provider.calls and not provider.assembled
+
+
 def test_ownership_preview_and_stale_setting(story, monkeypatch):
     db, uid, gid, service, provider, request = story
     service.request_reading(uid, request())
