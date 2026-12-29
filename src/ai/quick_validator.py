@@ -26,6 +26,17 @@ from src.game.story_origin import dated_story_era
 
 logger = logging.getLogger(__name__)
 
+_MODERN_TITLE_ISSUE = "现代故事开头使用了章回体标题"
+_WEEKLY_TITLE_HINT = "请使用现代时间线标题（如“第3周·周一 会议室复盘”），不要使用“第X回”。"
+DAILY_TITLE_HINT = "删除标题和日期行，直接从人物的动作写起。"
+
+
+def render_quick_retry_issue(message: str, *, daily: bool) -> str:
+    """Render only the generated issue. Keep validation findings and draft text intact."""
+    if daily and message.startswith(_MODERN_TITLE_ISSUE) and message.endswith(_WEEKLY_TITLE_HINT):
+        return DAILY_TITLE_HINT
+    return message
+
 
 @dataclass
 class QuickValidationResult:
@@ -1285,11 +1296,7 @@ class QuickValidator:
         if not match:
             return []
 
-        return [
-            "现代故事开头使用了章回体标题"
-            f"「{match.group(0).strip()}」；请使用现代时间线标题"
-            "（如“第3周·周一 会议室复盘”），不要使用“第X回”。"
-        ]
+        return [f"{_MODERN_TITLE_ISSUE}「{match.group(0).strip()}」；{_WEEKLY_TITLE_HINT}"]
 
 
 # 便捷函数

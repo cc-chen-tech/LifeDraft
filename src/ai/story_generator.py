@@ -713,7 +713,7 @@ class StoryGenerator:
                         raise ValueError(f"story_too_long. {correction}")
                 logger.info(f"Generated story with {len(story_text)} characters")
 
-                from src.ai.quick_validator import quick_validate_story
+                from src.ai.quick_validator import quick_validate_story, render_quick_retry_issue
 
                 available_people_names = self._validation_people_names(
                     player_state, character_settings
@@ -730,7 +730,10 @@ class StoryGenerator:
                     owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
                 )
                 if not quick_result.passed:
-                    raise ValueError("; ".join(quick_result.issues))
+                    issues = quick_result.issues
+                    if daily_mode and attempt + 1 < retry_count:
+                        issues = [render_quick_retry_issue(issue, daily=True) for issue in issues]
+                    raise ValueError("; ".join(issues))
 
                 # Step 2: Generate options based on the story
                 if option_generator is None:
@@ -1042,7 +1045,11 @@ class StoryGenerator:
             split_daily_opening_issues,
             validate_daily_first_opening,
         )
-        from src.ai.quick_validator import quick_validate_story
+        from src.ai.quick_validator import (
+            DAILY_TITLE_HINT,
+            quick_validate_story,
+            render_quick_retry_issue,
+        )
 
         # 最多尝试次数：默认仅保留 QUICK 重试的一次回退；只有启用约束增强时才走 profile 次数重试。
         # - 无 harness：避免影响现有契约测试（一次主生成 + 一次 quick 重试）
@@ -1463,6 +1470,9 @@ class StoryGenerator:
                 "Regenerate from established facts, character state, and causal history."
             )
 
+        def _quick_retry_issues(issues: list[str]) -> list[str]:
+            return [render_quick_retry_issue(issue, daily=daily_mode) for issue in issues[:8]]
+
         def _build_findings_retry_hint(
             findings: list[ValidationFinding],
         ) -> str:
@@ -1475,6 +1485,8 @@ class StoryGenerator:
                 repair = str(
                     getattr(finding, "repair_instruction", "") or ""
                 ).strip()
+                if getattr(finding, "source", "") == "quick_validator":
+                    message = render_quick_retry_issue(message, daily=daily_mode)
                 detail = f"- [{code}] {message}"
                 if evidence:
                     detail += f"\n  原文证据：{evidence[:240]}"
@@ -1505,7 +1517,8 @@ class StoryGenerator:
             shape_instruction: str = "",
             cast_issues: tuple[str, ...] = (),
         ) -> str:
-            issue_lines = "\n".join(f"- {issue}" for issue in issues[:8])
+            retry_issues = _quick_retry_issues(issues)
+            issue_lines = "\n".join(f"- {issue}" for issue in retry_issues)
             if "no_meta_narration" in issues:
                 # Only the private repair prompt needs the offending excerpt.
                 _, evidence, _ = validate_no_meta_narration(rejected_story, {})
@@ -1514,9 +1527,9 @@ class StoryGenerator:
                     if language == "zh" else
                     f"\n- {evidence}. Replace author commentary with action or indirect speech."
                 )
-            if "daily_story_heading_forbidden" in issues:
+            if "daily_story_heading_forbidden" in issues and DAILY_TITLE_HINT not in retry_issues:
                 issue_lines += (
-                    "\n- 删除标题和日期行，直接从人物的动作写起。"
+                    f"\n- {DAILY_TITLE_HINT}"
                     if language == "zh" else
                     "\n- Remove the title and date line. Start directly with an action."
                 )
@@ -1655,7 +1668,7 @@ class StoryGenerator:
                         and attempt < max_attempts - 1
                     ):
                         previous_hard_fingerprints = set()
-                        retry_hint = "\n".join(quick_result.issues[:8])
+                        retry_hint = "\n".join(_quick_retry_issues(quick_result.issues))
                         logger.info(
                             "Hard validation circuit ended the current repair chain; "
                             "trying a fresh candidate because a soft fallback is retained"
@@ -1729,7 +1742,7 @@ class StoryGenerator:
                                 and attempt < max_attempts - 1
                             ):
                                 previous_hard_fingerprints = set()
-                                retry_hint = "\n".join(retry_result.issues[:8])
+                                retry_hint = "\n".join(_quick_retry_issues(retry_result.issues))
                                 logger.info(
                                     "Hard validation circuit ended the current repair chain; "
                                     "trying a fresh candidate because a soft fallback is retained"
@@ -1762,7 +1775,7 @@ class StoryGenerator:
                                 finding.fingerprint
                                 for finding in _hard_findings(last_findings)
                             }
-                            retry_hint = "\n".join(retry_result.issues[:8])
+                            retry_hint = "\n".join(_quick_retry_issues(retry_result.issues))
                             logger.info(
                                 "Hard validation findings changed; trying a fresh candidate within budget"
                             )

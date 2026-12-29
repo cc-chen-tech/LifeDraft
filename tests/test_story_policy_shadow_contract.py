@@ -167,6 +167,77 @@ def test_resampling_does_not_change_retry_calls_options_or_callbacks(enabled, ca
     assert first not in json.dumps(pairs, ensure_ascii=False)
 
 
+@pytest.mark.parametrize("daily", [True, False], ids=["daily", "weekly"])
+@pytest.mark.parametrize("entry", ["round", "scheduled", "legacy"])
+def test_title_retry_matches_the_timeline(daily, entry):
+    settings = {"era": {"year": 2024, "era_description": "现代城市"}}
+    state = {"week": 0}
+    if daily:
+        state.update(
+            timeline_version=2,
+            timeline=build_daily_timeline(start_date="2024-04-10", day_index=1),
+        )
+    rejected = "第一回，林岚错过了渡船。"
+    delivered = "林岚赶到渡口，发现船已经开远了。"
+    replies = [rejected, delivered, json.dumps(_OPTIONS)]
+    if entry == "scheduled":
+        replies = [json.dumps({"event_description": s, **_OPTIONS}) for s in (rejected, delivered)]
+    chunks = []
+    with local_provider(*replies) as (gen, calls):
+        if entry == "scheduled":
+            player = PlayerState(**state, player_name="林岚", character_settings=settings)
+            engine = RoundEventGenerator(lambda: player, gen, lambda: "zh", None, None, None)
+            event = engine._generate_scheduled_event(
+                [{"description": "赶船", "parties": []}], player, stream_callback=chunks.append
+            )
+        elif entry == "legacy":
+            event = gen.generate_event(
+                state, "zh", character_settings=settings, stream_callback=chunks.append
+            )
+        else:
+            event = gen.generate_round_event(
+                state, "zh", 0, "", character_settings=settings, stream_callback=chunks.append
+            )
+    assert len(calls) == len(replies) and len(event.options) == 3
+    assert chunks == [event.event_description] == [delivered]
+    retry = calls[1]["messages"][-1]["content"]
+    if entry != "legacy":
+        assert rejected in retry
+        assert ("daily_story_heading_forbidden" in retry) == daily
+    if daily:
+        assert "请使用现代时间线标题" not in retry and "第3周·周一" not in retry
+        assert retry.count("删除标题和日期行，直接从人物的动作写起。") == 1
+    else:
+        assert "请使用现代时间线标题" in retry and "第3周·周一" in retry
+        assert "删除标题和日期行" not in retry
+
+
+@pytest.mark.parametrize("entry", ["rewrite", "selection", "regenerate"])
+def test_daily_edit_retry_keeps_the_timeline_and_selection(entry):
+    original = "林岚站在渡口，向远处望去。"
+    suffix = "\n\n她沿着河岸一直走到桥边，才想起忘了买票。" if entry == "selection" else ""
+    rejected = "第一回，林岚错过了渡船。"
+    accepted = "林岚赶到渡口，发现船已经开远了。"
+    replies = [rejected, accepted]
+    if suffix:
+        replies = [f"<replacement>{s}</replacement>" for s in replies]
+    state = {"week": 0, "timeline": build_daily_timeline(start_date="2024-04-10", day_index=1)}
+    settings = {"era": {"year": 2024, "era_description": "现代城市"}}
+    chunks = []
+    with local_provider(*replies) as (gen, calls):
+        if entry == "regenerate":
+            body = gen.regenerate_story(state, settings, "", "zh", stream_callback=chunks.append)
+        else:
+            body = gen.rewrite_story_segment(
+                original + suffix, original, "交代渡船去向", settings, "",
+                player_state=state, stream_callback=chunks.append,
+            )
+    assert len(calls) == 2 and chunks == [body] == [accepted + suffix]
+    retry = calls[1]["messages"][-1]["content"]
+    assert "请使用现代时间线标题" not in retry and "第3周·周一" not in retry
+    assert retry.count("删除标题和日期行，直接从人物的动作写起。") == 1
+
+
 def test_pre_normalization_and_provider_length_are_not_final_delivery(caplog):
     chunks = []
     with local_provider(("医生说手术", "length"), "绝对安全。", json.dumps(_OPTIONS)) as (
