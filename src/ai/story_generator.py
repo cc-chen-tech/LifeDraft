@@ -60,11 +60,16 @@ from src.ai.daily_scene import aftershock, daily_records, recent_decisions
 from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
+from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 from src.ai.prose_length import draft_correction
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.round_options import deliver_approved_round
-from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
+from src.ai.story_exceptions import (
+    GenerationFailureCode,
+    StoryGenerationFailure,
+    UnresolvedProfessionalClaim,
+)
 from src.ai.story_validation import (
     FindingSeverity,
     ValidationFinding,
@@ -349,6 +354,7 @@ class StoryGenerator:
         generation_tracker: Optional[GenerationCallTracker] = None,
         shadow_state: Optional[Dict[str, Any]] = None,
         shadow_settings: Optional[Dict[str, Any]] = None,
+        claim_guard: Callable[[str, str], str] = apply_professional_risk_guardrail,
         **call_kwargs: Any,
     ) -> str:
         """Generate required round prose in non-thinking mode and reject blanks."""
@@ -367,6 +373,7 @@ class StoryGenerator:
         story_text = normalize_generated_story(
             narrative_body(provider_story),
             language=language,
+            claim_guard=claim_guard,
         )
         if not story_text or story_text != provider_story:
             observe_story(
@@ -2981,6 +2988,7 @@ class StoryGenerator:
             _EmptyStoryProviderOutput,
             _IncompleteStoryReplacement,
             GenerationBudgetError,
+            UnresolvedProfessionalClaim,
             StoryGenerationFailure,
         ):
             raise

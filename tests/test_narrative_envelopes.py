@@ -692,3 +692,184 @@ def test_document_wrappers_recover_only_the_single_body() -> None:
     ):
         assert narrative_body(complete) == "晨光照进门槛。"
         assert list(opening_stream(iter(complete))) == ["晨光照进门槛。"]
+
+
+@pytest.mark.parametrize("language,draft,clean", [
+    ("zh", "你收起笔。医生说 the treatment was risk-free。你轻轻点头。",
+     "你收起笔。医生拿起病历，说明还需要观察。你轻轻点头。"),
+    ("en", "You sat down. The doctor said 手术零风险. You waited.",
+     "You sat down. The doctor discussed the possible complications. You waited."),
+])
+@pytest.mark.parametrize("daily", [False, True])
+@pytest.mark.parametrize("with_world", [False, True])
+@pytest.mark.parametrize("recovered", [False, True])
+def test_regeneration_checks_the_actual_last_draft_before_any_callback(
+    language, draft, clean, with_world, recovered, daily,
+):
+    from src.game.world_model import WorldModel
+    from tests.story_round_transport import round_settings
+
+    chunks = []
+    revision = clean if recovered else draft
+    world = WorldModel() if with_world else None
+    with round_settings(), loopback(draft, revision, REVIEW) as (gen, calls):
+        def regenerate():
+            return gen.regenerate_story(
+                DAILY if daily else {"week": 0}, {}, "", language=language, stream_callback=chunks.append,
+                world_model=world,
+            )
+
+        from src.ai.professional_risk import find_unsafe_professional_claims
+
+        result = regenerate()
+        assert chunks == [result] and not find_unsafe_professional_claims(result)
+        if recovered:
+            assert result == clean
+        else:
+            assert ("〔已隐去〕" if language == "zh" else "(redacted)") in result
+            assert ("有资质的医疗专业人士" if language == "zh" else "qualified medical professional") in result
+        assert len(calls) == 2 + int(with_world)
+
+
+def _location_conflict():
+    return json.dumps({"should_retry": True, "issues": [{
+        "dimension": "geographic", "severity": "CRITICAL", "description": "Different location",
+        "evidence": "Geographic discontinuity", "fix_suggestion": "Show how the train arrived",
+    }]})
+
+
+@pytest.mark.parametrize("language,source,warning", [
+    ("zh", "你把书放进布袋。医生强调，不能承诺治疗 risk-free。你记下了日期。", "不能承诺治疗 〔已隐去〕"),
+    ("en", "You sat down. The doctor did not promise 手术零风险. You waited.",
+     "did not promise 手术(redacted)"),
+])
+def test_recheck_preserves_the_denial_after_a_late_consistency_edit(language, source, warning):
+    from src.ai.professional_risk import find_unsafe_professional_claims
+    from src.game.world_model import WorldModel
+    from tests.story_round_transport import round_settings
+
+    conflict = _location_conflict()
+    draft = "你坐在车窗边。列车已经抵达终点。" if language == "zh" else "You sat by the window. The train arrived."
+    chunks = []
+    with round_settings(), loopback(draft, conflict, source, REVIEW) as (gen, calls):
+        result = gen.regenerate_story(
+            {"week": 1}, {}, "", language=language, world_model=WorldModel(),
+            stream_callback=chunks.append,
+        )
+    assert len(calls) == 4 and chunks == [result]
+    assert warning in result and not find_unsafe_professional_claims(result)
+
+
+@pytest.mark.parametrize("state", [DAILY, {"week": 0}])
+def test_regeneration_never_publishes_a_claim_that_is_still_unsafe_after_the_edit(state):
+    from tests.story_round_transport import round_settings
+
+    draft = "You sat down. The doctor said the surgery was 零风险；无风险。"
+    chunks = []
+    with round_settings(), loopback(draft, draft) as (gen, calls):
+        with pytest.raises(StoryRewriteFailure):
+            gen.regenerate_story(state, {}, "", language="en", stream_callback=chunks.append)
+    assert len(calls) == 2 and not chunks
+
+
+@pytest.mark.parametrize("phase", ["delivery", "retry"])
+def test_weekly_regeneration_preserves_legacy_callback_failure_handling(phase):
+    from tests.story_round_transport import round_settings
+
+    source = ORIGINAL if phase == "delivery" else "医生说手术零风险。"
+    received = []
+
+    def caller(value):
+        received.append(value)
+        raise StoryRewriteFailure("private callback message")
+
+    with round_settings(), loopback(source) as (gen, calls):
+        result = gen.regenerate_story(
+            {"week": 0}, {}, "", language="zh",
+            stream_callback=caller if phase == "delivery" else None,
+            status_callback=caller if phase == "retry" else None,
+        )
+    assert result == "生成故事失败，请重试。" and len(calls) == 1
+    assert received == [source if phase == "delivery" else "retry"]
+
+
+@pytest.mark.parametrize("language,phrase,unit,notice", [
+    ("zh", "医生说手术零风险，还说治疗 risk-free。她拿起病历，走向门外。",
+     "她在大厅里等着。", "有资质的医疗专业人士"),
+    ("en", "The doctor said surgery was risk-free and promised 治疗零风险. She left.",
+     "She sat in the hall. ", "qualified medical professional"),
+])
+@pytest.mark.parametrize("near_limit", [False, True])
+def test_regeneration_corrects_both_languages_once_before_review(
+    language, phrase, unit, notice, near_limit,
+):
+    from src.ai.budgets import measure_narrative_length
+    from src.ai.professional_risk import guard_display_claims
+    from src.game.world_model import WorldModel
+    from tests.story_round_transport import round_settings
+
+    text = phrase
+    limit = 1400 if language == "zh" else 900
+    if near_limit:
+        short = guard_display_claims(phrase, language)
+        assert short is not None
+        room = limit - measure_narrative_length(short, language)
+        text = unit * (room // measure_narrative_length(unit, language)) + phrase
+    expected = guard_display_claims(text, language)
+    assert expected and expected.count(notice) == 1
+    if near_limit:
+        assert 0 <= limit - measure_narrative_length(expected, language) < 12
+    chunks = []
+    with round_settings(), loopback(text, text, REVIEW) as (gen, calls):
+        output = gen.regenerate_story(
+            DAILY, {}, "", language=language, world_model=WorldModel(), stream_callback=chunks.append,
+        )
+    assert output == expected and chunks == [expected] and len(calls) == 3
+    assert expected in calls[-1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("language,source,notice", [
+    ("zh", "医生说手术零风险，还说治疗 risk-free。她拿起病历，走向门外。",
+     "有资质的医疗专业人士"),
+    ("en", "The doctor said surgery was risk-free and promised 治疗零风险. She left.",
+     "qualified medical professional"),
+    ("zh", "医生说：“手术并非零风险，也不能说治疗 risk-free。”她走出门。", "有资质的医疗专业人士"),
+    ("en", "The doctor said, “It is not risk-free, and I never promised 手术零风险.” She left.",
+     "qualified medical professional"),
+])
+def test_weekly_consistency_review_sees_the_same_bilingual_edit_as_the_callback(
+    language, source, notice,
+):
+    from src.ai.professional_risk import find_unsafe_professional_claims
+    from src.game.world_model import WorldModel
+    from tests.story_round_transport import round_settings
+
+    conflict = _location_conflict()
+    draft = "她在车上看书。列车已经抵达终点。" if language == "zh" else "She sat on the train. It stopped."
+    chunks = []
+    with round_settings(), loopback(draft, conflict, source, REVIEW) as (gen, calls):
+        story = gen.regenerate_story(
+            {"week": 1}, {}, "", language=language, stream_callback=chunks.append,
+            world_model=WorldModel(),
+        )
+    assert len(calls) == 4 and chunks == [story]
+    assert story.count(notice) == 1 and not find_unsafe_professional_claims(story)
+    assert story in calls[-1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("state", [DAILY, {"week": 1}])
+@pytest.mark.parametrize("quality", ["expert", "master"])
+def test_unsafe_late_revision_never_becomes_a_success_placeholder(state, quality):
+    from src.game.world_model import WorldModel
+    from tests.story_round_transport import round_settings
+
+    draft = "She sat on the train. It stopped."
+    unsafe = "You sat down. The doctor said the surgery was 零风险；无风险。"
+    chunks = []
+    with round_settings(), loopback(draft, _location_conflict(), unsafe, REVIEW, quality=quality) as (gen, calls):
+        with pytest.raises(StoryRewriteFailure):
+            gen.regenerate_story(
+                state, {}, "", language="en", world_model=WorldModel(),
+                stream_callback=chunks.append,
+            )
+    assert len(calls) == 3 and not chunks
