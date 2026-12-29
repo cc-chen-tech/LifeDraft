@@ -2464,3 +2464,76 @@ def test_confirmed_daily_menu_preserves_the_previous_portrait_grant(
         else:
             assert result.status_code == 200 and result.json() == shown
             assert [image["image_id"] for image in latest().collection_images["images"]] == [new_id]
+
+
+def _enable_loopback_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "false")
+    monkeypatch.setenv("ENABLE_TRUNCATION_RECOVERY", "true")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+
+@pytest.mark.parametrize(
+    "language, first, extra, tail, expected",
+    [
+        ("zh", "“有人在吗？”", "“有人在吗？”", "他又问了一次。", True),
+        ("zh", "“有人在吗？”", "", "他轻声问道。", False),
+        ("en", "One, two, ", "One, two, ", "the four beats rang through the room.", True),
+        ("en", "Mara took the old ", "old ", "letter.", False),
+        ("zh", "她把书放在窗台", "把书放在窗台", "，推开窗。", None),
+        ("en", "She held the lamp", "She held the lamp", " and turned around.", None),
+    ],
+)
+def test_an_unrequested_replay_is_a_private_metric_not_a_decision(
+    delivered: io.StringIO, monkeypatch: pytest.MonkeyPatch, language: str, first: str,
+    extra: str, tail: str, expected: bool | None,
+) -> None:
+    from src.observability.story_delivery import delivery_scope
+    from tests.test_narrative_envelopes import DAILY, loopback
+
+    _enable_loopback_recovery(monkeypatch)
+    chunks: list[str] = []
+    with loopback((first, "length"), extra + tail, OPTIONS, quality="fast") as (gen, calls):
+        with delivery_scope(gen, "daily", language=language) as delivery:
+            event = gen.generate_round_event(
+                player_state=DAILY, language=language, round_number=0, round_context="",
+                character_settings={}, stream_callback=chunks.append,
+            )
+            delivery.finish("delivered")
+    body = first + (extra if expected is not None else "") + tail
+    assert event.event_description == "".join(chunks) == body
+    observed = row(delivered)
+    assert observed["calls"] == len(calls) == 3
+    assert observed["continuations"] == 1 and not observed["rewrites"]
+    assert observed.get("unanchored_replay") is expected
+    decoded = json.dumps(observed, ensure_ascii=False)
+    assert first not in decoded and tail not in decoded
+
+
+def test_unanchored_replay_accumulates_in_one_delivery_only(
+    delivered: io.StringIO, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.observability.story_delivery import delivery_scope
+    from tests.test_narrative_envelopes import DAILY, loopback
+
+    _enable_loopback_recovery(monkeypatch)
+    first = "“有人在吗？”"
+    again = first + "他又问道。“有谁听得见？”"
+    tail = "回应的只有屋檐上的雨声。"
+    parts: list[str | tuple[str, str]] = [(first, "length"), (again, "length"), tail, JUDGE, OPTIONS]
+    with loopback(*parts, (first, "length"), tail, JUDGE, OPTIONS) as (gen, calls):
+        for expected, count, repeated in [(first + again + tail, 2, True), (first + tail, 1, False)]:
+            with delivery_scope(gen, "daily", language="zh") as delivery:
+                event = gen.generate_round_event(
+                    player_state=DAILY, language="zh", round_number=0,
+                    round_context="", character_settings={},
+                )
+                delivery.finish("delivered")
+            assert event.event_description == expected
+            observed = row(delivered)
+            assert observed["continuations"] == count
+            assert observed["unanchored_replay"] is repeated
+            delivered.seek(0)
+            delivered.truncate()
+        assert len(calls) == 9

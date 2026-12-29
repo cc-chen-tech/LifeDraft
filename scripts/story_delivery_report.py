@@ -188,6 +188,15 @@ class _Group:
             c["attempted"] += 1
             c["overlength"] += r["overlength"]
             c["truncated"] += r["truncated"]
+            replay = r.get("unanchored_replay")
+            if (
+                type(replay) is bool
+                and r["truncated"]
+                and 0 < r["continuations"] < r["prose_calls"]
+                and not r.get("incomplete", False)
+            ):
+                c["unanchored_observed"] += 1
+                c["unanchored_replay"] += replay
         if outcome not in {"ready", "delivered"}:
             return
         if r["option_fallback"] is not None:
@@ -251,6 +260,7 @@ class _Group:
             "option_repaired": _rate(c["option_repaired"], c["repair_known"]),
             "overlength": _rate(c["overlength"], c["attempted"]),
             "truncation": _rate(c["truncated"], c["attempted"]),
+            "unanchored_replay": _rate(c["unanchored_replay"], c["unanchored_observed"]),
             "rewrites": c["rewrites"],
             "mean_rewrites": c["rewrites"] / n,
             "repairs": c["repairs"],
