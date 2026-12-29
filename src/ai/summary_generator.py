@@ -22,6 +22,7 @@ from src.ai.client import AIClient, AIResponseTruncatedError
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.system_prompts import get_system_prompt
 from src.ai.summary_quality import usable_summary
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.utils import extract_json
 from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, pack
 from src.utils.financial_narrative import sanitize_authoritative_financial_clauses
@@ -423,11 +424,13 @@ class SummaryGenerator:
                         "habit_updates": [],
                     }
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
-        logger.error("compress_story failed after 2 attempts, using sentence fallback")
+        logger.error("compress_story failed, using sentence fallback")
         fallback = self._safe_fallback(story, language)
         return {
             "summary": fallback,
@@ -530,12 +533,14 @@ class SummaryGenerator:
                         "storyline_updates": [],
                     }
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[Narrative] compress_narrative failed after 2 attempts, using sentence fallback"
+            "[Narrative] compress_narrative failed, using sentence fallback"
         )
         fallback = self._safe_fallback(story, language)
         return {
@@ -621,12 +626,14 @@ class SummaryGenerator:
                 last_error = f"JSON解析失败，返回类型: {type(data).__name__}"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[WorldExtract] extract_world_updates failed after 2 attempts, returning empty"
+            "[WorldExtract] extract_world_updates failed, returning empty"
         )
         return {**_empty_result, "extraction_failed": True}
 
@@ -791,12 +798,14 @@ class SummaryGenerator:
                 last_error = f"JSON缺少summary字段，返回keys: {list(data.keys()) if data else 'None'}"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[CombinedPostprocess] failed after 2 attempts; returning deterministic fallback"
+            "[CombinedPostprocess] failed, returning deterministic fallback"
         )
         fallback = self._safe_fallback(story, language)
         return {
@@ -879,11 +888,13 @@ class SummaryGenerator:
                 last_error = "JSON解析失败，未能提取有效结果"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = type(e).__name__
 
         # Fallback
-        logger.error("generate_weekly_summary failed after 2 attempts, using fallback")
+        logger.error("generate_weekly_summary failed, using fallback")
         return {
             "summary": (
                 "本周平静地度过了。"

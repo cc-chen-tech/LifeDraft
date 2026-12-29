@@ -31,6 +31,7 @@ maintained_tests=(
   tests/test_story_action_branch.py
   tests/test_generation_snapshot_contract.py
   tests/test_daily_worker_fence.py
+  tests/test_summary_provider_stop.py
   tests/test_weekly_choice_authority.py
   tests/test_weekly_choice_enrichment.py
   tests/test_story_edit_contracts.py
