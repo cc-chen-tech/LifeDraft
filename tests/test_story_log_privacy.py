@@ -259,6 +259,7 @@ def test_daily_save_preserves_outcomes_and_safe_frames(
         assert any(r.get("exception_frames") and r["exception_type"] for r in records)
     assert any(r.get("event") == "story_operation" and r.get("outcome") == op.status for r in records)
     assert any(r.get("event") == "story_candidate" for r in records)
+    assert all("count" not in r for r in records if r.get("event") == "story_candidate")
     assert not any(r["message"].startswith(("story_candidate ", "story_finding ")) for r in records)
 
 

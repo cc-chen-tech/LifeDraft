@@ -500,6 +500,7 @@ def test_safe_opening_is_playable_but_does_not_pass_model_quality_release_gate()
     [
         ("safe", 2, "includes_local"),
         ("model", 3, "model"),
+        ("overflow", 5, "model"),
         ("supplement", 4, "model"),
         ("command", 4, "invalid"),
         ("partial", 4, "includes_local"),
@@ -524,7 +525,10 @@ def test_daily_smoke_reports_source_in_check_and_summary(
     prose = (f"于谦仔细端详了手里的物件，却不愿立刻放下。他拿起{item}。\n\n"
              "清晨书房里，木桌旁的旧图还摊开着，窗外有人轻轻敲门。\n\n"
              "他把舆图藏好，站起身来。他得决定先去应门，还是先核实手边的记载。")
-    endpoint.replies.append(Reply(text=prose))
+    drafts = [prose]
+    if case == "overflow":
+        drafts = [prose + "他重新展开旧图。" * 320, prose + "他在窗边等候。" * 310, prose]
+    endpoint.replies.extend(Reply(text=text) for text in drafts)
     if fallback:
         endpoint.replies.append(Reply(500, "synthetic", retry_ms=1))
     else:
@@ -534,6 +538,7 @@ def test_daily_smoke_reports_source_in_check_and_summary(
         missing = json.dumps({"options": []})
         responses = {
             "model": [OPTIONS],
+            "overflow": [OPTIONS],
             "supplement": [pair, last],
             "command": [pair, json.dumps({"options": [{**choices[2], "text": "点击存档按钮"}]})],
             "partial": [pair, pair],
@@ -566,6 +571,17 @@ def test_daily_smoke_reports_source_in_check_and_summary(
         assert "点击存档按钮" not in json.dumps(report, ensure_ascii=False)
         assert not (tmp_path / "smoke-browser-session.json").exists()
         return
+    from src.ai.budgets import measure_narrative_length
+
+    expected = [
+        {"attempt": i, "kind": kind, "units": measure_narrative_length(text, "zh")}
+        for i, (text, kind) in enumerate(zip(drafts, ("initial", "repair", "rewrite")), 1)
+    ]
+    assert result["details"]["drafts"] == expected
+    if not fallback:
+        assert expected[-1]["units"] == result["details"]["story_units"]
+    if case == "overflow":
+        assert all(r["units"] > result["details"]["story_limit"] for r in expected[:-1])
     assert result["details"]["persisted"] and result["details"]["options"] == 3
     assert result["details"]["delivery_mode"] == ("safe_first_day" if fallback else "model")
     assert report["model_events"]["fallback_count"] == 0
