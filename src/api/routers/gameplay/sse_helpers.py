@@ -56,7 +56,7 @@ from src.api.services.session_service import (
 from src.api.services.weekly_choice import WeeklyChoice, saved_weekly_result, settle_weekly_choice
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
-from src.services.image.scene_source import saved_scene_state, scene_source
+from src.services.image.scene_source import SceneVersionConflict, saved_scene_state, scene_source
 from src.observability.request_context import bind_current_context
 
 logger = logging.getLogger(__name__)
@@ -129,6 +129,7 @@ class RoundIllustrationJob:
     player_name: str
     world_model_data: Dict[str, Any]
     established_facts: List[Dict[str, Any]]
+    expected_branch: Optional[str] = None
 
 
 def _get_sse_thread_pool() -> ThreadPoolExecutor:
@@ -274,6 +275,7 @@ def build_round_illustration_job(
         story_text=str(story_text),
         character_settings=copy.deepcopy(player_state.character_settings or {}),
         player_name=str(player_state.player_name or "主角"),
+        expected_branch=getattr(player_state, "save_branch", None) or "original",
         world_model_data=copy.deepcopy(player_state.world_model_data or {}),
         established_facts=copy.deepcopy(
             getattr(player_state, "established_facts", []) or []
@@ -324,10 +326,18 @@ def _generate_round_illustration(job: RoundIllustrationJob) -> None:
             )
             existing_images = queued_images(db, job.game_id, active_only=True)
 
-            if existing and scene_source(
-                saved_scene_state(db, job.game_id), job.week, job.round_number
-            ).includes(existing):
+            if existing:
+                saved = saved_scene_state(db, job.game_id)
+                source = scene_source(saved, job.week, job.round_number)
+            if existing and source.includes(existing):
                 if settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES:
+                    from src.game.round.entity_publication import EntityOrigin
+
+                    source.validate(job.story_text, job.stage, None, None)
+                    origin = EntityOrigin.capture(
+                        db, job.game_id, job.week, job.round_number, job.stage,
+                        saved, source, job.expected_branch, job.character_settings,
+                    )
                     snapshot_loop = SimpleNamespace(
                         player_state=SimpleNamespace(
                             character_settings=job.character_settings,
@@ -342,6 +352,7 @@ def _generate_round_illustration(job: RoundIllustrationJob) -> None:
                         existing_images,
                         job.week,
                         job.round_number,
+                        origin=origin,
                     )
                 return
 
@@ -361,15 +372,18 @@ def _generate_round_illustration(job: RoundIllustrationJob) -> None:
                 week=job.week,
                 world_model_data=job.world_model_data,
                 established_facts=job.established_facts,
+                **({"expected_branch": job.expected_branch} if job.expected_branch is not None else {}),
             )
         finally:
             db.close()
+    except SceneVersionConflict:
+        return
     except Exception as exc:
         logger.exception("[RoundIllustration] Unexpected error: %s", exc)
 
 
 def _ensure_entity_images_exist(
-    game_loop, game_id: int, event, existing_images: list, week: int, round_number: int
+    game_loop, game_id: int, event, existing_images: list, week: int, round_number: int, *, origin=None
 ) -> None:
     """
     确保故事中涉及的所有实体（人物、物品、地点）都有图片。
@@ -385,7 +399,7 @@ def _ensure_entity_images_exist(
         week: 周数
         round_number: 轮次
     """
-    if not settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES:
+    if not settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES or origin is None:
         logger.info("[RoundIllustration] Entity image backfill for scenes is disabled")
         return
 
@@ -460,6 +474,7 @@ def _ensure_entity_images_exist(
                                 entity_type=entity_type,
                                 description=entity_desc,
                                 era=era,
+                                origin=origin,
                             )
                             if new_image:
                                 generated_count += 1
@@ -470,6 +485,8 @@ def _ensure_entity_images_exist(
                                 logger.warning(
                                     f"[EntityImages] _generate_entity_image returned None for '{entity_name}'"
                                 )
+                        except SceneVersionConflict:
+                            return
                         except (OSError, IOError) as e:
                             logger.warning(
                                 f"[EntityImages] IO error generating {entity_type} image for '{entity_name}': {e}"

@@ -395,6 +395,8 @@ class SessionService:
                         round_number=current_round,
                         stage="event",
                         story_text=game_loop.current_event.event_description,
+                        # The timer and the render thread can each outlive this restore.
+                        expected_branch=state_data.get("save_branch") or "original",
                         character_settings=player_state.character_settings,
                         player_name=player_state.player_name,
                         image_storage=image_storage,
@@ -648,6 +650,7 @@ class SessionService:
         character_settings: Dict[str, Any],
         player_name: str,
         image_storage=None,
+        expected_branch: Optional[str] = None,
     ) -> None:
         """
         检查指定轮次的插画是否存在，如果不存在或文件丢失则触发后台生成。
@@ -722,6 +725,7 @@ class SessionService:
             story_text=story_text,
             character_settings=character_settings,
             player_name=player_name,
+            **({"expected_branch": expected_branch} if expected_branch is not None else {}),
         )
 
     def _trigger_illustration_generation(
@@ -733,6 +737,7 @@ class SessionService:
         story_text: str,
         character_settings: Dict[str, Any],
         player_name: str,
+        expected_branch: Optional[str] = None,
     ) -> None:
         """
         在后台线程中触发生成插画。
@@ -777,6 +782,7 @@ class SessionService:
                         character_settings=character_settings,
                         player_name=player_name,
                         existing_images=existing_image_list,
+                        expected_branch=expected_branch,
                         stage=stage,
                         week=week,
                     )
