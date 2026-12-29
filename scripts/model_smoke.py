@@ -393,6 +393,7 @@ def _run_story_origin_check(generator: Any, collector: ModelEventCollector) -> D
 
 def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optional[str]) -> Dict[str, Any]:
     """Exercise the real daily generator and durable save/reload used by play."""
+    from src.ai.provider_attempts import ProviderAttempts
     from src.ai.budgets import measure_narrative_length, resolve_narrative_budget
     from src.ai.story_generator import StoryGenerator
     from src.ai.harness.quality_level import QualityLevel
@@ -433,10 +434,23 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
         remaining = deadline - time.monotonic()
         if calls >= 8 or remaining <= 0:
             raise TimeoutError("daily opening smoke budget exhausted")
-        calls += 1
+        # One client call can send several requests. Share the existing
+        # physical allowance with continuations and preserve stricter owners.
+        attempts = kwargs.get("_attempts")
+        if attempts is None:
+            attempts = ProviderAttempts(kwargs.get("model") or generator.ai_client.model)
+            kwargs["_attempts"] = attempts
+        before = attempts.sent
+        ceiling = before + (8 - calls)
+        if attempts.limit is None or attempts.limit > ceiling:
+            attempts.limit = ceiling
         kwargs["request_timeout"] = min(float(kwargs.get("request_timeout") or 45), remaining)
         kwargs["request_deadline"] = min(float(kwargs.get("request_deadline") or deadline), deadline)
-        return original_call(**kwargs)
+        try:
+            return original_call(**kwargs)
+        finally:
+            # Failed sends count too. A refusal before dispatch consumes nothing.
+            calls += attempts.sent - before
 
     generator.ai_client.call = bounded_call
     try:

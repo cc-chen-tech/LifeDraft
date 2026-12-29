@@ -10,8 +10,9 @@ from src.api.routers.gameplay import sse_helpers
 from src.api.services.event_generation_operation import EventGenerationKey, EventGenerationOperation
 from src.game.state import PlayerState
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
-from tests import story_snapshot_fixture
+from tests import story_snapshot_fixture, test_provider_attempts
 
+endpoint = test_provider_attempts.endpoint
 db_engine = story_snapshot_fixture.db_engine
 
 
@@ -71,16 +72,17 @@ def test_failure_resume_save_exception_still_terminates_and_is_logged(monkeypatc
 
 
 @pytest.fixture
-def file_story_database(tmp_path, monkeypatch):
+def file_story_database(tmp_path, monkeypatch, endpoint):
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
     from src.database import models, state_repository, game_repository, session_repository
     from src.database.db import GameDatabase
     from src.api.session_store import session_store
-    from src.ai.client import AIClient
-    # Restored API loops create their own clients for optional enrichment.
-    # Keep those workers offline as well as the explicit per-test generator.
-    monkeypatch.setattr(AIClient, 'call', lambda self, **kwargs: '{}')
+    from config.settings import settings
+    # Use the real transport for smoke checks and contain restored clients,
+    # including any enrichment tasks, on the same test-only HTTP server.
+    monkeypatch.setattr(settings, 'OPENAI_API_KEY', 'test-only')
+    monkeypatch.setattr(settings, 'OPENAI_BASE_URL', str(endpoint.client.require_openai_client().base_url))
     # Temporary databases reuse small integer IDs. Keep their restored API
     # sessions isolated from the process-wide cache for the normal test DB.
     monkeypatch.setattr(session_store, '_sessions', {})
@@ -157,15 +159,17 @@ def test_safe_first_day_reloads_from_file_database_and_owned_api(file_story_data
 
 
 @pytest.mark.parametrize('rejection', ['oversize', 'none', 'judge', 'ledger', 'keyword_variance', 'past_age', 'delayed_opening', 'single_paragraph', 'cross_sentence_age', 'historical_document', 'attributed_speech'])
-def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(file_story_database, monkeypatch, tmp_path, rejection, caplog):
+def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(file_story_database, monkeypatch, tmp_path, rejection, caplog, endpoint):
     caplog.set_level('INFO', logger='diagnostic')
     from scripts import model_smoke
     from src.ai.generator import EventGenerator
     from src.ai.harness.quality_level import QualityLevel
-    from src.ai.system_prompts import STORY_NOVELIST_ZH, get_system_prompt
+    from src.ai.system_prompts import STORY_NOVELIST_ZH
+    from tests.test_provider_attempts import Reply
     import json
-    ai = EventGenerator(api_key='test-key', use_cache=False, quality_level=QualityLevel.EXPERT)
-    calls = []
+    ai = EventGenerator(api_key='test-only', model=endpoint.client.model, use_cache=False, quality_level=QualityLevel.EXPERT)
+    assert ai.ai_client.require_openai_client().base_url == endpoint.client.require_openai_client().base_url
+    calls = endpoint.requests
     prose = ('于谦想要占领蒙古，却还没有可行的筹划，眼下只能先核对边地记载。\n\n'
              '清晨于谦走进书房，把卷册摊在木桌上，窗外传来车轮碾过石板的声音。他发现关隘之间的路程记载相互矛盾，先把存疑之处逐条圈出。\n\n'
              '于谦重新理清案头文书，记下仍待查证的粮道与行程。他必须决定先核对旧图，还是走访熟悉边地的人。')
@@ -187,31 +191,39 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
     if rejection == 'attributed_speech':
         prose = prose.replace('于谦重新理清案头文书', '他心想，我得先查清粮道。于谦重新理清案头文书')
 
-    def provider(**kwargs):
-        calls.append(kwargs)
-        if kwargs['system_prompt'].startswith(STORY_NOVELIST_ZH):
-            return prose.replace('于谦想要', '四十岁的于谦想要') if rejection == 'ledger' else prose
-        if kwargs['system_prompt'] == get_system_prompt('consistency_validator', 'zh') and rejection == 'judge':
-            return json.dumps(
-                {
-                    "should_retry": True,
-                    "issues": [
-                        {
-                            "dimension": "identity",
-                            "severity": "CRITICAL",
-                            "description": "private fixture conflict",
-                            "fix_suggestion": "remove conflicting identity",
-                        }
-                    ],
-                }
-            )
-        if kwargs['system_prompt'] != get_system_prompt('option_generator', 'zh'):
-            return '{"issues":[],"should_retry":false}'
-        return json.dumps({'event_description': prose, 'options': [
-            {'text': '核对旧图关隘记载，标出疑点', 'effects': {}, 'is_recommended': True},
-            {'text': '整理粮道文书，列出待查问题', 'effects': {}},
-            {'text': '走访熟悉边地的人，询问行程', 'effects': {}}]}, ensure_ascii=False)
-    monkeypatch.setattr(ai.ai_client, 'call', provider)
+    draft = prose.replace('于谦想要', '四十岁的于谦想要') if rejection == 'ledger' else prose
+    review = json.dumps({
+        'should_retry': True,
+        'issues': [{
+            'dimension': 'identity',
+            'severity': 'CRITICAL',
+            'description': 'private fixture conflict',
+            'fix_suggestion': 'remove conflicting identity',
+        }],
+    }) if rejection == 'judge' else '{"issues":[],"should_retry":false}'
+    options = json.dumps({'event_description': prose, 'options': [
+        {'text': '核对旧图关隘记载，标出疑点', 'effects': {}, 'is_recommended': True},
+        {'text': '整理粮道文书，列出待查问题', 'effects': {}},
+        {'text': '走访熟悉边地的人，询问行程', 'effects': {}}]}, ensure_ascii=False)
+    # Keep the original legacy recommendation field. The follow-up reply
+    # supplies the missing likely_choice without replacing the options.
+    recommended = options.replace('"is_recommended"', '"likely_choice"')
+    responses = {
+        'judge': [draft, review, draft, review],
+        'ledger': [draft, draft],
+    }.get(rejection, [draft, review, options, recommended])
+    endpoint.replies.extend(Reply(text=text) for text in responses)
+
+    def check_opening():
+        # The fixed conversation starts with prose, without a random character introduction.
+        import random
+        previous = random.getstate()
+        try:
+            random.seed(0)
+            return model_smoke._run_daily_opening_check(ai, tmp_path, None)
+        finally:
+            random.setstate(previous)
+
     if rejection == 'oversize':
         from src.game.game_loop import GameLoop
         generate = GameLoop.generate_round_event
@@ -223,10 +235,10 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
 
         monkeypatch.setattr(GameLoop, 'generate_round_event', bypass_product_limit)
         with pytest.raises(ValueError, match='daily_opening_too_long'):
-            model_smoke._run_daily_opening_check(ai, tmp_path, None)
+            check_opening()
         assert not (tmp_path / 'smoke-browser-session.json').exists()
         return
-    result = model_smoke._run_daily_opening_check(ai, tmp_path, None)
+    result = check_opening()
     assert 0 < result["story_units"] <= result["story_limit"] == 2200
     assert result['delivery_mode'] == ('model' if rejection in {'none', 'keyword_variance', 'past_age', 'delayed_opening', 'single_paragraph', 'cross_sentence_age', 'historical_document', 'attributed_speech'} else 'safe_first_day')
     if rejection in {'judge', 'ledger'}:
@@ -236,7 +248,7 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
         assert [r['phase'] for r in checks] == ['initial', 'repair']
         assert all(expected in r['finding_codes'] for r in checks)
     if rejection in {'keyword_variance', 'past_age', 'delayed_opening', 'single_paragraph', 'cross_sentence_age', 'historical_document', 'attributed_speech'}:
-        assert sum(c['system_prompt'].startswith(STORY_NOVELIST_ZH) for c in calls) == 1
+        assert sum(c['messages'][0]['content'].startswith(STORY_NOVELIST_ZH) for c in calls) == 1
     if rejection == 'keyword_variance':
         diagnostics = [r.event_data for r in caplog.records if hasattr(r, 'event_data')]
         assert any('daily_opening_missing_core_conflict' in e.get('finding_codes', [])
@@ -248,9 +260,16 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
     assert result['persisted'] is True
     assert result['options'] == 3
     assert result['paragraphs'] >= (1 if rejection == 'single_paragraph' else 2)
-    assert result['provider_calls'] >= 2
-    assert result['provider_calls'] <= 8
-    assert len(calls) >= 2
+    assert 2 <= result['provider_calls'] == len(calls) == len(responses) <= 8
+    assert len(endpoint.events) == len(calls)
+    if rejection not in {'ledger', 'judge'}:
+        actions = [v['text'] for v in json.loads(options)['options']]
+        supplement = calls[-1]['messages'][-1]['content']
+        assert 'likely_choice' in supplement
+        assert all(action in supplement for action in actions)
+    assert not endpoint.replies
+    assert all(r['authenticated'] for r in calls)
+    assert all(event['outcome'] == 'success' for event in endpoint.events)
     assert 'auth_token' not in json.dumps(result)
     session_file = tmp_path / 'smoke-browser-session.json'
     assert session_file.stat().st_mode & 0o077 == 0
@@ -272,8 +291,19 @@ def test_model_smoke_daily_opening_uses_production_generation_and_file_readback(
         before = client.get(f"/api/games/{result['game_id']}", headers=headers)
         assert before.status_code == 200
         event = before.json()['current_event']
+        if rejection not in {'ledger', 'judge'}:
+            assert [v['text'] for v in event['options']] == actions
+            assert [v['likely_choice'] for v in event['options']] == [True, False, False]
         if rejection in {'keyword_variance', 'past_age', 'delayed_opening', 'single_paragraph', 'cross_sentence_age', 'historical_document', 'attributed_speech'}:
             assert event['event_description'] == prose
+        # Settling a choice can request a summary, world update and entity
+        # extraction after the smoke window. They can run in any order and
+        # a cache hit can skip extraction. Serve each the same valid payload.
+        enrichment = json.dumps({
+            'summary': '于谦停下脚步，决定先查证眼下的情况。',
+            'fact_updates': [], 'items': [], 'characters': [], 'landmarks': [],
+        }, ensure_ascii=False)
+        endpoint.replies.extend(Reply(text=enrichment) for _ in range(3))
         chosen = client.post(f"/api/games/{result['game_id']}/choice-sync", headers=headers, json={
             'option_index': 0, 'event_id': event['event_id'], 'revision': event['revision'],
         })
