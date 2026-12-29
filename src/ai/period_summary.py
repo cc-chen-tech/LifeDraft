@@ -82,13 +82,13 @@ def _protected_units(parts: list[str], source: PeriodSource) -> tuple[set[int], 
         if index == len(source.context) - 1:
             protected.update(represented[-2:])
         for a, b in zip(represented, represented[1:]):
-            if a + 1 == b and parts[a] != parts[b]:
+            if a + 1 == b:
                 joined.add(b)
     # A paraphrased exchange bracketed by verified events does not gain
     # independent sentence boundaries just because the wording changed.
     if supported:
         for i in range(min(supported) + 1, max(supported)):
-            if i not in supported and i - 1 not in supported and parts[i] != parts[i - 1]:
+            if i not in supported and i - 1 not in supported:
                 joined.add(i)
     return protected, supported, joined
 
@@ -112,6 +112,25 @@ def _ordinary_excerpt(text: str, budget: InformationBudget, source: PeriodSource
             return ""
         starts.append(offset)
         ends.append(offset + len(part))
+
+    # A repeated sentence is not an episode boundary. Omit only
+    # additional copies, never its introduction or the first occurrence.
+    duplicate_start = 0
+    duplicate_weight = 0
+    for i in range(1, len(parts)):
+        if parts[i] != parts[i - 1]:
+            duplicate_start, duplicate_weight = i, 0
+            continue
+        duplicate_weight += sizes[i]
+        # A trailing omission does not insert the interior marker.
+        required = excess if i + 1 < len(parts) else total - budget.compression_threshold
+        if duplicate_weight >= required:
+            following = text[starts[i + 1]:] if i + 1 < len(parts) else ""
+            reduced = text[:ends[duplicate_start]] + (marker + following if following else "")
+            if (budget.target_min <= measure_narrative_length(reduced, language) <= budget.compression_threshold
+                    and usable_summary(reduced) and not find_unsafe_professional_claims(reduced)):
+                return reduced
+            break
 
     # Each possible cut is a boundary *between* atomic groups. Removing
     # a claim without its correction must never be a cheaper option.

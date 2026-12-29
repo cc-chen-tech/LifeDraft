@@ -907,7 +907,8 @@ def test_a_safety_edit_preserves_the_difference_between_fiction_and_a_real_signa
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize("prior", [False, True])
 @pytest.mark.parametrize("delta", [0, 1])
-def test_shortening_cannot_start_inside_the_last_episode(kind, language, prior, delta):
+@pytest.mark.parametrize("copies", [1, 2])
+def test_shortening_cannot_start_inside_the_last_episode(kind, language, prior, delta, copies):
     zh = language == "zh"
     join = ("" if zh else " ").join
     cap = resolve_information_budget(kind, language).target_max
@@ -917,13 +918,13 @@ def test_shortening_cannot_start_inside_the_last_episode(kind, language, prior, 
     next_line = "她站起身。" if zh else "She got to her feet."
     result = "她把文件收进了袋子。" if zh else "She put the papers in her bag."
     past = [lead] if prior else []
-    needed = cap + delta - measure_narrative_length(join([*past, refusal, quote, next_line, result]), language)
+    needed = cap + delta - measure_narrative_length(join([*past, refusal, *([quote] * copies), next_line, result]), language)
     setting = (
         "那天下午，她把上星期从办公室带来的材料摊开在两盏灯之间，对照日期和手中单据，整理所有文件，"
         if zh else "That afternoon she spread out the documents on the table and checked the dates on the receipts "
     )
     padding = (setting * 10)[:needed - 1] + "，" if zh else " ".join((setting * 16).split()[:needed]) + " "
-    event = join([refusal, quote, padding + next_line])
+    event = join([refusal, *([quote] * copies), padding + next_line])
     draft = join([*past, event, result])
     assert measure_narrative_length(draft, language) == cap + delta
     entry = {"event_description": event, "story_continuation": result, "choice": "离开" if zh else "Leave"}
@@ -934,5 +935,30 @@ def test_shortening_cannot_start_inside_the_last_episode(kind, language, prior, 
     else:
         assert not bonus
         assert quote not in text or refusal in text and text.index(refusal) < text.index(quote)
-        if prior:
+        if copies == 2:
+            assert refusal in text and text.endswith(result)
+            assert text.count(quote) >= 1
+        elif prior:
             assert text == join([event, result])
+
+
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("remaining", [0, 1, 2])
+def test_deduplicating_the_end_does_not_spend_an_unprinted_ellipsis(kind, language, remaining):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    cap = resolve_information_budget(kind, language).target_max
+    lead = "她拒绝了签约的请求。" if zh else "Mara turned down the offer."
+    ending = "她收好了自己的文件。" if zh else "She put the papers away."
+    phrase = "查看账本并仔细核对最后的数字，" if zh else "checked the previous records and "
+    reserve = cap - remaining - measure_narrative_length(join([lead, ending]), language)
+    context = (phrase * 25)[:reserve - 4] + "她走了。" if zh else (
+        "She " + " ".join((phrase * 50).split()[:reserve - 2]) + " left."
+    )
+    scene = join([lead, context])
+    expected = join([scene, ending])
+    assert measure_narrative_length(expected, language) == cap - remaining
+    entry = {"event_description": scene, "story_continuation": ending}
+    text, bonus = _settle(kind, language, entry, join([expected, ending]))
+    assert text == expected and not bonus
