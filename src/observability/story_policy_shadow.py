@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from src.ai.story_policy import StoryCandidate
 
 _LOG = logging.getLogger("diagnostic.story_policy_shadow")
+_COMPARISON_WINDOW_SECONDS = 0.25
 _MODELS = {"deepseek-v4-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"}
 _ENTRIES = {
     "round",
@@ -358,7 +359,7 @@ def observe_story(
             confirmed_conflict=any(i.rule_code in _AUTHORITY for i in issues),
             advisory=bool(issues),
         )
-        expires = monotonic() + 0.25
+        expires = monotonic() + _COMPARISON_WINDOW_SECONDS
         _submit(
             _Pair(
                 entry,

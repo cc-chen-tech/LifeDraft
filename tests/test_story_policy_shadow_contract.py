@@ -102,6 +102,12 @@ def local_provider(*replies, model="deepseek-v4-flash", quality="expert"):
 
 @pytest.fixture(autouse=True)
 def shadow_environment(caplog, monkeypatch):
+    from src.observability import story_policy_shadow
+
+    # These contracts assert real comparisons, independently of CI scheduling.
+    # Keep caller deadlines and the default worker expiry tests in effect.
+    story_policy_shadow._PENDING.join()
+    monkeypatch.setattr(story_policy_shadow, "_COMPARISON_WINDOW_SECONDS", float("inf"))
     reset_features()
     monkeypatch.setenv("STORY_POLICY_SHADOW_PERCENT", "100")
     monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
@@ -109,8 +115,11 @@ def shadow_environment(caplog, monkeypatch):
     set_feature("truncation_recovery", True)
     set_feature("unified_narrative_budgets", False)
     caplog.set_level(logging.INFO, logger="diagnostic")
-    yield
-    reset_features()
+    try:
+        yield
+    finally:
+        story_policy_shadow._PENDING.join()
+        reset_features()
 
 
 def observations(caplog, phase):
@@ -502,3 +511,36 @@ def test_opening_preview_is_never_replaced_even_when_the_follow_up_story_fits(ca
     pairs = observations(caplog, "length")
     assert [pair["reason"] for pair in pairs] == ["over_limit", "changed_prefix"]
     assert all(pair["old_action"] == "reject" and pair["new_action"] == "block" for pair in pairs)
+
+
+def test_delayed_observation_still_checks_content_and_respects_explicit_deadlines(caplog):
+    from src.observability.story_policy_shadow import observe_story
+
+    entered = threading.Event()
+    resume = threading.Event()
+
+    class HoldOneReport(logging.Handler):
+        def emit(self, record):
+            entered.set()
+            resume.wait(timeout=4)
+
+    sink = HoldOneReport()
+    logger = logging.getLogger("diagnostic.story_policy_shadow")
+    logger.addHandler(sink)
+    try:
+        def submit(phase, **kwargs):
+            observe_story("风停了。", entry="round", phase=phase, old_action="accept", language="zh", **kwargs)
+
+        submit("quick")
+        assert entered.wait(timeout=3)
+        submit("length")
+        submit("length", deadline=0)
+        # Hold the real worker past its normal 250 ms observation window.
+        assert not resume.wait(timeout=0.32)
+    finally:
+        resume.set()
+        logger.removeHandler(sink)
+
+    first, expired = observations(caplog, "length")
+    assert first["outcome"] == "compared" and first["new_action"] == "accept"
+    assert expired["outcome"] == "timeout" and "new_action" not in expired
