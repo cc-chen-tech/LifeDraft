@@ -309,7 +309,7 @@ class StoryGenerator:
                 NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level.value, language
             )
             tracker = GenerationCallTracker(
-                resolved if budget is not None else round_provider_budget(resolved)
+                resolved if budget is not None else round_provider_budget(resolved, daily=daily)
             )
         else:
             resolved = tracker.budget

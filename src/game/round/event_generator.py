@@ -30,11 +30,13 @@ from config.prompts.story_prompts import (
     resolve_protagonist_name,
 )
 from src.ai.budgets import (
+    RELATIONSHIP_PERSON_ATTEMPTS,
     GenerationCallTracker,
     GenerationOperation,
     NarrativeKind,
     length_correction,
     resolve_narrative_budget,
+    round_provider_budget,
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
@@ -42,6 +44,7 @@ from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
+from src.ai.provider_attempts import AuxiliaryBudget
 from src.ai.story_exceptions import StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding
 from src.game.daily_timeline import narrative_week
@@ -340,6 +343,14 @@ class RoundEventGenerator:
         settings = getattr(player_state, "character_settings", {}) or {}
         return {person["name"] for person in extract_required_key_people(settings)}
 
+    def _round_tracker(self, *, daily: bool = False) -> GenerationCallTracker:
+        quality = getattr(self.ai_generator, "quality_level", None) or "expert"
+        budget = resolve_narrative_budget(
+            NarrativeKind.ROUND, GenerationOperation.GENERATE,
+            str(getattr(quality, "value", quality)), self.language,
+        )
+        return GenerationCallTracker(round_provider_budget(budget, daily=daily))
+
     def _generate_round_event_impl(
         self,
         stream_callback: Optional[Callable[[str], None]] = None,
@@ -624,9 +635,13 @@ class RoundEventGenerator:
                 status_callback("initializing")
 
             # 步骤1: 尝试生成新人物（存入待引入队列，不立即引入）
-            self.character_introduction_service.maybe_generate_new_character(
-                probability=0.08
-            )
+            # Share the round deadline. HTTP retries use the person's existing
+            # correction allowance without consuming prose or validation calls.
+            generation_tracker = self._round_tracker(daily=is_daily_timeline(player_state))
+            with AuxiliaryBudget.optional(generation_tracker, RELATIONSHIP_PERSON_ATTEMPTS).active():
+                self.character_introduction_service.maybe_generate_new_character(
+                    probability=0.08
+                )
 
             # 步骤2: 检查是否有合适的引入机会
             new_character = None
@@ -770,6 +785,7 @@ class RoundEventGenerator:
                     new_character=new_character,
                     status_callback=status_callback,
                     operation_id=operation_id,
+                    generation_tracker=generation_tracker,
                 ),
             )
             self._persist_long_context_snapshots(player_state, state_dict)
@@ -1137,14 +1153,9 @@ class RoundEventGenerator:
             last_validation_error = ""
             last_rejected_story = ""
             last_validation_findings: list[ValidationFinding] = []
-            raw_quality_level = (
-                getattr(self.ai_generator, "quality_level", None) or "expert"
-            )
-            quality_level = str(getattr(raw_quality_level, "value", raw_quality_level))
-            execution_budget = resolve_narrative_budget(
-                NarrativeKind.ROUND, GenerationOperation.GENERATE, quality_level, self.language
-            )
-            generation_tracker = GenerationCallTracker(execution_budget)
+            generation_tracker = self._round_tracker()
+            execution_budget = generation_tracker.budget
+            quality_level = execution_budget.quality_level
             narrative_budget = (
                 execution_budget
                 if daily_mode or get_feature("unified_narrative_budgets")

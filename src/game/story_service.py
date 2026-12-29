@@ -16,7 +16,7 @@ from src.ai.generator import EventGenerator
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
-from src.ai.provider_attempts import PROVIDER_STOP_ERRORS, ChoiceBudget, bind_choice_auxiliary
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS, AuxiliaryBudget, bind_choice_auxiliary
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
@@ -36,11 +36,11 @@ class StoryService:
         self.ai_generator = ai_generator
         self.language = language
 
-    def choice_budget(self) -> ChoiceBudget:
-        return ChoiceBudget(self._choice_tracker())
+    def choice_budget(self) -> AuxiliaryBudget:
+        return AuxiliaryBudget(self._choice_tracker())
 
     def _choice_tracker(self) -> GenerationCallTracker:
-        current = ChoiceBudget.current_tracker()
+        current = AuxiliaryBudget.current_tracker()
         if current is not None:
             return current
         quality = getattr(self.ai_generator, "quality_level", None) or "expert"

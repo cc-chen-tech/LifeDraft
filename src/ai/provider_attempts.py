@@ -89,12 +89,14 @@ class ProviderAttempts:
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
-_choice: ContextVar[Optional["ChoiceBudget"]] = ContextVar("weekly_choice_budget", default=None)
+_auxiliary: ContextVar[Optional["AuxiliaryBudget"]] = ContextVar(
+    "generation_auxiliary_budget", default=None
+)
 
 
 @dataclass
-class ChoiceBudget:
-    """One choice deadline. A helper's existing attempt limit includes transport retries."""
+class AuxiliaryBudget:
+    """One narrative deadline. A helper's existing attempt limit includes transport retries."""
 
     tracker: GenerationCallTracker
     limit: Optional[int] = None
@@ -102,7 +104,7 @@ class ChoiceBudget:
     deadline: Optional[float] = None
 
     @classmethod
-    def optional(cls, tracker: GenerationCallTracker, limit: int) -> "ChoiceBudget":
+    def optional(cls, tracker: GenerationCallTracker, limit: int) -> "AuxiliaryBudget":
         # Unrequested enrichment runs before the core task. Reserve at least
         # 90% of the remaining window for the story. All retries share this cutoff.
         now = time.monotonic()
@@ -112,26 +114,26 @@ class ChoiceBudget:
 
     @contextmanager
     def active(self) -> Iterator[None]:
-        token = _choice.set(self)
+        token = _auxiliary.set(self)
         try:
             yield
         finally:
-            _choice.reset(token)
+            _auxiliary.reset(token)
 
     @staticmethod
     def current_tracker() -> Optional[GenerationCallTracker]:
-        choice = _choice.get()
-        return choice.tracker if choice is not None else None
+        scope = _auxiliary.get()
+        return scope.tracker if scope is not None else None
 
     @staticmethod
-    def auxiliary(attempts: ProviderAttempts) -> Optional["ChoiceBudget"]:
+    def auxiliary(attempts: ProviderAttempts) -> Optional["AuxiliaryBudget"]:
         """Clamp an inner retry wrapper without granting new attempts on each correction."""
-        choice = _choice.get()
-        if choice is None or choice.limit is None:
+        scope = _auxiliary.get()
+        if scope is None or scope.limit is None:
             return None
-        ceiling = attempts.sent + choice.limit - choice.sent
+        ceiling = attempts.sent + scope.limit - scope.sent
         attempts.limit = min(attempts.limit, ceiling) if attempts.limit is not None else ceiling
-        return choice
+        return scope
 
 
 def bind_choice_auxiliary(
@@ -139,13 +141,13 @@ def bind_choice_auxiliary(
     optional: bool = False,
 ) -> Callable[_P, _T]:
     """Bind once outside the correction loop, including explicitly awaited child threads."""
-    tracker = tracker or ChoiceBudget.current_tracker()
+    tracker = tracker or AuxiliaryBudget.current_tracker()
     if tracker is None:
         return work
-    choice = ChoiceBudget.optional(tracker, limit) if optional else ChoiceBudget(tracker, limit=limit)
+    scope = AuxiliaryBudget.optional(tracker, limit) if optional else AuxiliaryBudget(tracker, limit=limit)
 
     def run(*args: _P.args, **kwargs: _P.kwargs) -> _T:
-        with choice.active():
+        with scope.active():
             return work(*args, **kwargs)
 
     return run
