@@ -10,10 +10,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, TypeVar
 
 import httpx
 import openai
+from typing_extensions import ParamSpec
 
 # OpenAI 2 uses HTTPX, 3 uses HTTPX2. The SDK's response requires its
 # matching public byte-stream interface before it can parse any events.
@@ -57,19 +58,50 @@ def _retry_after(error: openai.APIStatusError) -> Optional[float]:
     return None
 
 
+class ProviderBackoffTimeout(TimeoutError):
+    """The requested retry cannot fit within the operation's deadline."""
+
+
+_operation_deadline: ContextVar[Optional[float]] = ContextVar(
+    "provider_operation_deadline", default=None
+)
+
+
+@contextmanager
+def provider_deadline(deadline: float) -> Iterator[None]:
+    """Share a monotonic cutoff without replacing each call's retry policy."""
+    parent = _operation_deadline.get()
+    if parent is not None:
+        deadline = min(deadline, parent)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("AI provider deadline exceeded")
+    token = _operation_deadline.set(deadline)
+    try:
+        yield
+        if time.monotonic() >= deadline:
+            raise TimeoutError("AI provider deadline exceeded")
+    finally:
+        _operation_deadline.reset(token)
+
+
 def retry_delay(error: BaseException, index: int) -> Optional[float]:
     """Only retry transport setup, before a response can be shown to a reader."""
+    delay: Optional[float] = None
     if isinstance(error, openai.APIStatusError):
         if error.response.headers.get("x-should-retry") == "false":
             return None
         if error.status_code not in (408, 409, 429) and error.status_code < 500:
             return None
         delay = _retry_after(error)
-        if delay is not None:
-            return delay
     elif not isinstance(error, openai.APIConnectionError):
         return None
-    return math.ldexp(0.5, min(index, 4))
+    if delay is None:
+        delay = math.ldexp(0.5, min(index, 4))
+    # Check before the transport's 60-second cap can discard Retry-After.
+    deadline = _operation_deadline.get()
+    if deadline is not None and time.monotonic() + delay >= deadline:
+        raise ProviderBackoffTimeout("Provider retry exceeds operation deadline")
+    return delay
 
 
 @dataclass
@@ -86,6 +118,72 @@ class ProviderAttempts:
     is_current: Optional[Callable[[], bool]] = field(default=None, repr=False)
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_auxiliary: ContextVar[Optional["AuxiliaryBudget"]] = ContextVar(
+    "generation_auxiliary_budget", default=None
+)
+
+
+@dataclass
+class AuxiliaryBudget:
+    """One narrative deadline. A helper's existing attempt limit includes transport retries."""
+
+    tracker: GenerationCallTracker
+    limit: Optional[int] = None
+    sent: int = 0
+    deadline: Optional[float] = None
+
+    @classmethod
+    def optional(cls, tracker: GenerationCallTracker, limit: int) -> "AuxiliaryBudget":
+        # Unrequested enrichment runs before the core task. Reserve at least
+        # 90% of the remaining window for the story. All retries share this cutoff.
+        now = time.monotonic()
+        remaining = tracker.remaining_seconds
+        seconds = min(6.0, remaining / 10) if remaining is not None else 6.0
+        return cls(tracker, limit=limit, deadline=now + seconds)
+
+    @contextmanager
+    def active(self) -> Iterator[None]:
+        token = _auxiliary.set(self)
+        try:
+            yield
+        finally:
+            _auxiliary.reset(token)
+
+    @staticmethod
+    def current_tracker() -> Optional[GenerationCallTracker]:
+        scope = _auxiliary.get()
+        return scope.tracker if scope is not None else None
+
+    @staticmethod
+    def auxiliary(attempts: ProviderAttempts) -> Optional["AuxiliaryBudget"]:
+        """Clamp an inner retry wrapper without granting new attempts on each correction."""
+        scope = _auxiliary.get()
+        if scope is None or scope.limit is None:
+            return None
+        ceiling = attempts.sent + scope.limit - scope.sent
+        attempts.limit = min(attempts.limit, ceiling) if attempts.limit is not None else ceiling
+        return scope
+
+
+def bind_choice_auxiliary(
+    work: Callable[_P, _T], limit: int, *, tracker: Optional[GenerationCallTracker] = None,
+    optional: bool = False,
+) -> Callable[_P, _T]:
+    """Bind once outside the correction loop, including explicitly awaited child threads."""
+    tracker = tracker or AuxiliaryBudget.current_tracker()
+    if tracker is None:
+        return work
+    scope = AuxiliaryBudget.optional(tracker, limit) if optional else AuxiliaryBudget(tracker, limit=limit)
+
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        with scope.active():
+            return work(*args, **kwargs)
+
+    return run
+
+
 @dataclass
 class ProviderWindow:
     tracker: Optional[GenerationCallTracker]
@@ -93,6 +191,12 @@ class ProviderWindow:
     allow_redirect: bool = False
     rejected: Optional[Exception] = field(default=None, init=False)
     dispatched: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        outer = _operation_deadline.get()
+        if outer is not None:
+            self.deadline = outer if self.deadline is None else min(self.deadline, outer)
+            self.allow_redirect = False
 
     def remaining(self) -> Optional[float]:
         remaining = self.tracker.remaining_seconds if self.tracker else None
@@ -132,9 +236,9 @@ class ProviderWindow:
     def slot(
         self,
         semaphore: threading.Semaphore,
-        category: CallCategory,
+        category: Optional[CallCategory],
     ) -> Iterator[None]:
-        if self.tracker is not None:
+        if self.tracker is not None and category is not None:
             self.tracker.assert_available(category)
         remaining = self.remaining()
         if not semaphore.acquire(timeout=remaining):

@@ -27,6 +27,7 @@ from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.constants import GENERIC_CHARACTER_NAMES, GENERIC_OPTION_TEXTS
 from src.game.daily_transition import prepare_daily_option_transitions
+from src.observability.story_delivery import model_phase, note_option_fallback, note_option_repair
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,10 @@ def _is_generic_option(text: str, language: str) -> bool:
     return count > 0 and all(word in _FILLER_EN for word in rest.split())
 
 
+class IncompleteModelOptions(ValueError):
+    """The provider did not supply enough usable options without local fill."""
+
+
 class OptionGenerator:
     """Generates and validates options for game events."""
 
@@ -73,6 +78,7 @@ class OptionGenerator:
 
     # -------------------- Public API --------------------
 
+    @model_phase("option")
     def generate_options_only(
         self,
         story_description: str,
@@ -82,6 +88,8 @@ class OptionGenerator:
         retry_count: int = 2,
         history_prefix: Optional[str] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        *,
+        allow_contextual_fallback: bool = True,
     ) -> GameEvent:
         """
         Generate options for an existing story (used for opening story).
@@ -92,6 +100,7 @@ class OptionGenerator:
             character_settings: Character background settings
             language: Language code
             retry_count: Number of retries on failure
+            allow_contextual_fallback: Allow local completion of missing choices.
 
         Returns:
             GameEvent with the story and generated options
@@ -137,6 +146,8 @@ class OptionGenerator:
         )
         retained_options: List[EventOption] = []
         retry_count = min(retry_count, display_budget.option_call_limit)
+        if generation_tracker is not None and generation_tracker.budget.option_reply_limit is not None:
+            retry_count = min(retry_count, generation_tracker.budget.option_reply_limit)
         from src.game.daily_timeline import is_daily_timeline
 
         daily_mode = is_daily_timeline(player_state)
@@ -193,6 +204,8 @@ class OptionGenerator:
 
                 if generation_tracker is not None:
                     generation_tracker.consume("option")
+                if attempt:
+                    note_option_repair()
                 content = self.client.call(
                     language=language,
                     system_prompt=sys_prompt,
@@ -262,9 +275,14 @@ class OptionGenerator:
                 )
 
             except Exception as e:
+                if not allow_contextual_fallback:
+                    raise
                 last_error = str(e)
                 logger.warning("Option attempt=%d failed error_type=%s", attempt + 1, type(e).__name__)
                 break
+
+        if not allow_contextual_fallback:
+            raise IncompleteModelOptions("Model options require local completion")
 
         # Fallback fills only missing slots; a complete story is never discarded.
         logger.warning(
@@ -395,6 +413,7 @@ class OptionGenerator:
         )
         if len(completed) != display_budget.option_count:
             raise ValueError("Unable to build three unique contextual options")
+        note_option_fallback(len(completed) - len(retained))
         return completed
 
     @staticmethod

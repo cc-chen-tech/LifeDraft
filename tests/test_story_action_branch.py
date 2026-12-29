@@ -1,6 +1,7 @@
 """Bind the first choice/edit to the branch that supplied the readable event."""
 
 import asyncio
+import json
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from functools import partial
@@ -27,12 +28,15 @@ from src.game.game_loop import GameLoop
 from src.game.story_edit import story_source_digest
 from tests.story_commit_fixture import GENERATION, OPTIONS_REPLY, ORIGINAL, REWRITE
 from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
+from tests.story_delivery_fixture import capture_delivery
 from tests.story_snapshot_fixture import before_provider_reply, client, install_newer, snapshots
 from tests.story_snapshot_fixture import db_engine  # noqa: F401
 from tests.test_daily_worker_fence import REPLY, pending
 from tests.test_regeneration_receipts import completed, game_session, regenerate, stale
 from tests.test_regeneration_receipts import provider as receipt_provider
 from tests.test_weekly_choice_authority import CUSTOM, EFFECTS, SUMMARY
+
+delivered = pytest.fixture(capture_delivery)
 
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("isolated_story_settings")]
 provider = receipt_provider
@@ -1444,6 +1448,7 @@ async def test_cold_story_receipt_cannot_authorize_daily_recovery(
 async def test_bound_delivery_rechecks_a_receipt_read_during_remote_restore(
     daily, route, provider, cursor, lookup, request, mode,
 ):
+    sink = request.getfixturevalue("delivered") if route.startswith("rewrite") else None
     engine = request.getfixturevalue("db_engine")
     with engine.connect() as db:
         assert db.exec_driver_sql("PRAGMA journal_mode=WAL").scalar() == "wal"
@@ -1496,6 +1501,13 @@ async def test_bound_delivery_rechecks_a_receipt_read_during_remote_restore(
             else:
                 assert_stale_delivery(result, route)
             assert owner.retired and session_store.get(game, user) is None
+            if sink is not None:
+                events = [json.loads(line) for line in sink.getvalue().splitlines()]
+                jobs = [row for row in events if row["event"] == "story_delivery"]
+                waits = [row for row in events if row["event"] == "story_wait"]
+                assert [row["outcome"] for row in jobs] == ["delivered"]
+                assert [row["outcome"] for row in waits] == ["delivered", "failed"]
+                assert waits[1]["source"] == "replayed"
             current = await api.get(f"/api/games/{game}")
             try:
                 assert current.json()["player_state"]["save_branch"] == previous.save_branch
@@ -1687,6 +1699,7 @@ async def test_bound_delivery_keeps_the_replacement_owner_during_the_last_branch
 async def test_busy_branch_read_keeps_receipt_and_reports_retryable_stream_error(
     request, daily, route, provider, legacy,
 ):
+    sink = request.getfixturevalue("delivered") if "choice" not in route else None
     engine = request.getfixturevalue("db_engine")
     with game_session(daily) as (game, user, _):
         owner = session_store.get(game, user)
@@ -1742,6 +1755,12 @@ async def test_busy_branch_read_keeps_receipt_and_reports_retryable_stream_error
             retry = await submit(replay=True)
             assert retry.status_code == 200 and (not stream or "event: complete" in retry.text)
             assert (len(provider[0]), snapshots(game)) == (calls, saved)
+            if sink is not None:
+                events = [json.loads(line) for line in sink.getvalue().splitlines()]
+                jobs = [row for row in events if row["event"] == "story_delivery"]
+                waits = [row for row in events if row["event"] == "story_wait"]
+                assert [row["outcome"] for row in jobs] == ["delivered"]
+                assert [row["outcome"] for row in waits] == ["delivered", "failed", "delivered"]
 
 
 @pytest.mark.parametrize("daily,route,provider,step", [

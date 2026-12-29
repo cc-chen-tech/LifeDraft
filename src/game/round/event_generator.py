@@ -5,6 +5,7 @@ Handles the generation of events for each round in the game.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -26,15 +27,20 @@ from config.prompts.story_prompts import (
     _build_protagonist_identity_instruction,
     _build_zh_chapter_constraint,
     _extract_gender_text,
+    _round_name,
+    _zh_timeline_title,
+    build_current_story_facts,
     build_daily_story_mode_constraint,
     resolve_protagonist_name,
 )
 from src.ai.budgets import (
+    RELATIONSHIP_PERSON_ATTEMPTS,
     GenerationCallTracker,
     GenerationOperation,
     NarrativeKind,
     length_correction,
     resolve_narrative_budget,
+    round_provider_budget,
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
@@ -42,7 +48,8 @@ from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
-from src.ai.story_exceptions import StoryGenerationFailure
+from src.ai.provider_attempts import AuxiliaryBudget
+from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding
 from src.game.daily_timeline import narrative_week
 from src.game.narrative_manager import NarrativeManager
@@ -51,8 +58,34 @@ from src.game.relationship_authority import (
     extract_required_key_people,
 )
 from src.observability.story_policy_shadow import observe_story
+from src.observability.story_delivery import (
+    bind_delivery_worker,
+    model_phase,
+    note_existing,
+    scheduled_attempt,
+    scheduled_result,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_scheduled_response(text: str) -> Optional[dict[str, Any]]:
+    """A partial array or a repeated story field cannot identify the accepted draft."""
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        for key, value in pairs:
+            fields[key] = None if key in fields else value
+        return fields
+
+    text = text.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text[3:-3].strip().removeprefix("json").strip()
+    try:
+        data = json.loads(text, object_pairs_hook=unique_fields)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def apply_daily_event_metadata(
@@ -333,6 +366,14 @@ class RoundEventGenerator:
         settings = getattr(player_state, "character_settings", {}) or {}
         return {person["name"] for person in extract_required_key_people(settings)}
 
+    def _round_tracker(self, *, daily: bool = False) -> GenerationCallTracker:
+        quality = getattr(self.ai_generator, "quality_level", None) or "expert"
+        budget = resolve_narrative_budget(
+            NarrativeKind.ROUND, GenerationOperation.GENERATE,
+            str(getattr(quality, "value", quality)), self.language,
+        )
+        return GenerationCallTracker(round_provider_budget(budget, daily=daily))
+
     def _generate_round_event_impl(
         self,
         stream_callback: Optional[Callable[[str], None]] = None,
@@ -360,6 +401,7 @@ class RoundEventGenerator:
             logger.info(
                 f"Returning existing event (options count: {len(self._current_event.options)})"
             )
+            note_existing()
             return self._current_event
 
         # ★ CRITICAL: Resume from round_history if current_event is empty but story exists
@@ -486,6 +528,7 @@ class RoundEventGenerator:
                     logger.info(
                         f"★ Resume mode complete (cached): Returned {len(options)} options instantly"
                     )
+                    note_existing()
                     return event
 
                 # No cache - generate options
@@ -615,9 +658,13 @@ class RoundEventGenerator:
                 status_callback("initializing")
 
             # 步骤1: 尝试生成新人物（存入待引入队列，不立即引入）
-            self.character_introduction_service.maybe_generate_new_character(
-                probability=0.08
-            )
+            # Share the round deadline. HTTP retries use the person's existing
+            # correction allowance without consuming prose or validation calls.
+            generation_tracker = self._round_tracker(daily=is_daily_timeline(player_state))
+            with AuxiliaryBudget.optional(generation_tracker, RELATIONSHIP_PERSON_ATTEMPTS).active():
+                self.character_introduction_service.maybe_generate_new_character(
+                    probability=0.08
+                )
 
             # 步骤2: 检查是否有合适的引入机会
             new_character = None
@@ -761,6 +808,7 @@ class RoundEventGenerator:
                     new_character=new_character,
                     status_callback=status_callback,
                     operation_id=operation_id,
+                    generation_tracker=generation_tracker,
                 ),
             )
             self._persist_long_context_snapshots(player_state, state_dict)
@@ -827,10 +875,13 @@ class RoundEventGenerator:
         executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="options-resume"
         )
-        future = executor.submit(call_options_generator)
+        future = executor.submit(bind_delivery_worker(call_options_generator))
         try:
-            return future.result(timeout=self._OPTIONS_ONLY_TIMEOUT)
+            result = future.result(timeout=self._OPTIONS_ONLY_TIMEOUT)
+            note_existing(options_only=True)
+            return result
         except FutureTimeoutError:
+            note_existing(options_only=True, timed_out=True)
             future.cancel()
             logger.warning(
                 "Options-only generation timed out after %.1fs; using contextual fallback options",
@@ -1044,6 +1095,7 @@ class RoundEventGenerator:
 
         return walk(character_settings)
 
+    @model_phase("prose")
     def _generate_scheduled_event(
         self,
         scheduled_events: list[Dict[str, Any]],
@@ -1071,10 +1123,11 @@ class RoundEventGenerator:
         from src.game.daily_timeline import is_daily_timeline
 
         daily_mode = is_daily_timeline(player_state)
+        scheduled_attempt()
         attempts_used = 0
 
         # 合并多个预定事件的信息（如果有多个）
-        all_parties = set()
+        all_parties: set[str] = set()
         event_hints = []
         max_importance = "normal"
         from src.game.constants import IMPORTANCE_ORDER
@@ -1110,10 +1163,9 @@ class RoundEventGenerator:
 
             from src.ai.system_prompts import get_system_prompt
 
-            sys_prompt = get_system_prompt("story_novelist", self.language)
+            sys_prompt = get_system_prompt("scheduled_event", self.language)
 
             from src.ai.quick_validator import quick_validate_story
-            from src.ai.utils import extract_json
 
             available_people_names = [
                 p.get("name", "")
@@ -1122,15 +1174,11 @@ class RoundEventGenerator:
             ]
             last_validation_error = ""
             last_rejected_story = ""
+            format_retry = False
             last_validation_findings: list[ValidationFinding] = []
-            raw_quality_level = (
-                getattr(self.ai_generator, "quality_level", None) or "expert"
-            )
-            quality_level = str(getattr(raw_quality_level, "value", raw_quality_level))
-            execution_budget = resolve_narrative_budget(
-                NarrativeKind.ROUND, GenerationOperation.GENERATE, quality_level, self.language
-            )
-            generation_tracker = GenerationCallTracker(execution_budget)
+            generation_tracker = self._round_tracker()
+            execution_budget = generation_tracker.budget
+            quality_level = execution_budget.quality_level
             narrative_budget = (
                 execution_budget
                 if daily_mode or get_feature("unified_narrative_budgets")
@@ -1158,17 +1206,27 @@ class RoundEventGenerator:
                             f"[Previous draft]\n{last_rejected_story}\n[End draft]\n"
                             "Regenerate this scheduled event using the available people, preset cast, and existing setting."
                         )
-                    if status_callback:
-                        status_callback(
-                            {
-                                "phase": "retry",
-                                "attempt": attempt + 1,
-                                "max_attempts": max_attempts,
-                                "quality_level": quality_level,
-                            }
-                        )
+                if format_retry:
+                    prompt_for_attempt += (
+                        "\n\n【格式修正】请返回一个完整的 JSON 对象。event_description 必须是非空的正文字符串，"
+                        "options 必须是三个选项的数组。不要单独输出正文或 Markdown。"
+                        if self.language == "zh"
+                        else "\n\n[Format correction] Return one complete JSON object. "
+                        "Use a nonempty story string for event_description and an array of three "
+                        "choices for options. No bare prose or Markdown."
+                    )
+                if attempt and status_callback:
+                    status_callback(
+                        {
+                            "phase": "retry",
+                            "attempt": attempt + 1,
+                            "max_attempts": max_attempts,
+                            "quality_level": quality_level,
+                        }
+                    )
 
                 generation_tracker.consume("prose")
+                scheduled_attempt(attempt)
                 response = self.ai_generator.ai_client.call(
                     language=self.language,
                     system_prompt=sys_prompt,
@@ -1179,6 +1237,7 @@ class RoundEventGenerator:
                         if narrative_budget is not None
                         else get_generation_budget(quality_level).max_tokens
                     ),
+                    response_format={"type": "json_object"},
                     # The provider emits a JSON event, never display its raw chunks.
                     stream_callback=None,
                     thinking=False,
@@ -1186,9 +1245,9 @@ class RoundEventGenerator:
                     generation_tracker=generation_tracker,
                 )
 
-                data = extract_json(response)
+                data = _parse_scheduled_response(response)
 
-                if data:
+                if data is not None:
                     raw_body = data.get("event_description")
                     event_desc = narrative_body(raw_body).strip()
                     if not event_desc or event_desc != raw_body:
@@ -1206,6 +1265,7 @@ class RoundEventGenerator:
                                 language=self.language, owner=self.ai_generator, state=state_dict,
                                 settings=character_settings, budget=narrative_budget,
                             )
+                            scheduled_result(overlength=True)
                             last_validation_error = correction
                             last_rejected_story = event_desc
                             last_validation_findings = []
@@ -1278,8 +1338,21 @@ class RoundEventGenerator:
                         )
                         if stream_callback:
                             stream_callback(event_desc)
+                        scheduled_result()
                         logger.info("Scheduled event generated length=%d", len(event_desc))
                         return event
+
+                # A malformed envelope has no attributable draft to validate or echo.
+                # Spend at most one of the existing attempts correcting the format.
+                if format_retry or attempts_used == max_attempts:
+                    if daily_mode:
+                        raise StoryGenerationFailure(
+                            "invalid scheduled event response structure",
+                            failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE,
+                            attempts_used=attempts_used,
+                        )
+                    break
+                format_retry = True
 
             if daily_mode:
                 raise StoryGenerationFailure(
@@ -1314,7 +1387,7 @@ class RoundEventGenerator:
 
         # 合并预定事件信息
         descriptions = []
-        all_parties = set()
+        all_parties: set[str] = set()
         event_hints = []
 
         for se in scheduled_events:
@@ -1362,16 +1435,6 @@ class RoundEventGenerator:
         rounds_per_week = player_state.get("rounds_per_week", 3) or 3
         total_chapter = week * int(rounds_per_week) + current_round + 1
 
-        round_names = (
-            ["周一", "周中", "周末"]
-            if language == "zh"
-            else ["Monday", "Midweek", "Weekend"]
-        )
-        round_name = (
-            round_names[current_round]
-            if current_round < len(round_names)
-            else f"Round {current_round}"
-        )
         zh_chapter_constraint = (
             _build_zh_chapter_constraint(
                 total_chapter,
@@ -1382,12 +1445,7 @@ class RoundEventGenerator:
             if language == "zh" and not daily_mode
             else ""
         )
-        zh_timeline_title = f"第{week + 1}周·{round_name}" if language == "zh" else ""
-        daily_constraint = build_daily_story_mode_constraint(
-            player_state,
-            character_settings,
-            language,
-        )
+        current_facts = build_current_story_facts(player_state, language, include_date=False)
         resolved_hard_context = ""
         resolved_writing_context = ""
         if daily_mode:
@@ -1432,25 +1490,42 @@ class RoundEventGenerator:
                     resolved_writing_context = (
                         label + "\n" + "\n\n".join(writing_sections)
                     )
+        daily_constraint = build_daily_story_mode_constraint(
+            player_state, character_settings, language, history_context=resolved_writing_context
+        )
         raw_quality = getattr(self.ai_generator, "quality_level", None) or "expert"
         quality_level = str(getattr(raw_quality, "value", raw_quality))
         length_requirement = resolve_prompt_length_requirement(
             NarrativeKind.ROUND, quality_level, language, daily=daily_mode
         )
         option_length_requirement = resolve_option_length_requirement(language)
+        zh = language == "zh"
+        example_options: list[dict[str, Any]] = []
+        for index, effect in enumerate(("energy", "mood", "knowledge"), 1):
+            option: dict[str, Any] = {
+                "text": f"回应承诺的具体行动{index}" if zh else f"Specific action {index}",
+                "effects": {effect: -3 if index == 1 else 2},
+            }
+            if daily_mode:
+                option["transition_text"] = (
+                    "承接这一行动的次日转场句" if zh else "A transition to the next day."
+                )
+            example_options.append(option)
+        example = json.dumps(
+            {
+                "event_description": "完整故事正文" if zh else "Complete story prose",
+                "options": example_options,
+            },
+            ensure_ascii=False,
+        )
 
         if language == "zh":
             current_time = (
-                "日期由界面统一展示" if daily_mode else f"当前时间：{zh_timeline_title}"
+                "" if daily_mode else f"当前时间：{_zh_timeline_title(week, current_round)}"
             )
             transition_requirement = (
                 "\n7. 每个选项必须包含 transition_text：一句12-28个汉字的含蓄次日转场，"
                 "不得复述选项、显示数值、预言结果或引入新事实"
-                if daily_mode
-                else ""
-            )
-            transition_json = (
-                ', "transition_text": "决定的余韵仍在，时间已悄然走向明日。"'
                 if daily_mode
                 else ""
             )
@@ -1462,6 +1537,7 @@ class RoundEventGenerator:
 
 {current_time}
 玩家姓名：{player_name}
+{current_facts}
 
 {zh_chapter_constraint}
 {daily_constraint}
@@ -1476,36 +1552,23 @@ class RoundEventGenerator:
 【要求】
 1. 事件必须围绕兑现上述承诺展开
 2. 必须涉及上述人物
-3. 事件开头要自然衔接之前的承诺（如"记得之前答应过..."）
-4. {length_requirement}，生动有深度
+3. 用第三人称旁白自然衔接之前的承诺，允许对白和书信使用人物自己的口吻
+4. 仅正文计入篇幅。{length_requirement}
 5. 提供恰好3个选项，每个选项{option_length_requirement}、过长必须重写，且都要与承诺相关
 6. 选项应呈现真实的权衡取舍{transition_requirement}
 
 【输出格式】
-返回JSON格式：
-{{
-  "event_description": "事件描述（{length_requirement}）",
-  "options": [
-    {{"text": "选项文本（{option_length_requirement}）", "effects": {{"energy": -10, "mood": 5, ...}}{transition_json}}},
-    ...
-  ]
-}}
+按以下结构填写故事、选项及实际属性变化，不照抄示例值。
+{example}
 
 只返回JSON，不要其他文本。"""
         else:
             current_time = (
-                "The interface displays the exact date"
-                if daily_mode
-                else f"Current time: Week {week}, {round_name}"
+                "" if daily_mode else f"Current time: Week {week + 1}, {_round_name(current_round, 'en')}"
             )
             transition_requirement = (
                 "\n7. Every option must include transition_text: one subtle 5-18 word sentence of at most 80 characters "
                 "carrying the choice toward tomorrow without stats, predictions, or new facts"
-                if daily_mode
-                else ""
-            )
-            transition_json = (
-                ', "transition_text": "The choice settles quietly as tomorrow draws nearer."'
                 if daily_mode
                 else ""
             )
@@ -1517,6 +1580,7 @@ Event hints: {combined_hint}
 
 {current_time}
 Player name: {player_name}
+{current_facts}
 
 {daily_constraint}
 
@@ -1530,20 +1594,14 @@ Player name: {player_name}
 [Requirements]
 1. The event must center on fulfilling the above commitment
 2. Must involve the listed characters
-3. Start naturally by referencing the previous promise (e.g., "Remembering the promise to...")
-4. {length_requirement}, vivid and deep
+3. Refer naturally to the promise in third-person narration. Quoted dialogue and letters may use the speaker's own voice.
+4. Count only the story prose. {length_requirement}
 5. Provide exactly 3 options, each targeting {option_length_requirement}; rewrite any option over 16 words, and keep each related to the commitment
 6. Options should present real trade-offs{transition_requirement}
 
 [Output Format]
-Return JSON:
-{{
-  "event_description": "Event description ({length_requirement})",
-  "options": [
-    {{"text": "Option text ({option_length_requirement})", "effects": {{"energy": -10, "mood": 5, ...}}{transition_json}}},
-    ...
-  ]
-}}
+Use this structure with your own prose, choices and effects. Replace the sample values.
+{example}
 
 Return ONLY JSON, no other text."""
 
@@ -1639,4 +1697,5 @@ Return ONLY JSON, no other text."""
             state_dict,
             language=language,
         )
+        scheduled_result(template=True)
         return event

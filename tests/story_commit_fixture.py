@@ -32,6 +32,20 @@ OPTIONS_REPLY = (json.dumps({"options": OPTIONS}, ensure_ascii=False), "stop")
 GENERATION = ((PROSE, "stop"), ('{"issues":[],"should_retry":false}', "stop"), OPTIONS_REPLY)
 
 
+def saved_event_origin(db, game_id):
+    """Run direct backfill checks against a current, nonempty weekly event."""
+    from src.game.round.entity_publication import EntityOrigin
+    from src.services.image.scene_source import saved_scene_state, scene_source
+
+    state = saved_scene_state(db, game_id)
+    source = scene_source(state, 0, 0)
+    assert source.story_text
+    return EntityOrigin.capture(
+        db, game_id, 0, 0, "event", state, source,
+        state.get("save_branch") or "original", state.get("character_settings") or {},
+    )
+
+
 @pytest.fixture
 def isolated_story_settings(monkeypatch, db_engine):
     monkeypatch.setenv("ENABLE_SAVE_POINT_CONFIRMATION", "1")

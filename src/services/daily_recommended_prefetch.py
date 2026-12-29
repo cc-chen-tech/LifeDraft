@@ -34,6 +34,7 @@ from src.services.daily_recommended_prefetch_repository import (
 )
 from src.observability.request_context import bind_current_context
 from src.observability.story_policy_shadow import observe_story, shadow_source
+from src.observability.story_delivery import delivery_scope
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 
 logger = logging.getLogger(__name__)
@@ -685,7 +686,9 @@ def _run_prefetch_task(worker: Callable[..., None], **kwargs: Any) -> None:
                             operation_id=f"daily-prefetch:{task_id}", attempt_id=uuid.uuid4().hex):
         emit_diagnostic("prefetch_operation", phase="claim", outcome="started")
         try:
-            worker(**kwargs)
+            entry = "demanded_prefetch" if worker is _run_demanded_prefetch_worker_impl else "prefetch"
+            with delivery_scope(kwargs.get("source_loop"), entry):
+                worker(**kwargs)
         except Exception as error:
             # Includes session creation/rollback/close failures: no silent Future exception.
             emit_diagnostic("prefetch_operation", phase="worker", outcome="failed", error=error)
@@ -807,7 +810,7 @@ def _run_prefetch_worker_impl(
         emit_diagnostic("prefetch_operation", phase="save", outcome="completed", persisted=True, user_id=user_id)
         logger.info(
             "daily_recommended_prefetch_metric action=story_ready task_id=%s "
-            "game_id=%s duration_ms=%s model_calls=1",
+            "game_id=%s duration_ms=%s",
             task_id,
             game_id,
             int((time.monotonic() - generation_started) * 1000),
@@ -905,7 +908,7 @@ def _run_demanded_prefetch_worker_impl(
             emit_diagnostic("prefetch_operation", phase="save", outcome="completed", persisted=True, user_id=user_id)
             logger.info(
                 "daily_recommended_prefetch_metric action=story_ready task_id=%s "
-                "game_id=%s duration_ms=%s model_calls=1 recovered=true",
+                "game_id=%s duration_ms=%s recovered=true",
                 task_id,
                 game_id,
                 int((time.monotonic() - generation_started) * 1000),

@@ -13,6 +13,7 @@ import openai
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
+from config.settings import settings
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.story_cache import contains_interface_instruction
 from src.ai.budgets import NarrativeBudget, NarrativeKind, length_correction, resolve_scene_budget
@@ -25,6 +26,7 @@ from src.api.schemas import (GenerateAttributesRequest,
 from src.game.character_creation import CharacterCreator
 from src.observability.request_context import bind_current_context
 from src.observability.story_policy_shadow import observe_story
+from src.observability.story_delivery import SubscriberWait, delivery_scope, model_phase
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -299,6 +301,7 @@ def _produce_opening(
         life_vision=req.life_vision,
         stream_callback=publish,
         request_deadline=deadline,
+        preview_only=True,
     )
     if isinstance(response, str):
         if not response.startswith(visible):
@@ -329,11 +332,13 @@ def _produce_opening(
 async def _opening_frames(
     req: OpeningStoryRequest, key: str, budget: NarrativeBudget
 ) -> AsyncIterator[str]:
+    wait = SubscriberWait(budget, "sse", "opening", configured_model=settings.OPENAI_MODEL)
     with _cache_lock:
         cached = _cached_opening(key, budget)
     if cached:
         yield _opening_frame("status", {"phase": "cached"})
         yield _opening_frame("story", cached)
+        wait.finish("existing")
         yield _opening_frame("complete", {"full_story": cached})
         return
 
@@ -358,9 +363,11 @@ async def _opening_frames(
 
     if cached:
         yield _opening_frame("story", cached)
+        wait.finish("existing")
         yield _opening_frame("complete", {"full_story": cached})
         return
     if job is None:
+        wait.finish("unresolved", "failed")
         yield _opening_frame("error", {"error": "Opening story capacity reached"})
         return
 
@@ -381,15 +388,21 @@ async def _opening_frames(
         if not producer.active():
             producer.finish("", "Generation timeout")
             return
-        result = _OpeningResult("", "Opening story generation failed")
-        try:
-            result = _produce_opening(req, budget, notify, producer.deadline)
-        except AIResponseTruncatedError:
-            result = _OpeningResult("", "Opening story appears truncated")
-        except Exception as exc:
-            logger.warning("Opening story stream failed (%s)", type(exc).__name__)
-        finally:
-            producer.finish(result.story, result.error, used_fallback=result.used_fallback)
+        with delivery_scope(budget, "opening") as delivery, model_phase("prose"):
+            result = _OpeningResult("", "Opening story generation failed")
+            try:
+                result = _produce_opening(req, budget, notify, producer.deadline)
+            except AIResponseTruncatedError:
+                result = _OpeningResult("", "Opening story appears truncated")
+            except Exception as exc:
+                logger.warning("Opening story stream failed (%s)", type(exc).__name__)
+            finally:
+                producer.finish(result.story, result.error, used_fallback=result.used_fallback)
+                # A waiter timeout or replacement may already have won the cache slot.
+                _, final_error = producer.result.result()
+                delivery.complete_standalone(
+                    "failed" if final_error else "ready", template=producer.used_fallback
+                )
 
     # Each connection gets its own terminal notification. Cancelling a waiter
     # must never cancel the shared generation or strand a completed response.
@@ -404,6 +417,7 @@ async def _opening_frames(
         except RuntimeError:
             job.finish("", "Opening story generation failed")
 
+    source = "generated" if owner else "shared"
     shown = ""
     try:
         while True:
@@ -435,6 +449,7 @@ async def _opening_frames(
 
     story, error = await asyncio.shield(asyncio.wrap_future(job.result))
     if error or not story.startswith(shown):
+        wait.finish(source, "timeout" if error == "Generation timeout" else "failed")
         yield _opening_frame("error", {"error": error or "Opening story preview changed"})
         return
     if story != shown:
@@ -442,6 +457,7 @@ async def _opening_frames(
     complete: Dict[str, Any] = {"full_story": story}
     if job.used_fallback:
         complete["used_fallback"] = True
+    wait.finish(source)
     yield _opening_frame("complete", complete)
 
 

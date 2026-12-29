@@ -5,7 +5,10 @@ mode="${1:-test}"
 coverage_xml_path="${COVERAGE_XML_PATH:-coverage.xml}"
 
 maintained_tests=(
+  tests/test_option_ending_prompt.py
+  tests/test_generation_prompt_http_contracts.py
   tests/test_story_delivery_report.py
+  tests/test_story_delivery_metrics.py
   tests/test_story_transport_retries.py
   tests/test_provider_attempts.py
   tests/test_docker_compose_contract.py
@@ -22,12 +25,12 @@ maintained_tests=(
   tests/test_regeneration_receipts.py
   tests/test_story_absolute_ceiling.py
   tests/test_safety_delivery.py
-  tests/test_summary_safety_budget.py
-  tests/test_summary_settlement_evidence.py
+  tests/test_professional_claim_scope.py
   tests/test_consistency_parser_contracts.py
   tests/test_daily_worker_fence.py
   tests/test_save_point_branch.py
   tests/test_opening_singleflight.py
+  tests/test_opening_preview_delivery.py
   tests/test_pending_weekly_scenes.py
   tests/test_weekly_scene_versions.py
   tests/test_story_commit_boundaries.py
@@ -35,6 +38,8 @@ maintained_tests=(
   tests/test_generation_snapshot_contract.py
   tests/test_daily_worker_fence.py
   tests/test_summary_provider_stop.py
+  tests/test_summary_safety_budget.py
+  tests/test_summary_settlement_evidence.py
   tests/test_weekly_choice_authority.py
   tests/test_weekly_choice_enrichment.py
   tests/test_story_edit_contracts.py
@@ -86,11 +91,13 @@ maintained_tests=(
   tests/test_imports.py
   tests/test_model_smoke_cli.py
   tests/test_model_smoke_contract.py
+  tests/test_model_smoke_text_deadline.py
   tests/test_gate_imports_no_mock.py
   tests/test_api_contract.py
   tests/test_public_story_plaza.py
   tests/test_ai_retry_failure_contract_no_mock.py
   tests/test_daily_opening_delivery.py
+  tests/test_daily_opening_length_prompt.py
   tests/test_narrative_keyword_advisories.py
   tests/test_quick_validator_curly_quotes_contract.py
   tests/test_era_context_regnal_dates.py
@@ -106,6 +113,11 @@ maintained_tests=(
   tests/test_collection_release_commit.py
   tests/test_collection_snapshot_release.py
   tests/test_collection_snapshot_batch.py
+  tests/test_collection_snapshot_restore.py
+  tests/test_collection_rewind_delivery.py
+  tests/test_portrait_rewind_branch.py
+  tests/test_scene_portrait_branch.py
+  tests/test_auto_entity_publication.py
   tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py
   tests/test_shift_left_e2e_contract_no_mock.py

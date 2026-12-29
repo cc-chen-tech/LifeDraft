@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, aliased
 from src.database.game_repository import saved_story_settings
 from src.database.collection_snapshot import (
     CollectionImageRef,
-    card_key,
+    CardVisibility,
     decode_collection_state,
     encoded_collection_images,
     new_game_state,
@@ -54,13 +54,7 @@ class SavePointSource:
 
     def knows_collection_card(self, kind: str, name: str) -> bool:
         """Only a known card may be switched or cleared on restoration."""
-        if self.images is None:
-            return False
-        if not self.unknown_cards:
-            return True
-        if kind in self.unknown_cards:
-            return any(ref.kind == kind and ref.name == name for ref in self.images)
-        return card_key(kind, name) not in self.unknown_cards
+        return CardVisibility(self.images, self.unknown_cards).knows(kind, name)
 
     def matches(self, db: Session, locked_game: Game) -> bool:
         # These fields can change independently of the latest GameState.

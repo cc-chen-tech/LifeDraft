@@ -3,6 +3,11 @@
 轻量级测试，用于发现循环导入、模块不存在等问题。
 """
 
+import os
+from pathlib import Path
+import subprocess
+import sys
+
 import pytest
 
 # Unit tests - no external dependencies
@@ -36,27 +41,34 @@ class TestEntityRecognitionImports:
         assert callable(get_entity_recognition_prompt)
 
 
+def _cold_import(statement):
+    """Exercise the real import order without replacing modules held by other tests."""
+    subprocess.run(
+        [sys.executable, "-B", "-c", statement],
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "DATABASE_URL": "sqlite:///:memory:"},
+        timeout=60,
+    )
+
+
 class TestNoCircularImports:
     """测试没有循环导入问题"""
 
     def test_entity_recognition_service_no_circular(self):
-        """验证 entity_recognition_service 没有循环导入"""
-        import sys
+        from src.database.collection_snapshot import CollectionImageRef
 
-        # 清除缓存重新导入
-        modules_to_remove = [
-            k for k in sys.modules.keys() if "entity_recognition" in k or "collection" in k
-        ]
-        for m in modules_to_remove:
-            del sys.modules[m]
+        _cold_import(
+            "from src.api.routers.collection import router\n"
+            "from src.services.entity_recognition_service import EntityRecognitionService\n"
+            "assert EntityRecognitionService is not None and router is not None"
+        )
 
-        # 重新导入应该成功
-        from src.api.routers.collection import router
-        from src.services.entity_recognition_service import \
-            EntityRecognitionService
+        # A saved dataclass compares by type as well as by value. A cold
+        # import must not invalidate references from the rest of this suite.
+        from src.database.collection_snapshot import CollectionImageRef as CurrentRef
 
-        assert EntityRecognitionService is not None
-        assert router is not None
+        assert CurrentRef is CollectionImageRef
 
 
 class TestRealDatabaseInterface:
@@ -163,7 +175,6 @@ class TestNoCyclicDependencies:
     def test_all_src_modules_importable(self):
         """src/ 下所有模块应能无错导入"""
         import importlib
-        import os
 
         src_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src")
         failed_imports = []
@@ -189,26 +200,10 @@ class TestNoCyclicDependencies:
         # 记录导入失败的模块
         assert isinstance(failed_imports, list)
 
-    def test_no_circular_import_detected(self):
-        """不应存在循环导入"""
-        import importlib
-        import sys
-
-        # 清除缓存重新导入关键模块
-        modules_to_check = [
-            "src.api.deps",
-            "src.api.main",
-            "src.game.game_loop",
-        ]
-
-        for mod_name in modules_to_check:
-            try:
-                if mod_name in sys.modules:
-                    del sys.modules[mod_name]
-                importlib.import_module(mod_name)
-            except ImportError as e:
-                if "circular" in str(e).lower():
-                    pytest.fail(f"Circular import detected in {mod_name}: {e}")
+    @pytest.mark.parametrize("module", ["src.api.deps", "src.api.main", "src.game.game_loop"])
+    def test_no_circular_import_detected(self, module):
+        """每个入口在干净进程中单独导入，异常直接使测试失败。"""
+        _cold_import(f"import {module}")
 
 
 class TestNarrativeSystemImports:

@@ -19,6 +19,7 @@ from enum import Enum
 from typing import Callable, Iterator, Literal, Optional, Union
 
 ABSOLUTE_MAX_NARRATIVE_CHARS = 32_000
+RELATIONSHIP_PERSON_ATTEMPTS = 3
 
 
 class NarrativeKind(str, Enum):
@@ -64,6 +65,7 @@ class NarrativeBudget:
     validation_call_limit: int
     option_call_limit: int
     total_deadline_seconds: Optional[int]
+    option_reply_limit: Optional[int] = None
 
     @property
     def total_call_limit(self) -> int:
@@ -394,7 +396,7 @@ def resolve_narrative_budget(
     )
 
 
-def round_provider_budget(budget: NarrativeBudget) -> NarrativeBudget:
+def round_provider_budget(budget: NarrativeBudget, *, daily: bool = False) -> NarrativeBudget:
     """Bound implicit option delivery at the legacy display allowance until rollout."""
     from config.feature_flags import get_feature
 
@@ -402,7 +404,13 @@ def round_provider_budget(budget: NarrativeBudget) -> NarrativeBudget:
         return budget
     # Previously a transient failure could be recovered inside the SDK. Retries
     # and any option repair now share one counted, request-wide allowance.
-    return replace(budget, option_call_limit=resolve_display_budget(budget.language).option_call_limit)
+    return replace(
+        budget,
+        option_call_limit=resolve_display_budget(budget.language).option_call_limit,
+        # The legacy daily chapter already limited how many model replies it
+        # could revise. A transient HTTP failure did not count as such a reply.
+        option_reply_limit=budget.option_call_limit if daily else None,
+    )
 
 
 def resolve_scene_budget(
@@ -494,6 +502,7 @@ def resolve_prompt_length_requirement(
     operation: Union[GenerationOperation, str] = GenerationOperation.GENERATE,
     original_length: Optional[int] = None,
     daily: bool = False,
+    first_day: bool = False,
 ) -> str:
     """Resolve prompt wording without duplicating product ranges in templates."""
     from config.feature_flags import get_feature
@@ -508,6 +517,19 @@ def resolve_prompt_length_requirement(
             localized_language,
             original_length=original_length,
         )
+        if (
+            daily and first_day
+            and budget.kind == NarrativeKind.ROUND
+            and budget.operation == GenerationOperation.GENERATE
+            and budget.language == "zh"
+            and budget.quality_level == "master"
+            and get_feature("compact_daily_opening_prompt")
+        ):
+            # One planning target. The actual limits and measured repair stay unchanged.
+            return (
+                f"按约{budget.length.target_min}字的短篇构思，聚焦一个场景，抉择出现就完整收束。"
+                f"含标点、忽略空白，绝不超过{budget.length.target_max}字。"
+            )
         requirement = format_length_requirement(budget)
         if daily:
             return f"{requirement} ({format_length_guard(budget)})"

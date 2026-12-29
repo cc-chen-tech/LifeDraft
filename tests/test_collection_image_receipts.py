@@ -806,8 +806,10 @@ async def test_item_with_a_stray_portrait_key_cannot_outrank_the_latest_item(slo
                 assert db.get(Image, older).is_active and not db.get(Image, current).is_active
 
 
-@pytest.mark.parametrize("kind,name", [("character", "陆明"), ("item", "木盒")])
-async def test_redraw_only_rebinds_the_same_games_portrait_slots(slow_models, kind, name):
+@pytest.mark.parametrize("kind,name,conflicting", [
+    ("character", "陆明", False), ("item", "木盒", True), ("item", "木盒", False),
+])
+async def test_redraw_only_rebinds_the_same_games_portrait_slots(slow_models, kind, name, conflicting):
     from src.database.models import (
         Game, PortraitCandidateBatch, PortraitCandidateSlot, PortraitImageGenerationJob, PortraitSelection,
     )
@@ -818,14 +820,17 @@ async def test_redraw_only_rebinds_the_same_games_portrait_slots(slow_models, ki
         current = seed_image(game, kind, name)
         batches = []
         with SessionLocal.begin() as db:
-            db.get(Image, current).entity_key = "player_main"
-            db.add(PortraitSelection(game_id=game, image_id=current, is_user_selected=True))
+            if kind == "character" or conflicting:
+                db.get(Image, current).entity_key = "player_main"
+                db.add(PortraitSelection(game_id=game, image_id=current, is_user_selected=True))
             sibling = Game(user_id=user, initial_state={})
             db.add(sibling)
             db.flush()
             for game_id, owner in (
                 (game, user), (sibling.game_id, user), (other, stranger), (game, stranger)
             ):
+                if kind == "item" and not conflicting and game_id == game:
+                    continue  # Only unrelated saves reference this ordinary object.
                 job = PortraitImageGenerationJob(
                     game_id=game_id, user_id=owner, request_json={"operation": "candidate_batch"},
                     status="succeeded",
@@ -843,14 +848,27 @@ async def test_redraw_only_rebinds_the_same_games_portrait_slots(slow_models, ki
             response = await client.post(
                 f"{base}/{kind}s/{name}/regenerate-image", headers=headers(), json={"feedback": "换成蓝色"}
             )
+            if conflicting:
+                # A selected portrait and a prop cannot share the same source.
+                assert response.status_code == 409
+                assert not slow_models[0].is_set()
+                with SessionLocal() as db:
+                    assert db.get(Image, current).is_active
+                    assert db.get(PortraitSelection, game).image_id == current
+                    assert [db.get(PortraitCandidateSlot, (b, 1)).image_id for b in batches] == [current] * 4
+                return
             assert response.status_code == 202
             receipt = await result(client, base, response.json()["data"]["job_id"])
             assert receipt["status"] == "succeeded" and receipt["image_id"] != current
         expected = receipt["image_id"] if kind == "character" else current
         with SessionLocal() as db:
             bound = [db.get(PortraitCandidateSlot, (batch_id, 1)).image_id for batch_id in batches]
-            assert bound == [expected, current, current, current]
-            assert db.get(PortraitSelection, game).image_id == expected
+            if kind == "character":
+                assert bound == [expected, current, current, current]
+                assert db.get(PortraitSelection, game).image_id == expected
+            else:
+                assert bound == [current, current]
+                assert db.get(PortraitSelection, game) is None
 
 
 @pytest.mark.parametrize("kind,name", [("character", "陆明"), ("character", "友人"), ("item", "木盒")])
@@ -950,3 +968,66 @@ async def test_redraw_replay_keeps_the_original_version_and_receipt(slow_models,
             assert (await client.post(target, json=payload)).status_code == 409
             with SessionLocal() as db:
                 assert db.query(CollectionImageJob).filter_by(game_id=game).count() == 1
+
+
+@pytest.mark.parametrize("kind,name", [("character", "友人"), ("item", "木盒"), ("location", "古桥")])
+@pytest.mark.parametrize("evidence", ["plain", "selection", "batch", "ready"])
+async def test_a_portrait_never_becomes_a_named_card_by_changing_its_type(
+    slow_models, kind, name, evidence,
+):
+    from src.database.collection_snapshot import read_collection_images
+    from src.database.models import GameState, PortraitSelection
+    from src.services.image.collection_keys import visible_card_images
+    from tests.test_portrait_rewind_branch import completed_batch
+
+    slow_models[1].set()
+    with reader() as (game, user, _):
+        if evidence == "ready":
+            _, _, current = completed_batch(ImageStorageService().local_path, user, game)
+        else:
+            current = seed_image(game, kind, name)
+        with SessionLocal.begin() as db:
+            row = db.get(Image, current)
+            row.entity_name, row.image_type = name, kind
+            prefix = {"character": "npc", "location": "landmark", "item": "item"}[kind]
+            row.entity_key = f"{prefix}_{name}"
+            row.metadata_json = {"batch_id": 1} if evidence == "batch" else None
+            if evidence == "ready":
+                db.delete(db.get(PortraitSelection, game))
+            elif evidence == "selection":
+                db.add(PortraitSelection(game_id=game, image_id=current, is_user_selected=True))
+        state = session_store.get(game, user).game_loop.get_state()
+        point = get_game_db().create_save_point(game, user, state)
+        assert point
+        expected = [current] if evidence == "plain" else []
+        with SessionLocal() as db:
+            cards = visible_card_images(db, game, player_name="陆明")
+            assert [image.image_id for _, _, image in cards] == expected
+            refs = read_collection_images(db.get(GameState, point).collection_images)
+            assert [ref.image_id for ref in refs or ()] == expected
+            assert db.get(Image, current).is_active
+
+
+@pytest.mark.parametrize("key", ["location_古桥", "location_1", None])
+async def test_replacing_invalid_portrait_evidence_cannot_release_the_same_image_as_gallery_art(
+    slow_models, key,
+):
+    from src.database.models import PortraitSelection
+    from tests.test_collection_snapshot_restore import confirm
+
+    slow_models[1].set()
+    with reader() as (game, user, _):
+        first = seed_image(game, "location", "古桥")
+        other = seed_image(game, "location", "古桥")
+        with SessionLocal.begin() as db:
+            db.get(Image, first).entity_key = key
+            db.get(Image, other).entity_key = key
+            db.add(PortraitSelection(game_id=game, image_id=first, is_user_selected=True))
+        state = session_store.get(game, user).game_loop.get_state()
+        point = get_game_db().create_save_point(game, user, state)
+        assert point
+        assert confirm(game, user, point).save_branch
+        with SessionLocal() as db:
+            assert db.get(PortraitSelection, game) is None
+            assert not db.get(Image, first).is_active
+            assert db.get(Image, other).is_active

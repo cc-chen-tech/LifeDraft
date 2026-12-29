@@ -197,6 +197,12 @@ class StateRepository:
         # 它也是正常状态（下一事件可能尚未生成）。清除它会导致刷新后章节重新生成。
         db = SessionLocal()
         try:
+            verified_images: dict[str, bytes] = {}
+            confirmed = restore if snapshot_guard is not None else None
+            if confirmed is not None and confirmed.images:
+                from src.database.collection_restore import check_restore_images
+
+                verified_images = check_restore_images(confirmed)
             game = self._lock_game_for_projection_merge(db, game_id)
             if restore is not None:
                 expected_state_id = restore.head_id
@@ -251,12 +257,18 @@ class StateRepository:
                     db, game_id, restore.user_id, "save_branch_superseded",
                     "已恢复存档，旧分支的收集图片任务已取消。",
                 )
+            visibility = None
+            if confirmed is not None:
+                from src.database.collection_restore import restore_collection_images
+
+                visibility = restore_collection_images(db, confirmed, payload, verified_images)
             self._protect_reused_scene_slot(db, game_id, payload)
             state = new_game_state(
                 db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=payload,
+                confirmed=visibility,
             )
             db.add(state)
 

@@ -41,7 +41,7 @@ from src.ai.budgets import (
     resolve_narrative_budget,
     round_provider_budget,
 )
-from src.ai.client import AIClient
+from src.ai.client import AIClient, InvalidResponseEmptyText
 from src.ai.harness.diagnostics import ConstraintViolationDiagnostic
 from src.ai.harness.validation_pipeline import ValidationPipeline
 from src.ai.harness.validators import validate_no_meta_narration
@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     from src.game.world_model import WorldModel
 
 from src.observability.diagnostics import diagnostic_context as story_diagnostic_context, emit_diagnostic
+from src.observability.story_delivery import model_phase
 
 logger = logging.getLogger(__name__)
 
@@ -308,7 +309,7 @@ class StoryGenerator:
                 NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level.value, language
             )
             tracker = GenerationCallTracker(
-                resolved if budget is not None else round_provider_budget(resolved)
+                resolved if budget is not None else round_provider_budget(resolved, daily=daily)
             )
         else:
             resolved = tracker.budget
@@ -337,6 +338,7 @@ class StoryGenerator:
         budget = get_generation_budget(self.quality_level.value)
         return float(budget.expected_seconds + 30)
 
+    @model_phase("prose")
     def _call_required_round_story(
         self,
         *,
@@ -349,12 +351,16 @@ class StoryGenerator:
         """Generate required round prose in non-thinking mode and reject blanks."""
         if generation_tracker is not None:
             generation_tracker.consume("prose")
-        provider_story = self.client.call(
-            language=language,
-            thinking=False,
-            generation_tracker=generation_tracker,
-            **call_kwargs,
-        )
+        try:
+            provider_story = self.client.call(
+                language=language,
+                thinking=False,
+                generation_tracker=generation_tracker,
+                **call_kwargs,
+            )
+        except InvalidResponseEmptyText as error:
+            # An empty review or option must never be retried as empty prose.
+            raise _EmptyStoryProviderOutput("Story provider returned empty text") from error
         story_text = normalize_generated_story(
             narrative_body(provider_story),
             language=language,
@@ -850,9 +856,7 @@ class StoryGenerator:
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
         # Preserve a standalone opening action in the daily instructions only.
-        daily_constraint = build_daily_story_mode_constraint(
-            player_state, character_settings, language
-        ) if daily_mode else ""
+        daily_source = player_state
         if (
             isinstance(timeline, dict)
             and daily_mode
@@ -982,7 +986,9 @@ class StoryGenerator:
             else generation_budget.allow_ai_consistency
         )
         if daily_mode:
-            prompt += daily_constraint
+            prompt += build_daily_story_mode_constraint(
+                daily_source, character_settings, language, history_context=round_context
+            )
 
         resume_view = player_state.get("resume_view")
         previous_failure = None
@@ -1148,9 +1154,10 @@ class StoryGenerator:
         generation_operation_id = operation_id or uuid.uuid4().hex
 
         whole_drafts = _WholeDrafts(narrative_budget or generation_tracker.budget)
+        first_candidate: Optional[str] = None
 
-        def _call_candidate_story(**kwargs: Any) -> str:
-            nonlocal provider_requests_used
+        def _call_candidate_story(*, kind: str, **kwargs: Any) -> str:
+            nonlocal provider_requests_used, first_candidate
             if provider_requests_used >= max_story_requests:
                 raise GenerationBudgetError(
                     f"prose call allowance exhausted ({provider_requests_used}/{max_story_requests})"
@@ -1188,9 +1195,12 @@ class StoryGenerator:
                     )
                 except Exception as exc:
                     emit_diagnostic("story_candidate", phase="provider", outcome="failed", error=exc,
+                                    reason=kind,
                                     attempt=provider_requests_used, max_attempts=max_story_requests)
                     raise
-                emit_diagnostic("story_candidate", phase="provider", outcome="passed",
+                if first_candidate is None:
+                    first_candidate = candidate
+                emit_diagnostic("story_candidate", phase="provider", outcome="passed", reason=kind,
                                 attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
             whole_drafts.check(candidate)
             return candidate
@@ -1204,7 +1214,8 @@ class StoryGenerator:
             )
             emit_diagnostic("story_generation", phase="accepted", outcome="passed",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
-                            attempt=provider_requests_used, persisted=False)
+                            attempt=provider_requests_used, persisted=False,
+                            first_retained=candidate == first_candidate)
             if stream_callback and candidate:
                 stream_callback(candidate)
 
@@ -1386,7 +1397,7 @@ class StoryGenerator:
             _log_findings(last_findings, "accepted")
 
         def _call_consistency_repair(**kwargs: Any) -> str:
-            candidate = _call_candidate_story(**kwargs)
+            candidate = _call_candidate_story(kind="repair", **kwargs)
             _check_consistency_repair(candidate)
             return candidate
 
@@ -1593,6 +1604,7 @@ class StoryGenerator:
                 )
 
                 story_text = _call_candidate_story(
+                    kind="initial" if first_candidate is None else "rewrite",
                     language=language,
                     generation_tracker=generation_tracker,
                     system_prompt=sys_prompt,
@@ -1670,6 +1682,7 @@ class StoryGenerator:
                         status_callback("retry")
 
                     story_text = _call_candidate_story(
+                        kind="repair",
                         language=language,
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,
@@ -1792,6 +1805,7 @@ class StoryGenerator:
                             shape_instruction=instruction,
                         )
                     story_text = _call_candidate_story(
+                        kind="repair",
                         language=language,
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,
@@ -1871,6 +1885,7 @@ class StoryGenerator:
                         retry_hint = (retry_hint or "") + repeat_instruction
                         repeat_retry_prompt += repeat_instruction
                     story_text = _call_candidate_story(
+                        kind="rewrite",
                         language=language,
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,
@@ -2451,14 +2466,15 @@ class StoryGenerator:
             attempts_used,
             sum(1 for finding in last_findings if finding.severity.value == "hard"),
         )
+        terminal_code = None
+        if isinstance(last_generation_error, _IncompleteStoryReplacement):
+            terminal_code = GenerationFailureCode.INVALID_STORY_STRUCTURE
+        elif isinstance(last_generation_error, _EmptyStoryProviderOutput) and not _hard_findings(last_findings):
+            terminal_code = GenerationFailureCode.EMPTY_OUTPUT
         raise StoryGenerationFailure(
             message,
             findings=last_findings,
-            failure_code=(
-                GenerationFailureCode.INVALID_STORY_STRUCTURE
-                if isinstance(last_generation_error, _IncompleteStoryReplacement)
-                else None
-            ),
+            failure_code=terminal_code,
             attempts_used=attempts_used,
         ) from last_generation_error
 

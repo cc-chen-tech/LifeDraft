@@ -16,6 +16,8 @@ from config.prompts import (get_character_setting_prompt,
                             get_relationships_summary_prompt,
                             get_story_origin_prompt)
 from src.ai.budgets import (
+    RELATIONSHIP_PERSON_ATTEMPTS,
+    GenerationBudgetError,
     GenerationCallTracker,
     NarrativeKind,
     format_length_guard,
@@ -659,7 +661,7 @@ class CharacterCreator:
         Returns:
             Rich character dictionary with full CharacterState attributes
         """
-        max_retries = 3
+        max_retries = RELATIONSHIP_PERSON_ATTEMPTS
         last_error = ""
         is_zh = self.language == "zh"
 
@@ -815,6 +817,10 @@ class CharacterCreator:
                         "peak_affinity": 55,
                         "triggered_events": [],
                     }
+            except GenerationBudgetError:
+                # The optional round helper can skip this person. Retrying here
+                # would turn a capped request into a persisted placeholder NPC.
+                raise
             except Exception as e:
                 # Unexpected error - log with stack trace
                 last_error = str(e)
@@ -1227,6 +1233,7 @@ class CharacterCreator:
         *,
         stream_callback: Optional[Callable[[str], None]] = None,
         request_deadline: Optional[float] = None,
+        preview_only: bool = False,
     ) -> Union[str, Iterator[Any]]:
         """
         Generate an opening story based on all character settings.
@@ -1236,6 +1243,8 @@ class CharacterCreator:
             character_settings: All character settings
             player_name: Player's name
             life_vision: Player's life vision
+            preview_only: Only publish a stable introduction through the callback.
+                The caller validates the returned story before delivering the rest.
 
         Returns:
             With a callback, return the complete story after the provider stops.
@@ -1274,11 +1283,12 @@ class CharacterCreator:
             "generation_tracker": tracker,
         }
         preview = ""
+        pending = ""
         hold = False
         started = False
 
         def forward(text: str) -> None:
-            nonlocal preview, hold, started
+            nonlocal preview, pending, hold, started
             if not text or stream_callback is None:
                 return
             started = True
@@ -1286,15 +1296,29 @@ class CharacterCreator:
                 return
             # Preview a short introduction immediately. Keep the rest private
             # until the whole opening (including recovered prose) fits.
-            fragment = text if preview else text.lstrip()
+            fragment = text if preview else (pending + text).lstrip()
             if not preview and fragment and hold_preview(fragment):
                 hold = True
                 return
-            if measure_narrative_length(preview + fragment, self.language) > budget.length.target_min // 4:
+            if (
+                (preview_only and budget.exceeds_absolute_limit(fragment))
+                or measure_narrative_length(preview + fragment, self.language) > budget.length.target_min // 4
+            ):
                 hold = True
                 return
-            hold = bool(re.search(r"[.!?。！？\n]", fragment))
-            if hold:
+            boundary = re.search(r"[.!?。！？\n]", fragment)
+            if preview_only:
+                # One SDK packet can contain both the introduction and a cut
+                # ending. A partial packet can also split an interface command.
+                if boundary:
+                    fragment = fragment[:boundary.end()]
+                elif budget.length.unit != "words" or not fragment[-1:].isspace():
+                    pending = fragment
+                    return
+            # An English word boundary can already be visible during recovery.
+            # Once a preview is sent, only the accepted story can extend it.
+            hold = preview_only or boundary is not None
+            if boundary:
                 fragment = fragment.rstrip()
             preview += fragment
             if fragment:
@@ -1331,7 +1355,7 @@ class CharacterCreator:
                 owner=self.ai_generator, settings=character_settings, player=player_name,
                 budget=budget, protected_prefix=preview,
             )
-            if len(story) > len(preview):
+            if not preview_only and len(story) > len(preview):
                 stream_callback(story[len(preview):])
             return story
         except Exception as exc:

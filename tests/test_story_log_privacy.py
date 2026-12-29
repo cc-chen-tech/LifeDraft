@@ -504,11 +504,22 @@ def test_round_entity_image_failure_keeps_name_and_traceback_private(
 ) -> None:
     from src.game.round.illustration_service import RoundIllustrationService
     from src.services.image_storage import ImageStorageService
+    from tests.story_commit_fixture import saved_event_origin
 
+    _, game_id = _create_owned_fixture(language="zh")
+    state = PlayerState(player_name="于谦", age=25)
+    state.current_event_data = GameEvent(
+        event_description="于谦看见青铜铭牌。", event_id="source", revision=1,
+        options=json.loads(_OPTIONS)["options"], story_date="",
+    ).model_dump()
+    assert get_game_db().save_game_progress(game_id, state)
     error = {"base_resp": {"status_code": 2056, "status_msg": _MODEL}}
     with _pictures(monkeypatch, error) as client, SessionLocal() as db:
         service = RoundIllustrationService(client, ImageStorageService("local", logs / "weekly"), db)
-        assert service._generate_entity_image(1, "青铜铭牌", "item", _USER, "明代") is None
+        origin = saved_event_origin(db, game_id)
+        assert service._generate_entity_image(
+            game_id, "青铜铭牌", "item", _USER, "明代", origin=origin
+        ) is None
     _private(logs)
     (failure,) = _records(logs, "model.jsonl")
     assert failure["outcome"] == "failure" and failure["provider_code"] == "minimax_2056"

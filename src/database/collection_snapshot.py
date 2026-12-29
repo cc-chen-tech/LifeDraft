@@ -10,10 +10,11 @@ from typing import Any, Optional, Union
 
 from sqlalchemy import LargeBinary, Text
 from sqlalchemy import cast as sql_cast
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
-from src.database.models import GameState
+from src.database.models import GameState, Image
 
 _CARD_KINDS = ("player", "character", "item", "landmark")
 
@@ -105,13 +106,81 @@ def read_collection_images(raw: object) -> Optional[tuple[CollectionImageRef, ..
     return tuple(refs.values())
 
 
+@dataclass(frozen=True)
+class CardVisibility:
+    images: Optional[tuple[CollectionImageRef, ...]]
+    unknown_cards: frozenset[str]
+    branch: Optional[str] = None
+    restrict_display: bool = True
+
+    def knows(self, kind: str, name: str) -> bool:
+        if self.images is None:
+            return False
+        if not self.unknown_cards:
+            return True
+        if kind in self.unknown_cards:
+            return any(ref.kind == kind and ref.name == name for ref in self.images)
+        return card_key(kind, name) not in self.unknown_cards
+
+    def permits(self, kind: str, image: Image) -> bool:
+        """Only a saved identity or a publication under this branch lock can bind art."""
+        from src.services.image.ownership import StoredImage
+
+        asset = StoredImage.capture(image)
+        ref = CollectionImageRef(kind, str(image.entity_name), asset.image_id, asset.fingerprint())
+        if self.images is not None and ref in self.images:
+            return True
+        metadata = image.metadata_json
+        return bool(
+            self.branch and isinstance(metadata, dict)
+            and metadata.get(_PUBLISHED) == _publication(self.branch, ref.name, ref.fingerprint)
+        )
+
+
+_RESTRICTED = "_collection_rewind"
+_PUBLISHED = "_collection_publication"
+
+
+def _publication(branch: str, name: str, fingerprint: str) -> str:
+    return hashlib.sha256(json.dumps([branch, name, fingerprint]).encode()).hexdigest()
+
+
+def record_publication(image: Image, branch: Optional[str]) -> None:
+    """Bind only the locked, successfully published version, never an in-flight candidate."""
+    if branch:
+        from src.services.image.ownership import StoredImage
+
+        proof = _publication(branch, str(image.entity_name), StoredImage.capture(image).fingerprint())
+        setattr(image, "metadata_json", {**(image.metadata_json or {}), _PUBLISHED: proof})
+
+
+def branch_visibility(
+    db: Session, game_id: int, branch: Optional[str] = None, *, for_snapshot: bool = False,
+) -> Optional[CardVisibility]:
+    """An explicit restore binds later reads and saves to that branch."""
+    head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).scalar_subquery()
+    row = db.query(
+        GameState.state_json["save_branch"].as_string(), GameState.state_json[_RESTRICTED].as_boolean(),
+        encoded_collection_images(db),
+    ).filter(GameState.state_id == head).first()
+    if branch is not None and (not row or row[0] != branch):
+        return CardVisibility(None, frozenset())
+    if not row or not row[0] or (not row[1] and not for_snapshot):
+        return None
+    images, unknown = decode_collection_state(row[2])
+    # Old branches can still display their existing art. A missing or partial
+    # record is not evidence that those versions belonged to that timeline.
+    if not row[1] and images is not None and not unknown:
+        return None
+    return CardVisibility(images, unknown, row[0], restrict_display=bool(row[1]))
+
+
 def capture_collection_images(
-    db: Session, game_id: int, payload: dict[str, Any]
+    db: Session, game_id: int, payload: dict[str, Any], confirmed: Optional[CardVisibility] = None,
 ) -> Optional[dict[str, Any]]:
-    """Capture a locked game's visible image identities without loading files or URLs."""
-    # Until restore switches active images in this same transaction, even a
-    # subsequent save on the restored branch may still see a future image.
-    if payload.get("save_branch"):
+    """Capture only visible media authorized for the story being committed."""
+    scope = confirmed
+    if scope is not None and scope.images is None and not scope.branch:
         return None
 
     from src.services.image.collection_keys import collection_cards, visible_card_images
@@ -123,6 +192,8 @@ def capture_collection_images(
 
     cards = collection_cards(payload)
     if not any(cards.values()):
+        if scope is not None and (scope.images is None or scope.unknown_cards):
+            return None
         return {"version": 1, "images": []}
 
     from src.services.image.ownership import StoredImage
@@ -131,27 +202,45 @@ def capture_collection_images(
     unknown: set[tuple[str, Optional[str]]] = set()
     player_name = next(iter(cards.get("player", ())), "")
     for kind, name, image in visible_card_images(
-        db, game_id, player_name=player_name, snapshot_cards=cards, unknown_cards=unknown
+        db, game_id, player_name=player_name, snapshot_cards=cards, unknown_cards=unknown,
+        scope=scope if scope is not None and scope.restrict_display else None,
     ):
+        # For a legacy reader, verify the actual winner after ranking. Filtering
+        # earlier could certify a lower-ranked image the player never saw.
+        if scope is not None and not scope.restrict_display and not scope.permits(kind, image):
+            continue
         asset = StoredImage.capture(image)
         refs.append(asdict(CollectionImageRef(kind, name, asset.image_id, asset.fingerprint())))
     # Keep the v1 images array readable by earlier servers. SQL NULL remains
     # wholly unknown. Only a fully observed empty collection gets images=[].
-    if not refs and unknown:
+    markers = {kind if name is None else card_key(kind, name) for kind, name in unknown}
+    if scope is not None:
+        markers.update(scope.unknown_cards if scope.images is not None else _CARD_KINDS)
+        for ref in refs:
+            markers.discard(card_key(ref["kind"], ref["name"]))
+    if not refs and markers:
         return None
     result: dict[str, Any] = {"version": 1, "images": refs}
-    if unknown:
-        result["unknown"] = sorted(kind if name is None else card_key(kind, name) for kind, name in unknown)
+    if markers:
+        result["unknown"] = sorted(markers)
     return result
 
 
 def new_game_state(
     db: Session, *, game_id: int, week: int, age: int, state_json: dict[str, Any],
-    is_save_point: bool = False, save_name: Optional[str] = None,
+    is_save_point: bool = False, save_name: Optional[str] = None, confirmed: Optional[CardVisibility] = None,
 ) -> GameState:
     """Call after merging story changes, within the same game lock and transaction."""
+    scope = confirmed
+    if scope is None and state_json.get("save_branch"):
+        scope = branch_visibility(db, game_id, state_json["save_branch"], for_snapshot=True)
+    if scope is not None and scope.restrict_display:
+        # A complete inventory can follow a legacy rewind. A still-active row
+        # absent from both inventories does not belong to the new branch.
+        # Keep this boundary in storage, outside player state and prompts.
+        state_json = {**state_json, _RESTRICTED: True}
     return GameState(
         game_id=game_id, week=week, age=age, state_json=state_json,
         is_save_point=is_save_point, save_name=save_name,
-        collection_images=capture_collection_images(db, game_id, state_json),
+        collection_images=capture_collection_images(db, game_id, state_json, scope),
     )

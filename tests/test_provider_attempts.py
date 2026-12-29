@@ -47,6 +47,7 @@ class Reply:
     usage: Any = None
     error_content_type: str = "application/json"
     raw_error: str | None = None
+    raw_response: str | None = None
 
 
 @dataclass
@@ -93,6 +94,9 @@ def endpoint() -> Iterator[Endpoint]:
                     "error": {"message": reply.text, "code": reply.code},
                     "usage": reply.usage,
                 })
+            elif reply.raw_response is not None:
+                self.send_header("Content-Type", reply.error_content_type)
+                payload = reply.raw_response
             else:
                 stream = body.get("stream")
                 choice = {
@@ -165,6 +169,8 @@ def tracker_for(quality: str = "expert", **limits: Any) -> GenerationCallTracker
 def test_retry_counts_only_usage_reported_by_each_request(
     endpoint: Endpoint, streamed: bool, success_reports: bool
 ) -> None:
+    from src.observability.story_delivery import delivery_scope
+
     failed = {
         "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
         "prompt_cache_hit_tokens": 3, "prompt_cache_miss_tokens": 7,
@@ -179,13 +185,18 @@ def test_retry_counts_only_usage_reported_by_each_request(
         Reply(usage=succeeded if success_reports else None),
     ])
     tracker = tracker_for()
-    assert endpoint.client.call(
-        "system", "user", generation_tracker=tracker,
-        stream_callback=[].append if streamed else None,
-    ) == "finished."
-    assert len(endpoint.requests) == tracker.total_calls == 2
+    with delivery_scope(None, "opening", language="zh") as delivery:
+        assert endpoint.client.call(
+            "system", "user", generation_tracker=tracker,
+            stream_callback=[].append if streamed else None,
+        ) == "finished."
+        delivery.finish("delivered")
+    assert len(endpoint.requests) == tracker.total_calls == delivery.counts.calls == 2
     assert [r["token_usage"] for r in endpoint.events] == [failed, succeeded if success_reports else None]
     assert private not in json.dumps(endpoint.events)
+    assert delivery.counts.usage_calls == (2 if success_reports else 1)
+    assert delivery.counts.known_tokens == (19 if success_reports else 12)
+    assert delivery.counts.uncached_prompt_tokens == (11 if success_reports else None)
 
 
 @pytest.mark.parametrize("fields,expected", [
@@ -768,6 +779,7 @@ def test_provider_filter_keeps_its_category_after_a_nested_call(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from src.observability.story_delivery import delivery_scope
     from src.observability.story_policy_shadow import _PENDING
 
     monkeypatch.setenv("STORY_POLICY_SHADOW_PERCENT", "100")
@@ -780,10 +792,13 @@ def test_provider_filter_keeps_its_category_after_a_nested_call(
         tracker.consume(nested)
         assert endpoint.client.call("s", "nested", generation_tracker=tracker) == "finished."
 
-    with pytest.raises(ValueError, match="finish reason"):
-        endpoint.client.call("s", "outer", stream_callback=on_chunk, generation_tracker=tracker)
+    with delivery_scope(tracker.budget, "daily") as job:
+        with pytest.raises(ValueError, match="finish reason"):
+            endpoint.client.call("s", "outer", stream_callback=on_chunk, generation_tracker=tracker)
     assert [e["budget_category"] for e in endpoint.events] == [nested, outer]
-    assert tracker.total_calls == len(endpoint.requests) == 2
+    assert job.counts.calls == tracker.total_calls == len(endpoint.requests) == 2
+    assert job.counts.prose_calls == job.counts.option_calls == 1
+    assert job.counts.usage_calls == 0 and job.counts.uncached_prompt_tokens is None
     _PENDING.join()
     pairs = [
         record.__dict__["event_data"]
@@ -842,6 +857,155 @@ def test_unencodable_payload_keeps_the_reserved_slot_and_emits_no_model_event(
     assert endpoint.client.call("system", "options", generation_tracker=tracker) == "finished."
     assert tracker.option_calls == len(endpoint.requests) == len(endpoint.events) == 1
     assert endpoint.events[0]["budget_category"] == "option"
+
+
+@pytest.mark.parametrize("body,media", [
+    ("   ", "text/plain"),
+    ("not-json", "application/json"),
+    ('{"error":{"message":"private-provider-text"}}', "application/json"),
+    ('{"choices":[]}', "application/json"),
+    ('{"choices":[null]}', "application/json"),
+    ('{"choices":[{"finish_reason":"stop"}]}', "application/json"),
+    ('{"choices":[{"finish_reason":"stop","message":null}]}', "application/json"),
+    ('{"choices":[{"finish_reason":"stop","message":{"content":["private-provider-text"]}}]}',
+     "application/json"),
+])
+def test_invalid_http_200_is_a_counted_provider_failure(endpoint: Endpoint, body, media):
+    tracker = tracker_for()
+    endpoint.replies.append(Reply(raw_response=body, error_content_type=media))
+    with pytest.raises(ValueError, match="Invalid response") as failure:
+        endpoint.client.call("system", "private-story", max_tokens=512, generation_tracker=tracker)
+    assert len(endpoint.requests) == tracker.total_calls == 1
+    event, = endpoint.events
+    assert (event["outcome"], event["error_kind"]) == ("failure", "invalid_output")
+    assert event["output_size"] in (0, None)
+    assert event["continuation_index"] == 0 and event["max_tokens"] == 512
+    for private in ("private-provider-text", "private-story"):
+        assert private not in str(failure.value) and private not in json.dumps(event)
+
+
+def test_invalid_completion_retries_with_the_existing_budget_and_keeps_usage(endpoint: Endpoint):
+    tracker = tracker_for()
+    usage = {"prompt_tokens": 201, "completion_tokens": 3, "total_tokens": 204}
+    endpoint.replies.extend([
+        Reply(raw_response=json.dumps({"choices": [], "usage": usage})),
+        Reply(text="最终收到了完整的回信。"),
+    ])
+    text = endpoint.client.call_with_retry("system", "user", generation_tracker=tracker)
+    assert text == "最终收到了完整的回信。"
+    assert tracker.total_calls == len(endpoint.requests) == len(endpoint.events) == 2
+    failed, passed = endpoint.events
+    assert failed["total_tokens"] == 204 and failed["error_kind"] == "invalid_output"
+    assert passed["outcome"] == "success"
+    assert all(event["continuation_index"] == 0 for event in endpoint.events)
+
+
+@pytest.mark.parametrize("broken", [
+    '{"choices":[null]}',
+    '{"choices":[{"delta":{"content":["private-provider-text"]}}]}',
+    '{"choices":[{"finish_reason":null,"delta":null}]}',
+    "not-json",
+])
+def test_malformed_stream_never_replays_or_publishes_invalid_data(endpoint: Endpoint, broken):
+    tracker = tracker_for()
+    start = '{"choices":[{"index":0,"delta":{"content":"序章。"},"finish_reason":null}]}'
+    end = '{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}'
+    frames = "".join(f"data: {value}\n\n" for value in (start, broken, end, "[DONE]"))
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call_with_retry(
+            "system", "private-story", generation_tracker=tracker, stream_callback=shown.append,
+        )
+    assert shown == ["序章。"]
+    assert len(endpoint.requests) == tracker.total_calls == 1
+    event, = endpoint.events
+    assert event["outcome"] == "failure" and event["error_kind"] == "invalid_output"
+    assert event["output_size"] == len("序章。")
+    assert "private-provider-text" not in json.dumps(event)
+
+
+@pytest.mark.parametrize("message", ["oops", False, 3, [], {}, {"content": None}, {"content": "   "}])
+@pytest.mark.parametrize("reason", ["stop", "length"])
+def test_non_text_response_cannot_start_a_continuation(endpoint: Endpoint, message, reason):
+    tracker = tracker_for()
+    body = {"choices": [{"index": 0, "finish_reason": reason, "message": message}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}}
+    endpoint.replies.extend([Reply(raw_response=json.dumps(body)), Reply(text="read the note.")])
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call("system", "user", generation_tracker=tracker)
+    event, = endpoint.events
+    assert (event["error_kind"], event["finish_reason"], event["total_tokens"]) == (
+        "invalid_output", reason, 11
+    )
+    assert len(endpoint.requests) == tracker.total_calls == 1
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_malformed_terminal_keeps_usage_and_reason(endpoint: Endpoint, reason):
+    tracker = tracker_for()
+    start = {"choices": [{"index": 0, "delta": {"content": "序章。"}}]}
+    stop = {"choices": [{"index": 0, "delta": {"content": ["invalid"]}, "finish_reason": reason}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}}
+    frames = "".join(f"data: {json.dumps(value)}\n\n" for value in (start, stop))
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call_with_retry("system", "user", generation_tracker=tracker, stream_callback=shown.append)
+    event, = endpoint.events
+    assert (event["error_kind"], event["finish_reason"], event["total_tokens"]) == (
+        "invalid_output", reason, 11
+    )
+    assert len(endpoint.requests) == tracker.total_calls == 1 and shown == ["序章。"]
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+def test_opening_accepts_terminal_without_delta_and_annotation(endpoint: Endpoint, annotated):
+    from src.ai.narrative_body import opening_stream
+
+    text = "清晨，码头下起了小雨。"
+    start = {"choices": [{"index": 0, "delta": {"content": json.dumps({"opening_story": text})}}]}
+    data = [start, {"choices": [{"index": 0, "finish_reason": "stop"}]}]
+    if annotated:
+        data.append({"choices": [{"index": 0, "delta": None, "finish_reason": None,
+                                  "content_filter_results": {"hate": {"filtered": False}}}]})
+    data.append({"choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}})
+    frames = "".join(f"data: {json.dumps(value)}\n\n" for value in data) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    assert list(opening_stream(endpoint.client.stream("system", "user"))) == [text]
+    event, = endpoint.events
+    assert event["outcome"] == "success" and event["total_tokens"] == 11
+
+
+@pytest.mark.parametrize("reason", ["content_filter", "length"])
+def test_second_stop_cannot_erase_terminal_failure(endpoint: Endpoint, reason):
+    data = [
+        {"choices": [{"index": 0, "delta": {"content": "序章。"}, "finish_reason": reason}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    frames = "".join(f"data: {json.dumps(value)}\n\n" for value in data) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call_with_retry("system", "user", stream_callback=shown.append)
+    event, = endpoint.events
+    assert event["outcome"] == "failure" and event["finish_reason"] == reason
+    assert len(endpoint.requests) == 1 and shown == ["序章。"]
+
+
+def test_a_second_body_after_stop_is_not_a_valid_preview(endpoint: Endpoint):
+    frames = [
+        {"choices": [{"delta": {"content": part}, "finish_reason": "stop"}]}
+        for part in ("孩子走到渡口。", "雨" * 700 + "。")
+    ]
+    data = "".join(f"data: {json.dumps(row)}\n\n" for row in frames) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=data, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="after finish"):
+        endpoint.client.call_with_retry("system", "user", stream_callback=shown.append)
+    event, = endpoint.events
+    assert len(endpoint.requests) == 1 and shown == ["孩子走到渡口。"]
+    assert event["error_kind"] == "invalid_output" and event["finish_reason"] == "stop"
 
 
 def test_invalid_response_after_a_send_still_uses_a_call(endpoint: Endpoint) -> None:
@@ -1060,3 +1224,60 @@ def test_fast_weekly_revisions_share_the_physical_prose_allowance(
             rewriter.rewrite_story_segment(ORIGINAL, ORIGINAL, "调整语气", {}, "")
     assert len(endpoint.requests) == len(endpoint.events) == 2
     assert [e["budget_category"] for e in endpoint.events] == ["prose", "prose"]
+
+
+@pytest.mark.parametrize("first", ["busy", "malformed", "cut"])
+def test_custom_effects_share_one_allowance_across_provider_and_json_retries(
+    endpoint: Endpoint, first: str
+) -> None:
+    from src.ai.generator import EventGenerator
+    from src.ai.story_exceptions import StoryContinuationFailure
+    from src.game.story_service import StoryService
+    from src.observability.story_delivery import delivery_scope
+
+    generator = EventGenerator(api_key="temporary", quality_level="expert", use_cache=False)
+    generator.ai_client.require_openai_client().close()
+    generator.ai_client.client = endpoint.client.require_openai_client()
+    service = StoryService(generator, language="zh")
+    opening = {
+        "busy": Reply(503),
+        "malformed": Reply(text="{}"),
+        "cut": Reply(text='{"mood":', finish="length"),
+    }[first]
+    endpoint.replies.extend([opening, Reply(503), Reply(text='{"mood":0,"energy":1,"knowledge":2}')])
+    with delivery_scope(generator, "weekly_custom_choice") as delivery:
+        with pytest.raises(StoryContinuationFailure):
+            service.generate_custom_choice_effects("于谦登上城楼。", "向北眺望。")
+    assert len(endpoint.requests) == len(endpoint.events) == delivery.counts.calls == 2
+    assert all(row.get("budget_category") == "auxiliary" for row in endpoint.events)
+    assert delivery.counts.prose_calls == delivery.counts.repairs == 0
+    assert delivery.counts.continuations == 0 and not delivery.counts.truncated
+    assert delivery.counts.usage_calls == 0 and delivery.counts.prompt_tokens is None
+
+
+@pytest.mark.parametrize("mode", ["plain", "retry", "raw"])
+def test_auxiliary_attempt_limit_is_shared_by_every_transport_and_reset_on_exit(
+    endpoint: Endpoint, mode: str
+) -> None:
+    from src.ai.provider_attempts import bind_choice_auxiliary
+
+    tracker = tracker_for()
+    endpoint.replies.extend([Reply(), Reply(503), Reply(text="another job")])
+
+    def helper() -> None:
+        assert endpoint.client.call("s", "first") == "finished."
+        if mode == "raw":
+            list(endpoint.client.stream("s", "second"))
+        elif mode == "retry":
+            endpoint.client.call_with_retry("s", "second", retry_count=5)
+        else:
+            endpoint.client.call("s", "second")
+
+    run = bind_choice_auxiliary(helper, limit=2, tracker=tracker)
+    with pytest.raises((ValueError, openai.APIStatusError)):
+        run()
+    assert len(endpoint.requests) == len(endpoint.events) == 2
+    assert all(row.get("budget_category") == "auxiliary" for row in endpoint.events)
+    assert tracker.prose_calls == tracker.validation_calls == tracker.option_calls == 0
+    assert endpoint.client.call("s", "other job") == "another job"
+    assert "budget_category" not in endpoint.events[-1]

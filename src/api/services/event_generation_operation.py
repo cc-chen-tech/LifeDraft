@@ -44,6 +44,7 @@ class EventGenerationSnapshot:
     retry_version: int
     retry_payload: dict[str, Any]
     retry_start_event_id: int
+    replayed: bool = False
 
 
 class EventGenerationConflict(RuntimeError):
@@ -65,6 +66,7 @@ class EventGenerationOperation:
         self.regeneration_receipt_id: Optional[int] = None
         self._lock = threading.RLock()
         self._status: EventGenerationStatus = "running"
+        self._replaying_receipt = False
         self._phase = "preparing"
         self._phase_payload: dict[str, Any] = {"phase": "preparing"}
         self._retry_version = 0
@@ -80,6 +82,11 @@ class EventGenerationOperation:
     def status(self) -> EventGenerationStatus:
         with self._lock:
             return self._status
+
+    def mark_receipt_replay(self) -> None:
+        """A new local operation may be reading a prior committed result."""
+        with self._lock:
+            self._replaying_receipt = True
 
     def publish_story(self, chunk: str) -> int:
         """Append a story chunk and return its monotonically increasing SSE ID."""
@@ -147,6 +154,7 @@ class EventGenerationOperation:
                 retry_version=self._retry_version,
                 retry_payload=dict(self._retry_payload),
                 retry_start_event_id=self._retry_start_event_id,
+                replayed=self._replaying_receipt,
             )
 
 

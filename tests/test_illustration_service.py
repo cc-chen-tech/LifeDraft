@@ -93,8 +93,8 @@ class TestGetPlayerImage:
         result = service._get_player_image(images)
         assert result["image_id"] == 1
 
-    def test_get_player_image_fallback_to_first_character(self):
-        """Test fallback to first character image."""
+    def test_get_player_image_never_promotes_an_npc(self):
+        """A character image may belong to someone other than the player."""
         service = RoundIllustrationService(
             image_client=MagicMock(),
             image_storage=MagicMock(),
@@ -107,7 +107,7 @@ class TestGetPlayerImage:
         ]
 
         result = service._get_player_image(images)
-        assert result["image_id"] == 2
+        assert result is None
 
     def test_get_player_image_no_character_images(self):
         """Test when no character images exist."""

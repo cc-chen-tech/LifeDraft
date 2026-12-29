@@ -366,6 +366,7 @@ class EventGenerator:
         new_character: Optional[Dict[str, Any]] = None,
         status_callback: Optional[Callable[[str], None]] = None,
         operation_id: Optional[str] = None,
+        generation_tracker: Optional[GenerationCallTracker] = None,
     ) -> GameEvent:
         """Generate a single round's story and options."""
         parent_context = current_request_context()
@@ -412,6 +413,7 @@ class EventGenerator:
                 new_character=new_character,
                 status_callback=status_callback,
                 operation_id=effective_operation_id,
+                generation_tracker=generation_tracker,
             )
 
     def generate_options_only(
@@ -422,6 +424,8 @@ class EventGenerator:
         language: str = "zh",
         retry_count: int = 3,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        *,
+        allow_contextual_fallback: bool = True,
     ) -> GameEvent:
         """Generate options for an existing story."""
         if generation_tracker is None:
@@ -440,6 +444,7 @@ class EventGenerator:
             language=language,
             retry_count=retry_count,
             generation_tracker=generation_tracker,
+            allow_contextual_fallback=allow_contextual_fallback,
         )
 
     def compress_story(

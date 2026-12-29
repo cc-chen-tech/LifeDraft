@@ -8,7 +8,7 @@
 """
 
 import logging
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from sqlalchemy.orm import Session
 
@@ -19,13 +19,18 @@ from src.services.image.reference_source import read_reference
 from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError)
 from src.database.models import Image as ImageModel
+from src.services.image.collection_keys import (
+    card_identity, card_query, image_role,
+)
 from src.database.models import SceneImage
+from src.game.round.entity_publication import EntityOrigin
+from src.services.image.ownership import StoredImage
 from src.services.image import scene_references
 from src.services.image_service import get_image_thread_pool  # C-05: 使用共享线程池
 from src.services.image_storage import ImageStorageService
-from src.services.image.scene_source import (SceneVersionConflict, commit_scene, saved_scene_state,
+from src.services.image.scene_source import (SceneSource, SceneVersionConflict, commit_scene, saved_scene_state,
                                              scene_source)
-from src.services.portrait_selection import selected_portrait
+from src.services.portrait_selection import scene_reference_scope, scene_portrait
 
 from src.observability.diagnostics import emit_diagnostic
 from src.observability.request_context import bind_current_context
@@ -83,6 +88,9 @@ class RoundIllustrationService:
             world_model_data: 世界模型数据（用于识别跨轮次反复出现的实体/物品）
             established_facts: 已建立的世界事实列表（含 category="item" 的重要物品）
         """
+        expected_branch = None
+        if settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES:
+            expected_branch = saved_scene_state(self.db, game_id).get("save_branch") or "original"
         # C-05: 使用线程池替代裸线程
         future = get_image_thread_pool().submit(bind_current_context(
             self._generate_round_illustration_sync,
@@ -99,6 +107,7 @@ class RoundIllustrationService:
             story_date,
             day_index,
             validity_callback,
+            expected_branch,
         ))
 
         def observe(completed):
@@ -125,6 +134,7 @@ class RoundIllustrationService:
         week: Optional[int] = None,
         world_model_data: Optional[Dict[str, Any]] = None,
         established_facts: Optional[List[Dict[str, Any]]] = None,
+        expected_branch: Optional[str] = None,
     ) -> None:
         """Generate a scene on the caller's already-bounded worker."""
         self._generate_round_illustration_sync(
@@ -138,6 +148,7 @@ class RoundIllustrationService:
             week,
             world_model_data,
             established_facts,
+            expected_branch=expected_branch,
         )
 
     def _generate_round_illustration_sync(
@@ -155,6 +166,7 @@ class RoundIllustrationService:
         story_date: Optional[str] = None,
         day_index: Optional[int] = None,
         validity_callback: Optional[Callable[[], bool]] = None,
+        expected_branch: Optional[str] = None,
     ) -> None:
         """同步生成每轮场景插画（在后台线程中执行）
 
@@ -171,8 +183,15 @@ class RoundIllustrationService:
             # ★ 如果没有传入 week，尝试从数据库获取
             if week is None:
                 week = self._get_current_week_from_db(game_id)
-            source = scene_source(saved_scene_state(self.db, game_id), week, round_number)
+            saved = saved_scene_state(self.db, game_id)
+            source = scene_source(saved, week, round_number)
             source.validate(story_text, stage, story_date, day_index)
+            origin = None
+            published: List[Tuple[str, StoredImage]] = []
+            if settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES:
+                origin = EntityOrigin.capture(
+                    self.db, game_id, week, round_number, stage, saved, source, expected_branch, character_settings,
+                )
             if source.day_index is not None:
                 story_date, day_index = source.story_date, source.day_index
             # Step 1: 使用 DeepSeek 分析故事选择场景
@@ -189,26 +208,21 @@ class RoundIllustrationService:
             # Step 2: 检查并获取参考图片
             multi = scene_references.uses_h3(self.image_client)
             reference_urls = []
-            referenced_image_ids = []
+            referenced_image_ids: List[int] = []
 
-            # Several active player_main rows may be portrait candidates. Use
-            # the persisted choice for both the first reference and any later
-            # protagonist-name lookup; keep unrelated entity images intact.
-            if not multi and any(img.get("entity_key") == "player_main" for img in existing_images):
-                selected = selected_portrait(self.db, game_id)
+            # The worker may have been queued before a rewind. A stale gallery
+            # row must never become the protagonist when no selection survives.
+            if not multi:
+                selected = scene_portrait(self.db, game_id)
+                existing_images = [
+                    img for img in existing_images if img.get("entity_key") != "player_main"
+                ]
                 if selected is not None:
-                    existing_images = [
-                        {
-                            "image_id": selected.image_id,
-                            "entity_name": selected.entity_name,
-                            "image_type": selected.image_type,
-                            "entity_key": selected.entity_key,
-                        },
-                        *(
-                            img for img in existing_images
-                            if img.get("entity_key") != "player_main"
-                        ),
-                    ]
+                    existing_images.insert(0, {
+                        "image_id": selected.image_id, "entity_name": selected.entity_name,
+                        "image_type": selected.image_type, "entity_key": selected.entity_key,
+                        "storage_path": selected.storage_path, "storage_type": selected.storage_type,
+                    })
 
             # 优先使用玩家主形象作为参考
             player_image = self._get_player_image(existing_images)
@@ -218,7 +232,7 @@ class RoundIllustrationService:
                 )  # ★ 传递 game_id 验证归属
                 if ref_url:
                     reference_urls.append(ref_url)
-                    referenced_image_ids.append(player_image.get("image_id"))
+                    referenced_image_ids.append(player_image["image_id"])
 
             # 检查故事中涉及的其他人物/物件/地点
             involved_entities = self._extract_involved_entities(
@@ -227,22 +241,40 @@ class RoundIllustrationService:
                 world_model_data=world_model_data,
                 established_facts=established_facts,
             )
+            available: Optional[List[ImageModel]] = None
             for entity in involved_entities:
                 entity_name = entity.get("name")
                 entity_type = entity.get("type", "character")
                 entity_desc = entity.get("description", "")
+                if entity_type == "character" and entity_name == player_name:
+                    continue
 
-                entity_image = self._find_entity_image(existing_images, entity_name or "")
-                if entity_image:
+                kinds = ("location", "landmark") if entity_type == "location" else (entity_type,)
+                matches = [
+                    img for img in existing_images
+                    if img.get("entity_name") == entity_name and img.get("image_type") in kinds
+                ]
+                if matches:
                     if multi:
                         continue
-                    ref_url = self._get_image_url_as_base64(
-                        entity_image, game_id=game_id
-                    )  # ★ 传递 game_id 验证归属
-                    if ref_url:
-                        reference_urls.append(ref_url)
-                        referenced_image_ids.append(entity_image.get("image_id"))
-                elif settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES:
+                    # A queued list may contain stale or inactive versions.
+                    # Only an identity present both now and in that request can
+                    # be sent. Never upgrade an old request behind the reader.
+                    if available is None:
+                        available = scene_references.entity_candidates(self.db, game_id, player_name)
+                    queued = {img.get("image_id"): img for img in matches}
+                    for candidate in available:
+                        if candidate.entity_name != entity_name or candidate.image_type not in kinds:
+                            continue
+                        if candidate.image_id not in queued:
+                            continue
+                        entity_image = queued[candidate.image_id]
+                        ref_url = self._get_image_url_as_base64(entity_image, game_id=game_id)
+                        if ref_url:
+                            reference_urls.append(ref_url)
+                            referenced_image_ids.append(entity_image["image_id"])
+                            break
+                elif origin is not None:
                     # ★ 如果实体没有图片，自动生成
                     logger.info(
                         f"[RoundIllustration] {entity_type} '{entity_name}' has no image, auto-generating..."
@@ -254,9 +286,13 @@ class RoundIllustrationService:
                             entity_type=entity_type,
                             description=entity_desc,
                             era=char_info["era"],
+                            origin=origin,
+                            validity_callback=validity_callback,
                         )
+                        if new_image:
+                            published.append((entity_name or "", new_image))
                         if new_image and not multi:
-                            # 生成成功，加入参考列表（新图片已属于当前游戏，无需再验证）
+                            # 按当前可见版本读取已发布的实体图片。
                             ref_url = self._get_image_url_as_base64(
                                 {
                                     "image_id": new_image.image_id,
@@ -267,10 +303,12 @@ class RoundIllustrationService:
                             )  # ★ 传递 game_id
                             if ref_url:
                                 reference_urls.append(ref_url)
-                                referenced_image_ids.append(new_image.image_id)
+                                referenced_image_ids.append(cast(int, new_image.image_id))
                                 logger.info(
                                     f"[RoundIllustration] Auto-generated {entity_type} image for '{entity_name}': image_id={new_image.image_id}"
                                 )
+                    except SceneVersionConflict:
+                        raise
                     except Exception as e:
                         logger.warning(
                             f"[RoundIllustration] Failed to auto-generate {entity_type} image for '{entity_name}': {e}"
@@ -281,6 +319,13 @@ class RoundIllustrationService:
                     )
 
             # Step 3: 生成场景插画
+            def before_draw() -> None:
+                if origin is not None:
+                    if validity_callback is not None and not validity_callback():
+                        raise SceneVersionConflict()
+                    origin.check(self.db, published)
+                    self.db.rollback()
+
             if multi:
                 refs = scene_references.collect(
                     self.db, self.image_storage, game_id, scene_desc, player_name,
@@ -292,8 +337,10 @@ class RoundIllustrationService:
                     f"电影感写实故事插画。时代背景：{char_info['era']}。场景：{scene_desc}\n"
                     f"{illustration_prompt}\n{scene_wardrobe_guidance(story_date)}"
                 )
+                before_draw()
                 image_data, final_prompt = scene_references.draw(self.image_client, refs, prompt, {})
             else:
+                before_draw()
                 image_data, final_prompt = self._generate_scene_image(
                     scene_desc=scene_desc,
                     illustration_prompt=f"{illustration_prompt}\n{scene_wardrobe_guidance(story_date)}",
@@ -339,7 +386,14 @@ class RoundIllustrationService:
                 day_index=day_index,
             )
 
-            scene_image = commit_scene(self.db, self.image_storage, scene_image)
+            def guard(_week: int, _number: int, latest: SceneSource) -> SceneSource:
+                if origin is not None:
+                    origin.check(self.db, published)
+                return latest
+
+            scene_image = commit_scene(
+                self.db, self.image_storage, scene_image, guard=guard if origin is not None else None
+            )
 
             week_display = f"第{week + 1}周" if week is not None else "未知周"
             logger.info(
@@ -433,10 +487,6 @@ class RoundIllustrationService:
         for img in existing_images:
             if img.get("image_type") == "character" and img.get("entity_key") == "player_main":
                 return img
-        # 如果没有标记为player_main的，返回第一个character图片
-        for img in existing_images:
-            if img.get("image_type") == "character":
-                return img
         return None
 
     def _find_entity_image(
@@ -467,14 +517,32 @@ class RoundIllustrationService:
             # 从数据库获取图片数据
             # ★ 如果提供了 game_id，验证图片归属，避免跨游戏数据泄漏
             if game_id is not None:
-                image_model = (
-                    self.db.query(ImageModel)
-                    .filter(
-                        ImageModel.image_id == image_id,
-                        ImageModel.game_id == game_id,  # ★ 必须属于当前游戏
-                    )
-                    .first()
+                # The worker may still hold an ORM record from the original
+                # queue. Compare its identity with freshly projected columns.
+                rows = self.db.query(ImageModel).filter(
+                    ImageModel.image_id == image_id, ImageModel.game_id == game_id,
+                    ImageModel.is_active.is_(True),
                 )
+                row = card_query(self.db, rows).add_columns(
+                    image_role("location").label("gallery"),
+                    ImageModel.image_id.in_(scene_references.portrait_ids(game_id)).label("in_slot"),
+                ).first()
+                if row is None:
+                    return None
+                image_model = card_identity(self.db, row)
+                fields = ("image_type", "entity_name", "entity_key", "storage_path", "storage_type")
+                if image_model is None or any(
+                    key in image_info and image_info[key] != getattr(image_model, key) for key in fields
+                ):
+                    return None
+                if image_model.image_type == "character" and image_model.entity_key == "player_main":
+                    current = scene_portrait(self.db, game_id, image_id)
+                    if current is None or current.image_id != image_id:
+                        return None
+                elif row.in_slot or not scene_references.reference_allowed(
+                    image_model, scene_reference_scope(self.db, game_id), row.gallery,
+                ):
+                    return None
             else:
                 # 向后兼容：如果没有提供 game_id，只按 image_id 查询（不推荐）
                 image_model = (
@@ -910,62 +978,48 @@ class RoundIllustrationService:
         entity_type: str,  # character | location | item
         description: str,
         era: str,
-    ) -> Optional[ImageModel]:
-        """
-        自动生成实体图片（人物/地点/物品）
-
-        Args:
-            game_id: 游戏ID
-            entity_name: 实体名称
-            entity_type: 实体类型 (character | location | item)
-            description: 实体描述
-            era: 时代背景
-
-        Returns:
-            生成的 ImageModel，失败返回 None
-        """
+        *,
+        origin: EntityOrigin,
+        validity_callback: Optional[Callable[[], bool]] = None,
+    ) -> Optional[StoredImage]:
+        """Render an inactive candidate and publish it only into its original blank slot."""
         from src.services.image_service import ImageService
 
-        try:
-            image_service = ImageService(
-                db=self.db,
-                image_client=self.image_client,
-                storage_service=self.image_storage,
-            )
-
-            if entity_type == "character":
-                # 生成人物图片
-                images = image_service.generate_character_image(
-                    game_id=game_id,
-                    name=entity_name,
-                    description=description,
-                    era=era,
-                    entity_key=f"npc_{entity_name}",
-                    num_images=1,
-                )
-                if images:
-                    return images[0]
-
-            elif entity_type == "location":
-                # 生成地点图片
-                return image_service.generate_location_image(
-                    game_id=game_id,
-                    name=entity_name,
-                    description=description,
-                    era=era,
-                )
-
-            elif entity_type == "item":
-                # 生成物品图片
-                return image_service.generate_item_image(
-                    game_id=game_id,
-                    name=entity_name,
-                    description=description,
-                    era=era,
-                )
-
+        if origin is None or game_id != origin.game_id:
             return None
-
+        try:
+            if validity_callback is not None and not validity_callback():
+                raise SceneVersionConflict()
+            state = origin.check(self.db)
+            if not origin.missing(self.db, entity_type, entity_name, state):
+                return None
+            entry = (state.get(entity_type + "s") or {}).get(entity_name)
+            self.db.rollback()
+            image_service = ImageService(
+                db=self.db, image_client=self.image_client, storage_service=self.image_storage,
+            )
+            if entity_type == "character":
+                images = image_service.generate_character_image(
+                    game_id=game_id, name=entity_name, description=description, era=era,
+                    entity_key=f"npc_{entity_name}", num_images=1, defer_activation=True,
+                )
+                if not images:
+                    return None
+                candidate = images[0]
+            elif entity_type == "location":
+                candidate = image_service.generate_location_image(
+                    game_id=game_id, name=entity_name, description=description, era=era, defer_activation=True,
+                )
+            else:
+                candidate = image_service.generate_item_image(
+                    game_id=game_id, name=entity_name, description=description, era=era, defer_activation=True,
+                )
+            return origin.publish(
+                self.db, image_service, StoredImage.capture(candidate), entity_type, entity_name,
+                entry, validity_callback,
+            )
+        except SceneVersionConflict:
+            raise
         except Exception as e:
             logger.error(
                 f"[RoundIllustration] Failed to generate {entity_type} image for {entity_name}: {e}",

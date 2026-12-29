@@ -7,6 +7,7 @@ import logging
 import threading
 from typing import Any, Callable, Dict, Optional
 
+from src.ai.provider_attempts import bind_choice_auxiliary
 from src.game.world_model_updater import WorldModelUpdater
 from src.game.effects import normalize_resource_effects
 
@@ -168,8 +169,12 @@ class RoundFinalizer:
         if not player_state:
             return {"summary": "", "bonus_effects": {}}
 
-        # Check and fix missing attributes before generating summary
-        self._check_and_fix_missing_attributes()
+        # Legacy family details and the weekly summary share the choice
+        # deadline. A retry for the migration must not spend a summary attempt.
+        upgrade = bind_choice_auxiliary(
+            self._check_and_fix_missing_attributes, limit=2, optional=True
+        )
+        upgrade()
 
         # Get all rounds for the current week
         week_rounds = player_state.get_current_week_rounds()
