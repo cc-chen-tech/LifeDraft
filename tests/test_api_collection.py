@@ -63,12 +63,28 @@ class TestGetCollection:
             assert [row["name"] for row in result[group]] == expected
             assert result[f"total_{group}"] == len(expected)
 
-    def test_get_collection_empty(self, panel):
+    def test_collection_keeps_initial_player_when_snapshot_omits_the_name(self, panel):
         client, base, state, _ = panel
+        state.player_name = ""
+        response = client.get(base)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert [row["name"] for row in result["characters"]] == ["主角", "小林", "小王"]
+        assert result["total_characters"] == 3
+        assert result["characters"][0]["can_delete"] is False
+        assert state.player_name == ""
+
+    def test_get_collection_empty(self, panel):
+        from src.database.models import Game, SessionLocal
+
+        client, base, state, game_id = panel
+        # An empty collection has no current or initial profile to restore.
         state.characters.clear()
         state.items.clear()
         state.landmarks.clear()
         state.player_name = ""
+        with SessionLocal.begin() as db:
+            db.get(Game, game_id).initial_state = state.to_dict()
         response = client.get(base)
         assert response.status_code == 200, response.text
         result = response.json()
