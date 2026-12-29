@@ -126,3 +126,66 @@ async def test_new_art_after_unknown_rewind_replaces_only_the_explicit_card(
             finally:
                 preview.game_loop.shutdown()
                 preview.game_loop.ai_generator.ai_client.client.close()
+
+
+@pytest.mark.parametrize("kind,card,name", [
+    ("items", "item", "玉簪"),
+    ("landmarks", "landmark", "南渡口"),
+    ("characters", "character", "陆雨"),
+])
+async def test_known_empty_save_after_legacy_restore_cannot_adopt_a_later_card(
+    slow_models, kind, card, name,
+):
+    from src.database.models import GameState, SessionLocal
+    from src.database.save_point_repository import SavePointRepository
+
+    slow_models[1].set()
+    database = get_game_db()
+    with receipts.reader() as (game, user, auth):
+        def state():
+            return session_store.get(game, user).game_loop.get_state()
+
+        assert name not in getattr(state(), kind)
+        legacy = database.create_save_point(game, user, state())
+        assert legacy
+        with SessionLocal.begin() as db:
+            db.get(GameState, legacy).collection_images = None
+        empty = database.create_save_point(game, user, state())
+        assert empty
+        root = f"/api/collection/{game}"
+        create = f"{root}/{kind}/create"
+        render = f"{root}/{kind}/{name}/generate-image"
+        async with receipts.asgi(auth) as client:
+            assert (await client.post(create, json={"name": name})).status_code == 200
+            future = (await client.post(render)).json()["data"]["image_id"]
+            saved = database.create_save_point(game, user, state())
+            assert saved
+            source, _ = SavePointRepository().select_save_point(saved, user)
+            assert [(r.kind, r.image_id) for r in source.images] == [(card, future)]
+
+            previews = []
+            try:
+                # Neither earlier inventory has the name. A migrated save leaves
+                # the physical file in place, so inventory diffs cannot hide it.
+                for point in (legacy, empty):
+                    preview = open_preview(point, user)
+                    previews.append(preview)
+                    assert confirm_preview(database, game, user, preview.preview.etag)
+                    assert name not in getattr(state(), kind)
+                client.headers["X-Story-Source-Branch"] = state().save_branch
+                assert (await client.post(create, json={"name": name})).status_code == 200
+                for suffix in ("", "/details"):
+                    rows = (await client.get(root + suffix)).json()[kind]
+                    assert not next(row["image_url"] for row in rows if row["name"] == name)
+                current = database.create_save_point(game, user, state())
+                source, _ = SavePointRepository().select_save_point(current, user)
+                assert source.images == ()
+                new = (await client.post(render)).json()["data"]["image_id"]
+                assert new != future
+                current = database.create_save_point(game, user, state())
+                source, _ = SavePointRepository().select_save_point(current, user)
+                assert [(r.kind, r.image_id) for r in source.images] == [(card, new)]
+            finally:
+                for preview in previews:
+                    preview.game_loop.shutdown()
+                    preview.game_loop.ai_generator.ai_client.client.close()

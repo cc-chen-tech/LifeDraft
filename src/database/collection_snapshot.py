@@ -157,7 +157,7 @@ def record_publication(image: Image, branch: Optional[str]) -> None:
 def branch_visibility(
     db: Session, game_id: int, branch: Optional[str] = None, *, for_snapshot: bool = False,
 ) -> Optional[CardVisibility]:
-    """Only a rewind with incomplete evidence restricts the existing live collection."""
+    """An explicit restore binds later reads and saves to that branch."""
     head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).scalar_subquery()
     row = db.query(
         GameState.state_json["save_branch"].as_string(), GameState.state_json[_RESTRICTED].as_boolean(),
@@ -234,11 +234,10 @@ def new_game_state(
     scope = confirmed
     if scope is None and state_json.get("save_branch"):
         scope = branch_visibility(db, game_id, state_json["save_branch"], for_snapshot=True)
-    if scope is not None and scope.restrict_display and (
-        scope.branch or scope.images is None or scope.unknown_cards
-    ):
-        # Keep the persisted marker out of player state, prompts and subsequent
-        # branch restores. Older snapshots with no media remain SQL NULL.
+    if scope is not None and scope.restrict_display:
+        # A complete inventory can follow a legacy rewind. A still-active row
+        # absent from both inventories does not belong to the new branch.
+        # Keep this boundary in storage, outside player state and prompts.
         state_json = {**state_json, _RESTRICTED: True}
     return GameState(
         game_id=game_id, week=week, age=age, state_json=state_json,

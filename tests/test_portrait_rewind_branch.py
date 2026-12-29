@@ -74,12 +74,15 @@ def portrait_root(tmp_path, monkeypatch):
 @pytest.mark.usefixtures("portrait_root")
 @pytest.mark.parametrize("rewound", [False, True])
 @pytest.mark.parametrize("damage", ["malformed", "binary", "deep"])
-async def test_portrait_receipts_do_not_decode_unneeded_metadata(tmp_path, rewound, damage):
+async def test_portrait_receipts_require_verifiable_metadata_after_rewind(tmp_path, rewound, damage):
     user, game = _create_owned_fixture(language="zh")
     _, _, chosen = completed_batch(tmp_path, user, game)
     if rewound:
         point = SavePointRepository().create_save_point(game, user, PlayerState(player_name="陆明"))
         assert rewind(user, game, point)
+    async with receipts.asgi({"Authorization": f"Bearer {create_token(user)}"}) as client:
+        selected = await client.get(f"/api/images/character/selection?game_id={game}")
+        assert selected.status_code == 200 and selected.json()["image_id"] == chosen
     raw = {"malformed": "{", "binary": b"\xff", "deep": "[" * 1500 + "]" * 1500}[damage]
     with SessionLocal.begin() as db:
         db.connection().exec_driver_sql("UPDATE images SET metadata_json=? WHERE image_id=?", (raw, chosen))
@@ -92,7 +95,15 @@ async def test_portrait_receipts_do_not_decode_unneeded_metadata(tmp_path, rewou
         else:
             assert batch.json()["selected_image_id"] == chosen
         choice = await client.get(f"/api/images/character/selection?game_id={game}")
-        assert choice.status_code == 200 and choice.json()["image_id"] == chosen
+        assert choice.status_code == 200
+        if rewound:
+            # The batch and slot are part of the saved fingerprint. Do not
+            # expose an unverified ID or destroy the recorded selection.
+            assert choice.json() is None
+            with SessionLocal() as db:
+                assert db.get(PortraitSelection, game).image_id == chosen
+        else:
+            assert choice.json()["image_id"] == chosen
 
 
 def test_selection_read_preserves_a_pending_choice_without_forcing_a_flush(tmp_path):
