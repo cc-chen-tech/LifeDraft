@@ -392,7 +392,8 @@ class ClientLogEntry(BaseModel):
     url: Optional[str] = Field(default=None, max_length=2048)
     ua: Optional[str] = Field(default=None, max_length=512)
     error_code: str = Field(default="client_error", pattern=r"^[a-zA-Z0-9_.:-]{1,96}$")
-    outcome: Literal["failed", "recovered", "retry", "cancelled"] = "failed"
+    outcome: Literal["failed", "recovered", "retry", "cancelled", "started", "success"] = "failed"
+    duration_ms: Optional[int] = Field(default=None, ge=0, le=3_600_000)
     phase: str = Field(default="client", pattern=r"^[a-zA-Z0-9_.:-]{1,64}$")
     game_id: Optional[int] = Field(default=None, ge=1)
     job_id: Optional[int] = Field(default=None, ge=1)
@@ -410,5 +411,6 @@ async def client_log(entry: ClientLogEntry, request: Request):
     context = current_request_context()
     emit_diagnostic("client_diagnostic", phase=entry.phase, outcome=entry.outcome,
                     error_code=entry.error_code, game_id=entry.game_id, job_id=entry.job_id,
-                    asset_id=entry.asset_id, http_status=entry.http_status, attempt=entry.attempt)
+                    asset_id=entry.asset_id, http_status=entry.http_status, attempt=entry.attempt,
+                    duration_ms=entry.duration_ms)
     return {"ok": True, "request_id": context.request_id if context else None}

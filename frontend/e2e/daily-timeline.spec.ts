@@ -67,7 +67,7 @@ async function stubHighQualityNarration(page: Page): Promise<void> {
   });
 }
 
-async function installDailyChoiceFixture(page: Page) {
+async function installDailyChoiceFixture(page: Page, promoted = false) {
   const gameId = 880001;
   const summaryRequests: unknown[] = [];
   let polls = 0;
@@ -153,6 +153,7 @@ async function installDailyChoiceFixture(page: Page) {
       wealth: 10000,
       timeline_version: 2,
       timeline: timeline(),
+      current_event_data: currentEvent,
       day_history: dayIndex
         ? [{ day_index: 0, story_date: '2026-08-13', event_description: '第一天的故事' }]
         : [],
@@ -182,7 +183,7 @@ async function installDailyChoiceFixture(page: Page) {
       revision: 1,
     });
     dayIndex = 1;
-    currentEvent = null;
+    currentEvent = promoted ? nextEvent() : null;
     await route.fulfill({
       status: 200,
       headers: { 'Content-Type': 'text/event-stream' },
@@ -197,8 +198,7 @@ async function installDailyChoiceFixture(page: Page) {
         })}\n\ndata: [DONE]\n\n`,
     });
   });
-  await page.route(`**/api/games/${gameId}/event`, async (route) => {
-    currentEvent = {
+  const nextEvent = () => ({
       event_id: 'daily-1',
       revision: 1,
       story_date: '2026-08-14',
@@ -207,7 +207,9 @@ async function installDailyChoiceFixture(page: Page) {
         { text: '进入仓库', effects: { energy: -2 } },
         { text: '绕到后门观察', effects: { knowledge: 1 } },
       ],
-    };
+    });
+  await page.route(`**/api/games/${gameId}/event`, async (route) => {
+    currentEvent = nextEvent();
     await route.fulfill({
       status: 200,
       headers: { 'Content-Type': 'text/event-stream' },
@@ -267,6 +269,7 @@ async function installDailyChoiceFixture(page: Page) {
       contentType: 'application/json',
       body: JSON.stringify({
         job_id: narrationCalls,
+        progress: null,
         status: 'ready',
         playback_mode: 'audio',
         provider: 'minimax',
@@ -294,10 +297,12 @@ async function installDailyChoiceFixture(page: Page) {
   };
 }
 
-for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
+for (const scenario of ['played', 'skipped', 'requires a source', 'skipped, requires a source'] as const) {
   test(`a choice starts the next day's audio without another tap (${scenario})`, async ({ page }) => {
-    const listenFirst = scenario !== 'skipped';
-    const { gameId, expectNoMusic } = await installDailyChoiceFixture(page);
+    const listenFirst = !scenario.startsWith('skipped');
+    const promoted = scenario === 'skipped, requires a source';
+    const fixture = await installDailyChoiceFixture(page, promoted);
+    const { gameId, expectNoMusic } = fixture;
     // Only simulate per-element permission. Decode, play, timeupdate and end
     // each WAV with the native player, through the real transition screen.
     await page.addInitScript((requiresSource: boolean) => {
@@ -313,6 +318,10 @@ for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
       window.addEventListener('click', () => { inClick = false; });
       HTMLMediaElement.prototype.play = function () {
         if (inClick && (!requiresSource || this.hasAttribute('src'))) allowed.add(this);
+        if (this.src.includes('day-1-') && (document.querySelector('[data-testid="daily-transition-layer"]') ||
+            !document.querySelector('[aria-label="故事正文"]'))) {
+          document.documentElement.dataset.earlyPlay = 'true';
+        }
         return allowed.has(this) ? play.call(this) : Promise.reject(new DOMException('Tap required', 'NotAllowedError'));
       };
       const heard = new Set<string>();
@@ -323,7 +332,7 @@ for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
           document.documentElement.dataset.played = Array.from(heard).join(',');
         }
       }, true);
-    }, scenario === 'requires a source');
+    }, scenario.includes('requires a source'));
     await page.goto(`/play?gameId=${gameId}`);
     await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeVisible();
     const sheet = page.getByRole('dialog', { name: '你的选择' });
@@ -331,9 +340,19 @@ for (const scenario of ['played', 'skipped', 'requires a source'] as const) {
       await page.getByRole('button', { name: '播放朗读', exact: true }).click();
       await expect(sheet).toBeVisible({ timeout: 10_000 });
     }
+    // Hold the final event until we observe the committed recording in the
+    // transition. Its bytes may load but it must not play or advance yet.
+    if (promoted) {
+      await page.route(`**/api/games/${gameId}/event`, async route => {
+        await page.locator('audio[src$="day-1-0.wav"]').waitFor({ state: 'attached' });
+        await route.fallback();
+      });
+    }
     await (listenFirst ? sheet : page).getByRole('button', { name: /拆开信封/ }).click();
     await expect(page.getByTestId('daily-transition-layer')).toBeVisible();
     await expect(sheet.getByRole('button', { name: /进入仓库/ })).toBeVisible({ timeout: 15_000 });
+    expect(fixture.narrationCalls).toBe(2);
+    await expect(page.locator('html')).not.toHaveAttribute('data-early-play', 'true');
     const files = listenFirst ? ['0-0', '0-1', '1-0', '1-1'] : ['1-0', '1-1'];
     await expect(page.locator('html')).toHaveAttribute('data-played',
       files.map(id => `/api/voice-reading/audio/day-${id}.wav`).join(','));
@@ -427,8 +446,7 @@ test('daily choice settles once and automatically opens the next calendar day', 
       .getByTestId('daily-transition-layer')
       .getByText('公元 2026 年 8 月 14 日', { exact: true }),
   ).toBeVisible();
-  await page.waitForTimeout(500);
-  expect(fixture.narrationCalls).toBe(1);
+  await expect(page.getByRole('button', { name: '进入仓库' })).toBeHidden();
   await expect(page.getByRole('heading', { name: '听故事' })).toBeVisible();
   await expect(page.getByRole('button', { name: '进入仓库' })).toBeVisible();
   await expect(choices).toHaveCount(0);

@@ -322,7 +322,7 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
       if (response.status === 404 && (
         url.includes('/images/scene/') ||
         url === '/voice-reading/history-cast-cache' ||
-        url.startsWith('/voice-reading/progress?')
+        (url.startsWith('/voice-reading/progress?') && (options?.method ?? 'GET') === 'GET')
       )) {
         throw Object.assign(new Error(errorMessage), {
           status: response.status,
@@ -809,7 +809,7 @@ export const api = {
       }),
     requestReading: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
       fetchJson<StoryVoiceReadingResponse>('/voice-reading/read', {
-        timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
+        timeout: 10_000,
         signal,
         method: 'POST',
         body: JSON.stringify(data),
@@ -824,6 +824,7 @@ export const api = {
     getJob: (jobId: number, signal?: AbortSignal) =>
       fetchJson<VoiceReadingJobResponse>(`/voice-reading/jobs/${jobId}`, {
         timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
+        headers: { Prefer: 'wait=1' },
         signal,
       }),
     getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'> & {
@@ -837,7 +838,8 @@ export const api = {
         speed: String(identity.speed),
       });
       if (identity.legacy_text_hash) query.set('legacy_text_hash', identity.legacy_text_hash);
-      return fetchVoicePlaybackInput<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`, signal);
+      // Compatibility with servers that do not return progress in /read.
+      return fetchJson<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`, { signal, timeout: 2_000 });
     },
     updateProgress: (data: VoiceReadingProgress) =>
       fetchJson<VoiceReadingProgress>('/voice-reading/progress', {

@@ -29,6 +29,7 @@ export async function pollStoryVoiceJob(
   onConnectionRetry: (retrying: boolean) => void,
   usingBrowserSpeech: () => boolean,
   context: { gameId?: number } = {},
+  wantsPlayback: () => boolean = () => false,
 ) {
   let job = initial;
   let failures = 0;
@@ -39,6 +40,7 @@ export async function pollStoryVoiceJob(
       if (signal.aborted) return;
     }
     let retryAfter = 0;
+    const started = performance.now();
     try {
       job = await api.voice_reading.getJob(initial.job_id, signal);
       if (signal.aborted) return;
@@ -59,9 +61,13 @@ export async function pollStoryVoiceJob(
       onConnectionRetry(true);
     }
     if (!["ready", "failed"].includes(job.status)) {
+      // The server already waited for the first segment. Older servers
+      // can return immediately, so retain a minimum request interval.
+      const firstAudioDelay = Math.max(0, 1_000 - (performance.now() - started));
       const interval = failures ? Math.min(10_000, 1_000 * 2 ** Math.min(failures - 1, 4))
-        : usingBrowserSpeech() ? 10_000 : 1_000;
-      await waitForRefresh(Math.max(retryAfter, document.hidden ? 15_000 : interval), signal, retryAfter === 0);
+        : usingBrowserSpeech() ? 10_000 : job.segments[0]?.audio_url ? 1_000 : firstAudioDelay;
+      const idle = document.hidden && (!wantsPlayback() || usingBrowserSpeech());
+      await waitForRefresh(Math.max(retryAfter, idle ? 15_000 : interval), signal, retryAfter === 0);
     }
   }
 }

@@ -2220,7 +2220,9 @@ export interface components {
              * @default failed
              * @enum {string}
              */
-            outcome: "failed" | "recovered" | "retry" | "cancelled";
+            outcome: "failed" | "recovered" | "retry" | "cancelled" | "started" | "success";
+            /** Duration Ms */
+            duration_ms?: number | null;
             /**
              * Phase
              * @default client
@@ -3671,9 +3673,15 @@ export interface components {
              * @default false
              */
             force_retry: boolean;
+            /**
+             * Include Progress
+             * @default false
+             */
+            include_progress: boolean;
         };
         /** StoryVoiceReadingResponse */
         StoryVoiceReadingResponse: {
+            progress?: components["schemas"]["VoiceReadingProgressResponse"] | null;
             /** Job Id */
             job_id: number;
             /** Status */
@@ -7585,7 +7593,9 @@ export interface operations {
     get_voice_reading_job_api_voice_reading_jobs__job_id__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                prefer?: string | null;
+            };
             path: {
                 job_id: number;
             };

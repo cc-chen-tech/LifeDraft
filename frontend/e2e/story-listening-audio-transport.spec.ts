@@ -301,7 +301,7 @@ async function expectRealPlayback(page: Page): Promise<void> {
   await expect.poll(
     () => page.locator('audio[data-active="true"]').evaluate(async (element) => {
       const audio = element as HTMLAudioElement;
-      if (!audio.currentSrc || audio.paused || audio.seeking || audio.ended) return false;
+      if (!audio.currentSrc || audio.muted || audio.paused || audio.seeking || audio.ended) return false;
       // A restored position can be nonzero even while play() is stalled.
       // Sample the same player across a short window, excluding seek jumps.
       const { currentSrc, currentTime } = audio;
@@ -313,7 +313,7 @@ async function expectRealPlayback(page: Page): Promise<void> {
       if (sought || audio.seeking || audio.currentSrc !== currentSrc
         || !audio.isConnected || audio.dataset.active !== 'true') return false;
       const advance = audio.currentTime - currentTime;
-      return audio.ended ? advance > 0 : !audio.paused && advance > 0.05;
+      return audio.ended ? advance > 0 : !audio.paused && !audio.muted && advance > 0.05;
     }),
     { timeout: 15_000, message: 'Expected the active audio clock to advance without seeking' },
   ).toBe(true);
@@ -1044,6 +1044,60 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expectRealPlayback(page);
   });
 
+  test('silences a second decoder that wakes at a different offset during a stall', async ({ page }) => {
+    await installFixture(page, { separateScenes: 'distinct' });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const active = page.locator('audio[data-active=true]');
+    const standby = page.locator('audio[src$="scene-1.wav"]');
+    await expect(standby).toHaveJSProperty('muted', true);
+    await expect.poll(() => standby.evaluate(node => (node as HTMLAudioElement).readyState)).toBeGreaterThan(2);
+    // The two URLs serve identical bytes. Simulate an interruption in
+    // which the OS also resumes the preloaded decoder at a different cue.
+    await active.evaluate(node => {
+      (node as HTMLAudioElement).pause();
+      node.dispatchEvent(new Event('stalled'));
+    });
+    await standby.evaluate(async node => {
+      const audio = node as HTMLAudioElement;
+      audio.currentTime = 4;
+      await audio.play().catch(() => undefined);
+    });
+    await expect(standby).toHaveJSProperty('paused', true);
+    await expect(standby).toHaveJSProperty('muted', true);
+    await expectRealPlayback(page);
+    await expect(page.getByText('第 1 段', { exact: true })).toBeVisible();
+    await expect(active).toHaveAttribute('src', /scene-0.wav$/);
+    expect(await page.locator('audio').evaluateAll(nodes =>
+      nodes.filter(node => node instanceof HTMLAudioElement && !node.muted && !node.paused).length)).toBe(1);
+  });
+
+  test('a second tab takes over the same recording without the first tab restarting it', async ({ page }) => {
+    await installFixture(page, { progress: { paragraphIndex: 1, positionMs: 500 } });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const old = page.locator('audio[data-active=true]');
+    await old.evaluate(node => node.dispatchEvent(new Event('stalled')));
+    const second = await page.context().newPage();
+    try {
+      await installFixture(second, { autoRead: false });
+      await second.goto(`/play?gameId=${GAME_ID}`);
+      await second.getByRole('button', { name: '播放朗读', exact: true }).click();
+      await expectRealPlayback(second);
+      await expect(old).toHaveJSProperty('paused', true);
+      await expect(old).toHaveJSProperty('muted', true);
+      await old.evaluate(node => {
+        node.dispatchEvent(new Event('canplay'));
+        node.dispatchEvent(new Event('playing'));
+      });
+      await expect(page.getByText('已暂停', { exact: true }).first()).toBeVisible();
+      await expectRealPlayback(second);
+      await expect(old).toHaveJSProperty('paused', true);
+    } finally {
+      await second.close();
+    }
+  });
+
   test('resumes a buffered interruption without reloading or tapping the controls', async ({ page }) => {
     const fixture = await installFixture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
@@ -1080,7 +1134,9 @@ test.describe('StoryListeningExperience audio transport', () => {
     });
 
     const retryButton = page.getByRole('button', { name: '网络不稳定，继续朗读' });
-    await expect(retryButton).toBeVisible({ timeout: STALL_WATCHDOG_MS + 2_000 });
+    await expect(page.getByText('网络不稳定，正在重新连接朗读')).toBeVisible({ timeout: STALL_WATCHDOG_MS + 2_000 });
+    await expect(retryButton).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '暂停朗读', exact: true })).toBeEnabled();
     const recovery = [...fixture.diagnostics]
       .reverse()
       .find((diagnostic) => diagnostic.mediaState === 'automatic_recovery');
@@ -1088,6 +1144,8 @@ test.describe('StoryListeningExperience audio transport', () => {
     expect((recovery?.observedAtMs ?? 0) - frozenAtMs).toBeLessThanOrEqual(STALL_WATCHDOG_MS + 1_000);
     await expect(page.getByRole('button', { name: '拆开信封' })).toBeEnabled();
 
+    // A second load must not compete with the first one while it is pending.
+    await expect(retryButton).toBeVisible({ timeout: STALL_WATCHDOG_MS + 2_000 });
     await activeAudio.evaluate((element) => {
       Reflect.deleteProperty(element, 'play');
     });

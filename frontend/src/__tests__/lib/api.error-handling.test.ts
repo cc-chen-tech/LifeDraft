@@ -19,6 +19,8 @@ import api, {
 } from '@/lib/api';
 import { reportDiagnostic } from '@/lib/remote-log';
 
+import { reportDiagnostic } from '@/lib/remote-log';
+
 // Helper: create a mock Response-like object
 function mockFetchResponse(body: unknown = {}, status = 200, ok?: boolean) {
   const isOk = ok !== undefined ? ok : status >= 200 && status < 300;
@@ -424,6 +426,32 @@ describe('API Error Handling', () => {
       expect(global.fetch).toHaveBeenCalledTimes(2);
     });
 
+    it('treats only a missing bookmark as a normal voice lookup', async () => {
+      (global.fetch as jest.Mock).mockImplementation(() => mockFetchResponse({}, 404));
+      await expect(api.voice_reading.getProgress({
+        game_id: 42, day_index: 2, text_hash: 'hash', voice_id: 'female-shaonv', speed: 1,
+      })).rejects.toMatchObject({ status: 404 });
+      expect(reportDiagnostic).not.toHaveBeenCalled();
+      expect(consoleErrorSpy).not.toHaveBeenCalled();
+      await expect(api.voice_reading.getJob(999)).rejects.toMatchObject({ status: 404 });
+      expect(reportDiagnostic).toHaveBeenCalledWith('api_http_failed', expect.objectContaining({ httpStatus: 404 }));
+    });
+
+    it.each(['read', 'legacy bookmark'])('bounds a stalled %s request without replay', async path => {
+      jest.useFakeTimers();
+      (global.fetch as jest.Mock).mockImplementation((_url, options: RequestInit) => new Promise((_resolve, reject) => {
+        options.signal?.addEventListener('abort', () => reject(new DOMException('timeout', 'AbortError')));
+      }));
+      const request = path === 'read' ? api.voice_reading.requestReading({} as never) : api.voice_reading.getProgress({
+        game_id: 42, day_index: 2, text_hash: 'hash', voice_id: 'female-shaonv', speed: 1,
+      });
+      const failed = jest.fn();
+      void request.catch(failed);
+      await jest.advanceTimersByTimeAsync(path === 'read' ? 10_000 : 2_000);
+      expect(failed).toHaveBeenCalledWith(expect.objectContaining({ name: 'AbortError' }));
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
     it('cancels a voice job fetch when the playback identity is abandoned', async () => {
       const controller = new AbortController();
       (global.fetch as jest.Mock).mockImplementation((_url, options: RequestInit) => new Promise((_resolve, reject) => {
@@ -434,6 +462,13 @@ describe('API Error Handling', () => {
       controller.abort();
       await rejected;
       expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('requests a bounded first-audio wait with the normal authenticated job read', async () => {
+      (global.fetch as jest.Mock).mockResolvedValue({ ok: true, status: 200, json: async () => ({ job_id: 19 }) });
+      await api.voice_reading.getJob(19);
+      const options = (global.fetch as jest.Mock).mock.calls[0][1];
+      expect(new Headers(options.headers).get('Prefer')).toBe('wait=1');
     });
 
     it('retains Retry-After for the playback poll retry policy', async () => {

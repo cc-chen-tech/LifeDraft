@@ -27,13 +27,16 @@ import {
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { pollStoryVoiceJob } from "@/lib/storyVoicePolling";
+import { useStoryAudioFocus } from "./useStoryAudioFocus";
 import { reportDiagnostic } from "@/lib/remote-log";
+import { createVoiceStartup } from "@/lib/storyVoiceStartup";
 import { createStoryVoiceProgressSession } from "@/lib/storyVoiceProgress";
 import { createParagraphLocator } from "@/lib/storyVoicePosition";
 import { splitStoryVoiceParagraphs } from "@/lib/storyVoiceTextHash";
 import type {
   EventOption,
   ReadingContext,
+  StoryVoiceReadingResponse,
   VoiceReadingJobResponse,
   VoiceReadingProgress,
   VoiceReadingSegment,
@@ -79,6 +82,8 @@ interface StoryListeningExperienceProps {
   media?: ReactNode;
   historyNavigation?: HistoryChapterNavigation;
   audioSession?: StoryAudioSession;
+  /** An accepted daily save can prepare media before its text is revealed. */
+  deferPlayback?: boolean;
   onChapterComplete?: () => void | Promise<void>;
 }
 
@@ -168,6 +173,7 @@ function StoryListeningSession({
   media,
   historyNavigation,
   audioSession,
+  deferPlayback = false,
   onChapterComplete,
 }: StoryListeningExperienceProps & { audioSession: StoryAudioSession; entryKey: string }) {
   const paragraphs = useMemo(() => splitStoryVoiceParagraphs(storyText), [storyText]);
@@ -181,6 +187,11 @@ function StoryListeningSession({
   useLayoutEffect(() => () => audioSession.retainLastPlayer(), [audioSession]);
   const generationRef = useRef(0);
   const autoPlayRequestedRef = useRef(true);
+  const focusLostRef = useRef(false);
+  const [startup] = useState(() => createVoiceStartup(context.game_id, context.source_type === "history_round"));
+  useLayoutEffect(() => {
+    if (!deferPlayback) startup.reveal();
+  }, [deferPlayback, startup]);
   const failedPreloadRef = useRef<HTMLAudioElement | null>(null);
   const blockedPreloadRef = useRef<HTMLAudioElement | null>(null);
   const autoReadRef = useRef(audioSession.autoRead);
@@ -285,9 +296,10 @@ function StoryListeningSession({
   const [retryNonce, setRetryNonce] = useState(0);
   const [chapterMediaDurationMs, setChapterMediaDurationMs] = useState<number | null>(null);
   const [networkRetryRequired, setNetworkRetryRequired] = useState(false);
-  const [networkRetryVisible, setNetworkRetryVisible] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [browserFallback, setBrowserFallback] = useState(false);
   const [providerFailed, setProviderFailed] = useState(false);
+  const [slowRead, setSlowRead] = useState(false);
   const [connectionRetrying, setConnectionRetrying] = useState(false);
   const [providerReady, setProviderReady] = useState(false);
   // Keep the ended source mounted until the *next* paragraph is playable.
@@ -300,7 +312,12 @@ function StoryListeningSession({
   );
   const stopPreview = useCallback(() => {
     previewGeneration.current++;
-    previewAudioRef.current?.pause();
+    const preview = previewAudioRef.current;
+    if (preview) {
+      preview.muted = true;
+      preview.pause();
+      previewAudioRef.current = null;
+    }
     setPreviewingVoice(null);
     setPreviewError("");
   }, []);
@@ -325,6 +342,10 @@ function StoryListeningSession({
       if (token !== previewGeneration.current) return;
       const audio = new Audio(preview.audio_url);
       previewAudioRef.current = audio;
+      audio.onplaying = () => {
+        if (token === previewGeneration.current) claimFocus();
+        else audio.pause();
+      };
       audio.onended = () => { if (token === previewGeneration.current) setPreviewingVoice(null); };
       await audio.play();
     } catch {
@@ -446,12 +467,26 @@ function StoryListeningSession({
     clearRecoveryWatchdog();
     playbackGenerationRef.current += 1;
     const audio = audioRef.current;
-    if (audio) audio.pause();
-    if (browserSpeechAvailable()) window.speechSynthesis.cancel();
+    if (audio) {
+      audio.muted = true;
+      audio.pause();
+    }
+    if (browserUtteranceRef.current && browserSpeechAvailable()) window.speechSynthesis.cancel();
     browserUtteranceRef.current = null;
     playRequestRef.current = null;
     playingAudioRef.current = null;
   };
+
+  const claimFocus = useStoryAudioFocus(() => {
+    // A later canplay, settings read or watchdog must not take the sound back.
+    focusLostRef.current = true;
+    autoPlayRequestedRef.current = false;
+    requestedParagraphRef.current = null;
+    cancelActivePlayback({ preserveSeek: true });
+    stopPreview();
+    setReconnecting(false);
+    setStatus("paused");
+  });
 
   const isCurrentAudio = (audio: HTMLAudioElement, source: string) =>
     audioRef.current === audio &&
@@ -520,15 +555,16 @@ function StoryListeningSession({
     setSavingSpeech(false);
     setCast(null);
     setCastGame(null);
-    const controller = new AbortController();
-    const restoreAutoRead = audioSession.beginSettingsRead();
+    const warm = context.source_type === "current_story" ? audioSession.takeInputs(context.story_date) : null;
+    const controller = warm?.controller ?? new AbortController();
+    const restoreAutoRead = warm?.restoreAutoRead ?? audioSession.beginSettingsRead();
     const incoming = audioSession.takeChapter(entryKey);
     const read = async () => {
       const preload = incoming?.claim() ?? null;
       if (!active) return;
       if (!preload) incoming?.cancel();
       const { settings, hash, cast: savedCast, layoutHash, catalog, voice, speed: rate } =
-        preload?.inputs ?? await loadReadingInputs(context.game_id, storyText, paragraphs, controller.signal);
+        preload?.inputs ?? await loadReadingInputs(context.game_id, storyText, paragraphs, controller.signal, warm?.result);
       if (!active) return;
       initialReading.current = preload;
       setPrepared(preload ? incoming : null);
@@ -539,7 +575,7 @@ function StoryListeningSession({
       const enabled = restoreAutoRead(settings.auto_read_enabled);
       setAutoRead(enabled);
       autoReadRef.current = enabled;
-      autoPlayRequestedRef.current = requestedParagraphRef.current !== null || enabled;
+      autoPlayRequestedRef.current = requestedParagraphRef.current !== null || (enabled && !focusLostRef.current);
       setCast(savedCast);
       setCastGame(context.game_id);
       setCastError("");
@@ -565,10 +601,10 @@ function StoryListeningSession({
       playRequestRef.current = null;
       playingAudioRef.current = null;
       stopPreview();
-      if (browserSpeechAvailable()) window.speechSynthesis.cancel();
+      if (browserUtteranceRef.current && browserSpeechAvailable()) window.speechSynthesis.cancel();
       browserUtteranceRef.current = null;
     };
-  }, [audioSession, entryKey, context.game_id, paragraphs, storyText, stopPreview, settingsRetry]);
+  }, [audioSession, entryKey, context.game_id, context.source_type, context.story_date, paragraphs, storyText, stopPreview, settingsRetry]);
 
   useEffect(() => {
     if (!settingsOpen || !cast?.enabled || !jobId) return;
@@ -710,7 +746,7 @@ function StoryListeningSession({
     };
     const identityKey = JSON.stringify([identity, speechControlsKey, context.attempt_id, context.stage, context.week, context.round_number, context.story_date]);
     const continuing = previousIdentityRef.current === identityKey;
-    previousIdentityRef.current = identityKey;
+    if (!continuing) previousIdentityRef.current = "";
     setProviderFailed(false);
     setConnectionRetrying(false);
     if (!continuing) {
@@ -736,7 +772,7 @@ function StoryListeningSession({
       finalSegmentEndedRef.current = false;
       setChapterMediaDurationMs(null);
       setNetworkRetryRequired(false);
-      setNetworkRetryVisible(false);
+      setReconnecting(false);
       setEndedSceneSource(null);
     } else if (retryNonce > 0) {
       if (!browserFallbackRef.current && !providerSegmentsRef.current.some(segment => segment.audio_url)) {
@@ -752,35 +788,16 @@ function StoryListeningSession({
 
     const incoming = initialReading.current;
     initialReading.current = null;
+    setSlowRead(false);
+    const slowTimer = window.setTimeout(() => {
+      if (active && generation === generationRef.current) setSlowRead(true);
+    }, 2_000);
     const run = async () => {
       try {
         const prefetched = incoming ? await incoming.reading : null;
         if (!active || generation !== generationRef.current) return;
-        if (!continuing) {
-          try {
-            const progress = prefetched ? prefetched.progress : await api.voice_reading.getProgress({
-              ...identity,
-              legacy_text_hash: legacyProgressHash,
-            }, controller.signal);
-            if (!active || generation !== generationRef.current) return;
-            // A completed chapter should reopen at the beginning, never seek straight to ended.
-            if (progress && requestedParagraphRef.current === null && !progress.completed) {
-              const paragraphIndex = Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1));
-              setActiveParagraph(paragraphIndex);
-              setPositionMs(progress.position_ms);
-              pendingSavedProgressRef.current = { paragraphIndex, positionMs: progress.position_ms };
-              pendingResumePositionRef.current = null;
-            }
-          } catch (error) {
-            if (!active || controller.signal.aborted) return;
-            if ((error as { status?: number }).status !== 404) {
-              console.warn("[StoryListeningExperience] Progress recovery unavailable", error);
-            }
-          }
-        }
-
-        if (!active || generation !== generationRef.current) return;
-        const response = prefetched?.job ?? await api.voice_reading.requestReading({
+        const response: StoryVoiceReadingResponse = prefetched?.job ?? await api.voice_reading.requestReading({
+          include_progress: !continuing && !prefetched,
           context: {
             source_type: context.source_type,
             game_id: context.game_id,
@@ -800,6 +817,32 @@ function StoryListeningSession({
           force_retry: continuing && retryNonce > 0,
         }, controller.signal);
         if (!active || generation !== generationRef.current) return;
+        // A lost POST response can hide a healthy job. Until one response is
+        // confirmed, a retry must reconcile by identity without force-requeuing.
+        previousIdentityRef.current = identityKey;
+        let progress = prefetched ? prefetched.progress : response.progress;
+        if (!continuing && progress === undefined) {
+          // Rolling deployments can still return a job without a bookmark.
+          progress = await api.voice_reading.getProgress({
+            ...identity, legacy_text_hash: legacyProgressHash,
+          }, controller.signal).catch((error: unknown) => {
+            if (active && !controller.signal.aborted && (error as { status?: number })?.status !== 404) {
+              console.warn("[StoryListeningExperience] Progress recovery unavailable", error);
+            }
+            return null;
+          });
+        }
+        if (!active || generation !== generationRef.current) return;
+        if (!continuing && progress && !progress.completed && !browserFallbackRef.current && requestedParagraphRef.current === null) {
+          const paragraphIndex = Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1));
+          setActiveParagraph(paragraphIndex);
+          setPositionMs(progress.position_ms);
+          pendingSavedProgressRef.current = { paragraphIndex, positionMs: progress.position_ms };
+          pendingResumePositionRef.current = null;
+        }
+        window.clearTimeout(slowTimer);
+        setSlowRead(false);
+        startup.reading(response.job_id, Boolean(response.segments[0]?.audio_url || (response.status === "ready" && response.audio_url)));
         setJobId(response.job_id);
         applyJob(response);
 
@@ -807,9 +850,11 @@ function StoryListeningSession({
           if (active && generation === generationRef.current) applyJob(job);
         }, (retrying) => {
           if (active && generation === generationRef.current) setConnectionRetrying(retrying);
-        }, () => browserFallbackRef.current, { gameId: context.game_id });
+        }, () => browserFallbackRef.current, { gameId: context.game_id }, () => autoPlayRequestedRef.current);
       } catch (error) {
         if (!active || generation !== generationRef.current) return;
+        window.clearTimeout(slowTimer);
+        setSlowRead(false);
         reportDiagnostic("voice_request_failed", { phase: "request", gameId: context.game_id });
         if ((error as { status?: number })?.status === 409 && castRevision != null) {
           setReloadRequired(true);
@@ -826,12 +871,14 @@ function StoryListeningSession({
     };
     void run();
     return () => {
+      window.clearTimeout(slowTimer);
       active = false;
       incoming?.cancel();
       controller.abort();
     };
   }, [
     applyJob,
+    startup,
     castGame,
     castRevision,
     progressHash,
@@ -887,6 +934,12 @@ function StoryListeningSession({
     const complete = paragraphIndex >= paragraphs.length;
     const nextIndex = Math.min(paragraphIndex, paragraphs.length - 1);
     const providerSegments = providerSegmentsRef.current;
+    // The user can switch back before speechSynthesis delivers onstart.
+    // Invalidate callbacks before cancel(), which can itself fire onend.
+    if (browserUtteranceRef.current) {
+      playbackGenerationRef.current += 1;
+      window.speechSynthesis.cancel();
+    }
     browserFallbackRef.current = false;
     setBrowserFallback(false);
     browserUtteranceRef.current = null;
@@ -918,6 +971,7 @@ function StoryListeningSession({
     if (chineseVoice) utterance.voice = chineseVoice;
     utterance.onstart = () => {
       if (generation !== playbackGenerationRef.current) return;
+      claimFocus();
       setActiveParagraph(paragraphIndex);
       activeParagraphRef.current = paragraphIndex;
       setPositionMs(0);
@@ -990,6 +1044,12 @@ function StoryListeningSession({
     ) {
       return;
     }
+    if (force && pendingRequest?.audio === audio) {
+      // A trusted tap may replace a pending autoplay. Stop its decoder
+      // before opening the output again on this same element.
+      audio.muted = true;
+      audio.pause();
+    }
     const request = {
       id: latestPlayRequestIdRef.current + 1,
       audio,
@@ -1013,12 +1073,22 @@ function StoryListeningSession({
       audio.pause();
       return true;
     };
+    if (previewAudioRef.current || previewingVoice) stopPreview();
+    const resumeMs = pendingResumePositionRef.current;
+    if (resumeMs && audio.readyState === HTMLMediaElement.HAVE_NOTHING) {
+      // load() resets the old clock. Set the default start *before* play,
+      // retaining the target for engines that need metadata to apply it.
+      try { audio.currentTime = resumeMs / 1000; } catch { /* Retry on loadedmetadata. */ }
+    }
+    audio.muted = false;
+    startup.attempt();
     void playStoryAudio(audio).then(() => {
       // Keep canplay from starting a second request until playing takes ownership.
       staleRequest();
     }).catch((error: unknown) => {
       if (playRequestRef.current?.id === request.id) playRequestRef.current = null;
       if (staleRequest()) return;
+      setReconnecting(false);
       setStatus("ready");
       if ((error instanceof DOMException || error instanceof Error) && error.name === "NotAllowedError") {
         setPreloadFrom(null);
@@ -1029,6 +1099,7 @@ function StoryListeningSession({
           return;
         }
         autoPlayRequestedRef.current = false;
+        startup.blocked();
         blockedPreloadRef.current = audio;
         setErrorMessage("语音已就绪，点播放继续朗读");
         if (audio.error) scheduleRecoveryWatchdog(audio, source, "error");
@@ -1145,8 +1216,8 @@ function StoryListeningSession({
   const sceneIndex = mediaIsChapter ? null : activeParagraph;
   useEffect(() => {
     const audio = audioRef.current;
-    if (audio && activeAudioSource) activateBufferedAudio(audio, activeAudioSource);
-  }, [activeAudioSource, sceneIndex, playerRevision]);
+    if (!deferPlayback && audio && activeAudioSource) activateBufferedAudio(audio, activeAudioSource);
+  }, [activeAudioSource, sceneIndex, playerRevision, deferPlayback]);
 
   useEffect(() => {
     if (!queueAdvancePending) return;
@@ -1158,12 +1229,14 @@ function StoryListeningSession({
     setActiveParagraph(nextSegment.paragraph_index);
     activeParagraphRef.current = nextSegment.paragraph_index;
     setPositionMs(0);
-    autoPlayRequestedRef.current = true;
+    // Waiting for bytes is not new playback intent. Another reader or the
+    // user may have paused us between the previous end and this response.
     finalSegmentEndedRef.current = false;
-    persistProgress(nextSegment.paragraph_index, 0);
+    if (autoPlayRequestedRef.current) persistProgress(nextSegment.paragraph_index, 0);
   }, [activeParagraph, persistProgress, queueAdvancePending, segments]);
 
   const chooseParagraph = (index: number) => {
+    startup.manual();
     const targetSegment = segments.find((segment) => segment.paragraph_index === index);
     // A tap on the active source plays it synchronously below. A tap on a
     // queued paragraph may arrive before the first play request settles.
@@ -1190,7 +1263,7 @@ function StoryListeningSession({
     autoPlayRequestedRef.current = true;
     finalSegmentEndedRef.current = false;
     setNetworkRetryRequired(false);
-    setNetworkRetryVisible(false);
+    setReconnecting(false);
     persistProgress(index, 0);
     if (browserFallback) {
       speakBrowserParagraph(index);
@@ -1289,8 +1362,14 @@ function StoryListeningSession({
     // A buffered player can report playing without ever advancing its clock.
     // Retry once in place without moving the deadline for a full reload.
     const initialTime = audio.currentTime;
+    const armedAt = performance.now();
+    let lastClock = initialTime;
     bufferedRetryRef.current = window.setTimeout(() => {
       bufferedRetryRef.current = null;
+      // On wake both timers can run together. Let the full timeout compare
+      // the clock against the last real sample instead of nudging twice.
+      if (performance.now() - armedAt >= STALL_WATCHDOG_MS) return;
+      lastClock = audio.currentTime;
       // A player that was actually running can stop fetching ahead while
       // paused. Resume it in place even if only the current sample is ready.
       // A pending first play still needs buffered data ahead of the clock.
@@ -1308,7 +1387,10 @@ function StoryListeningSession({
         audio.readyState < minimumReadyState
       ) return;
       bufferedRetryRef.current = "retried";
-      if (!interrupted) audio.pause();
+      if (!interrupted && playRequestRef.current?.audio !== audio) {
+        audio.muted = true;
+        audio.pause();
+      }
       playingAudioRef.current = null;
       playAudio(audio, source, true);
     }, BUFFERED_RETRY_MS);
@@ -1320,6 +1402,12 @@ function StoryListeningSession({
         paragraphIndex !== activeParagraphRef.current ||
         !isCurrentAudio(audio, source)
       ) return;
+      // A suspended page may receive its overdue timer before timeupdate.
+      // A moving native clock must never be restarted by that timer.
+      if (!audio.paused && !audio.error && audio.currentTime > lastClock) {
+        armRecoveryWatchdog(audio, source, true);
+        return;
+      }
       // A browser policy denial and a failed preload can arrive in either
       // order. Recover the bytes without attempting audible autoplay again.
       if (blockedPreloadRef.current === audio) {
@@ -1329,8 +1417,11 @@ function StoryListeningSession({
         reloadPreservingPosition(audio);
         return;
       }
-      setNetworkRetryVisible(true);
+      // Stop the old decode before any new load. A second stalled recovery
+      // yields ownership to the user instead of competing with another tap.
+      cancelActivePlayback({ preserveSeek: true });
       if (recoveryProgressRef.current.has(paragraphIndex)) {
+        setReconnecting(false);
         autoPlayRequestedRef.current = false;
         setStatus("failed");
         setNetworkRetryRequired(true);
@@ -1343,12 +1434,9 @@ function StoryListeningSession({
         ?? Math.max(resumePositionMs, audio.currentTime * 1000);
       autoPlayRequestedRef.current = true;
       setStatus("ready");
+      setReconnecting(true);
       setErrorMessage("网络不稳定，正在重新连接朗读");
       recordAudioDiagnostic("automatic_recovery");
-      if (playRequestRef.current?.audio === audio) playRequestRef.current = null;
-      if (playingAudioRef.current?.audio === audio) playingAudioRef.current = null;
-      // Invalidate a late rejection from the play interrupted by load().
-      latestPlayRequestIdRef.current += 1;
       // Some browsers defer loading until play(), even without a MediaError.
       audio.load();
       playAudio(audio, source, true);
@@ -1372,6 +1460,7 @@ function StoryListeningSession({
         metadataSeekRef.current = null;
       }
     }
+    startup.timeUpdate(audio);
     const chapterMilliseconds = audio.currentTime * 1000;
     const { paragraphIndex, paragraphPositionMs: milliseconds } = locateChapterPosition(chapterMilliseconds);
     if (paragraphIndex !== activeParagraphRef.current) {
@@ -1421,8 +1510,8 @@ function StoryListeningSession({
     autoPlayRequestedRef.current = false;
     cancelActivePlayback({ preserveSeek: true });
     setStatus("paused");
-    if (networkRetryVisible) {
-      setNetworkRetryVisible(false);
+    if (reconnecting) {
+      setReconnecting(false);
       setErrorMessage("");
     }
     persistProgress(position.paragraphIndex, position.paragraphPositionMs);
@@ -1452,10 +1541,15 @@ function StoryListeningSession({
     }
     const audio = audioRef.current;
     if (!audio) return;
-    if (status === "playing") {
+    if (networkRetryRequired) {
+      handleNetworkRetry();
+      return;
+    }
+    if (status === "playing" || reconnecting) {
       pauseNarration(audio);
       return;
     }
+    startup.manual();
     if (audioSession.singlePlayer || !autoPlayRequestedRef.current) {
       audioSession.prepare("manual", audio, sceneQueueMode);
     }
@@ -1492,7 +1586,7 @@ function StoryListeningSession({
   useLayoutEffect(() => {
     const session = navigator.mediaSession;
     const audio = audioRef.current;
-    if (!audio || !activeAudioSource || previewingVoice || queueAdvancePending) return;
+    if (deferPlayback || !audio || !activeAudioSource || previewingVoice || queueAdvancePending) return;
     let ownsControls = false;
     const bind = (action: "pause" | "play", handler: MediaSessionActionHandler | null) => {
       try {
@@ -1534,7 +1628,7 @@ function StoryListeningSession({
       audio.removeEventListener("ended", onEnded, true);
       release();
     };
-  }, [activeAudioSource, playerRevision, previewingVoice, queueAdvancePending]);
+  }, [activeAudioSource, playerRevision, previewingVoice, queueAdvancePending, deferPlayback]);
 
   const handleRestart = () => {
     if (browserFallback) {
@@ -1596,7 +1690,7 @@ function StoryListeningSession({
     pendingResumePositionRef.current = segment.audio_url ? mediaPositionMs : null;
     autoPlayRequestedRef.current = wasPlaying;
     setNetworkRetryRequired(false);
-    setNetworkRetryVisible(false);
+    setReconnecting(false);
     persistProgress(segment.paragraph_index, paragraphPositionMs);
     if (
       audio &&
@@ -1747,6 +1841,8 @@ function StoryListeningSession({
       audio.pause();
       return;
     }
+    claimFocus();
+    startup.playing(audio);
     audioSession.playing(audio);
     const firstStart = !playingAudioRef.current && bufferedRetryRef.current !== "retried";
     playRequestRef.current = null;
@@ -1760,7 +1856,7 @@ function StoryListeningSession({
     setStatus("playing");
     setErrorMessage("");
     setNetworkRetryRequired(false);
-    setNetworkRetryVisible(false);
+    setReconnecting(false);
     // Allow the initial start a full interval. Subsequent playing events
     // without clock progress must not postpone recovery indefinitely.
     armRecoveryWatchdog(audio, source, firstStart);
@@ -1769,18 +1865,15 @@ function StoryListeningSession({
   const handleNetworkRetry = () => {
     const audio = audioRef.current;
     const source = activeAudioSource;
-    if (!audio || !source) return;
-    clearRecoveryWatchdog();
-    playbackGenerationRef.current += 1;
-    playRequestRef.current = null;
-    playingAudioRef.current = null;
-    pendingResumePositionRef.current = pendingResumePositionRef.current
-      ?? Math.max(0, audio.currentTime * 1000);
+    if (!audio || !source || !networkRetryRequired || autoPlayRequestedRef.current) return;
+    cancelActivePlayback({ preserveSeek: true });
+    preserveMediaPosition(audio);
     autoPlayRequestedRef.current = true;
     setStatus("ready");
     setErrorMessage("");
     setNetworkRetryRequired(false);
-    setNetworkRetryVisible(false);
+    setReconnecting(true);
+    startup.manual();
     recordAudioDiagnostic("manual_recovery");
     // Reuse data from the automatic retry when it has already buffered the
     // saved position. WebKit may reject play() issued during a new load.
@@ -1788,6 +1881,7 @@ function StoryListeningSession({
       !audio.error &&
       !audio.seeking &&
       audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
+      pendingResumePositionRef.current != null &&
       Math.abs(audio.currentTime * 1000 - pendingResumePositionRef.current) < 1
     ) {
       pendingResumePositionRef.current = null;
@@ -1808,7 +1902,7 @@ function StoryListeningSession({
     : !readySegments.length ? "高质量语音暂时不可用，请重试。"
     : allSegmentsPlayable ? "整章音频暂未合成，仍可分段播放。"
     : "部分段落暂时无法朗读，可重试或点选已有语音的段落。";
-  const notice = errorMessage || generationNotice;
+  const notice = errorMessage || generationNotice || (slowRead && preparing ? "语音准备时间较长，仍在尝试连接" : "");
   const autoReadWarning = autoReadSaveFailed && (
     <p role="alert" className="mt-2 text-sm text-[var(--danger-foreground)]">
       自动播放设置未能保存，本页仍按你的选择朗读。请检查网络后重新设置。
@@ -1832,6 +1926,7 @@ function StoryListeningSession({
     <section
       data-testid="story-listening-experience"
       className="story-reader"
+      hidden={deferPlayback}
     >
       <div>
         {historyNavigation && (
@@ -1851,10 +1946,13 @@ function StoryListeningSession({
             prepared={prepared}
             src={activeAudioSource}
             activeRef={audioRef}
-            on={{
+            on={deferPlayback ? {} : {
               loadedmetadata: audio => handleLoadedMetadata(audio, activeAudioSource),
               seeking: audio => confirmMetadataSeek(audio, activeAudioSource, "seeking"),
-              seeked: audio => confirmMetadataSeek(audio, activeAudioSource, "seeked"),
+              seeked: audio => {
+                confirmMetadataSeek(audio, activeAudioSource, "seeked");
+                startup.seek(audio);
+              },
               canplay: audio => handleCanPlay(audio, activeAudioSource),
               playing: audio => handlePlaying(audio, activeAudioSource),
               progress: audio => maybePreloadNext(audio, activeAudioSource),
@@ -1878,13 +1976,14 @@ function StoryListeningSession({
         ] : null}
 
         {nextChapter && <span hidden ref={nextHost} />}
+        {!deferPlayback && <>
         <div className="reader-transport">
           <div role="group" aria-label="朗读控制" className="reader-player">
             <Button type="button" variant="default" size="icon-touch" className="reader-play"
               disabled={missingAudio}
-              onClick={handlePrimaryAction} aria-label={status === "playing" ? "暂停朗读" : "播放朗读"}>
+              onClick={handlePrimaryAction} aria-label={status === "playing" || reconnecting ? "暂停朗读" : "播放朗读"}>
               {preparing ? <Loader2 className="animate-spin motion-reduce:animate-none" /> :
-                status === "playing" ? <Pause /> : <Play />}
+                status === "playing" || reconnecting ? <Pause /> : <Play />}
             </Button>
             <div className="reader-timeline">
               <div className="reader-meta">
@@ -1975,7 +2074,7 @@ function StoryListeningSession({
             <p role="status" className={cn("mt-4 text-center text-sm", status === "failed" ? "text-[var(--danger-foreground)]" : "text-[var(--text-secondary)]")}>{notice}</p>
           ) : null}
           {connectionRetrying ? <p role="status" className="mt-4 text-center text-sm">连接较慢，正在重试；已缓存的语音仍可播放</p> : null}
-          {!browserFallback && (providerFailed || connectionRetrying || (preparing && jobId !== null)) && browserSpeechAvailable() ? (
+          {!browserFallback && (providerFailed || connectionRetrying || (preparing && (slowRead || jobId !== null))) && browserSpeechAvailable() ? (
             <Button type="button" variant="quiet" onClick={enableBrowserFallback}>使用系统朗读</Button>
           ) : null}
           {browserFallback && providerReady ? (
@@ -1990,7 +2089,7 @@ function StoryListeningSession({
             <Button type="button" variant="narrative" size="touch" className="mx-auto mt-4 flex" onClick={reloadSettings}>
               重新读取朗读设置
             </Button>
-          ) : networkRetryVisible ? (
+          ) : networkRetryRequired ? (
             <Button
               type="button"
               variant="narrative"
@@ -2106,6 +2205,7 @@ function StoryListeningSession({
             </Button>
           </nav>
         ) : null}
+        </>}
       </div>
     </section>
   );

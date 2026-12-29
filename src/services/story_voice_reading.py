@@ -45,6 +45,7 @@ from src.services.minimax_voice_catalog import (
 from src.services import story_cast
 from src.services.narration_controls import SpeechControls, audio_key, effective_controls
 from src.services.story_cast_render import render_plan, render_scene, resolve_cast, supports_cast, synthesize_role
+from src.services.story_voice_ready import signal_first_audio
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_tts_provider import (
     DeterministicTTSProvider,
@@ -497,7 +498,10 @@ class StoryVoiceReadingService:
             job = self.repository.get_job(job_id, user_id)
             context = dict(job.context_json) if job is not None else {}
             with diagnostic_context(game_id=context.get("game_id")):
-                return self._process_job(user_id, job_id, should_stop=should_stop)
+                result = self._process_job(user_id, job_id, should_stop=should_stop)
+                if result.status in {"ready", "failed"}:
+                    signal_first_audio(user_id, job_id)
+                return result
 
     def _process_job(
         self, user_id: int, job_id: int, *, should_stop: Optional[Callable[[], bool]] = None
@@ -766,6 +770,8 @@ class StoryVoiceReadingService:
                         asset_context["paragraph_cues"][0]["word_cues"] = speech.paragraph_cues[0].word_cues
                     phase = "persistence"
                     asset_id = persist_audio(speech, asset_context, scene_speed, index)
+                    if index == 0:
+                        signal_first_audio(user_id, job_id)
                     emit_diagnostic("voice_stage", phase="synthesis", outcome="success", segment_index=index, asset_id=asset_id, persisted=True)
                     active_index = None
                     phase = "synthesis"
