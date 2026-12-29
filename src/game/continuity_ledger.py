@@ -10,6 +10,7 @@ import copy
 import hashlib
 import re
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from src.game.relationship_authority import extract_required_key_people
@@ -132,13 +133,13 @@ def _narrative_is_current(text: str, end: int) -> bool:
 
 
 _OTHER_YEAR_PREFIX = re.compile(r"(?:明年|来年|次年|翌年|去年|前年|上年|往年)(?:的)?\s*$")
-_MONTH = r"(?:(\d{4})年)?(\d{1,2}|[一二两三四五六七八九十]{1,3})月(?:[上中下]旬|[初中底末])?"
+_MONTH_VALUE = r"(\d{1,2}|[一二两三四五六七八九十]{1,3})月(?:[上中下]旬|[初中底末])?"
+_MONTH = r"(?:(\d{4})年)?" + _MONTH_VALUE
 _DAY = r"(?:\d{1,2}|[一二三四五六七八九十廿]{1,3})(?:日|号)?"
 # Consume the full interval as a single span, even across line breaks. Never
 # suppress a second date assertion elsewhere in the sentence.
-_SCENE_DATE = re.compile(
-    rf"(?P<point>{_MONTH})(?P<interval>(?:{_DAY})?\s*(?P<link>到|至|——?|[-–~～])\s*{_MONTH})?"
-)
+_INTERVAL = rf"(?P<interval>(?:{_DAY})?\s*(?P<link>到|至|——?|[-–~～])\s*{_MONTH})?"
+_SCENE_DATE = re.compile(rf"(?P<point>{_MONTH}){_INTERVAL}")
 # Use the same grammar for the date being asserted and either alternative
 # in a question, including ordinals, weekdays and clock times.
 _CLOCK_NUMBER = r"[\d零〇一二两三四五六七八九十]{1,3}"
@@ -161,7 +162,8 @@ _DATE_DETAILS = rf"(?:{_HORIZONTAL_SPACE}{_CLOCK}|{_CALENDAR_FIELDS})"
 _DATE_TAIL = re.compile(_DATE_DETAILS + rf"了?{_HORIZONTAL_SPACE}")
 _DATE_BOUNDARY = re.compile(rf"$|[，,。.!！；;：:\r\n{_QUOTE_ENDINGS}（(…]|——")
 _TODAY_WORDING = r"(?:今天|今日|现在|此刻|如今|眼下)(?:已经是?|已是|正是|是|到了|仍是)?"
-_TODAY = re.compile(_TODAY_WORDING + r"\s*(?:[，,]\s*)?$")
+_DATE_GAP = r"\s*(?:[，,]\s*)?"
+_TODAY = re.compile(_TODAY_WORDING + _DATE_GAP + "$")
 # A question mark can follow an entire quotation or a choice between two
 # dates. In both forms it belongs to the date, not to a later sentence.
 _DATE_QUESTION = re.compile(
@@ -174,49 +176,100 @@ _DATE_QUESTION = re.compile(
 _NEXT_DATE_PREDICATE = re.compile(
     _DATE_DETAILS + r"\s*(?:[你我他她]们?)?(?:是|[才将就还再][会要能是可])"
 )
+_DATE_ANCHOR = re.compile(_TODAY_WORDING)
+# Direct policy claims also support years before 1000 and exact numeric days.
+_DIRECT_DATE = re.compile(rf"{_DATE_GAP}(?P<point>(?:(\d{{1,4}})年)?{_MONTH_VALUE}){_INTERVAL}")
+_NUMERIC_DAY = re.compile(_HORIZONTAL_SPACE + r"(\d{1,2})日")
+_DATE_CLAUSE_BOUNDARY = re.compile(r"[。！？.!?\n；;，,]")
 _LUNAR_DATE = re.compile(r"(?:农历|阴历)(?:算)?$")
 
 
 def _uses_lunar_calendar(prefix: str) -> bool:
     # Only the immediately preceding calendar qualifier can change the frame.
-    clause = re.split(r"[。！？.!?\n；;，,]", prefix.rstrip("，, \t\n"))[-1]
+    clause = _DATE_CLAUSE_BOUNDARY.split(prefix.rstrip("，, \t\n"))[-1]
     return bool(_LUNAR_DATE.search(clause) and not re.search(r"非|不|并未|没有", clause))
 
 
-def _is_current_date_claim(text: str, match: re.Match[str]) -> bool:
-    start, end = match.span("point")
-    prefix = text[:start]
-    anchor = _TODAY.search(prefix)
+def _is_date_assertion(
+    match: re.Match[str], before: str, *, anchored: bool, unquoted: bool = False,
+) -> bool:
+    text = match.string
     if match["interval"] and not (
-        anchor and match["link"] == "——" and _NEXT_DATE_PREDICATE.match(text, match.end())
+        anchored and match["link"] == "——" and _NEXT_DATE_PREDICATE.match(text, match.end())
     ):
         return False
     # Require a complete predicate or a dateline. A date modifying a noun
     # ("今天是三月那笔债的还款日") is not an assertion about today's month.
     # Finish parsing the clock before testing punctuation. Otherwise a
     # rejected modifier can backtrack to a colon inside the clock.
-    tail = _DATE_TAIL.match(text, end)
+    tail = _DATE_TAIL.match(text, match.end("point"))
     if not tail or not _DATE_BOUNDARY.match(text, tail.end()):
         return False
     if _DATE_QUESTION.match(text, tail.end()):
         return False
     # A symmetric double quote can also open a title modifying the date.
-    if text.startswith('"', tail.end()) and not any(
-        quote.start() < start and quote.end() == tail.end() + 1
-        for quote in _QUOTED_TEXT.finditer(text)
+    if text.startswith('"', tail.end()):
+        if unquoted or not any(
+            quote.start() < match.start("point") and quote.end() == tail.end() + 1
+            for quote in _QUOTED_TEXT.finditer(text)
+        ):
+            return False
+    if _uses_lunar_calendar(before):
+        return False
+    clause = _DATE_CLAUSE_BOUNDARY.split(before)[-1]
+    return not re.search(r"假如|假设|如果|倘若|要是|也许|可能|计划|准备|打算|预计", clause)
+
+
+def _date_parts(match: re.Match[str]) -> tuple[Optional[int], Optional[int]]:
+    raw_month = match[3]
+    month = int(raw_month) if raw_month.isdecimal() else _chinese_number(raw_month)
+    return _int_or_none(match[2]), month
+
+
+def anchored_date_conflict(clause: re.Match[str], today: date, *, source: str) -> bool:
+    """Direct narration only. The caller already excludes quoted and uncertain clauses."""
+    text = clause.string
+    # Require the temporal subject itself. A date embedded in someone
+    # else's report, belief or written text is not a narrator assertion.
+    subject = clause.start() + len(clause[0]) - len(clause[0].lstrip())
+    anchor = _DATE_ANCHOR.match(text, subject, clause.end())
+    if not anchor:
+        return False
+    # Only the anchor comes from direct narration. A quoted title or
+    # alternative can complete the predicate without asserting a date.
+    match = _DIRECT_DATE.match(source, anchor.end())
+    if not match:
+        return False
+    year, month = _date_parts(match)
+    day = _NUMERIC_DAY.match(source, match.end("point")) if match[2] and match[3].isdecimal() else None
+    if (
+        year in (None, today.year)
+        and month in (None, today.month)
+        and (not day or int(day[1]) == today.day)
     ):
         return False
+    # Include an adjacent calendar qualifier ("按农历，今天…"), but don't
+    # rescan the entire story for each explicit return to the present.
+    start = clause.start()
+    while start and text[start - 1] in "，, \t\n":
+        start -= 1
+    while start and not _DATE_CLAUSE_BOUNDARY.match(text, start - 1):
+        start -= 1
+    return _is_date_assertion(match, text[start:anchor.start()], anchored=True, unquoted=True)
+
+
+def _is_current_date_claim(text: str, match: re.Match[str]) -> bool:
+    start, end = match.span("point")
+    prefix = text[:start]
+    anchor = _TODAY.search(prefix)
     before = prefix[:anchor.start()] if anchor else prefix
+    if not _is_date_assertion(match, before, anchored=anchor is not None):
+        return False
     if not anchor and not re.search(r"(?:^|[。！？.!?\n])\s*$", before):
         return False
     if not anchor and _OTHER_YEAR_PREFIX.search(before):
         return False
-    if _uses_lunar_calendar(before) or _inside_document_quote(text, start):
-        return False
-    if not _narrative_is_current(text, end):
-        return False
-    clause = re.split(r"[。！？.!?\n；;，,]", before)[-1]
-    return not re.search(r"假如|假设|如果|倘若|要是|也许|可能|计划|准备|打算|预计", clause)
+    return not _inside_document_quote(text, start) and _narrative_is_current(text, end)
 
 
 _ACTIVE_VERBS = (
@@ -678,9 +731,7 @@ class ContinuityLedger:
         for match in _SCENE_DATE.finditer(story_text):
             if not _is_current_date_claim(story_text, match):
                 continue
-            year = _int_or_none(match[2])
-            raw_month = match[3]
-            month = int(raw_month) if raw_month.isdecimal() else _chinese_number(raw_month)
+            year, month = _date_parts(match)
             if month is None:
                 continue
             observed = match["point"]
