@@ -562,6 +562,7 @@ class EventGenerator:
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
         is_current: Optional[Callable[[], bool]] = None,
+        on_declined: Optional[Callable[[], None]] = None,
     ) -> str:
         """Generate a summary for the past 4 weeks."""
         return self.summary_gen.generate_four_week_summary(
@@ -571,6 +572,7 @@ class EventGenerator:
             language=language,
             game_date_info=game_date_info,
             is_current=is_current,
+            on_declined=on_declined,
         )
 
     def generate_yearly_summary(
