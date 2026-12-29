@@ -96,3 +96,49 @@ def test_summary_content_repair_stops_on_provider_errors(
         assert result["summary"] == (summary if plan[-1] is good else story)
         if operation == "compress_narrative":
             assert bool(result.get("extraction_failed")) == (plan[-1] is not good)
+
+
+def test_daily_postprocessing_stops_until_a_new_attempt_recovers_the_saved_record(
+    endpoint: Endpoint, story_edit_db,
+) -> None:
+    from src.database.singletons import get_game_db
+    from src.game.game_loop import GameLoop
+    from src.game.state import PlayerState
+    from tests.test_story_transport_retries import setup_story
+
+    generator, state = setup_story(endpoint, "expert")
+    state.day_history = [{
+        "day_index": 0, "event_id": "shop", "event_description": "于谦在雨中走进书铺。",
+        "choice": "查看账本", "postprocessing_status": "pending",
+    }]
+    db = get_game_db()
+    game = db.create_game(language="zh", initial_state=state.to_dict())
+    loop = GameLoop(language="zh", ai_generator=generator)
+    loop.game_id = game
+    loop.player_state = state
+    loop._daily_postprocess_persist_callback = lambda: db.save_game_progress(game, loop.player_state)
+    try:
+        # All parallel tasks see the same contract, regardless of scheduling.
+        refused = Reply(429, "provider-private-detail", should_retry="false")
+        endpoint.replies.extend([refused] * 9)
+        loop._process_daily_record("shop")
+        failed = db.load_game_state(game)
+        record = failed["day_history"][0]
+        assert record["postprocessing_status"] == "failed" and "postprocessing" not in record
+        assert "provider-private-detail" not in json.dumps(failed)
+        attempts = [r for r in endpoint.requests if r.get("max_tokens") == 4096]
+        assert len(attempts) == 2
+        assert len({r["messages"][-1]["content"] for r in attempts}) == 2
+
+        # Delayed retry is a new job, not a second send inside the first job.
+        loop.player_state = PlayerState.from_dict(failed)
+        result = {"summary": "于谦在雨中来到书铺，翻开了那本旧账簿。",
+                  "fact_updates": [], "items": [], "characters": [], "landmarks": []}
+        endpoint.replies[:] = [Reply(text=json.dumps(result))] * 6
+        endpoint.requests.clear()
+        loop._process_daily_record("shop")
+        recovered = db.load_game_state(game)["day_history"][0]
+        assert recovered["postprocessing_status"] == "complete"
+        assert len([r for r in endpoint.requests if r.get("max_tokens") == 4096]) == 2
+    finally:
+        loop.shutdown()
