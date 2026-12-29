@@ -1165,7 +1165,7 @@ class RoundEventGenerator:
 
             sys_prompt = get_system_prompt("scheduled_event", self.language)
 
-            from src.ai.quick_validator import quick_validate_story
+            from src.ai.quick_validator import quick_validate_story, render_quick_retry_issue
 
             available_people_names = [
                 p.get("name", "")
@@ -1324,7 +1324,10 @@ class RoundEventGenerator:
                             required_people=all_parties,
                         )
                         if not quick_result.passed:
-                            last_validation_error = "; ".join(quick_result.issues)
+                            last_validation_error = "; ".join(
+                                render_quick_retry_issue(issue, daily=daily_mode)
+                                for issue in quick_result.issues
+                            )
                             last_rejected_story = event_desc
                             last_validation_findings = list(quick_result.hard_findings)
                             logger.warning(

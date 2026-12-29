@@ -26,6 +26,7 @@ from src.ai.prose_length import (
     generate_bounded_prose,
     replacement_length_hint,
 )
+from src.ai.quick_validator import render_quick_retry_issue
 from src.ai.story_exceptions import StoryGenerationFailure, StoryRewriteFailure
 from src.ai.system_prompts import get_system_prompt
 from src.game.daily_timeline import is_daily_timeline
@@ -518,7 +519,10 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             status_callback("retrying")
             status_callback("retry")
 
-        retry_lines = "\n".join(f"- {issue}" for issue in result.issues)
+        daily = is_daily_timeline(player_state)
+        retry_lines = "\n".join(
+            f"- {render_quick_retry_issue(issue, daily=daily)}" for issue in result.issues
+        )
         if language == "zh":
             retry_prompt = (
                 original_prompt
@@ -686,7 +690,10 @@ Please generate a brand new story based on the above context, ensuring logical c
                 )
                 if status_callback:
                     status_callback("retry")
-                retry_lines = "\n".join(f"- {issue}" for issue in quick_result.issues)
+                daily = is_daily_timeline(player_state)
+                retry_lines = "\n".join(
+                    f"- {render_quick_retry_issue(issue, daily=daily)}" for issue in quick_result.issues
+                )
                 if language == "zh":
                     retry_prompt = (
                         story_prompt
