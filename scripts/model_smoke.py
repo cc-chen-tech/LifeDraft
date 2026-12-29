@@ -442,6 +442,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
     try:
         with diagnostic_context(user_id=user_id, game_id=game_id, feature="release_model_smoke",
                                 operation_id=f"{FIXTURE_PREFIX}:daily:{uuid.uuid4().hex}"), delivery_scope(loop) as delivery:
+            delivery.smoke_drafts = []
             event = loop.generate_round_event(force_regenerate=True)
             if event is None:
                 raise ValueError("daily_opening_missing")
@@ -495,6 +496,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
                     "option_source": option_source,
                     "options": len(event.options), "paragraphs": len(paragraphs), "provider_calls": calls,
                     "quality_level": generator.story_gen.quality_level.value, "story_date": event.story_date,
+                    "drafts": delivery.smoke_drafts,
                     "story_units": units, "story_limit": limit, "delivery_mode": delivery_mode}
     finally:
         generator.ai_client.call = original_call

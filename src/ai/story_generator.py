@@ -1206,7 +1206,7 @@ class StoryGenerator:
             kwargs["stream_callback"] = None
             with story_diagnostic_context(**({"game_id": player_state["game_id"]} if player_state.get("game_id") is not None else {}),
                                           operation_id=generation_operation_id,
-                                          attempt_id=f"{generation_operation_id}:{provider_requests_used}"):
+                                          attempt_id=f"{generation_operation_id}:{provider_requests_used}") as scope:
                 emit_diagnostic("story_candidate", phase="provider", outcome="started",
                                 attempt=provider_requests_used, max_attempts=max_story_requests)
                 try:
@@ -1220,8 +1220,14 @@ class StoryGenerator:
                     raise
                 if first_candidate is None:
                     first_candidate = candidate
-                emit_diagnostic("story_candidate", phase="provider", outcome="passed", reason=kind,
-                                attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
+                # Synthetic release runs need the local length *before* rejection.
+                # Bytes cannot distinguish Chinese characters from English words.
+                emit_diagnostic(
+                    "story_candidate", phase="provider", outcome="passed", reason=kind,
+                    attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")),
+                    count=(measure_narrative_length(candidate, language)
+                           if scope.feature == "release_model_smoke" else None),
+                )
             whole_drafts.check(candidate)
             return candidate
 

@@ -117,6 +117,9 @@ class _Delivery:
         self.scheduled_rewrite_pending = False
         self.first_continued: Optional[bool] = None
         self.completed_prose = False
+        # Never serialized with player delivery metrics. Only the synthetic
+        # release check opts in and retains numeric measurements of returned drafts.
+        self.smoke_drafts: Optional[list[dict[str, Any]]] = None
 
     def complete_standalone(self, outcome: str, *, template: bool = False) -> None:
         """Opening and manual edits publish the final completed response."""
@@ -362,6 +365,14 @@ def observe_signal(signal: Mapping[str, Any]) -> None:
         current.candidate_prose_start = counts.prose_calls
         counts.option_fallback = counts.option_repaired = None
     elif event == "story_candidate" and outcome in {"passed", "failed"}:
+        if current.smoke_drafts is not None and signal.get("feature") == "release_model_smoke":
+            units, attempt, kind = signal.get("count"), signal.get("attempt"), signal.get("reason")
+            if (
+                outcome == "passed" and phase == "provider"
+                and type(units) is int and units > 0 and type(attempt) is int and attempt > 0
+                and kind in ("initial", "repair", "rewrite")
+            ):
+                current.smoke_drafts.append({"attempt": attempt, "kind": kind, "units": units})
         # A rejected revision still cost a generation. Count each logical attempt
         # once, excluding pre-dispatch refusal and extra transport retries.
         if counts.prose_calls == current.candidate_prose_start:

@@ -78,7 +78,10 @@ def test_other_prompts_remain_identical(language, level, day):
 
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize("quality", ["fast", "expert", "master"])
-def test_repeated_overflow_only_measures_the_attached_draft(language, quality):
+def test_repeated_overflow_only_measures_the_attached_draft(language, quality, caplog):
+    from src.ai.budgets import measure_narrative_length
+    from src.observability.diagnostics import diagnostic_context
+
     if language == "zh":
         story, options = _STORY, _OPTIONS
         lines = ("窗外的雨声渐渐响了。", "门前的行人停下脚步。", "林岚翻开了旧账本。")
@@ -98,8 +101,18 @@ def test_repeated_overflow_only_measures_the_attached_draft(language, quality):
     parts = [drafts[0], story, options] if quality == "fast" else [*drafts, story, _REVIEW, options]
     with round_settings(), round_transport(*parts, day=0, quality=quality, language=language) as session:
         generate, args, tracker, requests, chunks = session
-        event = generate(**args)
+        with diagnostic_context(feature="release_model_smoke"), caplog.at_level("INFO", logger="diagnostic"):
+            event = generate(**args)
 
+    rows = [r.event_data for r in caplog.records if r.name == "diagnostic" and r.msg == "story_candidate"]
+    passed = [row for row in rows if row["outcome"] == "passed"]
+    assert len(passed) == tracker.prose_calls
+    assert [(r["attempt"], r.get("count")) for r in passed] == [
+        (i, measure_narrative_length(text, language))
+        for i, text in enumerate(parts[:tracker.prose_calls], 1)
+    ]
+    assert all("count" not in r for r in rows if r["outcome"] != "passed")
+    assert not any(text in json.dumps(rows, ensure_ascii=False) for text in drafts + [story])
     assert event.event_description == story and chunks == [story]
     assert len(requests) == tracker.total_calls == len(parts)
     assert tracker.prose_calls == (2 if quality == "fast" else 4)
