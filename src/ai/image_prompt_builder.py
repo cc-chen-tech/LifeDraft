@@ -9,6 +9,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from config.prompts._helpers import _build_image_era_constraints
+from src.ai.prompt_sanitizer import trait_fields
 from src.ai.image_config import SENSITIVE_WORDS, get_scene_analyzer_config
 
 logger = logging.getLogger(__name__)
@@ -733,9 +734,7 @@ class DeepSeekPromptEnhancer:
             gender_info = character_settings.get("gender", {})
             if isinstance(gender_info, dict):
                 gender = gender_info.get("gender", "")
-            traits = character_settings.get("traits", {})
-            if isinstance(traits, dict):
-                personality = traits.get("personality", "")
+            personality = trait_fields(character_settings.get("traits")).get("personality", "")
 
         system_prompt = """你是一个专业的角色设计师和视觉描述专家。
 你的任务是基于给定的角色描述，生成一个详细、结构化的外貌特征锚点（Appearance Anchor）。

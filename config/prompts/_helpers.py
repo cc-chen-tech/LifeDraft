@@ -5,6 +5,7 @@ import re
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.ai.prompt_sanitizer import trait_fields
 from src.utils.financial_narrative import sanitize_authoritative_fact_records
 from src.game.story_origin import canonical_story_settings, dated_story_era
 
@@ -1618,7 +1619,7 @@ def _build_full_character_context(
 
     # Traits
     if "traits" in character_settings:
-        traits = character_settings["traits"]
+        traits = trait_fields(character_settings["traits"])
         if zh:
             char_parts.append(f"""个人特点：
 - 特点描述：{traits.get('traits_description', '')}
