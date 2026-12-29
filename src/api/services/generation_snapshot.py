@@ -129,7 +129,23 @@ def _matches_choice_row(raw: Any, state: PlayerState) -> bool:
     )
 
 
-def _saved_state(db: Session, game_id: int) -> PlayerState:
+def _generation_source(data: dict[str, Any]) -> Optional[PlayerState]:
+    """A weekly save with a stale event cannot authorize a new model request."""
+    state = PlayerState.from_dict(data)
+    if (
+        state._loaded_weekly_slot is not None
+        and isinstance(data.get("current_event_data"), dict)
+        and state.current_event_data is None
+    ):
+        # Migration correctly drops the settled mirror. Until that transition
+        # is durable, never mistake the physical record for an empty slot.
+        return None
+    return state
+
+
+def _saved_state(
+    db: Session, game_id: int, *, require_generation_source: bool = False
+) -> PlayerState:
     latest = (
         db.query(GameState.state_json)
         .filter_by(game_id=game_id)
@@ -143,7 +159,14 @@ def _saved_state(db: Session, game_id: int) -> PlayerState:
     # worker can clear the restored fields as it persists a summary.
     if latest:
         data = snapshot_profile(db, game_id, data)
-    return PlayerState.from_dict(data)
+    # An explicit resume, summary or ending reads the projected history.
+    # Only chapter generation needs the physical slot to authorize a write.
+    if not require_generation_source:
+        return PlayerState.from_dict(data)
+    state = _generation_source(data)
+    if state is None:
+        raise StaleGameState(STALE)
+    return state
 
 
 def require_current_event(
@@ -227,7 +250,8 @@ class GenerationSnapshot:
                 raise EventGenerationConflict(STALE)
             source = loop.player_state.model_copy(deep=True)
             data = get_game_db().load_game_state(game_id)
-            if data is None or not _same_chapter(source, PlayerState.from_dict(data)):
+            saved = _generation_source(data) if data is not None else None
+            if saved is None or not _same_chapter(source, saved):
                 raise EventGenerationConflict(STALE)
             draft = copy.copy(loop)
             draft.player_state = source.model_copy(deep=True)
@@ -362,7 +386,7 @@ class GenerationSnapshot:
         live = self.loop.player_state
 
         def guard(db: Session) -> bool:
-            latest = _saved_state(db, self.game_id)
+            latest = _saved_state(db, self.game_id, require_generation_source=True)
             if (
                 live is None
                 or live is not self.loop.player_state
