@@ -679,3 +679,113 @@ def test_broken_unrelated_portrait_cannot_hide_the_legal_image_with_the_same_nam
     with SessionLocal() as db:
         (card,) = CollectionService(db).get_collection(game, state).characters
         assert card.image_fingerprint == old.fingerprint()
+
+
+_LEGACY_LANGUAGES = [("zh", "陆明", "木盒"), ("en", "Alex", "Wooden box")]
+
+
+def _legacy_display_only(factory, game, name, item, image_id):
+    from src.services.image.collection_keys import visible_card_images
+
+    with factory() as db:
+        head = db.query(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc()).first()
+        assert head.state_json["save_branch"] == "restored"
+        assert "_collection_rewind" not in head.state_json
+        assert [image.image_id for _, _, image in visible_card_images(
+            db, game, player_name=name, image_type="item", entity_name=item, branch="restored",
+        )] == [image_id]
+        assert head.collection_images is None
+        assert db.query(GameState).filter(
+            GameState.state_id == head.state_id, GameState.collection_images.is_(None),
+        ).count() == 1
+
+
+@pytest.mark.parametrize("language,name,item", _LEGACY_LANGUAGES)
+@pytest.mark.parametrize("route", ["progress", "state", "manual", "edit", "origin"])
+def test_legacy_branch_art_remains_visible_without_certifying_it(language, name, item, route):
+    from src.api.services.collection_edits import collection_edit
+    from src.api.session_store import GameLoopSession
+    from src.game.game_loop import GameLoop
+    from tests.test_story_origin_media_invalidation_db import _legacy_origin_state
+
+    user, game = _create_owned_fixture(language=language)
+    player = PlayerState.from_dict({
+        **_legacy_origin_state(), "save_branch": "restored", "player_name": name,
+        "items": {item: {"description": item}},
+    })
+    with SessionLocal.begin() as db:
+        db.add(GameState(game_id=game, week=player.week, age=player.age, state_json=player.to_dict()))
+    old = asset(game, "item", item, f"item_{item}")
+    _legacy_display_only(SessionLocal, game, name, item, old.image_id)
+    repo = StateRepository()
+    if route == "progress":
+        assert repo.save_game_progress(game, player)
+    elif route == "state":
+        repo.save_state(game, player)
+    elif route == "manual":
+        assert SavePointRepository().create_save_point(game, user, player)
+    elif route == "edit":
+        loop = GameLoop(language=language)
+        loop.player_state = player
+        try:
+            session = GameLoopSession(loop, game, user)
+            with collection_edit(game, session, player, {("items", item)}, generating=False) as draft:
+                draft.items[item]["description"] = f"{item} 2"
+        finally:
+            loop.shutdown()
+            loop.ai_generator.ai_client.client.close()
+    else:
+        player.character_settings["story_origin"]["revision"] = 2
+        with SessionLocal() as db:
+            repo.save_story_origin_progress_in_session(db, game, user, player, expected_revision=1)
+    _legacy_display_only(SessionLocal, game, name, item, old.image_id)
+    assert SavePointRepository().create_save_point(game, user, player)
+    _legacy_display_only(SessionLocal, game, name, item, old.image_id)
+
+
+@pytest.mark.parametrize("language,name,item", _LEGACY_LANGUAGES)
+def test_daily_projection_never_adopts_uncertain_legacy_art(temp_db_file, language, name, item):
+    from src.database.models import Game
+    from src.services.daily_world_projection import DailyWorldProjectionService
+    from tests.test_daily_projection_serial_apply import _seed_game
+
+    game, factory = _seed_game(temp_db_file[0])
+    with factory.begin() as db:
+        row = db.query(GameState).filter_by(game_id=game).one()
+        db.get(Game, game).language = language
+        row.state_json = {
+            **row.state_json, "items": {item: {}}, "player_name": name, "save_branch": "restored",
+        }
+        old = Image(game_id=game, image_type="item", entity_name=item, storage_path="old.png", prompt_text="old")
+        db.add(old)
+        db.flush()
+        image_id = old.image_id
+    assert DailyWorldProjectionService(session_factory=factory).apply_ready_for_game(game) == 1
+    _legacy_display_only(factory, game, name, item, image_id)
+
+
+@pytest.mark.parametrize("language,name,item", _LEGACY_LANGUAGES)
+def test_legacy_branch_binds_only_verified_visible_new_art(language, name, item):
+    from src.database.collection_snapshot import record_publication
+
+    user, game = _create_owned_fixture(language=language)
+    player = PlayerState(player_name=name, items={item: {}, "A": {}}, save_branch="restored")
+    with SessionLocal.begin() as db:
+        db.add(GameState(game_id=game, age=player.age, week=player.week, state_json=player.to_dict()))
+    fresh = asset(game, "item", item, f"item_{item}")
+    peer = asset(game, "item", "A", "item_A")
+    with SessionLocal.begin() as db:
+        record_publication(db.get(Image, fresh.image_id), "restored")
+        record_publication(db.get(Image, peer.image_id), "different")
+    points = SavePointRepository()
+    for _ in range(2):
+        point = points.create_save_point(game, user, player)
+        source, _ = points.select_save_point(point, user)
+        assert [ref.image_id for ref in source.images] == [fresh.image_id]
+        assert source.knows_collection_card("item", item)
+        assert not source.knows_collection_card("item", "A")
+    # A higher-ranked legacy row is visible to the old reader. Do not record
+    # either that uncertain version or a verified but hidden one in its place.
+    late = asset(game, "item", item, f"item_{item}")
+    assert points.create_save_point(game, user, player)
+    _legacy_display_only(SessionLocal, game, name, item, late.image_id)

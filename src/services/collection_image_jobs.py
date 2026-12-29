@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from config.prompts._helpers import scene_era_label
 from src.api.schemas import CollectionImageStatus
 from src.api.session_store import GameLoopSession, session_store
+from src.database.collection_snapshot import branch_visibility, record_publication
 from src.database.models import CollectionImageJob as Job, GameState
 from src.database.models import (
     Game, Image, PortraitCandidateBatch, PortraitCandidateSlot, PortraitSelection, SessionLocal,
@@ -281,8 +282,8 @@ def _saved_scope(db: Session, game_id: int, source_branch: str) -> str:
     return _story_scope(row[0], {"story_origin": row[1]})
 
 
-def _saved_player_name(db: Session, game_id: int) -> str:
-    """Resolve just the role needed for a completed character receipt."""
+def saved_player_name(db: Session, game_id: int) -> str:
+    """Resolve the player for receipts and legacy character list rows."""
     state, initial = GameState.state_json, Game.initial_state
     head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).correlate(None)
     row = (
@@ -302,10 +303,11 @@ def _saved_player_name(db: Session, game_id: int) -> str:
 
 
 def _card_image(
-    db: Session, game_id: int, kind: str, name: str, player_name: str, *, for_write: bool = False,
+    db: Session, game_id: int, kind: str, name: str, player_name: str, *,
+    for_write: bool = False, branch: Optional[str] = None,
 ) -> Optional[Image]:
     for _, _, image in visible_card_images(
-        db, game_id, player_name=player_name, image_type=kind, entity_name=name, for_write=for_write,
+        db, game_id, player_name=player_name, image_type=kind, entity_name=name, for_write=for_write, branch=branch,
     ):
         return image
     return None
@@ -322,8 +324,8 @@ def image_status(
     if job.status == "succeeded":
         # SQLite can reuse an image ID after deletion, even for the same name.
         kind = str(job.entity_type)
-        player = _saved_player_name(db, game_id) if kind == "character" else ""
-        image = _card_image(db, game_id, kind, str(job.name), player)
+        player = saved_player_name(db, game_id) if kind == "character" else ""
+        image = _card_image(db, game_id, kind, str(job.name), player, branch=source_branch)
         if (
             image is None
             or image.image_id != job.image_id
@@ -439,7 +441,7 @@ def _current_origin(
     if game is None:
         return None
     player = state.player_name or (state.character_settings or {}).get("player_name", "")
-    image = _card_image(db, command.game_id, command.kind, command.name, player, for_write=True)
+    image = _card_image(db, command.game_id, command.kind, command.name, player, for_write=True, branch=state.save_branch)
     return ImageWriteOrigin.capture(image, game) if image else None
 
 
@@ -578,6 +580,15 @@ def _publish(
             candidate.is_primary = previous.is_primary
         else:
             retire_collection_images(db, command.game_id, [previous])
+    elif source.state.save_branch and asset.entity_key == "player_main":
+        # A user explicitly replaced a blank, unverified portrait. Preserve the
+        # pre-rewind choice until the new image succeeds, then switch atomically.
+        if branch_visibility(db, command.game_id, source.state.save_branch) is not None:
+            db.query(PortraitSelection).filter_by(game_id=command.game_id).update(
+                {"image_id": asset.image_id, "is_user_selected": False}, synchronize_session=False
+            )
+            candidate.is_primary = True
+    record_publication(candidate, source.state.save_branch)
     candidate.is_active = True
     job.source_scope = _scope(source.state)
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None

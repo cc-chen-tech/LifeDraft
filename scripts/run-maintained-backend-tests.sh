@@ -102,6 +102,9 @@ maintained_tests=(
   tests/test_collection_release_commit.py
   tests/test_collection_snapshot_release.py
   tests/test_collection_snapshot_batch.py
+  tests/test_collection_snapshot_restore.py
+  tests/test_collection_rewind_delivery.py
+  tests/test_portrait_rewind_branch.py
   tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py
   tests/test_shift_left_e2e_contract_no_mock.py

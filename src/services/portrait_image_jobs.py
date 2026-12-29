@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from sqlalchemy.orm import Session
 
+from src.database.collection_snapshot import branch_visibility, record_publication
 from src.database.models import (Game, GameState, Image,
                                  PortraitImageGenerationJob, PortraitCandidateSlot, PortraitSelection, SessionLocal)
 from src.services.image import ImageContentError, ImageProviderServiceError, ImageServiceError, PortraitReferenceUnavailable
@@ -85,22 +86,26 @@ def _claim_portrait_job(db, job):
     return True
 
 
-def _current_origin_revision(db: Session, game_id: int) -> Optional[int]:
+def _portrait_source(db: Session, game_id: int) -> tuple[Optional[int], Optional[str]]:
     latest = (
-        db.query(GameState)
+        db.query(GameState.state_json)
         .filter(GameState.game_id == game_id)
         .order_by(GameState.state_id.desc())
         .first()
     )
     if latest is not None:
-        state = latest.state_json or {}
+        state = latest[0] or {}
     else:
         game = db.query(Game).filter(Game.game_id == game_id).first()
         state = game.initial_state if game is not None else {}
     settings = state.get("character_settings") if isinstance(state, dict) else None
     origin = settings.get("story_origin") if isinstance(settings, dict) else None
     revision = origin.get("revision") if isinstance(origin, dict) else None
-    return int(revision) if isinstance(revision, int) and not isinstance(revision, bool) else None
+    branch = state.get("save_branch") if isinstance(state, dict) else None
+    return (
+        int(revision) if isinstance(revision, int) and not isinstance(revision, bool) else None,
+        branch if isinstance(branch, str) and branch else None,
+    )
 
 
 def _job_origin_revision(request: dict[str, Any]) -> Optional[int]:
@@ -111,7 +116,11 @@ def _job_origin_revision(request: dict[str, Any]) -> Optional[int]:
     return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _origin_is_current(db: Session, job: PortraitImageGenerationJob) -> bool:
+def _origin_is_current(
+    db: Session, job: Optional[PortraitImageGenerationJob], *, selected_slot: bool = False
+) -> bool:
+    if job is None:
+        return False
     game = db.query(Game.user_id, Game.created_at).filter_by(game_id=job.game_id).first()
     # Match verify_game_ownership for authenticated jobs on legacy, unassigned saves.
     if game is None or (game.user_id is not None and game.user_id != job.user_id):
@@ -120,9 +129,12 @@ def _origin_is_current(db: Session, job: PortraitImageGenerationJob) -> bool:
         return False
     request = job.request_json or {}
     requested = _job_origin_revision(request)
-    if "origin_revision" in request:
-        return requested == _current_origin_revision(db, int(job.game_id))
-    return requested is None or requested == _current_origin_revision(db, int(job.game_id))
+    revision, branch = _portrait_source(db, int(job.game_id))
+    # A restored portrait may still own a ready slot from an older branch.
+    # That permits editing the selected image, never resuming its old job.
+    if not selected_slot and request.get("save_branch") != branch:
+        return False
+    return requested == revision or ("origin_revision" not in request and requested is None)
 
 
 def _mark_superseded(db: Session, job: PortraitImageGenerationJob) -> None:
@@ -139,6 +151,9 @@ def _source_portrait(db, game_id, request):
     image = db.get(Image, int(request["source_image_id"]), populate_existing=True)
     if (image is None or image.game_id != game_id or not image.is_active
             or image.image_type != "character" or image.entity_key != "player_main"):
+        return None
+    scope = branch_visibility(db, game_id)
+    if scope is not None and not scope.permits("player", image):
         return None
     expected = request.get("source_fingerprint")
     if expected is not None and expected != StoredImage.capture(image).fingerprint():
@@ -171,7 +186,10 @@ class PortraitImageJobService:
     ) -> tuple[PortraitImageGenerationJob, bool]:
         request_json = dict(request_json)
         game_id = int(request_json["game_id"])
-        current_revision = _current_origin_revision(self.db, game_id)
+        current_revision, branch = _portrait_source(self.db, game_id)
+        request_json.pop("save_branch", None)
+        if branch:
+            request_json["save_branch"] = branch
         if current_revision is not None or request_json.get("operation") in (
             "regenerate", "regenerate_fresh"
         ):
@@ -238,7 +256,7 @@ class PortraitImageJobService:
     def latest_for_game(
         self, user_id: int, game_id: int
     ) -> Optional[PortraitImageGenerationJob]:
-        return (
+        job = (
             self.db.query(PortraitImageGenerationJob)
             .filter(
                 PortraitImageGenerationJob.user_id == user_id,
@@ -248,6 +266,7 @@ class PortraitImageJobService:
             .order_by(PortraitImageGenerationJob.created_at.desc())
             .first()
         )
+        return job if _origin_is_current(self.db, job) else None
 
 
 def requeue_interrupted_portrait_jobs(db: Session) -> list[int]:
@@ -448,6 +467,7 @@ def run_portrait_image_job(
                 db.query(PortraitSelection).filter_by(
                     game_id=job.game_id, image_id=int(request["source_image_id"])).update(
                         {"image_id": candidate.image_id}, synchronize_session=False)
+        record_publication(candidate, request.get("save_branch"))
         candidate.is_active = True
         retired = [StoredImage.capture(image) for image in old_images]
         completed_image_id = asset.image_id
