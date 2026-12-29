@@ -12,7 +12,7 @@ from src.ai.budgets import (
 )
 from src.observability.diagnostics import emit_diagnostic
 from src.observability.story_policy_shadow import observe_story
-from src.observability.story_delivery import note_edit_overlength
+from src.observability.story_delivery import note_overlength
 
 
 class StoryTooLongError(ValueError):
@@ -181,8 +181,10 @@ def generate_bounded_prose(
                 phase="length", old_action="reject", language=budget.language, owner=shadow_owner,
                 budget=budget, protected_prefix=preview,
             )
-        if correction and budget.operation == GenerationOperation.REWRITE:
-            note_edit_overlength()
+        if correction and (
+            budget.operation == GenerationOperation.REWRITE or budget.kind == NarrativeKind.CONTINUATION
+        ):
+            note_overlength()
         if opening:
             codes = ["story_too_long"] if correction else []
             if changed:

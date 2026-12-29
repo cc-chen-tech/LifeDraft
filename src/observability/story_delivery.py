@@ -15,11 +15,16 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Iterator, Mapping, Optional, TypeVar
 
+from typing_extensions import ParamSpec
+
 _LOG = logging.getLogger("story.delivery")
 MODELS = {"deepseek-v4-flash", "deepseek-v4-pro", "gpt-4", "gpt-4o-mini", "gpt-4o"}
 EDITS = {"whole_edit", "selected_edit"}
+WEEKLY_CHOICES = {"weekly_choice", "weekly_custom_choice"}
+_STANDALONE = {*EDITS, *WEEKLY_CHOICES, "opening"}
 ENTRIES = {
     *EDITS,
+    *WEEKLY_CHOICES,
     "opening",
     "daily",
     "first_day",
@@ -107,6 +112,7 @@ class _Delivery:
         self.claimed = entry not in {"prefetch", "demanded_prefetch"}
         self.finished = False
         self.counts = _Counts()
+        self.model_lock = threading.Lock()
         self.candidate_prose_start = 0
         self.scheduled_rewrite_pending = False
         self.first_continued: Optional[bool] = None
@@ -128,8 +134,8 @@ class _Delivery:
         self.finish(outcome)
 
     def finish(self, outcome: str) -> None:
-        if self.group["entry"] in EDITS and not self.counts.calls:
-            # Validation conflicts and replayed edits never start generation.
+        if self.group["entry"] in EDITS | WEEKLY_CHOICES and not self.counts.calls:
+            # A local conflict or a saved receipt is not a model job.
             return
         if self.finished or not self.claimed:
             return
@@ -147,8 +153,9 @@ class _Delivery:
 
 _CURRENT: ContextVar[Optional[_Delivery]] = ContextVar("story_delivery", default=None)
 _PHASE: ContextVar[str] = ContextVar("story_delivery_phase", default="other")
-_RESUME_THREAD: ContextVar[Optional[int]] = ContextVar("story_delivery_resume", default=None)
+_DELIVERY_THREAD: ContextVar[Optional[int]] = ContextVar("story_delivery_thread", default=None)
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
 
 
 def _current() -> Optional[_Delivery]:
@@ -156,7 +163,7 @@ def _current() -> Optional[_Delivery]:
     if current is None or current.finished:
         return None
     thread = threading.get_ident()
-    if current.owner != thread and (current.counts.incomplete or thread != _RESUME_THREAD.get()):
+    if current.owner != thread and (current.counts.incomplete or thread != _DELIVERY_THREAD.get()):
         return None
     return current
 
@@ -186,19 +193,19 @@ def model_phase(name: str) -> Iterator[None]:
         _PHASE.reset(token)
 
 
-def bind_resume_options(work: Callable[[], _T]) -> Callable[[], _T]:
+def bind_delivery_worker(work: Callable[_P, _T]) -> Callable[_P, _T]:
     """Only the explicitly awaited child worker may inherit this delivery."""
     current = _current()
     if current is None:
         return work
 
-    def run() -> _T:
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> _T:
         scope = _CURRENT.set(current)
-        owner = _RESUME_THREAD.set(threading.get_ident())
+        owner = _DELIVERY_THREAD.set(threading.get_ident())
         try:
-            return work()
+            return work(*args, **kwargs)
         finally:
-            _RESUME_THREAD.reset(owner)
+            _DELIVERY_THREAD.reset(owner)
             _CURRENT.reset(scope)
 
     return run
@@ -238,9 +245,9 @@ def scheduled_result(*, overlength: bool = False, template: bool = False) -> Non
         counts.option_repaired = bool(counts.option_repaired)
 
 
-def note_edit_overlength() -> None:
+def note_overlength() -> None:
     current = _current()
-    if current is not None and current.group["entry"] in EDITS:
+    if current is not None and current.group["entry"] in _STANDALONE:
         current.counts.overlength = True
 
 
@@ -250,6 +257,12 @@ def observe_model(event: Mapping[str, Any]) -> None:
         return
     if event.get("phase") != "provider" or event.get("provider") != "openai-compatible":
         return
+    # Weekly summary and fact extraction are awaited in parallel.
+    with current.model_lock:
+        _record_provider_call(current, event)
+
+
+def _record_provider_call(current: _Delivery, event: Mapping[str, Any]) -> None:
     counts = current.counts
     model = _choice(event.get("model"), MODELS)
     counts.model = model if counts.model in ("none", model) else "mixed"
@@ -261,7 +274,7 @@ def observe_model(event: Mapping[str, Any]) -> None:
             # The first send owns the rewrite, even if it fails or the SDK retries.
             counts.rewrites += 1
             current.scheduled_rewrite_pending = False
-        if current.group["entry"] in EDITS or current.group["entry"] == "opening":
+        if current.group["entry"] in _STANDALONE:
             # Each new client call starts a draft, including a failed repair.
             # Retries and echoed continuations belong to the same draft.
             if not event.get("retry_index") and not event.get("continuation_index"):
@@ -411,14 +424,15 @@ class SubscriberWait:
         )
         self.group["configured_model"] = _choice(configured, MODELS)
         self.group["transport"] = _choice(transport, {"sse", "sync"})
+        self.source = "unresolved"
 
-    def finish(self, source: str, outcome: str = "delivered") -> None:
+    def finish(self, source: Optional[str] = None, outcome: str = "delivered") -> None:
         _write(
             "story_wait",
             self.start,
             {
                 **self.group,
-                "source": _choice(source, WAIT_SOURCES),
+                "source": _choice(self.source if source is None else source, WAIT_SOURCES),
                 "outcome": _choice(outcome, {"delivered", "failed", "timeout"}),
             },
         )

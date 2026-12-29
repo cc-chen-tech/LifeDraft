@@ -52,7 +52,7 @@ from src.game.relationship_authority import (
 )
 from src.observability.story_policy_shadow import observe_story
 from src.observability.story_delivery import (
-    bind_resume_options,
+    bind_delivery_worker,
     model_phase,
     note_existing,
     scheduled_attempt,
@@ -836,7 +836,7 @@ class RoundEventGenerator:
         executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="options-resume"
         )
-        future = executor.submit(bind_resume_options(call_options_generator))
+        future = executor.submit(bind_delivery_worker(call_options_generator))
         try:
             result = future.result(timeout=self._OPTIONS_ONLY_TIMEOUT)
             note_existing(options_only=True)

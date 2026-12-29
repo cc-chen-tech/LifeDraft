@@ -1194,6 +1194,7 @@ async def stream_choice(
             custom_text=custom_text if is_custom else None,
             event_id=event_id, revision=revision, reconnect=last_event_id is not None,
         )
+    wait = SubscriberWait(game_loop, "sse", weekly_request.entry) if weekly_request else None
     closed = [False]
 
     def status_cb(status):
@@ -1209,9 +1210,9 @@ async def stream_choice(
 
     def _run_locked():
         try:
-            if weekly_request is not None:
+            if weekly_request is not None and wait is not None:
                 result_holder[0] = settle_weekly_choice(
-                    game_loop, game_id, session, weekly_request, status_cb
+                    game_loop, game_id, session, weekly_request, status_cb, wait=wait
                 )
             elif is_custom:
                 raise ValueError("custom_choice_disabled")
@@ -1249,6 +1250,7 @@ async def stream_choice(
     # Heartbeat + timeout: use module-level constants
     last_event_time = asyncio.get_event_loop().time()
 
+    timed_out = False
     while True:
         try:
             event_type, data = await asyncio.wait_for(
@@ -1259,6 +1261,8 @@ async def stream_choice(
             # Check if overall timeout exceeded
             elapsed = asyncio.get_event_loop().time() - last_event_time
             if elapsed > SSE_STREAM_TIMEOUT:
+                closed[0] = True
+                timed_out = True
                 error_holder[0] = TimeoutError("Timeout processing choice")
                 break
             # Send heartbeat to keep connection alive
@@ -1281,9 +1285,13 @@ async def stream_choice(
                     raise EventGenerationConflict(STALE)
 
         if error_holder[0] is not None:
+            if wait is not None:
+                wait.finish(outcome="timeout" if timed_out else "failed")
             yield make_sse_event("error", {"error": str(error_holder[0])})
             return
         if result is None:
+            if wait is not None:
+                wait.finish(outcome="failed")
             yield make_sse_event("error", {"error": "No result from choice processing"})
             return
         if (
@@ -1299,9 +1307,13 @@ async def stream_choice(
     except EventGenerationConflict as exc:
         if source_branch is None:
             await asyncio.to_thread(discard_rewound_session, session, game_loop)
+        if wait is not None:
+            wait.finish(outcome="failed")
         yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
         return
     except (SQLAlchemyError, StoryDeliveryUnavailable) as exc:
+        if wait is not None:
+            wait.finish(outcome="failed")
         # A receipt may already be committed. Keep its owner for a safe retry.
         logger.warning("Choice delivery check unavailable error_type=%s", type(exc).__name__)
         yield make_sse_event("error", {
@@ -1310,6 +1322,8 @@ async def stream_choice(
             "retryable": True,
         })
         return
+    if wait is not None:
+        wait.finish()
     yield make_sse_event("complete", result)
 
 

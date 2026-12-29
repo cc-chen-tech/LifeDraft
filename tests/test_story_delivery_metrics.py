@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -886,3 +887,184 @@ def test_edit_only_counts_committed_revisions_and_no_replay_jobs(
         assert len(waits) == waits[0]["failed"] == 1
     else:
         assert {s["source"] for s in waits} == {"generated", "replayed"}
+
+
+_WEEKLY_EFFECTS = '{"mood":1,"knowledge":0,"energy":0}'
+_WEEKLY_SUMMARY = (
+    '{"summary":"守军巡查粮道。","fact_updates":[],"dynamic_facts":[],'
+    '"facts":[],"event_concluded":true,"items":[],"characters":[],"landmarks":[]}'
+)
+
+
+@contextmanager
+def choice_game(
+    *parts: str, daily: bool = False
+) -> Iterator[tuple[GameLoopSession, int, dict[str, str], list[str]]]:
+    from src.ai.models import GameEvent
+    from src.api.deps import create_token
+    from src.api.session_store import session_store
+
+    with origin(*parts, day=1 if daily else None) as (loop, game_id, user, calls):
+        event = GameEvent(
+            event_description="于谦正沿山路前往城楼。", event_id="tower", revision=1,
+            story_date="1421-04-11" if daily else "", options=json.loads(OPTIONS)["options"],
+        )
+        loop.current_event = event
+        loop.player_state.current_event_data = event.model_dump()
+        assert get_game_db().save_game_progress(game_id, loop.player_state)
+        session = session_store.put(game_id, loop, user_id=user, language="zh")
+        try:
+            yield session, game_id, {"Authorization": f"Bearer {create_token(user)}"}, calls
+        finally:
+            session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
+def test_weekly_choice_model_calls_include_both_awaited_workers_but_not_replays(
+    game: Any, delivered: io.StringIO, client: Any, stream: bool, custom: bool
+) -> None:
+    from scripts.story_delivery_report import report
+
+    action = "沿着城墙查看粮道。"
+    route = "custom-choice" if custom else "choice"
+    parts = ([_WEEKLY_EFFECTS] if custom else []) + [STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY]
+    with choice_game(*parts) as (_, game_id, headers, calls):
+        url = f"/api/games/{game_id}/{route}" + ("" if stream else "-sync")
+        payload = {"custom_text": action} if custom else {"option_index": 0}
+        first = client.post(url, headers=headers, json=payload)
+        assert first.status_code == 200 and STORY[:12] in first.text
+        if stream:
+            headers = {**headers, "Last-Event-ID": "0"}
+        replay = client.post(url, headers=headers, json=payload)
+        assert replay.status_code == 200 and STORY[:12] in replay.text
+        assert "event: story" not in replay.text
+        assert len(calls) == len(parts)
+        raw = delivered.getvalue()
+        assert all(v not in raw for v in (STORY[:10], action, "于谦", "tower", "game_id", "user_id"))
+        rows = [json.loads(line) for line in raw.splitlines()]
+        (job,) = (r for r in rows if r["event"] == "story_delivery")
+        entry = "weekly_custom_choice" if custom else "weekly_choice"
+        assert job["entry"] == entry and job["outcome"] == "delivered"
+        assert job["calls"] == job["usage_calls"] == len(calls)
+        assert job["known_tokens"] == 11 * len(calls)
+        assert job["prose_calls"] == job["validation_calls"] == 1
+        assert job["option_calls"] == 0 and job["option_fallback"] is None
+        assert job["body_source"] == "model" and job["first_retained"] is True
+        waits = [r for r in rows if r["event"] == "story_wait"]
+        assert [w["source"] for w in waits] == ["generated", "replayed"]
+        assert all(w["entry"] == entry and w["outcome"] == "delivered" for w in waits)
+        assert all(w["transport"] == ("sse" if stream else "sync") for w in waits)
+        result = report(iter([io.BytesIO(raw.encode())]), None, None)
+        (group,) = result["deliveries"]
+        assert group["entry"] == entry and group["first_direct"]["rate"] == 1
+        assert group["option_fallback"]["rate"] is None
+        assert group["usage"]["cost_per_success"] is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_weekly_choice_save_refusal_counts_spend_without_a_delivery(
+    game: Any, delivered: io.StringIO, client: Any, stream: bool
+) -> None:
+    with choice_game(STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY) as (_, game_id, headers, calls):
+        with game.begin() as db:
+            db.exec_driver_sql(
+                "CREATE TRIGGER refuse BEFORE INSERT ON game_states "
+                "BEGIN SELECT RAISE(FAIL, 'private'); END"
+            )
+        url = f"/api/games/{game_id}/choice" + ("" if stream else "-sync")
+        response = client.post(url, headers=headers, json={"option_index": 0})
+        assert response.status_code == 503 or "event: error" in response.text
+        assert STORY[:12] not in response.text and len(calls) == 4
+        assert "private" not in delivered.getvalue()
+        rows = [json.loads(line) for line in delivered.getvalue().splitlines()]
+        (job,) = (r for r in rows if r["event"] == "story_delivery")
+        (wait,) = (r for r in rows if r["event"] == "story_wait")
+        assert wait["outcome"] == job["outcome"] == "failed"
+        assert job["calls"] == 4 and job["known_tokens"] == 44
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_local_daily_settlement_never_counts_as_generated_weekly_prose(
+    game: Any, delivered: io.StringIO, client: Any, stream: bool
+) -> None:
+    from src.services.entity_recognition_service import clear_entity_recognition_cache
+
+    clear_entity_recognition_cache()
+    with choice_game(*([_WEEKLY_SUMMARY] * 3), daily=True) as (session, game_id, headers, calls):
+        url = f"/api/games/{game_id}/choice" + ("" if stream else "-sync")
+        response = client.post(
+            url, headers=headers, json={"option_index": 0, "event_id": "tower", "revision": 1}
+        )
+        assert response.status_code == 200 and "event: error" not in response.text
+        session.game_loop._daily_postprocessor.shutdown(wait=True)
+        assert len(calls) == 3
+        assert delivered.getvalue() == ""
+
+
+@pytest.mark.asyncio
+async def test_shared_weekly_subscriber_checks_the_saved_version_after_story_frame(
+    game: Any, delivered: io.StringIO
+) -> None:
+    from src.api.routers.gameplay.sse_helpers import stream_choice
+
+    parts = ["雨" * 1600 + "。", STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY]
+    with choice_game(*parts) as (session, game_id, _, calls):
+        loop = session.game_loop
+        owner = stream_choice(loop, 0, game_id, session)
+        shared = stream_choice(loop, 0, game_id, session)
+        # Both subscriptions capture the source before either worker starts.
+        assert "preparing" in await anext(owner)
+        assert "preparing" in await anext(shared)
+        owner_frames = [frame async for frame in owner]
+        assert "event: complete" in owner_frames[-1]
+        async for frame in shared:
+            if "event: story" in frame:
+                break
+        else:
+            pytest.fail("Shared subscriber did not receive committed prose")
+        assert loop.player_state is not None
+        restored = loop.player_state.model_copy(deep=True)
+        restored.resume_view = None
+        assert get_game_db().save_game_progress(game_id, restored)
+        terminal = [frame async for frame in shared]
+        assert len(terminal) == 1 and "STALE_EVENT_REVISION" in terminal[0]
+        rows = [json.loads(line) for line in delivered.getvalue().splitlines()]
+        (job,) = (r for r in rows if r["event"] == "story_delivery")
+        assert job["outcome"] == "delivered" and job["calls"] == len(calls) == 5
+        assert job["prose_calls"] == 2 and job["repairs"] == 1
+        assert job["overlength"] and not job["first_retained"]
+        assert [(r["source"], r["outcome"]) for r in rows if r["event"] == "story_wait"] == [
+            ("generated", "delivered"), ("shared", "failed")
+        ]
+
+
+@pytest.mark.asyncio
+async def test_weekly_subscriber_timeout_has_one_terminal_while_worker_still_commits(
+    game: Any, delivered: io.StringIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.api.routers.gameplay import sse_helpers
+
+    monkeypatch.setattr(sse_helpers, "HEARTBEAT_INTERVAL", 0.01)
+    monkeypatch.setattr(sse_helpers, "SSE_STREAM_TIMEOUT", 0.03)
+    with choice_game(STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY) as (session, game_id, _, calls):
+        lock = sse_helpers._get_game_state_lock(game_id)
+        with lock:
+            stream = sse_helpers.stream_choice(session.game_loop, 0, game_id, session)
+            frames = [frame async for frame in stream]
+            assert sum("event: error" in frame for frame in frames) == 1
+            assert "Timeout processing choice" in frames[-1] and not calls
+
+        async def wait_for_commit() -> None:
+            while not any(
+                json.loads(line)["event"] == "story_delivery"
+                for line in delivered.getvalue().splitlines()
+            ):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(wait_for_commit(), timeout=10)
+        rows = [json.loads(line) for line in delivered.getvalue().splitlines()]
+        (job,) = (r for r in rows if r["event"] == "story_delivery")
+        (wait,) = (r for r in rows if r["event"] == "story_wait")
+        assert job["outcome"] == "delivered" and job["calls"] == len(calls) == 4
+        assert wait["source"] == "unresolved" and wait["outcome"] == "timeout"

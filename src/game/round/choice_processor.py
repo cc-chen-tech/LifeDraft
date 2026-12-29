@@ -15,6 +15,7 @@ from src.game.narrative_manager import NarrativeManager
 from src.game.continuity_ledger import ContinuityLedger
 from src.game.effects import normalize_gameplay_effects
 from src.game.world_model_updater import WorldModelUpdater
+from src.observability.story_delivery import bind_delivery_worker
 
 if TYPE_CHECKING:
     from src.ai.generator import EventGenerator
@@ -270,7 +271,7 @@ class RoundChoiceProcessor:
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             combined_future = executor.submit(
-                self.story_service.compress_and_extract,
+                bind_delivery_worker(self.story_service.compress_and_extract),
                 full_story,
                 choice_text,
                 pending_storylines,
@@ -278,7 +279,7 @@ class RoundChoiceProcessor:
                 character_habits,
             )
             analyzer_future = executor.submit(
-                WorldModelUpdater.run_story_analyzer,
+                bind_delivery_worker(WorldModelUpdater.run_story_analyzer),
                 player_state,
                 full_story,
                 choice_text,
