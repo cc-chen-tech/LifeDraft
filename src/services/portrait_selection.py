@@ -2,6 +2,7 @@
 
 from typing import Optional, cast
 
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -34,7 +35,7 @@ def _selected_portrait_query(db: Session, game_id: int) -> Query[Image]:
             Image.image_type == "character",
             Image.entity_key == "player_main",
             Image.is_active.is_(True),
-            selected | Image.is_primary.is_(True),
+            or_(selected, Image.is_primary.is_(True)),
         )
         .order_by(selected.desc(), Image.created_at.desc(), Image.image_id.desc())
     )
