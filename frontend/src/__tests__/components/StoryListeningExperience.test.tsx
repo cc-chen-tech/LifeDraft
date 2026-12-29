@@ -19,6 +19,7 @@ jest.mock("@/lib/api", () => ({
       updateSettings: jest.fn(),
       requestReading: jest.fn(),
       lookupHistoryCast: jest.fn(),
+      lookupCurrent: jest.fn(),
       getJob: jest.fn(),
       getProgress: jest.fn(),
       updateProgress: jest.fn(),
@@ -252,6 +253,42 @@ describe("StoryListeningExperience", () => {
     const audio = document.querySelector("audio")!;
     fireEvent.loadedMetadata(audio);
     expect(audio.currentTime).toBe(progress ? 4.75 : 0);
+  });
+
+  it.each(["before reveal", "after reveal", "different recording"])("keeps speculative cast audio muted when confirmation changes (%s)", async scenario => {
+    const checked = deferred<Awaited<ReturnType<typeof voiceApi.requestReading>>>();
+    voiceApi.getCast.mockResolvedValue({ enabled: true, revision: 2, actors: [] });
+    voiceApi.lookupCurrent.mockResolvedValueOnce({ job_id: 19, status: "ready", segments, progress: null } as never);
+    voiceApi.requestReading.mockReturnValueOnce(checked.promise);
+    const chapter = (provisional: boolean, deferPlayback: boolean) => (
+      <StoryListeningExperience context={context} storyText={context.text} provisional={provisional}
+        deferPlayback={deferPlayback} options={[]} onSelectChoice={jest.fn()} />
+    );
+    const view = render(chapter(true, true));
+    await waitFor(() => expect(document.querySelector("audio")).not.toBeNull());
+    const old = document.querySelector("audio")!;
+    expect(old.muted).toBe(true);
+    expect(voiceApi.requestReading).not.toHaveBeenCalled();
+    view.rerender(chapter(false, scenario === "before reveal"));
+    await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(1));
+    fireEvent.loadedMetadata(old);
+    fireEvent.canPlay(old);
+    expect(play).not.toHaveBeenCalled();
+    if (scenario === "different recording") {
+      await act(async () => checked.resolve({ job_id: 20, status: "ready", progress: null,
+        segments: segments.map(segment => ({ ...segment, audio_url: "/final.mp3" })),
+      } as never));
+      expect(document.querySelector("audio")).toHaveAttribute("src", "/final.mp3");
+      expect(play.mock.instances).toEqual([document.querySelector("audio")]);
+    } else {
+      await act(async () => checked.reject(Object.assign(new Error("conflict"), { status: 409 })));
+      view.rerender(chapter(false, false));
+      expect(screen.getByRole("button", { name: "重新读取朗读设置" })).toBeVisible();
+      expect(document.querySelector("audio")).toBeNull();
+      expect(play).not.toHaveBeenCalled();
+    }
+    expect(old.muted).toBe(true);
+    expect(old).not.toHaveAttribute("src");
   });
 
   it("reconciles a lost initial response without forcing another synthesis", async () => {
@@ -1174,6 +1211,32 @@ describe("StoryListeningExperience", () => {
     fireEvent.playing(replacement);
     fireEvent.click(screen.getByRole("button", { name: "暂停朗读" }));
     expect(voiceApi.updateProgress).toHaveBeenLastCalledWith(expect.objectContaining({ game_id: 42, day_index: 7, text_hash: "chapter-text-hash", paragraph_index: 1, position_ms: 2000 }));
+  });
+
+  it("keeps live scene time instead of a stale bookmark when a retry response is lost", async () => {
+    const bookmark = { paragraph_index: 1, position_ms: 1500 };
+    const scenes = segments.map((segment, i) => ({
+      ...segment, status: i ? "failed" : "ready", start_ms: 0, end_ms: segment.duration_ms, audio_url: `/scene-${i}.mp3`,
+    }));
+    voiceApi.requestReading
+      .mockResolvedValueOnce({ job_id: 19, status: "failed", segments: scenes, progress: bookmark } as never)
+      .mockRejectedValueOnce(new DOMException("timeout", "AbortError"))
+      .mockResolvedValueOnce({ job_id: 19, status: "ready", segments, audio_url: segments[0].audio_url, progress: bookmark } as never);
+    renderExperience();
+    await waitFor(() => expect(document.querySelector("audio")).toHaveAttribute("src", "/scene-1.mp3"));
+    const player = document.querySelector("audio")!;
+    fireEvent.loadedMetadata(player);
+    fireEvent.playing(player);
+    player.currentTime = 2;
+    fireEvent.timeUpdate(player);
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(await screen.findByRole("button", { name: "重试高质量语音" }));
+    }
+    await waitFor(() => expect(document.querySelector("audio")).toHaveAttribute("src", segments[0].audio_url));
+    const chapter = document.querySelector("audio")!;
+    fireEvent.loadedMetadata(chapter);
+    expect(chapter.currentTime).toBe(6);
+    expect(voiceApi.requestReading.mock.calls.map(([r]) => r.include_progress)).toEqual([true, false, false]);
   });
 
   it("aborts polling on voice change and ignores the old response", async () => {

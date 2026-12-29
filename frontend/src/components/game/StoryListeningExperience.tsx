@@ -234,7 +234,10 @@ function StoryListeningSession({
   } | null>(null);
   const browserUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const browserFallbackRef = useRef(false);
-  const readingRef = useRef<{ key: string; confirmed: boolean; cached?: boolean } | null>(null);
+  const readingRef = useRef<{
+    key: string; confirmed: boolean; progressLoaded: boolean; cachedSolo?: boolean;
+  } | null>(null);
+  const [pendingCastSource, setPendingCastSource] = useState<string | null>(null);
   const [providerChapterSource, setProviderChapterSource] = useState<string | null>(null);
   const providerSegmentsRef = useRef<PlaybackSegment[]>([]);
   const replacementPendingScenesRef = useRef(new Set<number>());
@@ -750,15 +753,16 @@ function StoryListeningSession({
     const identityKey = JSON.stringify([identity, speechControlsKey, context.attempt_id, context.stage, context.week, context.round_number, context.story_date]);
     // A lost POST still belongs to the same listening session. Retrying it
     // must not displace live browser speech or reset an explicit pause.
-    const continuing = readingRef.current?.key === identityKey;
-    // A complete solo recording is already usable. A cast still needs a
-    // formal read after confirmation to publish actors and their samples.
-    if (continuing && readingRef.current?.cached && !provisional && castRevision == null && retryNonce === 0) return;
-    const confirmed = continuing && readingRef.current?.confirmed === true;
-    readingRef.current = { key: identityKey, confirmed: false };
+    const previous = readingRef.current?.key === identityKey ? readingRef.current : null;
+    if (previous?.cachedSolo && !provisional && retryNonce === 0) return;
+    // Retry permission is consumed by each POST. Bookmark restoration
+    // belongs to the whole session, even if a later response is lost.
+    const progressLoaded = previous?.progressLoaded ?? false;
+    readingRef.current = { key: identityKey, confirmed: false, progressLoaded };
     setProviderFailed(false);
     setConnectionRetrying(false);
-    if (!continuing) {
+    if (!previous) {
+      setPendingCastSource(null);
       metadataSeekRef.current = null;
       providerSegmentsRef.current = [];
       replacementPendingScenesRef.current.clear();
@@ -807,7 +811,7 @@ function StoryListeningSession({
         if (!active || generation !== generationRef.current) return;
         const read = provisional ? api.voice_reading.lookupCurrent : api.voice_reading.requestReading;
         const response: StoryVoiceReadingResponse = prefetched?.job ?? await read({
-          include_progress: !confirmed && !prefetched,
+          include_progress: !progressLoaded && !prefetched && !(provisional && castRevision != null),
           context: {
             source_type: context.source_type,
             game_id: context.game_id,
@@ -824,14 +828,18 @@ function StoryListeningSession({
           voice_id: selectedVoice,
           speed,
           auto_play: autoReadRef.current,
-          force_retry: confirmed && retryNonce > 0,
+          force_retry: Boolean(previous?.confirmed && retryNonce > 0),
         }, controller.signal);
         if (!active || generation !== generationRef.current) return;
-        // A lost POST response can hide a healthy job. Until one response is
-        // confirmed, a retry must reconcile by identity without force-requeuing.
-        readingRef.current = { key: identityKey, confirmed: true, cached: provisional };
+        if (provisional && castRevision != null) {
+          // The cast can change before /event confirms the text. Warm only
+          // the bytes, never expose tentative segments to playback or seeks.
+          window.clearTimeout(slowTimer);
+          setPendingCastSource(response.segments[0]?.audio_url ?? response.audio_url ?? null);
+          return;
+        }
         let progress = prefetched ? prefetched.progress : response.progress;
-        if (!confirmed && progress === undefined) {
+        if (!progressLoaded && progress === undefined) {
           // Rolling deployments can still return a job without a bookmark.
           progress = await api.voice_reading.getProgress({
             ...identity, legacy_text_hash: legacyProgressHash,
@@ -843,7 +851,9 @@ function StoryListeningSession({
           });
         }
         if (!active || generation !== generationRef.current) return;
-        if (!confirmed && progress && !progress.completed && !browserFallbackRef.current && requestedParagraphRef.current === null) {
+        setPendingCastSource(null);
+        readingRef.current = { key: identityKey, confirmed: true, progressLoaded: true, cachedSolo: provisional };
+        if (!progressLoaded && progress && !progress.completed && !browserFallbackRef.current && requestedParagraphRef.current === null) {
           const paragraphIndex = Math.min(progress.paragraph_index, Math.max(0, paragraphs.length - 1));
           setActiveParagraph(paragraphIndex);
           setPositionMs(progress.position_ms);
@@ -867,6 +877,7 @@ function StoryListeningSession({
         setSlowRead(false);
         // Cache misses and older servers defer work to the confirmed read.
         if (provisional) return;
+        setPendingCastSource(null);
         reportDiagnostic("voice_request_failed", { phase: "request", gameId: context.game_id });
         if ((error as { status?: number })?.status === 409 && castRevision != null) {
           setReloadRequired(true);
@@ -1986,6 +1997,9 @@ function StoryListeningSession({
                   error: audio => { failedPreloadRef.current = audio; },
                 }} />
             : null,
+        ] : pendingCastSource ? [
+          <StoryAudioBuffer key={`${playerRevision}:${pendingCastSource}`} session={audioSession}
+            prepared={prepared} src={pendingCastSource} on={{}} />,
         ] : null}
 
         {nextChapter && <span hidden ref={nextHost} />}
