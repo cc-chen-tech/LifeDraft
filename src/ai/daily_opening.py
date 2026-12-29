@@ -347,33 +347,18 @@ def _has_vision_anchor(first: str, vision: str, language: str) -> bool:
     return any(anchor in lowered for anchor in anchors)
 
 
-def validate_daily_first_opening(
-    story_text: str,
-    player_state: Dict[str, Any],
-    character_settings: Optional[Dict[str, Any]],
-    language: str,
-) -> List[str]:
-    """Return first-day findings; split_daily_opening_issues determines blocking severity."""
-    timeline = player_state.get("timeline")
-    if not isinstance(timeline, dict) or timeline.get("version") != 2:
-        return []
+DAILY_PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
+# Require the unit immediately after the ordinal. In ordinary prose
+# like “第二天一早，江蓝去找周志强”, 周 belongs to a name.
+DAILY_HEADING_PREFIX = re.compile(
+    r"^(?:#{1,6}\s+|公元\s*\d{1,4}\s*年|"
+    r"第[ \t　]*[\d零〇一二两三四五六七八九十百千万廿卅壹贰叁肆伍陆柒捌玖拾佰仟]+[ \t　]*"
+    r"(?:周|轮|回|[章节天日幕篇](?=[:：·\s]|$)))"
+)
 
-    paragraphs = [
-        part.strip() for part in re.split(r"\n\s*\n", story_text) if part.strip()
-    ]
-    if not paragraphs:
-        return ["daily_opening_missing_first_paragraph"]
 
-    issues: List[str] = []
-    first = paragraphs[0]
-    # Require the unit immediately after the ordinal. In ordinary prose
-    # like “第二天一早，江蓝去找周志强”, 周 belongs to a name.
-    numbered_or_markdown_heading = re.match(
-        r"^(?:#{1,6}\s+|公元\s*\d{1,4}\s*年|"
-        r"第[ \t　]*[\d零〇一二两三四五六七八九十百千万廿卅壹贰叁肆伍陆柒捌玖拾佰仟]+[ \t　]*"
-        r"(?:周|轮|回|[章节天日幕篇](?=[:：·\s]|$)))",
-        first,
-    )
+def resembles_daily_title(first: str, language: str) -> bool:
+    """Legacy shape hints, including short prose and quoted speech."""
     short_unpunctuated_heading = len(first) <= 24 and not re.search(
         r"[。！？.!?]", first
     )
@@ -400,13 +385,34 @@ def validate_daily_first_opening(
         and not any(word.casefold() in _EN_NARRATIVE_VERBS for word in english_words)
         and not any(word.casefold().endswith(("ed", "ing")) for word in english_words)
     )
-    if (
-        numbered_or_markdown_heading
-        or short_unpunctuated_heading
+    return (
+        short_unpunctuated_heading
         or bracketed_heading
         or short_title_phrase
         or english_title_phrase
-    ):
+    )
+
+
+def validate_daily_first_opening(
+    story_text: str,
+    player_state: Dict[str, Any],
+    character_settings: Optional[Dict[str, Any]],
+    language: str,
+) -> List[str]:
+    """Return first-day findings; split_daily_opening_issues determines blocking severity."""
+    timeline = player_state.get("timeline")
+    if not isinstance(timeline, dict) or timeline.get("version") != 2:
+        return []
+
+    paragraphs = [
+        part.strip() for part in DAILY_PARAGRAPH_BREAK.split(story_text) if part.strip()
+    ]
+    if not paragraphs:
+        return ["daily_opening_missing_first_paragraph"]
+
+    issues: List[str] = []
+    first = paragraphs[0]
+    if DAILY_HEADING_PREFIX.match(first) or resembles_daily_title(first, language):
         issues.append("daily_story_heading_forbidden")
 
     if int(timeline.get("day_index") or 0) != 0:

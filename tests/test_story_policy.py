@@ -561,6 +561,37 @@ def test_unrelated_text_cannot_supply_an_era_to_the_snapshot(settings, expected)
     assert _era(settings) == expected
 
 
+@pytest.mark.parametrize("story,language", [
+    ("「你等等！」\n\n她在门边停下。", "zh"),
+    ("门外——\n\n脚步声忽然停了。", "zh"),
+    ("第一回，她错过了渡船。", "zh"),
+    ("公元1421年，她第一次看见运河。", "zh"),
+    ("“Wait…”\n\nShe put the letter away.", "en"),
+])
+def test_ambiguous_daily_heading_is_not_a_format_error(story, language):
+    finding = decide(story, language, daily=True).primary
+    assert finding and finding.code == "uncertain_heading"
+    assert (finding.action, finding.severity, finding.confidence) == ("warn", "warning", "low")
+    assert finding.evidence == "ambiguous" and finding.span is None
+    assert decide(story, language).action == "accept"
+
+
+@pytest.mark.parametrize("title", ["#", "第 2 周·周初", "第壹章：归路", "公元1421年"])
+def test_explicit_daily_heading_still_blocks(title):
+    finding = decide(f"{title}\n\n于谦站在门边。", daily=True).primary
+    assert finding and (finding.code, finding.action) == ("format", "block")
+
+
+def test_heading_warning_does_not_hide_other_findings():
+    story = "「你等等！」\n\n请点击存档。"
+    assert decide(story, daily=True, truncated=True).primary.code == "truncated"
+    assert decide(story, daily=True, unsafe=True).primary.code == "safety"
+    assert decide(story, daily=True).action == "local_edit"
+    partial = decide("「你等等！」\n\n她伸手去拿，却", daily=True)
+    assert [f.code for f in partial.findings] == ["uncertain_ending", "uncertain_heading"]
+    assert decide("雨停了。\n\n于谦站在门边。", daily=True).action == "accept"
+
+
 @pytest.mark.parametrize("text", [
     "她把书放回原处", "She put the book away", "门开了，", "她摸到一页纸、",
     "The bell rang,", "脚步声停住了；", "The note read:", "星图上只剩 3",

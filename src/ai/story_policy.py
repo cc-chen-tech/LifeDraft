@@ -8,6 +8,7 @@ from datetime import date
 from typing import Literal, Optional
 
 from src.ai.budgets import ABSOLUTE_MAX_NARRATIVE_CHARS, NarrativeBudget, measure_narrative_length
+from src.ai.daily_opening import DAILY_HEADING_PREFIX, DAILY_PARAGRAPH_BREAK, resembles_daily_title
 from src.ai.ending_review import needs_ending_review
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.narrative_evidence import asserted_clause_matches, mask_quoted_passages, sentence_evidence
@@ -104,6 +105,23 @@ def _conflicts(candidate: StoryCandidate) -> bool:
     return False
 
 
+def _daily_heading(text: str, language: str) -> Optional[Literal["explicit", "ambiguous"]]:
+    if _DAILY_HEADING.match(text):
+        return "explicit"
+    first = DAILY_PARAGRAPH_BREAK.split(text, maxsplit=1)[0].strip()
+    marker = DAILY_HEADING_PREFIX.match(first)
+    if marker:
+        # A standalone date or delimited chapter marker is a header. Dates
+        # and ordinals can also introduce ordinary running prose.
+        end = marker.end()
+        if end == len(first) or (
+            first.startswith("第") and (first[end].isspace() or first[end] in ":：·")
+        ):
+            return "explicit"
+        return "ambiguous"
+    return "ambiguous" if resembles_daily_title(first, language) else None
+
+
 def evaluate_story(candidate: StoryCandidate) -> StoryDecision:
     """Recommendations only. No edits, prompt generation, retries or persistence."""
     text, budget = candidate.text, candidate.budget
@@ -126,10 +144,11 @@ def evaluate_story(candidate: StoryCandidate) -> StoryDecision:
     if not text.strip():
         return _block("empty")
     stripped = text.lstrip()
+    heading = _daily_heading(stripped, candidate.language) if candidate.daily else None
     if (
         not any(c.isalpha() for c in text)
         or not is_plain_narrative(text)
-        or (candidate.daily and _DAILY_HEADING.match(stripped))
+        or heading == "explicit"
     ):
         return _block("format")
     if not text.startswith(candidate.protected_prefix):
@@ -159,5 +178,9 @@ def evaluate_story(candidate: StoryCandidate) -> StoryDecision:
     if needs_ending_review(text):
         warnings["uncertain_ending"] = Finding(
             "uncertain_ending", "warning", "low", "ambiguous", "warn"
+        )
+    if heading == "ambiguous":
+        warnings["uncertain_heading"] = Finding(
+            "uncertain_heading", "warning", "low", "ambiguous", "warn"
         )
     return StoryDecision((*edits, *warnings.values()))
