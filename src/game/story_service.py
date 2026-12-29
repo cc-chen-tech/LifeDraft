@@ -140,6 +140,7 @@ class StoryService:
                 character_settings=character_settings or {},
                 is_custom=is_custom,
                 length_requirement=length_requirement,
+                player_state=player_state,
             )
 
             sys_prompt = get_system_prompt("story_continuation", self.language)

@@ -852,9 +852,7 @@ class StoryGenerator:
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
         # Preserve a standalone opening action in the daily instructions only.
-        daily_constraint = build_daily_story_mode_constraint(
-            player_state, character_settings, language
-        ) if daily_mode else ""
+        daily_source = player_state
         if (
             isinstance(timeline, dict)
             and daily_mode
@@ -984,7 +982,9 @@ class StoryGenerator:
             else generation_budget.allow_ai_consistency
         )
         if daily_mode:
-            prompt += daily_constraint
+            prompt += build_daily_story_mode_constraint(
+                daily_source, character_settings, language, history_context=round_context
+            )
 
         resume_view = player_state.get("resume_view")
         previous_failure = None
