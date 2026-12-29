@@ -423,13 +423,14 @@ def _record_identity(record: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _canonical_tail(
-    player_state: Any, applied_through: int
+    player_state: Any, applied_through: int, *, render_history: bool
 ) -> tuple[str, Optional[int]]:
     records = [
         record
         for record in _sequence(getattr(player_state, "day_history", None))
         if isinstance(record, Mapping) and record.get("status", "committed") == "committed"
     ]
+    current_record = None
     current = getattr(player_state, "current_event_data", None)
     if isinstance(current, Mapping):
         current_record = dict(current)
@@ -453,6 +454,12 @@ def _canonical_tail(
             else -1
         )
     )
+    # Unapplied days keep mutable facts soft even when a restart hides
+    # them. Filter before deduplication so a mirror cannot mask today's text.
+    first_eligible_day = _valid_day_index(eligible[0].get("day_index")) if eligible else None
+    if not render_history:
+        eligible = [record for record in eligible if record is current_record]
+
     # Legacy mirrors can repeat a story, omit its decision, or preserve a
     # different action on the same date. Keep each actual choice exactly once.
     distinct: dict[tuple[Any, ...], Mapping[str, Any]] = {}
@@ -465,13 +472,11 @@ def _canonical_tail(
         distinct.setdefault(identity, record)
 
     blocks: list[str] = []
-    block_days: list[Optional[int]] = []
     for identity, record in distinct.items():
         if identity in settled:
             continue
         block = _tail_record(record)
         blocks.append(block)
-        block_days.append(_valid_day_index(record.get("day_index")))
 
     admitted = LongStoryContextBuilder().fit_dynamic_context(
         DynamicContextParts(current_request="", recent_events=list(reversed(blocks)))
@@ -486,11 +491,12 @@ def _canonical_tail(
         for index, block in enumerate(blocks)
         if index in selected
     ).strip()
-    first_eligible_day = next((day for day in block_days if day is not None), None)
     return rendered, first_eligible_day
 
 
-def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
+def resolve_world_context(
+    player_state: Any, *, render_history: bool = True
+) -> ResolvedWorldContext:
     """Resolve hard projection facts, soft legacy hints, and the ledger tail."""
 
     if not get_feature("daily_world_projection_v1"):
@@ -498,7 +504,7 @@ def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
             build_legacy_validation_world_model,
         )
 
-        legacy = build_legacy_validation_world_model(player_state)
+        legacy = build_legacy_validation_world_model(player_state, render_history=render_history)
         return ResolvedWorldContext(
             hard_world_model=legacy.world_model,
             soft_context=legacy.soft_context,
@@ -510,7 +516,9 @@ def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
     applied = layer.get("applied_through_day_index", -1)
     if isinstance(applied, bool) or not isinstance(applied, int) or applied < -1:
         applied = -1
-    canonical_tail, first_tail_day = _canonical_tail(player_state, applied)
+    canonical_tail, first_tail_day = _canonical_tail(
+        player_state, applied, render_history=render_history
+    )
     pending_from = _valid_day_index(layer.get("pending_from_day_index"))
     if pending_from is not None and pending_from <= applied:
         pending_from = None

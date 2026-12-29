@@ -77,6 +77,7 @@ from src.ai.story_validation import (
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
+from src.game.daily_timeline import is_first_daily_day
 from src.observability.story_policy_shadow import observe_story
 
 if TYPE_CHECKING:
@@ -870,12 +871,7 @@ class StoryGenerator:
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
         # Preserve a standalone opening action in the daily instructions only.
         daily_source = player_state
-        if (
-            isinstance(timeline, dict)
-            and daily_mode
-            and int(timeline.get("day_index") or 0) == 0
-            and player_state.get("day_history")
-        ):
+        if is_first_daily_day(timeline) and player_state.get("day_history"):
             # A restarted timeline has no yesterday. Isolate every prompt builder
             # (including long context and options) without changing the save.
             player_state = {**player_state, "day_history": []}
@@ -917,7 +913,7 @@ class StoryGenerator:
             )
         resolved_world_here = False
         if daily_mode and world_model is None:
-            world_model = self._build_world_model_from_state_dict(player_state)
+            world_model = self._build_world_model_from_state_dict(daily_source)
             resolved_world_here = world_model is not None
         if world_model is not None:
             established_facts = getattr(
