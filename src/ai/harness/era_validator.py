@@ -6,7 +6,9 @@
 
 import logging
 import re
-from typing import List, Tuple
+from dataclasses import dataclass
+from heapq import merge
+from typing import Any, Iterator, List, Mapping, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -224,13 +226,17 @@ _NON_ERA_USES = {
 }
 
 
+def _mask_ordinary(text: str, ordinary: re.Pattern[str]) -> str:
+    """Mask only ordinary uses of this term, preserving original offsets."""
+    return ordinary.sub(lambda match: " " * len(match.group()), text)
+
+
 def _era_term_offset(text: str, term: str) -> int:
-    """Mask an ordinary use without shifting the next match in the original text."""
     ordinary = _NON_ERA_USES.get(term)
     offset = text.find(term)
     if ordinary is None or offset < 0:
         return offset
-    return ordinary.sub(lambda match: " " * len(match.group()), text).find(term)
+    return _mask_ordinary(text, ordinary).find(term)
 
 
 def _has_era_term(text: str, term: str) -> bool:
@@ -281,7 +287,61 @@ def _is_explicit_cyberpunk_context(era: str, era_type: str) -> bool:
     )
 
 
-def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str, dict]:
+def _era_domain(era: str, era_type: str) -> str:
+    if _is_explicit_cyberpunk_context(era, era_type):
+        return "cyberpunk"
+    if era_type == "modern" or (
+        era_type != "ancient" and any(word in era for word in ("现代", "当代", "未来"))
+    ):
+        return "modern"
+    # Bare dynasty characters also occur in names, prices and ordinary prose.
+    if era_type == "ancient" or _HISTORICAL_ERA.search(era.strip()):
+        return "ancient"
+    return ""
+
+
+@dataclass(frozen=True)
+class EraOccurrence:
+    """One unmasked dictionary match at [start, end) in the original text."""
+
+    term: str
+    start: int
+    end: int
+    era_type: str
+
+
+def _positions(text: str, term: str, rank: int) -> Iterator[Tuple[int, int]]:
+    ordinary = _NON_ERA_USES.get(term)
+    searchable = _mask_ordinary(text, ordinary) if ordinary is not None else text
+    start = searchable.find(term)
+    while start >= 0:
+        yield start, rank
+        start = searchable.find(term, start + 1)  # Include overlapping uses.
+
+
+def era_occurrences(text: str, context: Mapping[str, Any]) -> Iterator[EraOccurrence]:
+    """Yield ordinary era-rule evidence in text order, breaking ties by rule order.
+
+    Only ancient/modern vocabulary is covered. Unknown or cyberpunk settings and
+    drafts with separate IP or cyberpunk signals are excluded, even if a word
+    from another rule masks that signal in the rejection message. An empty
+    iterator is never permission to override a rejection.
+    """
+    domain = _era_domain(context.get("era", ""), context.get("era_type", ""))
+    if domain not in ("ancient", "modern") or _find_terms(
+        text, _MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK
+    ):
+        return
+    terms = _ANCIENT_FORBIDDEN_MODERN if domain == "ancient" else _MODERN_FORBIDDEN_HISTORICAL
+    streams = (_positions(text, term, i) for i, term in enumerate(terms) if term in text)
+    for start, rank in merge(*streams):
+        term = terms[rank]
+        yield EraOccurrence(term, start, start + len(term), domain)
+
+
+def validate_era_consistency(
+    story_text: str, context: dict[str, Any]
+) -> Tuple[bool, str, dict[str, Any]]:
     """检查故事文本是否与设定的时代背景一致。
 
     Args:
@@ -294,7 +354,8 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
     era = context.get("era", "")
     era_type = context.get("era_type", "")
 
-    if _is_explicit_cyberpunk_context(era, era_type):
+    domain = _era_domain(era, era_type)
+    if domain == "cyberpunk":
         found_ip = _find_terms(story_text, _EXTERNAL_CYBERPUNK_IP_TERMS)
 
         if found_ip:
@@ -312,9 +373,7 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
         return True, "", {"era": era, "era_type": "cyberpunk", "checked_keywords": len(_EXTERNAL_CYBERPUNK_IP_TERMS)}
 
     # 现代/当代背景也需要反向校验，防止故事漂移成古代朝代、古风称谓或前现代货币。
-    if era_type == "modern" or (
-        era_type != "ancient" and any(word in era for word in ("现代", "当代", "未来"))
-    ):
+    if domain == "modern":
         found_historical: List[str] = []
         for keyword in _MODERN_FORBIDDEN_HISTORICAL:
             if _has_era_term(story_text, keyword):
@@ -348,11 +407,7 @@ def validate_era_consistency(story_text: str, context: dict) -> Tuple[bool, str,
 
         return True, "", {"era": era, "era_type": "modern", "checked_keywords": len(_MODERN_FORBIDDEN_HISTORICAL) + len(_MODERN_FORBIDDEN_UNREQUESTED_CYBERPUNK)}
 
-    # Bare dynasty characters also occur in names, prices and ordinary prose.
-    # Keep standalone labels, dynasty terms and regnal dates such as 明永乐十九年.
-    is_ancient = era_type == "ancient" or bool(_HISTORICAL_ERA.search(era.strip()))
-
-    if not is_ancient:
+    if domain != "ancient":
         return (
             True,
             "",
