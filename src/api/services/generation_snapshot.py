@@ -111,6 +111,14 @@ def _matches_choice_row(raw: Any, state: PlayerState) -> bool:
     snapshot = state.to_dict()
     if raw == snapshot:
         return True
+    if isinstance(raw, dict) and state._loaded_weekly_slot is not None:
+        from src.game.pending_weekly_scene import pending_weekly_scene
+
+        marker = pending_weekly_scene(snapshot)
+        return bool(
+            marker and marker.loaded_from(state, raw)
+            and PlayerState.from_dict(raw).to_dict() == snapshot
+        )
     # A confirmed weekly rewind may carry private image ownership metadata
     # outside PlayerState. Never project away the event or the branch identity.
     return bool(
@@ -247,7 +255,7 @@ class GenerationSnapshot:
             raise EventGenerationConflict(STALE)
         return list(rows)
 
-    def restore_weekly_choices(self) -> GameEvent:
+    def restore_weekly_choices(self) -> Optional[GameEvent]:
         """Reuse only an exact prior publication. Never consult the text-only cache."""
         from src.ai.option_generator import published_option_key
 
@@ -261,6 +269,7 @@ class GenerationSnapshot:
         rows = self._choice_sources()
         previous = rows[1].state_json if len(rows) == 2 else None
         raw = previous.get("current_event_data") if isinstance(previous, dict) else None
+        projected = self.source._loaded_weekly_slot is not None
         restore_ids = (rows[0].state_id, None)
         if (
             isinstance(previous, dict) and isinstance(raw, dict) and raw.get("options") != []
@@ -269,6 +278,8 @@ class GenerationSnapshot:
             try:
                 event = GameEvent.model_validate(raw, strict=True)
             except ValueError as exc:
+                if projected:
+                    return None
                 raise invalid from exc
             labels = {published_option_key(o.text) for o in event.options}
             if (
@@ -277,11 +288,20 @@ class GenerationSnapshot:
                 or not all(labels) or len(labels) != len(event.options)
                 or not all(o.effects for o in event.options)
             ):
+                if projected:
+                    return None
                 raise invalid
+            if projected:
+                if (raw.get("event_id"), raw.get("revision")) != (partial.event_id, partial.revision):
+                    return None
+                event.story_date = partial.story_date
+                raw = dict(raw, story_date=event.story_date)
             self.draft.current_event = event
             state.current_event_data = raw
             restore_ids = (rows[0].state_id, rows[1].state_id)
         else:
+            if projected:
+                return None
             generated = self.draft.generate_round_event()
             if generated is None or generated.event_description != partial.event_description:
                 raise invalid

@@ -871,16 +871,18 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                 ):
                     if transaction is None:
                         raise EventGenerationConflict(STALE)
-                    event = (
-                        transaction.restore_daily_choices() if operation.key.restoring_daily_choices
+                    restored = (
+                        transaction.restore_daily_choices()
+                        if operation.key.restoring_daily_choices and transaction.source._loaded_weekly_slot is None
                         else transaction.restore_weekly_choices()
                     )
-                    committed = True
-                    note_existing(options_only=True)
-                    operation.publish_story(event.event_description)
-                    operation.complete(event)
-                    emit_diagnostic("story_operation", phase="delivery", outcome="completed", persisted=True)
-                    return
+                    if restored is not None:
+                        committed = True
+                        note_existing(options_only=True)
+                        operation.publish_story(restored.event_description)
+                        operation.complete(restored)
+                        emit_diagnostic("story_operation", phase="delivery", outcome="completed", persisted=True)
+                        return
                 if transaction:
                     if not _set_generation_resume_view(
                         draft, game_id, "generating", transaction=transaction
@@ -1637,6 +1639,21 @@ def _get_or_start_daily_operation(
     if requested_intent == "ensure_current" and resolution.resolved_mode == "generate_missing":
         state = game_loop.player_state
         pending = pending_daily_choices(state)
+        if pending is None and getattr(state, "_loaded_weekly_slot", None):
+            from src.game.weekly_choices import weekly_source
+
+            projection = weekly_source(state)
+            if projection == current_event:
+                pending = projection
+            elif current_event is not None and (state.resume_view or {}).get("phase") == "generating":
+                # When no menu can be proved the producer writes its ordinary
+                # generation marker. Let only its exact original source rejoin.
+                active = session.event_generation.current()
+                if active is not None and active.status == "running" and active.key == replace(
+                    key, base_event_id=current_event.event_id, base_revision=current_event.revision,
+                    source_digest=story_source_digest(current_event, state.save_branch),
+                ):
+                    pending = current_event
         if pending is not None:
             if pending != current_event:
                 raise EventGenerationConflict(STALE)

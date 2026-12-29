@@ -20,12 +20,27 @@ def weekly_choices_pending(state: Any) -> bool:
     )
 
 
-def weekly_source(state: Any) -> Optional[RecoverableGameEvent]:
-    if not weekly_choices_pending(state):
+def weekly_source(state: Any, *, loaded: Optional[dict[str, Any]] = None) -> Optional[RecoverableGameEvent]:
+    raw = getattr(state, "current_event_data", None)
+    if not isinstance(raw, dict) or raw.get("options") != []:
         return None
-    raw = state.current_event_data
+    if not weekly_choices_pending(state):
+        # Only the first in-memory projection of a physical weekly save.
+        if not getattr(state, "_loaded_weekly_slot", None) or not protect_narrative_candidates(
+            getattr(state, "game_id", None)
+        ):
+            return None
+        from src.game.pending_weekly_scene import pending_weekly_scene
+
+        marker = pending_weekly_scene(state.to_dict())
+        if marker is None or marker.physical != state._loaded_weekly_slot:
+            return None
+        if loaded is not None:
+            original = loaded.get("current_event_data")
+            if not isinstance(original, dict) or "event_id" not in original or "revision" not in original:
+                return None
     if (
-        raw.get("options") != [] or "event_id" not in raw or "revision" not in raw
+        "event_id" not in raw or "revision" not in raw
         or raw.keys() - GameEvent.model_fields.keys()
         or getattr(state, "resume_view", None) is not None
         or getattr(state, "current_round", None) not in range(3)

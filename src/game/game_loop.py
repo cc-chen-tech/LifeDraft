@@ -306,7 +306,7 @@ class GameLoop(RoundSystemMixin):
 
                             self.current_event = (
                                 read_daily_story(saved_daily_story(self.player_state))
-                                or weekly_source(self.player_state)
+                                or weekly_source(self.player_state, loaded=state_dict)
                                 or RecoverableGameEvent(
                                     event_description=event_description, options=saved_options,
                                 )
