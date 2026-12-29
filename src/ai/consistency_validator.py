@@ -1,8 +1,10 @@
 """AI-driven story consistency validator."""
 
+import hashlib
 import json
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -119,6 +121,27 @@ class ValidationResult:
     @property
     def warning_issues(self) -> List[ConsistencyIssue]:
         return [i for i in self.issues if i.severity == "WARNING"]
+
+
+class SafetyStops:
+    """Remember only confirmed safety stops within one generation request."""
+
+    def __init__(self) -> None:
+        self._blocked: set[bytes] = set()
+
+    @staticmethod
+    def _key(text: str) -> bytes:
+        # Reflow is not a revision. Preserve punctuation and English word boundaries.
+        body = " ".join(unicodedata.normalize("NFC", text).split())
+        body = re.sub(r"(?<=[\u3400-\u9fff，。！？；：]) | (?=[\u3400-\u9fff，。！？；：])", "", body)
+        return hashlib.sha256(body.encode("utf-8")).digest()
+
+    def record(self, text: str, review: ValidationResult) -> None:
+        if any(i.dimension == "safety" and i.severity == "CRITICAL" for i in review.issues):
+            self._blocked.add(self._key(text))
+
+    def blocks(self, text: str) -> bool:
+        return bool(self._blocked) and self._key(text) in self._blocked
 
 
 class ConsistencyValidator:
