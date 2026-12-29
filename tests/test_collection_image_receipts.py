@@ -26,6 +26,7 @@ from src.database.models import Base, CollectionImageJob, Image, SessionLocal
 from src.database.singletons import get_game_db
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
+from src.services.image_service import shutdown_image_thread_pool
 from src.services.image_storage import ImageStorageService
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -585,8 +586,7 @@ async def test_replaced_candidate_cannot_be_published_or_deleted(slow_models, ki
 @pytest.mark.parametrize("wrong", ["same_name", "other_player", "unselected"])
 @pytest.mark.parametrize("action", ["generate", "redraw", "explicit"])
 async def test_render_and_read_use_the_same_role_and_active_portrait(slow_models, action, wrong):
-    started, release, _ = slow_models
-    release.set()
+    started, release, expired = slow_models
     with reader() as (game, _, auth):
         name = "友人" if wrong == "other_player" else "陆明"
         base = f"/api/collection/{game}"
@@ -621,7 +621,18 @@ async def test_render_and_read_use_the_same_role_and_active_portrait(slow_models
                 response = await client.post(path + "/generate-image", headers=headers())
             assert response.status_code == 202
             job_id = response.json()["data"]["job_id"]
-            receipt = await result(client, base, job_id)
+            async with asyncio.timeout(5):
+                # Poll while the provider is blocked, then let the worker finish
+                # its writes before asking the one-connection pool for the result.
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    pending = await client.get(f"{base}/image-jobs/{job_id}")
+                    assert pending.status_code == 200 and pending.json()["status"] == "running"
+                    assert not expired.is_set()
+                finally:
+                    release.set()
+                await asyncio.to_thread(shutdown_image_thread_pool, wait=True)
+                receipt = await result(client, base, job_id)
             assert started.is_set()
             assert receipt["status"] == "succeeded" and receipt["image_id"] not in {original, other}
             with SessionLocal() as db:
