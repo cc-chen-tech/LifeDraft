@@ -55,12 +55,15 @@ def projection_store(tmp_path, endpoint: Endpoint):
         )
         row.next_attempt_at = now - timedelta(seconds=1)
     original = settings.OPENAI_BASE_URL
+    previous_key = settings.OPENAI_API_KEY
     try:
         url = str(endpoint.client.require_openai_client().base_url)
         assert url.startswith("http://127.0.0.1:")
         settings.OPENAI_BASE_URL = url
+        settings.OPENAI_API_KEY = "loopback-only"
         yield sessions, now
     finally:
+        settings.OPENAI_API_KEY = previous_key
         settings.OPENAI_BASE_URL = original
         engine.dispose()
 
