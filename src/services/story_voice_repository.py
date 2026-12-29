@@ -474,6 +474,13 @@ class StoryVoiceReadingRepository:
         self.db.expire_all()
         return now
 
+    def prefetch_requested(self, user_id: int, job_id: int) -> bool:
+        return self.db.query(DailyRecommendedPrefetch.prefetch_id).filter(
+            DailyRecommendedPrefetch.tts_job_id == job_id,
+            DailyRecommendedPrefetch.user_id == user_id,
+            DailyRecommendedPrefetch.demanded.is_(True),
+        ).first() is not None
+
     def invalidate_asset(self, asset: GeneratedVoiceAsset, reason: str) -> None:
         """Retain an unusable older asset record but prevent further reuse."""
         setattr(asset, "status", "invalid")

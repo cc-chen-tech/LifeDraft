@@ -553,7 +553,7 @@ class StoryVoiceReadingService:
                 phase = active_phase
                 reported_progress = True
 
-        def start_segment(index: int) -> None:
+        def start_segment(index: int) -> bool:
             current = self.repository.get_job(job_id, user_id)
             if current is None:
                 raise RuntimeError("voice reading job disappeared during processing")
@@ -562,7 +562,11 @@ class StoryVoiceReadingService:
             segment.start_ms = segment.end_ms = None
             segment.status = "processing"
             segment.error_code = segment.error_message = None
+            demanded = current.context_json.get("source_type") == "recommended_prefetch" and (
+                self.repository.prefetch_requested(user_id, job_id)
+            )
             commit()
+            return bool(demanded)
 
         def persist_audio(
             audio: GeneratedSpeech, context: Dict[str, Any], rate: float, index: Optional[int] = None
@@ -742,7 +746,10 @@ class StoryVoiceReadingService:
                         continue
                     active_index = index
                     phase = "persistence"
-                    self.repository.retry_locked_write(partial(start_segment, index), checkpoint)
+                    demanded = self.repository.retry_locked_write(partial(start_segment, index), checkpoint)
+                    # Promote only synthesis priority. Asset and cast identity
+                    # stay tied to the original request and committed plan.
+                    provider_context = dict(scene_context, source_type="current_story") if demanded else scene_context
                     phase = "synthesis"
                     # Only plain values cross network boundaries; no ORM lazy
                     # load or open transaction is needed while MiniMax responds.
@@ -750,11 +757,11 @@ class StoryVoiceReadingService:
                         emit_diagnostic("voice_stage", phase="synthesis", outcome="started")
                         if cast_scenes and cast_provider is not None:
                             speech = render_scene(
-                                cast_provider, scene_context, cast_scenes[index], voice_id, speed, progress, designer
+                                cast_provider, provider_context, cast_scenes[index], voice_id, speed, progress, designer
                             )
                         else:
                             speech = synthesize_scene(
-                                scene_context, voice_id, scene_speed, on_progress=progress
+                                provider_context, voice_id, scene_speed, on_progress=progress
                             )
                     if (
                         speech.playback_mode != "audio"

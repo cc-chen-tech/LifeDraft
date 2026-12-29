@@ -1553,7 +1553,7 @@ def test_tts_prefetch_submits_durable_job_and_worker_marks_audio_ready(
     )
     # Submission is intentionally saturated: the story remains consumable and
     # the durable queued audio is recovered once a worker has capacity.
-    monkeypatch.setattr("src.services.story_voice_worker.submit_story_voice_job", lambda *args: False)
+    monkeypatch.setattr("src.services.story_voice_worker.submit_story_voice_job", lambda *args, **kwargs: False)
     set_feature("daily_recommended_tts_prefetch", True)
     try:
         _prefetch_story_voice(

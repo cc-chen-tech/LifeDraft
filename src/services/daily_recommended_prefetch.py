@@ -1176,7 +1176,7 @@ def _prefetch_story_voice(
         if response.status == "queued":
             from src.services.story_voice_worker import submit_story_voice_job
 
-            submit_story_voice_job(user_id, response.job_id)
+            submit_story_voice_job(user_id, response.job_id, prefetch=True)
         logger.info(
             "daily_recommended_prefetch_metric action=tts_submitted task_id=%s "
             "game_id=%s status=%s duration_ms=%s voice_id=%s speed=%s",
