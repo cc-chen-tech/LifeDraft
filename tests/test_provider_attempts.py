@@ -47,6 +47,7 @@ class Reply:
     usage: Any = None
     error_content_type: str = "application/json"
     raw_error: str | None = None
+    raw_response: str | None = None
 
 
 @dataclass
@@ -93,6 +94,9 @@ def endpoint() -> Iterator[Endpoint]:
                     "error": {"message": reply.text, "code": reply.code},
                     "usage": reply.usage,
                 })
+            elif reply.raw_response is not None:
+                self.send_header("Content-Type", reply.error_content_type)
+                payload = reply.raw_response
             else:
                 stream = body.get("stream")
                 choice = {
@@ -853,6 +857,155 @@ def test_unencodable_payload_keeps_the_reserved_slot_and_emits_no_model_event(
     assert endpoint.client.call("system", "options", generation_tracker=tracker) == "finished."
     assert tracker.option_calls == len(endpoint.requests) == len(endpoint.events) == 1
     assert endpoint.events[0]["budget_category"] == "option"
+
+
+@pytest.mark.parametrize("body,media", [
+    ("   ", "text/plain"),
+    ("not-json", "application/json"),
+    ('{"error":{"message":"private-provider-text"}}', "application/json"),
+    ('{"choices":[]}', "application/json"),
+    ('{"choices":[null]}', "application/json"),
+    ('{"choices":[{"finish_reason":"stop"}]}', "application/json"),
+    ('{"choices":[{"finish_reason":"stop","message":null}]}', "application/json"),
+    ('{"choices":[{"finish_reason":"stop","message":{"content":["private-provider-text"]}}]}',
+     "application/json"),
+])
+def test_invalid_http_200_is_a_counted_provider_failure(endpoint: Endpoint, body, media):
+    tracker = tracker_for()
+    endpoint.replies.append(Reply(raw_response=body, error_content_type=media))
+    with pytest.raises(ValueError, match="Invalid response") as failure:
+        endpoint.client.call("system", "private-story", max_tokens=512, generation_tracker=tracker)
+    assert len(endpoint.requests) == tracker.total_calls == 1
+    event, = endpoint.events
+    assert (event["outcome"], event["error_kind"]) == ("failure", "invalid_output")
+    assert event["output_size"] in (0, None)
+    assert event["continuation_index"] == 0 and event["max_tokens"] == 512
+    for private in ("private-provider-text", "private-story"):
+        assert private not in str(failure.value) and private not in json.dumps(event)
+
+
+def test_invalid_completion_retries_with_the_existing_budget_and_keeps_usage(endpoint: Endpoint):
+    tracker = tracker_for()
+    usage = {"prompt_tokens": 201, "completion_tokens": 3, "total_tokens": 204}
+    endpoint.replies.extend([
+        Reply(raw_response=json.dumps({"choices": [], "usage": usage})),
+        Reply(text="最终收到了完整的回信。"),
+    ])
+    text = endpoint.client.call_with_retry("system", "user", generation_tracker=tracker)
+    assert text == "最终收到了完整的回信。"
+    assert tracker.total_calls == len(endpoint.requests) == len(endpoint.events) == 2
+    failed, passed = endpoint.events
+    assert failed["total_tokens"] == 204 and failed["error_kind"] == "invalid_output"
+    assert passed["outcome"] == "success"
+    assert all(event["continuation_index"] == 0 for event in endpoint.events)
+
+
+@pytest.mark.parametrize("broken", [
+    '{"choices":[null]}',
+    '{"choices":[{"delta":{"content":["private-provider-text"]}}]}',
+    '{"choices":[{"finish_reason":null,"delta":null}]}',
+    "not-json",
+])
+def test_malformed_stream_never_replays_or_publishes_invalid_data(endpoint: Endpoint, broken):
+    tracker = tracker_for()
+    start = '{"choices":[{"index":0,"delta":{"content":"序章。"},"finish_reason":null}]}'
+    end = '{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}'
+    frames = "".join(f"data: {value}\n\n" for value in (start, broken, end, "[DONE]"))
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call_with_retry(
+            "system", "private-story", generation_tracker=tracker, stream_callback=shown.append,
+        )
+    assert shown == ["序章。"]
+    assert len(endpoint.requests) == tracker.total_calls == 1
+    event, = endpoint.events
+    assert event["outcome"] == "failure" and event["error_kind"] == "invalid_output"
+    assert event["output_size"] == len("序章。")
+    assert "private-provider-text" not in json.dumps(event)
+
+
+@pytest.mark.parametrize("message", ["oops", False, 3, [], {}, {"content": None}, {"content": "   "}])
+@pytest.mark.parametrize("reason", ["stop", "length"])
+def test_non_text_response_cannot_start_a_continuation(endpoint: Endpoint, message, reason):
+    tracker = tracker_for()
+    body = {"choices": [{"index": 0, "finish_reason": reason, "message": message}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}}
+    endpoint.replies.extend([Reply(raw_response=json.dumps(body)), Reply(text="read the note.")])
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call("system", "user", generation_tracker=tracker)
+    event, = endpoint.events
+    assert (event["error_kind"], event["finish_reason"], event["total_tokens"]) == (
+        "invalid_output", reason, 11
+    )
+    assert len(endpoint.requests) == tracker.total_calls == 1
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+def test_malformed_terminal_keeps_usage_and_reason(endpoint: Endpoint, reason):
+    tracker = tracker_for()
+    start = {"choices": [{"index": 0, "delta": {"content": "序章。"}}]}
+    stop = {"choices": [{"index": 0, "delta": {"content": ["invalid"]}, "finish_reason": reason}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}}
+    frames = "".join(f"data: {json.dumps(value)}\n\n" for value in (start, stop))
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call_with_retry("system", "user", generation_tracker=tracker, stream_callback=shown.append)
+    event, = endpoint.events
+    assert (event["error_kind"], event["finish_reason"], event["total_tokens"]) == (
+        "invalid_output", reason, 11
+    )
+    assert len(endpoint.requests) == tracker.total_calls == 1 and shown == ["序章。"]
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+def test_opening_accepts_terminal_without_delta_and_annotation(endpoint: Endpoint, annotated):
+    from src.ai.narrative_body import opening_stream
+
+    text = "清晨，码头下起了小雨。"
+    start = {"choices": [{"index": 0, "delta": {"content": json.dumps({"opening_story": text})}}]}
+    data = [start, {"choices": [{"index": 0, "finish_reason": "stop"}]}]
+    if annotated:
+        data.append({"choices": [{"index": 0, "delta": None, "finish_reason": None,
+                                  "content_filter_results": {"hate": {"filtered": False}}}]})
+    data.append({"choices": [], "usage": {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}})
+    frames = "".join(f"data: {json.dumps(value)}\n\n" for value in data) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    assert list(opening_stream(endpoint.client.stream("system", "user"))) == [text]
+    event, = endpoint.events
+    assert event["outcome"] == "success" and event["total_tokens"] == 11
+
+
+@pytest.mark.parametrize("reason", ["content_filter", "length"])
+def test_second_stop_cannot_erase_terminal_failure(endpoint: Endpoint, reason):
+    data = [
+        {"choices": [{"index": 0, "delta": {"content": "序章。"}, "finish_reason": reason}]},
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    frames = "".join(f"data: {json.dumps(value)}\n\n" for value in data) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="Invalid response"):
+        endpoint.client.call_with_retry("system", "user", stream_callback=shown.append)
+    event, = endpoint.events
+    assert event["outcome"] == "failure" and event["finish_reason"] == reason
+    assert len(endpoint.requests) == 1 and shown == ["序章。"]
+
+
+def test_a_second_body_after_stop_is_not_a_valid_preview(endpoint: Endpoint):
+    frames = [
+        {"choices": [{"delta": {"content": part}, "finish_reason": "stop"}]}
+        for part in ("孩子走到渡口。", "雨" * 700 + "。")
+    ]
+    data = "".join(f"data: {json.dumps(row)}\n\n" for row in frames) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=data, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="after finish"):
+        endpoint.client.call_with_retry("system", "user", stream_callback=shown.append)
+    event, = endpoint.events
+    assert len(endpoint.requests) == 1 and shown == ["孩子走到渡口。"]
+    assert event["error_kind"] == "invalid_output" and event["finish_reason"] == "stop"
 
 
 def test_invalid_response_after_a_send_still_uses_a_call(endpoint: Endpoint) -> None:

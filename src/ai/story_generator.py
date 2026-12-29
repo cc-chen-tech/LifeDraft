@@ -41,7 +41,7 @@ from src.ai.budgets import (
     resolve_narrative_budget,
     round_provider_budget,
 )
-from src.ai.client import AIClient
+from src.ai.client import AIClient, InvalidResponseEmptyText
 from src.ai.harness.diagnostics import ConstraintViolationDiagnostic
 from src.ai.harness.validation_pipeline import ValidationPipeline
 from src.ai.harness.validators import validate_no_meta_narration
@@ -351,12 +351,16 @@ class StoryGenerator:
         """Generate required round prose in non-thinking mode and reject blanks."""
         if generation_tracker is not None:
             generation_tracker.consume("prose")
-        provider_story = self.client.call(
-            language=language,
-            thinking=False,
-            generation_tracker=generation_tracker,
-            **call_kwargs,
-        )
+        try:
+            provider_story = self.client.call(
+                language=language,
+                thinking=False,
+                generation_tracker=generation_tracker,
+                **call_kwargs,
+            )
+        except InvalidResponseEmptyText as error:
+            # An empty review or option must never be retried as empty prose.
+            raise _EmptyStoryProviderOutput("Story provider returned empty text") from error
         story_text = normalize_generated_story(
             narrative_body(provider_story),
             language=language,
@@ -2462,14 +2466,15 @@ class StoryGenerator:
             attempts_used,
             sum(1 for finding in last_findings if finding.severity.value == "hard"),
         )
+        terminal_code = None
+        if isinstance(last_generation_error, _IncompleteStoryReplacement):
+            terminal_code = GenerationFailureCode.INVALID_STORY_STRUCTURE
+        elif isinstance(last_generation_error, _EmptyStoryProviderOutput) and not _hard_findings(last_findings):
+            terminal_code = GenerationFailureCode.EMPTY_OUTPUT
         raise StoryGenerationFailure(
             message,
             findings=last_findings,
-            failure_code=(
-                GenerationFailureCode.INVALID_STORY_STRUCTURE
-                if isinstance(last_generation_error, _IncompleteStoryReplacement)
-                else None
-            ),
+            failure_code=terminal_code,
             attempts_used=attempts_used,
         ) from last_generation_error
 

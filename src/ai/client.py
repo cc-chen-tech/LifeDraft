@@ -8,6 +8,7 @@ OpenAI SDK or private methods. This ensures:
 4. Easy to swap underlying provider
 """
 
+import json
 import logging
 import re
 import threading
@@ -110,6 +111,18 @@ def _thinking_request_params(
     return {"extra_body": {"thinking": {"type": "disabled"}}}
 
 
+class InvalidResponseEnvelope(ValueError):
+    """A successful HTTP response was not a chat completion."""
+
+
+class InvalidResponseMessage(ValueError):
+    """The provider returned a choice without a usable assistant message."""
+
+
+class InvalidResponseEmptyText(InvalidResponseMessage):
+    """The provider returned no usable text at the start of an answer."""
+
+
 @dataclass
 class _Completion:
     response: Any = field(repr=False)
@@ -122,17 +135,41 @@ class _Completion:
     error: Optional[Exception] = None
 
     def chunks(self) -> Iterator[Any]:
-        for chunk in self.response:
-            self.window.remaining()
-            choices = getattr(chunk, "choices", None) or []
-            if choices:
-                delta = getattr(choices[0], "delta", None)
-                self.output_size += len(getattr(delta, "content", None) or "")
-                if choices[0].finish_reason:
-                    self.finish_reason = choices[0].finish_reason
-            if getattr(chunk, "usage", None) is not None:
-                self.usage = chunk.usage
-            yield chunk
+        try:
+            for chunk in self.response:
+                self.window.remaining()
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    self.usage = usage
+                choices = getattr(chunk, "choices", None)
+                if choices:
+                    if not isinstance(choices, list) or choices[0] is None:
+                        raise InvalidResponseEnvelope("Invalid response choices")
+                    choice = choices[0]
+                    delta = getattr(choice, "delta", None)
+                    reason = getattr(choice, "finish_reason", None)
+                    value = getattr(delta, "content", None)
+                    # Never turn a filtered or truncated stream into a successful
+                    # one on a second stop. Save terminal evidence before parsing.
+                    if self.finish_reason and (value or (reason and reason != self.finish_reason)):
+                        raise InvalidResponseMessage("Invalid response after finish")
+                    if reason:
+                        self.finish_reason = reason
+                    if delta is None:
+                        # Terminal frames and separate moderation annotations need
+                        # not carry text. Other empty choices are malformed.
+                        if not reason and not isinstance(
+                            getattr(choice, "content_filter_results", None), dict
+                        ):
+                            raise InvalidResponseMessage("Invalid response delta")
+                    elif not hasattr(delta, "content") or (
+                        value is not None and not isinstance(value, str)
+                    ):
+                        raise InvalidResponseMessage("Invalid response delta")
+                    self.output_size += len(value or "")
+                yield chunk
+        except json.JSONDecodeError:
+            raise InvalidResponseEnvelope("Invalid response stream JSON") from None
         self.window.remaining()
 
 
@@ -296,14 +333,18 @@ class AIClient:
                 completion = None
                 error: Optional[BaseException] = None
                 try:
-                    with window.sending():
-                        response = client.chat.completions.create(
-                            model=model,
-                            messages=messages,  # type: ignore[arg-type]
-                            temperature=temperature,
-                            max_tokens=current_max_tokens,
-                            **params,
-                        )
+                    try:
+                        with window.sending():
+                            response = client.chat.completions.create(
+                                model=model,
+                                messages=messages,  # type: ignore[arg-type]
+                                temperature=temperature,
+                                max_tokens=current_max_tokens,
+                                **params,
+                            )
+                    except json.JSONDecodeError:
+                        # A malformed 200 response is not story text or a transport retry.
+                        raise InvalidResponseEnvelope("Invalid response JSON") from None
                     completion = _Completion(response, model, max_tokens, window)
                     window.remaining()
                     yield completion
@@ -574,10 +615,26 @@ class AIClient:
                         stream_callback(chunk_text)
             else:
                 part.usage = getattr(part.response, "usage", None)
-                choice = part.response.choices[0]
-                part.finish_reason = choice.finish_reason
-                content = choice.message.content or ""
+                # The SDK can return plain text, or a partial completion for a
+                # 200 error envelope. Keep any usage but never publish the body.
+                choices = getattr(part.response, "choices", None)
+                if not isinstance(choices, list) or not choices or choices[0] is None:
+                    raise InvalidResponseEnvelope("Invalid response choices")
+                choice = choices[0]
+                part.finish_reason = getattr(choice, "finish_reason", None)
+                message = getattr(choice, "message", None)
+                value = getattr(message, "content", None)
+                if not hasattr(message, "content") or (
+                    value is not None and not isinstance(value, str)
+                ):
+                    raise InvalidResponseMessage("Invalid response message")
+                content = value or ""
                 part.output_size = len(content)
+
+            # A continuation requires an actual prefix. Empty success is
+            # neither a story nor permission to publish a detached suffix.
+            if not continuation_index and part.finish_reason in ("stop", "length") and not content.strip():
+                raise InvalidResponseEmptyText("Invalid response: empty output")
 
             if part.finish_reason == "length" or (
                 continuation_index and (part.finish_reason != "stop" or not content.strip())
