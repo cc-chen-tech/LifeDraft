@@ -21,9 +21,10 @@ from sqlalchemy import or_
 from sqlalchemy.exc import SQLAlchemyError
 
 from config.settings import settings
-from src.ai.models import EventOption
+from src.ai.models import EventOption, GameEvent
 from src.ai.story_exceptions import (
-    build_generation_failure, GenerationFailureCode, StoryGenerationFailure, StoryRewriteFailure,
+    build_generation_failure, CurrentStoryRetained, GenerationFailureCode,
+    StoryGenerationFailure, StoryRewriteFailure,
 )
 from src.game.story_edit import (
     InvalidStoryEdit,
@@ -751,6 +752,19 @@ def _generation_failure(
     ).to_dict()
     if isinstance(exc, EventGenerationConflict):
         failure.update(code="STALE_EVENT_REVISION", summary=STALE, detail=STALE, retryable=False)
+    elif isinstance(exc, CurrentStoryRetained):
+        english = game_loop.language == "en"
+        failure.update(
+            retained_current=True,
+            summary=(
+                "No new story passed the checks. Your original chapter and choices are unchanged."
+                if english else "未生成合格的新故事，已保留原章节和选项。"
+            ),
+            detail=(
+                "Continue reading or try again later."
+                if english else "可以继续阅读原章节，或稍后再试。"
+            ),
+        )
     return failure
 
 
@@ -773,6 +787,30 @@ def _verify_generation_key(game_loop: Any, game_id: int, key: EventGenerationKey
 
         if is_complete_daily_event(event):
             raise EventGenerationConflict(STALE)
+
+
+async def require_retained_story(
+    game_loop: Any, game_id: int, session: Any, key: EventGenerationKey
+) -> None:
+    """The subscriber may resume after another request has replaced the chapter."""
+    from src.game.story_edit import story_source_digest
+
+    _verify_generation_key(game_loop, game_id, key)
+    event = game_loop.current_event
+    if event is None:
+        raise EventGenerationConflict(STALE)
+    # A failed replacement has no successful receipt. Check the original chapter.
+    await asyncio.to_thread(require_current_event, game_loop, game_id, session, event)
+    current = game_loop.current_event
+    expected = key.source_digest or key.original_digest
+    if current is None or (
+        expected and story_source_digest(current, game_loop.player_state.save_branch) != expected
+    ):
+        raise EventGenerationConflict(STALE)
+    try:
+        require_source_event(current, game_loop.player_state.current_event_data)
+    except StoryEditConflict as exc:
+        raise EventGenerationConflict(STALE) from exc
 
 
 def _run_event_generation_operation(operation, game_loop, game_id: int, session) -> None:
@@ -1043,7 +1081,9 @@ async def _stream_saved_operation(
                 yield make_sse_event("complete", snapshot.result.model_dump())
                 return
             if snapshot.status == "failed":
-                await check_delivery(None)
+                async with story_delivery(session, game_loop, source_branch):
+                    if snapshot.failure and snapshot.failure.get("retained_current"):
+                        await require_retained_story(game_loop, game_id, session, operation.key)
                 wait.finish(source, "failed")
                 payload = {"error": snapshot.error or "Event generation failed"}
                 if snapshot.failure:
@@ -1419,7 +1459,7 @@ def _run_daily_regeneration_operation_impl(
             _verify_generation_key(game_loop, game_id, operation.key)
             draft, transaction = private_generation(
                 game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id,
-                source_digest=operation.key.source_digest,
+                source_digest=operation.key.source_digest or operation.key.original_digest,
             )
             event = regenerate_daily_event_atomically(
                 draft,
@@ -1544,6 +1584,14 @@ def _join_or_start_operation(
     *, regeneration_digest: Optional[str] = None,
     source_digest: Optional[str] = None,
 ) -> tuple[EventGenerationOperation, bool]:
+    if (
+        not source_digest and key.stage == "daily" and key.resolved_mode == "replace_current"
+        and isinstance(current_event, GameEvent)
+    ):
+        from src.game.story_edit import story_source_digest
+
+        branch = getattr(game_loop.player_state, "save_branch", None)
+        key = replace(key, original_digest=story_source_digest(current_event, branch))
     # Joining a stream must not block the event loop behind the provider call.
     current = session.event_generation.current()
     if regeneration_digest or source_digest:

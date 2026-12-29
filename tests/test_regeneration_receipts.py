@@ -102,7 +102,7 @@ def provider(monkeypatch, request):
 
 
 @contextmanager
-def game_session(daily, *, current=True, language="zh"):
+def game_session(daily, *, current=True, language="zh", first_day=False):
     user, game = _create_owned_fixture(language=language, constraint_level="expert")
     name = "于谦" if language == "zh" else "Mara"
     state = PlayerState(
@@ -118,7 +118,10 @@ def game_session(daily, *, current=True, language="zh"):
     )
     if daily:
         state.timeline_version = 2
-        state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=1)
+        state.timeline = build_daily_timeline(
+            start_date="1421-04-11" if first_day else "1421-04-10",
+            day_index=0 if first_day else 1,
+        )
     if current:
         state.current_event_data = GameEvent(
             event_description=ORIGINAL if language == "zh" else EN_ORIGINAL,
@@ -980,3 +983,119 @@ async def test_receipt_replays_are_subscriber_waits_without_another_generation(p
         logger.removeHandler(handler)
         logger.setLevel(level)
         handler.close()
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("current", [True, False])
+@pytest.mark.parametrize(
+    "language,provider,retained",
+    [
+        (
+            "zh",
+            (("于谦拿出智能手机拍照。\n\n门外响起一阵脚步声，他起身去看。", "stop"),),
+            "已保留原章节和选项",
+        ),
+        (
+            "en",
+            (("Mara went up to the gate.\n\nClick End Turn to continue.", "stop"),),
+            "original chapter and choices",
+        ),
+    ],
+    indirect=["provider"],
+    ids=["zh", "en"],
+)
+async def test_safe_opening_only_fills_a_missing_day(provider, current, stream, language, retained):
+    requests, _, _ = provider
+    op = str(uuid4())
+    with game_session(True, current=current, language=language, first_day=True) as session:
+        game, user, reload_session = session
+        loop = reload_session().game_loop
+        before = snapshots(game)
+        original = loop.current_event.model_copy(deep=True) if current else None
+        async with client(user) as api:
+            result = await regenerate(api, game, op, stream=stream)
+            calls = len(requests)
+            assert calls > 0
+            if current:
+                assert snapshots(game) == before
+                assert loop.current_event == original
+                if stream:
+                    assert "event: error" in result.text and "RETRY_EXHAUSTED" in result.text
+                    assert "event: story" not in result.text and "event: complete" not in result.text
+                else:
+                    assert result.status_code == 503
+                assert retained in result.text
+                assert reload_session().game_loop.current_event == original
+                stale(await regenerate(api, game, op, stream=not stream))
+                assert snapshots(game) == before
+            else:
+                event = completed(result)
+                assert event["delivery_notice"]["code"] == "SAFE_FIRST_DAY_FALLBACK"
+                assert snapshots(game)[-1]["current_event_data"] == event
+                assert reload_session().game_loop.current_event.model_dump() == event
+                assert completed(await regenerate(api, game, op, stream=not stream)) == event
+            assert len(requests) == calls
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("changed", ["body", "choice"])
+@pytest.mark.parametrize("provider", [(("于谦拿出智能手机拍照。", "stop"),)], indirect=True)
+async def test_retention_requires_the_original_content_even_without_a_source_header(
+    provider, stream, changed
+):
+    requests, entered, release = provider
+    with game_session(True, first_day=True) as (game, user, reload_session):
+        loop = reload_session().game_loop
+        async with client(user) as api:
+            release.clear()
+            pending = asyncio.create_task(regenerate(api, game, str(uuid4()), stream=stream))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                updated = loop.current_event.model_copy(deep=True)
+                if changed == "body":
+                    updated.event_description = "城楼外有人赶来报信。"
+                else:
+                    updated.options[0].text = "暂时关闭城门"
+                state = loop.player_state.model_copy(deep=True)
+                state.current_event_data = updated.model_dump()
+                assert get_game_db().save_game_progress(game, state)
+                loop.player_state = state
+                loop.current_event = updated
+                before = snapshots(game)
+            finally:
+                release.set()
+            response = await pending
+        stale(response)
+        assert "已保留" not in response.text and requests
+        assert snapshots(game) == before
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_model_can_still_replace_the_first_day(provider, stream):
+    with game_session(True, first_day=True) as (game, user, reload_session):
+        async with client(user) as api:
+            event = completed(await regenerate(api, game, str(uuid4()), stream=stream))
+        assert event["event_description"] == PROSE and event["revision"] == 4
+        assert reload_session().game_loop.current_event.model_dump() == event
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("provider", [(("于谦拿出智能手机拍照。", "stop"),)], indirect=True)
+async def test_retained_opening_must_still_be_the_current_version(provider, stream):
+    from tests.story_snapshot_fixture import install_newer
+
+    requests, entered, release = provider
+    with game_session(True, first_day=True) as (game, user, reload_session):
+        loop = reload_session().game_loop
+        async with client(user) as api:
+            release.clear()
+            pending = asyncio.create_task(regenerate(api, game, str(uuid4()), stream=stream))
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                newer = install_newer(game, loop)
+            finally:
+                release.set()
+            result = await pending
+        stale(result)
+        assert "已保留" not in result.text and requests
+        assert snapshots(game)[-1]["current_event_data"] == newer
