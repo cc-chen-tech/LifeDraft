@@ -1071,3 +1071,60 @@ def test_fast_weekly_revisions_share_the_physical_prose_allowance(
             rewriter.rewrite_story_segment(ORIGINAL, ORIGINAL, "调整语气", {}, "")
     assert len(endpoint.requests) == len(endpoint.events) == 2
     assert [e["budget_category"] for e in endpoint.events] == ["prose", "prose"]
+
+
+@pytest.mark.parametrize("first", ["busy", "malformed", "cut"])
+def test_custom_effects_share_one_allowance_across_provider_and_json_retries(
+    endpoint: Endpoint, first: str
+) -> None:
+    from src.ai.generator import EventGenerator
+    from src.ai.story_exceptions import StoryContinuationFailure
+    from src.game.story_service import StoryService
+    from src.observability.story_delivery import delivery_scope
+
+    generator = EventGenerator(api_key="temporary", quality_level="expert", use_cache=False)
+    generator.ai_client.require_openai_client().close()
+    generator.ai_client.client = endpoint.client.require_openai_client()
+    service = StoryService(generator, language="zh")
+    opening = {
+        "busy": Reply(503),
+        "malformed": Reply(text="{}"),
+        "cut": Reply(text='{"mood":', finish="length"),
+    }[first]
+    endpoint.replies.extend([opening, Reply(503), Reply(text='{"mood":0,"energy":1,"knowledge":2}')])
+    with delivery_scope(generator, "weekly_custom_choice") as delivery:
+        with pytest.raises(StoryContinuationFailure):
+            service.generate_custom_choice_effects("于谦登上城楼。", "向北眺望。")
+    assert len(endpoint.requests) == len(endpoint.events) == delivery.counts.calls == 2
+    assert all(row.get("budget_category") == "auxiliary" for row in endpoint.events)
+    assert delivery.counts.prose_calls == delivery.counts.repairs == 0
+    assert delivery.counts.continuations == 0 and not delivery.counts.truncated
+    assert delivery.counts.usage_calls == 0 and delivery.counts.prompt_tokens is None
+
+
+@pytest.mark.parametrize("mode", ["plain", "retry", "raw"])
+def test_auxiliary_attempt_limit_is_shared_by_every_transport_and_reset_on_exit(
+    endpoint: Endpoint, mode: str
+) -> None:
+    from src.ai.provider_attempts import bind_choice_auxiliary
+
+    tracker = tracker_for()
+    endpoint.replies.extend([Reply(), Reply(503), Reply(text="another job")])
+
+    def helper() -> None:
+        assert endpoint.client.call("s", "first") == "finished."
+        if mode == "raw":
+            list(endpoint.client.stream("s", "second"))
+        elif mode == "retry":
+            endpoint.client.call_with_retry("s", "second", retry_count=5)
+        else:
+            endpoint.client.call("s", "second")
+
+    run = bind_choice_auxiliary(helper, limit=2, tracker=tracker)
+    with pytest.raises((ValueError, openai.APIStatusError)):
+        run()
+    assert len(endpoint.requests) == len(endpoint.events) == 2
+    assert all(row.get("budget_category") == "auxiliary" for row in endpoint.events)
+    assert tracker.prose_calls == tracker.validation_calls == tracker.option_calls == 0
+    assert endpoint.client.call("s", "other job") == "another job"
+    assert "budget_category" not in endpoint.events[-1]
