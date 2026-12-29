@@ -637,6 +637,10 @@ class StateRepository:
             .delete(synchronize_session=False)
         )
         db.commit()
+        if deleted:
+            from src.services.image.collection_retirement import release_retired_images
+
+            release_retired_images(db, game_id)
         return int(deleted)
 
     @staticmethod
