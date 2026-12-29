@@ -27,6 +27,7 @@ from src.ai.cache import EventCache
 from src.ai.client import AIClient
 from src.ai.models import GameEvent
 from src.ai.option_generator import OptionGenerator
+from src.ai.provider_attempts import ProviderAttempts
 from src.ai.story_generator import StoryGenerator
 from src.ai.story_rewriter import RevisionTracker, StoryRewriter
 from src.ai.summary_generator import SummaryGenerator
@@ -122,6 +123,8 @@ class EventGenerator:
         thinking: Optional[bool] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
         request_deadline: Optional[float] = None,
+        *,
+        provider_attempts: Optional[ProviderAttempts] = None,
     ) -> str:
         """Public AI text generation interface.
 
@@ -135,8 +138,11 @@ class EventGenerator:
             retry_count: Number of attempts (1 = no retry, 2+ = retry with error feedback)
             language: Language for error feedback and truncation recovery
             thinking: Disable thinking for DeepSeek V4 when False
+            provider_attempts: An outer correction loop may own the physical call limit.
         """
         if retry_count > 1:
+            if provider_attempts is not None:
+                raise ValueError("Only one retry policy may own provider attempts")
             return self.ai_client.call_with_retry(
                 system_prompt=system_prompt,
                 user_prompt=prompt,
@@ -153,6 +159,9 @@ class EventGenerator:
             )
         if generation_tracker is not None:
             generation_tracker.consume("prose")
+        options: Dict[str, Any] = {}
+        if provider_attempts is not None:
+            options["_attempts"] = provider_attempts
         return self.ai_client.call(
             language=language,
             system_prompt=system_prompt,
@@ -165,6 +174,7 @@ class EventGenerator:
             request_deadline=request_deadline,
             thinking=thinking,
             generation_tracker=generation_tracker,
+            **options,
         )
 
     def generate_completion_json(
