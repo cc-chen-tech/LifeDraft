@@ -40,6 +40,7 @@ from src.ai.truncation_recovery import (
 from src.ai.utils import extract_json
 from src.observability.model_telemetry import (
     ModelCallContext,
+    ProviderUsage,
     emit_model_call,
     retry_feedback_message,
     sanitize_error_message,
@@ -72,11 +73,6 @@ class AIUsage:
     prompt_cache_hit_tokens: Optional[int]
     prompt_cache_miss_tokens: Optional[int]
     streamed: bool
-
-
-def _usage_value(usage: Any, name: str) -> Optional[int]:
-    value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
-    return int(value) if isinstance(value, (int, float)) else None
 
 
 def _is_deepseek_v4(model: str) -> bool:
@@ -131,16 +127,14 @@ class _Completion:
     window: ProviderWindow
     output_size: int = 0
     finish_reason: Optional[str] = None
-    usage: Any = None
+    usage: ProviderUsage = field(default_factory=ProviderUsage)
     error: Optional[Exception] = None
 
     def chunks(self) -> Iterator[Any]:
         try:
             for chunk in self.response:
                 self.window.remaining()
-                usage = getattr(chunk, "usage", None)
-                if usage is not None:
-                    self.usage = usage
+                self.usage.record(getattr(chunk, "usage", None))
                 choices = getattr(chunk, "choices", None)
                 if choices:
                     if not isinstance(choices, list) or choices[0] is None:
@@ -409,7 +403,7 @@ class AIClient:
                             "failure" if error is not None else "success",
                             started_at,
                             error=error,
-                            usage=completion.usage if completion else None,
+                            usage=completion.usage.counts if completion else None,
                             streamed=streamed,
                             finish_reason=completion.finish_reason if completion else None,
                             output_size=completion.output_size if completion else None,
@@ -614,7 +608,7 @@ class AIClient:
                         attempts.published = True
                         stream_callback(chunk_text)
             else:
-                part.usage = getattr(part.response, "usage", None)
+                part.usage.record(getattr(part.response, "usage", None))
                 # The SDK can return plain text, or a partial completion for a
                 # 200 error envelope. Keep any usage but never publish the body.
                 choices = getattr(part.response, "choices", None)
@@ -643,7 +637,7 @@ class AIClient:
             elif part.finish_reason != "stop":
                 part.error = ValueError("AI response missing a normal finish reason")
 
-        self._emit_usage(part.usage, part.model, streamed, usage_callback)
+        self._emit_usage(part.usage.counts, part.model, streamed, usage_callback)
         if part.finish_reason in ("length", "content_filter"):
             observe_provider_part(
                 content, part.finish_reason, generation_tracker, part.model, attempts.category
@@ -654,7 +648,7 @@ class AIClient:
 
     @staticmethod
     def _emit_usage(
-        usage: Any,
+        usage: Optional[Dict[str, int]],
         model: str,
         streamed: bool,
         callback: Optional[Callable[[AIUsage], None]],
@@ -663,11 +657,11 @@ class AIClient:
             return
         telemetry = AIUsage(
             model=model,
-            prompt_tokens=_usage_value(usage, "prompt_tokens"),
-            completion_tokens=_usage_value(usage, "completion_tokens"),
-            total_tokens=_usage_value(usage, "total_tokens"),
-            prompt_cache_hit_tokens=_usage_value(usage, "prompt_cache_hit_tokens"),
-            prompt_cache_miss_tokens=_usage_value(usage, "prompt_cache_miss_tokens"),
+            prompt_tokens=usage.get("prompt_tokens"),
+            completion_tokens=usage.get("completion_tokens"),
+            total_tokens=usage.get("total_tokens"),
+            prompt_cache_hit_tokens=usage.get("prompt_cache_hit_tokens"),
+            prompt_cache_miss_tokens=usage.get("prompt_cache_miss_tokens"),
             streamed=streamed,
         )
         if callback is not None:
