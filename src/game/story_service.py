@@ -16,6 +16,7 @@ from src.ai.generator import EventGenerator
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
@@ -586,6 +587,8 @@ class StoryService:
                         f"返回keys: {list(result.keys()) if result else 'None'}"
                     )
                 logger.warning("Invalid choice effects on attempt %d/2", attempt + 1)
+            except PROVIDER_STOP_ERRORS as exc:
+                raise StoryContinuationFailure("Custom choice provider request failed") from exc
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
                 last_error = str(e)
                 logger.warning("Choice attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
@@ -702,6 +705,8 @@ class StoryService:
                     return result
                 last_error = "JSON解析失败，未能提取有效结果"
                 logger.warning("Invalid choice result on attempt %d/2", attempt + 1)
+            except PROVIDER_STOP_ERRORS as exc:
+                raise StoryContinuationFailure("Custom choice provider request failed") from exc
             except (json.JSONDecodeError, ValueError, TypeError, KeyError) as e:
                 last_error = str(e)
                 logger.warning("Choice attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
