@@ -486,9 +486,11 @@ def test_custom_json_only_compares_continuation_field(phase, observed):
     observed("quick", [("custom_choice", "accept")])
 
 
-def test_selection_review_and_its_repair_see_the_assembled_story(observed):
+@pytest.mark.parametrize("inherited", [False, True])
+def test_selection_review_and_its_repair_see_the_assembled_story(observed, inherited):
     from src.game.world_model import WorldModel
 
+    suffix = "今天是1421年4月12日。" if inherited else ""
     rejection = json.dumps(
         {
             "issues": [
@@ -510,7 +512,7 @@ def test_selection_review_and_its_repair_see_the_assembled_story(observed):
         REVIEW,
     ) as (gen, calls):
         result = gen.rewrite_story_segment(
-            STORY,
+            STORY + suffix,
             "他伫立着久久没有说话。",
             "写他看地图",
             _MING,
@@ -519,10 +521,12 @@ def test_selection_review_and_its_repair_see_the_assembled_story(observed):
             player_state=_STATE,
             stream_callback=chunks.append,
         )
-    assert chunks == [result] == [UPDATED] and len(calls) == 4
-    observed("quick", [("selection", "accept")] * 2)
-    observed("review", [("selection", "reject"), ("selection", "accept")])
-    observed("assembled", [("selection", "accept")])
+    assert chunks == [result] == [UPDATED + suffix] and len(calls) == 4
+    pairs = observed("quick", [("selection", "accept")] * 2)
+    pairs += observed("review", [("selection", "reject"), ("selection", "accept")])
+    pairs += observed("assembled", [("selection", "accept")])
+    if inherited:
+        assert all((p["new_action"], p["reason"]) == ("warn", "fact") for p in pairs)
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -561,6 +565,39 @@ def test_english_smoke_records_the_fixture_gate_without_mutating_retries_or_requ
             ("smoke_continuation", "accept"),
         ],
     )
+
+
+@pytest.mark.parametrize("selection", [False, True])
+@pytest.mark.parametrize("before,after,action", [
+    ("于谦今年三十五岁！", "于谦今年35岁。", "warn"),
+    ("今天是1421年4月12日。", "今天是1421年04月12日。", "warn"),
+    ("他收起照片。于谦今年三十五岁。", "他推开窗。于谦今年三十五岁。", "warn"),
+    ("他看着远方。", "他翻开〈前言。于谦今年三十五岁。后记。〉。", "warn"),
+    ("于谦今年三十五岁。", "于谦今年三十五岁。于谦今年35岁。", "block"),
+    ("于谦今年三十五岁。", "于谦今年三十五岁。今天是1421年4月12日。", "block"),
+])
+def test_edit_shadow_attributes_the_claim_before_recommending_a_block(
+    selection, before, after, action, observed,
+):
+    target = "他伫立着久久没有说话。"
+    lead = (
+        "于谦拎着灯笼沿着石阶慢慢向上走去。守门人把一封信送到他的手里，信封上沾着许多雨水。"
+        "他用衣袖拭去灯罩上的水珠，借着微弱的灯光辨认信封上的字迹。"
+        "守门人回头朝门外看了一眼，风把云层吹散，东边的天际露出一线晨光。"
+    )
+    original = STORY.replace(target, lead + before)
+    revised = STORY.replace(target, lead + after)
+    reply = "<replacement>" + lead + after + "</replacement>" if selection else revised
+    chunks = []
+    with local_provider(reply) as (gen, calls):
+        result = gen.rewrite_story_segment(
+            original, lead + before if selection else original, "润色", _MING, "",
+            player_state=_STATE, stream_callback=chunks.append,
+        )
+    assert len(calls) == 1 and chunks == [result] == [revised]
+    for phase in ("quick", "assembled"):
+        for pair in observed(phase, [("selection" if selection else "rewrite", "accept")]):
+            assert (pair["new_action"], pair["reason"]) == (action, "fact")
 
 
 def test_safe_first_day_template_never_claims_to_be_model_output(monkeypatch, observed):

@@ -373,3 +373,29 @@ def test_opening_observer_uses_the_prompt_origin(records, text, language, expect
     )
     assert records.get(timeout=3)["new_action"] == expected
     assert settings == original
+
+
+def test_edit_evidence_has_no_authority_over_safety_or_other_entries(records):
+    from src.ai.budgets import ABSOLUTE_MAX_NARRATIVE_CHARS
+    from src.ai.story_policy import StoryCandidate
+    from src.observability.story_policy_shadow import observe_story
+
+    text = "于谦今年三十五岁。"
+    source = "不可输出的原稿。" + text
+    assert source not in repr(StoryCandidate(text, "zh", edit_source=source))
+    for entry, original, outcome, review, action, code in [
+        ("selection", source, "accept", None, "warn", "fact"),
+        ("rewrite", "雨" * (ABSOLUTE_MAX_NARRATIVE_CHARS + 1), "accept", None, "warn", "fact"),
+        ("rewrite", source, "filter", None, "block", "safety"),
+        ("rewrite", source, "reject", ValidationResult(False, [
+            ConsistencyIssue("identity", "CRITICAL", "", "", "", rule_code="identity_role_conflict")
+        ]), "block", "fact"),
+        ("round", source, "accept", None, "block", "fact"),
+    ]:
+        observe_story(
+            text, entry=entry, phase="review", language="zh", old_action=outcome,
+            state={"player_name": "于谦", "age": 25}, edit_source=original, review=review,
+        )
+        event = records.get(timeout=3)
+        assert (event["new_action"], event["reason"]) == (action, code)
+        assert "不可输出" not in json.dumps(event, ensure_ascii=False)

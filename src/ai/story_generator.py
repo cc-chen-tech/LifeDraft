@@ -2694,6 +2694,7 @@ class StoryGenerator:
         validation_observer: Optional[Callable[[Any, str, str], None]] = None,
         selection_only: bool = False,
         shadow_entry: str = "round",
+        edit_source: str = "",
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2738,6 +2739,7 @@ class StoryGenerator:
                 validation_observer(validation, "initial", story_text)
             observe_story(
                 story_text, entry=shadow_entry, phase="review", language=language,
+                edit_source=edit_source,
                 old_action="accept" if validation.passed or not validation.has_critical_issues else "reject",
                 review=validation, owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
             )
@@ -2870,6 +2872,7 @@ class StoryGenerator:
                     validation_observer(repaired_validation, "repair", retry_story)
                 observe_story(
                     retry_story, entry=shadow_entry, phase="review", language=language,
+                    edit_source=edit_source,
                     old_action="accept" if repaired_validation.passed or not repaired_validation.has_critical_issues else "reject",
                     review=repaired_validation, owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
                 )

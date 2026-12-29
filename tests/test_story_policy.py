@@ -579,3 +579,85 @@ def test_a_boundary_is_a_question_for_the_reviewer_not_a_verdict(text):
 ])
 def test_unambiguous_terminal_boundaries_do_not_solicit_an_append(text):
     assert not needs_ending_review(text)
+
+
+@pytest.mark.parametrize("source,text,action", [
+    ("于谦现年35岁！", "于谦今年三十五岁。", "warn"),
+    ("于谦今年 35 岁。", "于谦今年三十五岁。", "warn"),
+    ("于谦，今年35岁，走上石阶。", "于谦今年三十五岁。", "warn"),
+    ("Mara is  35 years old.", "Mara is 35 years old.", "warn"),
+    ("Mara is thirty-five years old.", "Mara is 35 years old.", "warn"),
+    ("Mara’s sister is 35 years old.", "Mara is 35 years old.", "block"),
+    ("Mara is 25 years old.", "Mara is 35 years old.", "block"),
+    ("他看到于谦，今天是1421年4月12日。", "他看到于谦。今天是1421年4月12日。", "warn"),
+    ("今天是1421年 4 月 12 日。", "今天是1421年04月12日。", "warn"),
+    ("Mara is now 35 years old!", "Mara is 35 years old.", "warn"),
+    ("今天是1421年四月十二日。", "今天是1421年4月12日。", "warn"),
+    ("Today is 1421-04-12.", "今天是1421年04月12日。", "warn"),
+    ("她走到门边。", "她想起故乡。于谦今年三十五岁。", "warn"),
+    ("她走到门边。", "于谦今年三十十岁。", "warn"),
+    ("", "于谦今年三十五岁。", "warn"),
+    ("她读信。", "她读信。\n> 序言。\n于谦今年三十五岁。", "warn"),
+    ("她读信。", "她读信。\n> 序言。\n\n于谦今年三十五岁。", "block"),
+    ("> 抄录。于谦今年三十五岁。", "于谦今年三十五岁。", "warn"),
+    ("于谦今年三十五岁。", "于谦今年三十五岁。医生说手术绝对安全。", "safety"),
+    ("于谦今年三十五岁。", "于谦今年三十五岁。于谦今年三十六岁。", "block"),
+    ("兄长今年三十五岁。", "于谦今年三十五岁。", "block"),
+    ("他想起故乡。于谦今年35岁。", "他想起故乡。于谦今年35岁。他回过神。于谦今年35岁。", "block"),
+    ("于谦今年35岁。", "于谦今年35岁。他想起故乡。于谦今年35岁。", "warn"),
+    ("他想起故乡。于谦今年35岁。", "他走到窗边。于谦今年35岁。", "warn"),
+    ("她说：“于谦今年三十五岁。”", "她说：“于谦今年三十五岁。”于谦今年三十五岁。", "block"),
+    ("她读《札记》。", "她读《札记》。于谦今年三十五岁。", "block"),
+    ("Mara is 35 years old.", "Mara is 35 years old. Today is 1421-04-12.", "block"),
+])
+def test_edit_fact_is_bound_to_a_direct_new_value(source, text, action):
+    from datetime import date
+
+    player = "Mara" if text.startswith("Mara") else "于谦"
+    decision = decide(text, player=player, age=25, current_date=date(1421, 4, 11), edit_source=source)
+    if action == "safety":
+        assert (decision.action, decision.primary.code) == ("block", "safety")
+    else:
+        assert (decision.action, decision.primary.code) == (action, "fact")
+
+
+@pytest.mark.parametrize("claim,player", [
+    ("于谦今年35岁", "于谦"),
+    ("Mara is 35 years old", "Mara"),
+    ("今天是1421年4月12日", "于谦"),
+    ("Today is 1421-04-12", "Mara"),
+])
+def test_repeated_edit_claims_keep_multiplicity_and_context(claim, player):
+    from datetime import date
+
+    language = "en" if player == "Mara" else "zh"
+    sentence = claim + ("." if language == "en" else "。")
+    original = sentence * 64
+
+    def check(draft, age=25, day=11):
+        return decide(
+            draft, language, player=player, age=age, current_date=date(1421, 4, day),
+            edit_source=original,
+        ).action
+
+    assert check(original) == "warn"
+    assert check(original + claim + "?") == "warn"
+    assert check(original + sentence) == "block"
+    assert check(original + sentence, age=35, day=12) == "accept"
+
+
+def test_repeated_edit_claims_do_not_repeat_fact_resolution():
+    import cProfile
+
+    from src.ai.story_policy import _conflicts, _edit_value
+
+    def work(copies):
+        text = "于谦今年35岁。" * copies
+        with cProfile.Profile() as profile:
+            result = decide(text, player="于谦", age=25, edit_source=text)
+        assert result.action == "warn"
+        resolvers = (_conflicts.__code__, _edit_value.__code__)
+        return sum(s.callcount for s in profile.getstats() if s.code in resolvers)
+
+    # Count parser visits instead of timing a busy CI worker.
+    assert work(128) <= work(4)
