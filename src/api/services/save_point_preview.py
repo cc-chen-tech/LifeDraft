@@ -20,7 +20,9 @@ from src.api.services.daily_worker_save import (
 )
 from src.api.services.generation_snapshot import STALE, _same_chapter, _saved_state
 from src.api.services.regeneration_receipts import supersede_receipt
-from src.api.services.session_service import require_confirmed_session
+from src.api.services.session_service import (
+    current_read_session, require_confirmed_session, require_owned_game,
+)
 from src.api.session_store import GameLoopSession, session_store
 from src.database.db import GameDatabase
 from src.database.models import Game, SceneImage, SessionLocal, User
@@ -92,13 +94,11 @@ def _read_current_session(
     with SessionLocal() as db:
         branch = latest_snapshot_branch(db, game_id)
 
-    current = session_store.get(game_id, user_id)
-    require_confirmed_session(current)
-    if current is None:
-        raise HTTPException(status_code=409, detail=STALE)
+    # A live draft can lack a snapshot. A deleted game also loses the owning row.
+    require_owned_game(game_id, user_id, session)
+    current = current_read_session(game_id, user_id)
     if current is not session or current.game_loop is not loop:
         return current
-    # An unpublished draft can have no snapshot. Keep its exact in-memory state.
     state = loop.player_state
     if branch is None or state is None:
         return current
@@ -145,6 +145,7 @@ def _read_current_session(
         with SessionLocal() as db:
             if latest_snapshot_branch(db, game_id) != (data.get("save_branch") or "original"):
                 raise HTTPException(status_code=409, detail=STALE)
+        require_owned_game(game_id, user_id, current)
         winner = session_store.replace_if_current(session, loop, candidate)
         require_confirmed_session(winner)
         if winner is None:
@@ -176,9 +177,12 @@ async def resume_committed_session(
     def resume() -> Optional[GameLoopSession]:
         with _get_game_state_lock(game_id):
             current = session_store.get(game_id, user_id)
-            if current is None or current.preview is None:
-                return current
-            data = get_game_db().load_saved_game(game_id, user_id)
+            if current is None:
+                return None
+            data = get_game_db().load_saved_game(game_id, user_id) if current.preview is not None else None
+            require_owned_game(game_id, user_id, current)
+            if current.retired or current.preview is None:
+                return current_read_session(game_id, user_id)
             if data is None:
                 raise HTTPException(status_code=404, detail="Game not found")
             language = detect_language_from_state(data)

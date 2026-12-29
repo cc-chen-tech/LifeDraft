@@ -568,7 +568,7 @@ class TestGetActiveGame:
 
         assert response.status_code == 404
         # 应该清除失效的活跃引用
-        mock_db.clear_active_game.assert_called_once_with(1)
+        mock_db.clear_active_game.assert_called_once_with(1, expected_game_id=1)
 
     def test_get_active_game_no_auth(self, client):
         """Test getting active game without authentication."""

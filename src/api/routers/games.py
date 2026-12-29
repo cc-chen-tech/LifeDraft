@@ -25,12 +25,16 @@ from src.api.schemas import (CreateSavePointRequest, GameListItem,
                              ReplaceStoryOriginResponse)
 from src.api.services.daily_worker_save import _mark_orphaned_generation_interrupted  # noqa: F401
 from src.api.services.daily_worker_save import bind_daily_worker
+from src.api.services.generation_snapshot import STALE, story_commit_owner
 from src.api.services.save_point_preview import (
     confirm_preview, open_preview, resume_committed_session, save_current_snapshot,
 )
-from src.api.services.session_service import bind_cold_session, require_confirmed_session, session_service
-from src.api.session_store import session_store
+from src.api.services.session_service import (
+    bind_cold_session, require_confirmed_session, session_service,
+)
+from src.api.session_store import GameLoopSession, session_store
 from src.database.models import Game, SessionLocal
+from src.database.state_repository import StaleGameState
 from src.game.game_initializer import GameInitializer
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
@@ -241,7 +245,7 @@ async def get_active_game(
     state_data = db.load_saved_game(active_game_id, user_id)
     if state_data is None:
         # 游戏已被删除，清除活跃引用
-        db.clear_active_game(user_id)
+        db.clear_active_game(user_id, expected_game_id=active_game_id)
         raise HTTPException(status_code=404, detail="Active game no longer exists")
 
     logger.info(f"[get_active_game] Loaded state_data for game_id={active_game_id}")
@@ -284,6 +288,23 @@ async def get_active_game(
     )
 
 
+async def _activate_loaded_game(game_id: int, user_id: int, owner: GameLoopSession) -> GameStateResponse:
+    # Build from this loop before taking its commit lock. A later handover
+    # cannot turn a successful activation into a conflict or change its body.
+    loop = owner.game_loop
+    response = _response_from_live_session(game_id, loop)
+    try:
+        active = get_db().set_active_game(
+            user_id, game_id, commit_guard=story_commit_owner(loop, owner, game_id)
+        )
+    except StaleGameState as exc:
+        raise HTTPException(status_code=409, detail=STALE) from exc
+    if not active:
+        await asyncio.to_thread(session_store.remove_if_current, owner, loop)
+        raise HTTPException(status_code=404, detail="Game not found or not owned by user")
+    return response
+
+
 @router.get("/{game_id}", response_model=GameStateResponse)
 async def load_game(
     game_id: int,
@@ -295,9 +316,8 @@ async def load_game(
         session_service.get(game_id, user_id), explicit_load=True,
     )
     if live_session is not None:
-        db.set_active_game(user_id, game_id)
         logger.info("[load_game] Reusing live session for exact phase recovery")
-        return _response_from_live_session(game_id, live_session.game_loop)
+        return await _activate_loaded_game(game_id, user_id, live_session)
 
     state_data = db.load_saved_game(game_id, user_id)
     if state_data is None:
@@ -313,21 +333,7 @@ async def load_game(
     game_loop.load_game(state_data, resume_workers=False)
     owner = bind_cold_session(game_id, user_id, game_loop, language, state_data)
 
-    # ★ 服务端会话管理：记录活跃游戏
-    db.set_active_game(user_id, game_id)
-    if owner.game_loop is not game_loop:
-        return _response_from_live_session(game_id, owner.game_loop)
-
-    state = game_loop.get_state()
-    return GameStateResponse(
-        game_id=game_id,
-        player_state=_public_player_state(state, game_loop),
-        progress=game_loop.get_progress(),
-        round_info=game_loop.get_round_info(),
-        current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
-        timeline=_timeline_from_state(state),
-        constraint_level=constraint_level,
-    )
+    return await _activate_loaded_game(game_id, user_id, owner)
 
 
 @router.post("/{game_id}/save", response_model=SaveGameResponse)

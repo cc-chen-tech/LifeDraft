@@ -215,17 +215,19 @@ class GameDatabase:
 
     # ==================== Session Management ====================
 
-    def set_active_game(self, user_id: int, game_id: int) -> bool:
+    def set_active_game(
+        self, user_id: int, game_id: int, *, commit_guard: Optional[ContextManager[None]] = None,
+    ) -> bool:
         """设置用户当前活跃的游戏ID。"""
-        return self._session_repo.set_active_game(user_id, game_id)  # type: ignore[no-any-return]
+        return self._session_repo.set_active_game(user_id, game_id, commit_guard=commit_guard)  # type: ignore[no-any-return]
 
     def get_active_game(self, user_id: int) -> Optional[int]:
         """获取用户当前活跃的游戏ID。"""
         return self._session_repo.get_active_game(user_id)  # type: ignore[no-any-return]
 
-    def clear_active_game(self, user_id: int) -> bool:
+    def clear_active_game(self, user_id: int, *, expected_game_id: Optional[int] = None) -> bool:
         """清除用户的活跃游戏ID。"""
-        return self._session_repo.clear_active_game(user_id)  # type: ignore[no-any-return]
+        return self._session_repo.clear_active_game(user_id, expected_game_id=expected_game_id)  # type: ignore[no-any-return]
 
     # ==================== Save Points (Time Rewind) ====================
 
