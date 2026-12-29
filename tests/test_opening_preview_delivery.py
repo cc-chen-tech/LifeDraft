@@ -340,3 +340,30 @@ async def test_confirmed_sentence_survives_a_long_lookahead_packet(monkeypatch, 
     finally:
         with character._cache_lock:
             character._opening_story_cache.pop(key, None)
+
+
+@pytest.mark.parametrize("language,command,tail,accepted", [
+    ("zh", "点击存档", "雨" * 580 + "停了。", "海面亮起灯火。"),
+    ("en", "Click End Turn to continue", "rain " * 600 + "fell.", "The lantern swung."),
+])
+@pytest.mark.parametrize("mark", [";", "；", ".", "。"])
+@pytest.mark.parametrize("split", [True, False])
+async def test_withheld_instruction_never_binds_an_opening_revision(
+    monkeypatch, language, command, tail, accepted, mark, split,
+):
+    req = _request(language).model_copy(update={"life_vision": uuid4().hex})
+    key = character._build_opening_story_cache_key(req)
+    intro = command + mark
+    first = [intro, " " + tail] if split else intro + " " + tail
+    try:
+        with _wire(monkeypatch, first, accepted, accepted) as calls:
+            rows = await _events(await character.generate_opening_story(req))
+            replay = await _events(await character.generate_opening_story(req))
+        assert len(calls) == 2
+        assert rows[-1] == replay[-1] == ("complete", {"full_story": accepted})
+        assert replay[0] == ("status", {"phase": "cached"})
+        assert [data for kind, data in rows if kind == "story"] == [accepted]
+        assert all(command not in str(data) for _, data in rows + replay)
+    finally:
+        with character._cache_lock:
+            character._opening_story_cache.pop(key, None)

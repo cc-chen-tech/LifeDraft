@@ -30,6 +30,7 @@ from src.ai.prose_length import generate_bounded_prose
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.generator import EventGenerator
 from src.ai.narrative_body import MissingNarrativeBody, hold_preview, opening_stream, require_narrative
+from src.ai.story_cache import contains_interface_instruction
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.opening_profile import opening_person, opening_profile_text
@@ -1329,7 +1330,7 @@ class CharacterCreator:
                     pending = fragment
                     return
                 # Only a prefix we actually publish can constrain a later repair.
-                if hold_for_professional_context(fragment):
+                if hold_for_professional_context(fragment) or contains_interface_instruction(fragment):
                     hold = True
                     return
             else:
