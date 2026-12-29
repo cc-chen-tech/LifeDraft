@@ -1505,3 +1505,180 @@ def test_recover_unseen_commands_only_for_an_empty_menu(
         assert restored.delivery_notice == event.delivery_notice and replay.counts.option_fallback
         assert get_game_db().save_game_progress(game_id, loop.player_state)
         assert snapshot(game_id, user)["current_event_data"] == restored.model_dump()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_missing_daily_choices_restore_the_published_event_only(
+    game: Any, client: Any, stream: bool, restart: bool, fallback: bool,
+) -> None:
+    from src.ai.models import RecoverableGameEvent
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", fallback)
+    choices = OPTIONS.replace("打开城门查看道路", "按下保存游戏按钮") if fallback else OPTIONS
+    with origin(STORY, JUDGE, choices, day=7 if restart else 1) as (loop, game_id, user, calls):
+        path = f"/api/games/{game_id}/event"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        try:
+            random.seed(0)
+            initial = client.post(path + "-sync", headers=headers)
+            assert initial.status_code == 200 and len(calls) == 3
+            published = snapshot(game_id, user)
+            event = published["current_event_data"]
+            assert initial.json() == event and event["event_description"] == STORY
+            assert bool(event["delivery_notice"]) is fallback
+            partial = dict(event, options=[])
+            loop.player_state.current_event_data = partial
+            loop.current_event = RecoverableGameEvent(**partial)
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+            if restart:
+                assert session_store.remove(game_id, user)
+                loop.load_game(snapshot(game_id, user), resume_workers=False)
+            session = session_store.put(game_id, loop, user_id=user, language="zh")
+            # The old cache key does not prove the event, effects or recommendation.
+            session.set_cached_options(
+                loop.player_state.week, loop.player_state.current_round, list(reversed(event["options"])), STORY,
+            )
+            result = (
+                client.get(path, headers=headers) if stream
+                else client.post(path + "-sync", headers=headers)
+            )
+            assert len(calls) == 3 and result.status_code == 200
+            assert event["event_id"] in result.text and event["options"][0]["text"] in result.text
+            assert snapshot(game_id, user) == published
+            assert loop.current_event.model_dump() == event
+            assert client.post(path + "-sync", headers=headers).json() == event
+            assert len(calls) == 3
+        finally:
+            session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("difference", [
+    "branch", "owner", "history", "revision", "body", "notice", "no_predecessor", "settled",
+    "duplicate", "empty_effect", "blank_transition", "invisible", "control", "accent",
+    "hidden_transition", "recorded_choice", "marked_duplicate",
+])
+def test_recovery_cannot_publish_an_unverified_set_of_daily_choices(
+    game: Any, client: Any, difference: str,
+) -> None:
+    from src.ai.models import RecoverableGameEvent
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+    from src.database.models import GameState
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    with origin(STORY, JUDGE, OPTIONS) as (loop, game_id, user, calls):
+        random.seed(0)
+        assert generate(loop, game_id, user).status == "completed"
+        state = loop.player_state
+        if difference == "recorded_choice":
+            state.decision_history.append({"event_id": loop.current_event.event_id, "choice": "离开城门"})
+            assert get_game_db().save_game_progress(game_id, state)
+        if difference == "settled":
+            state.day_history.append({"day_index": 1, "choice": "离开城门"})
+            assert get_game_db().save_game_progress(game_id, state)
+        state.current_event_data = dict(state.current_event_data, options=[])
+        loop.current_event = RecoverableGameEvent(**state.current_event_data)
+        assert get_game_db().save_game_progress(game_id, state)
+        saved = snapshot(game_id, user)
+        with SessionLocal() as db:
+            rows = (
+                db.query(GameState).filter_by(game_id=game_id)
+                .order_by(GameState.state_id.desc()).limit(2).all()
+            )
+            head = rows[0].state_id
+            # Simulate historical rows lacking proof of a matching published set.
+            prior = dict(rows[1].state_json)
+            previous = dict(prior["current_event_data"])
+            if difference == "branch":
+                prior["save_branch"] = "earlier"
+            elif difference == "owner":
+                prior["player_name"] = "另一位主角"
+            elif difference == "history":
+                prior["decision_history"] = [{"choice": "回到北城"}]
+            elif difference == "revision":
+                previous["revision"] += 1
+            elif difference == "body":
+                previous["event_description"] = STORY + "天色已晚。"
+            elif difference == "notice":
+                previous["delivery_notice"] = dict(summary="旧版", reason="曾经补位", attempts_used=1)
+            elif difference == "no_predecessor":
+                previous["options"] = []
+            elif difference in {
+                "duplicate", "marked_duplicate", "empty_effect", "blank_transition",
+                "invisible", "control", "accent", "hidden_transition",
+            }:
+                options = list(previous["options"])
+                if difference in {"duplicate", "marked_duplicate"}:
+                    suffix = "\ufe0f" if difference == "marked_duplicate" else ""
+                    options[-1] = dict(options[-1], text=options[1]["text"] + suffix)
+                elif difference == "empty_effect":
+                    options[-1] = dict(options[-1], effects={})
+                elif difference in {"blank_transition", "hidden_transition"}:
+                    text = " " if difference == "blank_transition" else "\u2060"
+                    options[-1] = dict(options[-1], transition_text=text)
+                else:
+                    marks = {"invisible": "\u200b\u2060\ufe0f", "control": "\x01", "accent": "\u0301"}
+                    options[-1] = dict(options[-1], text=marks[difference])
+                previous["options"] = options
+            rows[1].state_json = dict(prior, current_event_data=previous)
+            db.commit()
+
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        try:
+            headers = {"Authorization": f"Bearer {create_token(user)}"}
+            result = client.post(f"/api/games/{game_id}/event-sync", headers=headers)
+            assert len(calls) == 3 and result.status_code == 503 and STORY not in result.text
+            assert snapshot(game_id, user) == saved and not loop.current_event.options
+            with SessionLocal() as db:
+                assert (
+                    db.query(GameState.state_id).filter_by(game_id=game_id)
+                    .order_by(GameState.state_id.desc()).first()[0] == head
+                )
+        finally:
+            session_store.remove(game_id, user)
+
+
+def test_recovery_cannot_commit_after_the_only_published_save_point_is_deleted(game: Any) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from src.ai.models import RecoverableGameEvent
+    from src.api.services.event_generation_operation import EventGenerationConflict
+    from src.api.services.generation_snapshot import GenerationSnapshot
+
+    with origin(STORY, JUDGE, OPTIONS) as (loop, game_id, user, calls):
+        random.seed(0)
+        assert generate(loop, game_id, user).status == "completed"
+        db = get_game_db()
+        missing = loop.player_state.model_copy(deep=True)
+        missing.current_event_data = dict(missing.current_event_data, options=[])
+        assert db.save_game_progress(game_id, missing)
+        choice_source = db.create_save_point(game_id, user, loop.player_state, save_name="daily")
+        assert choice_source and db.save_game_progress(game_id, missing)
+        loop.player_state.current_event_data = missing.current_event_data
+        loop.current_event = RecoverableGameEvent(**missing.current_event_data)
+        source = snapshot(game_id, user)
+        session = GameLoopSession(loop, game_id, user)
+        transaction = GenerationSnapshot.start(loop, game_id, session)
+        deleted = []
+
+        def drop_checkpoint(_session, _transaction):
+            deleted.append(db.delete_save_point(choice_source, user))
+
+        # The read transaction ends before the recovery's write lock is taken.
+        event.listen(Session, "after_transaction_end", drop_checkpoint, once=True)
+        try:
+            with pytest.raises(EventGenerationConflict):
+                transaction.restore_daily_choices()
+        finally:
+            event.remove(Session, "after_transaction_end", drop_checkpoint)
+        assert deleted == [True] and len(calls) == 3
+        assert not loop.current_event.options and snapshot(game_id, user) == source

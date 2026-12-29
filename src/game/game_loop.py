@@ -301,7 +301,9 @@ class GameLoop(RoundSystemMixin):
                             self.player_state.current_event_data.get("options") or []
                         )
                         try:
-                            self.current_event = RecoverableGameEvent(
+                            from src.game.daily_generation_intent import pending_daily_choices
+
+                            self.current_event = pending_daily_choices(self.player_state) or RecoverableGameEvent(
                                 event_description=event_description,
                                 options=saved_options,
                             )

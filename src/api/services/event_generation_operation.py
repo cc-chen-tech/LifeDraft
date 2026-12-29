@@ -31,6 +31,14 @@ class EventGenerationKey:
     # Snapshot the server's source without changing client replay identity.
     original_digest: Optional[str] = field(default=None, compare=False, repr=False)
 
+    @property
+    def restoring_daily_choices(self) -> bool:
+        """An existing, versioned source distinguishes repair from new prose."""
+        return (
+            self.stage == "daily" and self.resolved_mode == "generate_missing"
+            and bool(self.base_event_id and self.source_digest) and self.base_revision > 0
+        )
+
 
 @dataclass(frozen=True)
 class EventGenerationSnapshot:
@@ -208,6 +216,8 @@ class EventGenerationCoordinator:
                     current.key.round_number,
                 ) == (key.game_id, key.week, key.round_number)
                 if same_slot:
+                    if current.key.restoring_daily_choices != key.restoring_daily_choices:
+                        raise StaleRegeneration("A different operation is in progress")
                     # A retry must never subscribe to a different replacement.
                     if key.source_digest and current.key.source_digest != key.source_digest:
                         raise StaleRegeneration("A different source is in progress")

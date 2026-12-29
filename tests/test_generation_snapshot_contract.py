@@ -610,3 +610,37 @@ def test_generation_merges_disjoint_entities_and_fences_same_key(daily, field, c
             expected = {k: value(k, v) for k, v in (("甲", 39), ("乙", 56), ("丙", 47), ("老友", 41))}
             assert snapshots(game_id)[-1][field] == getattr(loop.player_state, field) == expected
         assert not calls
+
+
+@pytest.mark.parametrize("with_digest", [False, True])
+@pytest.mark.parametrize("cursor,finished", [(None, False), (0, False), (0, True)])
+def test_regeneration_cannot_join_or_replay_daily_choice_recovery(with_digest, cursor, finished):
+    from src.ai.models import RecoverableGameEvent
+    from src.api.routers.gameplay.sse_helpers import get_or_start_regeneration
+    from src.api.services.event_generation_operation import EventGenerationConflict, EventGenerationKey
+    from src.game.story_edit import story_source_digest
+
+    with saved_story() as (game_id, user, loop, calls):
+        original = loop.current_event
+        pending = RecoverableGameEvent(**dict(original.model_dump(), options=[]))
+        digest = story_source_digest(pending)
+        session = session_store.get(game_id, user)
+        key = EventGenerationKey(
+            game_id, 0, 1, stage="daily", resolved_mode="generate_missing",
+            base_event_id=pending.event_id, base_revision=pending.revision, source_digest=digest,
+        )
+        active, started = session.event_generation.get_or_create_for_slot(key)
+        assert started
+        if finished:
+            active.complete(original)
+        else:
+            loop.current_event = pending
+            loop.player_state.current_event_data = pending.model_dump()
+        assert session.event_generation.get_or_create_for_slot(key) == (active, False)
+        before = snapshots(game_id)
+        with pytest.raises(EventGenerationConflict):
+            get_or_start_regeneration(
+                loop, game_id, session, cursor, source_digest=digest if with_digest else None,
+            )
+        assert session.event_generation.current() is active
+        assert snapshots(game_id) == before and not calls

@@ -32,6 +32,7 @@ from src.game.story_edit import (
     StoryEditConflict,
     require_source_event,
     require_source_snapshot,
+    story_source_digest,
 )
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 from src.api.deps import get_db
@@ -834,6 +835,16 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                     game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id,
                     source_digest=operation.key.source_digest,
                 )
+                if isinstance(operation.key, EventGenerationKey) and operation.key.restoring_daily_choices:
+                    if transaction is None:
+                        raise EventGenerationConflict(STALE)
+                    event = transaction.restore_daily_choices()
+                    committed = True
+                    note_existing(options_only=True)
+                    operation.publish_story(event.event_description)
+                    operation.complete(event)
+                    emit_diagnostic("story_operation", phase="delivery", outcome="completed", persisted=True)
+                    return
                 if transaction:
                     if not _set_generation_resume_view(
                         draft, game_id, "generating", transaction=transaction
@@ -1567,11 +1578,19 @@ def _get_or_start_daily_operation(
 ) -> tuple[EventGenerationOperation, bool]:
     """Resolve and coalesce every daily ensure/replacement request."""
 
-    from src.game.daily_generation_intent import resolve_daily_generation_intent
+    from src.game.daily_generation_intent import pending_daily_choices, resolve_daily_generation_intent
 
     current_event = getattr(game_loop, "current_event", None)
     resolution = resolve_daily_generation_intent(requested_intent, current_event)
     key = _build_daily_operation_key(game_id, game_loop, resolution)
+    if requested_intent == "ensure_current" and resolution.resolved_mode == "generate_missing":
+        state = game_loop.player_state
+        pending = pending_daily_choices(state)
+        if pending is not None:
+            if pending != current_event:
+                raise EventGenerationConflict(STALE)
+            key = replace(key, base_event_id=pending.event_id, base_revision=pending.revision)
+            source_digest = story_source_digest(pending, state.save_branch)
     return _join_or_start_operation(
         game_loop, game_id, session, key, requested_intent, current_event, last_event_id,
         regeneration_digest=regeneration_digest, source_digest=source_digest,
@@ -1614,6 +1633,8 @@ def _join_or_start_operation(
             current is not None and _daily_slot_matches(current, key) and current.key.stage == key.stage
             and (not source_digest or current.key.source_digest == source_digest)
         ):
+            if current.key.restoring_daily_choices != key.restoring_daily_choices:
+                raise StaleRegeneration(STALE)
             # Recheck the committed version at delivery, including after a subscriber pause.
             return current, False
         if requested_intent == "replace_current":
