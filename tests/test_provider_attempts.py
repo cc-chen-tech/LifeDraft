@@ -199,6 +199,131 @@ def test_retry_counts_only_usage_reported_by_each_request(
     assert delivery.counts.uncached_prompt_tokens == (11 if success_reports else None)
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("usage,expected", [
+    ({"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 0}, None),
+    ({"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 12}, None),
+    ({"completion_tokens": 3, "total_tokens": 2}, None),
+    ({"prompt_cache_hit_tokens": 8, "total_tokens": 0}, None),
+    ({"prompt_cache_hit_tokens": 2, "prompt_cache_miss_tokens": 6,
+      "completion_tokens": 3, "total_tokens": 10}, None),
+    ({"prompt_cache_miss_tokens": 2, "total_tokens": 11}, 11),
+    ({"prompt_tokens": 8, "completion_tokens": 3}, None),
+    ({"total_tokens": -1}, None),
+    ({"total_tokens": True}, None),
+    ({"total_tokens": 1.5}, None),
+    ({"total_tokens": float("nan")}, None),
+    ({"total_tokens": float("inf")}, None),
+    ({"total_tokens": "11"}, None),
+    ({"total_tokens": 0}, 0),
+    ({"total_tokens": 11}, 11),
+])
+def test_usage_never_changes_delivery_or_invents_totals(
+    endpoint: Endpoint, streamed: bool, usage: Any, expected: int | None,
+) -> None:
+    from src.observability.story_delivery import delivery_scope
+
+    endpoint.replies.append(Reply(usage=usage))
+    tracker = tracker_for()
+    seen: list[Any] = []
+    with delivery_scope(None, "opening", language="en") as delivery:
+        assert endpoint.client.call(
+            "system", "user", generation_tracker=tracker,
+            stream_callback=[].append if streamed else None, usage_callback=seen.append,
+        ) == "finished."
+        delivery.finish("ready")
+    event, = endpoint.events
+    receipt, = seen
+    assert len(endpoint.requests) == tracker.total_calls == delivery.counts.calls == 1
+    assert event["outcome"] == "success" and event["total_tokens"] == receipt.total_tokens == expected
+    assert (event["token_usage"] or {}).get("total_tokens") == expected
+    assert delivery.counts.usage_calls == int(expected is not None)
+    assert delivery.counts.known_tokens == (expected or 0)
+    assert delivery.counts.uncached_prompt_tokens is None
+
+
+def test_bad_usage_alone_must_not_restart_a_successful_call(endpoint: Endpoint) -> None:
+    tracker = tracker_for()
+    endpoint.replies.extend([
+        Reply(text="First.", usage={"prompt_tokens": float("nan"), "total_tokens": 11}),
+        Reply(text="Unexpected retry."),
+    ])
+    result = endpoint.client.call_with_retry("system", "user", generation_tracker=tracker)
+    assert len(endpoint.requests) == tracker.total_calls == len(endpoint.events) == 1
+    assert result == "First."
+    event, = endpoint.events
+    assert event["prompt_tokens"] is None and event["total_tokens"] == 11
+
+
+_PRIMARY = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+_METERED = {**_PRIMARY, "prompt_cache_hit_tokens": 2, "prompt_cache_miss_tokens": 6}
+_NO_OUTPUT = {key: n for key, n in _METERED.items() if key != "completion_tokens"}
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("reports,receipt", [
+    *[
+        ([{field: 5}, {field: 0}, {"total_tokens": 0}, *tail], None)
+        for field in ("prompt_tokens", "completion_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens")
+        for tail in ([], [{}])
+    ],
+    ([{"prompt_tokens": 17}, {"prompt_tokens": 9}, {"completion_tokens": 4, "total_tokens": 13}], None),
+    ([{"prompt_tokens": 12}, {"prompt_tokens": 9}, {"completion_tokens": 4, "total_tokens": 13}, {}], None),
+    ([{"completion_tokens": 4}, {"completion_tokens": 3}, {"prompt_tokens": 8, "total_tokens": 11}], None),
+    ([{"prompt_cache_hit_tokens": 8}, {"prompt_cache_hit_tokens": 1}, {"completion_tokens": 3, "total_tokens": 4}], None),
+    ([{"prompt_tokens": 9}, {"prompt_tokens": 17}, {"completion_tokens": 4, "total_tokens": 13}], None),
+    ([{"total_tokens": 0}, {"completion_tokens": 0}, {"completion_tokens": 5}, {}], None),
+    ([_METERED, {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}, {}], {"total_tokens": 11}),
+    ([{"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11}, _METERED], {"total_tokens": 11}),
+    ([_METERED, {"prompt_cache_hit_tokens": 13}, {"prompt_cache_hit_tokens": 0}], _PRIMARY),
+    ([
+        {"prompt_cache_hit_tokens": 1, "prompt_cache_miss_tokens": 8},
+        {"prompt_cache_hit_tokens": 8, "prompt_cache_miss_tokens": 1},
+        {"total_tokens": 9},
+    ], {"total_tokens": 9}),
+    ([{"prompt_tokens": 14, "completion_tokens": 4}, _PRIMARY], None),
+    ([_METERED, {}], _METERED),
+    ([_METERED, None, {"total_tokens": 11}], _METERED),
+    ([_METERED, {"total_tokens": 0}, {"total_tokens": 11}], None),
+    ([_METERED, {**_PRIMARY, "total_tokens": 0}], None),
+    ([_PRIMARY, _NO_OUTPUT], _PRIMARY),
+    ([_NO_OUTPUT, _PRIMARY], _PRIMARY),
+    ([
+        _METERED,
+        {"prompt_cache_hit_tokens": 1, "prompt_cache_miss_tokens": 7},
+        {**_NO_OUTPUT, "prompt_cache_hit_tokens": 1, "prompt_cache_miss_tokens": 7},
+    ], _PRIMARY),
+])
+def test_stream_usage_is_one_receipt_not_the_last_frame(
+    endpoint: Endpoint, raw: bool, reports: list[Any], receipt: dict[str, int] | None,
+) -> None:
+    from src.observability.story_delivery import delivery_scope
+
+    expected = (receipt or {}).get("total_tokens")
+    choice = {"index": 0, "delta": {"content": "OK."}, "finish_reason": "stop"}
+    data = [{"choices": [] if i else [choice], "usage": item} for i, item in enumerate(reports)]
+    frames = "".join(f"data: {json.dumps(value)}\n\n" for value in data) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=frames, error_content_type="text/event-stream"))
+    with delivery_scope(None, "opening", language="en") as delivery:
+        if raw:
+            assert len(list(endpoint.client.stream("system", "user"))) == len(data)
+        else:
+            seen: list[Any] = []
+            assert endpoint.client.call(
+                "system", "user", stream_callback=[].append, usage_callback=seen.append,
+            ) == "OK."
+            callback, = seen
+            assert callback.total_tokens == expected
+        delivery.finish("ready")
+    event, = endpoint.events
+    assert len(endpoint.requests) == delivery.counts.calls == 1
+    assert event["outcome"] == "success" and event["total_tokens"] == expected
+    assert delivery.counts.usage_calls == int(expected is not None)
+    assert delivery.counts.uncached_prompt_tokens == (receipt or {}).get("prompt_cache_miss_tokens")
+    assert delivery.counts.cached_prompt_tokens == (receipt or {}).get("prompt_cache_hit_tokens")
+    assert (event["token_usage"] or None) == receipt
+
+
 @pytest.mark.parametrize("fields,expected", [
     ('"usage":{"total_tokens":7,"total_tokens":0}', None),
     ('"usage":{"total_tokens":8},"usage":{"total_tokens":0}', None),

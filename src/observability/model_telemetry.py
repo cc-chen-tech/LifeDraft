@@ -13,7 +13,7 @@ import logging
 import re
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from logging import Handler, LogRecord
 from logging.handlers import RotatingFileHandler
@@ -220,20 +220,104 @@ def _usage_value(usage: Any, name: str) -> Optional[int]:
     return value if type(value) is int and value >= 0 else None
 
 
+_SPLIT = ("prompt_tokens", "completion_tokens")
+_CACHE = ("prompt_cache_hit_tokens", "prompt_cache_miss_tokens")
+
+
 def _token_usage(usage: Any) -> Optional[Dict[str, int]]:
     if usage is None:
         return None
     values = {
         name: _usage_value(usage, name)
-        for name in (
-            "prompt_tokens",
-            "completion_tokens",
-            "total_tokens",
-            "prompt_cache_hit_tokens",
-            "prompt_cache_miss_tokens",
-        )
+        for name in (*_SPLIT, "total_tokens", *_CACHE)
     }
     return {name: value for name, value in values.items() if value is not None}
+
+
+def _consistent(counts: Mapping[str, int], total_key: str, parts: tuple[str, str]) -> bool:
+    total = counts.get(total_key)
+    if total is None:
+        return True
+    values = [counts[key] for key in parts if key in counts]
+    if len(values) == 2:
+        return sum(values) == total
+    # Without a prompt count, the reported cache components still give a
+    # lower bound. Never use that bound as a reported prompt or total.
+    lower = sum(values)
+    if total_key == "total_tokens" and "prompt_tokens" not in counts:
+        lower += sum(counts.get(key, 0) for key in _CACHE)
+    return lower <= total
+
+
+def _receipt_rank(counts: Mapping[str, int]) -> tuple[bool, int, int]:
+    return "total_tokens" in counts, sum(key in counts for key in _SPLIT), len(counts)
+
+
+@dataclass
+class _UsageFloor:
+    """Retain evidence against an impossible total, never reconstruct a charge."""
+
+    paired: int = 0
+    left: int = 0
+    right: int = 0
+
+    def observe(self, left: Optional[int], right: Optional[int]) -> int:
+        if left is not None and right is not None:
+            # Keep complete splits paired. Both 8+3 and 7+4 can support 11.
+            self.paired = max(self.paired, left + right)
+        else:
+            # Later partial updates must not erase earlier nonzero evidence.
+            self.left = max(self.left, left or 0)
+            self.right = max(self.right, right or 0)
+        return max(self.paired, self.left + self.right)
+
+
+@dataclass
+class ProviderUsage:
+    """One physical request. Stream usage frames are reports, not token deltas."""
+
+    counts: Optional[Dict[str, int]] = None
+    _seen: Dict[str, int] = field(default_factory=dict)
+    _ambiguous: set[str] = field(default_factory=set)
+    _tokens: _UsageFloor = field(default_factory=_UsageFloor)
+    _cache: _UsageFloor = field(default_factory=_UsageFloor)
+
+    def record(self, usage: Any) -> None:
+        if usage is None or "total_tokens" in self._ambiguous:
+            return
+        frame = _token_usage(usage) or {}
+        self._ambiguous.update(
+            key for key, value in frame.items() if key in self._seen and self._seen[key] != value
+        )
+        self._seen.update(frame)
+        floor = self._tokens.observe(frame.get("prompt_tokens"), frame.get("completion_tokens"))
+        cache = self._cache.observe(frame.get("prompt_cache_hit_tokens"), frame.get("prompt_cache_miss_tokens"))
+        if "prompt_tokens" not in self._seen:
+            floor += cache
+        total = self._seen.get("total_tokens")
+        if (
+            "total_tokens" in self._ambiguous
+            or not _consistent(self._seen, "total_tokens", _SPLIT)
+            or (total is not None and total < floor)
+        ):
+            # A later frame cannot resolve contradictory totals.
+            self._ambiguous.add("total_tokens")
+            self.counts = {}
+            return
+        # An inconsistent cache split cannot erase a reliable total or make
+        # the receipt billable. Missing parts are never inferred by subtraction.
+        if self._ambiguous.intersection(_SPLIT):
+            self._ambiguous.update(_SPLIT)
+        if self._ambiguous or not _consistent(self._seen, "prompt_tokens", _CACHE):
+            self._ambiguous.update(_CACHE)
+        for key in self._ambiguous:
+            frame.pop(key, None)
+            if self.counts is not None:
+                self.counts.pop(key, None)
+        # Prefer a reported total, then the most complete single receipt. Never
+        # assemble a billable split by combining independent partial frames.
+        if self.counts is None or _receipt_rank(frame) > _receipt_rank(self.counts):
+            self.counts = frame
 
 
 def _reported_error_usage(error: BaseException) -> Optional[Dict[str, int]]:
@@ -261,15 +345,10 @@ def _reported_error_usage(error: BaseException) -> Optional[Dict[str, int]]:
     except (ValueError, RuntimeError):
         return None
     raw = body.get("usage") if isinstance(body, dict) else None
-    counts = _token_usage(raw) if isinstance(raw, dict) else None
-    if not counts:
-        return None
-    if "total_tokens" in counts:
-        parts = [counts[key] for key in ("prompt_tokens", "completion_tokens") if key in counts]
-        total = counts["total_tokens"]
-        if sum(parts) > total or (len(parts) == 2 and sum(parts) != total):
-            return None
-    return counts
+    receipt = ProviderUsage()
+    if isinstance(raw, dict):
+        receipt.record(raw)
+    return receipt.counts or None
 
 
 def _json_safe_event(event: ModelCallEvent) -> Dict[str, Any]:

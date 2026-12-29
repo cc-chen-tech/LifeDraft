@@ -273,13 +273,16 @@ def test_delivery_accounts_only_for_consistent_per_call_usage(
         assert generate(loop, game_id, user).status == "completed"
         assert len(calls) == 3
         event = row(delivered)
-        assert event["known_tokens"] == 33
+        assert event["known_tokens"] == (11 if case == "total" else 33)
+        assert event["usage_calls"] == (1 if case == "total" else 3)
         assert event["uncached_prompt_tokens"] == (18 if case == "complete" else None)
-        if case == "complete":
-            assert event["cached_prompt_tokens"] == 6
+        assert event["cached_prompt_tokens"] == (6 if case in {"complete", "missing"} else None)
     rate = RATE | {"start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z"}
     result = run(event, args=prices(tmp_path, rate))
-    cost = result["deliveries"][0]["usage"]["cost_per_success"]
+    reported = result["deliveries"][0]["usage"]
+    assert reported["total_tokens"] == (None if case == "total" else 33)
+    assert reported["tokens_per_success"] == (None if case == "total" else 33)
+    cost = reported["cost_per_success"]
     assert cost == (0.000075 if case == "complete" else None)
 
 
