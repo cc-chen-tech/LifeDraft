@@ -1145,9 +1145,23 @@ def test_invalid_response_after_a_send_still_uses_a_call(endpoint: Endpoint) -> 
 def test_deadline_expiring_while_encoding_payload_stops_before_dispatch(endpoint: Endpoint) -> None:
     endpoint.replies.append(Reply())
     prompt = "灯" * 2_000_000
-    tracker = tracker_for(total_deadline_seconds=0.005)
-    with pytest.raises(GenerationDeadlineExceeded):
-        endpoint.client.call("system", prompt, generation_tracker=tracker)
+    tracker = tracker_for(total_deadline_seconds=0.1)
+    encoded_sizes: list[int] = []
+
+    def expire_before_dispatch(request: Any) -> None:
+        # HTTPX has encoded the body. Expire the deadline before check_dispatch_time
+        # so even fast encoders cannot start a socket write.
+        encoded_sizes.append(len(request.content))
+        time.sleep(tracker.remaining_seconds or 0)
+
+    hooks = endpoint.client.require_openai_client()._client.event_hooks["request"]
+    hooks.insert(0, expire_before_dispatch)
+    try:
+        with pytest.raises(GenerationDeadlineExceeded):
+            endpoint.client.call("system", prompt, generation_tracker=tracker)
+    finally:
+        hooks.remove(expire_before_dispatch)
+    assert len(encoded_sizes) == 1 and encoded_sizes[0] > len(prompt)
     assert not endpoint.requests
     assert not endpoint.events
     assert tracker.total_calls == 0
