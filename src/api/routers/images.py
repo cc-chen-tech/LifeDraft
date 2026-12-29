@@ -43,7 +43,7 @@ from src.database.models import Image as ImageModel
 from src.database.models import PortraitImageGenerationJob, SceneImage, User
 from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
-from src.services.image.reference_source import read_published_bytes
+from src.services.image.reference_source import PublishedImageReadError, read_published_bytes
 from src.services.image.scene_references import Selection as SceneReferenceSelection
 from src.services.image.scene_source import (
     SceneSource, SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_history, scene_source,
@@ -1362,6 +1362,9 @@ async def get_image_file(
 
     except HTTPException:
         raise
+    except PublishedImageReadError as exc:
+        logger.error("Failed to read local gallery file: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="读取图片失败") from exc
     except (FileNotFoundError, ImageStorageError, NotADirectoryError) as exc:
         raise HTTPException(status_code=404, detail="图片文件不存在") from exc
     except Exception as exc:

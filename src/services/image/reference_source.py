@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 from contextlib import ExitStack
@@ -12,6 +13,10 @@ from sqlalchemy.orm import Session
 
 from src.database.models import Game, Image, SceneImage
 from src.services.image_storage import ImageStorageError, ImageStorageService
+
+
+class PublishedImageReadError(ImageStorageError):
+    """A published file exists but local storage failed to serve it."""
 
 
 def _unavailable() -> ImageStorageError:
@@ -41,7 +46,11 @@ def read_published_bytes(root: Path, key: str) -> bytes:
         if target.parent != base.joinpath(*parts[:2]):
             raise _unavailable()
         return _local_bytes(base, [*parts[:2], target.name])
-    except (OSError, RuntimeError, ValueError) as exc:
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG}:
+            raise _unavailable() from exc
+        raise PublishedImageReadError("无法读取图片") from exc
+    except (RuntimeError, ValueError) as exc:
         raise _unavailable() from exc
 
 
@@ -59,6 +68,8 @@ def _local_bytes(root: Path, parts: list[str]) -> bytes:
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         stack.callback(os.close, fd)
         info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            raise PublishedImageReadError("无法读取图片")
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
             raise _unavailable()
         with os.fdopen(fd, "rb", closefd=False) as handle:
