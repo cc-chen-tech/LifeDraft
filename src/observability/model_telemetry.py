@@ -245,9 +245,17 @@ def _reported_error_usage(error: BaseException) -> Optional[Dict[str, int]]:
     is_json = media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
     if not response.is_stream_consumed or not is_json:
         return None
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> Dict[str, Any]:
+        # A duplicate usage object or counter can shadow a nonzero amount.
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("ambiguous usage")
+        return result
+
     # Never read from the network or inspect free-form messages for usage.
     try:
-        body = response.json()
+        body = response.json(object_pairs_hook=unique_fields)
     except (ValueError, RuntimeError):
         return None
     raw = body.get("usage") if isinstance(body, dict) else None

@@ -46,6 +46,7 @@ class Reply:
     location: str = "/v1/chat/completions"
     usage: Any = None
     error_content_type: str = "application/json"
+    raw_error: str | None = None
 
 
 @dataclass
@@ -88,7 +89,7 @@ def endpoint() -> Iterator[Endpoint]:
             if reply.status != 200:
                 self.send_header("retry-after-ms", str(reply.retry_ms))
                 self.send_header("Content-Type", reply.error_content_type)
-                payload = json.dumps({
+                payload = reply.raw_error or json.dumps({
                     "error": {"message": reply.text, "code": reply.code},
                     "usage": reply.usage,
                 })
@@ -185,6 +186,22 @@ def test_retry_counts_only_usage_reported_by_each_request(
     assert len(endpoint.requests) == tracker.total_calls == 2
     assert [r["token_usage"] for r in endpoint.events] == [failed, succeeded if success_reports else None]
     assert private not in json.dumps(endpoint.events)
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ('"usage":{"total_tokens":7,"total_tokens":0}', None),
+    ('"usage":{"total_tokens":8},"usage":{"total_tokens":0}', None),
+    ('"usage":{"total_tokens":0}', 0),
+])
+def test_ambiguous_provider_error_usage_cannot_hide_a_charge(
+    endpoint: Endpoint, fields: str, expected: int | None,
+) -> None:
+    raw = '{"error":{"message":"request failed"},' + fields + '}'
+    endpoint.replies.append(Reply(400, raw_error=raw))
+    with pytest.raises(openai.BadRequestError):
+        endpoint.client.call("system", "user")
+    assert len(endpoint.requests) == len(endpoint.events) == 1
+    assert endpoint.events[0]["total_tokens"] == expected
 
 
 @pytest.mark.parametrize("usage,expected", [
