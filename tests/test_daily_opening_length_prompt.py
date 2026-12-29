@@ -74,3 +74,77 @@ def test_other_prompts_remain_identical(language, level, day):
             return get_round_event_prompt(state, language, 0, "", {}, quality_level=level)
 
         assert render(False) == render(True)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("quality", ["fast", "expert", "master"])
+def test_repeated_overflow_only_measures_the_attached_draft(language, quality):
+    if language == "zh":
+        story, options = _STORY, _OPTIONS
+        lines = ("窗外的雨声渐渐响了。", "门前的行人停下脚步。", "林岚翻开了旧账本。")
+        measurement, orphan = "上一稿实测", "把草稿当作情节提纲"
+    else:
+        story = (
+            "Mara saw the rent notice on the shop door. She checked the lease and found a date in red. "
+            "The owner waited outside while she counted the coins on the counter."
+        )
+        options = json.dumps({"options": [
+            {"text": text, "effects": {"mood": 1}, "likely_choice": i == 0}
+            for i, text in enumerate(("Check the lease", "Speak to the owner", "Open the shop"))
+        ]})
+        lines = ("Rain tapped the glass. ", "She took a long breath. ", "The door swung open. ")
+        measurement, orphan = "The draft contains", "Use the draft only as plot notes"
+    drafts = [(story + ("" if language == "zh" else " ") + line * 360).strip() for line in lines]
+    parts = [drafts[0], story, options] if quality == "fast" else [*drafts, story, _REVIEW, options]
+    with round_settings(), round_transport(*parts, day=0, quality=quality, language=language) as session:
+        generate, args, tracker, requests, chunks = session
+        event = generate(**args)
+
+    assert event.event_description == story and chunks == [story]
+    assert len(requests) == tracker.total_calls == len(parts)
+    assert tracker.prose_calls == (2 if quality == "fast" else 4)
+    prompts = [request["messages"][-1]["content"] for request in requests[:tracker.prose_calls]]
+    for i in range(1, len(prompts), 2):
+        correction = length_correction(drafts[i - 1], tracker.budget)
+        assert correction and correction in prompts[i]
+        assert drafts[i - 1] in prompts[i]
+        assert prompts[i].count(measurement) == 1
+    if quality != "fast":
+        assert all(draft not in prompts[2] for draft in drafts)
+        assert measurement not in prompts[2] and orphan not in prompts[2]
+        assert "[Retry Hint]" in prompts[2]
+        assert "[Retry Hint]" not in prompts[3]
+
+
+@pytest.mark.parametrize("source", ["shape", "repeat", "consistency", "empty"])
+def test_length_restart_does_not_leak_into_quick_repair(source):
+    overlong = _STORY + "她又核对了一遍租金。" * 230
+    previous = _STORY + "林岚向门外望去。" * 15
+    conflict = json.dumps({"should_retry": True, "issues": [{
+        "dimension": "geographic", "severity": "CRITICAL",
+        "description": "角色跨城瞬移", "fix_suggestion": "补充行程",
+    }]})
+    rejected = "这个故事才刚刚开始。" + _STORY
+    prior = {
+        "shape": [overlong, overlong],
+        "repeat": [previous, overlong],
+        "consistency": [previous, conflict, overlong],
+        "empty": [overlong, overlong, ""],
+    }[source]
+    with round_settings(), round_transport(
+        *prior, rejected, _STORY, _REVIEW, _OPTIONS, day=0, quality="master"
+    ) as session:
+        generate, args, tracker, requests, chunks = session
+        if source == "repeat":
+            args["character_settings"]["opening_story"] = previous
+        event = generate(**args)
+
+    assert event.event_description == _STORY and chunks == [_STORY]
+    assert tracker.prose_calls == 4 + (source == "empty") and tracker.option_calls == 1
+    assert len(requests) == tracker.total_calls == len(prior) + 4
+    fresh = requests[2 + (source == "consistency")]["messages"][-1]["content"]
+    quick = requests[-3]["messages"][-1]["content"]
+    assert "[Retry Hint]" in fresh and overlong not in fresh
+    assert "上一稿实测" not in fresh and "把草稿当作情节提纲" not in fresh
+    assert rejected in quick and "【定点修订" in quick
+    assert "[Retry Hint]" not in quick and "上一稿实测" not in quick
