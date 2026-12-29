@@ -1,8 +1,9 @@
 import json
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import threading
 from types import SimpleNamespace
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 import pytest
 from sqlalchemy import create_engine
@@ -608,14 +609,16 @@ def test_atomic_file_sqlite_slot_reservation_allows_only_one_eighth_call(
     results: list[Optional[int]] = []
 
     def reserve(row: Any) -> None:
-        barrier.wait()
+        barrier.wait(timeout=5)
         results.append(service._reserve_attempt(row, now))
 
     threads = [threading.Thread(target=reserve, args=(row,)) for row in rows]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    assert len(results) == len(threads)
 
     from src.services.daily_world_projection_repository import AttemptReservationStatus
 
@@ -685,14 +688,19 @@ def test_stop_then_immediate_start_fences_the_old_scanner_generation() -> None:
 
     service.run_once = run_once  # type: ignore[method-assign]
     service.start()
-    assert first_entered.wait(1)
-    service.stop(wait=False)
-    service.start()
-    assert second_entered.wait(1)
-    first_released.set()
-    assert first_released.wait(1)
-    service.stop(wait=False)
+    original_scanner = service._scanner
+    try:
+        assert first_entered.wait(5)
+        service.stop(wait=False)
+        service.start()
+        assert second_entered.wait(5)
+    finally:
+        first_released.set()
+        service.stop(wait=False)
 
+    assert original_scanner is not None
+    original_scanner.join(timeout=5)
+    assert not original_scanner.is_alive()
     assert calls.count(1) == 1
     assert 2 in calls
 
@@ -1127,6 +1135,23 @@ def test_replace_after_canonical_validation_is_fenced_without_provider_or_attemp
         )
 
 
+@contextmanager
+def _paused_projection_worker(
+    service: Any, worker: threading.Thread, release: threading.Event,
+) -> Iterator[None]:
+    """An assertion or slow startup must not strand a real SQLite worker."""
+    worker.start()
+    try:
+        yield
+    finally:
+        try:
+            service.stop(wait=False)
+        finally:
+            release.set()
+            worker.join(timeout=5)
+            assert not worker.is_alive()
+
+
 def test_stop_restart_cancels_old_generation_after_blocked_provider_returns(
     tmp_path,
 ) -> None:
@@ -1189,12 +1214,16 @@ def test_stop_restart_cancels_old_generation_after_blocked_provider_returns(
         target=service._process_claim, args=(row_id, now, old_cancel)
     )
     worker.start()
-    assert entered.wait(1)
-    service.stop(wait=False)
-    service.start()
-    release.set()
-    worker.join()
-    service.stop(wait=False)
+    try:
+        assert entered.wait(5)
+        service.stop(wait=False)
+        service.start()
+    finally:
+        # The replacement generation must stay active until the old one exits.
+        release.set()
+        worker.join(timeout=5)
+        service.stop(wait=False)
+        assert not worker.is_alive()
 
     with sessions() as session:
         stored = session.get(DailyWorldProjection, row_id)
@@ -1305,11 +1334,8 @@ def test_stop_before_final_publish_commit_rolls_back_ready_and_cancels_attempt(
     assert cancel is not None
     service._generation_owners[id(cancel)] = "worker-a"
     worker = threading.Thread(target=service._process_claim, args=(row_id, now, cancel))
-    worker.start()
-    assert flushed.wait(1)
-    service.stop(wait=False)
-    release.set()
-    worker.join()
+    with _paused_projection_worker(service, worker, release):
+        assert flushed.wait(5)
 
     with sessions() as session:
         stored = session.get(DailyWorldProjection, row_id)
@@ -1367,11 +1393,8 @@ def test_final_publish_commit_before_stop_keeps_ready_and_success(tmp_path) -> N
     assert cancel is not None
     service._generation_owners[id(cancel)] = "worker-a"
     worker = threading.Thread(target=service._process_claim, args=(row_id, now, cancel))
-    worker.start()
-    assert committed.wait(1)
-    service.stop(wait=False)
-    release.set()
-    worker.join()
+    with _paused_projection_worker(service, worker, release):
+        assert committed.wait(5)
 
     with sessions() as session:
         stored = session.get(DailyWorldProjection, row_id)
@@ -1436,15 +1459,13 @@ def test_stop_during_heartbeat_commit_is_nonblocking_and_releases_old_lease(
         target=service._lease_heartbeat,
         args=(row_id, source_hash, Done(), owner, cancel),
     )
-    heartbeat.start()
-    assert commit_started.wait(1)
-    import time
+    with _paused_projection_worker(service, heartbeat, release_commit):
+        assert commit_started.wait(5)
+        import time
 
-    started = time.monotonic()
-    service.stop(wait=False)
-    assert time.monotonic() - started < 0.2
-    release_commit.set()
-    heartbeat.join()
+        started = time.monotonic()
+        service.stop(wait=False)
+        assert time.monotonic() - started < 0.2
 
     with sessions() as session:
         stored = session.get(DailyWorldProjection, row_id)
@@ -1963,29 +1984,33 @@ def test_cancelled_queued_claim_future_releases_its_old_lease(tmp_path) -> None:
         before_claim_guard=hold_initial_scanner_claim,
     )
     service.start()
-    assert scanner_entered.wait(1)
-    old_cancel, old_generation = service._cancel_event, service._generation
-    assert old_cancel is not None and service._pool is not None
-    service._pool.submit(lambda: (blocker_started.set(), unblock.wait()))
-    assert blocker_started.wait(1)
-    original_release = service._release_lease
+    try:
+        assert scanner_entered.wait(5)
+        old_cancel, old_generation = service._cancel_event, service._generation
+        assert old_cancel is not None and service._pool is not None
+        service._pool.submit(lambda: (blocker_started.set(), unblock.wait()))
+        assert blocker_started.wait(5)
+        original_release = service._release_lease
 
-    def observed_release(*args: Any, **kwargs: Any) -> bool:
-        result = original_release(*args, **kwargs)
-        released.set()
-        return result
+        def observed_release(*args: Any, **kwargs: Any) -> bool:
+            result = original_release(*args, **kwargs)
+            released.set()
+            return result
 
-    service._release_lease = observed_release  # type: ignore[method-assign]
-    service.claim_limit = 1
-    assert service.run_once(now, _generation=old_generation, _cancel=old_cancel) == 1
-    import time
+        service._release_lease = observed_release  # type: ignore[method-assign]
+        service.claim_limit = 1
+        assert service.run_once(now, _generation=old_generation, _cancel=old_cancel) == 1
+        import time
 
-    started = time.monotonic()
-    service.stop(wait=False)
-    assert time.monotonic() - started < 0.2
-    release_scanner.set()
-    assert released.wait(1)
-    unblock.set()
+        started = time.monotonic()
+        service.stop(wait=False)
+        assert time.monotonic() - started < 0.2
+        release_scanner.set()
+        assert released.wait(5)
+    finally:
+        release_scanner.set()
+        unblock.set()
+        service.stop(wait=False)
 
     with sessions() as session:
         [claimed] = DailyWorldProjectionRepository(session).claim_due(
@@ -2087,12 +2112,8 @@ def test_stop_before_provider_slot_permit_rolls_back_zero_call_reservation(
         session.commit()
 
     worker = threading.Thread(target=service._process_claim, args=(row_id, now, cancel))
-    worker.start()
-    assert reserved.wait(1)
-    service.stop(wait=False)
-    release_permit.set()
-    worker.join(1)
-    assert not worker.is_alive()
+    with _paused_projection_worker(service, worker, release_permit):
+        assert reserved.wait(5)
     assert not provider_called.is_set()
 
     with sessions() as session:
@@ -2410,17 +2431,13 @@ def test_stop_before_heartbeat_releases_pre_provider_reservation_lease(
     def pause_after_reservation(*args: Any, **kwargs: Any) -> Any:
         result = reserve_attempt(*args, **kwargs)
         reserved.set()
-        assert release_worker.wait(1)
+        assert release_worker.wait(10)
         return result
 
     service._reserve_attempt = pause_after_reservation  # type: ignore[method-assign]
     worker = threading.Thread(target=service._process_claim, args=(row_id, now, cancel))
-    worker.start()
-    assert reserved.wait(1)
-    service.stop(wait=False)
-    release_worker.set()
-    worker.join(1)
-    assert not worker.is_alive()
+    with _paused_projection_worker(service, worker, release_worker):
+        assert reserved.wait(5)
 
     with sessions() as session:
         stored = session.get(DailyWorldProjection, row_id)
