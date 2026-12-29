@@ -347,7 +347,7 @@ def _has_vision_anchor(first: str, vision: str, language: str) -> bool:
     return any(anchor in lowered for anchor in anchors)
 
 
-DAILY_PARAGRAPH_BREAK = re.compile(r"\n\s*\n")
+DAILY_PARAGRAPH_SEPARATOR = re.compile(r"\n\s*\n")
 # Require the unit immediately after the ordinal. In ordinary prose
 # like “第二天一早，江蓝去找周志强”, 周 belongs to a name.
 DAILY_HEADING_PREFIX = re.compile(
@@ -405,7 +405,7 @@ def validate_daily_first_opening(
         return []
 
     paragraphs = [
-        part.strip() for part in DAILY_PARAGRAPH_BREAK.split(story_text) if part.strip()
+        part.strip() for part in DAILY_PARAGRAPH_SEPARATOR.split(story_text) if part.strip()
     ]
     if not paragraphs:
         return ["daily_opening_missing_first_paragraph"]

@@ -8,7 +8,7 @@ from datetime import date
 from typing import Literal, Optional
 
 from src.ai.budgets import ABSOLUTE_MAX_NARRATIVE_CHARS, NarrativeBudget, measure_narrative_length
-from src.ai.daily_opening import DAILY_HEADING_PREFIX, DAILY_PARAGRAPH_BREAK, resembles_daily_title
+from src.ai.daily_opening import DAILY_HEADING_PREFIX, DAILY_PARAGRAPH_SEPARATOR, resembles_daily_title
 from src.ai.ending_review import needs_ending_review
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.narrative_evidence import asserted_clause_matches, mask_quoted_passages, sentence_evidence
@@ -108,7 +108,7 @@ def _conflicts(candidate: StoryCandidate) -> bool:
 def _daily_heading(text: str, language: str) -> Optional[Literal["explicit", "ambiguous"]]:
     if _DAILY_HEADING.match(text):
         return "explicit"
-    first = DAILY_PARAGRAPH_BREAK.split(text, maxsplit=1)[0].strip()
+    first = DAILY_PARAGRAPH_SEPARATOR.split(text, maxsplit=1)[0].strip()
     marker = DAILY_HEADING_PREFIX.match(first)
     if marker:
         # A standalone date or delimited chapter marker is a header. Dates
