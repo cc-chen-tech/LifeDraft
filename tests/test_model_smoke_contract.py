@@ -1,11 +1,15 @@
 import json
 import logging
+import random
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from scripts import model_smoke
+from tests import test_provider_attempts
+
+endpoint = test_provider_attempts.endpoint
 
 
 @pytest.mark.parametrize("words", [(), ((70, 0), (450, 2))])
@@ -362,7 +366,8 @@ def test_model_smoke_run_includes_story_origin_in_release_report(monkeypatch, tm
         model_smoke, "_configure_safe_logging", lambda _path: SimpleNamespace(events=[])
     )
     for name in ("_run_text_checks", "_run_image_check", "_run_tts_check", "_run_projection_check", "_run_daily_opening_check"):
-        monkeypatch.setattr(model_smoke, name, lambda *_args: {})
+        details = {"delivery_mode": "model", "option_source": "model", "persisted": True} if name == "_run_daily_opening_check" else {}
+        monkeypatch.setattr(model_smoke, name, lambda *_args, result=details: result)
     origin_checks = []
 
     def origin_check(generator, _collector):
@@ -485,6 +490,132 @@ def test_safe_opening_is_playable_but_does_not_pass_model_quality_release_gate()
     ], [], "2026-09-27T00:00:00Z")
     assert report["status"] == "failed"
     assert "daily_opening_used_safe_fallback" in report["errors"]
+    replay = model_smoke._build_report(report["checks"], [], model_smoke._utc_now())
+    assert replay["errors"] == report["errors"] and replay["checks"] == report["checks"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "case, expected_calls, source",
+    [
+        ("safe", 2, "includes_local"),
+        ("model", 3, "model"),
+        ("supplement", 4, "model"),
+        ("partial", 4, "includes_local"),
+        ("none", 4, "includes_local"),
+        ("empty", 3, "includes_local"),
+    ],
+)
+def test_daily_smoke_reports_source_in_check_and_summary(
+    endpoint, tmp_path, monkeypatch, capsys, case, expected_calls, source,
+):
+    from src.ai.generator import EventGenerator
+    from tests.test_narrative_envelopes import OPTIONS, REVIEW
+    from tests.test_provider_attempts import Reply
+
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    generator = EventGenerator(api_key="test-only", model=endpoint.client.model, use_cache=False)
+    generator.ai_client.client = endpoint.client.require_openai_client()
+    fallback = case == "safe"
+    item = "智能手机" if fallback else "一本旧书"
+    prose = (f"于谦仔细端详了手里的物件，却不愿立刻放下。他拿起{item}。\n\n"
+             "清晨书房里，木桌旁的旧图还摊开着，窗外有人轻轻敲门。\n\n"
+             "他把舆图藏好，站起身来。他得决定先去应门，还是先核实手边的记载。")
+    endpoint.replies.append(Reply(text=prose))
+    if fallback:
+        endpoint.replies.append(Reply(500, "synthetic", retry_ms=1))
+    else:
+        choices = json.loads(OPTIONS)["options"]
+        pair = json.dumps({"options": choices[:2]})
+        last = json.dumps({"options": choices[2:]})
+        missing = json.dumps({"options": []})
+        responses = {
+            "model": [OPTIONS],
+            "supplement": [pair, last],
+            "partial": [pair, pair],
+            "none": [missing, missing],
+            "empty": [""],
+        }
+        endpoint.replies.extend(Reply(text=raw) for raw in [REVIEW, *responses[case]])
+    checks = []
+    # This fixed conversation starts with prose. Do not let a random
+    # introduction opportunity consume one of its HTTP responses.
+    previous = random.getstate()
+    try:
+        random.seed(0)
+        model_smoke._check(
+            checks, "daily_opening_delivery", "openai-compatible", generator.ai_client.model,
+            lambda: model_smoke._run_daily_opening_check(generator, tmp_path, None),
+        )
+    finally:
+        random.setstate(previous)
+    assert endpoint.events[0]["budget_category"] == "prose"
+    report = model_smoke._build_report(checks, endpoint.events, model_smoke._utc_now())
+    emitted = [json.loads(line)["smoke_check"] for line in capsys.readouterr().out.splitlines()
+               if line.startswith('{"smoke_check":')]
+    assert len(endpoint.requests) == expected_calls
+    assert len(checks) == 1 and emitted == checks == report["checks"]
+    result = checks[0]
+    assert result["details"]["persisted"] and result["details"]["options"] == 3
+    assert result["details"]["delivery_mode"] == ("safe_first_day" if fallback else "model")
+    assert report["model_events"]["fallback_count"] == 0
+    assert result["outcome"] == report["status"] == ("passed" if source == "model" else "failed")
+    assert result["details"]["option_source"] == source
+    if source == "includes_local":
+        reason = "daily_opening_used_safe_fallback" if fallback else "daily_opening_used_local_options"
+        assert result["error_kind"] == reason
+        assert reason in report["errors"]
+    replay = model_smoke._build_report(report["checks"], endpoint.events, model_smoke._utc_now())
+    assert replay["checks"] == report["checks"] and replay["errors"] == report["errors"]
+    assert prose not in json.dumps(report, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("mode", ["safe_first_day", "other", None])
+def test_daily_smoke_normalizes_inconsistent_saved_check_without_losing_evidence(mode):
+    details = {"persisted": True, "options": 3}
+    if mode is not None:
+        details["delivery_mode"] = mode
+    original = {"name": "daily_opening_delivery", "outcome": "passed", "details": details}
+    report = model_smoke._build_report([original], [], model_smoke._utc_now())
+    reason = "daily_opening_used_safe_fallback" if mode == "safe_first_day" else "daily_opening_source_unknown"
+    assert report["checks"][0]["outcome"] == report["status"] == "failed"
+    assert report["checks"][0]["details"] == details and original["outcome"] == "passed"
+    assert reason in report["errors"] and report["checks"][0]["error_kind"] == reason
+
+
+@pytest.mark.parametrize("source", ["includes_local", "unknown", None, False])
+def test_daily_smoke_requires_explicit_model_option_source(source):
+    details = {"delivery_mode": "model", "persisted": True, "options": 3}
+    if source is not None:
+        details["option_source"] = source
+    check = {"name": "daily_opening_delivery", "outcome": "passed", "details": details}
+    report = model_smoke._build_report([check], [], model_smoke._utc_now())
+    assert report["status"] == report["checks"][0]["outcome"] == "failed"
+    expected = ("daily_opening_used_local_options" if source == "includes_local"
+                else "daily_opening_option_source_unknown")
+    assert report["checks"][0]["error_kind"] == expected and expected in report["errors"]
+    assert check["outcome"] == "passed"
+
+
+@pytest.mark.parametrize("persisted", [False, 1, "true", None])
+def test_daily_smoke_requires_confirmed_readback_on_replay(persisted):
+    details = {"delivery_mode": "model", "option_source": "model"}
+    if persisted is not None:
+        details["persisted"] = persisted
+    check = {"name": "daily_opening_delivery", "outcome": "passed", "details": details}
+    report = model_smoke._build_report([check], [], model_smoke._utc_now())
+    assert report["status"] == report["checks"][0]["outcome"] == "failed"
+    assert "daily_opening_persistence_unconfirmed" in report["errors"]
+    assert check["outcome"] == "passed"
+
+
+def test_daily_smoke_preserves_provider_failure_without_delivery():
+    original = {"name": "daily_opening_delivery", "outcome": "failed", "error_kind": "provider_5xx"}
+    report = model_smoke._build_report([original], [], model_smoke._utc_now())
+    assert report["checks"] == [original]
+    assert report["errors"] == ["one_or_more_smoke_checks_failed"]
 
 
 @pytest.fixture
