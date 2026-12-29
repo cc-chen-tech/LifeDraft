@@ -41,6 +41,8 @@ maintained_tests=(
   tests/test_daily_recommended_prefetch.py
   tests/test_daily_prefetch_commit.py
   tests/test_story_cache.py
+  tests/test_life_provider_stop.py
+  tests/test_life_summary_provider_scope.py
   tests/test_entity_collection_reliability_no_mock.py
   tests/test_entity_collection_reliability_db_no_mock.py
   tests/test_collection_entity_lifecycle_db_contracts.py

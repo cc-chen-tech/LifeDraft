@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 import httpx
 import openai
@@ -83,6 +83,7 @@ class ProviderAttempts:
     category: Optional[CallCategory] = None
     started_at: float = field(default_factory=time.monotonic)
     published: bool = False
+    is_current: Optional[Callable[[], bool]] = field(default=None, repr=False)
 
 
 @dataclass
