@@ -8,7 +8,9 @@ uncertain discussions of law or medicine untouched.
 from __future__ import annotations
 
 import re
-from typing import Literal, Optional
+from typing import Iterator, Literal, Optional
+
+from src.ai.quoted_passages import quoted_passages
 
 RiskDomain = Literal["legal", "medical"]
 
@@ -101,16 +103,20 @@ def find_unsafe_professional_claims(text: str, language: str = "auto") -> list[s
     ]
 
 
+def _english(text: str, language: str) -> bool:
+    return language == "en" or (
+        language == "auto"
+        and bool(re.search(r"[A-Za-z]{4}", text))
+        and not re.search(r"[\u4e00-\u9fff]", text)
+    )
+
+
 def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
     """Qualify unsafe professional guarantees while preserving the fictional event."""
     if not text:
         return text
 
-    english = language == "en" or (
-        language == "auto"
-        and bool(re.search(r"[A-Za-z]{4}", text))
-        and not re.search(r"[\u4e00-\u9fff]", text)
-    )
+    english = _english(text, language)
     parts = re.split(r"(?<=[。！？!?；;\n])|(?<=[.])(?=\s)", text)
     guarded: list[str] = []
     for sentence in parts:
@@ -142,3 +148,44 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
         guarded.append(rewritten)
 
     return "".join(guarded)
+
+
+_SENTENCE_END = re.compile(r"[。！？!?]+|\.")
+_GUARD_END = re.compile(r"[。！？!?；;\n]|\.(?=\s|$)")
+
+
+def _summary_passages(text: str) -> Iterator[str]:
+    """Only divide at complete sentences outside quotations."""
+    quotes = quoted_passages(text, closed=True)
+    quote = next(quotes, None)
+    start = 0
+    for stop in _SENTENCE_END.finditer(text):
+        while quote and quote.end() <= stop.start():
+            quote = next(quotes, None)
+        end = stop.end()
+        if quote and quote.start() <= stop.start():
+            if end != quote.end() - 1:
+                continue
+            end = quote.end()
+        if stop[0] == ".":
+            if end < len(text) and not text[end].isspace():
+                continue
+            if end > stop.end():
+                # A quoted period does not end a guard span. Keep a professional
+                # attribution or guarantee on the other side of that boundary.
+                tail = _GUARD_END.search(text, end)
+                context = text[end:tail.end() if tail else len(text)]
+                if _domain_for_sentence(context) or _GUARANTEE.search(context):
+                    continue
+        yield text[start:end]
+        start = end
+    if start < len(text):
+        yield text[start:]
+
+
+def guarded_summary_units(text: str) -> Iterator[tuple[str, bool, bool]]:
+    """Keep each correction and qualification together in the original language."""
+    language = "en" if _english(text, "auto") else "zh"
+    for passage in _summary_passages(text):
+        guarded = apply_professional_risk_guardrail(passage, language)
+        yield guarded, guarded != passage, bool(_GUARANTEE.search(guarded))

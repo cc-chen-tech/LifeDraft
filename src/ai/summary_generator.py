@@ -16,7 +16,11 @@ from src.ai.budgets import (
     resolve_information_budget,
 )
 from src.ai.client import AIClient
-from src.ai.professional_risk import apply_professional_risk_guardrail
+from src.ai.professional_risk import (
+    apply_professional_risk_guardrail,
+    find_unsafe_professional_claims,
+    guarded_summary_units,
+)
 from src.ai.system_prompts import get_system_prompt
 from src.ai.summary_quality import usable_summary
 from src.ai.utils import extract_json
@@ -29,8 +33,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-_ZH_SENTENCE_PATTERN = _re.compile(r"[^。！？!?]+[。！？!?](?:[”’\"']*)", _re.UNICODE)
-_EN_SENTENCE_PATTERN = _re.compile(r"[^.!?]+[.!?](?:[”’\"']*)(?=\s|$)", _re.UNICODE)
+# Match boundaries, not whole sentences. Searching for complete sentences
+# can silently discard the beginning of "2.5 mg" at an internal period.
+_SENTENCE_END = _re.compile(r"""(?:[。！？!?]+[”’"']*|[.][”’"']*(?=\s|$))""")
 
 
 def normalize_narrative_memory(
@@ -163,6 +168,18 @@ class _LegacyCompletionClientAdapter:
         )
 
 
+def _summary_sentences(text: str, language: str) -> list[str]:
+    sentences: list[str] = []
+    start = 0
+    for end in _SENTENCE_END.finditer(text):
+        sentences.append(text[start:end.end()].strip())
+        start = end.end()
+    tail = text[start:].strip()
+    if tail:
+        sentences.append(tail + ("。" if language == "zh" else "."))
+    return sentences
+
+
 def compact_display_summary(text: str, budget: InformationBudget) -> str:
     """Compact display prose without cutting a sentence or event in half."""
     cleaned = str(text or "").strip()
@@ -170,31 +187,54 @@ def compact_display_summary(text: str, budget: InformationBudget) -> str:
         return cleaned
     language = "zh" if budget.unit == "characters" else "en"
     punctuation = "。" if language == "zh" else "."
-    if not cleaned.endswith(("。", "！", "？", ".", "!", "?")):
+    if not cleaned.rstrip("”’\"'").endswith(("。", "！", "？", ".", "!", "?")):
         cleaned += punctuation
     if measure_narrative_length(cleaned, language) <= budget.compression_threshold:
         return cleaned
 
-    pattern = _ZH_SENTENCE_PATTERN if language == "zh" else _EN_SENTENCE_PATTERN
-    sentences = [match.group(0).strip() for match in pattern.finditer(cleaned)]
-    if not sentences:
-        return display_summary_overflow_fallback(language)
-
     selected: list[str] = []
     separator = "" if language == "zh" else " "
-    for sentence in sentences:
+    for sentence in _summary_sentences(cleaned, language):
         candidate = separator.join([*selected, sentence])
         if measure_narrative_length(candidate, language) > budget.compression_threshold:
             break
         selected.append(sentence)
-        if (
-            measure_narrative_length(candidate, language)
-            >= budget.compression_threshold
-        ):
+    return separator.join(selected) or display_summary_overflow_fallback(language)
+
+
+def _compact_guarded_summary(source: str, budget: InformationBudget) -> str:
+    """Budget one complete source sentence and its qualification as a unit."""
+    language = "zh" if budget.unit == "characters" else "en"
+    separator = "" if language == "zh" else " "
+    remaining = budget.compression_threshold
+    selected: dict[int, str] = {}
+    corrections: dict[int, str] = {}
+    if not source.rstrip("”’」』\"'").endswith(("。", "！", "？", ".", "!", "?")):
+        source += "。" if language == "zh" else "."
+    # Only consider complete corrections within the original budgeted prefix.
+    # Later independent narration can fill gaps, never a new guarantee.
+    prefix_space = remaining
+    for index, (part, corrected, guarantee) in enumerate(guarded_summary_units(source)):
+        part = part.strip()
+        if not part:
+            continue
+        size = measure_narrative_length(part, language)
+        prefix_space -= size
+        if corrected or guarantee:
+            if corrected and guarantee:
+                prefix_space = 0
+            elif prefix_space >= 0:
+                corrections[index] = part
+        elif size <= remaining:
+            selected[index] = part
+            remaining -= size
+    for index, part in corrections.items():
+        size = measure_narrative_length(part, language)
+        if size > remaining:
             break
-    if selected:
-        return separator.join(selected)
-    return display_summary_overflow_fallback(language)
+        selected[index] = part
+        remaining -= size
+    return separator.join(selected[i] for i in sorted(selected))
 
 
 class SummaryGenerator:
@@ -233,12 +273,19 @@ class SummaryGenerator:
             value = data["summary"]
             if not usable_summary(value):
                 raise ValueError("invalid nested summary")
-        cleaned = cls._clean_summary_text(value)
+        source = cls._summary_body(value)
+        cleaned = apply_professional_risk_guardrail(source)
         if not usable_summary(cleaned):
             raise ValueError("invalid summary content")
         if intermediate:
             return cleaned
         compact = compact_display_summary(cleaned, budget)
+        if find_unsafe_professional_claims(compact) or (
+            not compact.startswith(cleaned) and find_unsafe_professional_claims(source)
+        ):
+            compact = _compact_guarded_summary(source, budget)
+            if find_unsafe_professional_claims(compact):
+                raise ValueError("unsafe summary")
         if not usable_summary(compact):
             raise ValueError("summary exceeds available space")
         return compact
@@ -965,6 +1012,10 @@ class SummaryGenerator:
 
     @staticmethod
     def _clean_summary_text(summary: str) -> str:
+        return apply_professional_risk_guardrail(SummaryGenerator._summary_body(summary))
+
+    @staticmethod
+    def _summary_body(summary: str) -> str:
         """
         Clean summary text by removing any residual code block markers,
         JSON structural artifacts, or nested format prefixes.
@@ -995,7 +1046,7 @@ class SummaryGenerator:
         if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
             cleaned = cleaned[1:-1]
 
-        return apply_professional_risk_guardrail(cleaned.strip(), language="auto")
+        return cleaned.strip()
 
     @staticmethod
     def _extract_summary_from_raw(
