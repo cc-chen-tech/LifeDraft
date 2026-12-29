@@ -806,9 +806,10 @@ async def test_clock_rollback_cannot_publish_an_invisible_redraw(slow_models, ki
             assert all(path.read_bytes() == data for path, data in files.items())
 
 
-async def test_busy_receipt_is_retryable_without_replaying_the_paid_request(slow_models, request):
+@pytest.mark.parametrize("cold", [False, True])
+async def test_busy_receipt_is_retryable_without_replaying_the_paid_request(slow_models, request, cold):
     slow_models[1].set()
-    with reader() as (game, _, auth):
+    with reader() as (game, user, auth):
         base = f"/api/collection/{game}"
         original = seed_image(game, "item", "木盒")
         async with asgi(auth) as client:
@@ -819,6 +820,8 @@ async def test_busy_receipt_is_retryable_without_replaying_the_paid_request(slow
             key = response.json()["data"]["job_id"]
             async with asyncio.timeout(5):
                 await asyncio.to_thread(shutdown_image_thread_pool, wait=True)
+                if cold:
+                    assert session_store.remove(game, user)
                 # Keep the only connection checked out through the first read.
                 with SessionLocal.kw["bind"].connect():
                     busy = await client.get(f"{base}/image-jobs/{key}")
