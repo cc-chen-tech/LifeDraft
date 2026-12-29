@@ -36,6 +36,9 @@ OPTIONS = json.dumps(
 )
 STRUCTURED = '{"ok":true,"items":["ready"]}'
 NORMAL = (OPENING, FOLLOWING, OPTIONS, STRUCTURED)
+# The options prompt builds a real DeepSeek tokenizer from disk. Allow for a
+# cold load on CI, while the peer keeps streaming well past this test deadline.
+PROMPT_DEADLINE = 4.0
 
 
 @contextmanager
@@ -76,7 +79,7 @@ def text_endpoint(replies, *, slow=None, delay=0, retry_ms=10):
             else:
                 payload = {"error": {"message": "private-response-canary"}}
             data = json.dumps(payload).encode()
-            drips = 24 if not control and index == slow else 0
+            drips = 160 if not control and index == slow else 0
             self.send_response(status)
             if status == 307:
                 self.send_header("Location", "/v1/alias")
@@ -169,10 +172,11 @@ def run_check(generator, limit=0.55):
 )
 def test_slow_text_stage_cannot_outlive_smoke_check(parts, slow):
     with text_endpoint(parts, slow=slow) as (gen, requests, events, started):
-        result = run_check(gen)
+        limit = PROMPT_DEADLINE if parts[slow] in (OPTIONS, STRUCTURED) else 0.55
+        result = run_check(gen, limit)
         assert started.is_set()
         assert result["outcome"] == "failed" and result["error_kind"] == "timeout"
-        assert 300 <= result["duration_ms"] < 1100
+        assert limit * 1000 - 250 <= result["duration_ms"] < limit * 1000 + 1000
         assert len(requests) == len(events) == slow + 1
         assert events[-1]["outcome"] == "failure" and events[-1]["error_kind"] == "timeout"
         report = model_smoke._build_report([result], events, "start")
@@ -312,7 +316,7 @@ def test_bounded_smoke_does_not_replay_a_post_to_a_redirect_alias():
 @pytest.mark.parametrize(
     ("delay", "limit", "kind"),
     [
-        (60000, 0.55, "timeout"),
+        (60000, PROMPT_DEADLINE, "timeout"),
         (61000, None, "rate_limit"),
         (200000, None, "timeout"),
     ],
