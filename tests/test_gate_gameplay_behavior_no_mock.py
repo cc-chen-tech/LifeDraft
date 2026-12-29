@@ -79,6 +79,23 @@ def test_chinese_punctuation_normalizer_handles_parenthesis_endings_and_closes_q
     assert "A）开始。B）结束。" == cleaned
 
 
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("船票上写着103.25元.", "船票上写着103.25元。"),
+        ("她记下1,023.50,又改成2,000元.", "她记下1,023.50，又改成2,000元。"),
+        ("药铺的温度是-2.5度...她关上窗.", "药铺的温度是-2.5度。。。她关上窗。"),
+        ("数字有12.34和5.6.\n\n他摇头.", "数字有12.34和5.6。\n\n他摇头。"),
+    ],
+)
+def test_chinese_normalization_preserves_numeric_punctuation(raw, expected):
+    assert normalize_chinese_punctuation(raw) == expected
+    assert normalize_generated_story(raw, language="zh") == expected
+    assert StoryGenerator._normalize_punctuation(raw, language="zh") == expected
+    assert StoryGenerator._normalize_punctuation(expected, language="zh") == expected
+    assert StoryGenerator._normalize_punctuation(raw, language="en") == raw
+
+
 def test_normalized_story_closes_unbalanced_dialogue_quote() -> None:
     raw = '他说:"你会来吗?'
 
