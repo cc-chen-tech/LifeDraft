@@ -743,6 +743,27 @@ def _generation_conflict_frame() -> str:
     return make_sse_event("error", {"error": STALE, "code": "STALE_EVENT_REVISION", "retryable": False})
 
 
+class _UnverifiedChoices(EventGenerationConflict):
+    """A read request cannot replace a saved day to reconstruct its menu."""
+
+
+def _unverified_choices_failure(game_loop: Any) -> dict[str, Any]:
+    english = game_loop.language == "en"
+    return {
+        "code": GenerationFailureCode.INVALID_STORY_STRUCTURE.value,
+        "summary": (
+            "Choices could not be verified. Return to the save list and keep this save."
+            if english else "无法核对本章选项，请返回存档列表并保留当前存档。"
+        ),
+        "detail": (
+            "The story was not rewritten. To report this, share only the error code."
+            if english else "本次没有改写正文。如需反馈，提供错误代码即可，无需发送故事内容。"
+        ),
+        "attempts_used": 0,
+        "retryable": False,
+    }
+
+
 def _generation_failure(
     exc: Exception, game_loop: Any, operation: EventGenerationOperation
 ) -> dict[str, Any]:
@@ -753,6 +774,11 @@ def _generation_failure(
     ).to_dict()
     if isinstance(exc, EventGenerationConflict):
         failure.update(code="STALE_EVENT_REVISION", summary=STALE, detail=STALE, retryable=False)
+    elif (
+        failure["code"] == GenerationFailureCode.INVALID_STORY_STRUCTURE.value
+        and isinstance(operation.key, EventGenerationKey) and operation.key.restoring_daily_choices
+    ):
+        failure.update(_unverified_choices_failure(game_loop))
     elif isinstance(exc, CurrentStoryRetained):
         english = game_loop.language == "en"
         failure.update(
@@ -794,8 +820,6 @@ async def require_retained_story(
     game_loop: Any, game_id: int, session: Any, key: EventGenerationKey
 ) -> None:
     """The subscriber may resume after another request has replaced the chapter."""
-    from src.game.story_edit import story_source_digest
-
     _verify_generation_key(game_loop, game_id, key)
     event = game_loop.current_event
     if event is None:
@@ -1031,7 +1055,10 @@ async def stream_round_event(
         )
     except EventGenerationConflict as exc:
         wait.finish("unresolved", "failed")
-        yield make_sse_event("error", {"error": str(exc)})
+        payload: dict[str, Any] = {"error": str(exc)}
+        if isinstance(exc, _UnverifiedChoices):
+            payload.update(_unverified_choices_failure(game_loop))
+        yield make_sse_event("error", payload)
         return
 
     source = operation_source(operation, should_start)
@@ -1578,7 +1605,9 @@ def _get_or_start_daily_operation(
 ) -> tuple[EventGenerationOperation, bool]:
     """Resolve and coalesce every daily ensure/replacement request."""
 
-    from src.game.daily_generation_intent import pending_daily_choices, resolve_daily_generation_intent
+    from src.game.daily_generation_intent import (
+        pending_daily_choices, read_daily_story, resolve_daily_generation_intent, versioned_daily_story,
+    )
 
     current_event = getattr(game_loop, "current_event", None)
     resolution = resolve_daily_generation_intent(requested_intent, current_event)
@@ -1591,6 +1620,23 @@ def _get_or_start_daily_operation(
                 raise EventGenerationConflict(STALE)
             key = replace(key, base_event_id=pending.event_id, base_revision=pending.revision)
             source_digest = story_source_digest(pending, state.save_branch)
+        elif versioned_daily_story(state) is not None:
+            raise _UnverifiedChoices(_unverified_choices_failure(game_loop)["summary"])
+    elif requested_intent == "replace_current" and resolution.resolved_mode == "generate_missing":
+        # Explicit replacement must not write a generating marker over published prose.
+        state = game_loop.player_state
+        saved = versioned_daily_story(state)
+        if saved is not None:
+            chapter = read_daily_story(saved)
+            if (
+                state.resume_view is not None or chapter is None or current_event is None
+                or current_event.model_dump() != chapter.model_dump()
+            ):
+                raise StaleRegeneration(STALE)
+            key = replace(
+                key, resolved_mode="replace_current",
+                base_event_id=chapter.event_id, base_revision=chapter.revision,
+            )
     return _join_or_start_operation(
         game_loop, game_id, session, key, requested_intent, current_event, last_event_id,
         regeneration_digest=regeneration_digest, source_digest=source_digest,
