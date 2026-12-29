@@ -979,7 +979,7 @@ class RoundIllustrationService:
         description: str,
         era: str,
         *,
-        origin: Optional[EntityOrigin] = None,
+        origin: EntityOrigin,
         validity_callback: Optional[Callable[[], bool]] = None,
     ) -> Optional[StoredImage]:
         """Render an inactive candidate and publish it only into its original blank slot."""
