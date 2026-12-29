@@ -2102,7 +2102,8 @@ def get_round_event_prompt(
     timeline = player_state.get("timeline")
     daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
     length_requirement = resolve_prompt_length_requirement(
-        NarrativeKind.ROUND, quality_level, language, daily=daily_mode
+        NarrativeKind.ROUND, quality_level, language, daily=daily_mode,
+        first_day=daily_mode and timeline.get("day_index") == 0,
     )
     chapter_constraint = (
         ""
