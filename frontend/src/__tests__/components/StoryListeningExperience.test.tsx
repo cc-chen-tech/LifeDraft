@@ -1250,8 +1250,13 @@ describe("StoryListeningExperience", () => {
     fireEvent.click(screen.getByRole("button", { name: "使用推荐音色：青涩青年音色" }));
     await waitFor(() => expect(voiceApi.requestReading).toHaveBeenCalledTimes(2));
     expect(signal?.aborted).toBe(true);
+    // The new request can still be queued with no player mounted. Complete
+    // the new voice first so an old response would overwrite a real source.
+    const activeSource = segments[0].audio_url;
+    await waitFor(() => expect(document.querySelector("audio")).toHaveAttribute("src", activeSource));
     await act(async () => { old.resolve({ job_id: 19, status: "ready", segments: [{ ...segments[0], audio_url: "/obsolete.mp3" }] } as never); });
-    expect(document.querySelector("audio")).not.toHaveAttribute("src", "/obsolete.mp3");
+    expect(document.querySelector("audio")).toHaveAttribute("src", activeSource);
+    expect(document.querySelector('audio[src="/obsolete.mp3"]')).toBeNull();
   });
 
   it.each([0, 1])("keeps coherent chapter cues when a mixed retry completes with paragraph %s active", async (paragraphIndex) => {
