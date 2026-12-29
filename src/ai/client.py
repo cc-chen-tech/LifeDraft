@@ -25,7 +25,7 @@ from config.settings import settings
 from src.ai.budgets import GenerationBudgetError, GenerationBudgetExceeded, GenerationCallTracker
 from src.ai.model_fallback import ModelFallbackConfig
 from src.ai.provider_attempts import (
-    ChoiceBudget,
+    AuxiliaryBudget,
     ProviderAttempts,
     ProviderWindow,
     provider_http_client,
@@ -234,7 +234,7 @@ class AIClient:
         if request_timeout is not None:
             absolute = attempts.started_at + request_timeout
             deadline = absolute if deadline is None else min(absolute, deadline)
-        auxiliary = ChoiceBudget.auxiliary(attempts) if generation_tracker is None else None
+        auxiliary = AuxiliaryBudget.auxiliary(attempts) if generation_tracker is None else None
         if auxiliary is not None and auxiliary.deadline is not None:
             deadline = min(deadline, auxiliary.deadline) if deadline is not None else auxiliary.deadline
         owner = auxiliary.tracker if auxiliary else generation_tracker

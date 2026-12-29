@@ -16,6 +16,8 @@ from config.prompts import (get_character_setting_prompt,
                             get_relationships_summary_prompt,
                             get_story_origin_prompt)
 from src.ai.budgets import (
+    RELATIONSHIP_PERSON_ATTEMPTS,
+    GenerationBudgetError,
     GenerationCallTracker,
     NarrativeKind,
     format_length_guard,
@@ -659,7 +661,7 @@ class CharacterCreator:
         Returns:
             Rich character dictionary with full CharacterState attributes
         """
-        max_retries = 3
+        max_retries = RELATIONSHIP_PERSON_ATTEMPTS
         last_error = ""
         is_zh = self.language == "zh"
 
@@ -815,6 +817,10 @@ class CharacterCreator:
                         "peak_affinity": 55,
                         "triggered_events": [],
                     }
+            except GenerationBudgetError:
+                # The optional round helper can skip this person. Retrying here
+                # would turn a capped request into a persisted placeholder NPC.
+                raise
             except Exception as e:
                 # Unexpected error - log with stack trace
                 last_error = str(e)

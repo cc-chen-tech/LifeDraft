@@ -622,6 +622,29 @@ def test_scheduled_prose_and_options_share_one_request_and_separate_budget(
             assert event["first_retained"] is not long_first
 
 
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("strict,transient", [(False, True), (True, True), (False, False)])
+def test_fast_round_keeps_one_option_reply_across_transport_retries(
+    game: Any, delivered: io.StringIO, protected: bool, strict: bool, transient: bool
+) -> None:
+    set_feature("protect_narrative_candidates", protected)
+    set_feature("unified_narrative_budgets", strict)
+    recover = transient and not strict
+    replies: list[str | int] = [503 if transient else '{"options":[]}']
+    if recover:
+        replies.append(OPTIONS)
+    with origin(STORY, *replies, quality="fast") as (loop, game_id, user, calls):
+        result = generate(loop, game_id, user)
+        saved = snapshot(game_id, user)["current_event_data"]
+        assert saved["event_description"] == result.result.event_description == STORY
+        assert [o["text"] for o in saved["options"]] == [o.text for o in result.result.options]
+        record = row(delivered)
+        assert record["calls"] == len(calls) == 1 + len(replies)
+        assert record["first_retained"] is True and record["prose_calls"] == 1
+        assert record["option_calls"] == len(replies)
+        assert record["option_fallback"] is (not recover)
+
+
 def test_resume_only_options_cross_threads_but_are_not_prose(
     game: Any, delivered: io.StringIO
 ) -> None:
@@ -1172,3 +1195,171 @@ def test_failed_weekly_postprocessing_has_bounded_spend_and_unknown_cost(
         assert usage["prose_calls"] == usage["validation_calls"] == 1
         assert usage["calls"] == 5 and usage["usage_calls"] == 2 and usage["known_tokens"] == 22
         assert usage["total_tokens"] is None and usage["cost_per_success"] is None
+
+
+@pytest.mark.parametrize(
+    "mode", ["daily", "weekly", "daily_regenerate", "weekly_regenerate", "prefetch"]
+)
+def test_optional_person_and_main_story_share_a_deadline_and_one_terminal(
+    game: Any, delivered: io.StringIO, client: Any, mode: str, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from src.ai.budgets import _DEADLINES
+    from src.ai.models import GameEvent
+    from src.api.deps import create_token
+    from src.api.session_store import session_store
+    from src.services.daily_recommended_prefetch import ensure_daily_recommended_prefetch
+    from tests.test_story_delivery_report import RATE, prices, run
+
+    # Do not start an unrelated asynchronous illustration on legacy weekly saves.
+    monkeypatch.setattr("src.api.routers.gameplay.sse_helpers._background_jobs_enabled", False)
+    monkeypatch.setitem(_DEADLINES, "expert", 20)
+    caplog.set_level(logging.INFO, logger="model")
+    timeouts: list[float] = []
+    usage = {
+        "prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11,
+        "prompt_cache_hit_tokens": 2, "prompt_cache_miss_tokens": 6,
+    }
+    # One parse error, one invalid schema, then a duplicate person that must not change the cast.
+    replies = ["bad json", "{}", '{"name":"于谦","role":"参军"}', STORY, JUDGE, OPTIONS]
+    daily = not mode.startswith("weekly")
+    with origin(
+        *replies, day=1 if daily else None, timeouts=timeouts, usage_rows=[usage] * len(replies)
+    ) as (loop, game_id, user, calls):
+        if mode.endswith("regenerate") or mode == "prefetch":
+            source = GameEvent(
+                event_description="于谦正沿山路前往城楼。", event_id="source", revision=1,
+                story_date="1421-04-11" if daily else "",
+                options=json.loads(OPTIONS.replace("打开城门查看道路", "沿山路走向城楼"))["options"],
+            )
+            loop.current_event = source
+            loop.player_state.current_event_data = source.model_dump()
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+        if mode == "prefetch":
+            set_feature("daily_recommended_prefetch", True)
+            set_feature("daily_recommended_tts_prefetch", False)
+            jobs: list[Any] = []
+            ensure_daily_recommended_prefetch(
+                game_id=game_id, game_loop=loop, user_id=user, submitter=jobs.append,
+            )
+            set_feature("daily_recommended_prefetch", False)
+            random.seed(31)  # The real 8% draw is 0.012278.
+            jobs[0]()
+        else:
+            session_store.put(game_id, loop, user_id=user, language="zh")
+            try:
+                headers = {"Authorization": f"Bearer {create_token(user)}"}
+                route = "regenerate" if mode.endswith("regenerate") else "event-sync"
+                random.seed(31)
+                response = client.post(
+                    f"/api/games/{game_id}/{route}", headers=headers, json={"language": "zh"}
+                )
+                assert response.status_code == 200 and STORY[:12] in response.text
+            finally:
+                session_store.remove(game_id, user)
+        records = [json.loads(line) for line in delivered.getvalue().splitlines()]
+        (job,) = (r for r in records if r["event"] == "story_delivery")
+        assert job["entry"] == ("regeneration" if mode.endswith("regenerate") else mode)
+        assert job["outcome"] == ("ready" if mode == "prefetch" else "delivered")
+        assert job["calls"] == job["usage_calls"] == len(calls) == 6
+        assert job["known_tokens"] == 66 and job["duration_ms"] >= 200
+        assert job["prose_calls"] == job["validation_calls"] == job["option_calls"] == 1
+        assert job["first_retained"] and job["repairs"] == job["rewrites"] == 0
+        rate = RATE | {"start": "2000-01-01T00:00:00Z", "end": "2100-01-01T00:00:00Z"}
+        summary = run(job, args=prices(tmp_path, rate))
+        cost = summary["deliveries"][0]["usage"]["cost_per_success"]
+        assert cost == (None if mode == "prefetch" else 0.00015)
+        events = [r.__dict__["model_event"] for r in caplog.records if "model_event" in r.__dict__]
+        assert sum(e.get("operation") == "json_parse" for e in events) == 1
+        physical = [
+            e for e in events if e["phase"] == "provider" and e["provider"] == "openai-compatible"
+        ]
+        assert len(physical) == 6
+        assert 0 < timeouts[0] <= 2
+        assert all(0 < t < timeouts[0] - 0.15 for t in timeouts[1:3])
+        assert all(timeouts[0] < t < 20 - 0.15 for t in timeouts[3:])
+        assert [e.get("budget_category") for e in physical] == [
+            "auxiliary", "auxiliary", "auxiliary", "prose", "validation", "option"
+        ]
+
+
+def test_optional_person_cannot_multiply_transport_retries_or_take_story_calls(
+    game: Any, delivered: io.StringIO
+) -> None:
+    with origin(503, 503, 503, STORY, JUDGE, OPTIONS) as (loop, game_id, user, calls):
+        random.seed(31)
+        saved = generate(loop, game_id, user)
+        assert saved.status == "completed" and saved.result.event_description == STORY
+        assert not snapshot(game_id, user).get("pending_character_introductions")
+        assert not loop.player_state.pending_character_introductions
+        job = row(delivered)
+        assert job["calls"] == len(calls) == 6 and job["usage_calls"] == 3
+        assert job["prose_calls"] == 1 and job["first_retained"]
+        assert job["prompt_tokens"] is None and job["known_tokens"] == 33
+
+
+@pytest.mark.parametrize("third_reply", ["{}", 503], ids=["content-repair", "stop-after-503"])
+def test_english_optional_person_budget_does_not_leak_into_character_creation(
+    game: Any, delivered: io.StringIO, third_reply: Any,
+) -> None:
+    from src.game.character_creation import CharacterCreator
+
+    story = (
+        "Mara turned the key and walked through the gate. Rain had washed the tracks away "
+        "during the night. Beyond the gate, she saw an empty cart with one broken wheel. "
+        "She set her pack down and bent to examine the trail of oats under the axle."
+    )
+    options = json.dumps({"options": [
+        {"text": "Check the tracks", "effects": {"energy": -1}, "likely_choice": True},
+        {"text": "Inspect the wheel", "effects": {"knowledge": 1}},
+        {"text": "Ask the guard", "effects": {"mood": 1}},
+    ]})
+    with origin(
+        "{}", 503, 503, story, JUDGE, options,
+        503, 503, third_reply, *([] if third_reply == 503 else ['{"name":"Ellen","role":"Friend"}']), language="en"
+    ) as (loop, game_id, user, calls):
+        random.seed(31)
+        saved = generate(loop, game_id, user)
+        assert saved.status == "completed" and saved.result.event_description == story
+        assert len(calls) == 6
+        assert not snapshot(game_id, user).get("pending_character_introductions")
+        # Standalone creation may repair content after two transient errors.
+        # Exhausted transport cannot be reopened as a content retry.
+        creator = CharacterCreator(loop.ai_generator, language="en")
+        created = creator.generate_single_relationship_person(
+            "Mara", "Inspect the border", {}, [], 0, 1
+        )
+        if third_reply == 503:
+            assert created["name"] == "Person1" and len(calls) == 9
+        else:
+            assert created["name"] == "Ellen" and len(calls) == 10
+        job = row(delivered)
+        assert job["language"] == "en" and job["calls"] == 6 and job["prose_calls"] == 1
+
+
+@pytest.mark.parametrize("quality", ["fast", "expert", "master"])
+def test_slow_optional_person_cannot_expire_the_story(
+    game: Any, delivered: io.StringIO, monkeypatch: pytest.MonkeyPatch, quality: str,
+) -> None:
+    from src.ai.budgets import _DEADLINES
+
+    monkeypatch.setitem(_DEADLINES, quality, 3)
+    timeouts: list[float] = []
+    # Fast mode delivers without a separate consistency call.
+    answers = ['{"name":"沈青","role":"参军"}', STORY]
+    if quality != "fast":
+        answers.append(JUDGE)
+    answers.append(OPTIONS)
+    with origin(
+        *answers, delay_reply=(1, 0.8), timeouts=timeouts, quality=quality
+    ) as (loop, game_id, user, calls):
+        random.seed(31)
+        saved = generate(loop, game_id, user)
+        assert saved.status == "completed" and saved.result.event_description == STORY
+        assert not snapshot(game_id, user).get("pending_character_introductions")
+        job = row(delivered)
+        assert job["calls"] == len(calls) == len(answers)
+        assert job["usage_calls"] == len(answers) - 1
+        assert job["first_retained"] and job["repairs"] == job["rewrites"] == 0
+        assert 0 < timeouts[0] <= 0.3
+        assert all(timeouts[0] < timeout < 2.75 for timeout in timeouts[1:])

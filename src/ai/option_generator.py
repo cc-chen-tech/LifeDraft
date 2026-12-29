@@ -139,6 +139,8 @@ class OptionGenerator:
         )
         retained_options: List[EventOption] = []
         retry_count = min(retry_count, display_budget.option_call_limit)
+        if generation_tracker is not None and generation_tracker.budget.option_reply_limit is not None:
+            retry_count = min(retry_count, generation_tracker.budget.option_reply_limit)
         from src.game.daily_timeline import is_daily_timeline
 
         daily_mode = is_daily_timeline(player_state)
