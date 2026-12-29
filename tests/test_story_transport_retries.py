@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from concurrent.futures import CancelledError
+from pathlib import Path
 
 import pytest
 
+from src.ai.cache import EventCache
 from src.ai.generator import EventGenerator
 from src.ai.story_exceptions import StoryContinuationFailure, StoryGenerationFailure
 from src.game.daily_timeline import build_daily_timeline
@@ -250,3 +254,89 @@ def test_effect_retries_stop_on_transport_errors_but_keep_content_repair(
         assert "not-for-user" not in str(exc.value)
     assert len(endpoint.requests) == (2 if case == "invalid" else 1)
     assert len([e for e in endpoint.events if e["phase"] == "provider"]) == len(endpoint.requests)
+
+
+@pytest.mark.parametrize("surface", ["legacy", "daily"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError,
+        ValueError,
+        RuntimeError,
+        BrokenPipeError,
+        StopIteration,
+        pytest.param(CancelledError, id="worker-cancelled"),
+        pytest.param(asyncio.CancelledError, id="async-cancelled"),
+    ],
+)
+def test_delivery_failure_cannot_reopen_story_or_option_selection(
+    endpoint: Endpoint,
+    tmp_path: Path,
+    surface: str,
+    error: type[BaseException],
+) -> None:
+    gen, state = setup_story(endpoint, "expert", daily=surface == "daily")
+    if surface == "legacy":
+        gen.cache = EventCache(cache_dir=tmp_path)
+    # A working second draft makes an accidental retry observable, even if
+    # the recipient would accept a second notification.
+    for text in (STORY, STORY.replace("旧舆图", "新舆图")):
+        endpoint.replies.append(Reply(text=text))
+        if surface == "daily":
+            endpoint.replies.append(Reply(text='{"issues":[]}'))
+        endpoint.replies.append(Reply(text=json.dumps(OPTIONS)))
+    expected_calls = 3 if surface == "daily" else 2
+    visible = []
+    failure = error("subscriber stopped")
+
+    def receive(text: str) -> None:
+        visible.append((text, len(endpoint.requests)))
+        if len(visible) == 1:
+            raise failure
+
+    with pytest.raises(error) as raised:
+        run_story(gen, state, surface, receive)
+    assert raised.value is failure
+    assert visible == [(STORY, expected_calls)]
+    assert len(endpoint.requests) == expected_calls
+    if gen.cache is not None:
+        assert gen.cache.get(state.to_dict(), "zh") is None
+
+
+def test_legacy_cache_contains_the_event_delivered_with_its_original_options(
+    endpoint: Endpoint,
+    tmp_path: Path,
+) -> None:
+    gen, state = setup_story(endpoint, "expert", daily=False)
+    gen.cache = EventCache(cache_dir=tmp_path)
+    endpoint.replies.extend([Reply(text=STORY), Reply(text=json.dumps(OPTIONS))])
+    visible = []
+    event = run_story(gen, state, "legacy", visible.append)
+    assert visible == [event.event_description] == [STORY]
+    assert [option.text for option in event.options] == [
+        option["text"] for option in OPTIONS["options"]
+    ]
+    assert sum(option.likely_choice for option in event.options) == 1
+    cached = gen.cache.get(state.to_dict(), "zh")
+    assert cached is not None and cached.event_description == event.event_description
+    assert [(option.text, option.effects) for option in cached.options] == [
+        (option.text, option.effects) for option in event.options
+    ]
+    assert len(endpoint.requests) == 2
+
+
+def test_delivery_timeout_after_local_options_cannot_reselect_the_story(endpoint: Endpoint) -> None:
+    gen, state = setup_story(endpoint, "expert")
+    endpoint.replies.extend([Reply(text=STORY), Reply(text='{"issues":[]}'), Reply(400)])
+    visible = []
+    failure = TimeoutError("reader disconnected")
+
+    def receive(text: str) -> None:
+        visible.append(text)
+        raise failure
+
+    with pytest.raises(TimeoutError) as raised:
+        run_story(gen, state, "daily", receive)
+    assert raised.value is failure
+    assert visible == [STORY]
+    assert len(endpoint.requests) == 3
