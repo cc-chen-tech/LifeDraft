@@ -195,6 +195,41 @@ def test_prefetch_cast_is_private_until_read(story):
     assert len(get_cast(gid, uid, db)["actors"]) == 3
 
 
+def test_current_cache_never_writes_cast_or_queues_work_until_confirmation(story, monkeypatch):
+    from src.api.routers.voice_reading import lookup_current_recording
+
+    db, uid, gid, service, provider, request = story
+    monkeypatch.setattr("src.api.routers.voice_reading.get_service", lambda db: service)
+    with pytest.raises(HTTPException) as missing:
+        lookup_current_recording(request(), uid, db)
+    assert missing.value.status_code == 404
+    assert not provider.calls and db.query(VoiceReadingJob).count() == 0
+    job = service.request_recommended_prefetch(
+        uid, request(source="recommended_prefetch"), projected=STATE
+    )
+    db.commit()
+    assert service.process_job(uid, job.job_id).status == "ready"
+    version = db.get(StoryCast, gid).version
+    chapter = request().model_copy(update={"include_progress": True})
+    hit = lookup_current_recording(chapter, uid, db)
+    assert hit.job_id == job.job_id and hit.audio_url and hit.progress is None
+    for who, value, expected in [
+        (uid + 1, chapter, 404),
+        (uid, request(source="history_round"), 422),
+        (uid, request(text=TEXT + "另一版。"), 404),
+        (uid, request(revision=0), 409),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            lookup_current_recording(value, who, db)
+        assert error.value.status_code == expected
+    db.commit()
+    row = db.get(StoryCast, gid)
+    assert not row.actors and not row.dialogue and row.version == version
+    assert db.query(VoiceReadingJob).count() == 1
+    assert service.request_reading(uid, chapter).job_id == job.job_id
+    assert len(get_cast(gid, uid, db)["actors"]) == 3
+
+
 def test_history_cache_never_creates_a_job_or_records_unheard_cast(story, monkeypatch):
     db, uid, gid, service, provider, request = story
     monkeypatch.setattr("src.services.story_voice_design.allowance", lambda db, user_id: 2)

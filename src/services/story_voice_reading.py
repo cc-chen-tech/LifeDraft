@@ -45,6 +45,7 @@ from src.services.minimax_voice_catalog import (
 from src.services import story_cast
 from src.services.narration_controls import SpeechControls, audio_key, effective_controls
 from src.services.story_cast_render import render_plan, render_scene, resolve_cast, supports_cast, synthesize_role
+from src.services.story_voice_ready import signal_first_audio
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_tts_provider import (
     DeterministicTTSProvider,
@@ -293,6 +294,15 @@ class StoryVoiceReadingService:
             allow_recommended_prefetch=False,
         )
 
+    def lookup_current_recording(
+        self, user_id: int, request: StoryVoiceReadingRequest
+    ) -> StoryVoiceReadingResponse:
+        if request.context.source_type != "current_story":
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Expected a daily story")
+        return self._request_reading(
+            user_id, request, allow_recommended_prefetch=False, lookup_only=True
+        )
+
     def lookup_history_cast(
         self, user_id: int, request: StoryVoiceReadingRequest
     ) -> StoryVoiceReadingResponse:
@@ -412,17 +422,19 @@ class StoryVoiceReadingService:
                     job = legacy
         if lookup_only:
             # Stop before creation, retries, asset invalidation or publishing
-            # samples. Recommended previews still need a formal first read.
+            # samples. Only a pending daily transition may warm a recommendation.
+            # Its cast is still published by the confirmed foreground read.
             if (
                 job is None
                 or job.user_id != user_id
                 or job.status != "ready"
-                or job.context_json.get("source_type") == "recommended_prefetch"
+                or (context["source_type"] == "history_round"
+                    and job.context_json.get("source_type") == "recommended_prefetch")
                 or job.asset is None
                 or job.asset.status != "ready"
                 or not self._is_valid_cached_asset(job.asset)
             ):
-                raise HTTPException(404, "History recording unavailable")
+                raise HTTPException(404, "Recording unavailable")
             return self._reading_response(job, provider_metadata.provider, provider_metadata.model)
         if job is None:
             try:
@@ -497,7 +509,10 @@ class StoryVoiceReadingService:
             job = self.repository.get_job(job_id, user_id)
             context = dict(job.context_json) if job is not None else {}
             with diagnostic_context(game_id=context.get("game_id")):
-                return self._process_job(user_id, job_id, should_stop=should_stop)
+                result = self._process_job(user_id, job_id, should_stop=should_stop)
+                if result.status in {"ready", "failed"}:
+                    signal_first_audio(user_id, job_id)
+                return result
 
     def _process_job(
         self, user_id: int, job_id: int, *, should_stop: Optional[Callable[[], bool]] = None
@@ -549,7 +564,7 @@ class StoryVoiceReadingService:
                 phase = active_phase
                 reported_progress = True
 
-        def start_segment(index: int) -> None:
+        def start_segment(index: int) -> bool:
             current = self.repository.get_job(job_id, user_id)
             if current is None:
                 raise RuntimeError("voice reading job disappeared during processing")
@@ -558,7 +573,11 @@ class StoryVoiceReadingService:
             segment.start_ms = segment.end_ms = None
             segment.status = "processing"
             segment.error_code = segment.error_message = None
+            demanded = current.context_json.get("source_type") == "recommended_prefetch" and (
+                self.repository.prefetch_requested(user_id, job_id)
+            )
             commit()
+            return bool(demanded)
 
         def persist_audio(
             audio: GeneratedSpeech, context: Dict[str, Any], rate: float, index: Optional[int] = None
@@ -738,7 +757,10 @@ class StoryVoiceReadingService:
                         continue
                     active_index = index
                     phase = "persistence"
-                    self.repository.retry_locked_write(partial(start_segment, index), checkpoint)
+                    demanded = self.repository.retry_locked_write(partial(start_segment, index), checkpoint)
+                    # Promote only synthesis priority. Asset and cast identity
+                    # stay tied to the original request and committed plan.
+                    provider_context = dict(scene_context, source_type="current_story") if demanded else scene_context
                     phase = "synthesis"
                     # Only plain values cross network boundaries; no ORM lazy
                     # load or open transaction is needed while MiniMax responds.
@@ -746,11 +768,11 @@ class StoryVoiceReadingService:
                         emit_diagnostic("voice_stage", phase="synthesis", outcome="started")
                         if cast_scenes and cast_provider is not None:
                             speech = render_scene(
-                                cast_provider, scene_context, cast_scenes[index], voice_id, speed, progress, designer
+                                cast_provider, provider_context, cast_scenes[index], voice_id, speed, progress, designer
                             )
                         else:
                             speech = synthesize_scene(
-                                scene_context, voice_id, scene_speed, on_progress=progress
+                                provider_context, voice_id, scene_speed, on_progress=progress
                             )
                     if (
                         speech.playback_mode != "audio"
@@ -766,6 +788,8 @@ class StoryVoiceReadingService:
                         asset_context["paragraph_cues"][0]["word_cues"] = speech.paragraph_cues[0].word_cues
                     phase = "persistence"
                     asset_id = persist_audio(speech, asset_context, scene_speed, index)
+                    if index == 0:
+                        signal_first_audio(user_id, job_id)
                     emit_diagnostic("voice_stage", phase="synthesis", outcome="success", segment_index=index, asset_id=asset_id, persisted=True)
                     active_index = None
                     phase = "synthesis"

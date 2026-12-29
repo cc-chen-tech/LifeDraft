@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Response, status
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.types import Message, Receive, Scope, Send
 
@@ -38,7 +41,9 @@ from src.services.story_voice_reading import (
     build_deterministic_wav,
     legacy_timing_matches,
     paragraph_hash,
+    split_story_paragraphs,
 )
+from src.services.story_voice_ready import watch_first_audio
 from src.services.story_voice_repository import StoryVoiceReadingRepository
 from src.services.story_voice_progress import ProgressStoreBusy, save_voice_progress
 from src.services.story_voice_worker import submit_story_voice_job
@@ -179,6 +184,17 @@ def lookup_history_cast(
     return get_service(db).lookup_history_cast(user_id, request)
 
 
+@router.post("/current-cache", response_model=StoryVoiceReadingResponse)
+def lookup_current_recording(
+    request: StoryVoiceReadingRequest,
+    user_id: int = Depends(get_current_user),
+    db: Session = Depends(get_session),
+) -> StoryVoiceReadingResponse:
+    """Read only. The save may be revised before the daily event is confirmed."""
+    response = get_service(db).lookup_current_recording(user_id, request)
+    return _attach_progress(db, user_id, request, response)
+
+
 @router.post("/read", response_model=StoryVoiceReadingResponse)
 def request_story_reading(
     request: StoryVoiceReadingRequest,
@@ -217,6 +233,28 @@ def request_story_reading(
     )
     if response.status == "queued":
         background_tasks.add_task(process_story_voice_job, user_id, response.job_id)
+    return _attach_progress(db, user_id, request, response)
+
+
+def _attach_progress(
+    db: Session, user_id: int, request: StoryVoiceReadingRequest, response: StoryVoiceReadingResponse,
+) -> StoryVoiceReadingResponse:
+    if request.include_progress:
+        # A deduplicated recording may have originated in a different save or
+        # speculative branch. Resolve progress against this request, never the job.
+        context = request.context
+        suffix = "" if request.cast_revision is None else f"-cast-{request.cast_revision}"
+        layout = paragraph_hash(split_story_paragraphs(context.text))
+        try:
+            response.progress = _find_progress(
+                db, user_id, context.game_id, context.day_index or 0,
+                layout + suffix, request.voice_id, request.speed, context.text_hash + suffix,
+            )
+        except SQLAlchemyError as error:
+            # Bookmark storage must not prevent playback or dispatch.
+            db.rollback()
+            emit_diagnostic("voice_progress_unavailable", phase="resume", outcome="failure",
+                            error=error, user_id=user_id, game_id=context.game_id, job_id=response.job_id)
     return response
 
 
@@ -227,12 +265,31 @@ def process_story_voice_job(user_id: int, job_id: int) -> None:
 
 
 @router.get("/jobs/{job_id}", response_model=VoiceReadingJobResponse)
-def get_voice_reading_job(
+async def get_voice_reading_job(
     job_id: int,
     user_id: int = Depends(get_current_user),
     db: Session = Depends(get_session),
+    prefer: Optional[str] = Header(default=None),
 ) -> VoiceReadingJobResponse:
-    return get_service(db).get_job(user_id, job_id)
+    def snapshot() -> VoiceReadingJobResponse:
+        try:
+            return get_service(db).get_job(user_id, job_id)
+        finally:
+            # Never hold a pool connection or stale transaction while waiting.
+            db.rollback()
+
+    if prefer != "wait=1":
+        return await run_in_threadpool(snapshot)
+    with watch_first_audio(user_id, job_id) as ready:
+        job = await run_in_threadpool(snapshot)
+        if job.status not in {"queued", "processing"} or (job.segments and job.segments[0].audio_url):
+            return job
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=1.0)
+        except asyncio.TimeoutError:
+            # Another process can own this job. The next poll rechecks the DB.
+            return job
+        return await run_in_threadpool(snapshot)
 
 
 def _progress_response(progress: object) -> VoiceReadingProgressResponse:
@@ -269,6 +326,16 @@ def get_voice_reading_progress(
     db: Session = Depends(get_session),
     legacy_text_hash: Optional[str] = None,
 ) -> VoiceReadingProgressResponse:
+    progress = _find_progress(db, user_id, game_id, day_index, text_hash, voice_id, speed, legacy_text_hash)
+    if progress is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Progress not found")
+    return progress
+
+
+def _find_progress(
+    db: Session, user_id: int, game_id: int, day_index: int, text_hash: str,
+    voice_id: str, speed: float, legacy_text_hash: Optional[str],
+) -> Optional[VoiceReadingProgressResponse]:
     repository = StoryVoiceReadingRepository(db)
     progress = repository.get_progress(user_id, game_id, day_index, text_hash, voice_id, speed)
     if progress is None and legacy_text_hash and legacy_text_hash != text_hash:
@@ -293,9 +360,7 @@ def get_voice_reading_progress(
                     "text_hash": text_hash,
                     "position_ms": response.position_ms if exact else 0,
                 })
-    if progress is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Progress not found")
-    return _progress_response(progress)
+    return _progress_response(progress) if progress is not None else None
 
 
 @router.patch("/progress", response_model=VoiceReadingProgressResponse)

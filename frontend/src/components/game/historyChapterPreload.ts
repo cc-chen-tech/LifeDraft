@@ -14,12 +14,18 @@ const FALLBACK_VOICE_IDS = new Set([
   "female-shaonv", "male-qn-qingse", "female-yujie", "female-chengshu",
 ]);
 
+export function loadReadingPreferences(gameId: number, signal: AbortSignal) {
+  return Promise.all([api.voice_reading.getSettings(signal), api.voice_reading.getCast(gameId, signal)]);
+}
+
 // A foreground read and a speculative read must choose the same voice and
 // use the same ordered-paragraph progress identity, including cast revisions.
-export async function loadReadingInputs(gameId: number, text: string, paragraphs: string[], signal: AbortSignal) {
-  const [settings, hash, cast, layoutHash] = await Promise.all([
-    api.voice_reading.getSettings(signal), storyVoiceTextToHash(text),
-    api.voice_reading.getCast(gameId, signal), storyVoiceTextToHash(paragraphs),
+export async function loadReadingInputs(
+  gameId: number, text: string, paragraphs: string[], signal: AbortSignal,
+  preferences = loadReadingPreferences(gameId, signal),
+) {
+  const [[settings, cast], hash, layoutHash] = await Promise.all([
+    preferences, storyVoiceTextToHash(text), storyVoiceTextToHash(paragraphs),
   ]);
   const catalog = (settings.voice_catalog || []).filter(voice =>
     voice.language === "普通话" || voice.language === "粤语");
@@ -68,9 +74,23 @@ export function preloadHistoryChapter(
     if (player && position > 0 && position < player.duration) player.currentTime = position;
   };
 
+  function silence(event: Event) {
+    const audio = event.currentTarget as HTMLAudioElement;
+    audio.muted = true;
+    audio.pause();
+  }
+
+  function detach(audio: HTMLAudioElement) {
+    audio.removeEventListener("loadedmetadata", seek);
+    audio.removeEventListener("play", silence);
+    audio.removeEventListener("playing", silence);
+  }
+
   function releasePlayer() {
     if (!player) return;
-    player.removeEventListener("loadedmetadata", seek);
+    detach(player);
+    player.muted = true;
+    if (!player.paused) player.pause();
     player.remove();
     player.removeAttribute("src");
     if (player.networkState !== HTMLMediaElement.NETWORK_EMPTY) player.load();
@@ -134,6 +154,9 @@ export function preloadHistoryChapter(
       if (player?.getAttribute("src") === src) return;
       releasePlayer();
       player = session.availableBuffer() ?? document.createElement("audio");
+      player.muted = true;
+      player.addEventListener("play", silence);
+      player.addEventListener("playing", silence);
       player.preload = "auto";
       player.setAttribute("aria-hidden", "true");
       position = ((segment.start_ms ?? 0) + (resume?.position_ms ?? 0)) / 1000;
@@ -187,7 +210,7 @@ export function preloadHistoryChapter(
         return null;
       }
       const prepared = player;
-      prepared.removeEventListener("loadedmetadata", seek);
+      detach(prepared);
       player = null;
       return prepared;
     },

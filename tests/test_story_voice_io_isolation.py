@@ -150,3 +150,49 @@ async def test_progress_database_errors_are_not_all_relabelled_busy(voice_http):
     ) as client:
         result = await client.patch("/api/voice-reading/progress", json=_progress())
     assert result.status_code == 500
+
+
+async def test_waiting_reader_releases_connection_and_wakes_on_first_committed_segment(voice_http):
+    from src.services.story_voice_reading import StoryVoiceReadingService
+    from src.services.story_voice_repository import StoryVoiceReadingRepository
+    from tests.test_story_voice_recovery import SceneProvider, request
+
+    app, engine, _, sessions = voice_http
+    provider = SceneProvider()
+    provider.fail_scene = False
+    with sessions() as db:
+        job = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider=provider).request_reading(
+            1, request()
+        )
+        db.commit()
+
+    released = threading.Event()
+    resume = threading.Event()
+    def before_scene():
+        if len(provider.calls) == 2:
+            assert resume.wait(5)
+
+    def synthesize():
+        with sessions() as db:
+            service = StoryVoiceReadingService(StoryVoiceReadingRepository(db), provider=provider)
+            service.process_job(1, job.job_id)
+
+    provider.during_scene = before_scene
+    event.listen(engine, "checkin", lambda *_: released.set())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        path = f"/api/voice-reading/jobs/{job.job_id}"
+        pending = asyncio.create_task(client.get(path, headers={"Prefer": "wait=1"}))
+        assert await asyncio.to_thread(released.wait, 3)
+        assert (await client.get("/health")).is_success
+        process = asyncio.create_task(asyncio.to_thread(synthesize))
+        try:
+            result = await asyncio.wait_for(pending, timeout=3)
+            assert result.json()["status"] == "processing"
+            assert result.json()["segments"][0]["audio_url"]
+            assert result.json()["segments"][1]["audio_url"] is None
+        finally:
+            resume.set()
+            await process
+        assert (await client.get(path, headers={"Prefer": "wait=1"})).json()["status"] == "ready"
+        app.dependency_overrides[get_current_user] = lambda: 2
+        assert (await client.get(path, headers={"Prefer": "wait=1"})).status_code == 404

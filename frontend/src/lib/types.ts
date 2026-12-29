@@ -77,6 +77,7 @@ export interface ReadingContext {
 }
 
 export interface StoryVoiceReadingRequest {
+  include_progress?: boolean;
   cast_revision?: number;
   context: ReadingContext;
   voice_id: string;
@@ -87,6 +88,7 @@ export interface StoryVoiceReadingRequest {
 }
 
 export interface StoryVoiceReadingResponse {
+  progress?: VoiceReadingProgress | null;
   job_id: number;
   status: string;
   audio_url?: string | null;

@@ -404,6 +404,7 @@ class StoryVoiceReadingRequest(BaseModel):
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     auto_play: bool = False
     force_retry: bool = False
+    include_progress: bool = False
 
 
 class VoiceReadingSegmentResponse(BaseModel):
@@ -423,6 +424,7 @@ class VoiceReadingSegmentResponse(BaseModel):
 
 
 class StoryVoiceReadingResponse(BaseModel):
+    progress: Optional["VoiceReadingProgressResponse"] = None
     job_id: int
     status: str
     audio_url: Optional[str] = None

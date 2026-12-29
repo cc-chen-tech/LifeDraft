@@ -37,9 +37,11 @@ function flush() {
     console.warn("[StoryListeningExperience] Progress persistence unavailable", error);
     const failure = error as { status?: number; retryAfterMs?: number } | null;
     const newer = pending.get(next.key);
-    const transient = failure?.status === 502 || failure?.status === 503 || failure?.status === 504;
+    const transient = failure?.status === 502 || failure?.status === 503 || failure?.status === 504 ||
+      error instanceof TypeError || (error instanceof Error && error.name === "AbortError");
     if (!transient || next.retries >= MAX_RETRIES || (!newer && !next.session.active && !next.retain)) return;
-    const retryAfter = Number.isFinite(failure.retryAfterMs) ? Math.max(0, failure.retryAfterMs!) : 0;
+    const delay = failure?.retryAfterMs ?? 0;
+    const retryAfter = Number.isFinite(delay) ? Math.max(0, delay) : 0;
     pending.set(next.key, {
       ...(newer ?? next),
       // Preserve backoff, but a failed checkpoint must not consume the

@@ -1969,6 +1969,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/voice-reading/current-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lookup Current Recording
+         * @description Read only. The save may be revised before the daily event is confirmed.
+         */
+        post: operations["lookup_current_recording_api_voice_reading_current_cache_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/voice-reading/read": {
         parameters: {
             query?: never;
@@ -2220,7 +2240,9 @@ export interface components {
              * @default failed
              * @enum {string}
              */
-            outcome: "failed" | "recovered" | "retry" | "cancelled";
+            outcome: "failed" | "recovered" | "retry" | "cancelled" | "started" | "success";
+            /** Duration Ms */
+            duration_ms?: number | null;
             /**
              * Phase
              * @default client
@@ -3671,9 +3693,15 @@ export interface components {
              * @default false
              */
             force_retry: boolean;
+            /**
+             * Include Progress
+             * @default false
+             */
+            include_progress: boolean;
         };
         /** StoryVoiceReadingResponse */
         StoryVoiceReadingResponse: {
+            progress?: components["schemas"]["VoiceReadingProgressResponse"] | null;
             /** Job Id */
             job_id: number;
             /** Status */
@@ -7549,6 +7577,39 @@ export interface operations {
             };
         };
     };
+    lookup_current_recording_api_voice_reading_current_cache_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoryVoiceReadingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryVoiceReadingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     request_story_reading_api_voice_reading_read_post: {
         parameters: {
             query?: never;
@@ -7585,7 +7646,9 @@ export interface operations {
     get_voice_reading_job_api_voice_reading_jobs__job_id__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                prefer?: string | null;
+            };
             path: {
                 job_id: number;
             };
