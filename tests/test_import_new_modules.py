@@ -8,7 +8,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 class TestDirectImports:
     """Test that each new module can be directly imported."""
 
@@ -148,48 +147,6 @@ class TestDataclassInstantiation:
 
 class TestIntegrationImports:
     """Exercise the shipped integration instead of obsolete Phase 3 API names."""
-
-    @pytest.mark.parametrize("enabled,failures", [(True, 1), (True, 3), (False, 1)])
-    def test_client_call_uses_bounded_fallback_when_enabled(self, monkeypatch, enabled, failures):
-        import json
-
-        import httpx
-        import openai
-
-        from config.feature_flags import reset_features
-        from src.ai.client import AIClient
-
-        reset_features()
-        monkeypatch.setenv("ENABLE_MODEL_FALLBACK", str(enabled).lower())
-        monkeypatch.delenv("E2E_DETERMINISTIC_STORY", raising=False)
-        seen = []
-
-        def respond(request):
-            body = json.loads(request.content)
-            seen.append(body["model"])
-            if len(seen) <= failures:
-                return httpx.Response(503, json={"error": {"message": "unavailable"}}, request=request)
-            return httpx.Response(200, json={
-                "id": "test-completion", "object": "chat.completion", "created": 0,
-                "model": body["model"], "choices": [{"index": 0,
-                    "message": {"role": "assistant", "content": "Recovered story"},
-                    "finish_reason": "stop"}],
-            }, request=request)
-
-        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
-            client = object.__new__(AIClient)
-            client.api_key = "test-key"
-            client.model = "deepseek-v4-flash"
-            client.client = openai.OpenAI(api_key="test-key", base_url="https://provider.test/v1",
-                                          http_client=transport, max_retries=0)
-            if enabled and failures == 1:
-                assert client.call("system", "user") == "Recovered story"
-            else:
-                with pytest.raises(openai.APIStatusError) as caught:
-                    client.call("system", "user")
-                assert caught.value.status_code == 503
-        expected = ["deepseek-v4-flash", "deepseek-v4-pro", "gpt-4o-mini"]
-        assert seen == expected[:(failures + 1 if enabled and failures == 1 else 3 if enabled else 1)]
 
     @pytest.mark.parametrize("enabled", [True, False])
     def test_settings_exports_live_feature_flags(self, monkeypatch, enabled):

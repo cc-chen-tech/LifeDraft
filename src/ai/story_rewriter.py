@@ -15,7 +15,8 @@ from config.prompts.story_prompts import _build_zh_chapter_constraint
 from src.ai.budgets import (GenerationCallTracker,
                             GenerationOperation, NarrativeBudget,
                             NarrativeKind, format_length_requirement,
-                            measure_narrative_length, resolve_narrative_budget)
+                            measure_narrative_length, resolve_narrative_budget,
+                            round_provider_budget)
 from src.ai.client import AIClient
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.professional_risk import apply_professional_risk_guardrail
@@ -27,6 +28,7 @@ from src.ai.prose_length import (
 )
 from src.ai.story_exceptions import StoryGenerationFailure, StoryRewriteFailure
 from src.ai.system_prompts import get_system_prompt
+from src.game.daily_timeline import is_daily_timeline
 from src.game.story_edit import selection_bounds
 from src.observability.story_policy_shadow import observe_story
 
@@ -66,25 +68,31 @@ def _merge_selection(
     return prefix + replacement + suffix
 
 
-class StoryRewriter:
-    """Rewrites or regenerates stories."""
+class RevisionTracker(GenerationCallTracker):
+    """Share one deadline through a revision, validation and replacement options."""
 
-    def __init__(self, client: AIClient, quality_level: str = "expert"):
-        self.client = client
-        self.quality_level = str(quality_level or "expert")
+    @classmethod
+    def for_edit(
+        cls, generator: Any, language: str, *, daily: bool, original_story: str
+    ) -> "RevisionTracker":
+        # A session may supply its own rewriter with a tighter quality tier.
+        rewriter = getattr(generator, "rewriter", generator)
+        return cls(
+            getattr(rewriter, "quality_level", "expert"),
+            language,
+            daily=daily,
+            original_story=original_story,
+        )
 
-    def _request_budget(
+    def __init__(
         self,
-        operation: GenerationOperation,
+        quality_level: str,
         language: str,
         *,
-        player_state: Optional[Dict[str, Any]],
+        daily: bool,
         original_story: Optional[str] = None,
-    ) -> tuple[Optional[NarrativeBudget], Optional[GenerationCallTracker]]:
-        timeline = (player_state or {}).get("timeline")
-        daily = isinstance(timeline, dict) and timeline.get("version") == 2
-        if not daily and not get_feature("unified_narrative_budgets"):
-            return None, None
+        operation: GenerationOperation = GenerationOperation.REWRITE,
+    ) -> None:
         original_length = (
             measure_narrative_length(original_story, language)
             if original_story is not None
@@ -93,7 +101,7 @@ class StoryRewriter:
         budget = resolve_narrative_budget(
             NarrativeKind.ROUND,
             operation,
-            self.quality_level,
+            quality_level,
             language,
             original_length=original_length,
         )
@@ -101,18 +109,31 @@ class StoryRewriter:
             # The usual 20% rewrite margin cannot enlarge a daily chapter past
             # its publication limit. The original save is never trimmed in place.
             chapter = resolve_narrative_budget(
-                NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level, language
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, quality_level, language
             )
             limit = min(budget.length.target_max, chapter.length.target_max)
             band = replace(
                 budget.length, target_min=min(budget.length.target_min, limit), target_max=limit
             )
             budget = replace(budget, length=band)
-        return budget, GenerationCallTracker(budget)
+        super().__init__(round_provider_budget(budget))
+        # Weekly saves retain their legacy prompt and length handling even when
+        # retries and options share the same transport budget.
+        self.narrative_budget = (
+            budget if daily or get_feature("unified_narrative_budgets") else None
+        )
+
+
+class StoryRewriter:
+    """Rewrites or regenerates stories."""
+
+    def __init__(self, client: AIClient, quality_level: str = "expert"):
+        self.client = client
+        self.quality_level = str(quality_level or "expert")
 
     def _call_prose(
         self,
-        generation_tracker: Optional[GenerationCallTracker],
+        generation_tracker: Optional[RevisionTracker],
         *,
         status_callback: Optional[Callable[[str], None]] = None,
         selection: Optional[tuple[str, str]] = None,
@@ -128,8 +149,8 @@ class StoryRewriter:
                 old_action="reject", language=call_kwargs.get("language", ""), owner=self,
             )
 
-        if generation_tracker is None:
-            story = self.client.call(generation_tracker=None, **call_kwargs)
+        if generation_tracker is None or generation_tracker.narrative_budget is None:
+            story = self.client.call(generation_tracker=generation_tracker, **call_kwargs)
             return _merge_selection(story, selection, on_invalid=rejected)
         prompt = call_kwargs.pop("user_prompt")
         timeout = call_kwargs.pop("request_timeout", None)
@@ -256,6 +277,7 @@ class StoryRewriter:
         status_callback: Optional[Callable[[str], None]] = None,
         world_model=None,
         player_state: Optional[Dict[str, Any]] = None,
+        generation_tracker: Optional[RevisionTracker] = None,
     ) -> str:
         """
         Rewrite a specified segment of the story.
@@ -279,12 +301,13 @@ class StoryRewriter:
         bounds = selection_bounds(full_story, segment_to_replace)
         selection = bounds if segment_to_replace != full_story else None
         logger.info(f"Rewriting story segment: {len(segment_to_replace)} chars")
-        narrative_budget, generation_tracker = self._request_budget(
-            GenerationOperation.REWRITE,
+        generation_tracker = generation_tracker or RevisionTracker(
+            self.quality_level,
             language,
-            player_state=player_state,
+            daily=is_daily_timeline(player_state),
             original_story=full_story,
         )
+        narrative_budget = generation_tracker.narrative_budget
         title_constraint = self._build_rewrite_title_constraint(
             player_state,
             character_settings,
@@ -425,7 +448,7 @@ Please rewrite the specified segment according to the user's request:
                             shadow_state=player_state,
                             status_callback=status_callback, selection=selection,
                         )
-                        if generation_tracker is not None or selection
+                        if narrative_budget is not None or selection
                         else None
                     ),
                 )
@@ -468,7 +491,7 @@ Please rewrite the specified segment according to the user's request:
         language: str,
         status_callback: Optional[Callable[[str], None]] = None,
         narrative_budget: Optional[NarrativeBudget] = None,
-        generation_tracker: Optional[GenerationCallTracker] = None,
+        generation_tracker: Optional[RevisionTracker] = None,
         selection: Optional[tuple[str, str]] = None,
         player_state: Optional[Dict[str, Any]] = None,
     ) -> str:
@@ -571,11 +594,13 @@ Please rewrite the specified segment according to the user's request:
             Newly generated story text
         """
         logger.info("Regenerating entire story")
-        narrative_budget, generation_tracker = self._request_budget(
-            GenerationOperation.REGENERATE,
+        generation_tracker = RevisionTracker(
+            self.quality_level,
             language,
-            player_state=player_state,
+            daily=is_daily_timeline(player_state),
+            operation=GenerationOperation.REGENERATE,
         )
+        narrative_budget = generation_tracker.narrative_budget
 
         # Determine life phase
         week = player_state.get("week", 0)
@@ -736,7 +761,7 @@ Please generate a brand new story based on the above context, ensuring logical c
                             shadow_entry="regenerate", shadow_state=player_state,
                             status_callback=status_callback,
                         )
-                        if generation_tracker is not None
+                        if narrative_budget is not None
                         else None
                     ),
                 )

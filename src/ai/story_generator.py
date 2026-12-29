@@ -38,6 +38,7 @@ from src.ai.budgets import (
     length_correction,
     measure_narrative_length,
     resolve_narrative_budget,
+    round_provider_budget,
 )
 from src.ai.client import AIClient
 from src.ai.harness.diagnostics import ConstraintViolationDiagnostic
@@ -296,6 +297,29 @@ class StoryGenerator:
             return base_temperature
         return max(min_temperature, base_temperature - attempt * decay)
 
+    def _round_execution(
+        self,
+        language: str,
+        daily: bool,
+        budget: Optional[NarrativeBudget],
+        tracker: Optional[GenerationCallTracker],
+    ) -> tuple[Optional[NarrativeBudget], GenerationCallTracker]:
+        """Legacy prompt and length settings do not disable provider accounting."""
+        if tracker is None:
+            resolved = budget or resolve_narrative_budget(
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level.value, language
+            )
+            tracker = GenerationCallTracker(
+                resolved if budget is not None else round_provider_budget(resolved)
+            )
+        else:
+            resolved = tracker.budget
+        if daily or self._unified_narrative_budgets:
+            # Keep the original number of semantic option attempts. A transient
+            # transport retry does not grant an extra rewrite of a daily reply.
+            budget = budget or resolved
+        return budget, tracker
+
     def _story_request_timeout_seconds(
         self,
         narrative_budget: Optional[NarrativeBudget] = None,
@@ -523,16 +547,10 @@ class StoryGenerator:
         """
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
-        if daily_mode or self._unified_narrative_budgets or narrative_budget is not None:
-            narrative_budget = narrative_budget or resolve_narrative_budget(
-                NarrativeKind.ROUND,
-                GenerationOperation.GENERATE,
-                self.quality_level.value,
-                language,
-            )
-            generation_tracker = generation_tracker or GenerationCallTracker(
-                narrative_budget
-            )
+        narrative_budget, generation_tracker = self._round_execution(
+            language, daily_mode, narrative_budget, generation_tracker
+        )
+        if narrative_budget is not None:
             retry_count = min(retry_count, narrative_budget.prose_call_limit)
 
         style_id = str(
@@ -719,7 +737,10 @@ class StoryGenerator:
                     player_state=player_state,
                     character_settings=character_settings,
                     language=language,
-                    retry_count=retry_count,
+                    retry_count=(
+                        min(retry_count, narrative_budget.option_call_limit)
+                        if narrative_budget else retry_count
+                    ),
                     history_prefix=history_prefix,
                     generation_tracker=generation_tracker,
                 )
@@ -835,20 +856,9 @@ class StoryGenerator:
             # A restarted timeline has no yesterday. Isolate every prompt builder
             # (including long context and options) without changing the save.
             player_state = {**player_state, "day_history": []}
-        if (
-            daily_mode
-            or self._unified_narrative_budgets
-            or narrative_budget is not None
-        ):
-            narrative_budget = narrative_budget or resolve_narrative_budget(
-                NarrativeKind.ROUND,
-                GenerationOperation.GENERATE,
-                self.quality_level.value,
-                language,
-            )
-            generation_tracker = generation_tracker or GenerationCallTracker(
-                narrative_budget
-            )
+        narrative_budget, generation_tracker = self._round_execution(
+            language, daily_mode, narrative_budget, generation_tracker
+        )
 
         logger.info(
             f"Generating round event: round={round_number}, "
@@ -2095,6 +2105,7 @@ class StoryGenerator:
                     player_state=player_state,
                     character_settings=character_settings,
                     language=language,
+                    retry_count=(narrative_budget or generation_tracker.budget).option_call_limit,
                     history_prefix=history_prefix,
                     generation_tracker=generation_tracker,
                 )
