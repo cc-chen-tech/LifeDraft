@@ -322,3 +322,21 @@ async def test_preview_cannot_bind_an_ambiguous_boundary_inside_a_correction(
             with character._cache_lock:
                 character._opening_story_cache.pop(key, None)
     assert completed[0] == completed[1]
+
+
+@pytest.mark.parametrize("separator", [" ", "\t", "\n", "\u3000"])
+async def test_confirmed_sentence_survives_a_long_lookahead_packet(monkeypatch, separator):
+    req = _request("en").model_copy(update={"life_vision": uuid4().hex})
+    key = character._build_opening_story_cache_key(req)
+    intro = "Wind rose."
+    tail = " The lamps swung."
+    try:
+        with _wire(monkeypatch, [intro, separator + "rain " * 600 + "fell."], intro + tail) as calls:
+            rows = await _events(await character.generate_opening_story(req))
+            replay = await _events(await character.generate_opening_story(req))
+        assert [data for kind, data in rows if kind == "story"] == [intro, tail]
+        assert rows[-1] == replay[-1] == ("complete", {"full_story": intro + tail})
+        assert len(calls) == 2
+    finally:
+        with character._cache_lock:
+            character._opening_story_cache.pop(key, None)

@@ -1297,6 +1297,10 @@ class CharacterCreator:
                 return
             # Preview a short introduction immediately. Keep the rest private
             # until the whole opening (including recovered prose) fits.
+            if preview_only and pending.endswith(".") and text[0].isspace():
+                # One character confirms the previous sentence. The following
+                # packet may be longer than the entire preview allowance.
+                text = text[0]
             fragment = text if preview else (pending + text).lstrip()
             if not preview and fragment and hold_preview(fragment):
                 hold = True
