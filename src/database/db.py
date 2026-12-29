@@ -123,13 +123,15 @@ class GameDatabase:
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
         commit_guard: Optional[ContextManager[None]] = None,
+        preserve_collection_access: bool = False,
         restore: Optional[SavePointSource] = None,
     ) -> bool:
         """保存游戏进度（更新最新状态）。"""
+        checks: Dict[str, Any] = {"preserve_collection_access": True} if preserve_collection_access else {}
         return self._state_repo.save_game_progress(
             game_id, player_state, expected_event=expected_event,
             expected_state_id=expected_state_id, snapshot_guard=snapshot_guard,
-            commit_guard=commit_guard, restore=restore,
+            commit_guard=commit_guard, restore=restore, **checks,
         )
 
     def save_story_origin_progress(

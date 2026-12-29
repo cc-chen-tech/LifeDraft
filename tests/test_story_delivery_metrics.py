@@ -2272,3 +2272,195 @@ def test_empty_choice_copies_stop_at_the_first_unproven_row(game: Any, barrier: 
             tx.restore_daily_choices()
         assert snapshot(game_id, user) == before
         assert not loop.current_event.options and len(calls) == 3
+
+
+@contextmanager
+def _confirmed_partial_day(client: Any, *, old_branch: bool = False) -> Iterator[Any]:
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+    from src.database.models import GameState
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("daily_timeline_v2", True)
+    set_feature("save_point_confirmation", True)
+    with origin(STORY, JUDGE, OPTIONS) as (loop, game_id, user, calls):
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        active = None
+        try:
+            random.seed(0)
+            shown = client.post(path + "/event-sync", headers=headers).json()
+            assert len(calls) == 3 and shown == snapshot(game_id, user)["current_event_data"]
+            if old_branch:
+                loop.player_state.current_event_data = dict(shown, options=[])
+            database = get_game_db()
+            point = database.create_save_point(game_id, user, loop.player_state)
+            view = client.get(f"/api/games/load-save-point/{point}", headers=headers)
+            assert view.status_code == 200
+            result = client.post(path + "/confirm-save-point", headers={**headers, "If-Match": view.headers["etag"]})
+            assert result.status_code == 200 and result.json()["success"]
+            active = session_store.get(game_id, user).game_loop
+            if not old_branch:
+                assert client.post(path + "/event-sync", headers=headers).json() == shown
+                # Simulate an already incomplete historical save on this same branch.
+                active.player_state.current_event_data = dict(shown, options=[])
+                assert database.save_game_progress(game_id, active.player_state)
+                active.load_game(snapshot(game_id, user), resume_workers=False)
+
+            def latest() -> Any:
+                with SessionLocal() as db:
+                    return db.query(GameState.state_id, GameState.state_json, GameState.collection_images).filter_by(
+                        game_id=game_id,
+                    ).order_by(GameState.state_id.desc()).first()
+
+            head = latest()
+            assert head.state_json["_collection_rewind"] is True and head.state_json["save_branch"]
+            assert head.state_json["current_event_data"] == dict(shown, options=[])
+            yield active, game_id, user, path, headers, shown, calls, latest
+        finally:
+            session_store.remove(game_id, user)
+            if active is not None:
+                active.shutdown()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["same", "copies", "off", "old", "private", "marker", "changed", "media"])
+def test_confirmed_daily_menu_requires_the_exact_publication(game: Any, client: Any, stream: bool, case: str) -> None:
+    from src.database.models import GameState
+
+    set_feature("protect_narrative_candidates", case != "off")
+    with _confirmed_partial_day(client, old_branch=case == "old") as data:
+        active, game_id, user, path, headers, shown, calls, latest = data
+        if case == "copies":
+            for action in ("save-point", "save"):
+                assert client.post(path + "/" + action, headers=headers).status_code == 200
+        if case in ("private", "marker", "changed", "media"):
+            with SessionLocal() as db:
+                head, prior = db.query(GameState).filter_by(game_id=game_id).order_by(GameState.state_id.desc()).limit(2)
+                if case == "private":
+                    for row in (head, prior):
+                        row.state_json = dict(row.state_json, _unknown=True)
+                elif case == "marker":
+                    for row in (head, prior):
+                        row.state_json = dict(row.state_json, _collection_rewind="yes")
+                elif case == "changed":
+                    prior.state_json = dict(prior.state_json, life_vision="另一个愿望")
+                else:
+                    prior.collection_images = {"version": 1, "images": [], "unknown": ["item"]}
+                db.commit()
+        before = latest()
+        reply = (
+            client.get(path + "/event", headers=headers) if stream
+            else client.post(path + "/event-sync", headers=headers)
+        )
+        after = latest()
+        assert len(calls) == 3
+        if case in ("same", "copies"):
+            assert reply.status_code == 200 and shown["event_id"] in reply.text
+            assert after.state_id == before.state_id + 1
+            assert after.state_json == dict(before.state_json, current_event_data=shown)
+            assert after.collection_images == before.collection_images
+            assert active.current_event.model_dump() == shown
+        else:
+            assert "STALE_EVENT_REVISION" in reply.text if stream else reply.status_code == 409
+            assert after.state_id == before.state_id and after.state_json == before.state_json
+            assert not active.current_event.options
+
+
+@pytest.mark.parametrize("change", ["marker", "media"])
+def test_confirmed_daily_menu_rechecks_its_private_source_before_commit(game: Any, client: Any, change: str) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from src.api.services.event_generation_operation import EventGenerationConflict
+    from src.api.services.generation_snapshot import GenerationSnapshot
+    from src.api.session_store import session_store
+    from src.database.models import GameState
+
+    set_feature("protect_narrative_candidates", True)
+    with _confirmed_partial_day(client) as data:
+        active, game_id, user, _, _, _, calls, latest = data
+        before = latest()
+        tx = GenerationSnapshot.start(active, game_id, session_store.get(game_id, user))
+
+        def switch(_session, _transaction):
+            with SessionLocal() as writer:
+                head = writer.get(GameState, before.state_id)
+                if change == "marker":
+                    head.state_json = dict(head.state_json, _collection_rewind=False)
+                else:
+                    head.collection_images = {"version": 1, "images": [], "unknown": ["item"]}
+                writer.commit()
+
+        event.listen(Session, "after_transaction_end", switch, once=True)
+        try:
+            with pytest.raises(EventGenerationConflict):
+                tx.restore_daily_choices()
+        finally:
+            event.remove(Session, "after_transaction_end", switch)
+        after = latest()
+        assert after.state_id == before.state_id and not active.current_event.options and len(calls) == 3
+        assert (after.state_json != before.state_json) if change == "marker" else (after.collection_images != before.collection_images)
+
+
+@pytest.mark.parametrize("prior", ["pinned", "retired", "published"])
+def test_confirmed_daily_menu_preserves_the_previous_portrait_grant(
+    game: Any, client: Any, prior: str,
+) -> None:
+    from dataclasses import asdict
+
+    from src.database.collection_snapshot import CollectionImageRef, branch_visibility, record_publication
+    from src.database.models import GameState, Image, PortraitSelection
+    from src.services.image.ownership import StoredImage
+    from src.services.portrait_selection import selected_portrait_id
+
+    set_feature("protect_narrative_candidates", True)
+    with _confirmed_partial_day(client) as data:
+        active, game_id, user, path, headers, shown, calls, latest = data
+        branch = active.player_state.save_branch
+        name = active.player_state.player_name
+        with SessionLocal.begin() as db:
+            # Both snapshots describe the original choice. A new selection can
+            # become active independently, without changing either story row.
+            old, new = [
+                Image(
+                    game_id=game_id, image_type="character", entity_key="player_main", entity_name=name,
+                    prompt_text="fixture", storage_type="local", storage_path=f"{game_id}/character/{key}.png",
+                    is_primary=key == "first", is_active=True,
+                ) for key in ("first", "second")
+            ]
+            db.add_all([old, new])
+            db.flush()
+            old_id, new_id = old.image_id, new.image_id
+            ref = CollectionImageRef("player", name, old_id, StoredImage.capture(old).fingerprint())
+            for row in db.query(GameState).filter_by(game_id=game_id).order_by(GameState.state_id.desc()).limit(2):
+                row.collection_images = {"version": 1, "images": [asdict(ref)]}
+            if prior == "retired":
+                old.is_active = False
+            elif prior == "published":
+                record_publication(old, branch)
+            record_publication(new, branch)
+            db.add(PortraitSelection(game_id=game_id, image_id=new_id, is_user_selected=True))
+
+        def permitted() -> set[int]:
+            with SessionLocal() as db:
+                assert selected_portrait_id(db, game_id) == new_id
+                scope = branch_visibility(db, game_id, branch)
+                assert scope and scope.restrict_display
+                return {
+                    image.image_id for image in db.query(Image).filter_by(game_id=game_id, is_active=True)
+                    if scope.permits("player", image)
+                }
+
+        before, visible = latest(), permitted()
+        assert visible == ({new_id} if prior == "retired" else {old_id, new_id})
+        result = client.post(path + "/event-sync", headers=headers)
+        assert len(calls) == 3 and permitted() == visible
+        if prior == "pinned":
+            assert result.status_code == 409 and latest().state_id == before.state_id
+            assert not active.current_event.options
+        else:
+            assert result.status_code == 200 and result.json() == shown
+            assert [image["image_id"] for image in latest().collection_images["images"]] == [new_id]
