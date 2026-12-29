@@ -287,18 +287,6 @@ def _pos_tokens(candidate: str) -> tuple[tuple[str, str], ...]:
             return ()
 
 
-def ready_pos_tokens(text: str) -> tuple[tuple[str, str], ...]:
-    """Never initialize the dictionary or wait behind a story for diagnostics."""
-    if not _POS_LOCK.acquire(blocking=False):
-        return ()
-    try:
-        if not getattr(_pos_tokenizer, "initialized", False):
-            return ()
-        return _pos_tokens(text)
-    finally:
-        _POS_LOCK.release()
-
-
 def _content_tokens(
     tokens: Sequence[tuple[str, str]],
 ) -> tuple[tuple[str, str], ...]:

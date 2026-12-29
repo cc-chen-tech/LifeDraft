@@ -10,25 +10,15 @@ from src.utils.chinese_names import COMMON_SURNAMES, COMPOUND_SURNAMES
 _QUOTED = re.compile(
     r"""“[^“”\n]*”|"[^"\n]*"|'[^'\n]*'|‘[^‘’\n]*’|「[^「」\n]*」|『[^『』\n]*』"""
 )
-_PRONOUN_SPEAKERS = frozenset({"他", "她"})
-_SPEECH_CUE = (
+_ATTRIBUTED_SPEECH = re.compile(
     r"(?<![\u3400-\u9fff])(?:"
     r"(?:信|纸条|便条|短信|日记)(?:上|中|里)写(?:着|道)"
     r"|(?P<speaker>[\u3400-\u9fff]{1,8}?)"
     r"(?:在(?P<setting>[\u3400-\u9fff]{1,12}?))?"
     r"(?:对自己)?(?:轻声|低声|小声)?"
     r"(?:说道|答道|心想|暗想|告诉自己|写道|说|问|想))"
+    r"[，,:：][ \t\u3000]*我[^。！？；….!?;\n]*"
 )
-_ATTRIBUTED_SPEECH = re.compile(
-    _SPEECH_CUE + r"[，,:：][ \t\u3000]*我[^。！？；….!?;\n]*"
-)
-
-
-def is_pronoun_speech_cue(text: str) -> bool:
-    """Recognize only an existing pronoun cue with no intervening setting."""
-    cue = re.fullmatch(_SPEECH_CUE, text)
-    return bool(cue and cue["speaker"] in _PRONOUN_SPEAKERS and not cue["setting"])
-
 
 # In 把信纸展开 the document precedes its verb. Require a completed
 # clause, and check negation and disposal in the same word order.
@@ -98,7 +88,7 @@ def without_attributed_speech(
     if "我" not in narrative:
         return narrative
 
-    speakers = set(_PRONOUN_SPEAKERS)
+    speakers = {"他", "她"}
     if available_people and not isinstance(available_people, str):
         speakers.update(
             name.strip()
