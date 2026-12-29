@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, Optional
 
 from .request_context import RequestContext, current_request_context, request_context, resolve_request_id
+from .story_delivery import observe_signal
 
 IDENTITY_FIELDS = frozenset({"request_id", "operation_id", "feature", "operation", "user_id", "game_id", "job_id", "job_type", "segment_index", "attempt_id"})
 SAFE_FIELDS = IDENTITY_FIELDS | frozenset({
@@ -17,7 +18,7 @@ SAFE_FIELDS = IDENTITY_FIELDS | frozenset({
     "error_code", "provider_code", "provider_trace_id", "retryable", "finding_codes", "severity",
     "disposition", "duration_ms", "size_bytes", "count", "persisted", "used_fallback", "reason",
     "recovery_count", "selected_image_id", "http_status", "status", "provider", "model",
-    "evidence_key_id",
+    "evidence_key_id", "first_retained",
 })
 _TOKEN = re.compile(r"^[A-Za-z0-9_.:/-]{1,160}$")
 
@@ -94,6 +95,7 @@ def emit_diagnostic(event: str, *, phase: str, outcome: str, error: Optional[Bas
     if event == "story_validation_evidence" and isinstance(encrypted, str) and re.fullmatch(r"[A-Za-z0-9_=-]{80,32768}", encrypted):
         payload["encrypted_evidence"] = encrypted
     payload.update(exception_metadata(error))
+    observe_signal(payload)
     logging.getLogger("diagnostic").log(
         logging.WARNING if outcome in {"failed", "failure", "error"} else logging.INFO,
         payload["event"], extra={**payload, "event_data": payload},

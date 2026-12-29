@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     from src.game.world_model import WorldModel
 
 from src.observability.diagnostics import diagnostic_context as story_diagnostic_context, emit_diagnostic
+from src.observability.story_delivery import model_phase
 
 logger = logging.getLogger(__name__)
 
@@ -337,6 +338,7 @@ class StoryGenerator:
         budget = get_generation_budget(self.quality_level.value)
         return float(budget.expected_seconds + 30)
 
+    @model_phase("prose")
     def _call_required_round_story(
         self,
         *,
@@ -1148,9 +1150,10 @@ class StoryGenerator:
         generation_operation_id = operation_id or uuid.uuid4().hex
 
         whole_drafts = _WholeDrafts(narrative_budget or generation_tracker.budget)
+        first_candidate: Optional[str] = None
 
-        def _call_candidate_story(**kwargs: Any) -> str:
-            nonlocal provider_requests_used
+        def _call_candidate_story(*, kind: str, **kwargs: Any) -> str:
+            nonlocal provider_requests_used, first_candidate
             if provider_requests_used >= max_story_requests:
                 raise GenerationBudgetError(
                     f"prose call allowance exhausted ({provider_requests_used}/{max_story_requests})"
@@ -1188,9 +1191,12 @@ class StoryGenerator:
                     )
                 except Exception as exc:
                     emit_diagnostic("story_candidate", phase="provider", outcome="failed", error=exc,
+                                    reason=kind,
                                     attempt=provider_requests_used, max_attempts=max_story_requests)
                     raise
-                emit_diagnostic("story_candidate", phase="provider", outcome="passed",
+                if first_candidate is None:
+                    first_candidate = candidate
+                emit_diagnostic("story_candidate", phase="provider", outcome="passed", reason=kind,
                                 attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
             whole_drafts.check(candidate)
             return candidate
@@ -1204,7 +1210,8 @@ class StoryGenerator:
             )
             emit_diagnostic("story_generation", phase="accepted", outcome="passed",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
-                            attempt=provider_requests_used, persisted=False)
+                            attempt=provider_requests_used, persisted=False,
+                            first_retained=candidate == first_candidate)
             if stream_callback and candidate:
                 stream_callback(candidate)
 
@@ -1386,7 +1393,7 @@ class StoryGenerator:
             _log_findings(last_findings, "accepted")
 
         def _call_consistency_repair(**kwargs: Any) -> str:
-            candidate = _call_candidate_story(**kwargs)
+            candidate = _call_candidate_story(kind="repair", **kwargs)
             _check_consistency_repair(candidate)
             return candidate
 
@@ -1593,6 +1600,7 @@ class StoryGenerator:
                 )
 
                 story_text = _call_candidate_story(
+                    kind="initial" if first_candidate is None else "rewrite",
                     language=language,
                     generation_tracker=generation_tracker,
                     system_prompt=sys_prompt,
@@ -1670,6 +1678,7 @@ class StoryGenerator:
                         status_callback("retry")
 
                     story_text = _call_candidate_story(
+                        kind="repair",
                         language=language,
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,
@@ -1792,6 +1801,7 @@ class StoryGenerator:
                             shape_instruction=instruction,
                         )
                     story_text = _call_candidate_story(
+                        kind="repair",
                         language=language,
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,
@@ -1871,6 +1881,7 @@ class StoryGenerator:
                         retry_hint = (retry_hint or "") + repeat_instruction
                         repeat_retry_prompt += repeat_instruction
                     story_text = _call_candidate_story(
+                        kind="rewrite",
                         language=language,
                         generation_tracker=generation_tracker,
                         system_prompt=sys_prompt,

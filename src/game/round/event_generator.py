@@ -51,6 +51,13 @@ from src.game.relationship_authority import (
     extract_required_key_people,
 )
 from src.observability.story_policy_shadow import observe_story
+from src.observability.story_delivery import (
+    bind_resume_options,
+    model_phase,
+    note_existing,
+    scheduled_attempt,
+    scheduled_result,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -360,6 +367,7 @@ class RoundEventGenerator:
             logger.info(
                 f"Returning existing event (options count: {len(self._current_event.options)})"
             )
+            note_existing()
             return self._current_event
 
         # ★ CRITICAL: Resume from round_history if current_event is empty but story exists
@@ -486,6 +494,7 @@ class RoundEventGenerator:
                     logger.info(
                         f"★ Resume mode complete (cached): Returned {len(options)} options instantly"
                     )
+                    note_existing()
                     return event
 
                 # No cache - generate options
@@ -827,10 +836,13 @@ class RoundEventGenerator:
         executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="options-resume"
         )
-        future = executor.submit(call_options_generator)
+        future = executor.submit(bind_resume_options(call_options_generator))
         try:
-            return future.result(timeout=self._OPTIONS_ONLY_TIMEOUT)
+            result = future.result(timeout=self._OPTIONS_ONLY_TIMEOUT)
+            note_existing(options_only=True)
+            return result
         except FutureTimeoutError:
+            note_existing(options_only=True, timed_out=True)
             future.cancel()
             logger.warning(
                 "Options-only generation timed out after %.1fs; using contextual fallback options",
@@ -1044,6 +1056,7 @@ class RoundEventGenerator:
 
         return walk(character_settings)
 
+    @model_phase("prose")
     def _generate_scheduled_event(
         self,
         scheduled_events: list[Dict[str, Any]],
@@ -1071,6 +1084,7 @@ class RoundEventGenerator:
         from src.game.daily_timeline import is_daily_timeline
 
         daily_mode = is_daily_timeline(player_state)
+        scheduled_attempt()
         attempts_used = 0
 
         # 合并多个预定事件的信息（如果有多个）
@@ -1169,6 +1183,7 @@ class RoundEventGenerator:
                         )
 
                 generation_tracker.consume("prose")
+                scheduled_attempt(attempt)
                 response = self.ai_generator.ai_client.call(
                     language=self.language,
                     system_prompt=sys_prompt,
@@ -1206,6 +1221,7 @@ class RoundEventGenerator:
                                 language=self.language, owner=self.ai_generator, state=state_dict,
                                 settings=character_settings, budget=narrative_budget,
                             )
+                            scheduled_result(overlength=True)
                             last_validation_error = correction
                             last_rejected_story = event_desc
                             last_validation_findings = []
@@ -1278,6 +1294,7 @@ class RoundEventGenerator:
                         )
                         if stream_callback:
                             stream_callback(event_desc)
+                        scheduled_result()
                         logger.info("Scheduled event generated length=%d", len(event_desc))
                         return event
 
@@ -1639,4 +1656,5 @@ Return ONLY JSON, no other text."""
             state_dict,
             language=language,
         )
+        scheduled_result(template=True)
         return event

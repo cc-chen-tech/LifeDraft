@@ -19,7 +19,7 @@ from src.api.deps import (
 from src.api.routers.gameplay.sse_helpers import (
     get_or_start_regeneration,
     wait_for_event_generation,
-    rewrite_current_story,
+    prepare_story_edit,
     rewrite_error,
     stream_regenerate,
     stream_rewrite,
@@ -38,6 +38,7 @@ from src.api.session_store import GameLoopSession
 from src.game.game_loop import GameLoop
 from src.game.assistant_grounding import AssistantGroundingService
 from src.observability.request_context import provided_operation_id
+from src.observability.story_delivery import SubscriberWait, operation_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -89,12 +90,18 @@ async def rewrite_story(
     """Rewrite only the requested part of the current story."""
     session = _require_session(game_id, user_id, story_request=request)
     game_loop, source_branch = story_action_loop(session, request, identified_edit=bool(req.request_id))
+    wait, pending = prepare_story_edit(
+        game_loop, game_id, transport="sync", session=session,
+        **_rewrite_fields(req, session, request, game_loop),
+    )
+    source = "unresolved"
     try:
         async with story_delivery(session, game_loop, source_branch):
-            return await asyncio.to_thread(
-                rewrite_current_story, game_loop, game_id, session=session, **_rewrite_fields(req, session, request, game_loop)
-            )
+            result, source = await pending
+        wait.finish(source)
+        return result
     except Exception as exc:
+        wait.finish(source, "failed")
         status, message = rewrite_error(exc)
         raise HTTPException(status_code=status, detail=message) from exc
 
@@ -122,12 +129,17 @@ async def regenerate_story(
     game_loop = session.game_loop
     branch = getattr(game_loop.player_state, "save_branch", None) or "original"
 
+    wait = SubscriberWait(game_loop, "sync", "regeneration")
+    source = "unresolved"
     try:
         digest = _regeneration_digest(request, game_id, user_id)
-        operation, _ = get_or_start_regeneration(
+        operation, started = get_or_start_regeneration(
             game_loop, game_id, session, regeneration_digest=digest, source_digest=source_digest
         )
+        source = operation_source(operation, started)
         snapshot = await wait_for_event_generation(operation)
+        if snapshot.replayed:
+            source = "replayed"
         async with story_delivery(session, game_loop, branch):
             if snapshot.status == "failed" or snapshot.result is None:
                 code = (snapshot.failure or {}).get("code")
@@ -139,14 +151,20 @@ async def regenerate_story(
                 require_current_event, game_loop, game_id, session, snapshot.result,
                 regeneration_digest=digest,
             )
+        wait.finish(source)
         return {
             "new_story": snapshot.result.event_description,
             "event": snapshot.result.model_dump(),
         }
     except EventGenerationConflict as exc:
         await asyncio.to_thread(discard_rewound_session, session, game_loop)
+        wait.finish(source, "failed")
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        wait.finish(source, "failed")
+        raise
     except asyncio.TimeoutError as exc:
+        wait.finish(source, "timeout")
         raise HTTPException(status_code=504, detail="Story regeneration is still running") from exc
 
 
