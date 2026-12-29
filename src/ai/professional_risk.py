@@ -151,13 +151,11 @@ def _negative_subject(
         if i > relative and (tag in {"d", "ad", "r", "zg"} or separates):
             return None, False
         if action and i + 2 < relative and (tag in {"d", "ad", "zg"} or separates):
-            # An actor before the predicate can govern the entire modifier.
-            # POS tags cannot tell a reported assertion from a nested action.
-            # Preserve the statement for review instead of exempting it.
-            if i == 1 and tokens[0][1] in {"n", "r"}:
-                return subject, True
+            # A quantified subject may end in a noun or pronoun after
+            # any number of modifiers. Its length is not a clause boundary.
             if word not in ("都", "也"):
-                if i > 1 and (separates or tokens[0][1] == "v" and tokens[i - 1][1] == "n"):
+                actor = tokens[i - 1][1] in {"n", "r"} and (subject["noun"] or tokens[0][1] == "v")
+                if actor or i > 1 and separates:
                     return subject, True
                 return None, False
 
