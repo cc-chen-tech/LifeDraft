@@ -903,14 +903,15 @@ class RoundEventGenerator:
         ):
             return None
         from src.ai.round_options import RoundOptionRecovery
-        from src.ai.story_cache import is_interface_option
 
-        if not any(is_interface_option(option.text) for option in event.options):
+        if not OptionGenerator._unusable_slots(event.options) and sum(o.likely_choice for o in event.options) <= 1:
             return None
         recovery = RoundOptionRecovery(event.event_description, self.language, None, [])
         event.options = OptionGenerator._prepare_display_options(
             event.options, self._prompt_context(state), language=self.language, recovery=recovery,
         )
+        if not recovery.fallback_count:
+            return None
         return StoryDeliveryNotice(
             summary="已保留正文并补齐选项" if self.language == "zh" else "Choices restored",
             reason=(

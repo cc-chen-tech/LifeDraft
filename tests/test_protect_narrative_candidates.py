@@ -749,3 +749,99 @@ def test_interface_surplus_uses_a_check_key_and_keeps_the_authored_emoji(daily, 
     assert [o.text for o in event.options] == [legitimate, *_CHOICES[1:]]
     assert event.options[0].effects == {"knowledge": 2}
     assert event.delivery_notice is None
+
+
+@pytest.mark.parametrize("daily", [False, True])
+@pytest.mark.parametrize("case", ["same", "recommended", "surplus", "two_flags", "both_spares", "unicode", "ivs", "han"])
+def test_new_option_slots_are_distinct_without_another_request(daily, case):
+    rows = json.loads(_options())["options"]
+    spare = {"text": "将信收进木盒", "effects": {"knowledge": 3}, "likely_choice": True}
+    expected = [0, 1, 2]
+    flagged = 0
+    if case == "same":
+        rows[1]["text"] = _CHOICES[0] + "\u200b"
+        rows[2]["text"] = _CHOICES[0] + "\ufe0f"
+        expected = [0, None, None]
+    elif case == "recommended":
+        rows[0]["likely_choice"] = False
+        rows[1].update(text=_CHOICES[0] + "\u2060", likely_choice=True, effects={"energy": 3})
+        rows.append(spare)
+        expected, flagged = [3, 1, 2], 1
+    elif case == "surplus":
+        rows[0]["text"] = "按下保存游戏按钮"
+        rows.extend([dict(spare, text=_CHOICES[1] + "\u200b"), spare])
+        expected = [4, 1, 2]
+    elif case == "two_flags":
+        rows[2]["likely_choice"] = True
+    elif case == "both_spares":
+        rows[0]["text"] = "按下保存游戏按钮"
+        rows[2]["text"] = "选择存档以保存进度"
+        rows.extend([spare, dict(spare, text="收起借阅证")])
+        expected = [3, 1, 4]
+    elif case == "ivs":
+        rows[0]["text"], rows[1]["text"] = "描摹葛\U000e0100字", "描摹葛\U000e0101字"
+    elif case == "han":
+        rows[0]["text"], rows[1]["text"] = "写下神字", "写下神\ufe00字"
+    else:
+        rows[0]["text"] = "标记👩‍👧"
+        rows[1]["text"] = "标记👩👧"
+        rows[2]["text"] = "在Cafe\u0301等候"
+
+    with _round(_STORY, _REVIEW, json.dumps({"options": rows})) as (
+        generate, args, tracker, requests, chunks
+    ):
+        if not daily:
+            args["player_state"].pop("timeline")
+            args["player_state"].pop("timeline_version")
+        event = generate(**args)
+
+    assert chunks == [_STORY] and event.event_description == _STORY
+    assert len(requests) == 3 and tracker.option_calls == 1
+    assert [o.likely_choice for o in event.options] == [i == flagged for i in range(3)]
+    assert bool(event.delivery_notice) == (case == "same")
+    for option, index in zip(event.options, expected):
+        if index is None:
+            assert option.text not in {row["text"] for row in rows}
+        else:
+            assert option.text == rows[index]["text"] and option.effects == rows[index]["effects"]
+
+
+@pytest.mark.parametrize("daily", [False, True])
+@pytest.mark.parametrize("partial", [False, True])
+def test_new_option_slots_keep_the_body_when_local_choices_are_exhausted(daily, partial):
+    from src.ai.option_generator import OptionGenerator
+    from src.observability.story_delivery import delivery_scope
+
+    pool = ["先观察局势变化", "与当事人确认细节", "保留余地再做决定"]
+    pool.extend(o.text for o in OptionGenerator._build_diverse_contingency_options("zh"))
+    reserve = OptionGenerator._edit_fallbacks("zh")
+    choices = [
+        {"text": pool[12] + "\u200b", "effects": {"energy": 17}},
+        {"text": pool[12], "effects": {"knowledge": 7}, "likely_choice": True},
+        {"text": pool[13], "effects": {"energy": -10}},
+        *({"text": text, "effects": {}} for text in pool[14:] + [reserve[0].text]),
+    ]
+    if partial:
+        del choices[1]
+        choices[0]["likely_choice"] = True
+    # An incomplete model reply already has one option-only retry. The
+    # distinct label check cannot send an additional request.
+    with _round(_STORY, _REVIEW, json.dumps({"options": choices}), *([400] if partial else [])) as (
+        generate, args, tracker, requests, chunks
+    ), delivery_scope(None, "daily" if daily else "weekly") as delivery:
+        state = args["player_state"]
+        if not daily:
+            state.pop("timeline")
+            state.pop("timeline_version")
+        state["day_history" if daily else "decision_history"] = [{"choice": t} for t in pool[:12]]
+        event = generate(**args)
+        delivery.finish("delivered")
+    assert chunks == [_STORY] and len(requests) == 3 + int(partial)
+    assert tracker.option_calls == 1 + int(partial)
+    expected = (
+        [choices[0]["text"], pool[13], reserve[1].text] if partial
+        else [reserve[1].text, pool[12], pool[13]]
+    )
+    assert [o.text for o in event.options] == expected
+    assert [o.likely_choice for o in event.options] == [partial, not partial, False]
+    assert delivery.counts.option_fallback and event.delivery_notice and "1 个" in event.delivery_notice.reason

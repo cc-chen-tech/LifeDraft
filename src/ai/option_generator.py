@@ -65,6 +65,31 @@ def published_option_key(text: str) -> str:
     return key if _OPTION_BASE.isinstance_python(key) else ""
 
 
+# Limit additional equality checks to plain labels. Joiners and variation
+# selectors can distinguish emoji or change the shaping of complex scripts.
+_PLAIN_LABEL = SchemaValidator(
+    core_schema.str_schema(pattern=r"^[\p{Script=Han}\p{Script=Latin}\p{Nd}\p{P}\p{Zs}]+$")
+)
+
+_HAN_VARIANT = SchemaValidator(
+    core_schema.str_schema(pattern=r"\p{Script=Han}[\uFE00-\uFE0D\x{E0100}-\x{E01EF}]")
+)
+
+
+def _fresh_label(text: str) -> str:
+    # A braille blank has width but no dots. Never change the displayed text.
+    if not published_option_key(text.replace("\u2800", "")):
+        return ""
+    visible = _replacement_key(text).strip()
+    if not _PLAIN_LABEL.isinstance_python(visible):
+        return text
+    # Identical base ideographs may explicitly request different glyphs.
+    return "".join(
+        ch for i, ch in enumerate(text)
+        if not _IGNORABLE.isinstance_python(ch) or (i > 0 and _HAN_VARIANT.isinstance_python(text[i - 1:i + 1]))
+    ).strip()
+
+
 # Match generic choices as whole actions. "rest" inside "forest" and the
 # verb in "Study the sealed letter" do not make the choice generic.
 _GENERIC_EN = re.compile(
@@ -388,6 +413,20 @@ class OptionGenerator:
             ),
         )
 
+    @staticmethod
+    def _unusable_slots(options: List[EventOption]) -> List[int]:
+        from src.ai.story_cache import is_interface_option
+
+        labels = [_fresh_label(o.text) for o in options]
+        blocked = {labels[i] for i, o in enumerate(options) if is_interface_option(o.text)}
+        # Prefer the model's recommendation, then original order. Keep the
+        # winner's slot and effects rather than transferring the flag.
+        owners: Dict[str, int] = {}
+        for i in sorted(range(len(options)), key=lambda i: not options[i].likely_choice):
+            if labels[i] and labels[i] not in blocked:
+                owners.setdefault(labels[i], i)
+        return [i for i in range(len(options)) if i not in owners.values()]
+
     @classmethod
     def _prepare_display_options(
         cls,
@@ -403,9 +442,10 @@ class OptionGenerator:
 
             # Check only the final slots. Preserve the other actions and their
             # flags before assigning daily transitions and the recommendation.
-            slots = [i for i, option in enumerate(options) if is_interface_option(option.text)]
+            slots = cls._unusable_slots(options)
             if slots:
-                recovery.reasons.append("option_unsafe")
+                unsafe = any(is_interface_option(options[i].text) for i in slots)
+                recovery.reasons.append("option_unsafe" if unsafe else "option_format")
                 recovery.rejected.update(options[i].text for i in slots)
                 kept = [option for i, option in enumerate(options) if i not in slots]
                 # A larger reply may already contain an approved replacement.
@@ -414,13 +454,14 @@ class OptionGenerator:
                 budget = resolve_display_budget(language)
                 filled = cls._merge_usable_options(
                     kept, [o for o in screened or () if not is_interface_option(_replacement_key(o.text))],
-                    display_budget=budget, decision_history=history, language=language,
+                    display_budget=budget, decision_history=history, language=language, distinct_labels=True,
                 )
                 missing = len(options) - len(filled)
                 if missing:
                     filled = cls._complete_with_contextual_fallbacks(
                         filled, story_description=recovery.story, language=language,
                         decision_history=history, display_budget=budget, recovery=recovery,
+                        for_display=True,
                     )
                     recovery.fallback_count += missing
                 options = list(options)
@@ -428,6 +469,12 @@ class OptionGenerator:
                     if replacement.likely_choice and any(o.likely_choice for o in kept):
                         replacement.likely_choice = False
                     options[slot] = replacement
+            # Weekly menus may have no recommendation, but never highlight two.
+            flagged = [i for i, option in enumerate(options) if option.likely_choice]
+            if len(flagged) > 1:
+                options = list(options)
+                for i in flagged[1:]:
+                    options[i] = options[i].model_copy(update={"likely_choice": False})
         return prepare_daily_option_transitions(options, player_state, language=language)
 
     @staticmethod
@@ -473,6 +520,7 @@ class OptionGenerator:
         display_budget: DisplayBudget,
         decision_history: Any,
         language: str,
+        distinct_labels: bool = False,
     ) -> List[EventOption]:
         merged = list(retained)
         if len(merged) >= display_budget.option_count:
@@ -489,6 +537,10 @@ class OptionGenerator:
             # Repair only this slot while sibling choices and prose are still available.
             if _is_generic_option(text, language):
                 continue
+            if distinct_labels:
+                label = _fresh_label(text)
+                if not label or any(_fresh_label(o.text) == label for o in merged):
+                    continue
             merged.append(option.model_copy(update={"text": text}))
             seen.add(key)
             if len(merged) == display_budget.option_count:
@@ -506,6 +558,7 @@ class OptionGenerator:
         display_budget: DisplayBudget,
         recovery: Optional["RoundOptionRecovery"] = None,
         for_edit: bool = False,
+        for_display: bool = False,
     ) -> List[EventOption]:
         # Recovery already has approved prose. Only model-provided options can
         # safely assume a particular event occurred. Fill empty slots with the
@@ -542,6 +595,10 @@ class OptionGenerator:
             )
         if not for_edit:
             fallback_pool.extend(cls._build_diverse_contingency_options(language))
+        if for_display or (recovery is not None and any(_fresh_label(o.text) != o.text for o in retained)):
+            # Extra reserve only for final slot repair or a partial menu where
+            # visual deduplication can remove an otherwise usable local action.
+            fallback_pool.extend(cls._edit_fallbacks(language))
         if recovery is not None and recovery.rejected:
             blocked = {_normalize_option_text(text) for text in recovery.rejected}
             fallback_pool = [
@@ -553,6 +610,7 @@ class OptionGenerator:
             display_budget=display_budget,
             decision_history=decision_history,
             language=language,
+            distinct_labels=recovery is not None,
         )
         if len(completed) != display_budget.option_count:
             raise ValueError("Unable to build three unique contextual options")

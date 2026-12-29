@@ -1682,3 +1682,38 @@ def test_recovery_cannot_commit_after_the_only_published_save_point_is_deleted(g
             event.remove(Session, "after_transaction_end", drop_checkpoint)
         assert deleted == [True] and len(calls) == 3
         assert not loop.current_event.options and snapshot(game_id, user) == source
+
+
+@pytest.mark.parametrize("source", ["fresh", "cached", "shown", "off"])
+@pytest.mark.parametrize("case", ["duplicate", "two_flags", "blank"])
+def test_weekly_visible_choices_only_before_first_display(game: Any, source: str, case: str) -> None:
+    from src.ai.models import GameEvent, RecoverableGameEvent
+
+    set_feature("protect_narrative_candidates", source != "off")
+    choices = json.loads(OPTIONS)["options"]
+    if case == "duplicate":
+        choices[1]["text"] = choices[0]["text"] + "\u200b"
+    elif case == "blank":
+        choices[1]["text"] = "\u2800"
+    else:
+        choices[1]["likely_choice"] = True
+    replies = [] if source in ("shown", "cached") else [json.dumps({"options": choices})]
+    with origin(*replies, day=None) as (loop, game_id, user, calls):
+        state = loop.player_state
+        state.current_event_data = RecoverableGameEvent(event_description=STORY, options=[]).model_dump()
+        if source == "shown":
+            state.current_event_data = GameEvent(event_description=STORY, options=choices).model_dump()
+        assert get_game_db().save_game_progress(game_id, state)
+        loop.load_game(snapshot(game_id, user), resume_workers=False)
+        session = GameLoopSession(loop, game_id, user)
+        if source == "cached":
+            session.set_cached_options(state.week, state.current_round, choices, STORY)
+        event = loop.generate_round_event(session=session)
+        assert event and event.event_description == STORY and len(calls) == len(replies)
+        assert [o.text for o in event.options[::2]] == [row["text"] for row in choices[::2]]
+        corrected = source == "fresh" and case != "two_flags"
+        assert (event.options[1].text != choices[1]["text"]) == corrected
+        assert bool(event.delivery_notice) == corrected
+        assert [o.likely_choice for o in event.options] == [
+            True, case == "two_flags" and source != "fresh", False
+        ]
