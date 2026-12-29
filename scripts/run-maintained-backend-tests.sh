@@ -87,6 +87,7 @@ maintained_tests=(
   tests/test_imports.py
   tests/test_model_smoke_cli.py
   tests/test_model_smoke_contract.py
+  tests/test_model_smoke_text_deadline.py
   tests/test_gate_imports_no_mock.py
   tests/test_api_contract.py
   tests/test_public_story_plaza.py

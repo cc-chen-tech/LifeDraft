@@ -153,6 +153,48 @@ def bind_choice_auxiliary(
     return run
 
 
+class ProviderBackoffTimeout(TimeoutError):
+    """The provider's requested retry delay cannot fit in the whole operation."""
+
+
+@dataclass(frozen=True)
+class _OperationDeadline:
+    at: float
+    backoff_refused: bool = False
+
+
+_operation_deadline: ContextVar[Optional[_OperationDeadline]] = ContextVar(
+    "provider_operation_deadline", default=None
+)
+
+
+def _check_operation_deadline() -> Optional[float]:
+    active = _operation_deadline.get()
+    if active is None:
+        return None
+    if active.backoff_refused:
+        raise ProviderBackoffTimeout("Provider retry exceeds operation deadline")
+    if time.monotonic() >= active.at:
+        raise TimeoutError("AI provider deadline exceeded")
+    return active.at
+
+
+@contextmanager
+def provider_deadline(deadline: float) -> Iterator[None]:
+    """Share a monotonic cutoff without replacing each call's retry policy."""
+    parent = _check_operation_deadline()
+    if parent is not None:
+        deadline = min(deadline, parent)
+    token = _operation_deadline.set(_OperationDeadline(deadline))
+    try:
+        _check_operation_deadline()
+        yield
+        # An optional stage can catch a timeout and return a local fallback.
+        _check_operation_deadline()
+    finally:
+        _operation_deadline.reset(token)
+
+
 @dataclass
 class ProviderWindow:
     tracker: Optional[GenerationCallTracker]
@@ -160,6 +202,12 @@ class ProviderWindow:
     allow_redirect: bool = False
     rejected: Optional[Exception] = field(default=None, init=False)
     dispatched: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        outer = _check_operation_deadline()
+        if outer is not None:
+            self.deadline = outer if self.deadline is None else min(self.deadline, outer)
+            self.allow_redirect = False
 
     def remaining(self) -> Optional[float]:
         remaining = self.tracker.remaining_seconds if self.tracker else None
@@ -192,6 +240,12 @@ class ProviderWindow:
     def backoff(self, delay: float) -> None:
         remaining = self.remaining()
         if remaining is not None and delay >= remaining:
+            active = _operation_deadline.get()
+            if active is not None and time.monotonic() + delay >= active.at:
+                # Keep this refusal visible even when an optional stage fills
+                # locally. Shorter per-call limits do not end the operation.
+                _operation_deadline.set(_OperationDeadline(active.at, backoff_refused=True))
+                raise ProviderBackoffTimeout("Provider retry exceeds operation deadline")
             raise self._expired()
         time.sleep(delay)
 
