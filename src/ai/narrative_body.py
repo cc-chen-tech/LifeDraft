@@ -202,9 +202,8 @@ def opening_stream(chunks: Iterator[Any]) -> Iterator[Any]:
             finish = choices[0].finish_reason or finish
         elif isinstance(chunk, str):
             finish = "stop"
-        fragment = (
-            chunk if isinstance(chunk, str) else (choices[0].delta.content if choices else "")
-        )
+        delta = getattr(choices[0], "delta", None) if choices else None
+        fragment = chunk if isinstance(chunk, str) else getattr(delta, "content", None)
         held.append(chunk)
         if not fragment:
             continue

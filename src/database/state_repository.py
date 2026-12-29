@@ -11,6 +11,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from src.database.game_repository import saved_story_settings
+from src.database.collection_snapshot import new_game_state
 from src.database.models import (
     CollectionImageJob,
     DailyWorldProjection,
@@ -115,8 +116,8 @@ class StateRepository:
         with get_db() as db:
             self._lock_game_for_projection_merge(db, game_id)
             self.require_save_branch(db, game_id, player_state)
-            state = GameState(
-                game_id=game_id,
+            state = new_game_state(
+                db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=player_state.to_dict(),
@@ -196,6 +197,12 @@ class StateRepository:
         # 它也是正常状态（下一事件可能尚未生成）。清除它会导致刷新后章节重新生成。
         db = SessionLocal()
         try:
+            verified_images: dict[str, bytes] = {}
+            confirmed = restore if snapshot_guard is not None else None
+            if confirmed is not None and confirmed.images:
+                from src.database.collection_restore import check_restore_images
+
+                verified_images = check_restore_images(confirmed)
             game = self._lock_game_for_projection_merge(db, game_id)
             if restore is not None:
                 expected_state_id = restore.head_id
@@ -250,12 +257,18 @@ class StateRepository:
                     db, game_id, restore.user_id, "save_branch_superseded",
                     "已恢复存档，旧分支的收集图片任务已取消。",
                 )
+            visibility = None
+            if confirmed is not None:
+                from src.database.collection_restore import restore_collection_images
+
+                visibility = restore_collection_images(db, confirmed, payload, verified_images)
             self._protect_reused_scene_slot(db, game_id, payload)
-            state = GameState(
-                game_id=game_id,
+            state = new_game_state(
+                db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=payload,
+                confirmed=visibility,
             )
             db.add(state)
 
@@ -636,6 +649,10 @@ class StateRepository:
             .delete(synchronize_session=False)
         )
         db.commit()
+        if deleted:
+            from src.services.image.collection_retirement import release_retired_images
+
+            release_retired_images(db, game_id)
         return int(deleted)
 
     @staticmethod
@@ -681,14 +698,6 @@ class StateRepository:
         if expected_revision is not None and current_origin["revision"] != expected_revision:
             raise StoryOriginRevisionConflict("story_origin_revision_conflict")
 
-        db.add(
-            GameState(
-                game_id=game_id,
-                week=player_state.week,
-                age=player_state.age,
-                state_json=player_state.to_dict(),
-            )
-        )
         game.updated_at = datetime.now(timezone.utc)
         game.narrative_style_id = None
         # Match the era cue used to render collection cards. An age-only
@@ -716,6 +725,14 @@ class StateRepository:
         StateRepository._cancel_collection_images(
             db, game_id, user_id, "story_origin_superseded",
             "故事起点已更新，已取消旧的收集图片任务。",
+        )
+        db.add(
+            new_game_state(
+                db, game_id=game_id,
+                week=player_state.week,
+                age=player_state.age,
+                state_json=player_state.to_dict(),
+            )
         )
         db.commit()
 

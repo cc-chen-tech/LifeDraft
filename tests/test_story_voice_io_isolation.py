@@ -168,6 +168,7 @@ async def test_waiting_reader_releases_connection_and_wakes_on_first_committed_s
 
     released = threading.Event()
     resume = threading.Event()
+
     def before_scene():
         if len(provider.calls) == 2:
             assert resume.wait(5)

@@ -12,7 +12,7 @@ from src.api.routers import collection
 from src.database.models import CollectionImageJob, Game, GameState, Image, SessionLocal
 from src.database.singletons import get_game_db
 from src.services.collection_service import CollectionService, EntityNotFoundError
-from src.services.image_service import get_image_thread_pool
+from src.services.image_service import get_image_thread_pool, shutdown_image_thread_pool
 from tests import collection_panel
 from tests.test_collection_image_receipts import wait_cancelled
 
@@ -418,7 +418,9 @@ def test_portrait_and_feedback_share_the_current_story_and_npc(panel, monkeypatc
     assert renders[1]["reference_image_url"]
 
 
-def test_saved_deletion_blocks_late_image_even_when_cleanup_is_unavailable(panel, monkeypatch):
+def test_saved_deletion_blocks_late_image_even_when_cleanup_is_unavailable(
+    panel, monkeypatch, tmp_path
+):
     client, base, _, game_id = panel
     started, release = threading.Event(), threading.Event()
 
@@ -438,11 +440,22 @@ def test_saved_deletion_blocks_late_image_even_when_cleanup_is_unavailable(panel
         job_id = job.json()["data"]["job_id"]
         assert started.wait(2)
         assert client.delete(path).status_code == 200
+        # The deletion itself must cancel the receipt while the provider is
+        # still blocked, even when post-commit cleanup is unavailable.
+        receipt = client.get(f"{base}/image-jobs/{job_id}")
+        assert receipt.status_code == 200
+        pending = receipt.json()
+        assert pending["status"] == "cancelled" and pending["image_id"] is None
+        with SessionLocal() as db:
+            assert not db.query(Image).filter_by(game_id=game_id).count()
     finally:
         release.set()
+        # Cancellation precedes the worker discarding its inactive candidate.
+        shutdown_image_thread_pool(wait=True)
     assert wait_result(client, base, job_id)["status"] == "cancelled"
     with SessionLocal() as db:
         assert not db.query(Image).filter_by(game_id=game_id).count()
+    assert not any(file.is_file() for file in (tmp_path / str(game_id)).rglob("*"))
 
 
 @pytest.mark.parametrize("change_selection", [False, True])

@@ -1,11 +1,11 @@
 """No-provider contracts for scheduled-event prompt field preservation."""
 
-from config.feature_flags import reset_features, set_feature
-from src.game.round.event_generator import RoundEventGenerator
 import pytest
 
-pytestmark = [pytest.mark.unit]
+from config.feature_flags import reset_features, set_feature
+from src.game.round.event_generator import RoundEventGenerator
 
+pytestmark = [pytest.mark.unit]
 
 
 def _generator(language: str) -> RoundEventGenerator:
@@ -59,7 +59,8 @@ def test_english_scheduled_prompt_preserves_identity_and_round_coordinates() -> 
 
     assert "Meet Maya at the archive" in prompt
     assert "Characters involved:" in prompt and "Maya" in prompt
-    assert "Current time: Week 4, Round 4" in prompt
+    # An exhausted week may still be inspected before the next state update.
+    assert "Current time: Week 5, Round 5" in prompt
     assert "Player name: Alex" in prompt
     assert "[MANDATORY EVENT]" in prompt and "Return ONLY JSON" in prompt
 
@@ -210,3 +211,47 @@ def test_daily_scheduled_prompt_includes_gap_tail_and_immutable_hard_fact() -> N
         assert "进入水帘洞" in prompt
     finally:
         reset_features()
+
+
+@pytest.mark.parametrize("week,slot,count,zh,en", [
+    (0, 0, 3, "第1周·周一", "Week 1, Monday"),
+    (4, 1, 3, "第5周·周中", "Week 5, Midweek"),
+    (4, 2, 3, "第5周·周末", "Week 5, Weekend"),
+    (4, 3, 4, "第5周·第4轮", "Week 5, Round 4"),
+])
+def test_scheduled_coordinates_use_the_display_week_and_round(week, slot, count, zh, en):
+    state = {"week": week, "current_round": slot, "rounds_per_week": count}
+    for language, label in (("zh", zh), ("en", en)):
+        prompt = _generator(language)._build_scheduled_event_prompt(
+            [{"description": "Come back tomorrow."}], state,
+            {"era": {"era_description": "现代上海都市生活"}}, language,
+        )
+        if language == "zh":
+            assert "当前时间：" + label in prompt
+            assert "对应时间线：" + label in prompt
+        else:
+            assert "Current time: " + label in prompt
+    assert state == {"week": week, "current_round": slot, "rounds_per_week": count}
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_legacy_prompt_displays_the_same_week_in_history_and_instructions(language):
+    from config.prompts.story_prompts import get_event_generation_prompt
+
+    history = [
+        {"week": week, "choice": f"choice{step}", "event": f"event{step}"}
+        for step, week in enumerate([0, 1, 1, 2, 2, 3])
+    ]
+    prompt = get_event_generation_prompt(
+        {"week": 4, "current_round": 1, "rounds_per_week": 3, "decision_history": history},
+        language=language, last_event_description="At the archive.",
+    )
+    if language == "zh":
+        assert "第1周: event0" in prompt
+        assert "第4周：choice5" in prompt
+        assert "续写本周（第5周）" in prompt
+        assert "第5周·周中" in prompt
+    else:
+        assert "W1: event0" in prompt
+        assert "Week 4: choice5" in prompt
+    assert history[0]["week"] == 0 and history[-1]["week"] == 3

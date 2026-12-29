@@ -17,10 +17,13 @@ from config.prompts._helpers import scene_era_label
 from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
-from src.database.models import CollectionImageJob, Game
-from src.services.image.collection_keys import image_role, visible_card_images
+from src.database.models import Game
+from src.services.image.collection_keys import cancel_named_image_jobs, image_role, locked_card_rows, visible_card_images
+from src.services.image.collection_retirement import retire_card_rows, retire_collection_images
 from src.services.image.reference_source import read_reference
-from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
+from src.services.image.ownership import (
+    ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game,
+)
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
 from src.game.state.character_state import CharacterState
@@ -161,7 +164,7 @@ class CollectionService:
 
         # 批量获取所有 character 图片，避免 N+1 查询
         image_cache = self._get_entity_images_batch(
-            game_id, "character",
+            game_id, "character", branch=player_state.save_branch,
             player_name=player_state.player_name or character_settings.get("player_name", ""),
         )
 
@@ -261,7 +264,7 @@ class CollectionService:
         added_names.add(player_name)
         if image_cache is None:
             image_cache = self._get_entity_images_batch(
-                game_id, "character", entity_name=player_name, player_name=player_name
+                game_id, "character", entity_name=player_name, player_name=player_name, branch=player_state.save_branch
             )
 
         # 处理可能的嵌套字典
@@ -369,7 +372,7 @@ class CollectionService:
         """构建物品列表。"""
         items = []
         # 批量获取所有 item 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "item")
+        image_cache = self._get_entity_images_batch(game_id, "item", branch=player_state.save_branch)
         for name, item_data in player_state.items.items():
             items.append(
                 ItemCollectionItem(
@@ -395,7 +398,7 @@ class CollectionService:
         """构建标志物列表。"""
         landmarks = []
         # 批量获取所有 landmark 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "landmark")
+        image_cache = self._get_entity_images_batch(game_id, "landmark", branch=player_state.save_branch)
         for name, landmark_data in player_state.landmarks.items():
             card = image_cache.get(name)
             landmarks.append(
@@ -418,11 +421,12 @@ class CollectionService:
 
     def _get_entity_images_batch(
         self, game_id: int, image_type: str, *, player_name: str = "", entity_name: Optional[str] = None,
+        branch: Optional[str] = None,
     ) -> Dict[str, _CardImage]:
         """Derive the URL and edit version from the same visible row."""
         result: Dict[str, _CardImage] = {}
         for _, name, image in visible_card_images(
-            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name
+            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name, branch=branch
         ):
             card = _CardImage(image_url=self.image_service.get_image_url(image), image_generated=True)
             if image_type in ("character", "item"):
@@ -796,9 +800,7 @@ class CollectionService:
             old_images = self.db.query(ImageModel).filter_by(
                 game_id=game_id, image_type="item", entity_name=item_name, is_active=True
             ).all()
-            for image in old_images:
-                retired.append(StoredImage.capture(image))
-                image.is_active = False
+            retired = retire_collection_images(self.db, game_id, old_images)
 
         # 创建新图片记录
         new_image = ImageModel(
@@ -1020,18 +1022,18 @@ class CollectionService:
         """
         if not lock_image_game(self.db, game_id):
             return
-        self.db.query(CollectionImageJob).filter_by(
-            game_id=game_id, entity_type=image_type, name=entity_name,
-        ).filter(CollectionImageJob.active_key.isnot(None)).update(
-            {"active_key": None, "status": "cancelled"}, synchronize_session=False
-        )
+        cancel_named_image_jobs(self.db, game_id, image_type, entity_name)
         rows = self.db.query(ImageModel).filter(
             ImageModel.game_id == game_id,
             image_role(image_type),
             ImageModel.entity_name == entity_name,
         )
-        assets = [StoredImage.capture(image) for image in rows.all()]
-        rows.delete(synchronize_session="fetch")
+        images = list(locked_card_rows(self.db, rows))
+        assets = retire_card_rows(self.db, game_id, images)
+        removable = {asset.image_id for asset in assets}
+        for image, _ in images:
+            if int(image.image_id) in removable:
+                self.db.delete(image)
         self.db.commit()
         self.image_service.delete_image_files(assets)
 

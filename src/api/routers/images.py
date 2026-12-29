@@ -33,7 +33,9 @@ from src.api.schemas import (BatchGenerateCharactersRequest,
                              RegenerateRoundSceneRequest, RoundSceneResponse)
 from src.api.schemas import (CreatePortraitCandidatesRequest, PortraitCandidateBatchResponse,
                              PortraitSelectionResponse, SelectPortraitRequest)
-from src.services.portrait_selection import select_portrait, selected_portrait
+from src.services.portrait_selection import (
+    rewound_character_gallery, scene_portrait, select_portrait, selected_portrait_id,
+)
 from src.services.portrait_candidate_jobs import (
     enqueue_candidate_batch, candidate_batch_state, retry_candidate_batch, _batch_state,
 )
@@ -52,7 +54,7 @@ from src.services.image_service import (ImageContentError,
                                         ImageProviderServiceError, ImageService,
                                         ImageServiceError, SceneRedrawConflict)
 from src.services.image_storage import ImageStorageError, ImageStorageService
-from src.services.portrait_image_jobs import (PortraitImageJobService,
+from src.services.portrait_image_jobs import (PortraitImageJobService, _origin_is_current,
                                               schedule_portrait_image_job)
 from src.observability.request_context import bind_current_context
 
@@ -542,8 +544,8 @@ def create_candidates(req: CreatePortraitCandidatesRequest,
 def get_portrait_selection(game_id: int,
                            db: Session = Depends(get_session), user: int = Depends(get_current_user)):
     verify_game_ownership(db, game_id, user)
-    image = selected_portrait(db, game_id)
-    return PortraitSelectionResponse(game_id=game_id, image_id=int(image.image_id)) if image else None
+    image_id = selected_portrait_id(db, game_id)
+    return PortraitSelectionResponse(game_id=game_id, image_id=image_id) if image_id is not None else None
 
 
 @router.put("/character/selection", response_model=PortraitSelectionResponse)
@@ -718,6 +720,8 @@ async def get_character_portrait_job(
     if job is None:
         raise HTTPException(status_code=404, detail="人物形象任务不存在或无权访问")
     verify_game_ownership(db, int(job.game_id), user)
+    if not _origin_is_current(db, job):
+        raise HTTPException(status_code=409, detail="存档已更新，请刷新后重试")
     if job.status == "queued":
         schedule_portrait_image_job(int(job.job_id))
     return _portrait_job_response(job)
@@ -1221,7 +1225,9 @@ async def get_game_images(
     verify_game_ownership(db, game_id, user)  # user 已经是 user_id (int)
 
     service = ImageService(db)
-    images = service.get_all_images_for_game(game_id, image_type)
+    images = rewound_character_gallery(db, game_id) if image_type == "character" else None
+    if images is None:
+        images = service.get_all_images_for_game(game_id, image_type)
 
     return ImageListResponse(
         images=[
@@ -1534,7 +1540,7 @@ async def get_round_scene_image(
             detail="该轮次场景插画尚未生成，且无法获取故事文本进行自动生成",
         )
 
-    portrait = selected_portrait(db, game_id)
+    portrait = scene_portrait(db, game_id)
     player_image_id = int(portrait.image_id) if portrait is not None else None
     if cached_failure is not None:
         digest = _scene_input_digest(

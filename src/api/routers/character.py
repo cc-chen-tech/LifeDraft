@@ -301,6 +301,7 @@ def _produce_opening(
         life_vision=req.life_vision,
         stream_callback=publish,
         request_deadline=deadline,
+        preview_only=True,
     )
     if isinstance(response, str):
         if not response.startswith(visible):

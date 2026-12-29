@@ -424,6 +424,8 @@ class EventGenerator:
         language: str = "zh",
         retry_count: int = 3,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        *,
+        allow_contextual_fallback: bool = True,
     ) -> GameEvent:
         """Generate options for an existing story."""
         if generation_tracker is None:
@@ -442,6 +444,7 @@ class EventGenerator:
             language=language,
             retry_count=retry_count,
             generation_tracker=generation_tracker,
+            allow_contextual_fallback=allow_contextual_fallback,
         )
 
     def compress_story(

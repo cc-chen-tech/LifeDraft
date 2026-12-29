@@ -26,10 +26,12 @@ maintained_tests=(
   tests/test_regeneration_receipts.py
   tests/test_story_absolute_ceiling.py
   tests/test_safety_delivery.py
+  tests/test_professional_claim_scope.py
   tests/test_consistency_parser_contracts.py
   tests/test_daily_worker_fence.py
   tests/test_save_point_branch.py
   tests/test_opening_singleflight.py
+  tests/test_opening_preview_delivery.py
   tests/test_pending_weekly_scenes.py
   tests/test_weekly_scene_versions.py
   tests/test_story_commit_boundaries.py
@@ -88,6 +90,7 @@ maintained_tests=(
   tests/test_imports.py
   tests/test_model_smoke_cli.py
   tests/test_model_smoke_contract.py
+  tests/test_model_smoke_text_deadline.py
   tests/test_gate_imports_no_mock.py
   tests/test_api_contract.py
   tests/test_public_story_plaza.py
@@ -103,6 +106,17 @@ maintained_tests=(
   tests/test_collection_image_receipts.py
   tests/test_collection_service_state_contracts.py
   tests/test_collection_shape_contracts.py
+  tests/test_collection_snapshot_refs.py
+  tests/test_collection_snapshot_retention.py
+  tests/test_collection_snapshot_source.py
+  tests/test_collection_release_commit.py
+  tests/test_collection_snapshot_release.py
+  tests/test_collection_snapshot_batch.py
+  tests/test_collection_snapshot_restore.py
+  tests/test_collection_rewind_delivery.py
+  tests/test_portrait_rewind_branch.py
+  tests/test_scene_portrait_branch.py
+  tests/test_auto_entity_publication.py
   tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py
   tests/test_shift_left_e2e_contract_no_mock.py

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -103,6 +104,22 @@ def _percent() -> int:
     return percent if percent <= 100 else 0
 
 
+# A literal marker can occur in a warning, an assertion or a double negative.
+# This diagnostic cannot infer scope or authorize changes to the text.
+_NEGATION_MARKER = re.compile(r"[不非无没未]|\b(?:no|not|never)\b|n['’]t\b", re.I)
+
+
+def _claim_marker(text: str) -> Optional[str]:
+    from src.ai.professional_risk import find_unsafe_professional_claims
+
+    marks = {bool(_NEGATION_MARKER.search(s)) for s in find_unsafe_professional_claims(text)}
+    if len(marks) == 2:
+        return "mixed"
+    if not marks:
+        return None
+    return "present" if True in marks else "absent"
+
+
 def _compare(pair: _Pair, dropped: int) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "event": "story_policy_shadow",
@@ -131,6 +148,14 @@ def _compare(pair: _Pair, dropped: int) -> dict[str, Any]:
                         severity=finding.severity,
                         evidence_type=finding.evidence,
                     )
+                    if finding.code == "safety" and not pair.candidate.unsafe:
+                        # Optional context must not erase an existing safety decision.
+                        try:
+                            marker = _claim_marker(pair.candidate.text)
+                            if marker and monotonic() < pair.deadline:
+                                payload["claim_negation_marker"] = marker
+                        except Exception:
+                            return payload
     except Exception:
         # Neither exception messages nor request context may reach this stream.
         payload["outcome"] = "error"

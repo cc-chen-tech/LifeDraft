@@ -32,7 +32,7 @@ from src.services.image.scene_source import (
     SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_source,
 )
 from src.services.image_storage import ImageStorageService
-from src.services.portrait_selection import selected_portrait
+from src.services.portrait_selection import scene_portrait
 from src.game.story_origin import canonical_story_settings
 
 from src.observability.diagnostics import emit_diagnostic
@@ -200,7 +200,7 @@ class ImageService:
             nonlocal snapshot
             snapshot = used
 
-        portrait = selected_portrait(self.db, scene.game_id)
+        portrait = scene_portrait(self.db, scene.game_id)
         portrait_id = int(portrait.image_id) if portrait is not None else None
         reference, loaded_id = self._get_player_image_base64(scene.game_id, portrait_id)
         if loaded_id != portrait_id:
@@ -843,29 +843,7 @@ class ImageService:
         """获取玩家形象的 Base64 编码"""
         import base64
 
-        player_image = None
-        if player_image_id:
-            player_image = (
-                self.db.query(ImageModel)
-                .filter(
-                    ImageModel.image_id == player_image_id,
-                    ImageModel.game_id == game_id,
-                    ImageModel.image_type == "character",
-                    ImageModel.entity_key == "player_main",
-                    ImageModel.is_active.is_(True),
-                )
-                .first()
-            )
-            if not player_image:
-                logger.warning(
-                    f"player_image_id={player_image_id} does not belong to game_id={game_id}"
-                )
-
-        if not player_image:
-            player_image = selected_portrait(self.db, game_id)
-            if player_image:
-                logger.info(f"Using selected player image: {player_image.image_id}")
-
+        player_image = scene_portrait(self.db, game_id, player_image_id)
         if player_image:
             try:
                 image_data = self.get_image_data(player_image)

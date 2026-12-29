@@ -58,19 +58,50 @@ def _retry_after(error: openai.APIStatusError) -> Optional[float]:
     return None
 
 
+class ProviderBackoffTimeout(TimeoutError):
+    """The requested retry cannot fit within the operation's deadline."""
+
+
+_operation_deadline: ContextVar[Optional[float]] = ContextVar(
+    "provider_operation_deadline", default=None
+)
+
+
+@contextmanager
+def provider_deadline(deadline: float) -> Iterator[None]:
+    """Share a monotonic cutoff without replacing each call's retry policy."""
+    parent = _operation_deadline.get()
+    if parent is not None:
+        deadline = min(deadline, parent)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("AI provider deadline exceeded")
+    token = _operation_deadline.set(deadline)
+    try:
+        yield
+        if time.monotonic() >= deadline:
+            raise TimeoutError("AI provider deadline exceeded")
+    finally:
+        _operation_deadline.reset(token)
+
+
 def retry_delay(error: BaseException, index: int) -> Optional[float]:
     """Only retry transport setup, before a response can be shown to a reader."""
+    delay: Optional[float] = None
     if isinstance(error, openai.APIStatusError):
         if error.response.headers.get("x-should-retry") == "false":
             return None
         if error.status_code not in (408, 409, 429) and error.status_code < 500:
             return None
         delay = _retry_after(error)
-        if delay is not None:
-            return delay
     elif not isinstance(error, openai.APIConnectionError):
         return None
-    return math.ldexp(0.5, min(index, 4))
+    if delay is None:
+        delay = math.ldexp(0.5, min(index, 4))
+    # Check before the transport's 60-second cap can discard Retry-After.
+    deadline = _operation_deadline.get()
+    if deadline is not None and time.monotonic() + delay >= deadline:
+        raise ProviderBackoffTimeout("Provider retry exceeds operation deadline")
+    return delay
 
 
 @dataclass
@@ -160,6 +191,12 @@ class ProviderWindow:
     allow_redirect: bool = False
     rejected: Optional[Exception] = field(default=None, init=False)
     dispatched: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        outer = _operation_deadline.get()
+        if outer is not None:
+            self.deadline = outer if self.deadline is None else min(self.deadline, outer)
+            self.allow_redirect = False
 
     def remaining(self) -> Optional[float]:
         remaining = self.tracker.remaining_seconds if self.tracker else None
