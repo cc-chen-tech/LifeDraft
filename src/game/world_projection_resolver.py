@@ -376,6 +376,12 @@ def _actual_choice(record: Mapping[str, Any]) -> str:
     return ""
 
 
+def _tail_story(record: Mapping[str, Any]) -> str:
+    # A cleared current body must not reappear as either evidence or an identity.
+    body = record.get("event_description", record.get("story_text") or record.get("full_story"))
+    return str(body or "").strip()
+
+
 def _tail_record(record: Mapping[str, Any]) -> str:
     day_index = _valid_day_index(record.get("day_index"))
     event_id = str(record.get("event_id") or "").strip()
@@ -386,12 +392,7 @@ def _tail_record(record: Mapping[str, Any]) -> str:
         or _mapping(record.get("date_info")).get("date_string")
         or ""
     ).strip()
-    story = str(
-        record.get("event_description")
-        or record.get("story_text")
-        or record.get("full_story")
-        or ""
-    ).strip()
+    story = _tail_story(record)
     choice = _actual_choice(record)
     identity = [f"day_index={day_index}" if day_index is not None else ""]
     if event_id:
@@ -417,7 +418,7 @@ def _record_identity(record: Mapping[str, Any]) -> tuple[Any, ...]:
         "fallback",
         _valid_day_index(record.get("day_index")),
         str(record.get("story_date") or record.get("date") or ""),
-        str(record.get("event_description") or record.get("story_text") or ""),
+        _tail_story(record),
     )
 
 
@@ -427,7 +428,7 @@ def _canonical_tail(
     records = [
         record
         for record in _sequence(getattr(player_state, "day_history", None))
-        if isinstance(record, Mapping)
+        if isinstance(record, Mapping) and record.get("status", "committed") == "committed"
     ]
     current = getattr(player_state, "current_event_data", None)
     if isinstance(current, Mapping):
@@ -452,14 +453,22 @@ def _canonical_tail(
             else -1
         )
     )
-    seen: set[tuple[Any, ...]] = set()
-    blocks: list[str] = []
-    block_days: list[Optional[int]] = []
+    # Legacy mirrors can repeat a story, omit its decision, or preserve a
+    # different action on the same date. Keep each actual choice exactly once.
+    distinct: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    settled: set[tuple[Any, ...]] = set()
     for record in eligible:
         identity = _record_identity(record)
-        if identity in seen:
+        if identity[0] == "fallback" and (choice := _actual_choice(record)):
+            settled.add(identity)
+            identity += (choice,)
+        distinct.setdefault(identity, record)
+
+    blocks: list[str] = []
+    block_days: list[Optional[int]] = []
+    for identity, record in distinct.items():
+        if identity in settled:
             continue
-        seen.add(identity)
         block = _tail_record(record)
         blocks.append(block)
         block_days.append(_valid_day_index(record.get("day_index")))

@@ -587,3 +587,113 @@ def test_projection_stops_at_failure_and_daily_limits_then_resumes_next_day(
             == session.query(DailyWorldProjectionAttempt).count()
             == MAX_DAILY_MODEL_CALLS + 1
         )
+
+
+@pytest.mark.usefixtures("story_edit_db")
+@pytest.mark.parametrize("body", ["", None, "她已到达北门。"])
+def test_pending_projection_uses_current_story_but_keeps_the_committed_option(body):
+    from scripts.model_smoke import _create_owned_fixture
+    from src.database.singletons import get_game_db
+    from src.game.round.daily_choice_processor import DailyChoiceProcessor
+    from src.game.world_projection_resolver import resolve_world_context
+
+    _, game = _create_owned_fixture(language="zh")
+    database = get_game_db()
+    event = _event()
+    state = _state(event)
+    processor = DailyChoiceProcessor(
+        player_state_getter=lambda: state,
+        current_event_getter=lambda: GameEvent.model_validate(state.current_event_data),
+        current_event_setter=lambda item: setattr(state, "current_event_data", item.model_dump() if item else None),
+    )
+    processor.make_choice(
+        event_id=event.event_id, revision=event.revision, option_index=1,
+        persist_callback=lambda staged: database.save_game_progress(game, staged),
+    )
+    saved = PlayerState.from_dict(database.load_game_state(game))
+    row, = saved.day_history
+    assert row["choice_option_index"] == 1 and row["choice"] == event.options[1].text
+    row.update(event_description=body, story_text="旧稿。", full_story="旧节录。", choice=None)
+    assert database.save_game_progress(game, saved)
+    loaded = PlayerState.from_dict(database.load_game_state(game))
+    assert loaded.day_history == [row]
+    assert resolve_world_context(loaded).canonical_tail == ""
+    set_feature("daily_world_projection_v1", True)
+    try:
+        tail = resolve_world_context(loaded).canonical_tail
+        assert event.options[1].text in tail and event.options[0].text not in tail
+        assert "旧稿" not in tail and "旧节录" not in tail
+        assert ("她已到达北门。" in tail) == bool(body)
+        assert loaded.day_history == [row]
+    finally:
+        reset_features()
+
+
+def test_projection_lag_deduplicates_on_visible_fields_and_preserves_legacy_text():
+    from src.game.world_projection_resolver import resolve_world_context
+
+    state = _state(_event())
+    first = {"day_index": 0, "event_description": "", "choice": "Wait", "story_text": "obsolete"}
+    state.day_history = [
+        first, {**first, "story_text": "superseded"}, {**first, "choice": "Leave"},
+        {"day_index": 1, "story_text": "A letter arrived."},
+        {"day_index": 2, "full_story": "It rained."},
+    ]
+    state.current_event_data = {"day_index": 3, "event_description": None, "full_story": "outdated"}
+    set_feature("daily_world_projection_v1", True)
+    try:
+        tail = resolve_world_context(state).canonical_tail
+        assert tail.count("Wait") == tail.count("Leave") == 1
+        assert "A letter arrived." in tail and "It rained." in tail
+        assert all(text not in tail for text in ("obsolete", "superseded", "outdated"))
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("source", [
+    {"event_description": "她推开门。"}, {"event_description": " 她推开门。 "},
+    {"story_text": "她推开门。"}, {"full_story": "她推开门。"},
+])
+@pytest.mark.parametrize("unselected_first", [True, False])
+def test_anonymous_mirrors_keep_each_committed_action_once(source, unselected_first):
+    from src.game.world_projection_resolver import resolve_world_context
+
+    state = _state(_event())
+    state.current_event_data = None
+    action = {"day_index": 0, "story_text": "她推开门。", "choice": "等待"}
+    other = {"day_index": 0, **source, "choice_option_index": 1, "choice_text": "旧选择",
+             "options": [{"text": "等待"}, {"text": "离开"}]}
+    mirror = {**other, "choice_option_index": 0}
+    pending = {"day_index": 0, "full_story": "她推开门。"}
+    state.day_history = [action, other, mirror]
+    state.day_history.insert(0 if unselected_first else 3, pending)
+    set_feature("daily_world_projection_v1", True)
+    try:
+        tail = resolve_world_context(state).canonical_tail
+        assert tail.count("等待") == tail.count("离开") == 1
+        assert tail.index("等待") < tail.index("离开")
+        assert tail.count("她推开门。") == 2
+        assert "旧选择" not in tail
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("status", ["retracted", "superseded", "pending", "failed"])
+def test_anonymous_projection_skips_invalidated_actions_but_keeps_unprocessed_days(status):
+    from src.game.world_projection_resolver import resolve_world_context
+
+    state = _state(_event())
+    first = {"day_index": 0, "event_description": "天已放晴。", "postprocessing_status": "pending"}
+    state.day_history = [
+        {**first, "status": "committed", "choice": "骑车"},
+        {**first, "status": status, "choice": "乘船"},
+        {**first, "day_index": 1, "choice": "步行"},
+    ]
+    state.current_event_data = {"day_index": 2, "event_description": "前方是一片桃林。"}
+    set_feature("daily_world_projection_v1", True)
+    try:
+        tail = resolve_world_context(state).canonical_tail
+        assert "乘船" not in tail
+        assert "骑车" in tail and "步行" in tail and "桃林" in tail
+    finally:
+        reset_features()
