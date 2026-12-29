@@ -586,3 +586,196 @@ def test_rewind_skips_an_unreadable_image_type_before_decoding(tmp_path):
     assert "木盒" in confirm(game, user, key).items
     assert active(game) == {kept}
     assert [r["image_id"] for r in latest(game)["images"]] == [kept]
+
+
+def _switched_branch_portrait(tmp_path):
+    from src.database.collection_snapshot import record_publication
+    from src.services.portrait_selection import select_portrait
+
+    user, game = _create_owned_fixture(language="zh")
+    player = PlayerState(player_name="陆明")
+    with SessionLocal.begin() as db:
+        old = picture(db, tmp_path, game, "character", "陆明", "player_main", is_primary=True)
+        db.add(PortraitSelection(game_id=game, image_id=old, is_user_selected=True))
+    point = SavePointRepository().create_save_point(game, user, player)
+    state = confirm(game, user, point)
+    with SessionLocal() as db:
+        new = picture(db, tmp_path, game, "character", "陆明", "player_main")
+        record_publication(db.get(Image, new), state.save_branch)
+        db.commit()
+        assert select_portrait(db, game, new).image_id == new
+    return user, game, state, old, new, point
+
+
+def _branch_gallery(game):
+    from src.services.portrait_selection import rewound_character_gallery
+
+    with SessionLocal() as db:
+        return {image.image_id for image in rewound_character_gallery(db, game)}, selected_portrait(db, game).image_id
+
+
+@pytest.mark.parametrize("write", ["progress", "manual", "automatic"])
+def test_branch_gallery_keeps_the_old_choice_without_adding_it_to_the_rewind(write, tmp_path):
+    from src.database.collection_snapshot import decode_collection_images, encoded_collection_images
+    from src.services.portrait_selection import select_portrait
+
+    user, game, state, old, new, origin = _switched_branch_portrait(tmp_path)
+    expected = ({old, new}, new)
+    assert _branch_gallery(game) == expected
+    points = SavePointRepository()
+    first = points.select_save_point(origin, user)[0]
+    for _ in range(2):
+        if write == "manual":
+            assert points.create_save_point(game, user, state)
+        elif write == "automatic":
+            get_game_db().save_state(game, state)
+        else:
+            assert get_game_db().save_game_progress(game, state)
+        assert _branch_gallery(game) == expected
+        state = PlayerState.from_dict(get_game_db().load_saved_game(game, user))
+        with SessionLocal() as db:
+            raw = db.query(encoded_collection_images(db)).filter(
+                GameState.game_id == game,
+            ).order_by(GameState.state_id.desc()).first()[0]
+            # Cleanup and legacy readers still see a single bound image.
+            assert [ref.image_id for ref in decode_collection_images(raw)] == [new]
+            assert not db.get(Image, old).metadata_json
+    assert points.select_save_point(origin, user)[0].digest == first.digest
+    point = points.create_save_point(game, user, state)
+    assert [ref.image_id for ref in points.select_save_point(point, user)[0].images] == [new]
+    with SessionLocal() as db:
+        assert select_portrait(db, game, old).image_id == old
+    assert _branch_gallery(game) == ({old, new}, old)
+    assert get_game_db().save_game_progress(game, state)
+    assert _branch_gallery(game) == ({old, new}, old)
+    second = confirm(game, user, point)
+    assert second.save_branch != state.save_branch
+    assert _branch_gallery(game) == ({new}, new) and active(game) == {new}
+
+
+@pytest.mark.parametrize("change", ["retire", "replace", "metadata"])
+def test_branch_gallery_never_carries_a_revoked_or_replaced_identity(change, tmp_path):
+    from sqlalchemy import text
+
+    user, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    assert _branch_gallery(game) == ({old, new}, new)
+    with SessionLocal.begin() as db:
+        image = db.get(Image, old)
+        if change == "retire":
+            image.is_active = False
+        elif change == "replace":
+            image.version += 1
+        else:
+            db.execute(text("UPDATE images SET metadata_json='{' WHERE image_id=:pk"), {"pk": old})
+    assert _branch_gallery(game) == ({new}, new)
+    assert get_game_db().save_game_progress(game, state)
+    # A later row resembling the original cannot recover a discarded permission.
+    with SessionLocal.begin() as db:
+        db.execute(text("UPDATE images SET metadata_json=NULL, version=1, is_active=1 WHERE image_id=:pk"), {"pk": old})
+    assert _branch_gallery(game) == ({new}, new)
+
+
+def test_branch_gallery_rolls_back_with_the_story_and_never_pins_a_retired_file(tmp_path):
+    from src.services.image.ownership import snapshot_image_ids
+    from src.services.image_storage import ImageStorageService
+
+    user, game, state, old, new, point = _switched_branch_portrait(tmp_path)
+    repo = StateRepository()
+    repo.AUTO_SNAPSHOT_KEEP_COUNT = 1
+    before = latest(game)
+
+    @contextmanager
+    def reject():
+        raise RuntimeError("cancelled after flush")
+        yield
+
+    assert not repo.save_game_progress(game, state, commit_guard=reject())
+    assert latest(game) == before
+    assert _branch_gallery(game) == ({old, new}, new)
+    assert repo.save_game_progress(game, state)
+    assert SavePointRepository().delete_save_point(point, user)
+    assert _branch_gallery(game) == ({old, new}, new)
+
+    storage = ImageStorageService("local", tmp_path)
+    with SessionLocal.begin() as db:
+        row = db.get(Image, old)
+        old_ref, new_ref = StoredImage.capture(row), StoredImage.capture(db.get(Image, new))
+        assert snapshot_image_ids(db, game, [old_ref, new_ref]) == {new}
+        assert not old_ref.can_remove_file(db, storage)
+        row.is_active = False
+        db.flush()
+        assert old_ref.can_remove_file(db, storage)
+    assert _branch_gallery(game) == ({new}, new)
+
+
+@pytest.mark.parametrize(
+    "damage", ["branch", "selection", "identity", "name", "proof", "invalid_branch", "text_marker", "integer_marker"],
+)
+def test_branch_gallery_permission_cannot_be_reused_for_a_different_source(damage, tmp_path):
+    from copy import deepcopy
+
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from src.database.collection_snapshot import branch_visibility
+
+    _, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    assert _branch_gallery(game) == ({old, new}, new)
+    with SessionLocal.begin() as db:
+        head = db.query(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc()).first()
+        manifest = deepcopy(head.collection_images)
+        if damage in ("branch", "invalid_branch"):
+            head.state_json = {**head.state_json, "save_branch": uuid4().hex if damage == "branch" else 42}
+        elif damage in ("text_marker", "integer_marker"):
+            head.state_json = {**head.state_json, "_collection_rewind": "false" if damage == "text_marker" else 1}
+        elif damage == "selection":
+            manifest["images"][0]["fingerprint"] = "0" * 64
+        elif damage == "identity":
+            manifest["images"][0]["image_id"] = new + 1
+        elif damage == "name":
+            db.get(Image, old).entity_name = manifest["images"][0]["name"] = "另一人"
+        else:
+            manifest["portrait_gallery"]["proof"] = None
+        head.collection_images = manifest
+        flag_modified(head, "state_json")  # JSON true and 1 compare equal in Python.
+    with SessionLocal() as db:
+        assert not branch_visibility(db, game).permits("player", db.get(Image, old), for_gallery=True)
+
+
+def test_branch_gallery_does_not_select_the_old_primary_when_the_current_image_is_deleted(tmp_path):
+    from src.services.image.collection_keys import visible_card_images
+    from src.services.portrait_selection import is_selectable_candidate, scene_portrait, selected_portrait_id
+
+    user, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal.begin() as db:
+        db.get(Image, new).is_active = False
+    with SessionLocal() as db:
+        assert db.get(PortraitSelection, game).image_id == new
+        assert is_selectable_candidate(db, game, old)
+        assert selected_portrait_id(db, game) is None and selected_portrait(db, game) is None
+        assert scene_portrait(db, game, old) is None
+        assert not list(visible_card_images(db, game, player_name="陆明", branch=state.save_branch))
+    point = SavePointRepository().create_save_point(game, user, state)
+    assert latest(game)["images"] == []
+    with SessionLocal() as db:
+        assert is_selectable_candidate(db, game, old)
+    confirm(game, user, point)
+    with SessionLocal() as db:
+        assert not is_selectable_candidate(db, game, old)
+        assert selected_portrait_id(db, game) is None
+
+
+def test_branch_gallery_label_is_read_only_and_disappears_after_explicit_selection(tmp_path):
+    from src.services.portrait_selection import rewound_character_gallery, select_portrait
+
+    _, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal() as db:
+        gallery = {row.image_id: row.entity_key for row in rewound_character_gallery(db, game)}
+        assert gallery == {old: "player_gallery", new: "player_main"}
+        assert db.get(Image, old).entity_key == "player_main"
+        assert select_portrait(db, game, old).image_id == old
+        gallery = {row.image_id: row.entity_key for row in rewound_character_gallery(db, game)}
+        assert gallery[old] == "player_main"

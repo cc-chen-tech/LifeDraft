@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
-from src.database.models import GameState, Image
+from src.database.models import GameState, Image, PortraitSelection
 
 _CARD_KINDS = ("player", "character", "item", "landmark")
 
@@ -48,18 +48,25 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _manifest(encoded: Optional[Union[bytes, str]]) -> Optional[dict[str, Any]]:
+    if encoded is None:
+        return None
+    try:
+        raw = json.loads(encoded, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _contents(raw: Optional[dict[str, Any]]) -> tuple[Optional[tuple[CollectionImageRef, ...]], frozenset[str]]:
+    refs = read_collection_images(raw)
+    return refs, frozenset(raw.get("unknown", ())) if raw and refs is not None else frozenset()
+
+
 def decode_collection_state(
     encoded: Optional[Union[bytes, str]],
 ) -> tuple[Optional[tuple[CollectionImageRef, ...]], frozenset[str]]:
-    if encoded is not None:
-        try:
-            raw = json.loads(encoded, object_pairs_hook=_unique_fields)
-        except (ValueError, RecursionError):
-            return None, frozenset()
-        refs = read_collection_images(raw)
-        if refs is not None:
-            return refs, frozenset(raw.get("unknown", ()))
-    return None, frozenset()
+    return _contents(_manifest(encoded))
 
 
 def decode_collection_images(encoded: Optional[Union[bytes, str]]) -> Optional[tuple[CollectionImageRef, ...]]:
@@ -112,6 +119,11 @@ class CardVisibility:
     unknown_cards: frozenset[str]
     branch: Optional[str] = None
     restrict_display: bool = True
+    # The current confirmed selection can keep one additional portrait
+    # visible, but cannot add a second selection or another rewind target.
+    gallery_source: Optional[CollectionImageRef] = None
+    gallery: Optional[tuple[int, str]] = None
+    gallery_selected: bool = False
 
     def knows(self, kind: str, name: str) -> bool:
         if self.images is None:
@@ -122,13 +134,21 @@ class CardVisibility:
             return any(ref.kind == kind and ref.name == name for ref in self.images)
         return card_key(kind, name) not in self.unknown_cards
 
-    def permits(self, kind: str, image: Image) -> bool:
+    def permits(self, kind: str, image: Image, *, for_gallery: bool = False) -> bool:
         """Only a saved identity or a publication under this branch lock can bind art."""
         from src.services.image.ownership import StoredImage
 
         asset = StoredImage.capture(image)
         ref = CollectionImageRef(kind, str(image.entity_name), asset.image_id, asset.fingerprint())
         if self.images is not None and ref in self.images:
+            return True
+        if (
+            kind == "player" and self.gallery and self.gallery[0] == ref.image_id
+            and self.branch and self.restrict_display and image.is_active
+            and image.image_type == "character" and (not image.entity_key or image.entity_key == "player_main")
+            and (for_gallery or self.gallery_selected) and self.knows("player", ref.name)
+            and self.gallery[1] == _gallery_proof(self.branch, self.gallery_source, ref.name, ref.fingerprint)
+        ):
             return True
         metadata = image.metadata_json
         return bool(
@@ -145,6 +165,14 @@ def _publication(branch: str, name: str, fingerprint: str) -> str:
     return hashlib.sha256(json.dumps([branch, name, fingerprint]).encode()).hexdigest()
 
 
+def _gallery_proof(
+    branch: str, chosen: Optional[CollectionImageRef], name: str, fingerprint: str,
+) -> str:
+    # StoredImage fingerprints cover the row, not the displayed name.
+    data = ["gallery", branch, asdict(chosen) if chosen else None, name, fingerprint]
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
 def record_publication(image: Image, branch: Optional[str]) -> None:
     """Bind only the locked, successfully published version, never an in-flight candidate."""
     if branch:
@@ -159,20 +187,82 @@ def branch_visibility(
 ) -> Optional[CardVisibility]:
     """An explicit restore binds later reads and saves to that branch."""
     head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).scalar_subquery()
+    # Keep legacy display rules, but only JSON true can confer additional
+    # access. SQLite extracts true and the integer 1 as the same SQL value.
+    confirmed = (
+        func.json_type(GameState.state_json, "$." + _RESTRICTED) == "true"
+        if db.get_bind().dialect.name == "sqlite"
+        else GameState.state_json[_RESTRICTED]
+    )
     row = db.query(
         GameState.state_json["save_branch"].as_string(), GameState.state_json[_RESTRICTED].as_boolean(),
-        encoded_collection_images(db),
+        encoded_collection_images(db), confirmed,
     ).filter(GameState.state_id == head).first()
     if branch is not None and (not row or row[0] != branch):
         return CardVisibility(None, frozenset())
     if not row or not row[0] or (not row[1] and not for_snapshot):
         return None
-    images, unknown = decode_collection_state(row[2])
+    raw = _manifest(row[2])
+    images, unknown = _contents(raw)
     # Old branches can still display their existing art. A missing or partial
     # record is not evidence that those versions belonged to that timeline.
     if not row[1] and images is not None and not unknown:
         return None
-    return CardVisibility(images, unknown, row[0], restrict_display=bool(row[1]))
+    source = gallery = None
+    selected = False
+    if images is not None and row[3] is True and isinstance(row[0], str):
+        source = next((ref for ref in images if ref.kind == "player"), None)
+        extra = raw.get("portrait_gallery") if raw else None
+        if isinstance(extra, dict):
+            key, proof = extra.get("image_id"), extra.get("proof")
+            if type(key) is int and 0 < key < 2**63 and isinstance(proof, str) and len(proof) == 64:
+                gallery = (key, proof)
+                # A surviving primary flag cannot promote a gallery-only
+                # portrait if the real selection was removed or retired.
+                selected = db.query(PortraitSelection.image_id).filter(
+                    PortraitSelection.game_id == game_id, PortraitSelection.image_id == key,
+                    PortraitSelection.is_user_selected.is_(True),
+                ).first() is not None
+    return CardVisibility(
+        images, unknown, row[0], restrict_display=bool(row[1]),
+        gallery_source=source, gallery=gallery, gallery_selected=selected,
+    )
+
+
+def _carry_portrait(
+    db: Session, game_id: int, scope: CardVisibility, name: str, chosen: Optional[CollectionImageRef],
+) -> Optional[dict[str, Any]]:
+    # One restored portrait can depend on the live manifest. New candidates
+    # already have their own publication evidence and must not be re-granted.
+    if not scope.branch or not scope.restrict_display or not name:
+        return None
+    if scope.gallery:
+        key = scope.gallery[0]
+    elif scope.gallery_source and scope.gallery_source.name == name and chosen is not None:
+        key = scope.gallery_source.image_id
+    else:
+        return None
+    if chosen is not None and key == chosen.image_id:
+        return None
+
+    from src.services.image.collection_keys import locked_card_rows
+    from src.services.image.ownership import StoredImage
+
+    rows = db.query(Image).filter(
+        Image.game_id == game_id, Image.image_id == key, Image.image_type == "character",
+        Image.is_active.is_(True), Image.entity_name == name,
+    )
+    entry = next(locked_card_rows(db, rows), None)
+    image = entry[1] if entry else None
+    if image is None or (image.entity_key and image.entity_key != "player_main"):
+        return None
+    if not scope.permits("player", image, for_gallery=True):
+        return None
+    identity = StoredImage.capture(image).fingerprint()
+    metadata = image.metadata_json
+    if isinstance(metadata, dict) and metadata.get(_PUBLISHED) == _publication(scope.branch, name, identity):
+        return None
+    return {"image_id": key, "proof": _gallery_proof(scope.branch, chosen, name, identity)}
 
 
 def capture_collection_images(
@@ -199,6 +289,7 @@ def capture_collection_images(
     from src.services.image.ownership import StoredImage
 
     refs = []
+    chosen = None
     unknown: set[tuple[str, Optional[str]]] = set()
     player_name = next(iter(cards.get("player", ())), "")
     for kind, name, image in visible_card_images(
@@ -210,7 +301,10 @@ def capture_collection_images(
         if scope is not None and not scope.restrict_display and not scope.permits(kind, image):
             continue
         asset = StoredImage.capture(image)
-        refs.append(asdict(CollectionImageRef(kind, name, asset.image_id, asset.fingerprint())))
+        saved = CollectionImageRef(kind, name, asset.image_id, asset.fingerprint())
+        refs.append(asdict(saved))
+        if kind == "player":
+            chosen = saved
     # Keep the v1 images array readable by earlier servers. SQL NULL remains
     # wholly unknown. Only a fully observed empty collection gets images=[].
     markers = {kind if name is None else card_key(kind, name) for kind, name in unknown}
@@ -223,6 +317,12 @@ def capture_collection_images(
     result: dict[str, Any] = {"version": 1, "images": refs}
     if markers:
         result["unknown"] = sorted(markers)
+    if scope is not None and player_name and (
+        chosen is not None or ("player" not in markers and card_key("player", player_name) not in markers)
+    ):
+        gallery = _carry_portrait(db, game_id, scope, player_name, chosen)
+        if gallery:
+            result["portrait_gallery"] = gallery
     return result
 
 

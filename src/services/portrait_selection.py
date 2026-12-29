@@ -41,7 +41,7 @@ def _selected_portrait_query(db: Session, game_id: int) -> Query[Image]:
     )
 
 
-def _allowed_portrait_id(db: Session, game_id: int, image_id: int) -> bool:
+def _allowed_portrait_id(db: Session, game_id: int, image_id: int, *, for_gallery: bool = False) -> bool:
     scope = branch_visibility(db, game_id)
     if scope is None:
         return True
@@ -51,7 +51,7 @@ def _allowed_portrait_id(db: Session, game_id: int, image_id: int) -> bool:
         game_id=game_id, image_id=image_id, is_active=True, image_type="character", entity_key="player_main",
     )).first()
     image = card_identity(db, row) if row is not None else None
-    return image is not None and scope.permits("player", image)
+    return image is not None and scope.permits("player", image, for_gallery=for_gallery)
 
 
 def selected_portrait(db: Session, game_id: int) -> Optional[Image]:
@@ -137,7 +137,11 @@ def rewound_character_gallery(db: Session, game_id: int) -> Optional[list[Image]
             setattr(image, "entity_key", f"npc_{image.entity_name}")
         elif (not image.entity_key or image.entity_key == "player_main") and scope is not None:
             if not scope.permits("player", image):
-                continue
+                if not scope.permits("player", image, for_gallery=True):
+                    continue
+                # Legacy clients choose their first player_main or keyless
+                # image by default. Label only this detached gallery response.
+                setattr(image, "entity_key", "player_gallery")
         setattr(image, "prompt_text", row.prompt_text)
         result.append(image)
     return result
@@ -176,7 +180,7 @@ def is_selectable_candidate(db: Session, game_id: int, image_id: int) -> bool:
     """Accept ready portraits from the selected batch or latest staged batch."""
     from src.services.portrait_image_jobs import _origin_is_current
 
-    if not _allowed_portrait_id(db, game_id, image_id):
+    if not _allowed_portrait_id(db, game_id, image_id, for_gallery=True):
         return False
     batches = (
         db.query(PortraitCandidateBatch)
