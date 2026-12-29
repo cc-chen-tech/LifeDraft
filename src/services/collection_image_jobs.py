@@ -18,7 +18,9 @@ from config.prompts._helpers import scene_era_label
 from src.api.schemas import CollectionImageStatus
 from src.api.session_store import GameLoopSession, session_store
 from src.database.models import CollectionImageJob as Job, GameState
-from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SessionLocal
+from src.database.models import (
+    Game, Image, PortraitCandidateBatch, PortraitCandidateSlot, PortraitSelection, SessionLocal,
+)
 from src.database.state_repository import with_saved_profile
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
@@ -29,7 +31,7 @@ from src.services.collection_service import (
     PermissionDeniedError,
 )
 from src.services.image import ImageContentError, ImageProviderServiceError
-from src.services.image.collection_keys import LANDMARK_PREFIX, image_role
+from src.services.image.collection_keys import LANDMARK_PREFIX, visible_card_images
 from src.services.image.ownership import (
     ImageWriteConflict,
     ImageWriteOrigin,
@@ -38,7 +40,6 @@ from src.services.image.ownership import (
 )
 from src.services.image.scene_source import saved_scene_state
 from src.services.image_service import get_image_thread_pool
-from src.services.portrait_selection import selected_portrait
 from src.utils.legacy_data import strip_retired_wealth_keys
 
 logger = logging.getLogger(__name__)
@@ -275,6 +276,36 @@ def _saved_scope(db: Session, game_id: int, source_branch: str) -> str:
     return _story_scope(row[0], {"story_origin": row[1]})
 
 
+def _saved_player_name(db: Session, game_id: int) -> str:
+    """Resolve just the role needed for a completed character receipt."""
+    state, initial = GameState.state_json, Game.initial_state
+    head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).correlate(None)
+    row = (
+        db.query(
+            state["player_name"].as_string(), initial["player_name"].as_string(),
+            state["character_settings"]["player_name"].as_string(),
+            initial["character_settings"]["player_name"].as_string(), GameState.state_id,
+        )
+        .select_from(Game)
+        .outerjoin(GameState, GameState.state_id == head.scalar_subquery())
+        .filter(Game.game_id == game_id)
+        .first()
+    )
+    if row is None:
+        raise EntityNotFoundError("游戏不存在")
+    return str(row[0] or row[1] or (row[2] if row[4] is not None else row[3]) or "")
+
+
+def _card_image(
+    db: Session, game_id: int, kind: str, name: str, player_name: str, *, for_write: bool = False,
+) -> Optional[Image]:
+    for _, _, image in visible_card_images(
+        db, game_id, player_name=player_name, image_type=kind, entity_name=name, for_write=for_write,
+    ):
+        return image
+    return None
+
+
 def image_status(
     db: Session, game_id: int, user_id: int, job_id: str, *, source_branch: str,
 ) -> CollectionImageStatus:
@@ -285,19 +316,12 @@ def image_status(
     result = CollectionImageStatus.model_validate(job, from_attributes=True)
     if job.status == "succeeded":
         # SQLite can reuse an image ID after deletion, even for the same name.
-        image = (
-            db.query(Image)
-            .filter(Image.image_id == job.image_id, image_role(job.entity_type))
-            .populate_existing()
-            .one_or_none()
-            if job.image_id
-            else None
-        )
+        kind = str(job.entity_type)
+        player = _saved_player_name(db, game_id) if kind == "character" else ""
+        image = _card_image(db, game_id, kind, str(job.name), player)
         if (
             image is None
-            or not image.is_active
-            or image.game_id != game_id
-            or image.entity_name != job.name
+            or image.image_id != job.image_id
             or StoredImage.capture(image).fingerprint() != job.result_fingerprint
         ):
             result = result.model_copy(
@@ -356,7 +380,7 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     )
     if not source.attached(command) or not source.persisted(db, command):
         raise ImageWriteConflict()
-    origin = _current_origin(db, command)
+    origin = _current_origin(db, command, state)
     if command.feedback is not None and (
         origin is None
         or (command.image_id is not None and origin.image.image_id != command.image_id)
@@ -393,25 +417,14 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     return Submission(job_id)
 
 
-def _current_origin(db: Session, command: ImageCommand) -> Optional[ImageWriteOrigin]:
+def _current_origin(
+    db: Session, command: ImageCommand, state: PlayerState,
+) -> Optional[ImageWriteOrigin]:
     game = db.get(Game, command.game_id)
     if game is None:
         return None
-    if command.kind == "character":
-        chosen = selected_portrait(db, command.game_id)
-        if chosen is not None and chosen.entity_name == command.name:
-            return ImageWriteOrigin.capture(chosen, game)
-    image = (
-        db.query(Image)
-        .filter(
-            Image.game_id == command.game_id,
-            Image.entity_name == command.name,
-            image_role(command.kind),
-            Image.is_active.is_(True),
-        )
-        .order_by(Image.created_at.desc(), Image.image_id.desc())
-        .first()
-    )
+    player = state.player_name or (state.character_settings or {}).get("player_name", "")
+    image = _card_image(db, command.game_id, command.kind, command.name, player, for_write=True)
     return ImageWriteOrigin.capture(image, game) if image else None
 
 
@@ -458,7 +471,7 @@ def _run(
             if (
                 not source.attached(command)
                 or not source.persisted(db, command)
-                or _current_origin(db, command) != origin
+                or _current_origin(db, command, source.state) != origin
             ):
                 raise ImageWriteConflict()
             db.close()
@@ -468,7 +481,7 @@ def _run(
             # waiting for chapter edits, or a game lock during storage cleanup.
             with source.loop._daily_mutation_lock:
                 _publish(db, job_id, created, command, source, origin, asset)
-            if origin and origin.image.entity_key != "player_main":
+            if origin and (command.kind != "character" or origin.image.entity_key != "player_main"):
                 service.image_service.delete_image_files([origin.image])
         except ImageWriteConflict:
             db.rollback()
@@ -524,7 +537,7 @@ def _publish(
         and asset.game_id == command.game_id
         and command.accepts_candidate(asset)
         and candidate.entity_name == command.name
-        and _current_origin(db, command) == origin
+        and _current_origin(db, command, source.state) == origin
     )
     if not valid or job is None or candidate is None:
         raise ImageWriteConflict()
@@ -534,9 +547,15 @@ def _publish(
         if previous is None:
             raise ImageWriteConflict()
         previous.is_active = False
-        if origin.image.entity_key == "player_main":
-            db.query(PortraitCandidateSlot).filter_by(
-                image_id=origin.image.image_id, status="ready"
+        if command.kind == "character" and origin.image.entity_key == "player_main":
+            batches = select(PortraitCandidateBatch.batch_id).where(
+                PortraitCandidateBatch.game_id == command.game_id,
+                PortraitCandidateBatch.user_id == command.user_id,
+            )
+            db.query(PortraitCandidateSlot).filter(
+                PortraitCandidateSlot.batch_id.in_(batches),
+                PortraitCandidateSlot.image_id == origin.image.image_id,
+                PortraitCandidateSlot.status == "ready",
             ).update({"image_id": asset.image_id}, synchronize_session=False)
             db.query(PortraitSelection).filter_by(
                 game_id=command.game_id, image_id=origin.image.image_id
@@ -547,6 +566,11 @@ def _publish(
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None
     job.result_fingerprint = asset.fingerprint()
     db.flush()
+    # A clock rollback can leave an older active image ahead of this candidate.
+    # Roll back the whole switch while the original still owns its file.
+    visible = _current_origin(db, command, source.state)
+    if visible is None or visible.image != asset:
+        raise ImageWriteConflict()
     with source.session.commit_lock:
         if not source.attached(command):
             raise ImageWriteConflict()

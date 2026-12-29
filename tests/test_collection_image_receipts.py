@@ -580,3 +580,274 @@ async def test_replaced_candidate_cannot_be_published_or_deleted(slow_models, ki
             assert storage.get_full_path(path).exists()
             if origin:
                 assert db.get(Image, origin).is_active
+
+
+@pytest.mark.parametrize("wrong", ["same_name", "other_player", "unselected"])
+@pytest.mark.parametrize("action", ["generate", "redraw", "explicit"])
+async def test_render_and_read_use_the_same_role_and_active_portrait(slow_models, action, wrong):
+    started, release, _ = slow_models
+    release.set()
+    with reader() as (game, _, auth):
+        name = "友人" if wrong == "other_player" else "陆明"
+        base = f"/api/collection/{game}"
+        path = f"{base}/characters/{name}"
+        original = seed_image(game, "character", name) if action != "generate" else None
+        other = seed_image(game, "character", name)
+        with SessionLocal.begin() as db:
+            if original:
+                row = db.get(Image, original)
+                row.entity_key = None  # Legacy unkeyed image on this card.
+                old_url = ImageStorageService().get_image_url(row.storage_path, row.storage_type)
+            hidden = db.get(Image, other)
+            if wrong != "same_name":
+                hidden.entity_key = "player_main"
+            if wrong == "unselected":
+                hidden.metadata_json = {"batch_id": 87, "slot_index": 1}
+            hidden.is_primary = wrong == "other_player"
+            other_path = ImageStorageService().get_full_path(hidden.storage_path)
+        async with asgi(auth) as client:
+            async def visible():
+                response = await client.get(base + "/details")
+                assert response.status_code == 200
+                return next(card["image_url"] for card in response.json()["characters"] if card["name"] == name)
+
+            assert await visible() == (old_url if original else None)
+            if original:
+                options = {"image_id": original} if action == "explicit" else {}
+                response = await client.post(
+                    path + "/regenerate-image", headers=headers(), json={"feedback": "换成浅蓝衣衫", **options}
+                )
+            else:
+                response = await client.post(path + "/generate-image", headers=headers())
+            assert response.status_code == 202
+            job_id = response.json()["data"]["job_id"]
+            receipt = await result(client, base, job_id)
+            assert started.is_set()
+            assert receipt["status"] == "succeeded" and receipt["image_id"] not in {original, other}
+            with SessionLocal() as db:
+                assert db.get(Image, other).is_active
+                assert os.path.isfile(other_path)
+                old = db.get(Image, original) if original else None
+                assert old is None or not old.is_active
+                new = db.get(Image, receipt["image_id"])
+                url = ImageStorageService().get_image_url(new.storage_path, new.storage_type)
+            assert await visible() == url
+            with SessionLocal.begin() as db:
+                db.get(Image, receipt["image_id"]).entity_key = (
+                    "player_main" if name == "友人" else "npc_陆明"
+                )
+            assert (await result(client, base, job_id))["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("kind,name", [
+    ("character", "友人"), ("item", "木盒"), ("landmark", "古桥"),
+])
+@pytest.mark.parametrize("raw", ["{", '{"slot_index":[3]}'])
+async def test_unreadable_card_cannot_acknowledge_a_render_or_start_a_paid_retry(slow_models, kind, name, raw):
+    started, release, _ = slow_models
+    release.set()
+    with reader() as (game, _, auth):
+        image_id = seed_image(game, kind, name)
+        with SessionLocal.begin() as db:
+            db.connection().exec_driver_sql("UPDATE images SET metadata_json=? WHERE image_id=?", (raw, image_id))
+        async with asgi(auth) as client:
+            response = await client.post(
+                f"/api/collection/{game}/{kind}s/{name}/generate-image", headers=headers()
+            )
+            assert response.status_code == 409
+            assert not started.is_set()
+
+
+@pytest.mark.parametrize("source", ["regular", "missing_batch_metadata", "corrupt", "corrupt_with_older"])
+async def test_slot_membership_and_legacy_art_are_not_interchangeable(slow_models, source):
+    from src.database.models import (
+        PortraitCandidateBatch, PortraitCandidateSlot, PortraitImageGenerationJob,
+    )
+
+    started, release, _ = slow_models
+    release.set()
+    with reader() as (game, user, auth):
+        base = f"/api/collection/{game}"
+        older = seed_image(game, "character", "陆明") if source == "corrupt_with_older" else None
+        candidate = seed_image(game, "character", "陆明")
+        with SessionLocal.begin() as db:
+            if older:
+                db.get(Image, older).entity_key = None
+            row = db.get(Image, candidate)
+            row.entity_key = "player_main"
+            row.is_primary = False
+            db.flush()
+            if source == "missing_batch_metadata":
+                job = PortraitImageGenerationJob(
+                    game_id=game, user_id=user, request_json={"operation": "candidate_batch"},
+                    status="succeeded",
+                )
+                db.add(job)
+                db.flush()
+                batch = PortraitCandidateBatch(game_id=game, user_id=user, job_id=job.job_id, mode="fresh")
+                db.add(batch)
+                db.flush()
+                db.add(PortraitCandidateSlot(
+                    batch_id=batch.batch_id, slot_index=1, image_id=candidate, status="ready",
+                ))
+            if source.startswith("corrupt"):
+                db.connection().exec_driver_sql(
+                    "UPDATE images SET metadata_json=? WHERE image_id=?", ("{", candidate)
+                )
+        async with asgi(auth) as client:
+            page = await client.get(base + "/details")
+            assert page.status_code == 200
+            player = next(card for card in page.json()["characters"] if card["name"] == "陆明")
+            assert bool(player["image_url"]) == (source in ("regular", "corrupt_with_older"))
+            response = await client.post(base + "/characters/陆明/generate-image", headers=headers())
+            if source == "corrupt":
+                if response.status_code == 202:
+                    await result(client, base, response.json()["data"]["job_id"])
+                assert response.status_code == 409 and not started.is_set()
+                return
+            assert response.status_code == 202
+            receipt = await result(client, base, response.json()["data"]["job_id"])
+            assert receipt["status"] == "succeeded"
+            if source == "missing_batch_metadata":
+                assert started.is_set() and receipt["image_id"] != candidate
+            else:
+                assert not started.is_set() and receipt["image_id"] == (older or candidate)
+
+
+async def test_a_previous_selection_stops_being_a_current_receipt_even_if_it_remains_active(slow_models):
+    from src.database.models import PortraitSelection
+
+    started, _, _ = slow_models
+    with reader() as (game, _, auth):
+        base = f"/api/collection/{game}"
+        first, second = (seed_image(game, "character", "陆明") for _ in range(2))
+        with SessionLocal.begin() as db:
+            for image_id in (first, second):
+                db.get(Image, image_id).entity_key = "player_main"
+            db.add(PortraitSelection(game_id=game, image_id=first, is_user_selected=True))
+        async with asgi(auth) as client:
+            response = await client.post(base + "/characters/陆明/generate-image", headers=headers())
+            assert response.status_code == 202
+            job_id = response.json()["data"]["job_id"]
+            assert (await result(client, base, job_id))["image_id"] == first
+            with SessionLocal.begin() as db:
+                db.get(PortraitSelection, game).image_id = second
+            assert (await result(client, base, job_id))["status"] == "cancelled"
+            assert not started.is_set()
+
+
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize("kind,name", [("character", "陆明"), ("character", "友人"), ("item", "木盒")])
+async def test_clock_rollback_cannot_publish_an_invisible_redraw(slow_models, kind, name, sync):
+    from datetime import datetime, timedelta
+
+    started, release, _ = slow_models
+    release.set()
+    with reader() as (game, _, auth):
+        base = f"/api/collection/{game}"
+        images = [seed_image(game, kind, name) for _ in range(2)]
+        files = {}
+        storage = ImageStorageService()
+        with SessionLocal.begin() as db:
+            for hours, image_id in zip((3, 2), images):
+                image = db.get(Image, image_id)
+                if name == "陆明":
+                    image.entity_key = "player_main"
+                image.created_at = datetime.utcnow() + timedelta(hours=hours)
+                path = storage.get_full_path(image.storage_path)
+                files[path] = path.read_bytes()
+            first = db.get(Image, images[0])
+            expected = storage.get_image_url(first.storage_path, first.storage_type)
+        async with asgi(auth) as client:
+            async def visible():
+                page = await client.get(base + "/details")
+                assert page.status_code == 200
+                return next(c["image_url"] for c in page.json()[kind + "s"] if c["name"] == name)
+
+            assert await visible() == expected
+            options = headers()
+            if sync:
+                options.pop("Prefer")
+            response = await client.post(
+                f"{base}/{kind}s/{name}/regenerate-image", headers=options, json={"feedback": "换成蓝色"}
+            )
+            assert response.status_code == (409 if sync else 202)
+            job_id = options["X-Operation-ID"]
+            receipt = await result(client, base, job_id)
+            assert started.is_set() and receipt["status"] == "cancelled" and not receipt["image_id"]
+            with SessionLocal() as db:
+                job = db.get(CollectionImageJob, job_id)
+                assert job.status == "cancelled" and job.image_id is None and job.active_key is None
+                rows = db.query(Image).filter_by(game_id=game).all()
+                assert {row.image_id for row in rows} == set(images) and all(row.is_active for row in rows)
+            assert await visible() == expected
+            assert all(path.read_bytes() == data for path, data in files.items())
+
+
+async def test_item_with_a_stray_portrait_key_cannot_outrank_the_latest_item(slow_models):
+    slow_models[1].set()
+    with reader() as (game, _, auth):
+        base = f"/api/collection/{game}"
+        older, current = (seed_image(game, "item", "木盒") for _ in range(2))
+        with SessionLocal.begin() as db:
+            stale = db.get(Image, older)
+            stale.entity_key, stale.is_primary = "player_main", True
+            item = db.get(Image, current)
+            url = ImageStorageService().get_image_url(item.storage_path, item.storage_type)
+        async with asgi(auth) as client:
+            page = await client.get(base + "/details")
+            assert page.json()["items"][0]["image_url"] == url
+            response = await client.post(
+                base + "/items/木盒/regenerate-image", headers=headers(), json={"feedback": "换成蓝色"}
+            )
+            assert response.status_code == 202
+            assert (await result(client, base, response.json()["data"]["job_id"]))["status"] == "succeeded"
+            with SessionLocal() as db:
+                assert db.get(Image, older).is_active and not db.get(Image, current).is_active
+
+
+@pytest.mark.parametrize("kind,name", [("character", "陆明"), ("item", "木盒")])
+async def test_redraw_only_rebinds_the_same_games_portrait_slots(slow_models, kind, name):
+    from src.database.models import (
+        Game, PortraitCandidateBatch, PortraitCandidateSlot, PortraitImageGenerationJob, PortraitSelection,
+    )
+
+    slow_models[1].set()
+    with reader() as (game, user, auth), reader() as (other, stranger, _):
+        base = f"/api/collection/{game}"
+        current = seed_image(game, kind, name)
+        batches = []
+        with SessionLocal.begin() as db:
+            db.get(Image, current).entity_key = "player_main"
+            db.add(PortraitSelection(game_id=game, image_id=current, is_user_selected=True))
+            sibling = Game(user_id=user, initial_state={})
+            db.add(sibling)
+            db.flush()
+            for game_id, owner in (
+                (game, user), (sibling.game_id, user), (other, stranger), (game, stranger)
+            ):
+                job = PortraitImageGenerationJob(
+                    game_id=game_id, user_id=owner, request_json={"operation": "candidate_batch"},
+                    status="succeeded",
+                )
+                db.add(job)
+                db.flush()
+                batch = PortraitCandidateBatch(game_id=game_id, user_id=owner, job_id=job.job_id, mode="fresh")
+                db.add(batch)
+                db.flush()
+                batches.append(batch.batch_id)
+                db.add(PortraitCandidateSlot(
+                    batch_id=batch.batch_id, slot_index=1, image_id=current, status="ready",
+                ))
+        async with asgi(auth) as client:
+            response = await client.post(
+                f"{base}/{kind}s/{name}/regenerate-image", headers=headers(), json={"feedback": "换成蓝色"}
+            )
+            assert response.status_code == 202
+            receipt = await result(client, base, response.json()["data"]["job_id"])
+            assert receipt["status"] == "succeeded" and receipt["image_id"] != current
+        expected = receipt["image_id"] if kind == "character" else current
+        with SessionLocal() as db:
+            bound = [db.get(PortraitCandidateSlot, (batch_id, 1)).image_id for batch_id in batches]
+            assert bound == [expected, current, current, current]
+            assert db.get(PortraitSelection, game).image_id == expected

@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import unquote
 
-from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from config.prompts._helpers import scene_era_label
@@ -18,9 +17,9 @@ from config.prompts._helpers import scene_era_label
 from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
+from src.database.models import CollectionImageJob, Game
+from src.services.image.collection_keys import image_role, visible_card_images
 from src.services.image.reference_source import read_reference
-from src.database.models import CollectionImageJob, Game, PortraitSelection
-from src.services.image.collection_keys import image_role
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
@@ -137,6 +136,12 @@ class CollectionService:
         player_state: PlayerState,
     ) -> List[CharacterCollectionItem]:
         """构建人物列表。"""
+        if not player_state.player_name:
+            from src.database.state_repository import snapshot_profile
+
+            initial = snapshot_profile(self.db, game_id, {}).get("player_name")
+            if isinstance(initial, str) and initial:
+                player_state = player_state.model_copy(update={"player_name": initial})
         characters = []
         added_names: set[str] = set()
         character_settings = player_state.character_settings or {}
@@ -149,7 +154,10 @@ class CollectionService:
         }
 
         # 批量获取所有 character 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "character")
+        image_cache = self._get_entity_images_batch(
+            game_id, "character",
+            player_name=player_state.player_name or character_settings.get("player_name", ""),
+        )
 
         # 0. 添加主角
         player_char = self._build_player_character(
@@ -250,7 +258,9 @@ class CollectionService:
         if image_cache is not None:
             image_url, image_generated = image_cache.get(player_name, (None, False))
         else:
-            image_url, image_generated = self._get_entity_image(game_id, "character", player_name)
+            image_url, image_generated = self._get_entity_image(
+                game_id, "character", player_name, player_name=player_name
+            )
 
         # 处理可能的嵌套字典
         age_val = self._extract_nested_value(character_settings.get("age"), "age")
@@ -410,81 +420,24 @@ class CollectionService:
         return landmarks
 
     def _get_entity_images_batch(
-        self,
-        game_id: int,
-        image_type: str,
+        self, game_id: int, image_type: str, *, player_name: str = "",
     ) -> Dict[str, Tuple[Optional[str], bool]]:
-        """批量获取某类型所有实体的图片信息。
-
-        一次性查询 game_id + image_type 下所有 is_active=True 的图片，
-        避免在循环中逐个查询导致 N+1 问题。
-
-        Args:
-            game_id: 游戏ID
-            image_type: 图片类型 (character/item/landmark)
-
-        Returns:
-            Dict[entity_name, (image_url, image_generated)]
-        """
-        order: list[Any] = [ImageModel.created_at.desc(), ImageModel.image_id.desc()]
-        if image_type == "character":
-            # A selected protagonist can be older than the other ready candidates.
-            selected = select(PortraitSelection.image_id).where(
-                PortraitSelection.game_id == game_id
-            ).scalar_subquery()
-            order.insert(
-                0,
-                case(
-                    (ImageModel.image_id == selected, 2),
-                    ((ImageModel.entity_key == "player_main") & ImageModel.is_primary.is_(True), 1),
-                    else_=0,
-                ).desc(),
+        """批量读取卡片图片，按快照相同的身份和优先级选择。"""
+        return {
+            name: (self.image_service.get_image_url(image), True)
+            for _, name, image in visible_card_images(
+                self.db, game_id, image_type=image_type, player_name=player_name
             )
-        images = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                image_role(image_type),
-                ImageModel.is_active.is_(True),
-            )
-            .order_by(*order)
-            .all()
-        )
-
-        result: Dict[str, Tuple[Optional[str], bool]] = {}
-        for img in images:
-            entity_name = str(img.entity_name)
-            # 只保留每个实体最新的一张（已按 created_at desc 排序）
-            if entity_name not in result:
-                result[entity_name] = (self.image_service.get_image_url(img), True)
-        return result
+        }
 
     def _get_entity_image(
-        self,
-        game_id: int,
-        image_type: str,
-        entity_name: str,
+        self, game_id: int, image_type: str, entity_name: str, *, player_name: str = "",
     ) -> Tuple[Optional[str], bool]:
-        """获取实体图片信息。
-
-        保留此方法以兼容其他调用点。
-
-        Returns:
-            (image_url, image_generated) 元组
-        """
-        images = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                image_role(image_type),
-                ImageModel.entity_name == entity_name,
-                ImageModel.is_active.is_(True),
-            )
-            .order_by(ImageModel.created_at.desc(), ImageModel.image_id.desc())
-            .all()
-        )
-        if images:
-            return self.image_service.get_image_url(images[0]), True
+        """单卡片读取和列表使用同一查询。"""
+        for _, _, image in visible_card_images(
+            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name
+        ):
+            return self.image_service.get_image_url(image), True
         return None, False
 
     def _extract_nested_value(self, value: Any, key: str) -> Any:

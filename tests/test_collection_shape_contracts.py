@@ -1,30 +1,15 @@
 """No-provider collection response shape contracts."""
 
+import pytest
+from sqlalchemy.orm import Session
+
 from src.game.state import PlayerState
 from src.services.collection_service import CollectionService
-import pytest
 
-pytestmark = [pytest.mark.unit]
-
+pytestmark = [pytest.mark.integration]
 
 
-class _EmptyQuery:
-    def filter(self, *_args):
-        return self
-
-    def order_by(self, *_args):
-        return self
-
-    def all(self):
-        return []
-
-
-class _EmptyDb:
-    def query(self, *_args):
-        return _EmptyQuery()
-
-
-def test_collection_preserves_source_precedence_nested_fields_and_empty_image_state():
+def test_collection_preserves_source_precedence_nested_fields_and_empty_image_state(db_session: Session) -> None:
     state = PlayerState(
         player_name="林岚",
         character_settings={
@@ -42,7 +27,7 @@ def test_collection_preserves_source_precedence_nested_fields_and_empty_image_st
         characters={"陈舟": {"role": "同事", "relationship_desc": "项目搭档", "affinity": 72}},
     )
 
-    response = CollectionService(_EmptyDb()).get_collection(18, state)
+    response = CollectionService(db_session).get_collection(18, state)
 
     assert [character.name for character in response.characters] == ["林岚", "陈舟", "母亲"]
     player, npc, key_person = response.characters
@@ -58,8 +43,8 @@ def test_collection_preserves_source_precedence_nested_fields_and_empty_image_st
     assert response.total_characters == 3
 
 
-def test_collection_image_info_handles_player_key_person_family_and_unknown_shapes():
-    service = CollectionService(_EmptyDb())
+def test_collection_image_info_handles_player_key_person_family_and_unknown_shapes(db_session: Session) -> None:
+    service = CollectionService(db_session)
     state = PlayerState(
         player_name="林岚",
         character_settings={
@@ -86,8 +71,8 @@ def test_collection_image_info_handles_player_key_person_family_and_unknown_shap
     assert unknown.description == "一个叫陌生人的人"
 
 
-def test_collection_relationship_shapes_and_era_defaults_remain_backward_compatible():
-    service = CollectionService(_EmptyDb())
+def test_collection_relationship_shapes_and_era_defaults_remain_backward_compatible(db_session: Session) -> None:
+    service = CollectionService(db_session)
 
     assert service._extract_key_people([{"name": "阿南"}, "invalid", {"name": "阿北"}]) == [
         {"name": "阿南"},
