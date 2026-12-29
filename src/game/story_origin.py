@@ -357,4 +357,18 @@ def rebase_draft_story_origin(
     updated["narrative_style_id"] = None
     updated["current_event_data"] = None
     updated["resume_view"] = None
+
+    # The ledger normally only merges new roles. An origin change replaces
+    # the source profile itself. Refresh only previously materialized names:
+    # a new draft may still be waiting for its occupation or player name.
+    ledger = updated.get("continuity_ledger")
+    if isinstance(ledger, dict) and ledger.get("immutable_identities"):
+        from src.game.continuity_ledger import ContinuityLedger
+
+        fresh = ContinuityLedger()
+        fresh.seed_authoritative_identities(updated)
+        ledger["immutable_identities"] = {
+            name: identity for name, identity in fresh.immutable_identities.items()
+            if name in ledger["immutable_identities"]
+        }
     return updated
