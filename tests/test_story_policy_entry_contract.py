@@ -583,3 +583,26 @@ def test_safe_first_day_template_never_claims_to_be_model_output(monkeypatch, ob
     assert event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
     for pair in observed("selected", [("safe_first_day", "accept")]):
         assert pair["model"] == "other"
+
+
+@pytest.mark.parametrize("text,warning", [
+    ("点击存档按钮", True),
+    ("点击 『存档』 按钮", True),
+    ("他说，点击《存档》按钮", False),
+    ("他念出“点击存档按钮”", False),
+    ("Click End Turn to continue.", True),
+    ("Press the Save button on the recorder", False),
+])
+def test_option_shadow_compares_one_final_set_without_changing_choices(text, warning, observed):
+    choices = json.loads(OPTIONS)["options"]
+    choices[2]["text"] = text
+    with local_provider(json.dumps({"options": choices[:2]}), json.dumps({"options": choices[2:]})) as (
+        generator, calls
+    ):
+        event = generator.generate_options_only(STORY, player_state=_STATE)
+        assert [choice.text for choice in event.options] == [choice["text"] for choice in choices]
+        assert len(calls) == 2 and event.event_description == STORY
+    for pair in observed("options", [("daily", "accept")]):
+        assert pair["new_action"] == ("warn" if warning else "accept")
+        assert pair.get("reason") == ("game_control" if warning else None)
+        assert text not in json.dumps(pair, ensure_ascii=False)

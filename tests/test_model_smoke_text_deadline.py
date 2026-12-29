@@ -389,3 +389,27 @@ def test_transient_option_rate_limit_that_recovers_is_allowed():
         assert len(requests) == len(events) == 5
         assert [event["error_kind"] for event in events] == [None, None, "rate_limit", None, None]
         assert model_smoke._build_report([result], events, "start")["status"] == "passed"
+
+
+@pytest.mark.parametrize("index,text,blocked", [
+    (0, "Click on the Save button", True),
+    (1, "Read “Click on End Turn” aloud", False),
+    (2, "Click on the Save button on the recorder", False),
+    (0, "Click the Save button.", True),
+    (1, "Tap Save Game", True),
+    (2, "Click End Turn to continue.", True),
+    (2, "Read “Click End Turn” aloud", False),
+    (2, "Press the Save button on the recorder", False),
+    (2, "Refuse to click Save", False),
+])
+def test_smoke_identifies_whole_interface_options_without_a_prose_retry(index, text, blocked):
+    choices = json.loads(OPTIONS)
+    choices["options"][index]["text"] = text
+    with text_endpoint((OPENING, FOLLOWING, json.dumps(choices), STRUCTURED)) as (gen, calls, events, _):
+        result = run_check(gen, None)
+        report = model_smoke._build_report([result], events, "start")
+        assert result["outcome"] == report["status"] == ("failed" if blocked else "passed")
+        assert len(calls) == len(events) == (3 if blocked else 4)
+        if blocked:
+            assert result["error_message"] == "InterfaceOptionError"
+        assert text not in json.dumps(report, ensure_ascii=False)

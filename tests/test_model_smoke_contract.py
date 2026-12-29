@@ -501,6 +501,7 @@ def test_safe_opening_is_playable_but_does_not_pass_model_quality_release_gate()
         ("safe", 2, "includes_local"),
         ("model", 3, "model"),
         ("supplement", 4, "model"),
+        ("command", 4, "invalid"),
         ("partial", 4, "includes_local"),
         ("none", 4, "includes_local"),
         ("empty", 3, "includes_local"),
@@ -534,6 +535,7 @@ def test_daily_smoke_reports_source_in_check_and_summary(
         responses = {
             "model": [OPTIONS],
             "supplement": [pair, last],
+            "command": [pair, json.dumps({"options": [{**choices[2], "text": "点击存档按钮"}]})],
             "partial": [pair, pair],
             "none": [missing, missing],
             "empty": [""],
@@ -558,6 +560,12 @@ def test_daily_smoke_reports_source_in_check_and_summary(
     assert len(endpoint.requests) == expected_calls
     assert len(checks) == 1 and emitted == checks == report["checks"]
     result = checks[0]
+    if case == "command":
+        assert result["outcome"] == report["status"] == "failed"
+        assert result["error_message"] == "InterfaceOptionError"
+        assert "点击存档按钮" not in json.dumps(report, ensure_ascii=False)
+        assert not (tmp_path / "smoke-browser-session.json").exists()
+        return
     assert result["details"]["persisted"] and result["details"]["options"] == 3
     assert result["details"]["delivery_mode"] == ("safe_first_day" if fallback else "model")
     assert report["model_events"]["fallback_count"] == 0

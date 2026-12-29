@@ -9,7 +9,7 @@ import secrets
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import Context, ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from queue import Full, Queue
 from threading import Lock, Thread
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 if TYPE_CHECKING:
     from src.ai.budgets import CallCategory, GenerationCallTracker, NarrativeBudget
     from src.ai.consistency_validator import ValidationResult
+    from src.ai.models import EventOption
     from src.ai.story_policy import StoryCandidate
 
 _LOG = logging.getLogger("diagnostic.story_policy_shadow")
@@ -48,6 +49,7 @@ _ENTRIES = {
     "continuation",
 }
 _PHASES = {
+    "options",
     "normalize",
     "quick",
     "review",
@@ -94,6 +96,7 @@ class _Pair:
     quality: str
     candidate: StoryCandidate
     deadline: float
+    options: tuple[str, ...] = field(default=(), repr=False)
 
 
 def _percent() -> int:
@@ -134,6 +137,16 @@ def _compare(pair: _Pair, dropped: int) -> dict[str, Any]:
         "outcome": "timeout",
     }
     try:
+        if pair.options:
+            from src.ai.story_cache import is_interface_option
+
+            if monotonic() < pair.deadline:
+                warning = any(map(is_interface_option, pair.options))
+                if monotonic() < pair.deadline:
+                    payload.update(outcome="compared", new_action="warn" if warning else "accept")
+                    if warning:
+                        payload["reason"] = "game_control"
+            return payload
         from src.ai.story_policy import evaluate_story
 
         if monotonic() < pair.deadline:
@@ -281,6 +294,7 @@ def observe_story(
     protected_prefix: str = "",
     required_people: Optional[Union[list[str], set[str]]] = None,
     review: Optional[ValidationResult] = None,
+    options: Optional[list[EventOption]] = None,
     deadline: Optional[float] = None,
 ) -> None:
     """Sample a paired gate, never store live validators, request IDs or the mutable tracker."""
@@ -294,6 +308,16 @@ def observe_story(
         if entry not in _ENTRIES or phase not in _PHASES or old_action not in _ACTIONS:
             return
         state = state or {}
+        option_texts: tuple[str, ...] = ()
+        if phase == "options":
+            if not options or len(options) != 3:
+                return
+            option_texts = tuple(option.text for option in options)
+            if any(type(value) is not str or len(value) > 200 for value in option_texts):
+                return
+            state = {"timeline": state.get("timeline")}
+            if budget and budget.operation == "rewrite":
+                entry = "rewrite"
         if prefetch_state is not None:
             source = prefetch_state if isinstance(prefetch_state, dict) else vars(prefetch_state)
             keys = ("player_name", "age", "character_settings", "next_age_day", "timeline")
@@ -387,6 +411,7 @@ def observe_story(
                 quality if quality in {"fast", "expert", "master"} else "other",
                 candidate,
                 expires if deadline is None else min(expires, deadline),
+                option_texts,
             )
         )
     except Exception:
