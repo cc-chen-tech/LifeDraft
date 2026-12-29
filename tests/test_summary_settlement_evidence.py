@@ -745,8 +745,23 @@ def test_omission_keeps_both_sides_of_an_exchange_across_the_period(language, ki
         draft = join([event, *tail, coda])
         assert size(draft) == cap + 1
     text, bonus = _settle(kind, language, record, draft, earlier=earlier)
-    assert fact in text and text.endswith(coda)
     assert not bonus
+    if where == "quoted":
+        assert text.endswith(join([fact, coda]))
+        return
+    # A different middle could be the correction of the opening claim.
+    # The recorded event is not evidence that any draft sentence may go.
+    fallback = "本周平静地度过了。" if zh else "This week passed quietly."
+    assert text == (fallback if kind == "week" else "")
+
+    # At the exact limit, keep everything including the original middle,
+    # decision and ending. Do not insert absent material from the record.
+    within = draft.replace("一大早", "清晨", 1) if zh else draft.replace("that morning", "today", 1)
+    assert size(within) == cap
+    text, bonus = _settle(kind, language, record, within, earlier=earlier)
+    assert fact in text and text.endswith(coda)
+    assert text == within and extra not in text
+    assert bonus == ({"mood": 9} if kind == "week" else {})
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -850,9 +865,9 @@ def test_a_one_unit_overflow_does_not_split_hearsay_from_a_correction(signed, la
     earlier = {"event_description": join(past)}
     current = {"event_description": join([first, second]), "story_continuation": result}
     text, bonus = _settle("week", language, current, draft, earlier)
-    # The only safe cut here is between episodes. No sentence of the
-    # newer one may go, and no detached part of the older one may remain.
-    assert text == join([first, second, result])
+    # A separate record may still introduce or qualify the next one.
+    # With no exact duplicate, the existing safe failure path applies.
+    assert text == ("本周平静地度过了。" if zh else "This week passed quietly.")
     assert claim not in text and truth not in text and lead not in text
     assert not bonus
 
@@ -938,8 +953,9 @@ def test_shortening_cannot_start_inside_the_last_episode(kind, language, prior, 
         if copies == 2:
             assert refusal in text and text.endswith(result)
             assert text.count(quote) >= 1
-        elif prior:
-            assert text == join([event, result])
+        else:
+            fallback = "本周平静地度过了。" if zh else "This week passed quietly."
+            assert text == (fallback if kind == "week" else "")
 
 
 @pytest.mark.parametrize("kind", ["week", "month"])
@@ -962,3 +978,98 @@ def test_deduplicating_the_end_does_not_spend_an_unprinted_ellipsis(kind, langua
     entry = {"event_description": scene, "story_continuation": ending}
     text, bonus = _settle(kind, language, entry, join([expected, ending]))
     assert text == expected and not bonus
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("signed", [False, True])
+@pytest.mark.parametrize("anchor", ["none", "same_claim", "same_ending", "duplicate"])
+def test_a_paraphrase_has_no_verified_cut_between_rumor_and_correction(language, kind, signed, anchor):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    claim = "房东告诉街坊，她已经续签了租约。" if zh else "The landlord told the neighbors she had signed a new lease."
+    truth = "其实未签。" if zh else "She had not."
+    recorded = "林岚澄清了传言，自己并未续约。" if zh else "Mara denied the rumor about renewing her lease."
+    if signed:
+        claim = "房东告诉街坊，她已经拒绝续签租约。" if zh else "The landlord told the neighbors she had refused the renewal."
+        truth = "其实已签。" if zh else "She had signed."
+        recorded = "林岚澄清了传言，自己确实续了约。" if zh else "Mara refuted the claim and produced her signed lease."
+    lead = "林岚在档案馆等到了同事。" if zh else "Mara met a colleague at the archive."
+    last = "她收好文件回到了店里。" if zh else "She returned to the shop with her documents."
+    copies = [claim] * (2 if anchor == "duplicate" else 1)
+    cap = resolve_information_budget(kind, language).target_max
+    gap = cap + 1 - measure_narrative_length(join([lead, *copies, truth, last]), language)
+    phrase = "两人按日期仔细核对档案里的每一笔开支，" if zh else "They carefully checked every invoice in the file "
+    lead = ((phrase * 20)[:gap - 1] + "，" if zh else " ".join((phrase * 30).split()[:gap]) + " ") + lead
+    draft = join([lead, *copies, truth, last])
+    assert measure_narrative_length(draft, language) == cap + 1
+    record = {
+        "event_description": claim if anchor == "same_claim" else recorded,
+        "story_continuation": last if anchor == "same_ending" else recorded,
+    }
+    result, bonus = _settle(kind, language, record, draft)
+    assert not bonus
+    assert claim not in result or truth in result
+    if anchor == "duplicate":
+        assert result.count(claim) == 1 and truth in result and result.endswith(last)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("rumor", [False, True])
+def test_matching_opening_and_result_do_not_authorize_importing_an_old_claim(language, kind, prior, rumor):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    first = "雨停了。" if zh else "The rain stopped."
+    old = "她在租约上签了字。" if zh else "She signed the lease."
+    if rumor:
+        old = "街坊都说她已经签好了租约。" if zh else "Everyone said she had signed the lease."
+    fact = "她亲口澄清，她没有签字。" if zh else "She denied the rumor. She had refused to sign."
+    last = "她收好文件回到店里。" if zh else "She put the papers away and went back to the shop."
+    record = {"event_description": join([first, old]), "story_continuation": last}
+    earlier = None
+    if prior:
+        earlier = {"event_description": first, "story_continuation": old}
+        record["event_description"] = old
+    cap = resolve_information_budget(kind, language).target_max
+    gap = cap + 1 - measure_narrative_length(join([first, fact, last]), language)
+    clause = "她和同事在柜台边仔细核对着记录，" if zh else "She and her colleague checked each line "
+    center = (clause * 32)[:gap - 1] + "。" if zh else " ".join((clause * 32).split()[:gap]) + "."
+    draft = join([first, center, fact, last])
+    assert measure_narrative_length(draft, language) == cap + 1
+    text, bonus = _settle(kind, language, record, draft, earlier=earlier)
+    assert old not in text and not bonus
+    assert last not in text or fact in text
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("delta", [0, 1])
+@pytest.mark.parametrize("custom", [False, True])
+def test_previous_record_can_frame_the_next_as_fiction(language, kind, delta, custom):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    frame = "以下仅是她小说里的虚构情节，现实中她没有签字。" if zh else (
+        "The next scene is fiction. She never signed the lease in real life."
+    )
+    claim = "她在租约上签了字。" if zh else "She signed the lease."
+    end = "她拿起了文件。" if zh else "She picked up her papers."
+    earlier = {"event_description": frame}
+    if custom:
+        earlier.update(choice="继续写小说" if zh else "Continue the novel", is_custom=True)
+    cap = resolve_information_budget(kind, language).target_max
+    gap = cap + delta - measure_narrative_length(join([frame, claim, end]), language)
+    clause = "同事在柜台边仔细核对每一项记录，" if zh else "Her colleague checked each entry "
+    context = (clause * 48)[:gap - 1] + "。" if zh else " ".join((clause * 48).split()[:gap]) + "."
+    event = join([claim, context])
+    draft = join([frame, event, end])
+    assert measure_narrative_length(draft, language) == cap + delta
+    record = {"event_description": event, "story_continuation": end}
+    text, bonus = _settle(kind, language, record, draft, earlier=earlier)
+    if delta:
+        assert claim not in text or frame in text
+        assert not bonus
+    else:
+        assert text == draft
+        assert bonus == ({"mood": 9} if kind == "week" else {})

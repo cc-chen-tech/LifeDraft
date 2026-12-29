@@ -12,19 +12,17 @@ class PeriodSource(NamedTuple):
     # Only these two fields can certify surviving prose after a safety edit.
     event: str = ""
     outcome: str = ""
-    # The full period informs omissions, never reconstruction or rewards.
-    context: tuple[tuple[str, str, str], ...] = ()
+    choice: str = ""
     custom: bool = False
 
 
 def weekly_source(rounds: list[dict[str, Any]]) -> PeriodSource:
     if not rounds or rounds[-1].get("status", "committed") != "committed":
         return PeriodSource()
-    context = tuple(weekly_originals(row) for row in rounds)
-    event, outcome, choice = context[-1]
+    event, outcome, choice = weekly_originals(rounds[-1])
     if rounds[-1].get("transition_text") or (choice and not outcome):
-        return PeriodSource(context=context)
-    return PeriodSource(event, outcome, context, bool(rounds[-1].get("is_custom")))
+        return PeriodSource()
+    return PeriodSource(event, outcome, choice, bool(rounds[-1].get("is_custom")))
 
 
 def monthly_source(stories: list[str], decisions: list[dict[str, Any]]) -> PeriodSource:
@@ -32,20 +30,17 @@ def monthly_source(stories: list[str], decisions: list[dict[str, Any]]) -> Perio
         return PeriodSource()
     if decisions and len(stories) != len(decisions):
         return PeriodSource()
-    episodes = []
-    for index, story in enumerate(stories):
-        row = decisions[index] if decisions else {}
-        _, recorded, choice = weekly_originals(row)
-        outcome = recorded if story.endswith(recorded) else ""
-        event = story[:-len(outcome)].rstrip() if outcome else story
-        episodes.append((event, recorded, choice))
-    context = tuple(episodes)
+    row = decisions[-1] if decisions else {}
+    _, recorded, choice = weekly_originals(row)
+    last = stories[-1]
+    outcome = recorded if last.endswith(recorded) else ""
+    event = last[:-len(outcome)].rstrip() if outcome else last
     # A transition may be the same bridge for very different decisions.
     if row.get("transition_text") or row.get("status", "committed") != "committed":
-        return PeriodSource(context=context)
+        return PeriodSource()
     if choice and not outcome:
-        return PeriodSource(context=context)
-    return PeriodSource("" if row.get("_summary_only") else event, outcome, context, bool(row.get("is_custom")))
+        return PeriodSource()
+    return PeriodSource("" if row.get("_summary_only") else event, outcome, choice, bool(row.get("is_custom")))
 
 
 def _verified_units(text: str, *, ordinary: bool = False) -> list[str]:
@@ -64,37 +59,8 @@ def _verified_units(text: str, *, ordinary: bool = False) -> list[str]:
     return parts
 
 
-def _protected_units(parts: list[str], source: PeriodSource) -> tuple[set[int], set[int], set[int]]:
-    """Protect the current exchange and prefer omitting older episodes as a unit."""
-    protected: set[int] = set()
-    supported: set[int] = set()
-    joined: set[int] = set()
-    for index, (event, outcome, choice) in enumerate(source.context):
-        represented = []
-        for i, part in enumerate(parts):
-            if part in event:
-                represented.append(i)
-                supported.add(i)
-            if part in outcome or (choice and choice in part):
-                protected.update((i - 1, i))
-        # A quoted command can follow a refusal anywhere in the scene.
-        # Keep adjacent distinct lines of *each* source scene together.
-        if index == len(source.context) - 1:
-            protected.update(represented[-2:])
-        for a, b in zip(represented, represented[1:]):
-            if a + 1 == b:
-                joined.add(b)
-    # A paraphrased exchange bracketed by verified events does not gain
-    # independent sentence boundaries just because the wording changed.
-    if supported:
-        for i in range(min(supported) + 1, max(supported)):
-            if i not in supported and i - 1 not in supported:
-                joined.add(i)
-    return protected, supported, joined
-
-
-def _ordinary_excerpt(text: str, budget: InformationBudget, source: PeriodSource) -> str:
-    """Remove the smallest interior span outside the recorded action and its context."""
+def _compact_duplicates(text: str, budget: InformationBudget) -> str:
+    """A record boundary cannot prove two passages are independent."""
     language = "zh" if budget.unit == "characters" else "en"
     marker = "……" if language == "zh" else " … "
     total = measure_narrative_length(text, language)
@@ -132,62 +98,7 @@ def _ordinary_excerpt(text: str, budget: InformationBudget, source: PeriodSource
                 return reduced
             break
 
-    # Each possible cut is a boundary *between* atomic groups. Removing
-    # a claim without its correction must never be a cheaper option.
-    protected, supported, joined = _protected_units(parts, source)
-    edges = [i for i in range(len(parts) + 1) if i not in joined]
-    # Prefix counts keep long sequences of short lines linear even when
-    # every possible omission must cover hundreds of sentences.
-    weights = [0]
-    novelty = [0]
-    evidence = [0]
-    for j, size in enumerate(sizes):
-        weights.append(weights[-1] + size)
-        novelty.append(novelty[-1] + int(j == 0 or parts[j] != parts[j - 1]))
-        evidence.append(evidence[-1] + int(j in supported))
-    left = 1
-    candidates = []
-    for i in range(1, len(edges) - 2):
-        begin, end = edges[i], edges[i + 1]
-        if any(j in protected for j in range(begin, end)):
-            left = i + 1
-            continue
-        while left < i and weights[end] - weights[edges[left + 1]] >= excess:
-            left += 1
-        start = edges[left]
-        removed = weights[end] - weights[start]
-        if excess <= removed <= total - budget.target_min:
-            candidates.append((
-                novelty[end] - novelty[start], evidence[end] - evidence[start],
-                removed, abs(start + end - len(parts)), start, end - 1,
-            ))
-    if not candidates:
-        # Starting later is safe only at a proven episode boundary. A
-        # match on either side of a cut can come from the very same record.
-        if len(source.context) < 2 or not source.event or source.custom:
-            return ""
-        event = _verified_units(source.event)
-        outcome = _verified_units(source.outcome)
-        if not event or not outcome:
-            return ""
-        split = len(parts) - len(event) - len(outcome)
-        if (split <= 0 or split not in edges or parts[split:] != event + outcome
-                or any(i in protected for i in range(split))):
-            return ""
-        older = source.context[-2][0]
-        if parts[:split] != _verified_units(older):
-            return ""
-        suffix = text[starts[split]:]
-        if (measure_narrative_length(suffix, language) > budget.compression_threshold
-                or not usable_summary(suffix) or find_unsafe_professional_claims(suffix)):
-            return ""
-        return suffix
-    *_, left, right = min(candidates)
-    candidate = text[:ends[left - 1]] + marker + text[starts[right + 1]:]
-    if (measure_narrative_length(candidate, language) > budget.compression_threshold
-            or not usable_summary(candidate) or find_unsafe_professional_claims(candidate)):
-        return ""
-    return candidate
+    return ""
 
 
 def _exchange(event: list[str], choice: str, outcome: str, language: str) -> list[str]:
@@ -211,7 +122,7 @@ def recover_period(
     """Never turn detached dialogue into an outcome or award a replacement excerpt."""
     language = "zh" if budget.unit == "characters" else "en"
     join = ("" if language == "zh" else " ").join
-    excerpt = _ordinary_excerpt(text, budget, source)
+    excerpt = _compact_duplicates(text, budget)
     if excerpt:
         return excerpt, False
     verified = _verified_units(source.outcome or source.event)
@@ -231,7 +142,7 @@ def recover_period(
     # All retained units exactly reproduce one confirmed outcome, including
     # any attribution and reversal. A prior abstract or transition never qualifies.
     exact = bool(source.outcome) and ordinary == verified
-    choice = source.context[-1][2] if source.context else ""
+    choice = source.choice
     confirmed = bool(not source.custom and choice and source.outcome and choice.strip() == source.outcome.strip())
     if unresolved and source.outcome and not confirmed:
         event = _verified_units(source.event)
@@ -290,5 +201,5 @@ def recover_period(
     if not usable_summary(candidate) or find_unsafe_professional_claims(candidate):
         return "", False
     if measure_narrative_length(candidate, language) > budget.compression_threshold:
-        return _ordinary_excerpt(candidate, budget, source), False
+        return _compact_duplicates(candidate, budget), False
     return candidate, exact and not source.event and not choice and not unresolved
