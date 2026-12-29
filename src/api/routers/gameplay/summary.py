@@ -50,7 +50,7 @@ async def clear_session_for_debug(
     user_id: Optional[int] = Depends(get_current_user_optional),
 ) -> dict[str, str]:
     """Debug: Clear session for specified game, simulating session expiry."""
-    session_store.remove(game_id, user_id)
+    await session_store.clear_current(game_id, user_id)
     logger.debug(f"Cleared session for game_id={game_id}, user_id={user_id}")
     return {"message": f"Session cleared for game {game_id}"}
 

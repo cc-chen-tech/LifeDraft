@@ -1,5 +1,7 @@
 """GameLoop session store — manages in-memory GameLoop instances per user session."""
 
+import asyncio
+from contextlib import ExitStack
 import hashlib
 import logging
 import threading
@@ -312,6 +314,35 @@ class SessionStore:
                 logger.info(f"Session removed: {key}")
                 return True
         return False
+
+    async def clear_current(self, game_id: int, user_id: Optional[int]) -> bool:
+        """Clear only the requested attachment without stalling unrelated readers."""
+        key = self.make_key(game_id, user_id)
+        with self._lock:
+            owner = self._sessions.get(key)
+            if owner is None:
+                return False
+            # put() replaces the coordinator on rebind, even for A -> B -> A.
+            attachment = owner.event_generation
+
+        retry_delay = 0.002
+        while True:
+            with self._lock, ExitStack() as held:
+                if self._sessions.get(key) is not owner or owner.event_generation is not attachment:
+                    return False
+                # Same order as _retire_locked. Never wait while holding the registry.
+                for lock in (owner.commit_lock, getattr(owner.game_loop, "_period_commit_lock", None)):
+                    if lock is not None:
+                        if not lock.acquire(blocking=False):
+                            break
+                        held.callback(lock.release)
+                else:
+                    self._retire_locked(key)
+                    return True
+            # Cancelling to_thread cannot stop a worker blocked on a commit lock.
+            # Back off outside all locks and recheck the attachment on every wake.
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(0.032, retry_delay * 2)
 
     def replace_if_current(
         self, session: GameLoopSession, loop: GameLoop, replacement: GameLoopSession,
