@@ -307,6 +307,7 @@ class SummaryGenerator:
         temperature: float = 0.7,
         evidence: Optional[list[str]] = None,
         settling_period: bool = False,
+        on_declined: Optional[Callable[[], None]] = None,
         intermediate: bool = False,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
@@ -349,6 +350,10 @@ class SummaryGenerator:
             text, _ = self._checked_candidate(
                 summary, budget, intermediate=intermediate, allow_envelope=True, settling_period=settling_period,
             )
+            # Transport errors and partial windows use the same display fallback.
+            # Signal only an explicit refusal of the final, parsed draft.
+            if not text and settling_period and not intermediate and on_declined is not None:
+                on_declined()
             return text or fallback
         except Exception as exc:
             logger.warning("Display summary failed error_type=%s", type(exc).__name__)
@@ -966,6 +971,7 @@ class SummaryGenerator:
         language: str = "zh",
         game_date_info: Optional[Dict[str, Any]] = None,
         is_current: Optional[Callable[[], bool]] = None,
+        on_declined: Optional[Callable[[], None]] = None,
     ) -> str:
         """
         Generate a summary for the past 4 weeks.
@@ -994,6 +1000,7 @@ class SummaryGenerator:
             evidence=evidence,
             settling_period=True,
             is_current=is_current,
+            on_declined=on_declined,
             prompt=prompt,
             language=language,
             fallback=(

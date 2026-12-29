@@ -187,6 +187,7 @@ class PlayerDataMixin:
 
     # Four-week summaries - generated every 4 weeks
     four_week_summaries: list = Field(default_factory=list)
+    four_week_rejections: Dict[str, Any] = Field(default_factory=dict, repr=False)
 
     # Yearly summaries - generated every 48 weeks
     yearly_summaries: list = Field(default_factory=list)
@@ -388,6 +389,11 @@ class PlayerDataMixin:
         """Ensure relationship values are within bounds."""
         return {name: max(0, min(100, affinity)) for name, affinity in v.items()}
 
+    @field_validator("four_week_rejections", mode="before")
+    @classmethod
+    def validate_four_week_rejections(cls, value: Any) -> Dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
     @field_validator("world_projection_state", mode="before")
     @classmethod
     def validate_world_projection_state(cls, value: Any) -> Dict[str, Any]:
@@ -411,6 +417,8 @@ class PlayerDataMixin:
         data["world_model_data"] = sanitize_world_model_financial_authority(
             data.get("world_model_data")
         )
+        if not data.get("four_week_rejections"):
+            data.pop("four_week_rejections", None)
         if not data.get("collection_exclusions"):
             data.pop("collection_exclusions", None)
         if not data.get("save_branch"):
@@ -444,6 +452,7 @@ class PlayerDataMixin:
             "scene_versions",
             "story_history",
             "four_week_summaries",
+            "four_week_rejections",
             "yearly_summaries",
             "weekly_summaries",
             "emotional_arc_history",
