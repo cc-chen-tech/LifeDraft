@@ -5,7 +5,8 @@ from threading import Event, RLock
 import random
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional, Union
+from uuid import uuid4
 
 from config.feature_flags import get_feature
 from config.settings import settings
@@ -33,6 +34,22 @@ from src.game.yearly_summary import YearlySummaryGenerator
 from src.mcp.relationship_service import RelationshipMCPService
 
 logger = logging.getLogger(__name__)
+
+
+class _DeclineReceipt(NamedTuple):
+    end: int
+    attempt: str
+
+
+class _PeriodWrite(NamedTuple):
+    key: str
+    cancelled: Event
+    result: Union[Dict[str, Any], _DeclineReceipt]
+
+    def current(self, token: Event) -> bool:
+        if token is not self.cancelled or self.cancelled.is_set():
+            return False
+        return isinstance(self.result, dict) or get_feature("four_week_retry_limit")
 
 
 class GameLoop(RoundSystemMixin):
@@ -120,8 +137,10 @@ class GameLoop(RoundSystemMixin):
         self._period_postprocessor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="period-summary"
         )
+        self._period_commit_lock = RLock()
         self._period_cancelled = Event()
         self._daily_postprocess_persist_callback: Optional[Callable[[], bool]] = None
+        self._pending_period: Optional[_PeriodWrite] = None
         # Choice settlement and current-day replacement share one commit lock so
         # a slow rewrite/regeneration cannot resurrect an already-settled day.
         self._daily_mutation_lock = RLock()
@@ -460,6 +479,9 @@ class GameLoop(RoundSystemMixin):
         # Another worker may already have enriched the same chapter. Do not
         # repeat that work or claim a later settlement's independent retry.
         outstanding = self._pending_daily_work(saved)
+        if self.player_state is not None and get_feature("four_week_retry_limit"):
+            # A second session may have declined another draft since the cold receipt.
+            self.player_state.four_week_rejections = deepcopy(saved.four_week_rejections)
         self._retry_pending_daily_postprocessing({
             key: source for key, source in prior.items() if outstanding.get(key) == source
         })
@@ -483,12 +505,15 @@ class GameLoop(RoundSystemMixin):
 
     def cancel_period_summaries(self) -> None:
         """Prevent retired saves from calling the model for the next segment."""
-        self._period_cancelled.set()
+        with self._period_commit_lock:
+            self._period_cancelled.set()
 
     def resume_period_summaries(self) -> None:
         """An old in-flight reduction keeps its cancelled token across reattachment."""
         # Projection recovery may attach a lightweight loop before any
         # postprocessing workers have been initialized.
+        if not hasattr(self, "_period_commit_lock"):
+            self._period_commit_lock = RLock()
         if not hasattr(self, "_period_cancelled") or self._period_cancelled.is_set():
             self._period_cancelled = Event()
 
@@ -630,12 +655,36 @@ class GameLoop(RoundSystemMixin):
         else:
             self._process_period(record, state)
 
+    @property
+    def _approved_period(self) -> Optional[tuple[str, Dict[str, Any]]]:
+        """Only approved prose, never a refusal, can cross a chapter boundary."""
+        pending = self._pending_period
+        if pending and isinstance(pending.result, dict):
+            return pending.key, pending.result
+        return None
+
     def _process_period(self, record: Dict[str, Any], state: PlayerState) -> None:
         event_id = record.get("event_id")
+        persisted = None
+
+        def publish(pending: _PeriodWrite) -> None:
+            # The reduction holds the mutation lock from source check through save.
+            nonlocal persisted
+            self._pending_period = pending
+            try:
+                persisted = self._persist_daily_postprocess_state()
+            finally:
+                self._pending_period = None
+
         try:
-            if self._generate_daily_milestone_summaries(record, source_state=state):
-                if self.player_state is state and not self._persist_daily_postprocess_state():
-                    logger.warning("Period summary persistence unconfirmed for %s", event_id)
+            if not self._generate_daily_milestone_summaries(record, source_state=state, on_result=publish):
+                return
+            if persisted is None:
+                if self.player_state is not state:
+                    return
+                persisted = self._persist_daily_postprocess_state()
+            if not persisted:
+                logger.warning("Period summary persistence unconfirmed for %s", event_id)
         except Exception as exc:
             logger.warning("Period summary retry deferred for %s (%s)", event_id, type(exc).__name__)
 
@@ -679,11 +728,13 @@ class GameLoop(RoundSystemMixin):
         )
 
     def _generate_daily_milestone_summaries(
-        self, record: Dict[str, Any], *, source_state: Optional[PlayerState] = None
+        self, record: Dict[str, Any], *, source_state: Optional[PlayerState] = None,
+        on_result: Optional[Callable[[_PeriodWrite], None]] = None,
     ) -> bool:
         """Return False when an in-flight summary lost its source window."""
         from src.game.daily_enrichment import (
-            daily_decision, daily_prose, settled_record_identity, summary_source, summary_window,
+            daily_decision, daily_prose, four_week_declines, four_week_key,
+            settled_record_identity, summary_source, summary_window,
         )
         from src.services.life_history import is_completed_day
 
@@ -726,13 +777,23 @@ class GameLoop(RoundSystemMixin):
             ):
                 return False
 
+            key = None
+            if (not yearly and state.timeline_version == 2 and (end + 1) % 28 == 0
+                    and isinstance(self.ai_generator, EventGenerator) and get_feature("four_week_retry_limit")):
+                key = four_week_key(state, self.language, end, source)
+                if key and len(four_week_declines(state, end, key)) >= 2:
+                    return False
+
         date_info = {
             "start_date": (state.timeline or {}).get("start_date"),
             "current_date": record.get("story_date"),
             "completed_days": end + 1,
             "timeline_version": 2,
         }
-        guard = {"is_current": current} if isinstance(self.ai_generator, EventGenerator) else {}
+        guard: dict[str, Any] = {"is_current": current} if isinstance(self.ai_generator, EventGenerator) else {}
+        declined = Event() if key else None
+        if declined is not None:
+            guard["on_declined"] = declined.set
         if not yearly:
             summary_text = self.ai_generator.generate_four_week_summary(
                 [daily_prose(item) for item in records],
@@ -799,17 +860,29 @@ class GameLoop(RoundSystemMixin):
             if source != summary_source(*summary_window(state, start, end, yearly), yearly):
                 return False
             if not usable_summary(summary_text):
+                if (key and on_result is not None and cancelled is not None
+                        and declined is not None and declined.is_set()):
+                    # Only the same chapter can commit this attempt. Never stage it on live state.
+                    on_result(_PeriodWrite(key, cancelled, _DeclineReceipt(end, uuid4().hex)))
+                    return current()
                 raise ValueError("incomplete_period_summary")
-            store_period(
-                target(),
-                {
-                    "start_day": start,
-                    "end_day": end,
-                    "summary": summary_text,
-                    "date_info": date_info,
-                    "timeline_version": 2,
-                },
-            )
+            item = {
+                "start_day": start,
+                "end_day": end,
+                "summary": summary_text,
+                "date_info": date_info,
+                "timeline_version": 2,
+            }
+            if key and on_result is not None and cancelled is not None:
+                # A reattached loop must not inherit an old worker's cancelled result.
+                on_result(_PeriodWrite(key, cancelled, item))
+                if not current():
+                    return False
+                if already_stored():
+                    return True
+            if not yearly:
+                state.four_week_rejections.pop(str(end), None)
+            store_period(target(), item)
             return True
 
     def generate_weekly_event(

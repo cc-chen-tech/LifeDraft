@@ -1,8 +1,10 @@
 """Apply a single day's derived story data without rewinding later days."""
 
+import hashlib
+import json
 from collections import defaultdict
 from copy import deepcopy
-from typing import Any
+from typing import Any, Optional
 
 from src.ai.professional_risk import is_display_correction
 from src.ai.summary_quality import usable_summary
@@ -14,6 +16,42 @@ from src.game.state import PlayerState
 from src.game.world_model_updater import WorldModelUpdater
 from src.services.entity_recognition_materializer import materialize_recognized_entities
 from src.services.life_history import completed_days, life_history
+
+
+# Bump when the final acceptance policy changes, so a corrected policy can recover old windows.
+_FOUR_WEEK_POLICY = 1
+
+
+def four_week_key(state: PlayerState, language: str, end: int, source: tuple[Any, ...]) -> Optional[str]:
+    window = (_FOUR_WEEK_POLICY, language, state.save_branch or "original", end, source)
+    try:
+        raw = json.dumps(window, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    except (ValueError, TypeError, RecursionError):
+        # An older non-canonical input must never block summary generation.
+        return None
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def four_week_declines(state: PlayerState, end: int, key: str) -> list[str]:
+    saved = state.four_week_rejections.get(str(end))
+    if not isinstance(saved, dict) or saved.get("source") != key:
+        return []
+    attempts = saved.get("attempts")
+    if not isinstance(attempts, list) or len(attempts) > 2 or not all(
+        isinstance(tag, str) and len(tag) == 32 and not set(tag).difference("0123456789abcdef")
+        for tag in attempts
+    ):
+        return []
+    return list(dict.fromkeys(attempts))
+
+
+def merge_four_week_declines(state: PlayerState, end: int, key: str, attempts: list[str]) -> None:
+    """Count distinct rejected drafts, even if two workers started with the same state."""
+    if attempts:
+        prior = four_week_declines(state, end, key)
+        state.four_week_rejections[str(end)] = {
+            "source": key, "attempts": list(dict.fromkeys(prior + attempts))[:2],
+        }
 
 
 def settled_record_identity(record: dict[str, Any]) -> tuple[Any, ...]:
