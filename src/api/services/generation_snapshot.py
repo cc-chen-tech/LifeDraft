@@ -24,6 +24,7 @@ from src.game.daily_enrichment import settled_record_identity
 from src.game.daily_generation_intent import is_complete_daily_event, pending_daily_choices
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 from src.game.game_loop import GameLoop
+from src.game.weekly_choices import weekly_body_complete, weekly_source
 from src.game.state import PlayerState
 from src.game.story_edit import StoryEditConflict, require_source_event, story_source_digest
 
@@ -104,6 +105,20 @@ def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
             if settled_record_identity(a) != settled_record_identity(b):
                 return False
     return True
+
+
+def _matches_choice_row(raw: Any, state: PlayerState) -> bool:
+    snapshot = state.to_dict()
+    if raw == snapshot:
+        return True
+    # A confirmed weekly rewind may carry private image ownership metadata
+    # outside PlayerState. Never project away the event or the branch identity.
+    return bool(
+        state.save_branch and not is_daily_timeline(state) and isinstance(raw, dict)
+        and raw.get("save_branch") == state.save_branch
+        and raw.get("current_event_data") == state.current_event_data
+        and PlayerState.from_dict(raw).to_dict() == snapshot
+    )
 
 
 def _saved_state(db: Session, game_id: int) -> PlayerState:
@@ -220,13 +235,7 @@ class GenerationSnapshot:
         self.draft.player_state = self.source.model_copy(deep=True)
         self.draft.current_event = copy.deepcopy(self.loop.current_event)
 
-    def restore_daily_choices(self) -> GameEvent:
-        """Restore the exact published set, never guess from a text-only cache."""
-        from src.ai.option_generator import published_option_key
-
-        partial = pending_daily_choices(self.source)
-        if partial is None or partial != self.draft.current_event or self.draft.player_state is None:
-            raise EventGenerationConflict(STALE)
+    def _choice_sources(self) -> list[Any]:
         with SessionLocal() as db:
             rows = (
                 db.query(GameState.state_id, GameState.state_json)
@@ -234,8 +243,63 @@ class GenerationSnapshot:
                 .filter(GameState.game_id == self.game_id, Game.user_id == self.session.user_id)
                 .order_by(GameState.state_id.desc()).limit(2).all()
             )
-        if not rows or rows[0].state_json != self.source.to_dict():
+        if not rows or not _matches_choice_row(rows[0].state_json, self.source):
             raise EventGenerationConflict(STALE)
+        return list(rows)
+
+    def restore_weekly_choices(self) -> GameEvent:
+        """Reuse only an exact prior publication. Never consult the text-only cache."""
+        from src.ai.option_generator import published_option_key
+
+        partial = weekly_source(self.source)
+        state = self.draft.player_state
+        invalid = StoryGenerationFailure(
+            "Unverified weekly chapter", failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE
+        )
+        if partial is None or partial != self.draft.current_event or state is None:
+            raise invalid
+        rows = self._choice_sources()
+        previous = rows[1].state_json if len(rows) == 2 else None
+        raw = previous.get("current_event_data") if isinstance(previous, dict) else None
+        restore_ids = (rows[0].state_id, None)
+        if (
+            isinstance(previous, dict) and isinstance(raw, dict) and raw.get("options") != []
+            and dict(previous, current_event_data=dict(raw, options=[])) == rows[0].state_json
+        ):
+            try:
+                event = GameEvent.model_validate(raw, strict=True)
+            except ValueError as exc:
+                raise invalid from exc
+            labels = {published_option_key(o.text) for o in event.options}
+            if (
+                event.model_dump(exclude_unset=True) != raw
+                or not weekly_body_complete(event.event_description, self.draft.language)
+                or not all(labels) or len(labels) != len(event.options)
+                or not all(o.effects for o in event.options)
+            ):
+                raise invalid
+            self.draft.current_event = event
+            state.current_event_data = raw
+            restore_ids = (rows[0].state_id, rows[1].state_id)
+        else:
+            generated = self.draft.generate_round_event()
+            if generated is None or generated.event_description != partial.event_description:
+                raise invalid
+            event = generated
+        if not self.save(state, restore_ids=restore_ids):
+            raise StoryGenerationFailure(
+                "Choices could not be restored", failure_code=GenerationFailureCode.PERSISTENCE_FAILED
+            )
+        return event
+
+    def restore_daily_choices(self) -> GameEvent:
+        """Restore the exact published set, never guess from a text-only cache."""
+        from src.ai.option_generator import published_option_key
+
+        partial = pending_daily_choices(self.source)
+        if partial is None or partial != self.draft.current_event or self.draft.player_state is None:
+            raise EventGenerationConflict(STALE)
+        rows = self._choice_sources()
         previous = rows[1].state_json if len(rows) == 2 else None
         raw = previous.get("current_event_data") if isinstance(previous, dict) else None
         try:
@@ -273,7 +337,7 @@ class GenerationSnapshot:
             )
         return event
 
-    def save(self, candidate: PlayerState, *, restore_ids: Optional[tuple[int, int]] = None) -> bool:
+    def save(self, candidate: PlayerState, *, restore_ids: Optional[tuple[int, Optional[int]]] = None) -> bool:
         """Recheck the branch under the database lock, never during provider I/O."""
         live = self.loop.player_state
 
@@ -289,19 +353,20 @@ class GenerationSnapshot:
             ):
                 return False
             if restore_ids is not None:
-                # The previous save point can be deleted without moving the head.
-                # Lock that exact row until the restored choices are committed.
-                published = (
-                    db.query(GameState.state_json)
-                    .filter_by(game_id=self.game_id, state_id=restore_ids[1])
-                    .with_for_update().scalar()
-                )
                 if (
-                    published != candidate.to_dict()
-                    or self.loop.current_event != pending_daily_choices(live)
+                    self.loop.current_event != (pending_daily_choices(live) or weekly_source(live))
                     or self.source.to_dict() != live.to_dict()
                 ):
                     return False
+                if restore_ids[1] is not None:
+                    # The prior save point can disappear without moving the head.
+                    published = (
+                        db.query(GameState.state_json)
+                        .filter_by(game_id=self.game_id, state_id=restore_ids[1])
+                        .with_for_update().scalar()
+                    )
+                    if not _matches_choice_row(published, candidate):
+                        return False
             # Generation can update the cast and storylines. Preserve disjoint
             # worker changes, and fail closed if both sides changed a field.
             for field in type(candidate).model_fields:

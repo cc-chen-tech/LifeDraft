@@ -1717,3 +1717,241 @@ def test_weekly_visible_choices_only_before_first_display(game: Any, source: str
         assert [o.likely_choice for o in event.options] == [
             True, case == "two_flags" and source != "fresh", False
         ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("scenario", [
+    "published", "fresh", "long", "english", "undated", "fragment", "long_fragment",
+    "missing_id", "already_chosen", "provider_failure", "damaged_prior",
+    "missing_menu", "broken_menu", "tiny", "cut_quote", "prior_fragment",
+    "single", "question", "quote", "open_quote", "prior_open_quote", "single_fresh",
+])
+def test_weekly_choices_repair_does_not_replace_the_saved_chapter(
+    game: Any, client: Any, stream: bool, scenario: str,
+) -> None:
+    from src.ai.models import GameEvent, StoryDeliveryNotice
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", False)
+    text = "于谦展开旧舆图，重新核对粮道。\n\n边地来的信使走到窗边，低声说出夜间的所见。于谦没有追问，转身将那封文书收入木盒。"
+    language = "en" if scenario == "english" else "zh"
+    if language == "en":
+        text = "Mara opened the ledger. She counted the coins and put them away."
+    elif scenario.startswith("long"):
+        text = STORY
+    if scenario.endswith("fragment"):
+        text = text[:-1] + "，她看着"
+    elif scenario == "tiny":
+        text = "他。"
+    elif scenario == "cut_quote":
+        text += "他转头问：“"
+    elif scenario in ("single", "single_fresh"):
+        text = "林岚亲手把书店大门的两把钥匙交给了房东。"
+    elif scenario == "question":
+        text = "“你准备明天把钥匙交还给房东吗？”"
+    elif scenario == "quote":
+        text = "“她把书店的钥匙交给了房东。”"
+    elif scenario.endswith("open_quote"):
+        text = "林岚说：“明天，我把书店的钥匙交给房东。"
+    options = json.loads(OPTIONS)["options"]
+    if language == "en":
+        for row, label in zip(options, ["Check the figures", "Open the door", "Ask for more time"]):
+            row["text"] = label
+    fresh = scenario in ("fresh", "long", "english", "undated", "single_fresh")
+    published = scenario in ("published", "single", "question", "quote")
+    replies: list[Any] = [json.dumps({"options": options})] if fresh else []
+    if scenario == "provider_failure":
+        replies = [400]
+    with origin(*replies, day=None, language=language) as (loop, game_id, user, calls):
+        event = GameEvent(
+            revision=8, event_description=text, options=options,
+            delivery_notice=StoryDeliveryNotice(summary="原提示", reason="保留原通知", attempts_used=2),
+        ).model_dump()
+        state = loop.player_state
+        if published or scenario in ("damaged_prior", "prior_fragment", "prior_open_quote"):
+            old = json.loads(json.dumps(event))
+            if scenario == "damaged_prior":
+                old["options"][0]["text"] = "\u200b"
+            state.current_event_data = old
+            assert get_game_db().save_game_progress(game_id, state)
+        partial = dict(event, options=[])
+        if scenario == "missing_id":
+            partial.pop("event_id")
+        if scenario == "missing_menu":
+            partial.pop("options")
+        if scenario == "broken_menu":
+            partial["options"] = [{"text": "缺少前期资料"}]
+        if scenario == "undated":
+            partial.pop("story_date")
+        if scenario == "already_chosen":
+            state.decision_history.append({"event_id": event["event_id"], "choice": "核对粮道"})
+        state.current_event_data = partial
+        assert get_game_db().save_game_progress(game_id, state)
+        before = snapshot(game_id, user)
+        loop.load_game(before, resume_workers=False)
+        session = session_store.put(game_id, loop, user_id=user, language=language)
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        try:
+            if scenario != "provider_failure":
+                session.set_cached_options(state.week, state.current_round, list(reversed(event["options"])), text)
+            visible = client.get(path + "/state", headers=headers).json()["current_event"]
+            assert visible["event_description"] == text and visible["options"] == []
+            response = (
+                client.get(path + "/event", headers=headers) if stream
+                else client.post(path + "/event-sync", headers=headers)
+            )
+            after = snapshot(game_id, user)
+            assert len(calls) == len(replies)
+            if not fresh and not published:
+                assert "error" in response.text if stream else response.status_code >= 400
+                assert before == after
+                return
+            assert visible == dict(event, options=[])
+            assert response.status_code == 200 and event["event_id"] in response.text
+            expected = dict(event, revision=event["revision"] + int(fresh))
+            assert after["current_event_data"] == expected
+            assert client.post(path + "/event-sync", headers=headers).json() == expected
+            assert len(calls) == len(replies)
+        finally:
+            session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("change", ["event_id", "revision", "story_date"])
+def test_weekly_choice_cache_follows_the_exact_saved_source(game: Any, change: str) -> None:
+    from src.ai.models import RecoverableGameEvent
+
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", False)
+    first = json.loads(OPTIONS)["options"]
+    with origin(OPTIONS, json.dumps({"options": list(reversed(first))}), day=None) as (
+        loop, game_id, user, calls,
+    ):
+        partial = RecoverableGameEvent(event_description=STORY, revision=2)
+        state = loop.player_state
+        state.current_event_data = partial.model_dump()
+        db = get_game_db()
+        assert db.save_game_progress(game_id, state)
+        before = snapshot(game_id, user)
+        session = GameLoopSession(loop, game_id, user)
+        loop.load_game(before, resume_workers=False)
+        event = loop.generate_round_event(session=session)
+        loop.load_game(before, resume_workers=False)
+        assert event and loop.generate_round_event(session=session) == event and len(calls) == 1
+        assert event.event_id == partial.event_id and event.revision == partial.revision + 1
+        raw = partial.model_dump()
+        raw[change] = {"event_id": "other", "revision": 3, "story_date": "1421-04-11"}[change]
+        loop.player_state.current_event_data = raw
+        assert db.save_game_progress(game_id, loop.player_state)
+        loop.load_game(snapshot(game_id, user), resume_workers=False)
+        updated = loop.generate_round_event(session=session)
+        assert updated and len(calls) == 2
+        assert updated.event_id == raw["event_id"] and updated.story_date == raw["story_date"]
+        assert updated.revision == raw["revision"] + 1
+        assert updated.options == list(reversed(event.options))
+
+
+def test_weekly_choices_after_an_actual_rewind_keep_the_branch(game: Any, client: Any) -> None:
+    from src.ai.models import RecoverableGameEvent
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+    from src.database.save_point_repository import SavePointRepository
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", False)
+    with origin(OPTIONS, day=None) as (loop, game_id, user, calls):
+        db = get_game_db()
+        partial = RecoverableGameEvent(event_description=STORY, revision=2)
+        state = loop.player_state
+        state.current_event_data = partial.model_dump()
+        point = db.create_save_point(game_id, user, state)
+        assert point is not None
+        original, _ = SavePointRepository().select_save_point(point, user)
+        assert original and db.save_game_progress(game_id, state, restore=original)
+        assert state.save_branch
+        loop.load_game(snapshot(game_id, user), resume_workers=False)
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        try:
+            response = client.post(
+                f"/api/games/{game_id}/event-sync", headers={"Authorization": f"Bearer {create_token(user)}"}
+            )
+            assert response.status_code == 200 and len(calls) == 1
+            after = snapshot(game_id, user)
+            assert after["save_branch"] == state.save_branch
+            assert after["current_event_data"] == response.json()
+            assert dict(response.json(), options=[]) == dict(partial.model_dump(), revision=partial.revision + 1)
+        finally:
+            session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("scenario", ["exact", "repeated", "changed"])
+@pytest.mark.parametrize("revision", [1, 8])
+def test_weekly_choices_repair_does_not_rebind_an_old_click(
+    game: Any, client: Any, stream: bool, scenario: str, revision: int,
+) -> None:
+    from src.ai.models import GameEvent
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", False)
+    replies = [] if scenario == "exact" else [OPTIONS]
+    with origin(*replies, STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY, day=None) as (
+        loop, game_id, user, calls,
+    ):
+        prior = json.loads(OPTIONS)["options"]
+        prior[0]["text"] = "保持城门关闭"
+        chapter = GameEvent(event_description=STORY, revision=revision, options=prior).model_dump()
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+
+        def reload() -> None:
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+            session_store.remove(game_id, user)
+            loop.load_game(snapshot(game_id, user), resume_workers=False)
+            session_store.put(game_id, loop, user_id=user, language="zh")
+
+        try:
+            loop.player_state.current_event_data = chapter
+            reload()
+            visible = client.post(path + "/event-sync", headers=headers).json()
+            assert visible == chapter
+            loop.player_state.current_event_data = dict(chapter, options=[])
+            if scenario == "changed":
+                loop.player_state.life_vision = "核查粮道和关防"
+            reload()
+            if scenario == "repeated":
+                reload()
+            assert client.post(path + "/event-sync", headers=headers).status_code == 200
+            after = snapshot(game_id, user)
+            current = after["current_event_data"]
+            route = path + ("/choice" if stream else "/choice-sync")
+            if scenario == "exact":
+                assert current == visible
+            else:
+                for payload in (
+                    {"option_index": 0, "event_id": visible["event_id"], "revision": visible["revision"]},
+                    {"option_index": 0},
+                ):
+                    stale = client.post(route, headers=headers, json=payload)
+                    assert "error" in stale.text if stream else stale.status_code == 409
+                    assert len(calls) == 1 and snapshot(game_id, user) == after
+                assert current["event_id"] == visible["event_id"] and current["revision"] == revision + 1
+                assert current["options"][0]["text"] != visible["options"][0]["text"]
+            response = client.post(route, headers=headers, json={
+                "option_index": 0, "event_id": current["event_id"], "revision": current["revision"],
+            })
+            assert response.status_code == 200 and len(calls) == len(replies) + 4
+            record = snapshot(game_id, user)["decision_history"][-1]
+            assert record["choice"] == current["options"][0]["text"]
+        finally:
+            session_store.remove(game_id, user)

@@ -866,10 +866,15 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                     game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id,
                     source_digest=operation.key.source_digest,
                 )
-                if isinstance(operation.key, EventGenerationKey) and operation.key.restoring_daily_choices:
+                if isinstance(operation.key, EventGenerationKey) and (
+                    operation.key.restoring_daily_choices or operation.key.resolved_mode == "weekly_choices"
+                ):
                     if transaction is None:
                         raise EventGenerationConflict(STALE)
-                    event = transaction.restore_daily_choices()
+                    event = (
+                        transaction.restore_daily_choices() if operation.key.restoring_daily_choices
+                        else transaction.restore_weekly_choices()
+                    )
                     committed = True
                     note_existing(options_only=True)
                     operation.publish_story(event.event_description)
@@ -978,7 +983,17 @@ def get_or_start_round_event_generation(
             "ensure_current",
             last_event_id,
         )
+    from src.game.weekly_choices import weekly_choices_pending
+
     key = build_event_generation_key(game_id, game_loop)
+    if weekly_choices_pending(game_loop.player_state):
+        event = game_loop.current_event
+        if event is None or event.options:
+            raise EventGenerationConflict(STALE)
+        key = replace(
+            key, resolved_mode="weekly_choices", base_event_id=event.event_id,
+            base_revision=event.revision, source_digest=story_source_digest(event, game_loop.player_state.save_branch),
+        )
     operation, should_start = session.event_generation.get_or_create(key)
     if should_start:
         _get_sse_thread_pool().submit(
