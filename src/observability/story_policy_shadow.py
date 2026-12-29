@@ -282,6 +282,7 @@ def observe_story(
     required_people: Optional[Union[list[str], set[str]]] = None,
     review: Optional[ValidationResult] = None,
     deadline: Optional[float] = None,
+    edit_source: str = "",
 ) -> None:
     """Sample a paired gate, never store live validators, request IDs or the mutable tracker."""
     try:
@@ -358,7 +359,15 @@ def observe_story(
         if any(type(n) is not str or len(n) > 80 for n in people):
             return
         oversize = len(text) > ABSOLUTE_MAX_NARRATIVE_CHARS
+        # An edit with an unavailable source must not look like a new generation.
+        original = None
+        if entry in {"rewrite", "selection"}:
+            original = edit_source if (
+                not oversize and type(edit_source) is str
+                and len(edit_source) <= ABSOLUTE_MAX_NARRATIVE_CHARS
+            ) else ""
         candidate = StoryCandidate(
+            edit_source=original,
             text="" if oversize else text,
             absolute_overflow=oversize,
             language=language if language in {"zh", "en"} else "other",

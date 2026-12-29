@@ -323,7 +323,10 @@ def test_comparison_uses_real_legacy_gate_without_adding_calls_or_changing_text(
 
 
 @pytest.mark.integration
-def test_daily_rewrite_uses_current_age_in_shadow_without_changing_sqlite_or_option_count(caplog):
+@pytest.mark.parametrize("inherited", [False, True])
+def test_daily_rewrite_uses_current_age_in_shadow_without_changing_sqlite_or_option_count(
+    caplog, inherited,
+):
     from scripts.model_smoke import _create_owned_fixture
     from src.database.db import GameDatabase
     from src.database.models import engine
@@ -336,7 +339,9 @@ def test_daily_rewrite_uses_current_age_in_shadow_without_changing_sqlite_or_opt
     state = PlayerState(**_STATE)
     segment = "他伫立着久久没有说话。"
     original = "于谦登上城楼。\n\n" + segment + "\n\n城外又传来一阵马蹄声。"
-    revised = original.replace(segment, "于谦今年三十五岁。")
+    if inherited:
+        original += "于谦今年三十五岁。"
+    revised = original.replace(segment, "他抬头望去。" if inherited else "于谦今年三十五岁。")
     event = GameEvent(
         event_description=original,
         **_OPTIONS,
@@ -362,7 +367,7 @@ def test_daily_rewrite_uses_current_age_in_shadow_without_changing_sqlite_or_opt
     assert (gate["entry"], gate["old_action"], gate["new_action"], gate["reason"]) == (
         "selection",
         "accept",
-        "block",
+        "warn" if inherited else "block",
         "fact",
     )
     assert len(calls) == 2 and result.revision == 2

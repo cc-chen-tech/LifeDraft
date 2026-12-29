@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
+from functools import lru_cache, partial
 from typing import Literal, Optional
 
 from src.ai.budgets import ABSOLUTE_MAX_NARRATIVE_CHARS, NarrativeBudget, measure_narrative_length
 from src.ai.daily_opening import DAILY_HEADING_PREFIX, DAILY_PARAGRAPH_SEPARATOR, resembles_daily_title
 from src.ai.ending_review import needs_ending_review
 from src.ai.narrative_body import is_plain_narrative
-from src.ai.narrative_evidence import asserted_clause_matches, mask_quoted_passages, sentence_evidence
+from src.ai.narrative_evidence import (
+    _CLAUSE,
+    asserted_clause_matches,
+    mask_quoted_passages,
+    sentence_evidence,
+)
 from src.ai.professional_risk import find_unsafe_professional_claims
 
 
@@ -33,6 +41,8 @@ class StoryCandidate:
     confirmed_conflict: bool = False
     invalid_review: bool = False
     advisory: bool = False
+    # None is not an edit. An empty string denotes an edit without a usable source.
+    edit_source: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -76,19 +86,133 @@ _AGE = re.compile(
 )
 
 
-def _conflicts(candidate: StoryCandidate) -> bool:
+def _edit_number(raw: str) -> Optional[int]:
+    from src.game.continuity_ledger import _chinese_number
+
+    if len(raw) > 4:
+        return None
+    if raw.isdecimal():
+        return int(raw)
+    # The legacy parser tolerates malformed tens. Never promote those to evidence.
+    if "十" in raw and not re.fullmatch("[^十]?十[^十]?", raw):
+        return None
+    return _chinese_number(raw.replace("〇", "零"))
+
+
+def _edit_value(clause: str, name: str) -> Optional[tuple[int, ...]]:
+    from src.game.continuity_ledger import _DATE_ANCHOR
+
+    age = _AGE.fullmatch(clause, len(name)) if name and clause.startswith(name) else None
+    if age:
+        years = _edit_number(age[1] or age[2])
+        return (years,) if years is not None else None
+
+    anchor = _DATE_ANCHOR.match(clause)
+    if anchor:
+        fields = re.sub(
+            r"[零〇一二两三四五六七八九十]+", lambda m: str(_edit_number(m[0])), clause[anchor.end():]
+        )
+        stamp = re.fullmatch(r"\s*(\d{1,4})年(\d{1,2})月(\d{1,2})日", fields)
+    else:
+        stamp = _ISO_DATE.fullmatch(clause)
+    if stamp:
+        try:
+            day = date(int(stamp[1]), int(stamp[2]), int(stamp[3]))
+        except ValueError:
+            return None
+        return day.year, day.month, day.day
+    return None
+
+
+_Values = Counter[tuple[int, ...]]
+
+
+def _edit_values(
+    text: str, candidate: StoryCandidate, *, source: bool,
+) -> Optional[tuple[_Values, _Values]]:
+    """Count values attributed to the player or today, independently of typography."""
+    from src.game.continuity_ledger import _AGE_TIME_MARKERS, _CURRENT_AGE_MARKERS
+
+    values, direct_claims = _Values(), _Values()
+    # A quoted Markdown paragraph includes continuation lines up to a blank line.
+    direct = re.sub(r"(?ms)^[ \t]*>.*?(?=^[ \t\r]*$|\Z)", "", mask_quoted_passages(text))
+    if source:
+        if not direct.strip():
+            return None
+        # Only broaden the evidence of inheritance, never the trigger in the draft.
+        direct = re.sub(r"[^\S\n]+", " ", direct)
+        direct = re.sub(r"(?<=[\u3400-\u9fff\d]) (?=[\u3400-\u9fff\d])", "", direct)
+    depth = 0
+    name = candidate.player
+    current = True
+    # Cache only exact clause queries within this scan. Qualification and
+    # multiplicity depend on each occurrence and must still be evaluated.
+    parse = lru_cache(_edit_value)
+    conflicts = lru_cache(partial(_conflicts, candidate))
+    for part in _CLAUSE.finditer(direct):
+        # Unrecognized document boundaries weaken the attribution, not the whole story.
+        for char in part[0]:
+            if char in ">`":
+                return None if source else (values, direct_claims)
+            category = unicodedata.category(char)
+            if category in {"Pi", "Ps"}:
+                depth += 1
+            elif category in {"Pf", "Pe"} and depth:
+                depth -= 1
+        if depth:
+            continue
+        clause = part.group().strip()
+        key = parse(clause, name)
+        if source and name and key is None and direct.endswith((name + "，", name + ","), 0, part.start()):
+            key = parse(name + part[0].rstrip(), name)
+        if key is None:
+            # If the player's age cannot be parsed (e.g. written out in English),
+            # we cannot establish novelty by assuming a missing numeric value.
+            if source and name and clause.startswith(name) and re.fullmatch(
+                r" is .+ years? old(?: today)?", clause[len(name):], re.I,
+            ):
+                return None
+            for marker in _AGE_TIME_MARKERS.finditer(clause):
+                current = marker.group() in _CURRENT_AGE_MARKERS
+            continue
+        values[key] += 1
+        if (
+            current and not direct.startswith(("?", "？"), part.end())
+            and (not part.start() or direct[part.start() - 1] not in ",，")
+            and conflicts(clause)
+        ):
+            direct_claims[key] += 1
+    return None if source and depth else (values, direct_claims)
+
+
+def _new_edit_conflict(candidate: StoryCandidate) -> bool:
+    source = candidate.edit_source
+    if not source or not source.strip() or len(source) > ABSOLUTE_MAX_NARRATIVE_CHARS:
+        return False
+    previous = _edit_values(source, candidate, source=True)
+    current = _edit_values(candidate.text, candidate, source=False)
+    if previous is None or current is None:
+        return False
+    # A changed time frame alone is not a new value. A repeated statement after
+    # a flashback can add both a mention and a direct assertion of that value.
+    old_mentions, old_direct = previous
+    mentions, direct = current
+    return bool((mentions - old_mentions) & (direct - old_direct))
+
+
+def _conflicts(candidate: StoryCandidate, text: str) -> bool:
     from src.game.continuity_ledger import _chinese_number, anchored_date_conflict
 
     today, name = candidate.current_date, candidate.player
     if not today and not (name and candidate.age is not None):
         return False
-    direct = mask_quoted_passages(candidate.text)
-    for part in asserted_clause_matches(direct, candidate.text):
+    direct = mask_quoted_passages(text)
+    for part in asserted_clause_matches(direct, text):
         if direct.startswith(("?", "？"), part.end()):
             continue
         clause = part.group().strip()
         if today:
-            if anchored_date_conflict(part, today, source=candidate.text):
+            if anchored_date_conflict(part, today, source=text):
                 return True
             iso = _ISO_DATE.fullmatch(clause)
             if iso and tuple(map(int, iso.groups())) != (today.year, today.month, today.day):
@@ -157,7 +281,10 @@ def evaluate_story(candidate: StoryCandidate) -> StoryDecision:
         return _block("invalid_review")
     if any(person not in text for person in candidate.required_people):
         return _block("required_cast")
-    if candidate.confirmed_conflict or _conflicts(candidate):
+    if candidate.confirmed_conflict:
+        return _block("fact")
+    conflict = _conflicts(candidate, text)
+    if conflict and (candidate.edit_source is None or _new_edit_conflict(candidate)):
         return _block("fact")
 
     # The active safety policy also applies to shadow recommendations.
@@ -165,6 +292,8 @@ def evaluate_story(candidate: StoryCandidate) -> StoryDecision:
         return _block("safety")
     warnings: dict[str, Finding] = {}
     edits: list[Finding] = []
+    if conflict:
+        warnings["fact"] = Finding("fact", "warning", "low", "ambiguous", "warn")
     if candidate.advisory:
         warnings["advisory"] = Finding("advisory", "warning", "low", "ambiguous", "warn")
     for code, span, explicit in sentence_evidence(text, candidate.era):

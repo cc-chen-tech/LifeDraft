@@ -199,6 +199,7 @@ class StoryRewriter:
         *,
         shadow_entry: str,
         shadow_state: Optional[Dict[str, Any]],
+        edit_source: str = "",
         **kwargs: Any,
     ) -> str:
         """Check the actual edited draft locally before the consistency judge sees it."""
@@ -208,6 +209,7 @@ class StoryRewriter:
             story, entry=shadow_entry, phase="quick", language=kwargs["language"], owner=self,
             old_action="accept" if result.passed else "reject", state=shadow_state,
             settings=settings, budget=getattr(kwargs.get("generation_tracker"), "budget", None),
+            edit_source=edit_source,
         )
         if not result.passed:
             raise StoryGenerationFailure(
@@ -415,7 +417,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             )
 
             rewritten_story = self._quick_validate_and_retry_rewrite(
-                rewritten_story=rewritten_story,
+                rewritten_story=rewritten_story, edit_source=full_story,
                 selection=selection,
                 player_state=player_state,
                 character_settings=character_settings or {},
@@ -437,7 +439,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
                     story_text=rewritten_story,
                     selection_only=selection is not None,
                     shadow_entry="selection" if selection else "rewrite",
-                    world_model=world_model,
+                    edit_source=full_story, world_model=world_model,
                     player_state=player_state,
                     character_settings=character_settings or {},
                     language=language,
@@ -451,7 +453,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
                         partial(
                             self._call_consistency_repair, character_settings,
                             shadow_entry="selection" if selection else "rewrite",
-                            shadow_state=player_state,
+                            shadow_state=player_state, edit_source=full_story,
                             status_callback=status_callback, selection=selection,
                         )
                         if narrative_budget is not None or selection
@@ -469,6 +471,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             assembled = self._check_revision(rewritten_story, character_settings, language)
             observe_story(
                 rewritten_story, entry="selection" if selection else "rewrite", phase="assembled",
+                edit_source=full_story,
                 old_action="accept" if assembled.passed else "reject", language=language,
                 owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
             )
@@ -500,6 +503,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
         generation_tracker: Optional[RevisionTracker] = None,
         selection: Optional[tuple[str, str]] = None,
         player_state: Optional[Dict[str, Any]] = None,
+        edit_source: str = "",
     ) -> str:
         """Fast local validation for segment rewrite output."""
         if not rewritten_story.strip():
@@ -510,6 +514,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             rewritten_story, entry="selection" if selection else "rewrite", phase="quick", language=language,
             old_action="accept" if result.passed else "reject", owner=self,
             state=player_state, settings=character_settings, budget=narrative_budget,
+            edit_source=edit_source,
         )
         if result.passed:
             return rewritten_story
@@ -560,6 +565,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
             retry_story, entry="selection" if selection else "rewrite", phase="quick", language=language,
             old_action="accept" if retry_result.passed else "reject", owner=self,
             state=player_state, settings=character_settings, budget=narrative_budget,
+            edit_source=edit_source,
         )
         if retry_result.passed:
             return retry_story
