@@ -17,7 +17,7 @@ from src.database.models import (Game, GameState, Image, PortraitCandidateBatch,
                                  PortraitCandidateSlot, PortraitImageGenerationJob,
                                  PortraitSelection, SessionLocal)
 from src.observability.request_context import bind_current_context, current_request_context
-from src.services.image.ownership import StoredImage
+from src.services.image.ownership import StoredImage, snapshot_image_ids
 from src.services.image_service import ImageService
 from src.services.portrait_image_jobs import (
     _attempt_identity, _claim_portrait_job, _job_diagnostic_fields,
@@ -272,9 +272,12 @@ def _discard_stale_candidate_images(db, batch, image_service_factory):
              and (image.metadata_json or {}).get("batch_id") == batch.batch_id]
     if not stale:
         return
-    retired = [StoredImage.capture(image) for image in stale]
+    retained = snapshot_image_ids(db, batch.game_id, map(StoredImage.capture, stale))
+    retired = []
     for image in stale:
-        db.delete(image)
+        if image.image_id not in retained:
+            retired.append(StoredImage.capture(image))
+            db.delete(image)
     db.commit()
     image_service_factory(db).delete_image_files(retired)
 

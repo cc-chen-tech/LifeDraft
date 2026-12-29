@@ -17,10 +17,12 @@ from config.prompts._helpers import scene_era_label
 from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
-from src.database.models import CollectionImageJob, Game
-from src.services.image.collection_keys import image_role, visible_card_images
+from src.database.models import Game
+from src.services.image.collection_keys import cancel_named_image_jobs, image_role, visible_card_images
 from src.services.image.reference_source import read_reference
-from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
+from src.services.image.ownership import (
+    ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game, snapshot_image_ids,
+)
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
 from src.game.state.character_state import CharacterState
@@ -1020,20 +1022,22 @@ class CollectionService:
         """
         if not lock_image_game(self.db, game_id):
             return
-        self.db.query(CollectionImageJob).filter_by(
-            game_id=game_id, entity_type=image_type, name=entity_name,
-        ).filter(CollectionImageJob.active_key.isnot(None)).update(
-            {"active_key": None, "status": "cancelled"}, synchronize_session=False
-        )
+        cancel_named_image_jobs(self.db, game_id, image_type, entity_name)
         rows = self.db.query(ImageModel).filter(
             ImageModel.game_id == game_id,
             image_role(image_type),
             ImageModel.entity_name == entity_name,
         )
-        assets = [StoredImage.capture(image) for image in rows.all()]
-        rows.delete(synchronize_session="fetch")
+        images = rows.populate_existing().with_for_update().all()
+        assets = [StoredImage.capture(image) for image in images]
+        retained = snapshot_image_ids(self.db, game_id, assets)
+        for image, asset in zip(images, assets):
+            if asset.image_id in retained:
+                image.is_active = False
+            else:
+                self.db.delete(image)
         self.db.commit()
-        self.image_service.delete_image_files(assets)
+        self.image_service.delete_image_files([a for a in assets if a.image_id not in retained])
 
     def delete_item(
         self,
