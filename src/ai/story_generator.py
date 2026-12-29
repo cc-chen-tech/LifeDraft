@@ -36,6 +36,7 @@ from src.ai.budgets import (
     NarrativeBudget,
     NarrativeKind,
     length_correction,
+    measure_distinct_narrative_length,
     measure_narrative_length,
     resolve_narrative_budget,
     round_provider_budget,
@@ -121,6 +122,42 @@ _TERMINAL_CONTINUITY_CONSTRAINTS = frozenset(
         "cause_effect_consistency",
     }
 )
+
+
+class _IncompleteStoryReplacement(ValueError):
+    """The provider answered a request for the entire story with a fragment."""
+
+
+class _WholeDrafts:
+    """Compare complete responses to this request, never isolated edits or other chapters."""
+
+    def __init__(self, budget: NarrativeBudget):
+        self.budget = budget
+        self.source = ""
+        self.distinct_units = 0
+        self.reference_units = 0
+
+    def check(self, text: str) -> None:
+        length = measure_narrative_length(text, self.budget.language)
+        distinct = measure_distinct_narrative_length(text, self.budget.language)
+        body = " ".join(text.split())
+        # A short draft alone is valid. Require a real loss of distinct
+        # prose compared with this request. Padding a fragment with copies
+        # of itself can reach the requested length without restoring it.
+        short = 2 * length < self.reference_units
+        repeated = 16 * distinct < length
+        fragment = 16 * distinct < self.reference_units and (short or repeated)
+        excerpt = 8 * length < self.reference_units and body in self.source
+        if 2 * distinct < self.distinct_units and (fragment or excerpt):
+            emit_diagnostic(
+                "story_validation", phase="shape", outcome="rejected",
+                finding_codes=["incomplete_story_replacement"],
+            )
+            raise _IncompleteStoryReplacement("incomplete_story_replacement")
+        if distinct > self.distinct_units:
+            self.source = body
+            self.distinct_units = distinct
+            self.reference_units = min(self.budget.length.target_min, length)
 
 
 def _localized_story_shape_issues(
@@ -605,6 +642,7 @@ class StoryGenerator:
         base_temperature = 0.85
         temperature_decay = 0.15  # 每次重试降低 0.15
 
+        whole_drafts = _WholeDrafts(narrative_budget or generation_tracker.budget)
         for attempt in range(retry_count):
             try:
                 # Step 1: Generate story text (pure narrative, no JSON)
@@ -655,6 +693,7 @@ class StoryGenerator:
                     )
                 if not story_text:
                     raise _EmptyStoryProviderOutput("Story provider returned empty text")
+                whole_drafts.check(story_text)
                 if narrative_budget is not None:
                     correction = length_correction(story_text, narrative_budget)
                     if correction:
@@ -721,6 +760,8 @@ class StoryGenerator:
                     language=language,
                 )
 
+            except _IncompleteStoryReplacement:
+                raise
             except PROVIDER_STOP_ERRORS as exc:
                 raise ValueError("Event provider request failed") from exc
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
@@ -1106,6 +1147,8 @@ class StoryGenerator:
         provider_requests_used = 0
         generation_operation_id = operation_id or uuid.uuid4().hex
 
+        whole_drafts = _WholeDrafts(narrative_budget or generation_tracker.budget)
+
         def _call_candidate_story(**kwargs: Any) -> str:
             nonlocal provider_requests_used
             if provider_requests_used >= max_story_requests:
@@ -1149,6 +1192,7 @@ class StoryGenerator:
                     raise
                 emit_diagnostic("story_candidate", phase="provider", outcome="passed",
                                 attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
+            whole_drafts.check(candidate)
             return candidate
 
         def _emit_selected_story(candidate: str, *, local_opening: bool = False) -> None:
@@ -1291,6 +1335,7 @@ class StoryGenerator:
             nonlocal story_text, last_findings, final_shape_issues
             if candidate == story_text:
                 return
+            whole_drafts.check(candidate)
             # Keep rejection diagnostics attached to the actual revised text.
             story_text = candidate
             quick = _quick_validate_round_story(candidate)
@@ -2182,6 +2227,9 @@ class StoryGenerator:
                         )
                         continue
                     break
+            except _IncompleteStoryReplacement as exc:
+                last_generation_error = exc
+                break
             except PROVIDER_STOP_ERRORS as exc:
                 # Allow the existing qualified candidate / first-day fallback
                 # selection below, without another charge for the same prompt.
@@ -2406,6 +2454,11 @@ class StoryGenerator:
         raise StoryGenerationFailure(
             message,
             findings=last_findings,
+            failure_code=(
+                GenerationFailureCode.INVALID_STORY_STRUCTURE
+                if isinstance(last_generation_error, _IncompleteStoryReplacement)
+                else None
+            ),
             attempts_used=attempts_used,
         ) from last_generation_error
 
@@ -2820,6 +2873,7 @@ class StoryGenerator:
 
         except (
             _EmptyStoryProviderOutput,
+            _IncompleteStoryReplacement,
             GenerationBudgetError,
             StoryGenerationFailure,
         ):
