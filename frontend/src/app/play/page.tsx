@@ -32,6 +32,7 @@ import {
 } from "@/components/story101";
 
 import { usePlayGame } from "@/hooks/usePlayGame";
+import { historyReadingContext, historyStoryText } from "@/hooks/game/useHistoryViewer";
 import { useDelayedLoading } from "@/hooks/useDelayedLoading";
 import { useGameIdFromUrl } from "@/hooks/useGameIdFromUrl";
 import { useDailyTransition } from "@/hooks/game/useDailyTransition";
@@ -179,6 +180,14 @@ export default function PlayPage() {
   } = usePlayGame();
 
   const storyAudio = useMemo(() => createStoryAudioSession(Number(gameId)), [gameId]);
+  useEffect(() => () => storyAudio.handOff(null), [storyAudio]);
+  const nextHistoryChapter = useMemo(() => {
+    if (!isViewingHistory || !hasNextHistoryRound || historyRoundIndex == null) return;
+    const next = roundHistory[historyRoundIndex + 1];
+    if (!next) return;
+    const text = historyStoryText(next);
+    if (text.trim()) return historyReadingContext(Number(gameId), next, text);
+  }, [gameId, hasNextHistoryRound, historyRoundIndex, isViewingHistory, roundHistory]);
   const processingMessage = useUIStore((state) => state.processingMessage);
   const resultSceneRound = Math.max(0, currentRound - 1);
   const isDailyTimeline = playerState?.timeline?.version === 2;
@@ -940,28 +949,13 @@ export default function PlayPage() {
           <StoryListeningExperience
             audioSession={storyAudio}
             key={`history-${currentHistoryRound.day_index ?? `${currentHistoryRound.week}-${currentHistoryRound.round}`}`}
-            context={{
-              source_type: "history_round",
-              game_id: Number(gameId),
-              week: currentHistoryRound.week,
-              round_number: currentHistoryRound.round,
-              stage: "history",
-              attempt_id: `history-${currentHistoryRound.day_index ?? `${currentHistoryRound.week}-${currentHistoryRound.round}`}`,
-              day_index:
-                currentHistoryRound.day_index
-                ?? currentHistoryRound.week * 3 + currentHistoryRound.round,
-              story_date:
-                currentHistoryRound.story_date
-                ?? currentHistoryRound.date_info?.date_string
-                ?? null,
-              text_hash: "pending-client-hash",
-              text: displayText,
-            }}
+            context={historyReadingContext(Number(gameId), currentHistoryRound, displayText)}
             storyText={displayText}
             options={[]}
             onSelectChoice={() => undefined}
             media={sceneMedia}
             historyNavigation={{
+              nextChapter: nextHistoryChapter,
               currentIndex: Math.max(0, (historyChapterNumber ?? 1) - 1),
               total: Math.max(1, historyChapterCount),
               storyDate:

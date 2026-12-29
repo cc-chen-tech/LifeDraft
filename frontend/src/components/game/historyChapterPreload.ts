@@ -1,0 +1,156 @@
+import { api } from "@/lib/api";
+import { pollStoryVoiceJob } from "@/lib/storyVoicePolling";
+import { splitStoryVoiceParagraphs, storyVoiceTextToHash } from "@/lib/storyVoiceTextHash";
+import type { ReadingContext, VoiceReadingJobResponse, VoiceReadingProgress } from "@/lib/types";
+import type { StoryAudioSession } from "./StoryAudioBuffer";
+
+export const DEFAULT_VOICE_ID = "female-shaonv";
+const LEGACY_VOICE_IDS: Record<string, string> = {
+  warm_female: "female-shaonv",
+  calm_male: "male-qn-qingse",
+  clear_neutral: "female-yujie",
+};
+const FALLBACK_VOICE_IDS = new Set([
+  "female-shaonv", "male-qn-qingse", "female-yujie", "female-chengshu",
+]);
+
+// A foreground read and a speculative read must choose the same voice and
+// use the same ordered-paragraph progress identity, including cast revisions.
+export async function loadReadingInputs(gameId: number, text: string, paragraphs: string[], signal: AbortSignal) {
+  const [settings, hash, cast, layoutHash] = await Promise.all([
+    api.voice_reading.getSettings(signal), storyVoiceTextToHash(text),
+    api.voice_reading.getCast(gameId, signal), storyVoiceTextToHash(paragraphs),
+  ]);
+  const catalog = (settings.voice_catalog || []).filter(voice =>
+    voice.language === "普通话" || voice.language === "粤语");
+  const canonical = LEGACY_VOICE_IDS[settings.selected_voice_color || ""]
+    || settings.selected_voice_color || DEFAULT_VOICE_ID;
+  const available = catalog.length ? new Set(catalog.map(voice => voice.voice_id)) : FALLBACK_VOICE_IDS;
+  const voice = available.has(canonical) ? canonical : DEFAULT_VOICE_ID;
+  return { settings, hash, layoutHash, cast, catalog, voice, speed: settings.selected_speed || 1 };
+}
+
+export function chapterKey(context: ReadingContext, text: string) {
+  return JSON.stringify([context.game_id, context.source_type, context.attempt_id, context.day_index,
+    context.week, context.round_number, context.story_date, context.stage, text]);
+}
+
+export interface PreparedReading {
+  inputs: Awaited<ReturnType<typeof loadReadingInputs>>;
+  progress: VoiceReadingProgress | null;
+  job: VoiceReadingJobResponse;
+}
+
+export interface HistoryChapterPreload {
+  key: string;
+  claim(): Promise<PreparedReading | null>;
+  takeAudio(src: string): HTMLAudioElement | null;
+  cancel(): void;
+}
+
+export function preloadHistoryChapter(
+  context: ReadingContext, session: StoryAudioSession, host: HTMLElement,
+  current: { voice: string; speed: number },
+): HistoryChapterPreload {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const polling = new AbortController();
+  let player: HTMLAudioElement | null = null;
+  let latest: VoiceReadingJobResponse | null = null;
+  let position = 0;
+  const seek = () => {
+    if (player && position > 0 && position < player.duration) player.currentTime = position;
+  };
+
+  function releasePlayer() {
+    if (!player) return;
+    player.removeEventListener("loadedmetadata", seek);
+    player.remove();
+    player.removeAttribute("src");
+    if (player.networkState !== HTMLMediaElement.NETWORK_EMPTY) player.load();
+    player = null;
+  }
+
+  const paragraphs = splitStoryVoiceParagraphs(context.text);
+  const load = async () => {
+    const inputs = await loadReadingInputs(context.game_id, context.text, paragraphs, signal);
+    if (signal.aborted || !session.autoRead || !inputs.settings.auto_read_enabled) return null;
+    // Voice and speed are applied before their PATCH finishes. Don't turn an
+    // older settings response into a stale recording for the next chapter.
+    if (inputs.voice !== current.voice || inputs.speed !== current.speed) return null;
+    const revision = inputs.cast.enabled ? inputs.cast.revision : undefined;
+    const suffix = revision == null ? "" : "-cast-" + revision;
+    const voice = { voice_id: inputs.voice, speed: inputs.speed };
+    let progress: VoiceReadingProgress | null = null;
+    try {
+      progress = await api.voice_reading.getProgress({
+        ...voice, game_id: context.game_id, day_index: context.day_index ?? 0,
+        text_hash: inputs.layoutHash + suffix, legacy_text_hash: inputs.hash + suffix,
+      }, signal);
+    } catch (error) {
+      if ((error as { status?: number })?.status !== 404) return null;
+    }
+    if (signal.aborted || !session.autoRead) return null;
+    const job = await api.voice_reading.requestReading({
+      context: { ...context, text_hash: inputs.hash },
+      ...voice, cast_revision: revision, auto_play: true, force_retry: false,
+    }, signal);
+    if (signal.aborted) return null;
+
+    const resume = progress && !progress.completed ? progress : null;
+    const paragraph = Math.min(resume?.paragraph_index ?? 0, paragraphs.length - 1);
+    const update = (snapshot: VoiceReadingJobResponse) => {
+      if (polling.signal.aborted) return;
+      latest = snapshot;
+      const segment = snapshot.segments.find(item => item.paragraph_index === paragraph);
+      const src = segment?.audio_url ?? (snapshot.status === "ready" ? snapshot.audio_url : null);
+      if (!segment || !src || session.singlePlayer) return;
+      // A partially generated chapter may be assembled while we wait. Keep
+      // only the player for the source the foreground reader will actually use.
+      if (player?.getAttribute("src") === src) return;
+      releasePlayer();
+      player = session.availableBuffer() ?? document.createElement("audio");
+      player.preload = "auto";
+      player.setAttribute("aria-hidden", "true");
+      position = ((segment.start_ms ?? 0) + (resume?.position_ms ?? 0)) / 1000;
+      player.addEventListener("loadedmetadata", seek);
+      host.appendChild(player);
+      player.src = src;
+    };
+    update(job);
+    // A request may still be synthesizing at the boundary. Transfer its last
+    // snapshot and let the visible reader take over polling, without a second POST.
+    void pollStoryVoiceJob(job, polling.signal, update, () => {}, () => false, { gameId: context.game_id })
+      .catch(() => { /* The foreground reader can resume the same job. */ });
+    return { inputs, progress, job };
+  };
+  const pending = load().catch(() => null);
+
+  return {
+    key: chapterKey(context, context.text),
+    async claim() {
+      polling.abort();
+      const result = await pending;
+      if (!result || signal.aborted) return null;
+      // A failed chapter assembly can still have fully playable scene files.
+      const job = latest ?? result.job;
+      if (job.status === "failed" && !job.segments.some(segment => segment.audio_url)) return null;
+      return { ...result, job };
+    },
+    takeAudio(src: string) {
+      if (!player || player.error || player.getAttribute("src") !== src) {
+        releasePlayer();
+        return null;
+      }
+      const prepared = player;
+      prepared.removeEventListener("loadedmetadata", seek);
+      player = null;
+      return prepared;
+    },
+    cancel() {
+      controller.abort();
+      polling.abort();
+      releasePlayer();
+    },
+  };
+}

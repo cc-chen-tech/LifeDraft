@@ -414,6 +414,48 @@ function characterVisible(row: Locator, index: number) {
 }
 
 test.describe('StoryListeningExperience audio transport', () => {
+  test('buffers the next history chapter before the end and promotes the same player at its saved cue', async ({ page }) => {
+    const fixture = await installFixture(page, { history: true, progress: { paragraphIndex: 1, positionMs: 500 } });
+    await requireMediaGesture(page);
+    const next = '/api/voice-reading/audio/day-1.wav';
+    let nextReads = 0;
+    let nextWrites = 0;
+    page.on('request', request => {
+      if (request.url().endsWith('/voice-reading/read') && request.postDataJSON().context.day_index === 1) nextReads++;
+      if (request.method() === 'PATCH' && request.url().endsWith('/voice-reading/progress') &&
+          request.postDataJSON().day_index === 1) nextWrites++;
+    });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeVisible();
+    await selectFirstHistoryChapter(page);
+    const active = page.locator('audio[data-active=true]');
+    await expect(active).toHaveAttribute('src', /day-0.wav$/);
+    await expectRealPlayback(page);
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 7; });
+    const buffered = page.locator(`audio[src="${next}"]`);
+    await expect.poll(() => buffered.evaluateAll(nodes =>
+      nodes.some(n => (n as HTMLAudioElement).readyState >= HTMLMediaElement.HAVE_FUTURE_DATA),
+    ), { timeout: 3500 }).toBe(true);
+    await expect(active).toHaveAttribute('src', /day-0.wav$/);
+    await expect(page.getByText('第 1 章 / 共 2 章')).toBeVisible();
+    expect(await buffered.evaluate(el => {
+      el.dataset.prepared = 'yes';
+      el.addEventListener('loadstart', () => { el.dataset.reloaded = 'yes'; });
+      return (el as HTMLAudioElement).paused;
+    })).toBe(true);
+    expect(nextWrites).toBe(0);
+    expect(nextReads).toBe(1);
+    expect(fixture.audioRequests).toContain(next);
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 11.4; });
+    await expect(page.getByText('第 2 章 / 共 2 章')).toBeVisible();
+    await expect(active).toHaveAttribute('data-prepared', 'yes');
+    await expectRealPlayback(page);
+    await expect(active).not.toHaveAttribute('data-reloaded', 'yes');
+    expect(await active.evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
+    expect(nextReads).toBe(1);
+    expect(fixture.choiceRequests).toBe(0);
+  });
+
   test('a history tap starts saved audio and carries permission through chapter changes', async ({ page }) => {
     await installFixture(page, { history: true, progress: { paragraphIndex: 1, positionMs: 500 } });
     await requireMediaGesture(page);
@@ -454,10 +496,28 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(next).toHaveAttribute('data-active', 'true');
     await expect(next).toHaveAttribute('data-warmed', 'yes');
     await expectRealPlayback(page);
+    const active = page.locator('audio[data-active=true]');
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 11; });
+    await expect(active).toHaveAttribute('src', /scene-2.wav$/);
+    await expectRealPlayback(page);
+    // If only separate scenes are available, the last one may warm the
+    // first scene of the next chapter. A manual advance can use it too.
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 7; });
+    const first = page.locator('audio[src$="scene-0.wav"]');
+    await expect(first).toHaveCount(1, { timeout: 3500 });
+    await first.evaluate(el => { el.dataset.incoming = 'yes'; });
+    await page.getByRole('button', { name: '下一章', exact: true }).click();
+    await expect(page.getByText('第 2 章 / 共 2 章')).toBeVisible();
+    await expect(active).toHaveAttribute('data-incoming', 'yes');
+    await expectRealPlayback(page);
   });
 
   test('manual history playback finishes every scene with next-chapter autoplay off', async ({ page }) => {
     const fixture = await installFixture(page, { history: true, autoRead: false, separateScenes: 'distinct' });
+    const reads: number[] = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/voice-reading/read')) reads.push(request.postDataJSON().context.day_index);
+    });
     await requireMediaGesture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expect(page.locator('audio[data-active=true]')).toHaveAttribute('src', /scene-0.wav$/);
@@ -477,6 +537,7 @@ test.describe('StoryListeningExperience audio transport', () => {
     await audio.evaluate(el => { (el as HTMLAudioElement).currentTime = 11; });
     await expect.poll(() => audio.evaluate(el => (el as HTMLAudioElement).ended)).toBe(true);
     await expect(page.getByText('第 1 章 / 共 2 章')).toBeVisible();
+    expect(reads).not.toContain(1);
   });
 
   test('follows word timestamps through a long pause, a fast passage and a backward seek', async ({ page }) => {
