@@ -30,6 +30,7 @@ maintained_tests=(
   tests/test_daily_worker_fence.py
   tests/test_save_point_branch.py
   tests/test_opening_singleflight.py
+  tests/test_opening_preview_delivery.py
   tests/test_pending_weekly_scenes.py
   tests/test_weekly_scene_versions.py
   tests/test_story_commit_boundaries.py
