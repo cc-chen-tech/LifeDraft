@@ -164,7 +164,7 @@ class CollectionService:
 
         # 批量获取所有 character 图片，避免 N+1 查询
         image_cache = self._get_entity_images_batch(
-            game_id, "character",
+            game_id, "character", branch=player_state.save_branch,
             player_name=player_state.player_name or character_settings.get("player_name", ""),
         )
 
@@ -264,7 +264,7 @@ class CollectionService:
         added_names.add(player_name)
         if image_cache is None:
             image_cache = self._get_entity_images_batch(
-                game_id, "character", entity_name=player_name, player_name=player_name
+                game_id, "character", entity_name=player_name, player_name=player_name, branch=player_state.save_branch
             )
 
         # 处理可能的嵌套字典
@@ -372,7 +372,7 @@ class CollectionService:
         """构建物品列表。"""
         items = []
         # 批量获取所有 item 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "item")
+        image_cache = self._get_entity_images_batch(game_id, "item", branch=player_state.save_branch)
         for name, item_data in player_state.items.items():
             items.append(
                 ItemCollectionItem(
@@ -398,7 +398,7 @@ class CollectionService:
         """构建标志物列表。"""
         landmarks = []
         # 批量获取所有 landmark 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "landmark")
+        image_cache = self._get_entity_images_batch(game_id, "landmark", branch=player_state.save_branch)
         for name, landmark_data in player_state.landmarks.items():
             card = image_cache.get(name)
             landmarks.append(
@@ -421,11 +421,12 @@ class CollectionService:
 
     def _get_entity_images_batch(
         self, game_id: int, image_type: str, *, player_name: str = "", entity_name: Optional[str] = None,
+        branch: Optional[str] = None,
     ) -> Dict[str, _CardImage]:
         """Derive the URL and edit version from the same visible row."""
         result: Dict[str, _CardImage] = {}
         for _, name, image in visible_card_images(
-            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name
+            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name, branch=branch
         ):
             card = _CardImage(image_url=self.image_service.get_image_url(image), image_generated=True)
             if image_type in ("character", "item"):

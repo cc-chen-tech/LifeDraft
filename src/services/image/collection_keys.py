@@ -9,6 +9,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import InstrumentedAttribute, Query, Session, load_only
 from sqlalchemy.sql.elements import ColumnElement
 
+from src.database.collection_snapshot import CardVisibility, branch_visibility
 from src.database.models import (CollectionImageJob, Image, PortraitCandidateBatch,
                                  PortraitCandidateSlot, PortraitSelection)
 
@@ -86,28 +87,34 @@ def _card_values(image: Any, sqlite: bool) -> dict[str, Any]:
     return values
 
 
-def locked_card_rows(db: Session, rows: Query[Image]) -> Iterator[tuple[Image, Optional[Image]]]:
-    """Lock by ID. Only decoded media may authorize file cleanup or reactivation."""
+def card_query(db: Session, rows: Query[Image]) -> Query[Any]:
+    """Read the editable ID and the same safe scalar projection used on the cards."""
     sqlite = db.get_bind().dialect.name == "sqlite"
     raw = sql_cast(Image.metadata_json, LargeBinary) if sqlite else sql_cast(Image.metadata_json, Text)
-    records = rows.options(load_only(cast(InstrumentedAttribute[int], Image.image_id))).add_columns(
+    return rows.options(load_only(cast(InstrumentedAttribute[int], Image.image_id))).add_columns(
         Image.game_id, Image.image_type, *_card_scalars(sqlite), raw.label("encoded"),
         Image.is_active.is_(True).label("active"), Image.is_primary.is_(True).label("primary"),
-    ).with_for_update()
-    for row in records:
-        usable, metadata = _card_metadata(row.encoded)
-        if usable:
-            try:
-                fields = _card_values(row, sqlite)
-            except ValueError:
-                usable = False
-        if not usable:
-            yield row[0], None
-            continue
-        yield row[0], Image(
-            **fields, image_id=row[0].image_id, game_id=row.game_id, image_type=row.image_type,
-            metadata_json=metadata, is_active=row.active, is_primary=row.primary,
-        )
+    )
+
+
+def card_identity(db: Session, row: Any) -> Optional[Image]:
+    usable, metadata = _card_metadata(row.encoded)
+    if not usable:
+        return None
+    try:
+        fields = _card_values(row, db.get_bind().dialect.name == "sqlite")
+    except ValueError:
+        return None
+    return Image(
+        **fields, image_id=row[0].image_id, game_id=row.game_id, image_type=row.image_type,
+        metadata_json=metadata, is_active=row.active, is_primary=row.primary,
+    )
+
+
+def locked_card_rows(db: Session, rows: Query[Image]) -> Iterator[tuple[Image, Optional[Image]]]:
+    """Lock by ID. Only decoded media may authorize file cleanup or reactivation."""
+    for row in card_query(db, rows).with_for_update():
+        yield row[0], card_identity(db, row)
 
 
 def visible_card_images(
@@ -115,8 +122,11 @@ def visible_card_images(
     image_type: Optional[str] = None, entity_name: Optional[str] = None,
     for_write: bool = False, snapshot_cards: Optional[dict[str, set[str]]] = None,
     unknown_cards: Optional[set[tuple[str, Optional[str]]]] = None,
+    scope: Optional[CardVisibility] = None, branch: Optional[str] = None,
 ) -> Iterator[tuple[str, str, Image]]:
     """One eligible image per card, shared by the reader and the locked snapshot."""
+    if branch and branch != "original":
+        scope = branch_visibility(db, game_id, branch)
     selected = PortraitSelection.image_id
     portrait = and_(Image.image_type == "character", Image.entity_key == "player_main")
     # SQLite may contain legacy non-boolean flags. Rank and admit with the
@@ -150,13 +160,7 @@ def visible_card_images(
     # Read fresh scalars without refreshing ORM objects a caller may be editing.
     # Slot rows are authoritative even for old batch images that carry no
     # metadata. Resolve them in the same statement, scoped to this game.
-    ready = select(PortraitCandidateSlot.image_id).join(
-        PortraitCandidateBatch, PortraitCandidateSlot.batch_id == PortraitCandidateBatch.batch_id
-    ).where(
-        PortraitCandidateBatch.game_id == game_id,
-        PortraitCandidateSlot.status == "ready",
-        PortraitCandidateSlot.image_id.isnot(None),
-    )
+    ready = ready_candidate_ids(game_id)
     images = (
         db.query(
             Image.image_id, Image.game_id, Image.image_type, *_card_scalars(sqlite),
@@ -252,6 +256,10 @@ def visible_card_images(
             **values, image_id=image.image_id, game_id=image.game_id, image_type=image.image_type,
             is_primary=image.is_primary, metadata_json=metadata, is_active=True,
         )
+        if scope is not None and not scope.permits(card, snapshot):
+            # An older selection stays intact on disk but cannot shadow the new card.
+            seen.discard((kind, name))
+            continue
         yield card, name, snapshot
     if unknown_cards is not None:
         unknown_cards.update(("player", name) for _, name in ambiguous - seen)
@@ -260,6 +268,16 @@ def visible_card_images(
         from src.services.image.ownership import ImageWriteConflict
 
         raise ImageWriteConflict()
+
+
+def ready_candidate_ids(game_id: int) -> Any:
+    return select(PortraitCandidateSlot.image_id).join(
+        PortraitCandidateBatch, PortraitCandidateSlot.batch_id == PortraitCandidateBatch.batch_id
+    ).where(
+        PortraitCandidateBatch.game_id == game_id,
+        PortraitCandidateSlot.status == "ready",
+        PortraitCandidateSlot.image_id.isnot(None),
+    )
 
 
 def active_named_image(db: Session, game_id: int, kind: str, name: str) -> Optional[Image]:
