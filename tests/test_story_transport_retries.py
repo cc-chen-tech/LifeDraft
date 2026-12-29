@@ -164,6 +164,36 @@ def test_keep_text_and_option_retries_distinct(endpoint: Endpoint, case: str):
         assert [o.text for o in event.options] == [o["text"] for o in OPTIONS["options"]]
 
 
+@pytest.mark.parametrize("surface", ["daily", "weekly"])
+@pytest.mark.parametrize("length", [1000, 1329, 1401])
+def test_option_refusal_keeps_the_selected_prose(
+    endpoint: Endpoint, surface: str, length: int
+) -> None:
+    from tests.test_soft_narrative_length_recovery import _story_with_length
+
+    gen, state = setup_story(endpoint, "expert", daily=surface == "daily")
+    state.player_name = "林岚"
+    state.character_settings = {"name": "林岚", "era": {"year": 2026}}
+    if surface == "daily":
+        state.timeline = build_daily_timeline(start_date="2026-04-10", day_index=1)
+    initial = _story_with_length(length)
+    revised = _story_with_length(900).replace("林岚", "周宁", 1)
+    needs_repair = surface == "daily" and length > 1400
+    accepted = revised if needs_repair else initial
+    replies = [Reply(text=initial)]
+    if needs_repair:
+        replies.append(Reply(text=revised))
+    replies.extend([Reply(text='{"issues":[]}'), Reply(429, should_retry="false")])
+    endpoint.replies.extend(replies)
+    visible = []
+    event = run_story(gen, state, surface, visible.append)
+    assert visible == [accepted] == [event.event_description]
+    assert len(event.options) == 3
+    assert len(endpoint.requests) == len(replies)
+    assert not endpoint.replies
+    assert accepted[:28] in json.dumps(endpoint.requests[-1]["messages"], ensure_ascii=False)
+
+
 def test_do_not_undo_reduced_max_tokens_400(endpoint: Endpoint):
     gen, state = setup_story(endpoint, "master", False)
     endpoint.replies.extend(
