@@ -31,6 +31,7 @@ from src.ai.utils import extract_json
 from src.game.constants import GENERIC_CHARACTER_NAMES, GENERIC_OPTION_TEXTS
 from src.game.daily_transition import prepare_daily_option_transitions
 from src.observability.story_delivery import model_phase, note_option_fallback, note_option_repair
+from src.observability.story_policy_shadow import observe_story
 
 if TYPE_CHECKING:
     from src.ai.round_options import RoundOptionRecovery
@@ -168,6 +169,14 @@ class OptionGenerator:
 
         daily_mode = is_daily_timeline(player_state)
 
+        def selected(event: GameEvent) -> GameEvent:
+            observe_story(
+                "", entry="round", phase="options", old_action="accept", language=language,
+                owner=self, state=player_state, options=event.options,
+                budget=generation_tracker.budget if generation_tracker is not None else None,
+            )
+            return event
+
         for attempt in range(retry_count):
             try:
                 logger.info(f"Attempt {attempt + 1}/{retry_count}...")
@@ -292,7 +301,7 @@ class OptionGenerator:
                         ):
                             continue
                         logger.info("Options generated successfully!")
-                        return GameEvent(
+                        event = GameEvent(
                             event_description=story_description,
                             options=prepare_daily_option_transitions(
                                 retained_options,
@@ -300,6 +309,7 @@ class OptionGenerator:
                                 language=language,
                             ),
                         )
+                        return selected(event)
 
                 if recovery is not None:
                     recovery.incomplete(data)
@@ -320,7 +330,7 @@ class OptionGenerator:
         if not allow_contextual_fallback:
             raise IncompleteModelOptions("Model options require local completion")
 
-        return self.complete_option_event(
+        event = self.complete_option_event(
             retained_options,
             story_description=story_description,
             player_state=player_state,
@@ -331,6 +341,7 @@ class OptionGenerator:
                 and generation_tracker.budget.operation == GenerationOperation.REWRITE
             ),
         )
+        return selected(event)
 
     @classmethod
     def complete_option_event(

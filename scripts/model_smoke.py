@@ -287,6 +287,17 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
     return text
 
 
+class InterfaceOptionError(ValueError):
+    """A final choice instructs the reader to use a game control."""
+
+
+def _check_option_actions(options: List[Any]) -> None:
+    from src.ai.story_cache import is_interface_option
+
+    if any(is_interface_option(option.text) for option in options):
+        raise InterfaceOptionError
+
+
 def _run_text_checks(generator: Any) -> Dict[str, Any]:
     from src.ai.provider_attempts import provider_deadline
     from src.observability.request_context import RequestContext, request_context
@@ -310,10 +321,11 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
             retry_count=1,
             allow_contextual_fallback=False,
         )
-        if options is None or len(options.options) < 2 or len(options.options) > 4:
+        if options is None or len(options.options) != 3:
             raise ValueError("invalid options structure")
         if any(not option.text.strip() or not isinstance(option.effects, dict) for option in options.options):
             raise ValueError("option constraint validation failed")
+        _check_option_actions(options.options)
         parsed = generator.generate_completion_json(
             'Return exactly this JSON shape with a boolean ok field and one short item: '
             '{"ok": true, "items": ["ready"]}.',
@@ -442,6 +454,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
                 raise ValueError("daily_opening_contract_invalid")
             if not all(option.text.strip() for option in event.options):
                 raise ValueError("daily_opening_options_empty")
+            _check_option_actions(event.options)
             paragraphs = [p for p in event.event_description.split("\n\n") if p.strip()]
             if not paragraphs:
                 raise ValueError("daily_opening_body_missing")
