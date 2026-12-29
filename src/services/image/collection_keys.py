@@ -58,9 +58,12 @@ def visible_card_images(
     """One eligible image per card, shared by the reader and the locked snapshot."""
     selected = PortraitSelection.image_id
     portrait = and_(Image.image_type == "character", Image.entity_key == "player_main")
+    # SQLite may contain legacy non-boolean flags. Rank and admit with the
+    # same SQL predicate instead of converting arbitrary values to Python bool.
+    primary = Image.is_primary.is_(True)
     priority = case(
         (portrait & (Image.image_id == selected), 2),
-        (portrait & Image.is_primary.is_(True), 1),
+        (portrait & primary, 1),
         else_=0,
     )
     # Legacy SQLite JSON columns can contain arbitrary bytes. Do not let the
@@ -89,7 +92,8 @@ def visible_card_images(
     )
     images = (
         db.query(
-            *(getattr(Image, field) for field in fields),
+            *(getattr(Image, field) for field in fields if field != "is_primary"),
+            primary.label("is_primary"),
             selected.label("chosen"), raw.label("encoded"), Image.image_id.in_(ready).label("in_slot"),
         )
         .select_from(Image)
@@ -112,20 +116,26 @@ def visible_card_images(
             key = image.entity_key or ""
             if not isinstance(key, str):
                 continue
+            # Candidate provenance belongs to this game's protagonist even
+            # when a legacy key is absent or an NPC reuses the previous name.
+            candidate = image.in_slot or (
+                isinstance(metadata, dict) and metadata.get("batch_id") is not None
+            )
             if name == player_name:
                 # Only a chosen or primary batch candidate belongs on the
                 # player's card. Preserve legacy unkeyed art for either role.
                 if key.startswith("npc_"):
                     continue
-                if key == "player_main" and image.chosen != image.image_id and not image.is_primary:
-                    if image.in_slot or (isinstance(metadata, dict) and metadata.get("batch_id") is not None):
+                # Old candidate batches may have missing or pre-player_main keys.
+                if image.chosen != image.image_id and not image.is_primary:
+                    if candidate:
                         continue
-                    if not usable:
+                    if key == "player_main" and not usable:
                         # This could be either legacy art or an unselected candidate.
                         # Keep looking for a usable card before authorizing a new job.
                         ambiguous.add((kind, name))
                         continue
-            elif key == "player_main":
+            elif key == "player_main" or candidate:
                 continue
         # Establish ownership before reserving this slot. A broken selection
         # leaves it blank, never promoting an older image in its place.
