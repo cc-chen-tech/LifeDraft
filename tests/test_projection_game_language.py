@@ -44,8 +44,10 @@ def test_default_projection_uses_the_game_language(db_engine, endpoint: Endpoint
     url = str(endpoint.client.require_openai_client().base_url)
     assert url.startswith("http://127.0.0.1:")
     previous = settings.OPENAI_BASE_URL
+    previous_key = settings.OPENAI_API_KEY
     try:
         settings.OPENAI_BASE_URL = url
+        settings.OPENAI_API_KEY = "loopback-only"
         endpoint.replies.append(
             Reply(text=json.dumps({"story_patch": {}, "option_patches": {"0": {}, "1": {}}}))
         )
@@ -57,4 +59,5 @@ def test_default_projection_uses_the_game_language(db_engine, endpoint: Endpoint
             expected in prompt and story in prompt and all(choice in prompt for choice in choices)
         )
     finally:
+        settings.OPENAI_API_KEY = previous_key
         settings.OPENAI_BASE_URL = previous
