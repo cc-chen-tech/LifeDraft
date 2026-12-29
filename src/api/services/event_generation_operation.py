@@ -28,6 +28,8 @@ class EventGenerationKey:
     base_revision: int = 0
     regeneration_digest: Optional[str] = field(default=None, repr=False)
     source_digest: Optional[str] = field(default=None, repr=False)
+    # Snapshot the server's source without changing client replay identity.
+    original_digest: Optional[str] = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

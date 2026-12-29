@@ -49,8 +49,9 @@ from src.ai.models import EventOption, GameEvent
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.provider_attempts import AuxiliaryBudget
-from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
+from src.ai.story_exceptions import CurrentStoryRetained, GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding
+from src.game.daily_generation_intent import is_complete_daily_event
 from src.game.daily_timeline import narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
@@ -277,6 +278,20 @@ class RoundEventGenerator:
                 )
             if event is None:
                 raise StoryGenerationFailure("AI generator returned no round event")
+
+            # Missing days also use force_regenerate. A local opening may fill
+            # a gap, but cannot replace a playable chapter or reach its stream.
+            if (
+                force_regenerate
+                and event.delivery_notice is not None
+                and event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
+                and is_complete_daily_event(original_event)
+            ):
+                raise CurrentStoryRetained(
+                    "No replacement for the current chapter",
+                    attempts_used=event.delivery_notice.attempts_used,
+                    failure_code=GenerationFailureCode.RETRY_EXHAUSTED,
+                )
 
             introduced_people = (
                 self._relationship_people_names(staged_state) - before_people

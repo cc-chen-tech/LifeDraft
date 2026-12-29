@@ -18,6 +18,7 @@ from src.api.deps import (
 )  # noqa: N813
 from src.api.routers.gameplay.sse_helpers import (
     get_or_start_regeneration,
+    require_retained_story,
     wait_for_event_generation,
     prepare_story_edit,
     rewrite_error,
@@ -142,9 +143,13 @@ async def regenerate_story(
             source = "replayed"
         async with story_delivery(session, game_loop, branch):
             if snapshot.status == "failed" or snapshot.result is None:
-                code = (snapshot.failure or {}).get("code")
+                failure = snapshot.failure or {}
+                status = 409 if failure.get("code") == "STALE_EVENT_REVISION" else 500
+                if failure.get("retained_current"):
+                    await require_retained_story(game_loop, game_id, session, operation.key)
+                    status = 503
                 raise HTTPException(
-                    status_code=409 if code == "STALE_EVENT_REVISION" else 500,
+                    status_code=status,
                     detail=snapshot.error or "Story regeneration failed",
                 )
             await asyncio.to_thread(

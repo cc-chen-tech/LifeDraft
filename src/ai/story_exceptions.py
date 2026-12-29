@@ -60,6 +60,10 @@ class StoryGenerationFailure(RuntimeError):
         self.circuit_break = bool(circuit_break)
 
 
+class CurrentStoryRetained(StoryGenerationFailure):
+    """Only a local opening was available for an already playable day."""
+
+
 class StoryRewriteFailure(RuntimeError):
     """Raised when a requested rewrite cannot be completed."""
 
