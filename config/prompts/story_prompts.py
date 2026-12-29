@@ -30,6 +30,7 @@ from src.ai.budgets import (
     resolve_prompt_length_requirement,
 )
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice
+from src.game.daily_timeline import normalize_daily_timeline
 from src.game.relationship_authority import build_required_cast_constraints
 from src.game.story_origin import dated_story_era
 
@@ -1074,6 +1075,43 @@ def _get_chinese_prompt(
     return prompt
 
 
+def _daily_prompt_timeline(player_state: Dict[str, Any]) -> Dict[str, Any]:
+    """Prefer calendar authorities, retaining older projections that have only a display date."""
+    timeline = player_state.get("timeline")
+    if not isinstance(timeline, dict) or timeline.get("version") != 2:
+        return {}
+    if timeline.get("start_date") and type(timeline.get("day_index")) is int:
+        try:
+            return normalize_daily_timeline(timeline)
+        except (ValueError, OverflowError):
+            pass
+    return timeline
+
+
+def build_current_story_facts(
+    player_state: Dict[str, Any], language: str, *, include_date: bool = True
+) -> str:
+    """Keep present-day facts separate from the protagonist's opening profile."""
+    zh = language == "zh"
+    lines = []
+    if include_date:
+        date = _daily_prompt_timeline(player_state).get("current_date")
+        if date:
+            lines.append(f"当前日期：{date}" if zh else f"Current date: {date}")
+    age = player_state.get("age")
+    if isinstance(age, int) and not isinstance(age, bool) and age >= 0:
+        lines.append(f"主角当前年龄：{age}岁" if zh else f"Protagonist — Current age: {age}")
+    if not lines:
+        return ""
+    lines.append(
+        "角色档案中的年份和起始年龄属于开局背景。回忆和其他人物的年龄不改变主角的当前状态。"
+        if zh else
+        "The profile year and starting age describe the opening. Memories and other "
+        "characters' ages do not change the protagonist's current state."
+    )
+    return "[MUST] " + "\n".join(lines)
+
+
 def get_result_generation_prompt(
     event_description: str,
     chosen_option: str,
@@ -1083,6 +1121,7 @@ def get_result_generation_prompt(
     recent_context: str = "",
     is_custom: bool = False,
     length_requirement: Optional[str] = None,
+    player_state: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     Generate prompt for story continuation after player's choice.
@@ -1098,7 +1137,13 @@ def get_result_generation_prompt(
     sanitized_chosen_option = sanitize_user_choice(chosen_option)
 
     # Build character context
-    char_context = ""
+    current_facts = build_current_story_facts(player_state or {}, language)
+    char_context = f"\n{current_facts}" if current_facts else ""
+    protagonist = resolve_protagonist_name(player_state or {}, character_settings, None)
+    if protagonist:
+        char_context += (
+            f"\n主角：{protagonist}" if language == "zh" else f"\nProtagonist: {protagonist}"
+        )
     if character_settings:
         full_character_context, available_people = _build_full_character_context(
             character_settings, language
@@ -1117,12 +1162,12 @@ def get_result_generation_prompt(
         )
         if full_character_context:
             char_context += f"\n{full_character_context}"
-        if "identity" in character_settings:
-            identity = character_settings["identity"]
-            char_context += f"\n主角：{identity.get('name', '未知')}"
         if "occupation" in character_settings:
-            occupation = character_settings["occupation"]
-            char_context += f"\n职业：{occupation.get('occupation', '未知')}"
+            occupation = character_settings["occupation"].get("occupation")
+            if occupation:
+                char_context += (
+                    f"\n职业：{occupation}" if language == "zh" else f"\nOccupation: {occupation}"
+                )
         if available_people_context:
             char_context += available_people_context
         if required_cast_context:
@@ -1190,10 +1235,10 @@ def get_result_generation_prompt(
 {effects}
 
 ## 要求
-1. 续写{localized_length}，详细描述选择后立即发生的事情
+1. 续写选择后立即发生的事情。{localized_length}
 2. 包含具体的场景描写、人物反应和丰富的对话（至少3-5轮自然对话）
 3. 展现这个选择带来的即时后果和情感变化
-4. 必须保持第三人称叙事，使用主角姓名或"他/她"，严禁使用叙述性"你"指代主角
+4. 必须保持第三人称叙事，使用主角姓名或"他/她"，严禁使用叙述性"你"指代主角。引号中的对白、书信和内心独白保留人物自己的口吻
 5. 语言生动流畅，有细节感，对话要体现人物性格
 6. 正确使用标点符号：对话必须用""包裹，句末使用句号/问号/感叹号，句内用逗号合理断句。禁止出现没有标点的大段连续文字
 7. 严禁跳脱叙事：不得提及"游戏""模拟""系统""属性值"等元信息，不得出现作者旁白
@@ -1225,10 +1270,10 @@ def get_result_generation_prompt(
 {effects}
 
 ## Requirements
-1. Write {localized_length} continuing the story
+1. Continue from the player's choice. {localized_length}
 2. Include specific scene descriptions, character reactions, and rich dialogue (at least 3-5 natural exchanges)
 3. Show immediate consequences and emotional changes from this choice
-4. Maintain third-person narrative, using the protagonist's name or "he/she"; do not use narrative "you" for the protagonist
+4. Maintain third-person narration using the protagonist's name or pronouns. Do not address the protagonist as "you" outside quoted dialogue, letters and inner thoughts.
 5. Vivid and fluid language with good details, dialogue should reflect character personality
 6. Enclose each paragraph of dialogue and letters in paired “…” marks, including after a reaction. Avoid Markdown italics. End every sentence with a period, question mark or exclamation mark. Use commas for clause breaks.
 7. NO FOURTH-WALL BREAKING: never mention 'game', 'simulation', 'system', 'stats', etc. No author asides
@@ -1243,13 +1288,17 @@ def build_daily_story_mode_constraint(
     player_state: Dict[str, Any],
     character_settings: Optional[Dict[str, Any]],
     language: str,
+    *,
+    history_context: str = "",
 ) -> str:
     """Build daily-only continuity and personalized first-opening constraints."""
-    timeline = player_state.get("timeline")
-    if not isinstance(timeline, dict) or timeline.get("version") != 2:
+    timeline = _daily_prompt_timeline(player_state)
+    if not timeline:
         return ""
 
     day_index = int(timeline.get("day_index") or 0)
+    date = timeline.get("current_date")
+    day_number = timeline.get("day_number") or day_index + 1
     history = player_state.get("day_history") or []
     prior = history[-1:]
     prior_context = ""
@@ -1267,18 +1316,37 @@ def build_daily_story_mode_constraint(
                     f"Action to show today: {action}. Use third person and leave the outcome open."
                 )
     elif prior and isinstance(prior[0], dict):
+        story = str(prior[0].get("event_description") or "").strip()
+        choice = prior[0].get("choice") or prior[0].get("choice_text") or ""
+        # Only point to an accepted day if the complete text made it through
+        # context trimming. A summary, a matching excerpt or another day won't do.
+        if story and history_context and prior[0].get("day_index") == day_index - 1:
+            header = (
+                rf"^(?:第{day_index}天已接受故事：|"
+                rf"\[ACCEPTED_DAY day_index={day_index - 1}\b[^\n]*\]\n已接受故事：)"
+            )
+            context = history_context + "\n"
+            if any(
+                context.startswith(story + "\n", match.end())
+                for match in re.finditer(header, context, re.MULTILINE)
+            ):
+                story = (
+                    f"见第{day_index}天已接受故事全文。"
+                    if language == "zh" else
+                    f"See the full accepted story for day {day_index}."
+                )
         if language == "zh":
             prior_context = (
-                f"昨日完整故事：{prior[0].get('event_description', '')}\n"
-                f"昨日选择：{prior[0].get('choice', '')}\n"
+                f"昨日完整故事：{story}\n"
+                f"昨日选择：{choice}\n"
                 f"昨日实际结算：{prior[0].get('effects_applied', {})}\n"
                 "昨日对话、见面和承诺只能引用昨日正文已发生的事。昨日选择是今天要写出的行动，"
                 "不要假设已经执行或已经得到答复。昨日若只写到一方提问，就从今天的回应写起。"
             )
         else:
             prior_context = (
-                f"Previous full story: {prior[0].get('event_description', '')}\n"
-                f"Previous choice: {prior[0].get('choice', '')}\n"
+                f"Previous full story: {story}\n"
+                f"Previous choice: {choice}\n"
                 f"Applied effects: {prior[0].get('effects_applied', {})}\n"
                 "Ground yesterday's conversations, meetings and promises in the previous story. "
                 "Show the chosen action today. If the scene ended with a question, show today's response."
@@ -1314,10 +1382,11 @@ def build_daily_story_mode_constraint(
 - [SHOULD] 尽早进入今天的具体地点、动作和现场情境，不限定在第几段
 - [SHOULD] 冲突与抉择可以通过行动和处境自然呈现，不必使用“却、但、选择、决定”等固定词语
 """
+        today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
 
 【每日故事模式 v2】
-今天是 {timeline.get('current_date')}（第{timeline.get('day_number')}天）。日期由界面统一展示，正文不得添加日期、周数、轮次或章节标题。
+今天是 {today}。日期由界面统一展示，正文不得添加日期、周数、轮次或章节标题。
 {prior_context}
 人物档案只提供开局背景，计划、伏笔和可能的后果不能作为已发生的往事。亲属称呼以说话人的辈分和父系、母系为准。
 {narration}对白、书信和内心独白原文用成对引号。
@@ -1341,14 +1410,37 @@ def build_daily_story_mode_constraint(
 - [SHOULD] Establish today's concrete location, action, and scene early, without a required paragraph position
 - [SHOULD] Conflict and decisions may emerge through actions and circumstances without fixed words such as 'but', 'choice', or 'decide'
 """
+    today = f"{date} (day {day_number})" if date else f"day {day_number}"
     return f"""
 
 [Daily Story Mode v2]
-Today is {timeline.get('current_date')} (day {timeline.get('day_number')}). The interface displays the date; do not add date, week, round, or chapter headings to the prose.
+Today is {today}. The interface displays the date; do not add date, week, round, or chapter headings to the prose.
 {prior_context}
 Profiles describe the starting situation. Plans, foreshadowing and possible consequences are not past events. Use kinship terms from the speaker's perspective.
 {narration} Put direct speech, letters and first-person thoughts in paired quotation marks.
 Write today's complete story{continuity}. End at one decision point whose options determine tomorrow's continuation.{first_day_en}"""
+
+
+def _option_output_example(language: str, daily: bool) -> str:
+    """Show a complete set so the schema example agrees with the requested choice count."""
+    import json
+
+    options = []
+    for tag, energy, mood, knowledge in (("A", -2, 1, 0), ("B", 0, -1, 2), ("C", 1, 0, -1)):
+        option: Dict[str, Any] = {
+            "text": f"具体行动{tag}" if language == "zh" else f"Specific action {tag}",
+            "effects": {"energy": energy, "mood": mood, "knowledge": knowledge},
+            "likely_choice": tag == "A",
+        }
+        if tag == "A":
+            option["effects"]["relationships"] = {}
+        if daily:
+            option["transition_text"] = (
+                f"对应行动{tag}的含蓄次日转场句"
+                if language == "zh" else f"A transition to tomorrow for action {tag}."
+            )
+        options.append(option)
+    return json.dumps({"options": options}, ensure_ascii=False)
 
 
 def get_options_only_prompt(
@@ -1455,11 +1547,6 @@ def get_options_only_prompt(
             if daily_mode
             else ""
         )
-        daily_transition_json = (
-            ',\n      "transition_text": "决定的余韵仍在，时间已悄然走向明日。"'
-            if daily_mode
-            else ""
-        )
         option_length_requirement = resolve_option_length_requirement("zh")
         return f"""你是一个人生模拟游戏的选项生成器。基于以下故事描述，生成恰好3个用户可以选择的选项。
 
@@ -1469,23 +1556,8 @@ def get_options_only_prompt(
 【可用人物列表】
 {people_list}{char_section}{recent_choices_section}{recent_transitions_section}{direction}
 
-【核心要求 - 必须严格遵守】
-
-**最重要：选项必须精确回应故事结尾的决策点！**
-
-请仔细阅读上面的故事，特别关注故事**最后几段**面临的具体情境（某人提出邀请/面临冲突/需要做选择），然后生成恰好3个**直接回应该情境**的选项。
-
-**逻辑一致性要求：**
-- 选项必须是主角在故事结尾的**具体情境下**可以采取的行动
-- 选项必须符合角色的身份、时代背景和性格特点
-- 每个选项都应该是对故事结尾**同一个决策点**的不同回应，而非各自描述不同的事情
-
-**绝对禁止：**
-- 不要生成"休息"、"学习"、"工作"等与故事无关的通用选项
-- 不要生成"继续前进"、"思考一下"、"保持现状"等模糊的万能选项
-- 不要生成脱离故事情境的独立行动
-
-【其他要求】
+【要求】
+1. 看清最后几段的决策点，写出主角此刻能采取的具体行动。符合人物身份、时代和性格，避免“继续前进”“思考一下”等空话。
 2. 每个选项{option_length_requirement}；过长的选项必须重写
 3. 每个选项明确列出对【精力(energy)、情绪(mood)、学识(knowledge)】的影响值
 4. 选项应呈现真实的权衡取舍，不应有明显最优选项
@@ -1494,31 +1566,7 @@ def get_options_only_prompt(
 
 【输出格式】
 仅返回有效的JSON格式：
-{{
-  "options": [
-    {{
-      "text": "选项A描述（符合选项长度要求）",
-      "effects": {{
-        "energy": -10,
-        "mood": 5,
-        "knowledge": 0,
-        "relationships": {{}}
-      }},
-      "likely_choice": true{daily_transition_json}
-    }},
-    {{
-      "text": "选项B描述（符合选项长度要求）",
-      "effects": {{
-        "energy": -5,
-        "mood": -5,
-        "knowledge": 5
-      }},
-      "likely_choice": false{daily_transition_json}
-    }}
-  ]
-}}
-
-仅返回JSON，不要其他内容。"""
+{_option_output_example(language, daily_mode)}"""
     else:
         char_section_en = (
             f"\n\n[Character Background]\n{char_context_str}"
@@ -1546,11 +1594,6 @@ def get_options_only_prompt(
             if daily_mode
             else ""
         )
-        daily_transition_json_en = (
-            ',\n      "transition_text": "The choice settles quietly as tomorrow draws nearer."'
-            if daily_mode
-            else ""
-        )
         option_length_requirement = resolve_option_length_requirement("en")
         return f"""You are an options generator for a life simulation game. Based on the following story description, generate exactly 3 options for the user to choose from.
 
@@ -1561,15 +1604,8 @@ def get_options_only_prompt(
 {people_list}{char_section_en}{recent_choices_section_en}{recent_transitions_section_en}{direction}
 
 [Requirements]
-1. **Options MUST precisely respond to the decision point at the END of the story**:
-   - Read the story carefully, focus on the **last few paragraphs** to identify the specific situation (invitation/conflict/dilemma)
-   - Options must be actions the protagonist can take in that **specific situation**
-   - Options must fit the character's identity, era, and personality
-   - All options should be different responses to the **same decision point**, not describing unrelated things
-2. **FORBIDDEN to generate generic options unrelated to the story**:
-   - "Rest", "Study", "Work", "Exercise" etc.
-   - "Continue forward", "Think about it", "Keep status quo" etc.
-   - Any action detached from the story context
+1. Read the final paragraphs to identify the decision. Give concrete actions the protagonist can take there and then.
+2. Respect the protagonist's identity, era and personality. Avoid vague phrases like "Think about it".
 3. Each option should be {option_length_requirement}; any option over 16 words must be rewritten
 4. Each option clearly lists effects on [energy, mood, knowledge]
 5. Options should present real trade-offs - no option should be clearly superior
@@ -1578,31 +1614,7 @@ def get_options_only_prompt(
 
 [Output Format]
 Return ONLY valid JSON:
-{{
-  "options": [
-    {{
-      "text": "Option A description (concise, within the option length requirement)",
-      "effects": {{
-        "energy": -10,
-        "mood": 5,
-        "knowledge": 0,
-        "relationships": {{}}
-      }},
-      "likely_choice": true{daily_transition_json_en}
-    }},
-    {{
-      "text": "Option B description (concise, within the option length requirement)",
-      "effects": {{
-        "energy": -5,
-        "mood": -5,
-        "knowledge": 5
-      }},
-      "likely_choice": false{daily_transition_json_en}
-    }}
-  ]
-}}
-
-Return ONLY the JSON, no additional text."""
+{_option_output_example(language, daily_mode)}"""
 
 
 def get_story_only_prompt(
@@ -1742,6 +1754,9 @@ def get_story_only_prompt(
 {opening_story}
 
 请基于以上开场故事，续写后续情节。"""
+    elif last_event_description and daily_mode:
+        label = "【前情】" if language == "zh" else "[Previous scene]"
+        story_context = f"\n{label}\n{last_event_description}"
     elif last_event_description:
         story_context = f"""\n【上周故事】
 {last_event_description}
@@ -1766,8 +1781,14 @@ def get_story_only_prompt(
         character_settings, language
     )
 
-    # Build time context
-    time_context = _build_time_context(game_date_info, language)
+    # A daily save's timeline and current age supersede legacy weekly date hints.
+    time_context = "" if daily_mode else _build_time_context(game_date_info, language)
+    if daily_mode:
+        current_status = build_current_story_facts(player_state, language)
+    elif language == "zh":
+        current_status = f"年龄：{age}岁 | 第{week}周"
+    else:
+        current_status = f"Age: {age} | Week {week}"
 
     # Build pending storylines context
     storylines_context = _build_pending_storylines_context(pending_storylines, language)
@@ -1871,7 +1892,8 @@ def get_story_only_prompt(
         # === 结尾：红线约束摘要重复 ===
         critical_close = f"\n{critical_summary}\n" if critical_summary else ""
 
-        prompt = f"""你是一位才华横溢的小说家。请根据以下角色设定和玩家状态，写一段生动的故事（描述这一周发生的事情）。
+        period = "描述今天发生的事情，日期由界面统一展示，正文不加标题" if daily_mode else "描述这一周发生的事情"
+        prompt = f"""你是一位才华横溢的小说家。请根据以下角色设定和玩家状态，写一段生动的故事（{period}）。
 {critical_open}
 {story_context}{summary_context}
 {chapter_constraint}
@@ -1881,7 +1903,7 @@ def get_story_only_prompt(
 {required_cast_context}{modern_world_boundary}{time_context}
 
 【玩家当前状态】
-年龄：{age}岁 | 第{week}周
+{current_status}
 精力：{energy}/100 | 情绪：{mood}/100 | 学识：{knowledge}/100
 关系：{rel_str}
 
@@ -1910,7 +1932,11 @@ def get_story_only_prompt(
         critical_open_en = f"\n{critical_summary}\n" if critical_summary else ""
         critical_close_en = f"\n{critical_summary}\n" if critical_summary else ""
 
-        prompt = f"""You are a talented novelist. Based on the following character settings and player state, write a vivid story (describing what happens this week).
+        period = (
+            "describe today without a date or chapter heading"
+            if daily_mode else "describe what happens this week"
+        )
+        prompt = f"""You are a talented novelist. Based on the following character settings and player state, write a vivid story ({period}).
 {critical_open_en}
 {story_context}{summary_context}
 
@@ -1919,7 +1945,7 @@ def get_story_only_prompt(
 {required_cast_context}{time_context}
 
 [Current Player State]
-Age: {age} | Week {week}
+{current_status}
 Energy: {energy}/100 | Mood: {mood}/100 | Knowledge: {knowledge}/100
 Relationships: {rel_str}
 

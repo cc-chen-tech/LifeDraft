@@ -4,6 +4,12 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from config.prompts import get_result_generation_prompt
+from src.ai.budgets import (
+    NarrativeKind,
+    format_length_guard,
+    format_length_requirement,
+    resolve_scene_budget,
+)
 from src.ai.generator import EventGenerator
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.system_prompts import get_system_prompt
@@ -149,7 +155,7 @@ def process_decision(
     player_state: PlayerState,
     event_description: str,
     chosen_option_index: int,
-    event_options: list,
+    event_options: list[Dict[str, Any]],
     language: str = "en",
     generate_result_text: bool = True,
     ai_generator: Optional[EventGenerator] = None,
@@ -224,20 +230,33 @@ def process_decision(
     if generate_result_text:
         if ai_generator:
             try:
+                budget = resolve_scene_budget(
+                    NarrativeKind.CONTINUATION,
+                    getattr(ai_generator, "quality_level", None) or "expert",
+                    language,
+                )
                 prompt = get_result_generation_prompt(
                     event_description,
                     chosen_option.get("text", ""),
                     effects,
                     language,
                     character_settings=player_state.character_settings,
+                    player_state={
+                        "player_name": player_state.player_name,
+                        "age": player_state.age,
+                        "timeline": player_state.timeline,
+                    },
+                    length_requirement=(
+                        f"{format_length_requirement(budget)}. {format_length_guard(budget)}"
+                    ),
                 )
                 result_text = ai_generator.generate_completion(
                     prompt=prompt,
                     language=language,
-                    system_prompt=get_system_prompt("narrative_summary", language),
+                    system_prompt=get_system_prompt("story_continuation", language),
                     thinking=False,
                     temperature=0.7,
-                    max_tokens=4096,
+                    max_tokens=budget.max_output_tokens,
                 )
                 raw = result_text
                 try:

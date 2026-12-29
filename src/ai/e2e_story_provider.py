@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 
 from src.ai.budgets import NarrativeBudget, measure_narrative_length
 from src.ai.system_prompts import OPTION_GENERATOR_EN, OPTION_GENERATOR_ZH
+from src.ai.system_prompts import SCHEDULED_EVENT_EN, SCHEDULED_EVENT_ZH
 from src.ai.system_prompts import STORY_NOVELIST_EN, STORY_NOVELIST_ZH
 from src.ai.system_prompts import STORY_CONTINUATION_EN, STORY_CONTINUATION_ZH
 from src.ai.system_prompts import CONSISTENCY_VALIDATOR_ZH
@@ -188,6 +189,13 @@ def deterministic_e2e_response(
         ):
             return json.dumps({"issues": [], "should_retry": False})
         return None
+    if system_prompt.startswith((SCHEDULED_EVENT_ZH, SCHEDULED_EVENT_EN)):
+        zh = system_prompt.startswith(SCHEDULED_EVENT_ZH)
+        story = _E2E_STORY_ZH if zh else _E2E_STORY_EN
+        if zh and narrative_budget is not None and narrative_budget.length.unit == "characters":
+            story = _daily_story_zh(narrative_budget)
+        options = _E2E_OPTIONS_ZH if zh else _E2E_OPTIONS_EN
+        return json.dumps({"event_description": story, **options}, ensure_ascii=False)
     if system_prompt.startswith(STORY_NOVELIST_ZH):
         if (
             narrative_budget is not None
@@ -195,7 +203,13 @@ def deterministic_e2e_response(
         ):
             return _daily_story_zh(
                 narrative_budget,
-                followup=f"昨日完整故事：{_DAILY_PARAGRAPHS_ZH[0]}" in user_prompt,
+                followup=(
+                    f"昨日完整故事：{_DAILY_PARAGRAPHS_ZH[0]}" in user_prompt
+                    or (
+                        "昨日完整故事：见第1天已接受故事全文。" in user_prompt
+                        and _DAILY_PARAGRAPHS_ZH[0] in user_prompt
+                    )
+                ),
             )
         return _E2E_STORY_ZH
     if system_prompt.startswith(STORY_NOVELIST_EN):

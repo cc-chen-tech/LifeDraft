@@ -1,0 +1,462 @@
+"""Verify the actual bilingual SDK requests against a loopback HTTP endpoint."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+import pytest
+from openai import DefaultHttpxClient
+
+from config.feature_flags import reset_features, set_feature
+from src.ai.generator import EventGenerator
+from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
+from src.game.daily_timeline import build_daily_timeline
+from src.game.round.event_generator import RoundEventGenerator
+from src.game.state import PlayerState
+from src.game.story_service import StoryService
+
+pytestmark = pytest.mark.unit
+
+_NAMES = {"zh": "林岚", "en": "Mara"}
+_PROSE = {
+    "zh": "林岚按约走进钟楼，仔细检查了铜锁。她望着钥匙上的刻痕，停住脚步。",
+    "en": "Mara arrived at the tower as promised. She paused to inspect the brass key.",
+}
+_CHOICES = {
+    "zh": ["爬上石阶查看钟楼", "仔细检查钥匙背面", "带着钥匙走到门口"],
+    "en": ["Climb the stone steps", "Inspect the key closely", "Carry the key outside"],
+}
+
+
+@pytest.fixture(autouse=True)
+def _features() -> Iterator[None]:
+    previous = os.environ.pop("E2E_DETERMINISTIC_STORY", None)
+    set_feature("model_fallback", False)
+    set_feature("unified_narrative_budgets", False)
+    set_feature("daily_world_projection_v1", False)
+    try:
+        yield
+    finally:
+        reset_features()
+        if previous is None:
+            os.environ.pop("E2E_DETERMINISTIC_STORY", None)
+        else:
+            os.environ["E2E_DETERMINISTIC_STORY"] = previous
+
+
+@contextmanager
+def _provider(tier: str, *replies: str) -> Iterator[tuple[EventGenerator, list[dict[str, Any]]]]:
+    requests: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/v1/chat/completions":
+                self.send_error(404)
+                return
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(body)
+            text = replies[min(len(requests), len(replies)) - 1]
+            message = {"role": "assistant", "content": text}
+            payload = {
+                "id": "local",
+                "object": "chat.completion",
+                "created": 1,
+                "model": body["model"],
+                "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            }
+            encoded = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, DefaultHttpxClient(
+        trust_env=False
+    ) as http:
+        gen = EventGenerator(
+            api_key="local", model="deepseek-v4-flash", quality_level=tier, use_cache=False
+        )
+        sdk = gen.ai_client.client
+        assert sdk is not None
+        gen.ai_client.client = sdk.with_options(
+            base_url=f"http://127.0.0.1:{server.server_port}/v1", http_client=http
+        )
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            yield gen, requests
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            sdk.close()
+
+
+def _state(language: str) -> PlayerState:
+    name = _NAMES[language]
+    return PlayerState.model_validate(
+        {
+            "player_name": name,
+            "age": 29,
+            "character_settings": {"name": name, "age": {"age": 28}, "era": {"year": 2026}},
+            "timeline": build_daily_timeline(start_date="2026-09-10", day_index=365),
+            "timeline_version": 2,
+        }
+    )
+
+
+def _event(language: str) -> str:
+    return json.dumps(
+        {
+            "event_description": _PROSE[language],
+            "options": [
+                {"text": text, "effects": {"energy": -index}}
+                for index, text in enumerate(_CHOICES[language], 1)
+            ],
+        }
+    )
+
+
+def _scheduled(gen: EventGenerator, state: PlayerState, language: str, chunks: list[str]) -> str:
+    engine = RoundEventGenerator(lambda: state, gen, lambda: language, None, None, None)
+    event = engine._generate_scheduled_event(
+        [{"description": _CHOICES[language][0], "parties": [_NAMES[language]]}],
+        state,
+        stream_callback=chunks.append,
+    )
+    assert event is not None
+    assert [option.text for option in event.options] == _CHOICES[language]
+    return event.event_description
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize(
+    "tier,zh,en",
+    [
+        ("fast", "400-700字", "250-450 words"),
+        ("expert", "800-1400字", "500-900 words"),
+        ("master", "1200-2200字", "800-1400 words"),
+    ],
+)
+def test_scheduled_story_and_options_share_one_json_contract(
+    language: str, tier: str, zh: str, en: str
+) -> None:
+    chunks: list[str] = []
+    with _provider(tier, _event(language)) as (gen, requests):
+        assert _scheduled(gen, _state(language), language, chunks) == _PROSE[language]
+    assert chunks == [_PROSE[language]]
+    (request,) = requests
+    system, user = [message["content"] for message in request["messages"]]
+    assert "不要任何JSON" not in system and "no json format" not in system.lower()
+    assert request["response_format"] == {"type": "json_object"}
+    for message in (system, user):
+        assert "JSON" in message and "event_description" in message and "options" in message
+    assert "[MUST]" in system
+    assert ("专业风险" if language == "zh" else "PROFESSIONAL-RISK") in system
+    assert user.count(zh if language == "zh" else en) == 1
+    assert request["max_tokens"] == 4096
+    example, _ = json.JSONDecoder().raw_decode(user[user.index('{"event_description"') :])
+    assert len(example["options"]) == 3
+    assert all(
+        "text" in o and "effects" in o and "transition_text" in o for o in example["options"]
+    )
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("tier", ["fast", "expert", "master"])
+def test_persistent_plain_text_gets_one_format_correction_and_never_leaks(
+    language: str, tier: str
+) -> None:
+    chunks: list[str] = []
+    with _provider(tier, _PROSE[language]) as (gen, requests), pytest.raises(
+        StoryGenerationFailure
+    ) as failure:
+        _scheduled(gen, _state(language), language, chunks)
+    assert len(requests) == failure.value.attempts_used == 2
+    first, second = [request["messages"][-1]["content"] for request in requests]
+    assert first != second
+    assert "event_description" in second.removeprefix(first)
+    assert _PROSE[language] not in second
+    assert failure.value.failure_code == GenerationFailureCode.INVALID_STORY_STRUCTURE
+    assert not chunks
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"event_description": "unfinished',
+        '["unusable"]',
+        '{"event_description": 5}',
+        '{"options": []}',
+        pytest.param("[" + _event("en"), id="unclosed-array"),
+        pytest.param('{"event_description": "Other draft", ' + _event("en")[1:], id="two-stories"),
+    ],
+)
+def test_bad_envelope_is_corrected_without_publishing_json_fragments(bad: str) -> None:
+    chunks: list[str] = []
+    with _provider("expert", bad, _event("en")) as (gen, requests):
+        assert _scheduled(gen, _state("en"), "en", chunks) == _PROSE["en"]
+    assert chunks == [_PROSE["en"]]
+    assert len(requests) == 2
+    assert requests[0]["messages"] != requests[1]["messages"]
+
+
+def test_correcting_the_structure_still_requires_the_scheduled_cast() -> None:
+    chunks: list[str] = []
+    missing_cast = json.dumps({"event_description": "The tower stood empty."})
+    with _provider("expert", "Plain prose.", missing_cast, _event("en")) as (gen, requests):
+        assert _scheduled(gen, _state("en"), "en", chunks) == _PROSE["en"]
+    assert len(requests) == 3
+    assert "The tower stood empty." in requests[2]["messages"][-1]["content"]
+    assert chunks == [_PROSE["en"]]
+
+
+def test_ambiguous_option_does_not_discard_the_story_and_other_actions() -> None:
+    state = _state("en")
+    invalid_action = _event("en").replace('"text":', '"text": "Other action", "text":', 1)
+    with _provider("fast", invalid_action) as (gen, requests):
+        engine = RoundEventGenerator(lambda: state, gen, lambda: "en", None, None, None)
+        event = engine._generate_scheduled_event([{"description": "Check the key"}], state)
+    assert event and event.event_description == _PROSE["en"]
+    assert len(event.options) == 3 and len(requests) == 1
+    assert [option.text for option in event.options[:2]] == _CHOICES["en"][1:]
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("projected", [False, True])
+def test_scheduled_current_facts_and_recent_history_remain_unambiguous(
+    language: str, projected: bool
+) -> None:
+    set_feature("daily_world_projection_v1", projected)
+    state = _state(language)
+    state.day_history = [
+        {"day_index": 363, "event_description": "Older note."},
+        {
+            "day_index": 364,
+            "event_description": "Yesterday's note.\nThe key fits.",
+            "choice_text": "Inspect the key",
+            "effects_applied": {"energy": -7},
+        },
+    ]
+    saved = state.model_dump()
+    with _provider("fast", _event(language)) as (gen, requests):
+        assert _scheduled(gen, state, language, []) == _PROSE[language]
+    assert state.model_dump() == saved
+    prompt = requests[0]["messages"][-1]["content"]
+    assert prompt.count("2027-09-10") == 1
+    assert ("当前年龄：29岁" if language == "zh" else "Current age: 29") in prompt
+    assert ("起始年龄" if language == "zh" else "Starting Age") in prompt and "28" in prompt
+    assert prompt.count("Yesterday's note.\nThe key fits.") == 1
+    assert "Older note." in prompt and "Inspect the key" in prompt and "-7" in prompt
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("unified", [False, True])
+def test_choice_narration_and_current_facts_agree_with_output_budget(
+    language: str, custom: bool, unified: bool
+) -> None:
+    set_feature("unified_narrative_budgets", unified)
+    state = _state(language)
+    with _provider("fast", _PROSE[language]) as (gen, requests):
+        result = StoryService(gen, language).generate_story_continuation(
+            "钟声响起。" if language == "zh" else "A bell rang.",
+            _CHOICES[language][0],
+            {},
+            state.character_settings,
+            player_state=state.to_dict(),
+            is_custom=custom,
+        )
+    assert result == _PROSE[language]
+    (request,) = requests
+    system, user = [message["content"] for message in request["messages"]]
+    for message in (system, user):
+        assert ("第三人称" if language == "zh" else "third-person") in message
+        assert "第二人称" not in message and "second-person" not in message
+    assert ("书信" if language == "zh" else "letters") in system
+    assert ("当前年龄：29岁" if language == "zh" else "Current age: 29") in user
+    assert user.count("2027-09-10") == 1 and "28" in user
+    assert ("林岚" if language == "zh" else "Mara") in user
+    assert request["max_tokens"] == (1536 if unified else 4096)
+    zh, en = ("400-700字", "250-450 words") if unified else ("500-800字", "500-800 words")
+    assert (zh if language == "zh" else en) in user
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_daily_scene_keeps_yesterday_once_and_uses_prose_contract(language: str) -> None:
+    state = _state(language)
+    state.day_history = [
+        {"day_index": 363, "event_description": "Older note."},
+        {
+            "day_index": 364,
+            "event_description": "Yesterday's note.\nThe key fits.",
+            "choice": "Inspect the key",
+            "effects_applied": {"energy": -7},
+        },
+    ]
+    scene = (" " if language == "en" else "").join([_PROSE[language]] * 20)
+    with _provider("fast", scene, _event(language)) as (gen, requests):
+        result = gen.generate_round_event(
+            state.to_dict(), language, 0, "", state.character_settings
+        )
+    assert result.event_description == scene
+    system, user = [message["content"] for message in requests[0]["messages"]]
+    assert ("不要任何JSON" if language == "zh" else "no JSON format") in system
+    assert "response_format" not in requests[0]
+    assert user.count("2027-09-10") == 1
+    assert user.count("Yesterday's note.\nThe key fits.") == 1
+    assert "Older note." in user and "Inspect the key" in user and "-7" in user
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_legacy_decision_requests_a_continuation_instead_of_a_summary(language: str) -> None:
+    from src.game.decisions import process_decision
+
+    set_feature("unified_narrative_budgets", True)
+    state = _state(language)
+    with _provider("fast", _PROSE[language]) as (gen, requests):
+        result = process_decision(
+            state,
+            "The tower.",
+            0,
+            [{"text": _CHOICES[language][0], "effects": {}}],
+            language=language,
+            ai_generator=gen,
+        )
+    assert result["result_text"] == _PROSE[language]
+    (request,) = requests
+    system, user = [message["content"] for message in request["messages"]]
+    assert ("第三人称" if language == "zh" else "third-person") in system
+    assert ("当前年龄：29岁" if language == "zh" else "Current age: 29") in user
+    assert request["max_tokens"] == 1536
+    assert ("绝不超过700字" if language == "zh" else "Never exceed 450 words") in user
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_deterministic_scheduled_events_stay_inside_local_provider(language: str) -> None:
+    os.environ["E2E_DETERMINISTIC_STORY"] = "1"
+    state = _state(language)
+    with _provider("fast", _event(language)) as (gen, requests):
+        engine = RoundEventGenerator(lambda: state, gen, lambda: language, None, None, None)
+        event = engine._generate_scheduled_event([{"description": "Check the record"}], state)
+    assert event and event.event_description and len(event.options) == 3
+    assert not requests
+
+
+@pytest.mark.usefixtures("story_edit_db")
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("operation", ["selection", "rewrite", "regenerate"])
+def test_daily_revision_uses_current_saved_age_and_a_single_day(
+    language: str, operation: str
+) -> None:
+    from scripts.model_smoke import _create_owned_fixture
+    from src.database.singletons import get_game_db
+
+    state = _state(language)
+    user, game = _create_owned_fixture(language=language, constraint_level="fast")
+    db = get_game_db()
+    assert db.save_game_progress(game, state)
+    saved = db.load_saved_game(game, user)
+    assert saved and saved["age"] == 29 and saved["character_settings"]["age"]["age"] == 28
+    original = _PROSE[language]
+    before, after = ("铜锁", "铁锁") if language == "zh" else ("brass key", "iron key")
+    updated = original.replace(before, after)
+    selected = operation == "selection"
+    response = f"<replacement>{after}</replacement>" if selected else updated
+    chunks: list[str] = []
+    with _provider("fast", response) as (gen, requests):
+        if operation == "regenerate":
+            story = gen.regenerate_story(
+                saved, saved["character_settings"], "", language=language,
+                stream_callback=chunks.append, last_event_description="The bell rang.",
+            )
+        else:
+            story = gen.rewrite_story_segment(
+                original, before if selected else original, "Change the material.",
+                saved["character_settings"], "", language=language,
+                player_state=saved, stream_callback=chunks.append,
+            )
+    assert saved == db.load_saved_game(game, user)
+    assert chunks == [story] == [updated]
+    (request,) = requests
+    prompt = request["messages"][-1]["content"]
+    assert prompt.count("2027-09-10") == 1 and "28" in prompt
+    assert ("当前年龄：29岁" if language == "zh" else "Current age: 29") in prompt
+    assert "修正整篇故事的开头标题" not in prompt
+    if operation == "regenerate":
+        assert "本周" not in prompt and "上周故事" not in prompt
+        assert "这一周" not in prompt and "this week" not in prompt and "| Week" not in prompt
+        assert prompt.count("400-700字" if language == "zh" else "250-450 words") == 1
+    else:
+        assert prompt.count(original) == 1
+        assert ("<replacement>" in prompt) is selected
+        assert ("第三人称" if language == "zh" else "third-person") in prompt
+
+
+def test_current_facts_defer_to_existing_daily_date_and_skip_unknown_ages() -> None:
+    from config.prompts.story_prompts import build_current_story_facts
+
+    state = {"age": 0, "timeline": build_daily_timeline(start_date="2026-09-10", day_index=1)}
+    facts = build_current_story_facts(state, "zh", include_date=False)
+    assert "主角当前年龄：0岁" in facts and "2026-09-11" not in facts
+    assert build_current_story_facts({"age": False, "week": 1}, "en") == ""
+    assert "Current date" not in build_current_story_facts({"age": 22, "week": 1}, "en")
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("entry", ["daily", "scheduled", "rewrite", "choice"])
+def test_calendar_authorities_override_stale_display_fields_in_actual_requests(
+    language: str, entry: str
+) -> None:
+    state = _state(language)
+    state.timeline.update(current_date="2036-04-01", day_number=2)
+    raw = state.to_dict()
+    raw["timeline"].update(current_date="2036-04-01", day_number=2)
+    body = _PROSE[language]
+    if entry == "daily":
+        body = (" " if language == "en" else "").join([body] * 20)
+    response = _event(language) if entry == "scheduled" else body
+    with _provider("fast", response, _event(language)) as (gen, calls):
+        if entry == "scheduled":
+            assert _scheduled(gen, state, language, []) == body
+        elif entry == "daily":
+            assert gen.generate_round_event(
+                raw, language, 0, "", state.character_settings
+            ).event_description == body
+        elif entry == "rewrite":
+            original = body.replace("铜锁", "铁锁").replace("brass key", "iron key")
+            assert gen.rewrite_story_segment(
+                original, "", "Change the material.", state.character_settings, "",
+                language=language, player_state=raw,
+            ) == body
+        else:
+            assert StoryService(gen, language).generate_story_continuation(
+                "The bell rang.", _CHOICES[language][0], {}, state.character_settings,
+                player_state=raw,
+            ) == body
+    prompt = calls[0]["messages"][-1]["content"]
+    assert prompt.count("2027-09-10") == 1 and "2036-04-01" not in prompt
+    if entry in ("daily", "scheduled"):
+        assert ("第366天" if language == "zh" else "day 366") in prompt
+    assert raw["timeline"]["current_date"] == state.timeline["current_date"] == "2036-04-01"
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_legacy_daily_projection_uses_only_available_calendar_fields(language: str) -> None:
+    from config.prompts.story_prompts import build_current_story_facts, build_daily_story_mode_constraint
+
+    timeline: dict[str, Any] = {"version": 2, "day_index": 3}
+    state = {"timeline": timeline, "age": 0}
+    assert "None" not in build_daily_story_mode_constraint(state, {}, language)
+    timeline.update(current_date="2027-04-29", day_number=4)
+    assert build_current_story_facts(state, language).count("2027-04-29") == 1
+    assert build_daily_story_mode_constraint(state, {}, language).count("2027-04-29") == 1

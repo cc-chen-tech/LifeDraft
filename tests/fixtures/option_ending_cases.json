@@ -1,0 +1,13 @@
+[
+  {
+    "original": "她在石阶上摊开星图。",
+    "edited": "她在石阶上摊开星图，用鹅卵石压住翻卷的纸角。",
+    "option_number": 1,
+    "repeated_option": "摊开星图，请守门人辨认锁上的新划痕"
+  },
+  {
+    "edited": "她在石阶上用鹅卵石压住翻卷的星图。",
+    "option_number": 2,
+    "repeated_option": "先不理会守门人，用鹅卵石压稳星图后独自推门"
+  }
+]

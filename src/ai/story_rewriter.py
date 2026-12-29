@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from config.feature_flags import get_feature
 from config.prompts import get_story_only_prompt
-from config.prompts.story_prompts import _build_zh_chapter_constraint
+from config.prompts.story_prompts import _build_zh_chapter_constraint, build_current_story_facts
 from src.ai.budgets import (GenerationCallTracker,
                             GenerationOperation, NarrativeBudget,
                             NarrativeKind, format_length_requirement,
@@ -240,13 +240,16 @@ class StoryRewriter:
         language: str,
     ) -> str:
         """Keep rewrite output on the same title/timeline contract as generation."""
+        if is_daily_timeline(player_state):
+            return (
+                "日期由界面统一展示。保留原有正文格式，不加标题或日期行。"
+                if language == "zh" else
+                "The interface displays the date. Keep the prose format without a heading or date line."
+            )
         if language != "zh":
             return ""
 
         state = player_state or {}
-        timeline = state.get("timeline")
-        if isinstance(timeline, dict) and timeline.get("version") == 2:
-            return "日期由界面统一展示。保留原有正文格式，不加标题或日期行。"
         raw_week = int(state.get("week", 0) or 0)
         current_round = int(state.get("current_round", 0) or 0)
         rounds_per_week = int(state.get("rounds_per_week", 3) or 3)
@@ -314,6 +317,7 @@ class StoryRewriter:
             language,
         )
 
+        current_facts = build_current_story_facts(player_state or {}, language)
         length_hint = format_length_requirement(narrative_budget) if narrative_budget else ""
         if selection:
             title_constraint = ""
@@ -323,32 +327,31 @@ class StoryRewriter:
                 except StoryTooLongError as exc:
                     raise StoryRewriteFailure("no_space_for_replacement") from exc
         if language == "zh":
+            target = f"【需要改写的段落】\n{segment_to_replace}\n" if selection else ""
             output_rule = (
                 "5. 仅返回 <replacement>改写后的选区</replacement>。不重复前后文。"
                 if selection else
-                "5. 保持或修正整篇故事的开头标题，使其符合上方标题/时间线约束\n"
-                "6. 只返回改写后的完整故事，不要任何解释或JSON格式"
+                "5. 只返回改写后的完整故事，不要任何解释或JSON格式"
             )
-            prompt = f"""你是一位才华横溢的小说家。请改写以下故事中的指定段落，同时保持故事的连贯性和逻辑一致性。
+            prompt = f"""你是一位才华横溢的小说家。请改写{"以下故事中的指定段落" if selection else "以下完整故事"}，同时保持故事的连贯性和逻辑一致性。
 
 【当前完整故事】
 {full_story}
 
-【需要改写的段落】
-{segment_to_replace}
-
+{target}
 【用户的改写要求】
 {user_instruction}
 
 【角色设定】
 {json.dumps(character_settings, ensure_ascii=False, indent=2) if character_settings else '无'}
+{current_facts}
 
 【之前的故事脉络】
 {story_context if story_context else '无'}
 
 {title_constraint}
 
-请根据用户的要求改写指定段落，要求：
+旁白用第三人称。对白、日记和书信保留原有的人称。
 1. 满足用户的改写要求
 2. 保持与前后文的逻辑一致性
 3. 保持与角色设定的一致性
@@ -357,30 +360,32 @@ class StoryRewriter:
 {length_hint}
 """
         else:
+            target = f"[Segment to Rewrite]\n{segment_to_replace}\n" if selection else ""
             output_rule = (
                 "5. Return ONLY <replacement>new selected passage</replacement>. Omit all "
                 "surrounding text."
                 if selection else
                 "5. Return ONLY the complete rewritten story, no explanations or JSON format"
             )
-            prompt = f"""You are a talented novelist. Please rewrite the specified segment of the following story while maintaining narrative coherence and logical consistency.
+            prompt = f"""You are a talented novelist. Please rewrite {"the specified segment of the following story" if selection else "the following complete story"} while maintaining narrative coherence and logical consistency.
 
 [Current Full Story]
 {full_story}
 
-[Segment to Rewrite]
-{segment_to_replace}
-
+{target}
 [User's Rewrite Request]
 {user_instruction}
 
 [Character Settings]
 {json.dumps(character_settings, indent=2) if character_settings else 'None'}
+{current_facts}
 
 [Previous Story Context]
 {story_context if story_context else 'None'}
 
-Please rewrite the specified segment according to the user's request:
+{title_constraint}
+
+Use third-person narration. Keep the original voice of dialogue, diaries and letters.
 1. Satisfy the user's rewrite requirements
 2. Maintain logical consistency with the surrounding text
 3. Maintain consistency with character settings
@@ -630,8 +635,6 @@ Please rewrite the specified segment according to the user's request:
             None,
             quality_level=self.quality_level,
         )
-        if narrative_budget is not None:
-            story_prompt += "\n\n" + format_length_requirement(narrative_budget)
 
         # Add previous story context
         if story_context:
