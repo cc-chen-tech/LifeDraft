@@ -16,6 +16,7 @@ maintained_tests=(
   tests/test_narrative_envelopes.py
   tests/test_daily_projection_enqueue.py
   tests/test_projection_retry_capacity.py
+  tests/test_projection_game_language.py
   tests/test_regeneration_receipts.py
   tests/test_story_absolute_ceiling.py
   tests/test_safety_delivery.py

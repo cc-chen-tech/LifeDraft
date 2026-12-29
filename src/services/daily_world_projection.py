@@ -1181,6 +1181,7 @@ class DailyWorldProjectionService:
             return SimpleNamespace(
                 reduced_tokens=reduced_tokens,
                 user_id=getattr(game, "user_id", None),
+                language="en" if getattr(game, "language", None) == "en" else "zh",
                 projection_id=row.projection_id,
                 game_id=row.game_id,
                 event_id=row.event_id,
@@ -1555,7 +1556,8 @@ class DailyWorldProjectionService:
         return bool(self._transaction(cancel_attempt))
 
     def _extract(
-        self, story: str, options: Sequence[Any], tracked_state: Any, *, reduced_tokens: bool = False,
+        self, story: str, options: Sequence[Any], tracked_state: Any, *,
+        language: str = "zh", reduced_tokens: bool = False,
     ) -> Any:
         """Construct the model facade only after all DB sessions are closed."""
 
@@ -1564,7 +1566,8 @@ class DailyWorldProjectionService:
         from src.ai.generator import EventGenerator
 
         return EventGenerator().extract_daily_world_projection(
-            story, list(options), tracked_state, retry_count=1, reduced_tokens=reduced_tokens,
+            story, list(options), tracked_state, retry_count=1,
+            language=language, reduced_tokens=reduced_tokens,
         )
 
     def _process_claim(
@@ -1640,7 +1643,8 @@ class DailyWorldProjectionService:
                 job_id=row.projection_id, job_type="world_projection", attempt_id=str(attempt_id),
             ):
                 payload = self._extract(
-                    story, options, source.get("tracked_state"), reduced_tokens=row.reduced_tokens,
+                    story, options, source.get("tracked_state"),
+                    language=row.language, reduced_tokens=row.reduced_tokens,
                 )
             done.set()
             if cancel is not None and cancel.is_set():
