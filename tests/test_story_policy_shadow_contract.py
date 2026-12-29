@@ -138,9 +138,14 @@ def observations(caplog, phase):
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-def test_resampling_does_not_change_retry_calls_options_or_callbacks(enabled, caplog, monkeypatch):
+@pytest.mark.parametrize("first,reason", [
+    pytest.param("将军命他相机行事。", "era_term", id="era"),
+    pytest.param("“可我刚刚明明看见……”\n\n于谦在门边停下。", "uncertain_heading", id="heading"),
+])
+def test_resampling_does_not_change_retry_calls_options_or_callbacks(
+    enabled, first, reason, caplog, monkeypatch
+):
     monkeypatch.setenv("STORY_POLICY_SHADOW_PERCENT", "100" if enabled else "0")
-    first = "将军命他相机行事。"
     second = "他依照将军的嘱咐回到了城门前，手中还攥着一封信。"
     chunks = []
     with local_provider(first, second, json.dumps(_OPTIONS)) as (gen, calls):
@@ -154,6 +159,8 @@ def test_resampling_does_not_change_retry_calls_options_or_callbacks(enabled, ca
         )
     assert len(calls) == 3
     assert chunks == [event.event_description] == [second]
+    if reason == "uncertain_heading":
+        assert "daily_story_heading_forbidden" in calls[1]["messages"][-1]["content"]
     assert len(event.options) == 3
     pairs = observations(caplog, "quick")
     if not enabled:
@@ -164,7 +171,9 @@ def test_resampling_does_not_change_retry_calls_options_or_callbacks(enabled, ca
         ("daily", "accept", "accept"),
     ]
     assert all(p["model"] == "deepseek-v4-flash" and p["quality"] == "expert" for p in pairs)
-    assert first not in json.dumps(pairs, ensure_ascii=False)
+    assert pairs[0]["reason"] == reason and pairs[0]["evidence_type"] == "ambiguous"
+    recorded = json.dumps(pairs, ensure_ascii=False)
+    assert all(part not in recorded for part in first.split("\n\n"))
 
 
 def test_pre_normalization_and_provider_length_are_not_final_delivery(caplog):
