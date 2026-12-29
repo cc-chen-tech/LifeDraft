@@ -23,6 +23,24 @@ def db_engine(tmp_path):
         engine.dispose()
 
 
+@pytest.fixture(name="quality_reader")
+def signed_quality_reader(story_edit_db, sample_user):
+    """A signed-in reader and a real owner row for activation on load."""
+    from src.api.session_store import session_store
+    from src.database.models import Game
+
+    owner = sample_user.user_id
+    try:
+        yield owner, {"Authorization": f"Bearer {create_token(owner)}"}
+    finally:
+        with SessionLocal() as db:
+            games = list(db.scalars(select(Game.game_id).filter_by(user_id=owner)))
+        for game in games:
+            reader = session_store.get(game, owner)
+            if reader and session_store.remove(game, owner):
+                reader.game_loop.shutdown()
+
+
 def snapshots(game_id):
     with SessionLocal() as db:
         return list(

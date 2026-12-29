@@ -17,6 +17,7 @@ from typing import Any, AsyncIterator, Dict, Optional
 
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
 from src.api.services.event_generation_operation import EventGenerationConflict
@@ -32,6 +33,10 @@ from src.observability.request_context import bind_current_context
 from src.utils.language import detect_language_from_state
 
 logger = logging.getLogger(__name__)
+
+
+class SessionPoolTimeout(HTTPException):
+    """Restore could not obtain a connection. A read-only caller may retry."""
 
 
 def require_confirmed_session(session: Optional[GameLoopSession]) -> None:
@@ -332,7 +337,8 @@ class SessionService:
             # P0-可观测性修复：DB 故障 / 状态解析失败是服务端问题，不能伪装成"游戏不存在"。
             # 只有上面的显式 HTTPException（state_data is None）才映射 404。
             logger.error(f"Failed to auto-restore session for game_id={game_id}: {e}", exc_info=True)
-            raise HTTPException(
+            error = SessionPoolTimeout if isinstance(e, PoolTimeout) else HTTPException
+            raise error(
                 status_code=500,
                 detail=f"Failed to restore game session for game_id={game_id}. Please try again later.",
             )
