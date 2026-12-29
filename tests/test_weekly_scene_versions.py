@@ -446,6 +446,35 @@ async def test_weekly_result_accepts_complete_sse_and_history_layouts_only(pictu
 
 
 @pytest.mark.usefixtures("local_delivery")
+@pytest.mark.parametrize("key", ["direct", "alias", "empty"])
+async def test_local_scene_bytes_follow_the_published_file_name(tmp_path, key):
+    from tests.story_commit_fixture import OPTIONS_REPLY
+
+    with saved_story((REWRITE, "stop"), OPTIONS_REPLY) as (game_id, user_id, _, _), SessionLocal() as db:
+        await media.rewrite_current(game_id, user_id)
+        row = media.render_saved_scene(db, ImageStorageService(), game_id, REWRITE)
+        path = tmp_path / row.storage_path
+        if key == "empty":
+            path.write_bytes(b"")
+            with pytest.raises(HTTPException) as unavailable:
+                await images.get_image_file(game_id, "round_scene", path.name, db=db, user=user_id)
+            assert unavailable.value.status_code == 404
+            return
+        if key == "alias":
+            alias = path.with_name("published.png")
+            alias.symlink_to(path.resolve())
+            row.storage_path = str(alias.relative_to(tmp_path))
+            db.commit()
+            with pytest.raises(HTTPException) as hidden:
+                await images.get_image_file(game_id, "round_scene", path.name, db=db, user=user_id)
+            assert hidden.value.status_code == 404
+            path = alias
+        response = await images.get_image_file(game_id, "round_scene", path.name, db=db, user=user_id)
+        assert response.body == path.read_bytes()
+        assert response.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.usefixtures("local_delivery")
 @pytest.mark.parametrize("absolute", [True, False, "moved", "different-root", "different-game"])
 async def test_file_response_checks_owner_story_after_rewind(tmp_path, absolute):
     from src.api.routers.games import load_save_point

@@ -143,3 +143,28 @@ async def test_gallery_file_rechecks_visibility_before_returning_bytes(slow_mode
             finally:
                 event.remove(engine, "after_cursor_execute", retire)
                 rival.dispose()
+
+
+@pytest.mark.parametrize("retained", ["empty", "duplicate", "moved"])
+async def test_reader_skips_unavailable_files_after_local_maintenance(slow_models, retained):
+    with receipts.reader() as (game, _, auth):
+        storage = ImageStorageService()
+        identity = receipts.seed_image(game, "item", "木盒")
+        with SessionLocal.begin() as db:
+            key = db.get(Image, identity).storage_path
+            path = storage.get_full_path(key)
+            url = storage.get_image_url(key, "local")
+        if retained == "empty":
+            path.write_bytes(b"")
+        elif retained == "duplicate":
+            import os
+
+            os.link(path, path.with_name("copy.png"))
+        else:
+            moved = path.parent.parent / "retired" / path.name
+            moved.parent.mkdir()
+            path.rename(moved)
+            path.symlink_to(moved.resolve())
+        async with receipts.asgi(auth) as client:
+            response = await client.get(url)
+            assert response.status_code == 404

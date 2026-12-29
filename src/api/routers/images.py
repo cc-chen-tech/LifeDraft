@@ -43,6 +43,7 @@ from src.database.models import Image as ImageModel
 from src.database.models import PortraitImageGenerationJob, SceneImage, User
 from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
+from src.services.image.reference_source import read_published_bytes
 from src.services.image.scene_references import Selection as SceneReferenceSelection
 from src.services.image.scene_source import (
     SceneSource, SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_history, scene_source,
@@ -1270,6 +1271,32 @@ def _visible_gallery_file(
     )
 
 
+def _visible_scene_file(
+    db: Session, storage: ImageStorageService, game_id: int, user: int, relative: str,
+) -> bool:
+    """Check the published URL and its source chapter, including relocated data/images roots."""
+    candidates = (
+        db.query(SceneImage)
+        .join(Game, Game.game_id == SceneImage.game_id)
+        .filter(
+            SceneImage.game_id == game_id,
+            or_(Game.user_id == user, Game.user_id.is_(None)),
+            SceneImage.storage_type == "local",
+            SceneImage.storage_path.endswith(relative, autoescape=True),
+        )
+        .populate_existing()
+        .all()
+    )
+    if not candidates:
+        return False
+    expected_url = storage.get_image_url(relative, "local")
+    view = _SceneReadView(db, game_id, user)
+    return any(
+        storage.get_image_url(str(scene.storage_path), "local") == expected_url and view.includes(scene)
+        for scene in candidates
+    )
+
+
 @router.get("/file/{game_id}/{image_type}/{filename}")
 async def get_image_file(
     game_id: int,
@@ -1297,41 +1324,13 @@ async def get_image_file(
         if not requested_path.is_relative_to(base_path):
             raise HTTPException(status_code=403, detail="Access denied")
 
-        storage_path = str(requested_path)
         published = f"{game_id}/{image_type}/{filename}"
-        if image_type == "round_scene":
-            # A browser may retain the URL after an edit or rewind. Check the
-            # current row even if cleanup could not remove the old local file.
-            relative = str(requested_path.relative_to(base_path))
-            # Old installations kept absolute paths under a previous data/images
-            # root. Treat the suffix only as a candidate; require the same URL
-            # that the gallery would publish and never open a stored path here.
-            candidates = db.query(SceneImage).filter(
-                SceneImage.game_id == game_id,
-                SceneImage.storage_type == "local",
-                or_(
-                    SceneImage.storage_path.in_((relative, storage_path)),
-                    SceneImage.storage_path.endswith("/data/images/" + relative, autoescape=True),
-                ),
-            ).populate_existing().all()
-            expected_url = storage_service.get_image_url(relative, "local")
-            view = _SceneReadView(db, game_id, user)
-            if not any(
-                storage_service.get_image_url(str(scene.storage_path), "local") == expected_url
-                and view.includes(scene)
-                for scene in candidates
-            ):
-                raise HTTPException(status_code=404, detail="该版本暂无场景插画")
-        elif not _visible_gallery_file(db, storage_service, game_id, user, published):
+        visible = _visible_scene_file if image_type == "round_scene" else _visible_gallery_file
+        if not visible(db, storage_service, game_id, user, published):
             raise HTTPException(status_code=404, detail="图片不存在")
 
-        # 检查文件是否存在
-        if not storage_service.image_exists(storage_path, "local"):
-            raise HTTPException(status_code=404, detail="图片不存在")
-
-        # 读取图片数据
         before = requested_path.stat()
-        image_data = storage_service.get_image_data(storage_path, "local")
+        image_data = read_published_bytes(base_path, published)
 
         # 确定内容类型
         content_type = "image/png"
@@ -1343,15 +1342,14 @@ async def get_image_file(
             content_type = "image/gif"
 
         # A redraw or a restore can retire a row while the file is being read.
-        if image_type != "round_scene" and not _visible_gallery_file(
-            db, storage_service, game_id, user, published,
-        ):
+        if not visible(db, storage_service, game_id, user, published):
             raise HTTPException(status_code=404, detail="图片不存在")
         # A gallery row can retain its URL while the underlying file or
         # symbolic link is replaced. Do not return bytes of the former file.
         after = link.stat()
         if (
-            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            after.st_nlink != 1
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
             != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
             or link.resolve() != requested_path
         ):
@@ -1364,11 +1362,9 @@ async def get_image_file(
 
     except HTTPException:
         raise
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, ImageStorageError, NotADirectoryError) as exc:
         raise HTTPException(status_code=404, detail="图片文件不存在") from exc
     except Exception as exc:
-        if isinstance(exc, ImageStorageError) and isinstance(exc.__context__, FileNotFoundError):
-            raise HTTPException(status_code=404, detail="图片文件不存在") from exc
         logger.error("Failed to read local gallery file: %s", type(exc).__name__)
         raise HTTPException(status_code=500, detail="读取图片失败") from exc
 
