@@ -44,6 +44,8 @@ class Reply:
     delay_headers: float = 0.0
     should_retry: str | None = None
     location: str = "/v1/chat/completions"
+    usage: Any = None
+    error_content_type: str = "application/json"
 
 
 @dataclass
@@ -85,8 +87,11 @@ def endpoint() -> Iterator[Endpoint]:
                 self.send_header("Location", reply.location)
             if reply.status != 200:
                 self.send_header("retry-after-ms", str(reply.retry_ms))
-                self.send_header("Content-Type", "application/json")
-                payload = json.dumps({"error": {"message": reply.text, "code": reply.code}})
+                self.send_header("Content-Type", reply.error_content_type)
+                payload = json.dumps({
+                    "error": {"message": reply.text, "code": reply.code},
+                    "usage": reply.usage,
+                })
             else:
                 stream = body.get("stream")
                 choice = {
@@ -100,6 +105,7 @@ def endpoint() -> Iterator[Endpoint]:
                         "model": body["model"],
                         "created": 1,
                         "choices": [choice],
+                        "usage": reply.usage,
                         "object": "chat.completion.chunk" if stream else "chat.completion",
                     }
                 )
@@ -151,6 +157,66 @@ def endpoint() -> Iterator[Endpoint]:
 def tracker_for(quality: str = "expert", **limits: Any) -> GenerationCallTracker:
     budget = resolve_narrative_budget("round", "generate", quality, "en")
     return GenerationCallTracker(replace(budget, **limits))
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("success_reports", [True, False])
+def test_retry_counts_only_usage_reported_by_each_request(
+    endpoint: Endpoint, streamed: bool, success_reports: bool
+) -> None:
+    failed = {
+        "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+        "prompt_cache_hit_tokens": 3, "prompt_cache_miss_tokens": 7,
+    }
+    succeeded = {
+        "prompt_tokens": 6, "completion_tokens": 1, "total_tokens": 7,
+        "prompt_cache_hit_tokens": 2, "prompt_cache_miss_tokens": 4,
+    }
+    private = "not-for-telemetry"
+    endpoint.replies.extend([
+        Reply(429, private, usage={**failed, "comment": private}),
+        Reply(usage=succeeded if success_reports else None),
+    ])
+    tracker = tracker_for()
+    assert endpoint.client.call(
+        "system", "user", generation_tracker=tracker,
+        stream_callback=[].append if streamed else None,
+    ) == "finished."
+    assert len(endpoint.requests) == tracker.total_calls == 2
+    assert [r["token_usage"] for r in endpoint.events] == [failed, succeeded if success_reports else None]
+    assert private not in json.dumps(endpoint.events)
+
+
+@pytest.mark.parametrize("usage,expected", [
+    (None, None), ({"total_tokens": 0}, 0), ({"total_tokens": 7}, 7),
+    ("ignored", None), ({"total_tokens": True}, None), ({"total_tokens": -1}, None),
+    ({"total_tokens": 0.5}, None), ({"total_tokens": "7"}, None),
+    ({"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 11}, None),
+    ({"completion_tokens": 8, "total_tokens": 7}, None),
+])
+def test_error_usage_never_infers_tokens_from_the_error_or_corrupt_counters(
+    endpoint: Endpoint, usage: Any, expected: int | None
+) -> None:
+    endpoint.replies.append(Reply(400, '{"usage":{"total_tokens":999}}', usage=usage))
+    with pytest.raises(openai.BadRequestError):
+        endpoint.client.call("system", "user")
+    assert len(endpoint.events) == len(endpoint.requests) == 1
+    assert endpoint.events[0]["total_tokens"] == expected
+    assert "usage" not in endpoint.events[0]["error_message"]
+
+
+@pytest.mark.parametrize("media,expected", [
+    ("application/problem+json; charset=utf-8", 12),
+    ("text/plain", None),
+])
+def test_error_usage_requires_structured_json(
+    endpoint: Endpoint, media: str, expected: int | None
+) -> None:
+    endpoint.replies.append(Reply(400, usage={"total_tokens": 12}, error_content_type=media))
+    with pytest.raises(openai.BadRequestError):
+        endpoint.client.call("system", "user")
+    assert len(endpoint.events) == len(endpoint.requests) == 1
+    assert endpoint.events[0]["total_tokens"] == expected
 
 
 @pytest.mark.parametrize("mode", ["sync", "callback", "raw"])
