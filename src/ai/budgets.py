@@ -216,6 +216,11 @@ _DISPLAY_SUMMARY_COVERAGE = {
     "life": ("timeline", "turning_points", "relationships", "commitments", "sources"),
 }
 _EN_WORD_PATTERN = re.compile(r"\b\w+(?:[-'’]\w+)*\b", re.UNICODE)
+# Count explicit list markers as formatting, not the numeric facts in prose.
+# Chinese punctuation cleanup may have joined numbered lines at "。".
+_LIST_PREFIX = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]+(\d+)[ \t]*$|(\d+)[.)、][ \t]+)|(?:^|(?<=。))(\d+)。(?=\S)"
+)
 _LEGACY_GENERATION_BUDGETS = {
     # fast 档 max_tokens 2048 → 4096（与 generation_budget.py 的 _DAILY_BUDGETS
     # 以及 _ROUND_OUTPUT_TOKENS 对齐）。500 字符目标长度需要更大的 token 预算。
@@ -236,6 +241,33 @@ def _normalized_quality(quality_level: str) -> str:
 
 def _normalized_language(language: str) -> str:
     return "zh" if str(language or "zh").lower().startswith("zh") else "en"
+
+
+def measure_distinct_narrative_length(text: str, language: str) -> int:
+    """Count the first unit and unique adjacent pairs for a whole-draft comparison."""
+    # An increasing series of dates or amounts is evidence, even when the
+    # punctuation resembles a list. Only strip numbering starting at 0 or 1.
+    # A preamble can put item 1 mid-line. Allow the next line to
+    # continue the list, but never strip numbers from the preamble.
+    first = _LIST_PREFIX.search(text)
+    inline_first = first and re.search(r"(?<!\d)1(?:[.)、][ \t]+|。(?=\S))", text[:first.start()])
+    expected = 2 if inline_first else 1
+
+    def remove_numbering(match: re.Match[str]) -> str:
+        nonlocal expected
+        label = match[1] or match[2] or match[3]
+        if label in ("0", "1") or label == str(expected):
+            expected = int(label) + 1
+            return ""
+        expected = 1
+        return str(match[0])
+
+    text = _LIST_PREFIX.sub(remove_numbering, text)
+    if _normalized_language(language) == "zh":
+        units = [char for char in text if not char.isspace()]
+    else:
+        units = _EN_WORD_PATTERN.findall(text.casefold())
+    return int(bool(units)) + len(set(zip(units, units[1:])))
 
 
 def measure_narrative_length(text: str, language: str) -> int:
