@@ -39,7 +39,7 @@ def summary_window(
         for row in days:
             by_day[row["day_index"]].append(row)
         seen: dict[int, int] = defaultdict(int)
-        for entry in life_history(state):
+        for entry in life_history(state, keep_positions=True):
             index = entry.get("day_index")
             if index is None:
                 index = legacy_position_day_index(entry["week"], entry["round"])
@@ -57,6 +57,7 @@ def summary_window(
                 **original,
                 "day_index": index,
                 "event_description": entry["story_text"],
+                "summary": entry.get("legacy_summary", ""),
                 "story_continuation": "",
                 "choice": entry.get("choice_text", ""),
                 "is_custom": original.get("is_custom", entry.get("is_custom", False)),
@@ -91,7 +92,7 @@ def daily_decision(day: dict[str, Any]) -> tuple[str, str]:
 
 def daily_prose(day: dict[str, Any], *, allow_summary: bool = True) -> str:
     original = str(day.get("event_description") or "")
-    if not original.strip():
+    if "event_description" not in day:
         original = "\n\n".join(str(day[key]) for key in (
             "legacy_event_description", "legacy_story_continuation",
         ) if day.get(key))
