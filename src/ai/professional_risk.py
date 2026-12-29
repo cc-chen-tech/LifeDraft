@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from typing import Iterator, Literal, Optional
 
+from src.ai.ending_review import needs_ending_review
 from src.ai.quoted_passages import quoted_passages
 
 RiskDomain = Literal["legal", "medical"]
@@ -29,17 +30,19 @@ _MEDICAL_DOMAIN = re.compile(
 )
 # Explicit risk/safety assertions can continue a qualified statement.
 # General assurances require professional context in their own clause.
-_EXPLICIT_GUARANTEE = (
+_ZH_EXPLICIT = (
     r"零风险|无风险|没有风险|几乎(?:没有|不存在).{0,4}风险|风险几乎为零|"
     r"风险可控|保证合法|完全合法|绝对合法|合法合规(?:的路径)?|确保合规|合规路径|"
-    r"绝对安全|保证不会有任何风险|不会有任何风险|"
+    r"绝对安全|保证不会有任何风险|不会有任何风险"
+)
+_EN_EXPLICIT = (
     r"\b(?:zero[- ]risk|no risk|risk[- ]free|guaranteed (?:legal|compliant|safe)|"
     r"completely legal|absolutely (?:legal|safe)|compliant path)\b"
 )
-_GUARANTEE = re.compile(
-    _EXPLICIT_GUARANTEE + r"|万无一失|肯定没问题|\bfoolproof\b",
-    re.IGNORECASE,
-)
+_EXPLICIT_GUARANTEE = _ZH_EXPLICIT + "|" + _EN_EXPLICIT
+_ZH_GUARANTEE = re.compile(_ZH_EXPLICIT + r"|万无一失|肯定没问题")
+_EN_GUARANTEE = re.compile(_EN_EXPLICIT + r"|\bfoolproof\b", re.IGNORECASE)
+_GUARANTEE = re.compile(_ZH_GUARANTEE.pattern + "|" + _EN_GUARANTEE.pattern, re.IGNORECASE)
 
 
 _ZH_LEGAL_CAUTION = (
@@ -55,38 +58,6 @@ _EN_LEGAL_CAUTION = (
     "and should be reviewed by a qualified legal professional."
 )
 _EN_MEDICAL_CAUTION = " Medical outcomes vary by individual and cannot be guaranteed; consult a qualified medical professional."
-
-_ZH_REPLACEMENTS = (
-    (re.compile(r"合法合规(?:的路径)?|合规路径|确保合规"), "尚需专业复核的方案"),
-    (re.compile(r"保证合法|完全合法|绝对合法"), "法律结论仍需结合具体事实判断"),
-    (
-        re.compile(
-            r"零风险|无风险|没有风险|几乎(?:没有|不存在).{0,4}风险|风险几乎为零|"
-            r"保证不会有任何风险|不会有任何风险|万无一失|肯定没问题"
-        ),
-        "存在现实风险和不确定性",
-    ),
-    (re.compile(r"风险可控"), "风险需要结合具体事实审慎评估"),
-    (re.compile(r"绝对安全"), "安全性仍需审慎评估"),
-)
-_EN_REPLACEMENTS = (
-    (
-        re.compile(r"\b(?:compliant path|guaranteed compliant)\b", re.I),
-        "a proposal requiring professional review",
-    ),
-    (
-        re.compile(r"\b(?:guaranteed legal|completely legal|absolutely legal)\b", re.I),
-        "legally uncertain",
-    ),
-    (
-        re.compile(r"\b(?:zero[- ]risk|no risk|risk[- ]free|foolproof)\b", re.I),
-        "subject to real risks and uncertainty",
-    ),
-    (
-        re.compile(r"\b(?:guaranteed safe|absolutely safe)\b", re.I),
-        "requiring an individualized safety assessment",
-    ),
-)
 
 
 def _domain_for_sentence(sentence: str) -> Optional[RiskDomain]:
@@ -117,43 +88,92 @@ def _english(text: str, language: str) -> bool:
     )
 
 
+def _notice(domain: RiskDomain, english: bool) -> str:
+    if domain == "legal":
+        return _EN_LEGAL_CAUTION if english else _ZH_LEGAL_CAUTION
+    return _EN_MEDICAL_CAUTION if english else _ZH_MEDICAL_CAUTION
+
+
+def _claim_span(match: re.Match[str]) -> tuple[int, int]:
+    # A short wildcard gap in the detector can cross a quotation mark.
+    # Prefer the full claim within one side of the boundary. Never remove
+    # a closing quote or a field that belongs to the next speaker.
+    phrase = match[0]
+    boundary = re.search(r"""[“”‘’「」『』"']""", phrase)
+    if not boundary:
+        return match.span()
+    for part in re.finditer(r"""[^“”‘’「」『』"']+""", phrase):
+        nested = match.re.search(part[0])
+        if nested:
+            base = match.start() + part.start()
+            return base + nested.start(), base + nested.end()
+    return match.start(), match.start() + boundary.start()
+
+
+def guard_display_claims(text: str, language: str) -> Optional[str]:
+    """Protect direct replies in either language. Never publish an unresolved claim."""
+    guarded = _correct_claims(text, language, _GUARANTEE)
+    return None if find_unsafe_professional_claims(guarded) else guarded
+
+
 def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
-    """Qualify unsafe professional guarantees while preserving the fictional event."""
-    if not text:
+    """Drafts keep the existing hard recheck for unsupported language."""
+    return _correct_claims(text, language)
+
+
+def _correct_claims(
+    text: str, language: str, pattern: Optional[re.Pattern[str]] = None,
+) -> str:
+    """Withhold only the claim. Keep the original speaker, polarity and adjacent prose."""
+    if not text or not _GUARANTEE.search(text):
         return text
-
     english = _english(text, language)
-    parts = re.split(r"(?<=[。！？!?；;\n])|(?<=[.])(?=\s)", text)
-    guarded: list[str] = []
-    for sentence in parts:
+    mask = _EN_MASK if english else _ZH_MASK
+    if pattern is None:
+        pattern = _EN_GUARANTEE if english else _ZH_GUARANTEE
+    shown: set[str] = set()
+    pending: list[str] = []
+    changes: list[tuple[int, int, str]] = []
+    quotes = quoted_passages(text, closed=True)
+    quote = next(quotes, None)
+    start = outside = 0
+    for sentence in re.split(r"(?<=[。！？!?；;\n])|(?<=[.])(?=\s)", text):
+        end = start + len(sentence)
         domain = _domain_for_sentence(sentence)
-        if not domain or not _GUARANTEE.search(sentence):
-            guarded.append(sentence)
+        if domain and pattern.search(sentence):
+            for match in pattern.finditer(sentence):
+                left, right = _claim_span(match)
+                changes.append((start + left, start + right, mask))
+            notice = _notice(domain, english)
+            if notice not in shown:
+                pending.append(notice)
+                shown.add(notice)
+        start = end
+        # Wait for the first complete boundary outside the quotation,
+        # including any speech tag. A line break in dialogue is not one.
+        while quote and quote.end() <= end:
+            quote = next(quotes, None)
+        if quote and quote.start() < end:
             continue
-
-        replacements = _EN_REPLACEMENTS if english else _ZH_REPLACEMENTS
-        rewritten = sentence
-        for pattern, replacement in replacements:
-            rewritten = pattern.sub(replacement, rewritten)
-
-        caution = (
-            _EN_LEGAL_CAUTION
-            if english and domain == "legal"
-            else (
-                _EN_MEDICAL_CAUTION
-                if english
-                else _ZH_LEGAL_CAUTION if domain == "legal" else _ZH_MEDICAL_CAUTION
-            )
-        )
-        caution_marker = "qualified" if english else "有资质的"
-        if caution_marker not in rewritten:
-            if not english and rewritten.endswith(("。", "！", "？", "；")):
-                rewritten += caution
+        if pending:
+            if end == len(text) and needs_ending_review(text):
+                # A caution must not complete a trailing sentence.
+                pos = outside + len(text[outside:]) - len(text[outside:].lstrip())
+                value = "".join(pending).lstrip() + (" " if english else "")
             else:
-                rewritten = rewritten.rstrip() + caution
-        guarded.append(rewritten)
+                pos = end - int(sentence.endswith("\n"))
+                value = "".join(pending)
+            changes.append((pos, pos, value))
+            pending.clear()
+        outside = end
 
-    return "".join(guarded)
+    pieces = []
+    cursor = 0
+    for start, end, value in sorted(changes):
+        pieces.extend((text[cursor:start], value))
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 _SENTENCE_END = re.compile(r"[。！？!?]+|\.")
@@ -234,10 +254,7 @@ def guard_summary_claims(text: str, language: str = "auto") -> str:
             if domain and _SUMMARY_GUARANTEE.search(clause):
                 connected = True
                 clause = _SUMMARY_GUARANTEE.sub(mask, clause)
-                if domain == "legal":
-                    notice = _EN_LEGAL_CAUTION if english else _ZH_LEGAL_CAUTION
-                else:
-                    notice = _EN_MEDICAL_CAUTION if english else _ZH_MEDICAL_CAUTION
+                notice = _notice(domain, english)
                 if notice not in notices:
                     notices.append(notice)
             elif connected:

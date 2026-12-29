@@ -4,7 +4,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from src.ai.generator import EventGenerator
-from src.ai.professional_risk import apply_professional_risk_guardrail
+from src.ai.professional_risk import guard_display_claims
 from src.ai.summary_generator import SummaryGenerator
 from src.game.period_summaries import decision_material, summary_text as period_text
 from src.game.state import PlayerState
@@ -157,7 +157,9 @@ Generate a vivid annual summary describing the main changes, important events, g
                 fallback=self._get_fallback_summary(year, changes, language),
                 temperature=0.8,
             )
-            return apply_professional_risk_guardrail(summary, language=language)
+            return guard_display_claims(summary, language=language) or self._get_fallback_summary(
+                year, changes, language,
+            )
         except Exception as e:
             logger.warning(f"Failed to generate AI summary: {e}")
             return self._get_fallback_summary(year, changes, language)
