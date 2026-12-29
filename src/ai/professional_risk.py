@@ -35,10 +35,14 @@ _ZH_EXPLICIT = (
     r"风险可控|保证合法|完全合法|绝对合法|合法合规(?:的路径)?|确保合规|合规路径|"
     r"绝对安全|保证不会有任何风险|不会有任何风险"
 )
-_EN_EXPLICIT = (
-    r"\b(?:zero[- ]risk|no risk|risk[- ]free|guaranteed (?:legal|compliant|safe)|"
-    r"completely legal|absolutely (?:legal|safe)|compliant path)\b"
+_EN_PHRASES = (
+    "zero-risk", "zero risk", "no risk", "risk-free", "risk free",
+    "guaranteed legal", "guaranteed compliant", "guaranteed safe",
+    "completely legal", "absolutely legal", "absolutely safe", "compliant path",
 )
+_EN_EXPLICIT = r"\b(?:" + "|".join(map(re.escape, _EN_PHRASES)) + r")\b"
+_PREVIEW_STARTS = sorted({phrase.split()[0] for phrase in _EN_PHRASES if " " in phrase})
+_EN_PARTIAL = re.compile(r"\b(?:" + "|".join(_PREVIEW_STARTS) + r") \Z", re.IGNORECASE)
 _EXPLICIT_GUARANTEE = _ZH_EXPLICIT + "|" + _EN_EXPLICIT
 _ZH_GUARANTEE = re.compile(_ZH_EXPLICIT + r"|万无一失|肯定没问题")
 _EN_GUARANTEE = re.compile(_EN_EXPLICIT + r"|\bfoolproof\b", re.IGNORECASE)
@@ -66,6 +70,11 @@ def _domain_for_sentence(sentence: str) -> Optional[RiskDomain]:
     if _MEDICAL_DOMAIN.search(sentence):
         return "medical"
     return None
+
+
+def hold_for_professional_context(fragment: str) -> bool:
+    """Defer a preview, never reject prose, while its attribution is missing."""
+    return bool(_GUARANTEE.search(fragment) or _EN_PARTIAL.search(fragment))
 
 
 def find_unsafe_professional_claims(text: str, language: str = "auto") -> list[str]:
@@ -110,9 +119,11 @@ def _claim_span(match: re.Match[str]) -> tuple[int, int]:
     return match.start(), match.start() + boundary.start()
 
 
-def guard_display_claims(text: str, language: str) -> Optional[str]:
+def guard_display_claims(
+    text: str, language: str, *, checked_opening: bool = False,
+) -> Optional[str]:
     """Protect direct replies in either language. Never publish an unresolved claim."""
-    guarded = _correct_claims(text, language, _GUARANTEE)
+    guarded = _correct_claims(text, language, _GUARANTEE, checked_opening=checked_opening)
     return None if find_unsafe_professional_claims(guarded) else guarded
 
 
@@ -123,6 +134,7 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
 
 def _correct_claims(
     text: str, language: str, pattern: Optional[re.Pattern[str]] = None,
+    *, checked_opening: bool = False,
 ) -> str:
     """Withhold only the claim. Keep the original speaker, polarity and adjacent prose."""
     if not text or not _GUARANTEE.search(text):
@@ -156,7 +168,13 @@ def _correct_claims(
         if quote and quote.start() < end:
             continue
         if pending:
-            if end == len(text) and needs_ending_review(text):
+            unfinished = end == len(text) and needs_ending_review(text)
+            if unfinished and checked_opening and english and outside == 0:
+                # A checked opening can already have a visible first word.
+                # Keep the same separate footer regardless of packet sizes.
+                pos = end
+                value = "\n\n" + "".join(pending).lstrip()
+            elif unfinished:
                 # A caution must not complete a trailing sentence.
                 pos = outside + len(text[outside:]) - len(text[outside:].lstrip())
                 value = "".join(pending).lstrip() + (" " if english else "")

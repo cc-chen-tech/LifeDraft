@@ -25,6 +25,7 @@ from src.ai.budgets import (
     measure_narrative_length,
     resolve_scene_budget,
 )
+from src.ai.professional_risk import hold_for_professional_context
 from src.ai.prose_length import generate_bounded_prose
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.generator import EventGenerator
@@ -1306,15 +1307,29 @@ class CharacterCreator:
             ):
                 hold = True
                 return
-            boundary = re.search(r"[.!?。！？\n]", fragment)
             if preview_only:
+                # Only commit a delimiter that is also a claim boundary.
+                # A dot at the packet edge may still be part of an ellipsis.
+                boundary = re.search(r"[!?。！？;；\n]|\.(?=\s)", fragment)
                 # One SDK packet can contain both the introduction and a cut
                 # ending. A partial packet can also split an interface command.
                 if boundary:
                     fragment = fragment[:boundary.end()]
-                elif budget.length.unit != "words" or not fragment[-1:].isspace():
+                elif (
+                    budget.length.unit != "words"
+                    or not fragment[-1:].isspace()
+                    # A space inside Chinese prose or dialogue is not a
+                    # committed word boundary, even in an English opening.
+                    or re.search(r"[\u4e00-\u9fff]", fragment)
+                ):
                     pending = fragment
                     return
+                # Only a prefix we actually publish can constrain a later repair.
+                if hold_for_professional_context(fragment):
+                    hold = True
+                    return
+            else:
+                boundary = re.search(r"[.!?。！？\n]", fragment)
             # An English word boundary can already be visible during recovery.
             # Once a preview is sent, only the accepted story can extend it.
             hold = preview_only or boundary is not None

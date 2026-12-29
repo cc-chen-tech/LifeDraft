@@ -15,6 +15,10 @@ from fastapi.responses import StreamingResponse
 
 from config.settings import settings
 from src.ai.narrative_body import is_plain_narrative
+from src.ai.professional_risk import (
+    find_unsafe_professional_claims,
+    guard_display_claims,
+)
 from src.ai.story_cache import contains_interface_instruction
 from src.ai.budgets import NarrativeBudget, NarrativeKind, length_correction, resolve_scene_budget
 from src.ai.truncation_recovery import AIResponseTruncatedError, TruncationRecovery
@@ -196,6 +200,9 @@ def _opening_frame(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+_OPENING_CLAIM = "Opening story contains an unresolved professional guarantee"
+
+
 def _opening_error(
     story: str, budget: NarrativeBudget, finish_reason: Optional[str] = None,
     *, phase: str = "assembled",
@@ -219,6 +226,8 @@ def _check_opening(
         return "Opening story appears truncated"
     if contains_interface_instruction(story):
         return "Opening story contains an interface instruction"
+    if find_unsafe_professional_claims(story):
+        return _OPENING_CLAIM
     return None
 
 
@@ -274,8 +283,10 @@ def _cached_opening(key: str, budget: NarrativeBudget) -> Optional[str]:
         not entry.get("generating")
         and isinstance(result, str)
         and time.time() - entry.get("timestamp", 0) < 300
-        and not _opening_error(result, budget, phase="cache_read")
     ):
+        if _opening_error(result, budget, phase="cache_read"):
+            entry["result"] = None
+            return None
         return result
     return None
 
@@ -295,6 +306,24 @@ def _produce_opening(
             visible += fragment
             preview(fragment)
 
+    def finish(story: str, reason: Optional[str] = None) -> _OpeningResult:
+        if not story.startswith(visible):
+            return _OpeningResult("", "Opening story preview changed")
+        # Check the raw ending before adding any caution. Never correct a
+        # malformed, oversized or unfinished response into a success.
+        if find_unsafe_professional_claims(story) and _check_opening(story, budget, reason) == _OPENING_CLAIM:
+            observe_story(
+                story, entry="opening", phase="normalize", old_action="normalize",
+                language=budget.language, budget=budget, protected_prefix=visible,
+            )
+            guarded = guard_display_claims(story, req.language, checked_opening=True)
+            if guarded is None:
+                return _OpeningResult("", _opening_error(story, budget, reason))
+            story = guarded
+            if not story.startswith(visible):
+                return _OpeningResult("", "Opening story preview changed")
+        return _OpeningResult(story, _opening_error(story, budget, reason))
+
     response = creator.generate_opening_story(
         character_settings=req.character_settings,
         player_name=req.player_name,
@@ -304,9 +333,7 @@ def _produce_opening(
         preview_only=True,
     )
     if isinstance(response, str):
-        if not response.startswith(visible):
-            return _OpeningResult("", "Opening story preview changed")
-        return _OpeningResult(response, _opening_error(response, budget))
+        return finish(response)
     if visible:
         return _OpeningResult("", "Opening story appears truncated")
 
@@ -326,7 +353,7 @@ def _produce_opening(
     story = "".join(parts)
     if story and finish_reason != "stop":
         return _OpeningResult("", "Opening story appears truncated")
-    return _OpeningResult(story, _opening_error(story, budget, finish_reason))
+    return finish(story, finish_reason)
 
 
 async def _opening_frames(
