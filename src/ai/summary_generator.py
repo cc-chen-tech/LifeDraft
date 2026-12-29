@@ -317,7 +317,7 @@ class SummaryGenerator:
                 raise ValueError("unsafe summary")
         if not usable_summary(compact):
             raise ValueError("summary exceeds available space")
-        return compact, True
+        return compact, period is None or source == cleaned
 
     @classmethod
     def _safe_fallback(cls, story: str, language: str) -> str:

@@ -186,9 +186,11 @@ def summary_passages(text: str) -> Iterator[str]:
 def mixed_claim_language(text: str, language: str = "auto") -> bool:
     """A cross-language replacement can lose its attribution or qualification."""
     foreign = _ZH_REPLACEMENTS if _english(text, language) else _EN_REPLACEMENTS
-    return any(pattern.search(sentence)
-               for sentence in find_unsafe_professional_claims(text)
-               for pattern, _ in foreign)
+    for sentence in find_unsafe_professional_claims(text):
+        if (re.search(r"[a-zA-Z]{2}", sentence) and re.search(r"[\u4e00-\u9fff]", sentence)
+                or any(pattern.search(sentence) for pattern, _ in foreign)):
+            return True
+    return False
 
 
 def guarded_summary_units(text: str) -> Iterator[tuple[str, bool, bool]]:

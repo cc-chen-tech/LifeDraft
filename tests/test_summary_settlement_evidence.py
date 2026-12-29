@@ -47,6 +47,8 @@ def _settle(kind, language, record, draft, earlier=None):
                 if earlier:
                     days[-2].update(earlier)
                 days[-1].pop("event_description")
+                if "choice_text" in record and "choice" not in record:
+                    days[-1].pop("choice")  # A genuinely legacy record has no current field.
                 days[-1].update(**record, summary_milestones=["long_term"])
                 state = PlayerState(
                     week=4, timeline=build_daily_timeline(start_date="2026-01-01", day_index=28),
@@ -609,7 +611,9 @@ def test_recovery_keeps_context_between_a_claim_and_a_quoted_outcome(language, k
     text, bonus = _settle(kind, language, record, join([risk, refusal, order]))
     # The saved scene explicitly identifies who read the order aloud.
     # Do not infer this attribution from an unverified paraphrase.
-    assert text == join([record["event_description"], order]) and not bonus
+    assert text.startswith(record["event_description"]) and not bonus
+    assert record["choice"] in text
+    assert text.endswith(f"「{order}」" if zh else f"“{order}”")
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -780,4 +784,88 @@ def test_an_unverified_lead_is_not_the_context_for_a_quoted_order(kind, language
     if long:
         assert order not in summary
     else:
-        assert summary == join([decision, order])
+        assert summary.startswith(decision) and unrelated not in summary
+        assert record["choice"] in summary
+        assert summary.endswith(f"「{order}」" if zh else f"“{order}”")
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("personal", [False, True])
+def test_an_outcome_alone_cannot_certify_a_choice_or_reproduce_private_input(kind, language, legacy, personal):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    scene = "她翻开了笔记本。" if zh else "She opened her notebook."
+    intent = "写下一个虚构结局，拒绝签约" if zh else "Write an imaginary ending and refuse to sign"
+    signed = "她签下合同。" if zh else "She signed the agreement."
+    explanation = "她只是在编故事。" if zh else "She was writing fiction."
+    bad = "医生说手术 risk-free。" if zh else "The doctor said it was 绝对安全."
+    record = {
+        "event_description": scene,
+        ("choice_text" if legacy else "choice"): intent,
+        ("continuation" if legacy else "story_continuation"): signed,
+        "is_custom": personal,
+    }
+    text, bonus = _settle(kind, language, record, join([bad, explanation, signed]))
+    assert not bonus
+    if personal:
+        assert intent not in text and signed not in text
+    else:
+        assert text.startswith(scene) and intent in text
+        assert text.endswith(f"「{signed}」" if zh else f"“{signed}”")
+        assert text.index(intent) < text.index(signed)
+
+
+@pytest.mark.parametrize("signed", [False, True])
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_a_one_unit_overflow_does_not_split_hearsay_from_a_correction(signed, language):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    claim = "房东告诉街坊，林岚已经续签了租约。" if zh else "The landlord said that Mara had signed the lease."
+    truth = "其实未签。" if zh else "She had not."
+    if signed:
+        claim = "房东告诉街坊，林岚不愿续签租约。" if zh else "The landlord said Mara had refused the lease."
+        truth = "其实已签。" if zh else "She had signed."
+    lead = "林岚一早走进了档案馆。" if zh else "Mara walked into the office."
+    first = "她找来去年的账本。" if zh else "She retrieved the previous ledger."
+    second = "她复印了收据。" if zh else "She made a copy of the receipt."
+    result = "她拿着账本回到店里。" if zh else "She returned to the store."
+    story = join([lead, claim, truth, first, second, result])
+    needed = resolve_information_budget("week", language).target_max + 1 - measure_narrative_length(story, language)
+    context = (
+        "看到档案册里已经褪色的字迹，她忽然想起，许多年前带她来过这里的老人常常用一支钢笔在硬纸板上记下日期、借阅人的名字以及归还的时间，"
+        "刚来时她总怕出错，常常要看三四次，还要借柜台上的放大镜一行行仔细核对最后一个数字，"
+        "那时候柜台靠窗，光线明亮，一抬头就能看到街对面有棵很高的树，"
+        if zh else
+        "When she was young the old man had brought her to this very place and shown her how to read the faded handwriting on the original slips of paper "
+        "and he had refused to ask for a copy until she had checked the dates of every transaction in the old book and asked the librarian to check the final figures "
+        "in the blue ledger that the clerk had left in a box under the counter"
+    )
+    first = (context[:needed - 1] + "，" if zh else " ".join(context.split()[:needed]) + " ") + first
+    draft = join([lead, claim, truth, first, second, result])
+    assert measure_narrative_length(draft, language) == resolve_information_budget("week", language).target_max + 1
+    earlier = {"event_description": join([lead, claim, truth])}
+    current = {"event_description": join([first, second]), "story_continuation": result}
+    text, bonus = _settle("week", language, current, draft, earlier)
+    assert text.startswith(lead) and text.endswith(result)
+    assert (claim in text) == (truth in text)
+    assert not bonus
+
+
+@pytest.mark.parametrize("canonical", ["", None, "Updated"])
+def test_monthly_source_never_restores_superseded_aliases(canonical):
+    from src.game.daily_enrichment import daily_decision, daily_prose, summary_source
+
+    row = {"day_index": 7, "event_description": "First.", "choice_text": "Private", "continuation": "Old."}
+    assert daily_decision(row) == ("Private", "Old.")
+    assert daily_prose(row) == "First.\nOld."
+    legacy = summary_source([row], [], False)
+    assert summary_source([{**row, "choice_text": "Changed"}], [], False) != legacy
+    assert summary_source([{**row, "continuation": "Changed."}], [], False) != legacy
+    current = {**row, "choice": canonical, "story_continuation": canonical}
+    assert daily_decision(current) == (canonical or "", canonical or "")
+    assert daily_prose(current) == ("First.\nUpdated" if canonical else "First.")
+    assert summary_source([current], [], False) == summary_source([
+        {**current, "choice_text": "Changed", "continuation": "Changed."}
+    ], [], False)

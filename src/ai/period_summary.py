@@ -14,6 +14,7 @@ class PeriodSource(NamedTuple):
     outcome: str = ""
     # The full period informs omissions, never reconstruction or rewards.
     context: tuple[tuple[str, str, str], ...] = ()
+    custom: bool = False
 
 
 def weekly_source(rounds: list[dict[str, Any]]) -> PeriodSource:
@@ -23,7 +24,7 @@ def weekly_source(rounds: list[dict[str, Any]]) -> PeriodSource:
     event, outcome, choice = context[-1]
     if rounds[-1].get("transition_text") or (choice and not outcome):
         return PeriodSource(context=context)
-    return PeriodSource(event, outcome, context)
+    return PeriodSource(event, outcome, context, bool(rounds[-1].get("is_custom")))
 
 
 def monthly_source(stories: list[str], decisions: list[dict[str, Any]]) -> PeriodSource:
@@ -44,7 +45,7 @@ def monthly_source(stories: list[str], decisions: list[dict[str, Any]]) -> Perio
         return PeriodSource(context=context)
     if choice and not outcome:
         return PeriodSource(context=context)
-    return PeriodSource("" if row.get("_summary_only") else event, outcome, context)
+    return PeriodSource("" if row.get("_summary_only") else event, outcome, context, bool(row.get("is_custom")))
 
 
 def _verified_units(text: str, *, ordinary: bool = False) -> list[str]:
@@ -67,7 +68,7 @@ def _protected_units(parts: list[str], source: PeriodSource) -> tuple[set[int], 
     """Protect the current exchange and prefer omitting older episodes as a unit."""
     protected: set[int] = set()
     supported: set[int] = set()
-    boundaries: set[int] = set()
+    joined: set[int] = set()
     for index, (event, outcome, choice) in enumerate(source.context):
         represented = []
         for i, part in enumerate(parts):
@@ -80,9 +81,15 @@ def _protected_units(parts: list[str], source: PeriodSource) -> tuple[set[int], 
         # their closing lines, but allow a complete earlier episode to go.
         if index == len(source.context) - 1:
             protected.update(represented[-2:])
-        elif represented:
-            boundaries.update(represented[-2:])
-    return protected, supported, boundaries
+        elif len(represented) >= 2 and represented[-2] + 1 == represented[-1]:
+            joined.add(represented[-1])
+    # A paraphrased exchange bracketed by verified events does not gain
+    # independent sentence boundaries just because the wording changed.
+    if supported:
+        for i in range(min(supported) + 1, max(supported)):
+            if i not in supported and i - 1 not in supported and parts[i] != parts[i - 1]:
+                joined.add(i)
+    return protected, supported, joined
 
 
 def _ordinary_excerpt(text: str, budget: InformationBudget, source: PeriodSource) -> str:
@@ -105,29 +112,35 @@ def _ordinary_excerpt(text: str, budget: InformationBudget, source: PeriodSource
         starts.append(offset)
         ends.append(offset + len(part))
 
-    # Each window removes only whole interior units. Prefer repeated lines,
-    # then unsupported details to a recorded event. Slice the original so
-    # quotations, punctuation and newlines outside the omission are unchanged.
-    protected, supported, boundaries = _protected_units(parts, source)
+    # Each possible cut is a boundary *between* atomic groups. Removing
+    # a claim without its correction must never be a cheaper option.
+    protected, supported, joined = _protected_units(parts, source)
+    edges = [i for i in range(len(parts) + 1) if i not in joined]
+    # Prefix counts keep long sequences of short lines linear even when
+    # every possible omission must cover hundreds of sentences.
+    weights = [0]
+    novelty = [0]
+    evidence = [0]
+    for j, size in enumerate(sizes):
+        weights.append(weights[-1] + size)
+        novelty.append(novelty[-1] + int(j == 0 or parts[j] != parts[j - 1]))
+        evidence.append(evidence[-1] + int(j in supported))
     left = 1
-    removed = novel = recorded = 0
     candidates = []
-    for right in range(1, len(parts) - 1):
-        if right in protected:
-            left, removed, novel, recorded = right + 1, 0, 0, 0
+    for i in range(1, len(edges) - 2):
+        begin, end = edges[i], edges[i + 1]
+        if any(j in protected for j in range(begin, end)):
+            left = i + 1
             continue
-        removed += sizes[right]
-        novel += parts[right] != parts[right - 1]
-        recorded += right in supported
-        while left < right and removed - sizes[left] >= excess:
-            removed -= sizes[left]
-            novel -= parts[left] != parts[left - 1]
-            recorded -= left in supported
+        while left < i and weights[end] - weights[edges[left + 1]] >= excess:
             left += 1
+        start = edges[left]
+        removed = weights[end] - weights[start]
         if excess <= removed <= total - budget.target_min:
-            # Prefer a cut that leaves the recorded turn intact.
-            splits = int(left in boundaries) + int(right in boundaries)
-            candidates.append((novel, splits, recorded, removed, abs(left + right + 1 - len(parts)), left, right))
+            candidates.append((
+                novelty[end] - novelty[start], evidence[end] - evidence[start],
+                removed, abs(start + end - len(parts)), start, end - 1,
+            ))
     if not candidates:
         return ""
     *_, left, right = min(candidates)
@@ -136,6 +149,21 @@ def _ordinary_excerpt(text: str, budget: InformationBudget, source: PeriodSource
             or not usable_summary(candidate) or find_unsafe_professional_claims(candidate)):
         return ""
     return candidate
+
+
+def _exchange(event: list[str], choice: str, outcome: str, language: str) -> list[str]:
+    """Bind an independently recorded, complete response to its intended context."""
+    from src.ai.narrative_body import is_plain_narrative
+    from src.ai.quick_validator import quick_validate_story
+
+    if any(c in choice + outcome for c in '「」“”\\<>\r\n'):
+        return []
+    if not (is_plain_narrative(choice) and usable_summary(choice)
+            and quick_validate_story(choice, language=language).passed):
+        return []
+    if language == "zh":
+        return [*event, f"当时的打算是「{choice}」。", f"后续原文写道「{outcome}」"]
+    return [*event, f"The intention was “{choice}”.", f"The account reads “{outcome}”"]
 
 
 def recover_period(
@@ -165,7 +193,7 @@ def recover_period(
     # any attribution and reversal. A prior abstract or transition never qualifies.
     exact = bool(source.outcome) and ordinary == verified
     choice = source.context[-1][2] if source.context else ""
-    confirmed = bool(choice and source.outcome and choice.strip() == source.outcome.strip())
+    confirmed = bool(not source.custom and choice and source.outcome and choice.strip() == source.outcome.strip())
     if unresolved and source.outcome and not confirmed:
         event = _verified_units(source.event)
         if ordinary[-len(verified):] != verified:
@@ -179,12 +207,18 @@ def recover_period(
             # Never move a decision across an omitted statement.
             return "", False
         else:
-            # An unrelated lead from this or a different day is not evidence
-            # of who spoke. Keep the complete recorded event and response
-            # together. Do not crop a detached command out of a long scene.
+            # Never turn a verbatim continuation into an assertion by
+            # removing its framing. A choice records intent, not an action.
+            # Keep the two roles explicit instead of guessing who signed.
             retained = event + verified
             if measure_narrative_length(join(retained), language) > budget.compression_threshold:
                 return "", False
+            if choice and ordinary != retained:
+                if source.custom:
+                    return "", False
+                retained = _exchange(event, choice, source.outcome, language)
+                if not retained or measure_narrative_length(join(retained), language) > budget.compression_threshold:
+                    return "", False
     elif exact:
         retained = ordinary
     elif source.outcome:

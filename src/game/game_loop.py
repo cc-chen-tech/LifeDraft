@@ -683,7 +683,7 @@ class GameLoop(RoundSystemMixin):
     ) -> bool:
         """Return False when an in-flight summary lost its source window."""
         from src.game.daily_enrichment import (
-            daily_prose, settled_record_identity, summary_source, summary_window,
+            daily_decision, daily_prose, settled_record_identity, summary_source, summary_window,
         )
         from src.services.life_history import is_completed_day
 
@@ -738,8 +738,9 @@ class GameLoop(RoundSystemMixin):
                 [daily_prose(item) for item in records],
                 [
                     {
-                        "choice": item.get("choice", ""),
-                        "story_continuation": item.get("story_continuation", ""),
+                        "choice": daily_decision(item)[0],
+                        "story_continuation": daily_decision(item)[1],
+                        "is_custom": item.get("is_custom", False),
                         "_summary_only": daily_prose(item, allow_summary=False) != daily_prose(item),
                         "transition_text": item.get("transition_text", ""),
                         "effects": item.get("effects_applied", {}),
