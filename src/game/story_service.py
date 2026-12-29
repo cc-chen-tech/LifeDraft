@@ -376,7 +376,7 @@ class StoryService:
         Returns:
             Original or regenerated continuation
         """
-        from src.ai.consistency_validator import ConsistencyValidator, ValidationResult
+        from src.ai.consistency_validator import ConsistencyValidator, SafetyStops, ValidationResult
         from src.game.state.player_state import PlayerState
         from src.game.world_model import WorldModel
 
@@ -414,6 +414,8 @@ class StoryService:
         validation = judge(continuation)
         if not validation.has_critical_issues:
             return continuation
+        stops = SafetyStops()
+        stops.record(continuation, validation)
         if status_callback:
             status_callback("retrying")
             status_callback("retry")
@@ -428,7 +430,7 @@ class StoryService:
             revised, character_settings, state.player_name or "", original_prompt,
             sys_prompt, generation_tracker, allow_retry=False,
         )
-        if judge(revised).has_critical_issues:
+        if stops.blocks(revised) or judge(revised).has_critical_issues:
             raise StoryContinuationFailure("Choice revision failed consistency validation")
         return revised
 

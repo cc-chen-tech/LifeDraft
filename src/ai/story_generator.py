@@ -43,6 +43,7 @@ from src.ai.budgets import (
     round_provider_budget,
 )
 from src.ai.client import AIClient, InvalidResponseEmptyText
+from src.ai.consistency_validator import SafetyStops
 from src.ai.harness.diagnostics import ConstraintViolationDiagnostic
 from src.ai.harness.validation_pipeline import ValidationPipeline
 from src.ai.harness.validators import validate_no_meta_narration
@@ -1165,6 +1166,7 @@ class StoryGenerator:
         generation_operation_id = operation_id or uuid.uuid4().hex
 
         whole_drafts = _WholeDrafts(narrative_budget or generation_tracker.budget)
+        safety_stops = SafetyStops()
         first_candidate: Optional[str] = None
 
         def _call_candidate_story(*, kind: str, **kwargs: Any) -> str:
@@ -1267,6 +1269,10 @@ class StoryGenerator:
             )
 
         def _record_consistency_check(result: Any, phase: str, candidate: str) -> None:
+            nonlocal best_soft_story_text, best_soft_story_rank
+            # A later stop must not leave this text ranked above another usable draft.
+            if safety_stops.blocks(best_soft_story_text):
+                best_soft_story_text, best_soft_story_rank = "", None
             # Provider-authored explanations may quote private stories. Only
             # fixed categories and deterministic ledger codes enter diagnostics.
             dimensions = {"geographic", "career", "personality", "temporal", "commitment",
@@ -1965,6 +1971,7 @@ class StoryGenerator:
                         generation_tracker=generation_tracker,
                         story_call=_call_consistency_repair,
                         validation_observer=_record_consistency_check,
+                        safety_stops=safety_stops,
                     )
                     # Also guard an alternate validator returning different
                     # text. Normal paths have already checked this exact draft.
@@ -2332,7 +2339,7 @@ class StoryGenerator:
             _emit_selected_story(approved_story)
             return event
 
-        if len(best_soft_story_text) > 20:
+        if len(best_soft_story_text) > 20 and not safety_stops.blocks(best_soft_story_text):
             logger.info(
                 "Using best soft-warning story (%d chars) after all round attempts",
                 len(best_soft_story_text),
@@ -2385,7 +2392,7 @@ class StoryGenerator:
             _emit_selected_story(best_soft_story_text)
             return event
 
-        if len(best_valid_story_text) > 20:
+        if len(best_valid_story_text) > 20 and not safety_stops.blocks(best_valid_story_text):
             logger.info(
                 "Using best historical story (%d chars) after all round attempts",
                 len(best_valid_story_text),
@@ -2435,6 +2442,7 @@ class StoryGenerator:
                 safe_result = _quick_validate_round_story(safe_opening, model_draft=False)
                 if (
                     safe_result.passed
+                    and not safety_stops.blocks(safe_opening)
                     and not _hard_shape_issues(safe_opening)
                     and not self._repeats_committed_story(safe_opening, committed_stories)
                 ):
@@ -2708,6 +2716,7 @@ class StoryGenerator:
         selection_only: bool = False,
         shadow_entry: str = "round",
         edit_source: str = "",
+        safety_stops: Optional[SafetyStops] = None,
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2732,6 +2741,22 @@ class StoryGenerator:
                 logger.info("★ 发送 validating 状态提示")
                 status_callback("validating")
 
+            stops = safety_stops if safety_stops is not None else SafetyStops()
+
+            def require_new_text(draft: str) -> None:
+                if stops.blocks(draft):
+                    raise StoryGenerationFailure(
+                        "Repeated draft after a safety stop",
+                        findings=[ValidationFinding(
+                            code="VALIDATION_FAILED", severity=FindingSeverity.HARD,
+                            confidence=1.0, source="consistency_validator",
+                            message="Repeated draft after a safety stop",
+                        )],
+                        attempts_used=generation_tracker.prose_calls if generation_tracker else 1,
+                        circuit_break=True,
+                    )
+
+            require_new_text(story_text)
             validator = ConsistencyValidator(self.client)  # type: ignore[no-untyped-call]
             validation = validator.validate_story(
                 story_text=story_text,
@@ -2748,6 +2773,7 @@ class StoryGenerator:
                 ),
             )
 
+            stops.record(story_text, validation)
             if validation_observer is not None:
                 validation_observer(validation, "initial", story_text)
             observe_story(
@@ -2867,6 +2893,7 @@ class StoryGenerator:
 
             if retry_story:
                 logger.info(f"重试生成完成，故事长度: {len(retry_story)}")
+                require_new_text(retry_story)
                 repaired_validation = validator.validate_story(
                     story_text=retry_story,
                     world_model=world_model,
@@ -2881,6 +2908,7 @@ class StoryGenerator:
                         else get_generation_budget(self.quality_level.value).max_tokens
                     ),
                 )
+                stops.record(retry_story, repaired_validation)
                 if validation_observer is not None:
                     validation_observer(repaired_validation, "repair", retry_story)
                 observe_story(
@@ -2927,6 +2955,7 @@ class StoryGenerator:
                     circuit_break=repeated,
                 )
 
+            require_new_text(story_text)
             return story_text
 
         except (
