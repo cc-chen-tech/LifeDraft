@@ -27,6 +27,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
+from src.database.collection_snapshot import new_game_state
 from src.database.models import (
     DailyWorldProjection,
     DailyWorldProjectionAttempt,
@@ -486,8 +487,8 @@ class DailyWorldProjectionService:
         if self.before_projection_state_save is not None:
             self.before_projection_state_save()
         session.add(
-            GameState(
-                game_id=game_id,
+            new_game_state(
+                session, game_id=game_id,
                 week=state.week,
                 age=state.age,
                 state_json=state_output,

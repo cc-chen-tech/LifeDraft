@@ -207,6 +207,10 @@ class GameState(Base):
     week = Column(Integer, nullable=False)
     age = Column(Integer, nullable=False)
     state_json = Column(JSON, nullable=False)
+    # Separate from imported story JSON and omitted from ordinary story reads.
+    collection_images: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        JSON(none_as_null=True), deferred=True
+    )
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # ★ 时间回溯存档系统：区分手动存档点和自动快照

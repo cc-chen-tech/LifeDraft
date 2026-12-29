@@ -13,10 +13,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.api.session_store import GameLoopSession
+from src.database.collection_snapshot import new_game_state
 from src.database.models import Game, GameState, SessionLocal
-from src.database.state_repository import StateRepository
+from src.database.state_repository import StateRepository, with_saved_profile
 from src.game.state import PlayerState
 from src.services.entity_recognition_service import item_description_contexts
+from src.services.image.collection_keys import detach_collection_images
 from src.utils.legacy_data import strip_retired_wealth_keys
 
 logger = logging.getLogger(__name__)
@@ -232,14 +234,14 @@ def collection_edit(
         ):
             raise _conflict()
 
-    def check_saved(saved: dict[str, Any]) -> None:
+    def check_saved(saved: dict[str, Any], game: Game) -> None:
         check_history(saved.get("round_history", []))
         if dated and saved.get("week", 0) != draft.week:
             raise _conflict()
         if "characters" in fields:
             settings = saved.get("character_settings", {})
             if (
-                saved.get("player_name", "") != draft.player_name
+                with_saved_profile(saved, game.initial_state).get("player_name", "") != draft.player_name
                 or not isinstance(settings, dict)
                 or PlayerState.normalize_legacy_cast(strip_retired_wealth_keys(settings))
                 != draft.character_settings
@@ -260,9 +262,9 @@ def collection_edit(
         if generating:
             check_live()
             with SessionLocal() as db:
-                _, source, origin = _head(db, game_id, user, branch, lock=False)
-                check_saved(source)
-            del source
+                source_game, source, origin = _head(db, game_id, user, branch, lock=False)
+                check_saved(source, source_game)
+            del source, source_game
         yield draft
         changes = {
             (f, k): getattr(draft, f).get(k)
@@ -285,7 +287,7 @@ def collection_edit(
             with loop._daily_mutation_lock, SessionLocal() as db:
                 game, saved, head = _head(db, game_id, user, branch, lock=True)
                 check_live()
-                check_saved(saved)
+                check_saved(saved, game)
                 if not changes:
                     return
                 if generating:
@@ -295,14 +297,16 @@ def collection_edit(
                     payload[field] = dict(saved.get(field, {}))
                 for (field, name), value in changes.items():
                     _apply(payload[field], name, value)
+                    if value is None and field in ("characters", "items", "landmarks"):
+                        detach_collection_images(db, game_id, field[:-1], name)
                 exclusions = _merge_exclusions(saved.get("collection_exclusions", {}), changes)
                 if exclusions:
                     payload["collection_exclusions"] = exclusions
                 else:
                     payload.pop("collection_exclusions", None)
                 db.add(
-                    GameState(
-                        game_id=game_id,
+                    new_game_state(
+                        db, game_id=game_id,
                         week=payload.get("week", 0),
                         age=payload.get("age", player.age),
                         state_json=payload,

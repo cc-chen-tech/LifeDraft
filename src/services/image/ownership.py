@@ -8,11 +8,12 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Optional, cast
+from typing import Iterable, Optional, cast
 
 from sqlalchemy.orm import Session
 
-from src.database.models import Game, Image, PortraitCandidateSlot, PortraitSelection, SceneImage
+from src.database.collection_snapshot import decode_collection_images, encoded_collection_images
+from src.database.models import Game, GameState, Image, PortraitCandidateSlot, PortraitSelection, SceneImage
 from src.database.state_repository import StateRepository
 from src.services.image import ImageServiceError
 from src.services.image_storage import ImageStorageService
@@ -73,6 +74,32 @@ class StoredImage:
         return _unreferenced(db, storage, self.storage_path, self.storage_type, self)
 
 
+def snapshot_image_ids(db: Session, game_id: int, images: Iterable[StoredImage]) -> set[int]:
+    """Keep exact identities, including inactive images in an earlier branch."""
+    candidates = {
+        image.image_id: image.fingerprint() for image in images
+        if image.game_id == game_id and image.image_id is not None
+        and image.image_type in ("character", "item", "location", "landmark")
+    }
+    if not candidates:
+        return set()
+    retained: set[int] = set()
+    snapshots = db.query(encoded_collection_images(db)).filter(
+        GameState.game_id == game_id, GameState.collection_images.isnot(None)
+    )
+    for (raw,) in snapshots.yield_per(128):
+        refs = decode_collection_images(raw)
+        if refs is None:
+            # A newer format may reference any of these files.
+            return set(candidates)
+        retained.update(
+            ref.image_id for ref in refs if candidates.get(ref.image_id) == ref.fingerprint
+        )
+        if len(retained) == len(candidates):
+            break
+    return retained
+
+
 def delete_unreferenced_file(
     db: Session,
     storage: ImageStorageService,
@@ -98,6 +125,8 @@ def _unreferenced(
 ) -> bool:
     key = storage.deletion_key(path, storage_type)
     if not key:
+        return False
+    if retired and snapshot_image_ids(db, retired.game_id, [retired]):
         return False
     # A file may be shared by a different game, a migrated path or another
     # kind of record. Never exempt a row just because the path matches.
