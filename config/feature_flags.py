@@ -32,6 +32,7 @@ class FeatureFlags(TypedDict, total=False):
     story_video: bool
     soft_narrative_lengths: bool
     unified_narrative_budgets: bool
+    protect_narrative_candidates: bool
     structured_story_memory: bool
     save_point_confirmation: bool
     daily_timeline_v2: bool
@@ -57,6 +58,7 @@ _ENV_VAR_MAP: Dict[str, str] = {
     "story_video": "ENABLE_STORY_VIDEO",
     "soft_narrative_lengths": "ENABLE_SOFT_NARRATIVE_LENGTHS",
     "unified_narrative_budgets": "ENABLE_UNIFIED_NARRATIVE_BUDGETS",
+    "protect_narrative_candidates": "ENABLE_PROTECT_NARRATIVE_CANDIDATES",
     "structured_story_memory": "ENABLE_STRUCTURED_STORY_MEMORY",
     "save_point_confirmation": "ENABLE_SAVE_POINT_CONFIRMATION",
     "daily_timeline_v2": "ENABLE_DAILY_TIMELINE_V2",
@@ -81,6 +83,7 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "story_video": False,
     "soft_narrative_lengths": False,
     "unified_narrative_budgets": False,
+    "protect_narrative_candidates": False,
     "structured_story_memory": False,
     "save_point_confirmation": False,
     "daily_timeline_v2": False,
@@ -119,6 +122,11 @@ def get_feature(name: str) -> bool:
     # 3. Return default (False for unknown flags)
     default: bool = bool(FEATURE_DEFAULTS.get(name, False))
     return default
+
+
+def protect_narrative_candidates(game_id: object) -> bool:
+    """Resolve the rollout once per round, before selecting a candidate."""
+    return get_feature("protect_narrative_candidates")
 
 
 def set_feature(name: str, value: bool) -> None:

@@ -6,7 +6,7 @@ relationship name validation/fixing, and event quality checks.
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from src.ai.budgets import (
     DisplayBudget,
@@ -29,9 +29,13 @@ from src.game.constants import GENERIC_CHARACTER_NAMES, GENERIC_OPTION_TEXTS
 from src.game.daily_transition import prepare_daily_option_transitions
 from src.observability.story_delivery import model_phase, note_option_fallback, note_option_repair
 
+if TYPE_CHECKING:
+    from src.ai.round_options import RoundOptionRecovery
+
 logger = logging.getLogger(__name__)
 
 OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS = 45.0
+RESOURCE_EFFECT_LIMIT = 30
 
 
 def _normalize_option_text(text: str) -> str:
@@ -84,6 +88,8 @@ class OptionGenerator:
         retry_count: int = 2,
         history_prefix: Optional[str] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        *,
+        recovery: Optional["RoundOptionRecovery"] = None,
     ) -> GameEvent:
         """
         Generate options for an existing story (used for opening story).
@@ -141,6 +147,8 @@ class OptionGenerator:
         retry_count = min(retry_count, display_budget.option_call_limit)
         if generation_tracker is not None and generation_tracker.budget.option_reply_limit is not None:
             retry_count = min(retry_count, generation_tracker.budget.option_reply_limit)
+        if recovery is not None and not retry_count and not recovery.reasons:
+            recovery.reasons.append("option_budget")
         from src.game.daily_timeline import is_daily_timeline
 
         daily_mode = is_daily_timeline(player_state)
@@ -150,6 +158,14 @@ class OptionGenerator:
                 logger.info(f"Attempt {attempt + 1}/{retry_count}...")
 
                 user_prompt = prompt
+                if recovery is not None and attempt:
+                    user_prompt += (
+                        "\n正文已经通过检查，不得改写正文。只返回缺少的有效选项 JSON，"
+                        "使用已有角色，数值控制在 -20 到 20 之间。"
+                        if language == "zh"
+                        else "\nThe story is approved. Do not rewrite it. Return only the missing "
+                        "options as JSON. Use the existing cast and effects between -20 and 20."
+                    )
                 if retained_options:
                     retained_text = "\n".join(f"- {option.text}" for option in retained_options)
                     missing_count = display_budget.option_count - len(retained_options)
@@ -183,7 +199,7 @@ class OptionGenerator:
                             if language == "zh"
                             else "\nA recommendation is already retained. Set likely_choice to false on every new option."
                         )
-                elif attempt > 0 and last_error:
+                elif attempt > 0 and last_error and recovery is None:
                     if language == "zh":
                         user_prompt += (
                             f"\n\n【上次生成失败，原因：{last_error}。"
@@ -219,10 +235,17 @@ class OptionGenerator:
 
                 # Extract JSON from response
                 data = extract_json(content)
+                if recovery is not None and not isinstance(data, dict):
+                    data = None
                 if data:
                     parsed_options = self._parse_candidate_options(
-                        data.get("options", []), daily_mode=daily_mode
+                        data.get("options", []),
+                        daily_mode=daily_mode,
+                        repair_recommendation=recovery is not None,
                     )
+                    if recovery is not None:
+                        self.normalize_option_relationships(parsed_options, character_settings)
+                        parsed_options = recovery.screen(parsed_options)
                     if daily_mode and len(retained_options) == display_budget.option_count:
                         flags = [
                             _normalize_option_text(opt.text)
@@ -248,6 +271,7 @@ class OptionGenerator:
                         # to an already recommended pair should carry no flag.
                         if (
                             daily_mode
+                            and recovery is None
                             and attempt + 1 < retry_count
                             and sum(o.likely_choice for o in retained_options) != 1
                         ):
@@ -262,26 +286,52 @@ class OptionGenerator:
                             ),
                         )
 
+                if recovery is not None:
+                    recovery.incomplete(data)
                 last_error = f"{display_budget.option_count - len(retained_options)} option slots remain invalid"
                 logger.warning(
                     "Attempt %d left invalid option slots; repairing", attempt + 1
                 )
 
             except Exception as e:
+                if recovery is not None:
+                    recovery.record_error(e)
                 last_error = str(e)
                 logger.warning("Option attempt=%d failed error_type=%s", attempt + 1, type(e).__name__)
                 break
 
-        # Fallback fills only missing slots; a complete story is never discarded.
+        return self.complete_option_event(
+            retained_options,
+            story_description=story_description,
+            player_state=player_state,
+            language=language,
+            recovery=recovery,
+        )
+
+    @classmethod
+    def complete_option_event(
+        cls,
+        retained_options: List[EventOption],
+        *,
+        story_description: str,
+        player_state: Dict[str, Any],
+        language: str,
+        recovery: Optional["RoundOptionRecovery"] = None,
+    ) -> GameEvent:
+        """Fill only missing slots, without constructing a new model request."""
+        display_budget = resolve_display_budget(language)
+        if recovery is not None:
+            recovery.fallback_count = display_budget.option_count - len(retained_options)
         logger.warning(
             "Option repair exhausted; filling only missing slots contextually"
         )
-        completed_options = self._complete_with_contextual_fallbacks(
+        completed_options = cls._complete_with_contextual_fallbacks(
             retained_options,
             story_description=story_description,
             language=language,
             decision_history=recent_decisions(player_state),
             display_budget=display_budget,
+            recovery=recovery,
         )
         return GameEvent(
             event_description=story_description,
@@ -294,7 +344,7 @@ class OptionGenerator:
 
     @staticmethod
     def _parse_candidate_options(
-        raw_options: Any, *, daily_mode: bool = False
+        raw_options: Any, *, daily_mode: bool = False, repair_recommendation: bool = False
     ) -> List[EventOption]:
         """Keep well-formed candidates even when a sibling item is malformed."""
         if not isinstance(raw_options, list):
@@ -308,6 +358,8 @@ class OptionGenerator:
                 # A discarded provider field must not reject a usable action and its effects.
                 raw_option = raw_option.copy()
                 raw_option.pop("transition_text", None)
+                if repair_recommendation and not isinstance(raw_option.get("likely_choice"), bool):
+                    raw_option.pop("likely_choice", None)
             try:
                 parsed.append(EventOption(**raw_option))
             except Exception as exc:
@@ -364,9 +416,15 @@ class OptionGenerator:
         language: str,
         decision_history: Any,
         display_budget: DisplayBudget,
+        recovery: Optional["RoundOptionRecovery"] = None,
     ) -> List[EventOption]:
-        fallback_pool = cls.build_contextual_fallback_options(
-            story_description, language
+        # Recovery already has approved prose. Only model-provided options can
+        # safely assume a particular event occurred. Fill empty slots with the
+        # independent pool below, even when the story quotes a plausible event.
+        fallback_pool = (
+            cls.build_contextual_fallback_options(story_description, language)
+            if recovery is None
+            else []
         )
         if language == "zh":
             fallback_pool.extend(
@@ -392,6 +450,11 @@ class OptionGenerator:
                 ]
             )
         fallback_pool.extend(cls._build_diverse_contingency_options(language))
+        if recovery is not None and recovery.rejected:
+            blocked = {_normalize_option_text(text) for text in recovery.rejected}
+            fallback_pool = [
+                choice for choice in fallback_pool if _normalize_option_text(choice.text) not in blocked
+            ]
         completed = cls._merge_usable_options(
             retained,
             fallback_pool,
@@ -644,6 +707,13 @@ class OptionGenerator:
             event: GameEvent to validate
             character_settings: Character settings containing key_people and family
         """
+        self.normalize_option_relationships(event.options, character_settings)
+
+    @staticmethod
+    def normalize_option_relationships(
+        options: List[EventOption],
+        character_settings: Optional[Dict[str, Any]],
+    ) -> None:
         if not character_settings:
             return
 
@@ -666,7 +736,7 @@ class OptionGenerator:
             return
 
         # Fix relationship names in each option
-        for option in event.options:
+        for option in options:
             if hasattr(option, "effects") and option.effects:
                 relationships = option.effects.get("relationships", {})
                 if relationships:
@@ -834,7 +904,7 @@ class OptionGenerator:
             # 检查极端数值
             for key in ["energy", "mood", "knowledge"]:
                 value = effects.get(key, 0)
-                if abs(value) > 30:
+                if abs(value) > RESOURCE_EFFECT_LIMIT:
                     if language == "zh":
                         issues.append(
                             f"选项{i+1}的{key}变化过大({value})，建议在-20到20之间"
