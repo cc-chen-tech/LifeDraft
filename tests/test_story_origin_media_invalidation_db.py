@@ -10,7 +10,6 @@ from src.game.story_origin import StoryOriginLocked, StoryOriginRevisionConflict
 pytestmark = [pytest.mark.integration]
 
 
-
 def _legacy_origin_state():
     return {
         "age": 20,
@@ -187,3 +186,55 @@ def test_origin_commit_rechecks_played_lock_after_candidate_generation(db_sessio
 
     db_session.rollback()
     assert db_session.query(GameState).filter_by(game_id=game.game_id).count() == 1
+
+
+@pytest.mark.parametrize("change", ["year", "era", "age", "stale"])
+def test_origin_retires_only_superseded_collection_art(db_session, change):
+    from src.game.story_origin import rebase_draft_story_origin
+
+    user = User(private_id="ERA-ART", public_id="ERAPIC01")
+    db_session.add(user)
+    db_session.flush()
+    source = _legacy_origin_state()
+    current = source["character_settings"]["story_origin"]
+    game = Game(user_id=user.user_id, initial_state=source)
+    peer = Game(user_id=user.user_id, initial_state=source)
+    db_session.add_all([game, peer])
+    db_session.flush()
+
+    def add(kind, key, owner=game):
+        image = Image(
+            game_id=owner.game_id, image_type=kind, entity_name="旧桥", entity_key=key,
+            prompt_text="old origin", storage_path=f"images/{kind}/{key}.png", is_active=True,
+        )
+        db_session.add(image)
+        return image
+
+    cards = [
+        add("character", "npc_旧桥"), add("item", "item_旧桥"),
+        add("location", "landmark_旧桥"), add("landmark", None),
+    ]
+    independent = [
+        add("location", "location_旧桥"), add("location", None), add("round_scene", None),
+        add("item", "item_旧桥", peer), add("character", "player_main", peer),
+    ]
+    main = add("character", "player_main")
+    db_session.commit()
+    candidate = dict(current, starting_age=25)
+    if change == "era":
+        candidate["era_description"] = "架空世界的港口"
+    elif change != "age":
+        candidate.update(start_date="0961-08-13")
+    state = PlayerState.from_dict(rebase_draft_story_origin(source, candidate, expected_revision=1))
+    save = StateRepository.save_story_origin_progress_in_session
+    if change == "stale":
+        with pytest.raises(StoryOriginRevisionConflict):
+            save(db_session, game.game_id, user.user_id, state, expected_revision=2)
+        db_session.rollback()
+    else:
+        save(db_session, game.game_id, user.user_id, state, expected_revision=1)
+    db_session.expire_all()
+    assert db_session.query(Image).count() == len(cards + independent) + 1
+    assert all(row.is_active for row in independent)
+    assert main.is_active is (change == "stale")
+    assert all(row.is_active is (change in ("age", "stale")) for row in cards)

@@ -670,14 +670,15 @@ class StateRepository:
         if story_origin_is_locked(current_state):
             raise StoryOriginLocked("story_origin_locked")
 
+        from config.prompts._helpers import scene_era_label
+        from src.services.image.collection_keys import image_role
+
+        current_settings = current_state.get("character_settings")
+        if not isinstance(current_settings, dict):
+            current_settings = {}
         if expected_revision is not None:
             from src.game.story_origin import normalize_legacy_story_origin
 
-            current_settings = (
-                current_state.get("character_settings", {})
-                if isinstance(current_state, dict)
-                else {}
-            )
             current_origin, _ = normalize_legacy_story_origin(current_settings)
             if current_origin["revision"] != expected_revision:
                 raise StoryOriginRevisionConflict("story_origin_revision_conflict")
@@ -692,11 +693,18 @@ class StateRepository:
         )
         game.updated_at = datetime.now(timezone.utc)
         game.narrative_style_id = None
+        # Match the era cue used to render collection cards. An age-only
+        # change leaves that art valid. Retire old references, not files,
+        # before the new snapshot can bind them to a different world.
+        scope = (
+            or_(image_role("character"), image_role("item"), image_role("landmark"))
+            if scene_era_label(current_settings) != scene_era_label(player_state.character_settings)
+            else (Image.image_type == "character") & (Image.entity_key == "player_main")
+        )
         db.query(Image).filter(
             Image.game_id == game_id,
-            Image.image_type == "character",
-            Image.entity_key == "player_main",
             Image.is_active.is_(True),
+            scope,
         ).update({"is_active": False}, synchronize_session=False)
         db.query(PortraitImageGenerationJob).filter(
             PortraitImageGenerationJob.game_id == game_id,
