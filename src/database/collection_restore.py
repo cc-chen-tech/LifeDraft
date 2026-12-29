@@ -103,6 +103,16 @@ def check_restore_images(source: SavePointSource) -> dict[str, bytes]:
 
 def _restore_selection(db: Session, source: SavePointSource, portrait: Optional[Image]) -> None:
     selected = db.get(PortraitSelection, source.game_id, populate_existing=True, with_for_update=True)
+    if selected is not None and (portrait is None or selected.image_id != portrait.image_id):
+        # Replacing a corrupt portrait link must not turn the same bytes
+        # into ordinary gallery art. Card roles are restored from their
+        # manifest below the game lock. Only this separate location lacks
+        # that evidence. Preserve its file and every other gallery row.
+        db.query(Image).filter(
+            Image.game_id == source.game_id, Image.image_id == selected.image_id,
+            Image.image_type == "location",
+            or_(image_role("location"), Image.entity_key.startswith("location_", autoescape=True)),
+        ).update({Image.is_active: False}, synchronize_session="fetch")
     if portrait is None:
         if selected is not None:
             db.delete(selected)
