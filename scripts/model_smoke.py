@@ -264,6 +264,7 @@ def _generate_english_fixture(generator: Any, retries: list[str], *, story: str 
 
 
 def _run_text_checks(generator: Any) -> Dict[str, Any]:
+    from src.ai.provider_attempts import provider_deadline
     from src.observability.request_context import RequestContext, request_context
 
     context = RequestContext(
@@ -271,7 +272,9 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
         operation_id=f"{FIXTURE_PREFIX}:text",
         feature="release_model_smoke",
     )
-    with request_context(context):
+    # Opening, continuation, revisions, options and JSON share one wall-clock limit.
+    # A per-call request_deadline would also disable ordinary transport retries.
+    with request_context(context), provider_deadline(time.monotonic() + 180):
         retries: list[str] = []
         story = _generate_english_fixture(generator, retries)
         continuation = _generate_english_fixture(generator, retries, story=story)
@@ -281,6 +284,7 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
             character_settings={"name": "Release Smoke Traveler"},
             language="en",
             retry_count=1,
+            allow_contextual_fallback=False,
         )
         if options is None or len(options.options) < 2 or len(options.options) > 4:
             raise ValueError("invalid options structure")
