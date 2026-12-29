@@ -284,6 +284,7 @@ def _run_text_checks(generator: Any) -> Dict[str, Any]:
             character_settings={"name": "Release Smoke Traveler"},
             language="en",
             retry_count=1,
+            allow_contextual_fallback=False,
         )
         if options is None or len(options.options) < 2 or len(options.options) > 4:
             raise ValueError("invalid options structure")

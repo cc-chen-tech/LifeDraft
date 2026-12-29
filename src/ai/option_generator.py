@@ -66,6 +66,10 @@ def _is_generic_option(text: str, language: str) -> bool:
     return count > 0 and all(word in _FILLER_EN for word in rest.split())
 
 
+class IncompleteModelOptions(ValueError):
+    """The provider did not supply enough usable options without local fill."""
+
+
 class OptionGenerator:
     """Generates and validates options for game events."""
 
@@ -84,6 +88,8 @@ class OptionGenerator:
         retry_count: int = 2,
         history_prefix: Optional[str] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        *,
+        allow_contextual_fallback: bool = True,
     ) -> GameEvent:
         """
         Generate options for an existing story (used for opening story).
@@ -94,6 +100,7 @@ class OptionGenerator:
             character_settings: Character background settings
             language: Language code
             retry_count: Number of retries on failure
+            allow_contextual_fallback: Allow local completion of missing choices.
 
         Returns:
             GameEvent with the story and generated options
@@ -268,9 +275,14 @@ class OptionGenerator:
                 )
 
             except Exception as e:
+                if not allow_contextual_fallback:
+                    raise
                 last_error = str(e)
                 logger.warning("Option attempt=%d failed error_type=%s", attempt + 1, type(e).__name__)
                 break
+
+        if not allow_contextual_fallback:
+            raise IncompleteModelOptions("Model options require local completion")
 
         # Fallback fills only missing slots; a complete story is never discarded.
         logger.warning(

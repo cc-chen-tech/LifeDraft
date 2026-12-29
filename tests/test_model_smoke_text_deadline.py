@@ -127,6 +127,8 @@ def run_check(generator, limit=0.55):
     results = []
 
     def check():
+        if limit is None:
+            return model_smoke._run_text_checks(generator)
         with provider_deadline(time.monotonic() + limit):
             return model_smoke._run_text_checks(generator)
 
@@ -304,3 +306,82 @@ def test_bounded_smoke_does_not_replay_a_post_to_a_redirect_alias():
         assert result["outcome"] == "failed"
         assert len(requests) == len(events) == 1
         assert events[0]["http_status"] == 307
+
+
+@pytest.mark.parametrize("stage", [0, 1, 2, 3], ids=["opening", "following", "options", "json"])
+@pytest.mark.parametrize(
+    ("delay", "limit", "kind"),
+    [
+        (60000, 0.55, "timeout"),
+        (61000, None, "rate_limit"),
+        (200000, None, "timeout"),
+    ],
+)
+def test_provider_retry_beyond_transport_policy_keeps_its_real_reason(stage, delay, limit, kind):
+    replies = (*NORMAL[:stage], 429, *NORMAL[stage + 1 :])
+    with text_endpoint(replies, retry_ms=delay) as (gen, requests, events, _):
+        result = run_check(gen, limit)
+        assert result["outcome"] == "failed" and result["error_kind"] == kind
+        assert len(requests) == len(events) == stage + 1
+        assert events[-1]["error_kind"] == "rate_limit"
+        if kind == "timeout":
+            assert result["error_message"] == "ProviderBackoffTimeout"
+
+
+@pytest.mark.parametrize(
+    ("replies", "error", "count"),
+    [
+        ((307,), "APIStatusError status=307", 1),
+        ((429, 429), "GenerationBudgetExceeded", 2),
+        ((503, 503), "GenerationBudgetExceeded", 2),
+        (("no options",), "IncompleteModelOptions", 1),
+        (
+            (json.dumps({"options": json.loads(OPTIONS)["options"][:2]}),),
+            "IncompleteModelOptions",
+            1,
+        ),
+    ],
+)
+def test_options_cannot_pass_smoke_with_local_replacements(replies, error, count):
+    with text_endpoint((*NORMAL[:2], *replies, STRUCTURED)) as (gen, requests, events, _):
+        result = run_check(gen, None)
+        assert result["outcome"] == "failed" and result["error_message"] == error
+        assert len(requests) == len(events) == 2 + count
+        if count == 2:
+            assert result["error_kind"] == "budget_exceeded"
+            assert tuple(e["http_status"] for e in events[2:]) == replies
+        assert all(
+            "Return exactly this JSON" not in r[0]["messages"][-1]["content"] for r in requests
+        )
+        report = model_smoke._build_report([result], events, "start")
+        assert report["status"] == "failed" and "private-response-canary" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("failure", [307, 429, "no options"])
+def test_product_options_still_fill_after_a_failed_smoke_request(failure, language):
+    with text_endpoint((*NORMAL[:2], failure, failure), retry_ms=200000) as (
+        gen,
+        requests,
+        events,
+        _,
+    ):
+        result = run_check(gen, None)
+        assert result["outcome"] == "failed" and len(requests) == 3
+        options = gen.generate_options_only(
+            story_description=OPENING if language == "en" else "林岚抬头望向白雪中的天文台。",
+            player_state={"week": 0, "age": 22, "energy": 70, "mood": 60, "knowledge": 50},
+            character_settings={"name": "Release Smoke Traveler"},
+            language=language,
+            retry_count=1,
+        )
+        assert len(options.options) == 3 and len(requests) == len(events) == 4
+
+
+def test_transient_option_rate_limit_that_recovers_is_allowed():
+    with text_endpoint((*NORMAL[:2], 429, *NORMAL[2:])) as (gen, requests, events, _):
+        result = run_check(gen, None)
+        assert result["outcome"] == "passed"
+        assert len(requests) == len(events) == 5
+        assert [event["error_kind"] for event in events] == [None, None, "rate_limit", None, None]
+        assert model_smoke._build_report([result], events, "start")["status"] == "passed"
