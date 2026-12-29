@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Optional, cast
 
-from config.feature_flags import get_feature
+from config.feature_flags import get_feature, protect_narrative_candidates
 from config.prompts._helpers import (
     _build_available_people_constraint,
     _build_era_anachronism_constraints,
@@ -39,13 +39,14 @@ from src.ai.budgets import (
     GenerationOperation,
     NarrativeKind,
     length_correction,
+    resolve_display_budget,
     resolve_narrative_budget,
     round_provider_budget,
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
 from src.ai.generation_budget import get_generation_budget
-from src.ai.models import EventOption, GameEvent
+from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.provider_attempts import AuxiliaryBudget
@@ -63,6 +64,7 @@ from src.observability.story_delivery import (
     bind_delivery_worker,
     model_phase,
     note_existing,
+    note_option_fallback,
     scheduled_attempt,
     scheduled_result,
 )
@@ -105,6 +107,14 @@ def apply_daily_event_metadata(
         event.revision = 1
         event.story_date = timeline["current_date"]
     return event
+
+
+class _LocallyFilledOptions(list[dict[str, Any]]):
+    """The session stores this list in memory. Its notice follows only this batch."""
+
+    def __init__(self, options: list[dict[str, Any]], notice: StoryDeliveryNotice) -> None:
+        super().__init__(options)
+        self.notice = notice.model_copy()
 
 
 class RoundEventGenerator:
@@ -530,6 +540,9 @@ class RoundEventGenerator:
                         event_description=existing_story,
                         options=options,
                     )
+                    if isinstance(cached_options, _LocallyFilledOptions):
+                        event.delivery_notice = cached_options.notice.model_copy()
+                        note_option_fallback(1)
                     apply_daily_event_metadata(
                         event, player_state, language=self.language
                     )
@@ -566,18 +579,21 @@ class RoundEventGenerator:
                             player_state=player_state,
                         )
                     )
+                    notice = None
+                    if resume_source == "partial_current_event":
+                        notice = self._fill_unseen_controls(generated_event, player_state)
+                        if notice:
+                            generated_event.delivery_notice = notice
                     apply_daily_event_metadata(
                         generated_event, player_state, language=self.language
                     )
 
                     # ★ Cache the generated options
                     if session and generated_event.options:
-                        session.set_cached_options(
-                            current_week,
-                            current_round,
-                            [opt.model_dump() for opt in generated_event.options],
-                            existing_story,
-                        )
+                        rows = [opt.model_dump() for opt in generated_event.options]
+                        if notice:
+                            rows = _LocallyFilledOptions(rows, notice)
+                        session.set_cached_options(current_week, current_round, rows, existing_story)
 
                     self._current_event = generated_event
                     player_state.current_event_data = generated_event.model_dump()
@@ -867,6 +883,41 @@ class RoundEventGenerator:
             logger.error("Round generation failed error_type=%s", type(e).__name__, exc_info=True)
             self._clear_generating_flag()
             raise StoryGenerationFailure(f"Round event generation failed: {e}") from e
+
+    def _fill_unseen_controls(
+        self, event: GameEvent, state: Any,
+    ) -> Optional[StoryDeliveryNotice]:
+        # Loading a malformed menu can also yield an empty in-memory event.
+        # Only an explicitly empty saved menu identifies new, unseen choices.
+        saved = state.current_event_data
+        if (
+            not isinstance(saved, dict)
+            or saved.get("options") != []
+            or saved.get("event_description") != event.event_description
+            or event.delivery_notice is not None
+            or not protect_narrative_candidates(getattr(state, "game_id", None))
+            or len(event.options) != resolve_display_budget(self.language).option_count
+        ):
+            return None
+        from src.ai.round_options import RoundOptionRecovery
+        from src.ai.story_cache import is_interface_option
+
+        if not any(is_interface_option(option.text) for option in event.options):
+            return None
+        recovery = RoundOptionRecovery(event.event_description, self.language, None, [])
+        event.options = OptionGenerator._prepare_display_options(
+            event.options, self._prompt_context(state), language=self.language, recovery=recovery,
+        )
+        return StoryDeliveryNotice(
+            summary="已保留正文并补齐选项" if self.language == "zh" else "Choices restored",
+            reason=(
+                "原有正文未改动，部分选项已在本地补齐。"
+                if self.language == "zh"
+                else "The original story is unchanged. Some choices were filled in locally."
+            ),
+            retryable=False,
+            attempts_used=1,
+        )
 
     def _generate_options_only_with_timeout(
         self,

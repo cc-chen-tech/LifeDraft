@@ -1455,3 +1455,53 @@ def test_edit_repairs_only_invisible_options(
     (job,) = (r for r in records if r["event"] == "story_delivery")
     assert job["option_calls"] == 1 + int(bool(missing))
     assert job["option_fallback"] is bool(missing) and job["prose_calls"] == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("source", ["fresh", "cached", "shown", "malformed", "narrated"])
+def test_recover_unseen_commands_only_for_an_empty_menu(
+    game: Any, enabled: bool, source: str,
+) -> None:
+    from src.ai.models import GameEvent, RecoverableGameEvent
+    from src.observability.story_delivery import delivery_scope
+
+    set_feature("protect_narrative_candidates", enabled)
+    choices = json.loads(OPTIONS)["options"]
+    choices[1]["text"] = "拒绝点击存档按钮" if source == "narrated" else "按下保存游戏按钮"
+    fresh = source not in ("cached", "shown")
+    replies = [json.dumps({"options": choices})] if fresh else []
+    with origin(*replies) as (loop, game_id, user, calls):
+        partial = RecoverableGameEvent(event_description=STORY, options=[], story_date="1421-04-11")
+        state = loop.player_state
+        state.current_event_data = partial.model_dump()
+        if source == "shown":
+            state.current_event_data = GameEvent(event_description=STORY, options=choices).model_dump()
+        elif source == "malformed":
+            state.current_event_data["options"] = [{"text": "旧选项缺少效果"}]
+        assert get_game_db().save_game_progress(game_id, state)
+        prior = snapshot(game_id, user)
+        loop.load_game(prior, resume_workers=False)
+        session = GameLoopSession(loop, game_id, user)
+        if source == "cached":
+            session.set_cached_options(state.week, state.current_round, choices, STORY)
+        with delivery_scope(loop) as delivery:
+            event = loop.generate_round_event(session=session)
+            delivery.finish("delivered")
+        assert event and event.event_description == STORY and len(calls) == int(fresh)
+        assert event.options[0].likely_choice and sum(o.likely_choice for o in event.options) == 1
+        assert [o.text for o in event.options[::2]] == [o["text"] for o in choices[::2]]
+        if source != "fresh" or not enabled:
+            assert event.options[1].text == choices[1]["text"] and not event.delivery_notice
+            return
+        assert event.options[1].text == "先观察局势变化"
+        assert event.delivery_notice and "本地" in event.delivery_notice.reason
+        assert delivery.counts.option_fallback
+        # A save failure may cause a second request for the same unfinished story.
+        loop.load_game(prior, resume_workers=False)
+        with delivery_scope(loop) as replay:
+            restored = loop.generate_round_event(session=session)
+            replay.finish("delivered")
+        assert restored and restored.options == event.options and len(calls) == 1
+        assert restored.delivery_notice == event.delivery_notice and replay.counts.option_fallback
+        assert get_game_db().save_game_progress(game_id, loop.player_state)
+        assert snapshot(game_id, user)["current_event_data"] == restored.model_dump()
