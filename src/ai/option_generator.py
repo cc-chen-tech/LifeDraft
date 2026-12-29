@@ -8,6 +8,8 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from pydantic_core import SchemaValidator, core_schema
+
 from src.ai.budgets import (
     DisplayBudget,
     GenerationCallTracker,
@@ -36,6 +38,12 @@ logger = logging.getLogger(__name__)
 
 OPTION_GENERATION_REQUEST_TIMEOUT_SECONDS = 45.0
 RESOURCE_EFFECT_LIMIT = 30
+
+# Require a base character beyond controls, ignorable characters and combining
+# marks. Match the check key only; keep accents and emoji joiners in the label.
+_OPTION_BASE = SchemaValidator(
+    core_schema.str_schema(pattern=r"[^\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{Mn}\p{Me}]")
+)
 
 
 def _normalize_option_text(text: str) -> str:
@@ -405,7 +413,7 @@ class OptionGenerator:
         for option in candidates:
             text = option.text.strip()
             key = _normalize_option_text(text)
-            if not text or not key or key in seen or key in recent:
+            if not _OPTION_BASE.isinstance_python(key) or key in seen or key in recent:
                 continue
             if measure_option_length(text, language) > display_budget.repair_threshold:
                 continue
