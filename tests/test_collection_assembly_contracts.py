@@ -89,7 +89,9 @@ def test_collection_assembly_merges_entity_sources_cached_images_and_defaults(db
     )
     characters = {character.name: character for character in collection.characters}
     assert set(characters) == {"Lin", "Noah", "Mira", "Rae"}
-    assert characters["Lin"].model_dump() == {
+    for card in [*characters.values(), *collection.items]:
+        assert card.image_fingerprint and len(bytes.fromhex(card.image_fingerprint)) == 32
+    assert characters["Lin"].model_dump(exclude={"image_fingerprint"}) == {
         "name": "Lin",
         "role": "主角",
         "description": "28岁，nonbinary，architect",

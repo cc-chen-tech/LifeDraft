@@ -81,6 +81,7 @@ maintained_tests=(
   tests/test_collection_field_db_contract_no_mock.py
   tests/test_collection_assembly_contracts.py
   tests/test_collection_image_receipts.py
+  tests/test_collection_service_state_contracts.py
   tests/test_collection_shape_contracts.py
   tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py

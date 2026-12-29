@@ -479,7 +479,7 @@ function requestCollectionImage(
   url: string,
   operationId = createSSEOperationId(),
   saveBranch?: string,
-  edits?: { feedback?: string; image_id?: number },
+  edits?: { feedback?: string; image_id?: number; image_fingerprint?: string },
 ) {
   return fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(url, {
     method: 'POST',
@@ -1074,8 +1074,8 @@ export const api = {
     // Character image generation
     generateCharacterImage: (gameId: number, name: string, operationId?: string, saveBranch?: string) =>
       requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, operationId, saveBranch),
-    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string, saveBranch?: string) =>
-      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, saveBranch, { feedback, image_id: imageId }),
+    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string, saveBranch?: string, imageFingerprint?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, saveBranch, { feedback, image_id: imageId, image_fingerprint: imageFingerprint }),
     // Character description generation
     generateCharacterDescription: (gameId: number, name: string, saveBranch?: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-description`, {
@@ -1085,8 +1085,8 @@ export const api = {
     // Item image generation
     generateItemImage: (gameId: number, itemName: string, operationId?: string, saveBranch?: string) =>
       requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, operationId, saveBranch),
-    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string, saveBranch?: string) =>
-      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, saveBranch, { feedback }),
+    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string, saveBranch?: string, imageFingerprint?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, saveBranch, { feedback, image_fingerprint: imageFingerprint }),
     // Item description generation
     generateItemDescription: (gameId: number, itemName: string, saveBranch?: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-description`, {

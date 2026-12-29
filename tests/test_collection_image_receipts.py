@@ -851,3 +851,102 @@ async def test_redraw_only_rebinds_the_same_games_portrait_slots(slow_models, ki
             bound = [db.get(PortraitCandidateSlot, (batch_id, 1)).image_id for batch_id in batches]
             assert bound == [expected, current, current, current]
             assert db.get(PortraitSelection, game).image_id == expected
+
+
+@pytest.mark.parametrize("kind,name", [("character", "陆明"), ("character", "友人"), ("item", "木盒")])
+@pytest.mark.parametrize("change", ["selection", "same_id", "current", "legacy"])
+async def test_redraw_is_bound_to_the_version_on_the_visible_card(slow_models, kind, name, change):
+    from src.services.image.ownership import StoredImage
+
+    started, release, _ = slow_models
+    release.set()
+    with reader() as (game, _, auth):
+        base = f"/api/collection/{game}"
+        target = f"{base}/{kind}s/{name}/regenerate-image"
+        first = seed_image(game, kind, name)
+        player = name == "陆明"
+        with SessionLocal.begin() as db:
+            image = db.get(Image, first)
+            if player:
+                image.entity_key = "player_main"
+                image.is_primary = True
+            fingerprint = StoredImage.capture(image).fingerprint()
+
+        async with asgi(auth) as client:
+            async def visible():
+                page = await client.get(base + "/details")
+                assert page.status_code == 200
+                return next(row for row in page.json()[kind + "s"] if row["name"] == name)
+
+            original = await visible()
+            assert original["image_url"]
+            if change == "selection":
+                second = seed_image(game, kind, name)
+                if player:
+                    with SessionLocal.begin() as db:
+                        db.get(Image, second).entity_key = "player_main"
+                    selected = await client.put(
+                        "/api/images/character/selection", json={"game_id": game, "image_id": second}
+                    )
+                    assert selected.status_code == 200
+            elif change == "same_id":
+                with SessionLocal.begin() as db:
+                    db.get(Image, first).version += 1
+
+            payload = {"feedback": "换成蓝色"}
+            if change != "legacy":
+                payload["image_fingerprint"] = fingerprint
+            result_before = await visible()
+            response = await client.post(target, json=payload, headers=headers())
+            receipt = None
+            if response.status_code == 202:
+                receipt = await result(client, base, response.json()["data"]["job_id"])
+            if change in ("selection", "same_id"):
+                assert response.status_code == 409
+                assert not started.is_set()
+                assert await visible() == result_before
+                with SessionLocal() as db:
+                    assert db.query(CollectionImageJob).filter_by(game_id=game).count() == 0
+                    assert db.get(Image, first).is_active
+                    if change == "selection":
+                        assert db.get(Image, second).is_active
+                assert result_before["image_fingerprint"] != fingerprint
+            else:
+                assert response.status_code == 202 and receipt is not None
+                assert started.is_set() and receipt["status"] == "succeeded"
+                assert (await visible())["image_fingerprint"] == receipt["image_fingerprint"] != fingerprint
+            assert original["image_fingerprint"] == fingerprint
+
+
+@pytest.mark.parametrize("kind,name", [("item", "木盒"), ("character", "友人")])
+async def test_redraw_replay_keeps_the_original_version_and_receipt(slow_models, kind, name):
+    started, release, expired = slow_models
+    with reader() as (game, _, auth):
+        seed_image(game, kind, name)
+        base = f"/api/collection/{game}"
+        target = f"{base}/{kind}s/{name}/regenerate-image"
+        original = headers()
+        async with asgi(auth) as client:
+            cards = (await client.get(base + "/details")).json()[kind + "s"]
+            card = next(row for row in cards if row["name"] == name)
+            payload = {"feedback": "青色", "image_fingerprint": card["image_fingerprint"]}
+            initial = await client.post(target, headers=original, json=payload)
+            assert initial.status_code == 202
+            job_id = initial.json()["data"]["job_id"]
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                joined = await client.post(target, headers=headers(), json=payload)
+                assert joined.status_code == 202 and joined.json()["data"]["job_id"] == job_id
+                stale = {**payload, "image_fingerprint": "0" * 64}
+                assert (await client.post(target, headers=headers(), json=stale)).status_code == 409
+            finally:
+                release.set()
+                receipt = await result(client, base, job_id)
+            assert not expired.is_set() and receipt["status"] == "succeeded"
+            replay = await client.post(target, headers=original, json=payload)
+            assert replay.status_code == 202 and replay.json()["data"]["job_id"] == job_id
+            changed = {**payload, "image_fingerprint": receipt["image_fingerprint"]}
+            assert (await client.post(target, headers=original, json=changed)).status_code == 409
+            assert (await client.post(target, json=payload)).status_code == 409
+            with SessionLocal() as db:
+                assert db.query(CollectionImageJob).filter_by(game_id=game).count() == 1
