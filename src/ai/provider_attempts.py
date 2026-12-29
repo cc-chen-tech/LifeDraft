@@ -26,9 +26,15 @@ else:
 
 from src.ai.budgets import (
     CallCategory,
+    GenerationBudgetError,
     GenerationCallTracker,
     GenerationDeadlineExceeded,
 )
+
+
+# The client already owns backoff, model changes and token negotiation.
+# A caller may ask for better content, but cannot restart a failed transport.
+PROVIDER_STOP_ERRORS = (openai.APIError, HTTPTimeout, TimeoutError, GenerationBudgetError)
 
 
 def _retry_after(error: openai.APIStatusError) -> Optional[float]:

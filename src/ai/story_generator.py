@@ -59,6 +59,7 @@ from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 from src.ai.prose_length import draft_correction
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import (
     FindingSeverity,
@@ -771,6 +772,8 @@ class StoryGenerator:
                 )
                 return event
 
+            except PROVIDER_STOP_ERRORS as exc:
+                raise ValueError("Event provider request failed") from exc
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
                 last_error = str(e)
                 logger.warning("Event attempt %d failed error_type=%s", attempt + 1, type(e).__name__)
@@ -2219,6 +2222,11 @@ class StoryGenerator:
                         )
                         continue
                     break
+            except PROVIDER_STOP_ERRORS as exc:
+                # Allow the existing qualified candidate / first-day fallback
+                # selection below, without another charge for the same prompt.
+                last_generation_error = exc
+                break
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
                 logger.warning(
                     "Round event attempt %d failed error_type=%s", attempt + 1, type(e).__name__
