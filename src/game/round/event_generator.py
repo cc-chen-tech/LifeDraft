@@ -27,6 +27,8 @@ from config.prompts.story_prompts import (
     _build_protagonist_identity_instruction,
     _build_zh_chapter_constraint,
     _extract_gender_text,
+    _round_name,
+    _zh_timeline_title,
     build_current_story_facts,
     build_daily_story_mode_constraint,
     resolve_protagonist_name,
@@ -1433,16 +1435,6 @@ class RoundEventGenerator:
         rounds_per_week = player_state.get("rounds_per_week", 3) or 3
         total_chapter = week * int(rounds_per_week) + current_round + 1
 
-        round_names = (
-            ["周一", "周中", "周末"]
-            if language == "zh"
-            else ["Monday", "Midweek", "Weekend"]
-        )
-        round_name = (
-            round_names[current_round]
-            if current_round < len(round_names)
-            else f"Round {current_round}"
-        )
         zh_chapter_constraint = (
             _build_zh_chapter_constraint(
                 total_chapter,
@@ -1453,7 +1445,6 @@ class RoundEventGenerator:
             if language == "zh" and not daily_mode
             else ""
         )
-        zh_timeline_title = f"第{week + 1}周·{round_name}" if language == "zh" else ""
         current_facts = build_current_story_facts(player_state, language, include_date=False)
         resolved_hard_context = ""
         resolved_writing_context = ""
@@ -1530,7 +1521,7 @@ class RoundEventGenerator:
 
         if language == "zh":
             current_time = (
-                "" if daily_mode else f"当前时间：{zh_timeline_title}"
+                "" if daily_mode else f"当前时间：{_zh_timeline_title(week, current_round)}"
             )
             transition_requirement = (
                 "\n7. 每个选项必须包含 transition_text：一句12-28个汉字的含蓄次日转场，"
@@ -1573,7 +1564,7 @@ class RoundEventGenerator:
 只返回JSON，不要其他文本。"""
         else:
             current_time = (
-                "" if daily_mode else f"Current time: Week {week}, {round_name}"
+                "" if daily_mode else f"Current time: Week {week + 1}, {_round_name(current_round, 'en')}"
             )
             transition_requirement = (
                 "\n7. Every option must include transition_text: one subtle 5-18 word sentence of at most 80 characters "

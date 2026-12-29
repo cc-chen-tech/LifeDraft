@@ -303,14 +303,23 @@ def _zh_chapter_label(total_chapter: int) -> str:
     return f"第{total_chapter}回"
 
 
+def _round_name(round_index: int, language: str) -> str:
+    names = ("周一", "周中", "周末") if language == "zh" else ("Monday", "Midweek", "Weekend")
+    if 0 <= round_index < len(names):
+        return names[round_index]
+    return f"第{round_index + 1}轮" if language == "zh" else f"Round {round_index + 1}"
+
+
 def _zh_timeline_title(week_index: int, round_index: int) -> str:
-    round_names = ["周一", "周中", "周末"]
-    round_name = (
-        round_names[round_index]
-        if 0 <= round_index < len(round_names)
-        else f"第{round_index + 1}轮"
-    )
-    return f"第{week_index + 1}周·{round_name}"
+    return f"第{week_index + 1}周·{_round_name(round_index, 'zh')}"
+
+
+def _decision_week(decision: Dict[str, Any]) -> str:
+    """Stored decisions use the same zero-based weeks as the current state."""
+    index = decision.get("week")
+    if type(index) is int and index >= 0:
+        return str(index + 1)
+    return "?"
 
 
 def _build_zh_chapter_constraint(
@@ -681,7 +690,7 @@ def _get_english_prompt(
         history_parts = []
         for d in recent_decisions:
             history_parts.append(
-                f"Week {d.get('week')}: {d.get('choice')} (Event: {d.get('event')[:50]}...)"
+                f"Week {_decision_week(d)}: {d.get('choice')} (Event: {d.get('event')[:50]}...)"
             )
         history_str = "\n".join(history_parts)
 
@@ -693,7 +702,7 @@ def _get_english_prompt(
             topic_parts = []
             for d in older_decisions:
                 event_snippet = d.get("event", "")[:80]
-                topic_parts.append(f"W{d.get('week')}: {event_snippet}")
+                topic_parts.append(f"W{_decision_week(d)}: {event_snippet}")
             recent_topics_str = "\n".join(topic_parts)
 
     # ★ 构建更早历史上下文字符串（避免在f-string中使用反斜杠）
@@ -891,7 +900,7 @@ def _get_chinese_prompt(
         history_parts = []
         for d in recent_decisions:
             history_parts.append(
-                f"第{d.get('week')}周：{d.get('choice')}（事件：{d.get('event')[:50]}...）"
+                f"第{_decision_week(d)}周：{d.get('choice')}（事件：{d.get('event')[:50]}...）"
             )
         history_str = "\n".join(history_parts)
 
@@ -903,7 +912,7 @@ def _get_chinese_prompt(
             topic_parts = []
             for d in older_decisions:
                 event_snippet = d.get("event", "")[:80]
-                topic_parts.append(f"第{d.get('week')}周: {event_snippet}")
+                topic_parts.append(f"第{_decision_week(d)}周: {event_snippet}")
             recent_topics_str = "\n".join(topic_parts)
 
     # Build story context for narrative continuity
@@ -920,7 +929,7 @@ def _get_chinese_prompt(
         story_context = f"""\n【上周故事】
 {last_event_description}
 
-请基于上周的故事，续写本周（第{week}周）的新故事。故事要有连续性，描述大约1周内发生的事情。"""
+请基于上周的故事，续写本周（第{week + 1}周）的新故事。故事要有连续性，描述大约1周内发生的事情。"""
 
     # Add 4-week summary context if available
     summary_context = ""
@@ -2192,16 +2201,8 @@ def get_round_event_prompt(
         language,
     )
 
-    # Round names
-    round_names_zh = ["周一", "周中", "周末"]
-    round_names_en = ["Monday", "Midweek", "Weekend"]
-
-    round_name = (
-        round_names_zh[round_number] if round_number < 3 else f"第{round_number+1}轮"
-    )
-    round_name_en = (
-        round_names_en[round_number] if round_number < 3 else f"Round {round_number+1}"
-    )
+    round_name = _round_name(round_number, "zh")
+    round_name_en = _round_name(round_number, "en")
     prompt_intro_zh = (
         "你是一位才华横溢的小说家。请为当前日期写一段生动的故事。"
         if daily_mode
