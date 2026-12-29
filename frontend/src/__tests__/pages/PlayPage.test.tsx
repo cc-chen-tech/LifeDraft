@@ -3,6 +3,7 @@
  */
 import React from 'react';
 import { webcrypto } from 'node:crypto';
+import { setTimeout as yieldToIO } from 'node:timers/promises';
 import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import PlayPage from '@/app/play/page';
@@ -280,6 +281,15 @@ describe('PlayPage', () => {
       expect(generate).toHaveBeenCalledTimes(2);
     });
 
+    // The two Web Crypto digests run on real time. Wait for their effect on
+    // the player without advancing the simulated chapter transition.
+    async function waitForReadingState(ready: () => boolean) {
+      const deadline = jest.getRealSystemTime() + 1000;
+      while (!ready() && jest.getRealSystemTime() < deadline) {
+        await act(async () => { await yieldToIO(1); });
+      }
+    }
+
     it.each(['matching', 'revised', 'wrong date', 'cast', 'cast revised', 'miss'])('warms only the settled daily recording before reveal (%s)', async scenario => {
       jest.useFakeTimers();
       const timeline = { version: 2, current_date: '2026-08-14', day_index: 1, day_number: 2, total_days: 365 };
@@ -325,17 +335,20 @@ describe('PlayPage', () => {
       view.rerender(<PlayPage />);
       await act(async () => { await jest.advanceTimersByTimeAsync(10); });
       const hit = !['wrong date', 'miss'].includes(scenario);
-      if (hit) await waitFor(() => expect(document.querySelector('audio')).not.toBeNull());
+      if (hit) await waitForReadingState(() => document.querySelector('audio') !== null);
+      if (scenario === 'miss') await waitForReadingState(() => lookup.mock.calls.length > 0);
       const prepared = document.querySelector('audio');
-      if (!hit) expect(prepared).toBeNull();
+      if (hit) expect(prepared).not.toBeNull();
+      else expect(prepared).toBeNull();
       expect(lookup).toHaveBeenCalledTimes(scenario === 'wrong date' ? 0 : 1);
       expect(reads).toEqual([]);
       expect(screen.getByTestId('daily-transition-layer')).toBeVisible();
       expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
       stage = 'received';
       view.rerender(<PlayPage />);
-      await waitFor(() => expect(document.querySelector('audio')).toHaveAttribute('src',
-        scenario.endsWith('revised') ? '/revised' : '/cached'));
+      const src = scenario.endsWith('revised') ? '/revised' : '/cached';
+      await waitForReadingState(() => document.querySelector('audio')?.getAttribute('src') === src);
+      expect(document.querySelector('audio')).toHaveAttribute('src', src);
       expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
       expect(screen.queryByText(final.event_description)).toBeNull();
       await act(async () => { await jest.advanceTimersByTimeAsync(1100); });
