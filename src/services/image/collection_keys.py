@@ -207,12 +207,16 @@ def visible_card_images(
             unmatched_places.add((kind, name))
             continue
         usable, metadata = _card_metadata(image.encoded)
-        if kind == "character":
-            # Candidate provenance belongs to this game's protagonist even
-            # when a legacy key is absent or an NPC reuses the previous name.
-            candidate = image.in_slot or (
-                isinstance(metadata, dict) and metadata.get("batch_id") is not None
-            )
+        # A legacy type can be wrong. A batch slot, selection or main key
+        # cannot identify a prop or a landmark. Mark the winning row unusable
+        # so neither the reader nor the scene can silently take its predecessor.
+        candidate = image.in_slot or (
+            isinstance(metadata, dict) and metadata.get("batch_id") is not None
+        )
+        if kind != "character":
+            if is_main or candidate or image.chosen:
+                usable = False
+        else:
             if name == player_name:
                 # Only a chosen or primary batch candidate belongs on the
                 # player's card. Preserve legacy unkeyed art for either role.
@@ -227,7 +231,7 @@ def visible_card_images(
                         # Keep looking for a usable card before authorizing a new job.
                         ambiguous.add((kind, name))
                         continue
-            elif is_main or candidate:
+            elif is_main or candidate or image.chosen:
                 continue
         # Establish ownership before reserving this slot. A broken selection
         # leaves it blank, never promoting an older image in its place.
