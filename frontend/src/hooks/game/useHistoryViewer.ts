@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useMemo } from "react";
-import type { EventOption } from "@/lib/types";
+import type { EventOption, ReadingContext } from "@/lib/types";
 import type { Phase } from "./usePhaseManager";
 import type { SceneImageInfo } from "@/components/game/RoundHistoryDrawer";
 import type { GenerateHistorySceneImage, RoundSceneImage } from "@/stores/useGameStore";
@@ -20,6 +20,26 @@ interface RoundHistoryItem {
   story_date?: string;
   legacy_week?: number;
   legacy_round?: number;
+}
+
+export function historyStoryText(round: RoundHistoryItem) {
+  const continuation = round.story_continuation;
+  return (round.event_description || "") + (continuation ? "\n\n--- 选择后的故事发展 ---\n\n" + continuation : "");
+}
+
+export function historyReadingContext(gameId: number, round: RoundHistoryItem, text: string): ReadingContext {
+  return {
+    source_type: "history_round",
+    game_id: gameId,
+    week: round.week,
+    round_number: round.round,
+    stage: "history",
+    attempt_id: `history-${round.day_index ?? `${round.week}-${round.round}`}`,
+    day_index: round.day_index ?? round.week * 3 + round.round,
+    story_date: round.story_date ?? round.date_info?.date_string ?? null,
+    text_hash: "pending-client-hash",
+    text,
+  };
 }
 
 interface UseHistoryViewerParams {
@@ -107,10 +127,7 @@ export function useHistoryViewer({
     const round = roundHistory[index];
     if (!round) return;
 
-    // Build full story text
-    const eventDesc = round.event_description || '';
-    const continuation = round.story_continuation || '';
-    const fullStory = eventDesc + (continuation ? '\n\n--- 选择后的故事发展 ---\n\n' + continuation : '');
+    const fullStory = historyStoryText(round);
 
     setSelection({ gameId, index, text: fullStory || '(此轮次暂无故事内容)' });
     setOptions([]);  // No options in history mode

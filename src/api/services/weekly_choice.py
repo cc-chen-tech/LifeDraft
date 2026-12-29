@@ -17,6 +17,7 @@ from src.game.effects import normalize_gameplay_effects
 from src.game.game_loop import GameLoop
 from src.utils.legacy_data import strip_retired_wealth_keys
 from src.game.state import PlayerState
+from src.observability.story_delivery import SubscriberWait, delivery_scope
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,10 @@ class WeeklyChoice:
     event_id: Optional[str] = None
     revision: Optional[int] = None
     reconnect: bool = False
+
+    @property
+    def entry(self) -> str:
+        return "weekly_custom_choice" if self.custom_text is not None else "weekly_choice"
 
     def matches(self, event_id: str, revision: int) -> bool:
         if self.event is not None and (self.event.event_id, self.event.revision) != (
@@ -92,9 +97,14 @@ def settle_weekly_choice(
     session: GameLoopSession,
     request: WeeklyChoice,
     status_callback: Optional[Callable[[str], None]] = None,
+    *,
+    wait: Optional[SubscriberWait] = None,
 ) -> dict[str, Any]:
     """Run under the per-game action lock. No candidate prose is streamed before commit."""
     if loop.current_event is None:
+        # An event captured before queueing means another subscriber settled it under the lock.
+        if wait is not None:
+            wait.source = "shared" if request.event is not None else "replayed"
         return saved_weekly_result(loop, game_id, session, request)
     tx = GenerationSnapshot.start(loop, game_id, session)
     tx.draft._finalizer.defer_post_week_enrichment = True
@@ -103,32 +113,36 @@ def settle_weekly_choice(
         raise EventGenerationConflict(STALE)
     if not request.matches(event.event_id, event.revision):
         raise ValueError("stale_event_revision")
-    if request.custom_text is not None:
-        result = tx.draft.make_custom_choice(
-            custom_text=request.custom_text,
-            status_callback=status_callback,
+    if wait is not None:
+        wait.source = "generated"
+    with delivery_scope(loop, request.entry) as delivery:
+        if request.custom_text is not None:
+            result = tx.draft.make_custom_choice(
+                custom_text=request.custom_text,
+                status_callback=status_callback,
+            )
+        elif request.option_index is not None:
+            result = tx.draft.make_round_choice(
+                option_index=request.option_index,
+                event_id=request.event_id,
+                revision=request.revision,
+                status_callback=status_callback,
+            )
+        else:
+            raise EventGenerationConflict(STALE)
+        state = tx.draft.player_state
+        if state is None or not state.round_history or tx.draft.current_event is not None:
+            raise StoryContinuationFailure("无法确认本次选择的结算结果。")
+        record = state.round_history[-1]
+        record.update(
+            event_id=event.event_id,
+            revision=event.revision,
+            choice_option_index=request.option_index,
+            choice_result=deepcopy(result),
         )
-    elif request.option_index is not None:
-        result = tx.draft.make_round_choice(
-            option_index=request.option_index,
-            event_id=request.event_id,
-            revision=request.revision,
-            status_callback=status_callback,
-        )
-    else:
-        raise EventGenerationConflict(STALE)
-    state = tx.draft.player_state
-    if state is None or not state.round_history or tx.draft.current_event is not None:
-        raise StoryContinuationFailure("无法确认本次选择的结算结果。")
-    record = state.round_history[-1]
-    record.update(
-        event_id=event.event_id,
-        revision=event.revision,
-        choice_option_index=request.option_index,
-        choice_result=deepcopy(result),
-    )
-    if not tx.save(state):
-        raise StoryContinuationFailure("选择结果未保存，请稍后重试。")
+        if not tx.save(state):
+            raise StoryContinuationFailure("选择结果未保存，请稍后重试。")
+        delivery.complete_standalone("delivered")
     session.clear_options_cache()
     session.clear_sse_cache()
     if result.get("need_weekly_summary"):

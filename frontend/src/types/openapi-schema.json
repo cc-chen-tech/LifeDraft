@@ -5616,6 +5616,100 @@
         ]
       }
     },
+    "/api/voice-reading/history-cast-cache": {
+      "post": {
+        "tags": [
+          "VoiceReading"
+        ],
+        "summary": "Lookup History Cast",
+        "description": "Look up recorded history without creating a job or committing cast changes.",
+        "operationId": "lookup_history_cast_api_voice_reading_history_cast_cache_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoryVoiceReadingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoryVoiceReadingResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
+    "/api/voice-reading/current-cache": {
+      "post": {
+        "tags": [
+          "VoiceReading"
+        ],
+        "summary": "Lookup Current Recording",
+        "description": "Read only. The save may be revised before the daily event is confirmed.",
+        "operationId": "lookup_current_recording_api_voice_reading_current_cache_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoryVoiceReadingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoryVoiceReadingResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ]
+      }
+    },
     "/api/voice-reading/read": {
       "post": {
         "tags": [
@@ -5682,6 +5776,22 @@
             "schema": {
               "type": "integer",
               "title": "Job Id"
+            }
+          },
+          {
+            "name": "prefer",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Prefer"
             }
           }
         ],
@@ -6152,6 +6262,17 @@
             ],
             "title": "Image Url"
           },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint"
+          },
           "image_generated": {
             "type": "boolean",
             "title": "Image Generated",
@@ -6237,10 +6358,25 @@
               "failed",
               "recovered",
               "retry",
-              "cancelled"
+              "cancelled",
+              "started",
+              "success"
             ],
             "title": "Outcome",
             "default": "failed"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 3600000.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
           },
           "phase": {
             "type": "string",
@@ -6382,6 +6518,17 @@
               }
             ],
             "title": "Image Id"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint"
           },
           "error_code": {
             "anyOf": [
@@ -7371,6 +7518,17 @@
               }
             ],
             "title": "Image Url"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint"
           },
           "image_generated": {
             "type": "boolean",
@@ -8416,6 +8574,19 @@
             ],
             "title": "Image Id",
             "description": "可选：指定要修改的图片ID，不传则使用当前活跃图片"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint",
+            "description": "开始修改时展示的图片版本"
           }
         },
         "type": "object",
@@ -8491,6 +8662,19 @@
             "maxLength": 500,
             "title": "Feedback",
             "description": "用户修改意见"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint",
+            "description": "开始修改时展示的图片版本"
           }
         },
         "type": "object",
@@ -9649,6 +9833,11 @@
             "type": "boolean",
             "title": "Force Retry",
             "default": false
+          },
+          "include_progress": {
+            "type": "boolean",
+            "title": "Include Progress",
+            "default": false
           }
         },
         "type": "object",
@@ -9659,6 +9848,16 @@
       },
       "StoryVoiceReadingResponse": {
         "properties": {
+          "progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VoiceReadingProgressResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "job_id": {
             "type": "integer",
             "title": "Job Id"

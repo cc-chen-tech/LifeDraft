@@ -42,6 +42,12 @@ def emit_validation_evidence(
 ) -> dict[str, Any]:
     """Log recoverable evidence, or an explicit failure without failing gameplay."""
     metadata = context_metadata()
+    # Only the synthetic release workflow can request inferred excerpts. Never
+    # expand player evidence or trust identity overrides to activate this path.
+    release_round = (
+        phase == "finding" and metadata.get("feature") == "release_model_smoke"
+        and metadata.get("operation") == "round_generation"
+    )
     metadata.update({k: v for k, v in identity.items() if k in IDENTITY_FIELDS and v is not None})
     try:
         cipher, key_id = _cipher()
@@ -53,6 +59,14 @@ def emit_validation_evidence(
             }.items()}
             evidence = str(issue.get("evidence") or "")[:160]
             offset = story_text.find(evidence) if evidence else -1
+            if (release_round and not evidence and issue.get("code") == "ERA_MISMATCH"
+                    and 0 < len(story_text) <= 8192 and _redact(story_text, 8192) == story_text):
+                # Redaction must see the entire source before slicing a window
+                # that might otherwise straddle a credential.
+                from src.ai.harness.era_validator import locate_era_rejection
+                evidence, offset = locate_era_rejection(story_text, entry["description"])
+                if offset >= 0:
+                    entry["evidence"] = _redact(evidence, 160)
             entry["evidence_context"] = _redact(
                 story_text[max(0, offset - 60):offset + len(evidence) + 60] if offset >= 0 else "", 240,
             )

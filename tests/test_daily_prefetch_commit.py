@@ -241,6 +241,7 @@ def test_late_worker_cannot_publish_after_refusal_rewrite_and_same_index_choice(
 @pytest.mark.parametrize("late", [False, True, "worker"], ids=["ready", "probe", "worker"])
 @pytest.mark.parametrize("case", [
     "blank", "over_limit", "instruction", "guarantee", "no_words", "blank_option",
+    "review_json", "normalized_review",
     "unsafe_option", "wrong_date", "missing_id", "same_id", "missing_revision",
     "prior_day_id", "revised_candidate", "unsafe_transition",
 ])
@@ -250,6 +251,10 @@ def test_bad_cache_cannot_be_published_but_choice_still_settles_once(game, case,
     payload = _next_event()
     if case == "blank":
         payload["event_description"] = " \n\t"
+    elif case == "review_json":
+        payload["event_description"] = '{"issues":[],"should_retry":false}'
+    elif case == "normalized_review":
+        payload["event_description"] = '{“issues”：[]，“should_retry”：false}'
     elif case == "over_limit":
         payload["event_description"] = "风" * 1400 + "。"
     elif case == "instruction":

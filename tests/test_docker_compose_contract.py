@@ -9,7 +9,6 @@ import yaml
 pytestmark = [pytest.mark.unit]
 
 
-
 class TestDockerComposeContract:
     """契约测试：docker-compose 配置"""
 
@@ -23,6 +22,16 @@ class TestDockerComposeContract:
         services = compose.get("services", {})
         assert "music-api" not in services
         assert "story2-music" not in str(compose)
+
+    def test_only_backend_samples_story_checks_and_allows_zero(self, compose):
+        """Production samples decisions only. An explicit zero must survive Compose."""
+        key = "STORY_POLICY_SHADOW_PERCENT"
+        settings = {
+            name: [line for line in service.get("environment", []) if line.startswith(key + "=")]
+            for name, service in compose["services"].items()
+        }
+        assert settings.pop("backend") == ['STORY_POLICY_SHADOW_PERCENT=${STORY_POLICY_SHADOW_PERCENT-5}']
+        assert not any(settings.values())
 
     def test_backend_has_healthcheck(self, compose):
         """backend 服务必须有 healthcheck"""

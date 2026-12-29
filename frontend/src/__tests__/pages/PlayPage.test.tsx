@@ -280,6 +280,74 @@ describe('PlayPage', () => {
       expect(generate).toHaveBeenCalledTimes(2);
     });
 
+    it.each(['matching', 'revised', 'wrong date', 'cast', 'cast revised', 'miss'])('warms only the settled daily recording before reveal (%s)', async scenario => {
+      jest.useFakeTimers();
+      const timeline = { version: 2, current_date: '2026-08-14', day_index: 1, day_number: 2, total_days: 365 };
+      const saved = { event_id: 'day-2', revision: 1, story_date: scenario === 'wrong date' ? '2026-08-13' : timeline.current_date,
+        event_description: '第二天。', options: mockUsePlayGame.options };
+      const final = { ...saved, story_date: timeline.current_date,
+        ...(scenario.endsWith('revised') ? { revision: 2, event_description: '已改写。' } : {}) };
+      let stage: 'settling' | 'saved' | 'received' = 'settling';
+      jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => ({
+        ...mockUsePlayGame,
+        phase: stage === 'received' ? 'options' : 'generating',
+        currentEvent: stage === 'received' ? final : null,
+        storyText: stage === 'received' ? final.event_description : '',
+        displayText: stage === 'received' ? final.event_description : '',
+        playerState: { ...mockUsePlayGame.playerState, timeline,
+          current_event_data: stage === 'settling' ? null : saved },
+      });
+      const reads: string[] = [];
+      const settings = jest.spyOn(api.voice_reading, 'getSettings').mockResolvedValue({
+        auto_read_enabled: true, selected_voice_color: 'warm_female',
+      } as never);
+      jest.spyOn(api.voice_reading, 'getCast').mockResolvedValue({
+        enabled: scenario.startsWith('cast'), revision: 2, actors: [],
+      } as never);
+      const recording = (text: string) => ({ job_id: 44, status: 'ready', progress: null, segments: [{
+        paragraph_index: 0, status: 'ready', audio_url: text === saved.event_description ? '/cached' : '/revised', duration_ms: 4000,
+      }] } as never);
+      const lookup = jest.spyOn(api.voice_reading, 'lookupCurrent').mockImplementation(async request => {
+        if (scenario === 'miss') throw Object.assign(new Error('not ready'), { status: 404 });
+        return recording(request.context.text);
+      });
+      jest.spyOn(api.voice_reading, 'requestReading').mockImplementation(async request => {
+        reads.push(request.context.text);
+        return recording(request.context.text);
+      });
+      const view = render(<PlayPage />);
+      act(() => { window.dispatchEvent(new CustomEvent('story2:daily-settlement', {
+        detail: { transitionText: '今日落定。', nextTimeline: timeline },
+      })); });
+      expect(settings).toHaveBeenCalledTimes(1);
+      expect(reads).toEqual([]);
+      stage = 'saved';
+      view.rerender(<PlayPage />);
+      await act(async () => { await jest.advanceTimersByTimeAsync(10); });
+      const hit = !['wrong date', 'miss'].includes(scenario);
+      if (hit) await waitFor(() => expect(document.querySelector('audio')).not.toBeNull());
+      const prepared = document.querySelector('audio');
+      if (!hit) expect(prepared).toBeNull();
+      expect(lookup).toHaveBeenCalledTimes(scenario === 'wrong date' ? 0 : 1);
+      expect(reads).toEqual([]);
+      expect(screen.getByTestId('daily-transition-layer')).toBeVisible();
+      expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+      stage = 'received';
+      view.rerender(<PlayPage />);
+      await waitFor(() => expect(document.querySelector('audio')).toHaveAttribute('src',
+        scenario.endsWith('revised') ? '/revised' : '/cached'));
+      expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
+      expect(screen.queryByText(final.event_description)).toBeNull();
+      await act(async () => { await jest.advanceTimersByTimeAsync(1100); });
+      expect(screen.getByText(final.event_description)).toBeVisible();
+      expect(HTMLMediaElement.prototype.play).toHaveBeenCalledTimes(1);
+      expect(reads).toEqual(scenario === 'matching' ? [] : [final.event_description]);
+      if (scenario === 'matching' || scenario === 'cast') {
+        expect(document.querySelector('audio')).toBe(prepared);
+        expect(settings).toHaveBeenCalledTimes(1);
+      }
+    });
+
     it('hides the advanced daily progress while the next-day transition is active', async () => {
       const originalHook = jest.requireMock('@/hooks/usePlayGame');
       const timeline = {
@@ -1781,6 +1849,47 @@ describe('PlayPage', () => {
   });
 
   describe('RoundHistoryDrawer interactions', () => {
+    it.each([false, true])('uses the drawer click for the next narration after autoplay was blocked (return: %s)', async returning => {
+      const round = { week: 0, round: 1, day_index: 1, story_date: '2026-08-09', event_description: '往事。' };
+      const state = {
+        ...mockUsePlayGame,
+        showHistory: false,
+        isViewingHistory: returning,
+        currentHistoryRound: round,
+        roundHistory: [round],
+        displayText: returning ? '往事。' : '今天。',
+        playerState: { ...mockUsePlayGame.playerState, timeline: {
+          version: 2, current_date: '2026-08-10', day_index: 2, day_number: 3,
+        } },
+      };
+      jest.requireMock('@/hooks/usePlayGame').usePlayGame = () => state;
+      (global.fetch as jest.Mock).mockImplementation((url: string) => {
+        if (url.includes('/voice-reading/settings')) return Promise.resolve(jsonResponse({ auto_read_enabled: true }));
+        if (url.includes('/voice-reading/progress')) return Promise.resolve(jsonResponse({}, 404));
+        if (url.includes('/voice-reading/read')) return Promise.resolve(jsonResponse({
+          job_id: 9, status: 'ready', playback_mode: 'audio',
+          segments: [{ paragraph_index: 0, status: 'ready', audio_url: '/story.mp3', duration_ms: 4000 }],
+        }));
+        return Promise.resolve(jsonResponse({}));
+      });
+      const play = jest.mocked(window.HTMLMediaElement.prototype.play);
+      play.mockRejectedValueOnce(new DOMException('Tap required', 'NotAllowedError'));
+      const view = render(<PlayPage />);
+      await screen.findByText('语音已就绪，点播放继续朗读');
+      state.showHistory = true;
+      view.rerender(<PlayPage />);
+      play.mockClear();
+      fireEvent.click(screen.getByRole('button', { name: returning ? '返回当前轮次' : /阅读正文/ }));
+      const allowed = new Set(play.mock.instances);
+      state.showHistory = false;
+      state.isViewingHistory = !returning;
+      state.displayText = returning ? '今天。' : '往事。';
+      play.mockClear();
+      view.rerender(<PlayPage />);
+      await waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+      expect(allowed.has(play.mock.instances[0])).toBe(true);
+    });
+
     it('renders history drawer with correct props', () => {
       const mockSetShowHistory = jest.fn();
       const originalHook = jest.requireMock('@/hooks/usePlayGame');

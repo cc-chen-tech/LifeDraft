@@ -27,6 +27,7 @@ from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.constants import GENERIC_CHARACTER_NAMES, GENERIC_OPTION_TEXTS
 from src.game.daily_transition import prepare_daily_option_transitions
+from src.observability.story_delivery import model_phase, note_option_fallback, note_option_repair
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ class OptionGenerator:
 
     # -------------------- Public API --------------------
 
+    @model_phase("option")
     def generate_options_only(
         self,
         story_description: str,
@@ -193,6 +195,8 @@ class OptionGenerator:
 
                 if generation_tracker is not None:
                     generation_tracker.consume("option")
+                if attempt:
+                    note_option_repair()
                 content = self.client.call(
                     language=language,
                     system_prompt=sys_prompt,
@@ -395,6 +399,7 @@ class OptionGenerator:
         )
         if len(completed) != display_budget.option_count:
             raise ValueError("Unable to build three unique contextual options")
+        note_option_fallback(len(completed) - len(retained))
         return completed
 
     @staticmethod

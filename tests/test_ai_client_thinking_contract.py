@@ -106,6 +106,7 @@ def test_json_generation_passes_timeout_to_provider_transport() -> None:
         ai_client = _ai_client("deepseek-v4-flash", http_client)
         generator = object.__new__(EventGenerator)
         generator.ai_client = ai_client
+        started = time.monotonic()
         result = generator.generate_completion_json(
             prompt="one short JSON object",
             request_timeout=7.5,
@@ -114,7 +115,7 @@ def test_json_generation_passes_timeout_to_provider_transport() -> None:
 
     assert result == {"ok": True}
     assert len(seen_timeouts) == 1
-    assert seen_timeouts[0]["read"] == 7.5
+    assert 7.5 - (time.monotonic() - started) <= seen_timeouts[0]["read"] <= 7.5
 
 
 def test_deadlined_json_call_waits_only_until_deadline_for_provider_slot(

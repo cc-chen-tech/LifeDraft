@@ -25,11 +25,12 @@ from src.api.routers.gameplay.events import _parse_last_event_id
 from src.api.routers.gameplay.sse_helpers import _get_game_state_lock, _settle_daily_choice, stream_choice
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE
-from src.api.services.session_service import discard_rewound_session, story_delivery
+from src.api.services.session_service import story_delivery
 from src.api.services.weekly_choice import WeeklyChoice, settle_weekly_choice
 from src.api.session_store import GameLoopSession, session_store
 from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest
 from src.game.daily_timeline import is_daily_timeline
+from src.observability.story_delivery import SubscriberWait
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -170,7 +171,7 @@ async def make_choice(
     daily_mode = is_daily_timeline(game_loop.player_state)
     last_event_id = _parse_last_event_id(request)
     weekly = None if daily_mode else _weekly_request(
-        game_loop, game_id, user_id, req, last_event_id, bound_owner=session if source_branch else None,
+        game_loop, game_id, user_id, req, last_event_id, bound_owner=session,
     )
 
     if (game_loop.current_event is not None
@@ -220,7 +221,7 @@ async def make_custom_choice(
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
     last_event_id = _parse_last_event_id(request)
     weekly = _weekly_request(
-        game_loop, game_id, user_id, req, last_event_id, bound_owner=session if source_branch else None,
+        game_loop, game_id, user_id, req, last_event_id, bound_owner=session,
     )
 
     return StreamingResponse(
@@ -244,6 +245,31 @@ async def make_custom_choice(
     )
 
 
+async def _weekly_choice_sync(
+    game_loop: Any, game_id: int, session: Any, weekly: WeeklyChoice, source_branch: Optional[str],
+) -> dict[str, Any]:
+    wait = SubscriberWait(game_loop, "sync", weekly.entry)
+
+    def run() -> dict[str, Any]:
+        with _get_game_state_lock(game_id):
+            return settle_weekly_choice(game_loop, game_id, session, weekly, wait=wait)
+
+    try:
+        async with story_delivery(session, game_loop, source_branch):
+            result = await asyncio.to_thread(run)
+    except StoryContinuationFailure as exc:
+        wait.finish(outcome="failed")
+        raise _retryable_continuation_error(exc) from exc
+    except (ValueError, EventGenerationConflict) as exc:
+        wait.finish(outcome="failed")
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception:
+        wait.finish(outcome="failed")
+        raise
+    wait.finish()
+    return result
+
+
 @router.post("/{game_id}/choice-sync")
 async def make_choice_sync(
     game_id: int,
@@ -256,7 +282,7 @@ async def make_choice_sync(
     game_loop, source_branch = story_action_loop(session, request)
     daily_mode = is_daily_timeline(game_loop.player_state)
     weekly = None if daily_mode else _weekly_request(
-        game_loop, game_id, user_id, req, bound_owner=session if source_branch else None, sync=True,
+        game_loop, game_id, user_id, req, bound_owner=session, sync=True,
     )
 
     if (game_loop.current_event is not None
@@ -264,10 +290,11 @@ async def make_choice_sync(
             and req.option_index >= len(game_loop.current_event.options)):
         raise HTTPException(status_code=400, detail="Invalid option index")
 
+    if weekly is not None:
+        return await _weekly_choice_sync(game_loop, game_id, session, weekly, source_branch)
+
     def run():
         with _get_game_state_lock(game_id):
-            if weekly is not None:
-                return settle_weekly_choice(game_loop, game_id, session, weekly)
             return _settle_daily_choice(
                 game_loop, game_id, event_id=req.event_id, revision=req.revision,
                 option_index=req.option_index, session=session,
@@ -279,8 +306,6 @@ async def make_choice_sync(
     except StoryContinuationFailure as exc:
         raise _retryable_continuation_error(exc) from exc
     except (ValueError, EventGenerationConflict) as exc:
-        if source_branch is None:
-            await asyncio.to_thread(discard_rewound_session, session, game_loop)
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -298,19 +323,6 @@ async def make_custom_choice_sync(
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
     weekly = _weekly_request(
-        game_loop, game_id, user_id, req, bound_owner=session if source_branch else None, sync=True,
+        game_loop, game_id, user_id, req, bound_owner=session, sync=True,
     )
-
-    def run():
-        with _get_game_state_lock(game_id):
-            return settle_weekly_choice(game_loop, game_id, session, weekly)
-
-    try:
-        async with story_delivery(session, game_loop, source_branch):
-            return await asyncio.to_thread(run)
-    except StoryContinuationFailure as exc:
-        raise _retryable_continuation_error(exc) from exc
-    except (ValueError, EventGenerationConflict) as exc:
-        if source_branch is None:
-            await asyncio.to_thread(discard_rewound_session, session, game_loop)
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return await _weekly_choice_sync(game_loop, game_id, session, weekly, source_branch)

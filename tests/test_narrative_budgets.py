@@ -16,7 +16,6 @@ from src.ai.generation_budget import get_generation_budget
 pytestmark = [pytest.mark.unit]
 
 
-
 @pytest.mark.parametrize(
     (
         "quality",
@@ -31,10 +30,10 @@ pytestmark = [pytest.mark.unit]
     [
         ("fast", "zh", 400, 700, 1400, 4096, 60, (2, 0, 1)),
         ("expert", "zh", 800, 1400, 2400, 4096, 120, (5, 2, 2)),
-        ("master", "zh", 1200, 2200, 4000, 4096, None, (10, 2, 2)),
+        ("master", "zh", 1200, 2200, 4000, 4096, 240, (10, 2, 2)),
         ("fast", "en", 250, 450, 900, 4096, 60, (2, 0, 1)),
         ("expert", "en", 500, 900, 1500, 4096, 120, (5, 2, 2)),
-        ("master", "en", 800, 1400, 2500, 4096, None, (10, 2, 2)),
+        ("master", "en", 800, 1400, 2500, 4096, 240, (10, 2, 2)),
     ],
 )
 def test_round_budget_defaults_are_localized_and_orthogonal(
@@ -120,7 +119,7 @@ def test_opening_and_continuation_have_kind_specific_defaults(
         budget.max_output_tokens,
         budget.length.unit,
     ) == expected
-    assert budget.total_deadline_seconds is None
+    assert budget.total_deadline_seconds == 240
 
 
 def test_rewrite_derives_soft_band_but_keeps_request_execution_budget() -> None:
@@ -266,14 +265,44 @@ def test_call_tracker_exposes_remaining_total_deadline() -> None:
     assert tracker.remaining_seconds == pytest.approx(94.5)
 
 
-def test_master_call_tracker_has_no_aggregate_deadline() -> None:
+@pytest.mark.parametrize(("deadline", "remaining"), [(0.0, 0.0), (11.5, 1.5), (500.0, 120.0)])
+def test_tracker_honors_existing_producer_deadlines(deadline: float, remaining: float) -> None:
+    now = [10.0]
+    tracker = GenerationCallTracker(
+        resolve_narrative_budget("opening", "generate", "expert", "zh"),
+        clock=lambda: now[0],
+        deadline=deadline,
+    )
+    assert tracker.remaining_seconds == remaining
+    now[0] += remaining
+    with pytest.raises(GenerationDeadlineExceeded):
+        tracker.consume("prose")
+    assert tracker.total_calls == 0
+
+
+def test_master_deadline_preserves_shorter_waits_across_phases() -> None:
     now = [10.0]
     budget = resolve_narrative_budget("round", "generate", "master", "zh")
     tracker = GenerationCallTracker(budget, clock=lambda: now[0])
-    now[0] += 10_000
+    assert tracker.cap_timeout(120) == 120
+    assert tracker.cap_timeout(180) == 180
+    tracker.consume("prose")
+    now[0] += 220
+    assert tracker.cap_timeout(120) == 20
+    tracker.consume("validation")
+    now[0] += 20
+    assert tracker.remaining_seconds == 0
+    with pytest.raises(GenerationDeadlineExceeded):
+        tracker.consume("option")
+    assert tracker.total_calls == 2
 
-    assert tracker.remaining_seconds is None
-    assert tracker.consume("prose") == 1
+
+def test_master_wait_estimate_is_separate_from_the_safety_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "true")
+    budget = get_generation_budget("master")
+    assert (budget.expected_min_seconds, budget.expected_seconds) == (90, 180)
 
 
 def test_recovery_scope_rejects_recursive_entry() -> None:

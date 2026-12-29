@@ -7,10 +7,11 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, ContextManager, Dict, Optional
 from uuid import uuid4
 
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from src.database.game_repository import saved_story_settings
+from src.database.collection_snapshot import new_game_state
 from src.database.models import (
     CollectionImageJob,
     DailyWorldProjection,
@@ -41,6 +42,41 @@ logger = logging.getLogger(__name__)
 
 class StaleGameState(ValueError):
     """Another transaction replaced the source or fenced the candidate."""
+
+
+def with_saved_profile(data: Dict[str, Any], initial: Any) -> Dict[str, Any]:
+    """Older snapshots can omit profile fields retained by the game's initial save."""
+    if not isinstance(initial, dict):
+        return data
+    missing = {
+        key: initial[key]
+        for key in ("player_name", "life_vision")
+        if not data.get(key) and initial.get(key)
+    }
+    return {**data, **missing} if missing else data
+
+
+def snapshot_profile(
+    db: Session, game_id: int, data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Resolve legacy fields inside the transaction that selected the snapshot."""
+    if data.get("player_name") and data.get("life_vision"):
+        return data
+    initial = db.query(Game.initial_state).filter_by(game_id=game_id).scalar()
+    return with_saved_profile(data, initial)
+
+
+def latest_snapshot_branch(db: Session, game_id: int) -> Optional[str]:
+    """Distinguish a legacy snapshot from a save with no snapshots yet."""
+    # SQLite may evaluate JSON_EXTRACT on older rows before ORDER BY ... LIMIT.
+    # Select the latest key first so only one potentially large story is parsed.
+    head = select(func.max(GameState.state_id)).where(GameState.game_id == game_id).scalar_subquery()
+    row = (
+        db.query(GameState.state_json["save_branch"].as_string())
+        .filter(GameState.state_id == head)
+        .first()
+    )
+    return (row[0] or "original") if row is not None else None
 
 
 class StateRepository:
@@ -80,8 +116,8 @@ class StateRepository:
         with get_db() as db:
             self._lock_game_for_projection_merge(db, game_id)
             self.require_save_branch(db, game_id, player_state)
-            state = GameState(
-                game_id=game_id,
+            state = new_game_state(
+                db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=player_state.to_dict(),
@@ -161,6 +197,12 @@ class StateRepository:
         # 它也是正常状态（下一事件可能尚未生成）。清除它会导致刷新后章节重新生成。
         db = SessionLocal()
         try:
+            verified_images: dict[str, bytes] = {}
+            confirmed = restore if snapshot_guard is not None else None
+            if confirmed is not None and confirmed.images:
+                from src.database.collection_restore import check_restore_images
+
+                verified_images = check_restore_images(confirmed)
             game = self._lock_game_for_projection_merge(db, game_id)
             if restore is not None:
                 expected_state_id = restore.head_id
@@ -215,12 +257,18 @@ class StateRepository:
                     db, game_id, restore.user_id, "save_branch_superseded",
                     "已恢复存档，旧分支的收集图片任务已取消。",
                 )
+            visibility = None
+            if confirmed is not None:
+                from src.database.collection_restore import restore_collection_images
+
+                visibility = restore_collection_images(db, confirmed, payload, verified_images)
             self._protect_reused_scene_slot(db, game_id, payload)
-            state = GameState(
-                game_id=game_id,
+            state = new_game_state(
+                db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=payload,
+                confirmed=visibility,
             )
             db.add(state)
 
@@ -601,6 +649,10 @@ class StateRepository:
             .delete(synchronize_session=False)
         )
         db.commit()
+        if deleted:
+            from src.services.image.collection_retirement import release_retired_images
+
+            release_retired_images(db, game_id)
         return int(deleted)
 
     @staticmethod
@@ -635,33 +687,28 @@ class StateRepository:
         if story_origin_is_locked(current_state):
             raise StoryOriginLocked("story_origin_locked")
 
-        if expected_revision is not None:
-            from src.game.story_origin import normalize_legacy_story_origin
+        from config.prompts._helpers import scene_era_label
+        from src.game.story_origin import normalize_legacy_story_origin
+        from src.services.image.collection_keys import origin_image_scope
 
-            current_settings = (
-                current_state.get("character_settings", {})
-                if isinstance(current_state, dict)
-                else {}
-            )
-            current_origin, _ = normalize_legacy_story_origin(current_settings)
-            if current_origin["revision"] != expected_revision:
-                raise StoryOriginRevisionConflict("story_origin_revision_conflict")
+        current_settings = current_state.get("character_settings")
+        if not isinstance(current_settings, dict):
+            current_settings = {}
+        current_origin, _ = normalize_legacy_story_origin(current_settings)
+        if expected_revision is not None and current_origin["revision"] != expected_revision:
+            raise StoryOriginRevisionConflict("story_origin_revision_conflict")
 
-        db.add(
-            GameState(
-                game_id=game_id,
-                week=player_state.week,
-                age=player_state.age,
-                state_json=player_state.to_dict(),
-            )
-        )
         game.updated_at = datetime.now(timezone.utc)
         game.narrative_style_id = None
+        # Match the era cue used to render collection cards. An age-only
+        # change leaves that art valid. Retire old references, not files,
+        # before the new snapshot can bind them to a different world.
+        previous_era = scene_era_label({"story_origin": current_origin})
+        changed = previous_era != scene_era_label(player_state.character_settings)
         db.query(Image).filter(
             Image.game_id == game_id,
-            Image.image_type == "character",
-            Image.entity_key == "player_main",
             Image.is_active.is_(True),
+            origin_image_scope(with_saved_profile(current_state, game.initial_state) if changed else None),
         ).update({"is_active": False}, synchronize_session=False)
         db.query(PortraitImageGenerationJob).filter(
             PortraitImageGenerationJob.game_id == game_id,
@@ -678,6 +725,14 @@ class StateRepository:
         StateRepository._cancel_collection_images(
             db, game_id, user_id, "story_origin_superseded",
             "故事起点已更新，已取消旧的收集图片任务。",
+        )
+        db.add(
+            new_game_state(
+                db, game_id=game_id,
+                week=player_state.week,
+                age=player_state.age,
+                state_json=player_state.to_dict(),
+            )
         )
         db.commit()
 
@@ -767,15 +822,7 @@ class StateRepository:
                 state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
                 state_data.update(saved_story_settings(game))
 
-                # 从 initial_state 补充 player_name 和 life_vision（旧存档可能没有这些字段）
-                if not state_data.get("player_name") and initial_data.get(
-                    "player_name"
-                ):
-                    state_data["player_name"] = initial_data["player_name"]
-                if not state_data.get("life_vision") and initial_data.get(
-                    "life_vision"
-                ):
-                    state_data["life_vision"] = initial_data["life_vision"]
+                state_data = with_saved_profile(state_data, initial_data)
 
             return state_data  # type: ignore[return-value]
         finally:

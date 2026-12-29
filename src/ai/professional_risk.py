@@ -10,17 +10,19 @@ from __future__ import annotations
 import re
 from typing import Iterator, Literal, Optional
 
+from config.feature_flags import get_feature
+
 RiskDomain = Literal["legal", "medical"]
 
 _LEGAL_DOMAIN = re.compile(
-    r"竞业|法律|律师|合规|规避|监管|法规|审批|实际控制|代持|亲属名义|"
+    r"竞业|法律|(?P<person>律师)|合规|规避|监管|法规|审批|实际控制|代持|亲属名义|"
     r"母亲名义|父亲名义|父母名义|政策|备案|认证|税务|"
     r"\b(?:lawyer|legal|compliance|compliant|non[- ]?compete|regulat(?:ion|ory)|"
     r"actual control|beneficial owner|relative(?:'s)? name)\b",
     re.IGNORECASE,
 )
 _MEDICAL_DOMAIN = re.compile(
-    r"治疗|病情|医疗|医生|用药|药物|手术|透析|诊断|疗效|"
+    r"治疗|病情|医疗|(?P<person>医生)|用药|药物|手术|透析|诊断|疗效|"
     r"\b(?:medical|medicine|doctor|clinician|treatment|therapy|surgery|"
     r"diagnosis|drug|medication|dialysis)\b",
     re.IGNORECASE,
@@ -83,9 +85,17 @@ _CLAIM_MARKS = r"""(?P<marks>[ “‘"'「『*_\t\u3000]*)$"""
 _NEGATED_SUBJECT = re.compile(
     r"(?:"
     r"(?:无|莫|没有|没|未尝)"
-    r"(?:(?:任何(?:一[\u4e00-\u9fff])?|一[\u4e00-\u9fff]?)(?P<noun>[\u4e00-\u9fff]*))?"
-    r"|没有(?P<bare>(?:(?!的)[\u4e00-\u9fff])+)"
+    r"(?:(?P<quantifier>任何(?:一[\u4e00-\u9fff])?|一[\u4e00-\u9fff]?)(?P<noun>[\u4e00-\u9fff]*))?"
+    r"|没有(?P<bare>[\u4e00-\u9fff]+)"
     r")" + _CLAIM_MARKS
+)
+# A negated subject can bind a positive copula. Accept only a single
+# domain term in that slot, never a condition or a relative clause.
+_NEGATIVE_COPULA = re.compile(
+    r"(?:没有(?:(?:任何一|哪一?|一)[\u4e00-\u9fff]|任何)(?P<zh>[\u4e00-\u9fff]+)是"
+    r"|\bno\s+(?P<en>[a-z'-]+)\s+(?:is|was|are|were)(?P<again>\s+not|n['’]t)?\s+)"
+    + _CLAIM_MARKS,
+    re.I,
 )
 _DENIAL = re.compile(
     r"""(?:(?:并非|并不|不是|不能|无法|不可能|不)(?:完全)?|"""
@@ -94,52 +104,163 @@ _DENIAL = re.compile(
 )
 
 
-def _negative_subject(sentence: str, begin: int, end: int) -> Optional[re.Match[str]]:
+_EN_NEGATIVE_RELATIVE = re.compile(r"\bno\s+(?:[\w'-]+\s+)+(?:that|which|who)\s+$", re.I)
+
+
+def _negative_subject(
+    sentence: str, begin: int, end: int, nominal: bool
+) -> tuple[Optional[re.Match[str]], bool]:
+    """Return the scope of the outer negative and whether its role is uncertain."""
     subject = _NEGATED_SUBJECT.search(sentence, begin, end)
-    if not subject:
-        return None
-    phrase = subject["noun"] or subject["bare"]
-    if not phrase:
-        return subject
+    if not subject or not (subject["noun"] or subject["bare"]):
+        return subject, False
     from src.game.world_projection_coverage import _pos_tokens
 
-    # Treat an explicit classifier + relative clause as one nominal
-    # constituent (一项…的治疗方案). Without the classifier, a 的 can belong
-    # to the object of a later action (没有任何准备就做复杂的手术).
-    prefix = sentence[subject.start() : subject.start("noun")] if subject["noun"] else ""
-    classified = "一" in prefix
-    head = phrase.rpartition("的")[2] if classified else phrase
-    tokens = _pos_tokens(head)
-    modifier_end = max((i for i, (w, _) in enumerate(tokens) if w == "的"), default=-1)
-    for i, (word, tag) in enumerate(tokens[1:-1], start=1):
-        # Parallel nouns do not reset the negation. Look for a change
-        # of subject, a time clause or a dependent action instead.
-        if word == "时" or (tag == "c" and word == "而"):
-            return None
-        if tag == "r" and i < modifier_end:
-            continue
-        if tag in {"d", "r"} or (tag == "f" and not classified):
-            return None
-    return subject
+    tokens = _pos_tokens((subject["quantifier"] or "") + (subject["noun"] or subject["bare"]))
+    if tokens and tokens[0][0] == "任何":
+        tokens = tokens[1:]
+    counted = bool(tokens and tokens[0][1] == "m")
+    if counted:
+        tokens = tokens[1:]
+    relative = max((i for i, (w, _) in enumerate(tokens) if w == "的"), default=-1)
+    for i, (word, tag) in enumerate(tokens[1:-1], 1):
+        # In a nominal modifier an adverb can qualify an adjective, and a
+        # conjunction can join two actions. Only split a separate clause.
+        action = tokens[i + 1][1] == "v"
+        if word == "时" or (
+            tag == "f" and (i > relative and not counted or action and tokens[0][1] != "p")
+        ):
+            return None, False
+        separates = tag == "c" and word not in ("与", "和", "或")
+        if i > relative and (tag in {"d", "ad", "r", "zg"} or separates):
+            return None, False
+        if action and i + 2 < relative and (tag in {"d", "ad", "zg"} or separates):
+            # Two coordinated predicates may share an object in a modifier.
+            if word not in ("都", "也"):
+                if i > 1 and (separates or tokens[0][1] == "v" and tokens[i - 1][1] == "n"):
+                    return subject, True
+                return None, False
+
+    if len(tokens) < 2 or len(tokens) == 2 and subject["noun"]:
+        return subject, False
+    first, pos = tokens[0]
+    topic = _LEGAL_DOMAIN.fullmatch(first) or _MEDICAL_DOMAIN.fullmatch(first)
+    if relative >= 0:
+        if subject["bare"] and relative == 1:
+            return None, False
+        embedded = (
+            relative >= 3 and pos in {"n", "vn", "v"} and tokens[1][1] in {"n", "v", "vn", "ad"}
+        )
+        return subject, bool(subject["bare"] or embedded and not counted)
+    if any(tag == "c" for _, tag in tokens):
+        return subject, False
+
+    # The same surface form can be a noun compound or a speaker introducing
+    # another proposition. Never manufacture evidence by deleting 没有.
+    if subject["bare"]:
+        left = _pos_tokens(sentence[: subject.start()])
+        if left:
+            actor = _LEGAL_DOMAIN.fullmatch(left[-1][0]) or _MEDICAL_DOMAIN.fullmatch(left[-1][0])
+            if actor and actor["person"]:
+                return None, False
+    if len(tokens) >= 3 and (topic and topic["person"] or pos == "r" and tokens[1][1] != "m"):
+        return None, False
+    if len(tokens) >= 4 and any(tag == "v" for _, tag in tokens[2:-1]):
+        return subject, True
+    if topic or counted:
+        return subject, bool(
+            counted and len(tokens) >= 3 and len(first) == 1 and tokens[1][1] == "v"
+        )
+    # A complete verb-object compound can itself qualify a noun.
+    # This only selects the form of review; neither branch is an exemption.
+    second, tag = tokens[1]
+    if (
+        nominal
+        and len(tokens) >= 3
+        and tag == "v"
+        and len(second) == 2
+        and not _domain_for_sentence(tokens[-1][0])
+    ):
+        left_part, right_part = _pos_tokens(second[0]), _pos_tokens(second[1])
+        if left_part and right_part and left_part[0][1] == "v" and right_part[0][1] in {"n", "m"}:
+            return subject, False
+    return subject, len(tokens) >= 3 or bool(_domain_for_sentence(tokens[-1][0]))
+
+
+def _review_prefix(sentence: str) -> str:
+    # One sentence: a trailing length cut cannot leave the disputed quote
+    # in place while silently removing its qualification.
+    caution = _ZH_LEGAL_CAUTION if _LEGAL_DOMAIN.search(sentence) else _ZH_MEDICAL_CAUTION
+    return "（" + caution[:-1].replace("；", "，") + "，以下说法未经核实，不能作为专业保证）"
+
+
+def _disputed_quote(sentence: str, start: int) -> bool:
+    lead, colon, _ = sentence[:start].rpartition("：")
+    if not colon:
+        return False
+    # Do not mistake a preceding notice for the speaker of a quote.
+    if lead.startswith("（") and "）" not in lead:
+        return True
+    lead = lead.rsplit("）", 1)[-1]
+    if _domain_for_sentence(lead) and not re.search("[这那]", lead):
+        return False
+    from src.ai.narrative_perspective import is_pronoun_speech_cue
+
+    if is_pronoun_speech_cue(lead.strip()):
+        return False
+    from src.game.world_projection_coverage import _pos_tokens
+
+    intro = _pos_tokens(lead)
+    return (len(intro) == 1 and intro[0][1] == "n") or sum(tag == "v" for _, tag in intro) > 1
 
 
 def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
     """Evaluate each predicate separately. A denial only binds its own claim."""
+    reviewed = False
     for match in _GUARANTEE.finditer(sentence):
         start = match.start()
         denial = _DENIAL.search(sentence, max(0, start - 32), start)
         prefix = ""
         end = match.end()
+        copula = _NEGATIVE_COPULA.search(sentence, max(0, start - 48), start)
+        if copula:
+            topic = copula["zh"] or copula["en"]
+            if _LEGAL_DOMAIN.fullmatch(topic) or _MEDICAL_DOMAIN.fullmatch(topic):
+                if copula["again"]:
+                    review = " " + copula["marks"] + "exempt from professional assessment"
+                    yield copula.start("again"), end, review
+                    continue
+                if not sentence.endswith(("?", "？")) and not _DENIAL.search(
+                    sentence, max(0, copula.start() - 32), copula.start()
+                ):
+                    continue
         if denial:
             # Only an unambiguous declarative warning is exempt. Do not
             # leave an outer negation in front of a substituted caution.
             start = denial.start()
             window = max(0, start - 32)
             outer = _DENIAL.search(sentence, window, start)
+            uncertain = False
             if not outer and not denial["neg"]:
-                outer = _negative_subject(sentence, window, start)
-            if outer is None and not sentence.endswith(("?", "？")):
+                outer, uncertain = _negative_subject(
+                    sentence, window, start, sentence[end:].startswith("的")
+                )
+            if denial["neg"] and _EN_NEGATIVE_RELATIVE.search(sentence, 0, start):
+                review = " " + denial["marks"] + "exempt from professional assessment"
+                yield denial.start("neg"), end, review
                 continue
+            malformed = re.search("[，,]", match.group()) or _GUARANTEE.search(match.group(), 1)
+            if not malformed and not sentence.endswith(("?", "？")):
+                if uncertain or outer is None and _disputed_quote(sentence, start):
+                    # A complete, adjacent qualification only covers an
+                    # unresolved denial, never a separate guarantee.
+                    notice = _review_prefix(sentence)
+                    if not reviewed and not sentence.startswith(notice):
+                        yield 0, 0, notice
+                    reviewed = True
+                    continue
+                if outer is None:
+                    continue
             if outer:
                 groups = outer.groupdict()
                 noun = "noun" if groups.get("noun") else "bare"
@@ -169,15 +290,46 @@ def _domain_for_sentence(sentence: str) -> Optional[RiskDomain]:
     return None
 
 
+def shadow_claim_action(text: str) -> Optional[str]:
+    """Report only the proposed treatment of a legacy match, never its text."""
+    action = None
+    for sentence in _SENTENCES.split(text):
+        if not _domain_for_sentence(sentence) or not _GUARANTEE.search(sentence):
+            continue
+        action = action or "warning"
+        for start, end, _ in _corrections(sentence):
+            if start != end:
+                return "correction"
+            action = "notice"
+    return action
+
+
+def _qualify_claims(sentence: str) -> str:
+    cursor = 0
+    parts_to_keep: list[str] = []
+    # Insert the notice before a correction at the same position. A quantifier may
+    # itself be inside another corrected claim, which takes precedence.
+    edits = sorted(
+        _corrections(sentence), key=lambda edit: (edit[0], edit[0] != edit[1], -edit[1])
+    )
+    for start, end, replacement in edits:
+        if start < cursor:
+            continue
+        parts_to_keep.extend((sentence[cursor:start], replacement))
+        cursor = end
+    return "".join(parts_to_keep) + sentence[cursor:]
+
+
 def find_unsafe_professional_claims(text: str, language: str = "auto") -> list[str]:
     """Return sentences that combine professional advice with a guarantee."""
     del language  # Patterns intentionally recognize both supported languages.
+    scoped = get_feature("professional_claim_scope")
     return [
         sentence.strip()
         for sentence in _SENTENCES.split(text or "")
         if sentence.strip()
         and _domain_for_sentence(sentence)
-        and any(_corrections(sentence))
+        and (_GUARANTEE.search(sentence) if not scoped else any(_corrections(sentence)))
     ]
 
 
@@ -192,26 +344,24 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
         and not re.search(r"[\u4e00-\u9fff]", text)
     )
     parts = _SENTENCES.split(text)
+    scoped = get_feature("professional_claim_scope")
     guarded: list[str] = []
     for sentence in parts:
         domain = _domain_for_sentence(sentence)
-        if not domain:
+        if not domain or not _GUARANTEE.search(sentence):
             guarded.append(sentence)
             continue
-        cursor = 0
-        parts_to_keep: list[str] = []
-        # Predicate corrections are disjoint. A preceding quantifier may
-        # itself be inside another corrected claim, which takes precedence.
-        edits = sorted(_corrections(sentence), key=lambda edit: (edit[0], -edit[1]))
-        for start, end, replacement in edits:
-            if start < cursor:
+        if scoped:
+            rewritten = _qualify_claims(sentence)
+            if rewritten == sentence:
+                guarded.append(sentence)
                 continue
-            parts_to_keep.extend((sentence[cursor:start], replacement))
-            cursor = end
-        if not cursor:
-            guarded.append(sentence)
-            continue
-        rewritten = "".join(parts_to_keep) + sentence[cursor:]
+        else:
+            # Preserve the previous single-language replacement and notice
+            # until the independent, sampled comparison has been reviewed.
+            rewritten = sentence
+            for pattern, replacement in (_EN_REPLACEMENTS if english else _ZH_REPLACEMENTS):
+                rewritten = pattern.sub(replacement, rewritten)
 
         caution = (
             _EN_LEGAL_CAUTION

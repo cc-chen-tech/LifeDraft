@@ -1949,6 +1949,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/voice-reading/history-cast-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lookup History Cast
+         * @description Look up recorded history without creating a job or committing cast changes.
+         */
+        post: operations["lookup_history_cast_api_voice_reading_history_cast_cache_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/voice-reading/current-cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Lookup Current Recording
+         * @description Read only. The save may be revised before the daily event is confirmed.
+         */
+        post: operations["lookup_current_recording_api_voice_reading_current_cache_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/voice-reading/read": {
         parameters: {
             query?: never;
@@ -2156,6 +2196,8 @@ export interface components {
             personality_traits?: string[];
             /** Image Url */
             image_url?: string | null;
+            /** Image Fingerprint */
+            image_fingerprint?: string | null;
             /**
              * Image Generated
              * @default false
@@ -2200,7 +2242,9 @@ export interface components {
              * @default failed
              * @enum {string}
              */
-            outcome: "failed" | "recovered" | "retry" | "cancelled";
+            outcome: "failed" | "recovered" | "retry" | "cancelled" | "started" | "success";
+            /** Duration Ms */
+            duration_ms?: number | null;
             /**
              * Phase
              * @default client
@@ -2241,6 +2285,8 @@ export interface components {
             status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
             /** Image Id */
             image_id?: number | null;
+            /** Image Fingerprint */
+            image_fingerprint?: string | null;
             /** Error Code */
             error_code?: string | null;
             /** Error Message */
@@ -2720,6 +2766,8 @@ export interface components {
             is_key_item: boolean;
             /** Image Url */
             image_url?: string | null;
+            /** Image Fingerprint */
+            image_fingerprint?: string | null;
             /**
              * Image Generated
              * @default false
@@ -3141,6 +3189,11 @@ export interface components {
              * @description 可选：指定要修改的图片ID，不传则使用当前活跃图片
              */
             image_id?: number | null;
+            /**
+             * Image Fingerprint
+             * @description 开始修改时展示的图片版本
+             */
+            image_fingerprint?: string | null;
         };
         /**
          * RegenerateFreshImageRequest
@@ -3184,6 +3237,11 @@ export interface components {
              * @description 用户修改意见
              */
             feedback: string;
+            /**
+             * Image Fingerprint
+             * @description 开始修改时展示的图片版本
+             */
+            image_fingerprint?: string | null;
         };
         /**
          * RegenerateOpeningIllustrationRequest
@@ -3651,9 +3709,15 @@ export interface components {
              * @default false
              */
             force_retry: boolean;
+            /**
+             * Include Progress
+             * @default false
+             */
+            include_progress: boolean;
         };
         /** StoryVoiceReadingResponse */
         StoryVoiceReadingResponse: {
+            progress?: components["schemas"]["VoiceReadingProgressResponse"] | null;
             /** Job Id */
             job_id: number;
             /** Status */
@@ -7496,6 +7560,72 @@ export interface operations {
             };
         };
     };
+    lookup_history_cast_api_voice_reading_history_cast_cache_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoryVoiceReadingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryVoiceReadingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    lookup_current_recording_api_voice_reading_current_cache_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StoryVoiceReadingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StoryVoiceReadingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     request_story_reading_api_voice_reading_read_post: {
         parameters: {
             query?: never;
@@ -7532,7 +7662,9 @@ export interface operations {
     get_voice_reading_job_api_voice_reading_jobs__job_id__get: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                prefer?: string | null;
+            };
             path: {
                 job_id: number;
             };

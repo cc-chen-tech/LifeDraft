@@ -89,8 +89,9 @@ def test_uncertain_or_external_local_path_is_not_owned(images, tmp_path, mode):
 
 
 @pytest.mark.parametrize("old_qualified", [False, True])
+@pytest.mark.parametrize("other_kind", ["portrait", "scene"])
 def test_same_oss_object_with_and_without_bucket_qualifier(
-    db_session, old_qualified, monkeypatch
+    db_session, old_qualified, other_kind, monkeypatch
 ):
     from config.settings import settings
 
@@ -107,7 +108,13 @@ def test_same_oss_object_with_and_without_bucket_qualifier(
     assert asset.can_remove_file(db_session, storage)
     # The client always fetches by key in the configured bucket, even for
     # an image row that still names the previous deployment's bucket.
-    other = picture("oss://previous/" + key, game=2, active=True, storage_type="oss")
+    if other_kind == "scene":
+        other = SceneImage(
+            game_id=2, round_number=1, storage_path="oss://previous/" + key,
+            storage_type="oss", scene_description="scene", final_prompt="scene",
+        )
+    else:
+        other = picture("oss://previous/" + key, game=2, active=True, storage_type="oss")
     db_session.add(other)
     db_session.commit()
     assert not asset.can_remove_file(db_session, storage)

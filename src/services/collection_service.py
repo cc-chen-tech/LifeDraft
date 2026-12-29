@@ -7,10 +7,9 @@
 import base64
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union
 from urllib.parse import unquote
 
-from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from config.prompts._helpers import scene_era_label
@@ -18,8 +17,13 @@ from config.prompts._helpers import scene_era_label
 from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
-from src.database.models import CollectionImageJob, Game, PortraitSelection
-from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
+from src.database.models import Game
+from src.services.image.collection_keys import cancel_named_image_jobs, image_role, locked_card_rows, visible_card_images
+from src.services.image.collection_retirement import retire_card_rows, retire_collection_images
+from src.services.image.reference_source import read_reference
+from src.services.image.ownership import (
+    ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game,
+)
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
 from src.game.state.character_state import CharacterState
@@ -30,11 +34,6 @@ from src.services.image_service import (ImageProviderServiceError,
 from src.services.image_storage import ImageStorageService
 
 logger = logging.getLogger(__name__)
-
-
-def collection_image_types(entity_type: str) -> Tuple[str, ...]:
-    # The image generator writes "location". Old imports used "landmark".
-    return ("location", "landmark") if entity_type == "landmark" else (entity_type,)
 
 
 class CollectionError(Exception):
@@ -61,6 +60,17 @@ class CharacterInfo:
     description: str
     is_player: bool
     era: str
+
+
+# Direct callers consume a published ID. A worker needs the immutable identity
+# of the verified candidate until the publication transaction takes its lock.
+_ImageResult = Union[int, StoredImage]
+
+
+class _CardImage(TypedDict, total=False):
+    image_url: str
+    image_generated: bool
+    image_fingerprint: str
 
 
 class CollectionService:
@@ -135,6 +145,12 @@ class CollectionService:
         player_state: PlayerState,
     ) -> List[CharacterCollectionItem]:
         """构建人物列表。"""
+        if not player_state.player_name:
+            from src.database.state_repository import snapshot_profile
+
+            initial = snapshot_profile(self.db, game_id, {}).get("player_name")
+            if isinstance(initial, str) and initial:
+                player_state = player_state.model_copy(update={"player_name": initial})
         characters = []
         added_names: set[str] = set()
         character_settings = player_state.character_settings or {}
@@ -147,7 +163,10 @@ class CollectionService:
         }
 
         # 批量获取所有 character 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "character")
+        image_cache = self._get_entity_images_batch(
+            game_id, "character", branch=player_state.save_branch,
+            player_name=player_state.player_name or character_settings.get("player_name", ""),
+        )
 
         # 0. 添加主角
         player_char = self._build_player_character(
@@ -161,7 +180,6 @@ class CollectionService:
             if name in added_names:
                 continue
             added_names.add(name)
-            image_url, image_generated = image_cache.get(name, (None, False))
             characters.append(
                 CharacterCollectionItem(
                     name=name,
@@ -173,8 +191,7 @@ class CollectionService:
                     gender=char_data.get("gender"),
                     occupation=char_data.get("occupation"),
                     personality_traits=char_data.get("personality_traits", []),
-                    image_url=image_url,
-                    image_generated=image_generated,
+                    **image_cache.get(name, {}),
                     description_generated=True,
                     can_delete=name.strip() not in protected_names,
                 )
@@ -237,7 +254,7 @@ class CollectionService:
         player_state: PlayerState,
         character_settings: Dict[str, Any],
         added_names: set[str],
-        image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
+        image_cache: Optional[Dict[str, _CardImage]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建主角信息。"""
         player_name = player_state.player_name or character_settings.get("player_name", "")
@@ -245,10 +262,10 @@ class CollectionService:
             return None
 
         added_names.add(player_name)
-        if image_cache is not None:
-            image_url, image_generated = image_cache.get(player_name, (None, False))
-        else:
-            image_url, image_generated = self._get_entity_image(game_id, "character", player_name)
+        if image_cache is None:
+            image_cache = self._get_entity_images_batch(
+                game_id, "character", entity_name=player_name, player_name=player_name, branch=player_state.save_branch
+            )
 
         # 处理可能的嵌套字典
         age_val = self._extract_nested_value(character_settings.get("age"), "age")
@@ -276,8 +293,7 @@ class CollectionService:
             gender=gender_val,
             occupation=occupation_val,
             personality_traits=character_settings.get("personality_traits", []),
-            image_url=image_url,
-            image_generated=image_generated,
+            **image_cache.get(player_name, {}),
             description_generated=True,
             can_delete=False,
         )
@@ -287,7 +303,7 @@ class CollectionService:
         game_id: int,
         person: Dict[str, Any],
         added_names: set[str],
-        image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
+        image_cache: Optional[Dict[str, _CardImage]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建关键人物信息。"""
         name = person.get("name", "")
@@ -295,10 +311,10 @@ class CollectionService:
             return None
         added_names.add(name)
 
-        if image_cache is not None:
-            image_url, image_generated = image_cache.get(name, (None, False))
-        else:
-            image_url, image_generated = self._get_entity_image(game_id, "character", name)
+        if image_cache is None:
+            image_cache = self._get_entity_images_batch(
+                game_id, "character", entity_name=name
+            )
 
         return CharacterCollectionItem(
             name=name,
@@ -311,8 +327,7 @@ class CollectionService:
             personality_traits=(
                 [person.get("personality", "")] if person.get("personality") else []
             ),
-            image_url=image_url,
-            image_generated=image_generated,
+            **image_cache.get(name, {}),
             description_generated=True,
             can_delete=False,
         )
@@ -322,7 +337,7 @@ class CollectionService:
         game_id: int,
         member: Dict[str, Any],
         added_names: set[str],
-        image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
+        image_cache: Optional[Dict[str, _CardImage]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建家庭成员信息。"""
         name = member.get("name", "")
@@ -330,10 +345,10 @@ class CollectionService:
             return None
         added_names.add(name)
 
-        if image_cache is not None:
-            image_url, image_generated = image_cache.get(name, (None, False))
-        else:
-            image_url, image_generated = self._get_entity_image(game_id, "character", name)
+        if image_cache is None:
+            image_cache = self._get_entity_images_batch(
+                game_id, "character", entity_name=name
+            )
 
         return CharacterCollectionItem(
             name=name,
@@ -344,8 +359,7 @@ class CollectionService:
             gender=member.get("gender"),
             occupation=None,
             personality_traits=[],
-            image_url=image_url,
-            image_generated=image_generated,
+            **image_cache.get(name, {}),
             description_generated=True,
             can_delete=False,
         )
@@ -358,9 +372,8 @@ class CollectionService:
         """构建物品列表。"""
         items = []
         # 批量获取所有 item 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "item")
+        image_cache = self._get_entity_images_batch(game_id, "item", branch=player_state.save_branch)
         for name, item_data in player_state.items.items():
-            image_url, image_generated = image_cache.get(name, (None, False))
             items.append(
                 ItemCollectionItem(
                     name=name,
@@ -370,8 +383,7 @@ class CollectionService:
                     acquired_week=item_data.get("acquired_week", 0),
                     acquired_context=item_data.get("acquired_context", ""),
                     is_key_item=item_data.get("is_key_item", False),
-                    image_url=image_url,
-                    image_generated=image_generated,
+                    **image_cache.get(name, {}),
                     description_generated=item_data.get("description_generated", False),
                     metadata=item_data.get("metadata", {}),
                 )
@@ -386,9 +398,9 @@ class CollectionService:
         """构建标志物列表。"""
         landmarks = []
         # 批量获取所有 landmark 图片，避免 N+1 查询
-        image_cache = self._get_entity_images_batch(game_id, "landmark")
+        image_cache = self._get_entity_images_batch(game_id, "landmark", branch=player_state.save_branch)
         for name, landmark_data in player_state.landmarks.items():
-            image_url, image_generated = image_cache.get(name, (None, False))
+            card = image_cache.get(name)
             landmarks.append(
                 LandmarkCollectionItem(
                     name=name,
@@ -400,90 +412,36 @@ class CollectionService:
                     last_appear_week=landmark_data.get("last_appear_week", 0),
                     context=landmark_data.get("context", ""),
                     is_key_location=landmark_data.get("is_key_location", False),
-                    image_url=image_url,
-                    image_generated=image_generated,
+                    image_url=card["image_url"] if card else None,
+                    image_generated=card is not None,
                     metadata=landmark_data.get("metadata", {}),
                 )
             )
         return landmarks
 
     def _get_entity_images_batch(
-        self,
-        game_id: int,
-        image_type: str,
-    ) -> Dict[str, Tuple[Optional[str], bool]]:
-        """批量获取某类型所有实体的图片信息。
-
-        一次性查询 game_id + image_type 下所有 is_active=True 的图片，
-        避免在循环中逐个查询导致 N+1 问题。
-
-        Args:
-            game_id: 游戏ID
-            image_type: 图片类型 (character/item/landmark)
-
-        Returns:
-            Dict[entity_name, (image_url, image_generated)]
-        """
-        order: list[Any] = [ImageModel.created_at.desc(), ImageModel.image_id.desc()]
-        if image_type == "character":
-            # A selected protagonist can be older than the other ready candidates.
-            selected = select(PortraitSelection.image_id).where(
-                PortraitSelection.game_id == game_id
-            ).scalar_subquery()
-            order.insert(
-                0,
-                case(
-                    (ImageModel.image_id == selected, 2),
-                    ((ImageModel.entity_key == "player_main") & ImageModel.is_primary.is_(True), 1),
-                    else_=0,
-                ).desc(),
-            )
-        images = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                ImageModel.image_type.in_(collection_image_types(image_type)),
-                ImageModel.is_active.is_(True),
-            )
-            .order_by(*order)
-            .all()
-        )
-
-        result: Dict[str, Tuple[Optional[str], bool]] = {}
-        for img in images:
-            entity_name = str(img.entity_name)
-            # 只保留每个实体最新的一张（已按 created_at desc 排序）
-            if entity_name not in result:
-                result[entity_name] = (self.image_service.get_image_url(img), True)
+        self, game_id: int, image_type: str, *, player_name: str = "", entity_name: Optional[str] = None,
+        branch: Optional[str] = None,
+    ) -> Dict[str, _CardImage]:
+        """Derive the URL and edit version from the same visible row."""
+        result: Dict[str, _CardImage] = {}
+        for _, name, image in visible_card_images(
+            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name, branch=branch
+        ):
+            card = _CardImage(image_url=self.image_service.get_image_url(image), image_generated=True)
+            if image_type in ("character", "item"):
+                card["image_fingerprint"] = StoredImage.capture(image).fingerprint()
+            result[name] = card
         return result
 
     def _get_entity_image(
-        self,
-        game_id: int,
-        image_type: str,
-        entity_name: str,
+        self, game_id: int, image_type: str, entity_name: str, *, player_name: str = "",
     ) -> Tuple[Optional[str], bool]:
-        """获取实体图片信息。
-
-        保留此方法以兼容其他调用点。
-
-        Returns:
-            (image_url, image_generated) 元组
-        """
-        images = (
-            self.db.query(ImageModel)
-            .filter(
-                ImageModel.game_id == game_id,
-                ImageModel.image_type.in_(collection_image_types(image_type)),
-                ImageModel.entity_name == entity_name,
-                ImageModel.is_active.is_(True),
-            )
-            .order_by(ImageModel.created_at.desc(), ImageModel.image_id.desc())
-            .all()
-        )
-        if images:
-            return self.image_service.get_image_url(images[0]), True
-        return None, False
+        """单卡片读取和列表使用同一查询。"""
+        card = self._get_entity_images_batch(
+            game_id, image_type, entity_name=entity_name, player_name=player_name
+        ).get(entity_name)
+        return (card["image_url"], True) if card else (None, False)
 
     def _extract_nested_value(self, value: Any, key: str) -> Any:
         """提取可能嵌套在字典中的值。"""
@@ -569,16 +527,21 @@ class CollectionService:
                 and name not in self._protected_character_names(settings)):
             raise EntityNotFoundError(f"人物 {name} 不存在")
 
+    def _image_result(self, image: ImageModel) -> _ImageResult:
+        # ImageService just verified this row against its pre-commit snapshot.
+        # A new query by primary key could return a different file.
+        return StoredImage.capture(image) if self.defer_activation else int(image.image_id)
+
     def generate_character_image(
         self,
         game_id: int,
         name: str,
         player_state: PlayerState,
-    ) -> Optional[int]:
+    ) -> Optional[_ImageResult]:
         """生成人物图片。
 
         Returns:
-            生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         self.require_character(name, player_state)
         char_info = self.get_character_info_for_image(name, player_state)
@@ -593,18 +556,18 @@ class CollectionService:
             defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None
+        return self._image_result(image_models[0]) if image_models else None
 
     def generate_item_image(
         self,
         game_id: int,
         item_name: str,
         player_state: PlayerState,
-    ) -> int:
+    ) -> _ImageResult:
         """生成物品图片。
 
         Returns:
-            生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         item_data = player_state.items.get(item_name)
         if not item_data:
@@ -624,18 +587,18 @@ class CollectionService:
 
         if not self.defer_activation:
             player_state.update_item(item_name, image_generated=True)
-        return int(image_model.image_id)
+        return self._image_result(image_model)
 
     def generate_landmark_image(
         self,
         game_id: int,
         landmark_name: str,
         player_state: PlayerState,
-    ) -> int:
+    ) -> _ImageResult:
         """生成标志物图片。
 
         Returns:
-            生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         landmark_data = player_state.landmarks.get(landmark_name)
         if not landmark_data:
@@ -649,13 +612,14 @@ class CollectionService:
             game_id=game_id,
             name=landmark_name,
             description=description,
+            collection_landmark=True,
             era=era,
             defer_activation=self.defer_activation,
         )
 
         if not self.defer_activation:
             player_state.update_landmark(landmark_name, image_generated=True)
-        return int(image_model.image_id)
+        return self._image_result(image_model)
 
     # ==================== 重新生成图片 ====================
 
@@ -699,11 +663,11 @@ class CollectionService:
         *,
         player_state: Optional[PlayerState] = None,
         expected_origin: Optional[ImageWriteOrigin] = None,
-    ) -> Optional[int]:
+    ) -> Optional[_ImageResult]:
         """重新生成人物图片。
 
         Returns:
-            新生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         if image_id:
             current_image = (
@@ -753,7 +717,7 @@ class CollectionService:
             defer_activation=self.defer_activation,
         )
 
-        return int(image_models[0].image_id) if image_models else None
+        return self._image_result(image_models[0]) if image_models else None
 
     def regenerate_item_image(
         self,
@@ -763,11 +727,11 @@ class CollectionService:
         player_state: PlayerState,
         *,
         expected_origin: Optional[ImageWriteOrigin] = None,
-    ) -> int:
+    ) -> _ImageResult:
         """重新生成物品图片。
 
         Returns:
-            新生成的图片ID
+            已发布的图片 ID 或待发布的候选图标识
         """
         item_data = player_state.items.get(item_name)
         if not item_data:
@@ -795,7 +759,9 @@ class CollectionService:
             raise ImageWriteConflict()
 
         # 获取参考图片数据
-        reference_url = self._get_image_reference_url(current_image)
+        reference_url = self._get_image_reference_url(
+            current_image, release_connection=self.defer_activation and expected_origin is not None,
+        )
         if not reference_url:
             raise EntityNotFoundError("无法获取当前物品图片")
 
@@ -829,13 +795,12 @@ class CollectionService:
             entity_name=item_name,
         )
 
-        old_images = []
+        retired: list[StoredImage] = []
         if not self.defer_activation:
             old_images = self.db.query(ImageModel).filter_by(
                 game_id=game_id, image_type="item", entity_name=item_name, is_active=True
             ).all()
-            for image in old_images:
-                image.is_active = False
+            retired = retire_collection_images(self.db, game_id, old_images)
 
         # 创建新图片记录
         new_image = ImageModel(
@@ -855,26 +820,15 @@ class CollectionService:
         if asset.reload(self.db) is None:
             raise ImageGenerationError("图片已变更，请刷新后重试")
 
-        # P3-存储修复：停用的旧物品图片不再被引用，删除其磁盘/OSS 文件；
-        # 单文件删除失败只记日志，不影响重生成结果。
-        for img in old_images:
-            try:
-                self.storage_service.delete_image(
-                    str(img.storage_path), str(img.storage_type or "local")
-                )
-                logger.info(f"Deleted deactivated item image: {img.storage_path}")
-            except Exception as exc:
-                logger.warning(
-                    f"Failed to delete deactivated item image {img.storage_path}: {exc}"
-                )
+        if retired:
+            self.image_service.delete_image_files(retired)
+        return asset if self.defer_activation else asset.image_id
 
-        return int(new_image.image_id)
-
-    def _get_image_reference_url(self, image: ImageModel) -> Optional[str]:
+    def _get_image_reference_url(self, image: ImageModel, *, release_connection: bool = False) -> Optional[str]:
         """获取图片的 base64 data URL。"""
         try:
-            image_data = self.storage_service.get_image_data(
-                str(image.storage_path), str(image.storage_type)
+            image_data = read_reference(
+                self.db, self.storage_service, image, release_connection=release_connection,
             )
             ext = image.storage_path.rsplit(".", 1)[-1].lower()
             mime_type = "image/png" if ext == "png" else "image/jpeg"
@@ -1068,18 +1022,18 @@ class CollectionService:
         """
         if not lock_image_game(self.db, game_id):
             return
-        self.db.query(CollectionImageJob).filter_by(
-            game_id=game_id, entity_type=image_type, name=entity_name,
-        ).filter(CollectionImageJob.active_key.isnot(None)).update(
-            {"active_key": None, "status": "cancelled"}, synchronize_session=False
-        )
+        cancel_named_image_jobs(self.db, game_id, image_type, entity_name)
         rows = self.db.query(ImageModel).filter(
             ImageModel.game_id == game_id,
-            ImageModel.image_type.in_(collection_image_types(image_type)),
+            image_role(image_type),
             ImageModel.entity_name == entity_name,
         )
-        assets = [StoredImage.capture(image) for image in rows.all()]
-        rows.delete(synchronize_session="fetch")
+        images = list(locked_card_rows(self.db, rows))
+        assets = retire_card_rows(self.db, game_id, images)
+        removable = {asset.image_id for asset in assets}
+        for image, _ in images:
+            if int(image.image_id) in removable:
+                self.db.delete(image)
         self.db.commit()
         self.image_service.delete_image_files(assets)
 

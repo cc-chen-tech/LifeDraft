@@ -74,6 +74,19 @@ def clear_entity_recognition_cache() -> None:
         _ENTITY_RECOGNITION_CACHE.clear()
 
 
+def item_description_contexts(item_name: str, history: Iterable[Dict[str, Any]]) -> List[str]:
+    """Return exactly the story fragments used by the item extraction prompt."""
+    contexts = []
+    for entry in history:
+        parts = (entry.get("event_description"), entry.get("story_continuation"))
+        text = " ".join(part for part in parts if part)
+        if item_name in text:
+            contexts.append(text[:800])
+            if len(contexts) == 5:
+                break
+    return contexts
+
+
 class EntityRecognitionService(BaseExtractionService):
     """从历史故事中识别实体的服务。"""
 
@@ -280,24 +293,10 @@ class EntityRecognitionService(BaseExtractionService):
             物品信息字典，失败返回None
         """
         try:
-            # 收集包含该物品的上下文
-            contexts = []
-            for entry in round_history:
-                text_parts = []
-                if entry.get("event_description"):
-                    text_parts.append(entry["event_description"])
-                if entry.get("story_continuation"):
-                    text_parts.append(entry["story_continuation"])
-
-                text = " ".join(text_parts)
-                if item_name in text:
-                    contexts.append(text[:800])  # 截取相关片段
-
+            contexts = item_description_contexts(item_name, round_history)
             if not contexts:
                 return None
 
-            # 限制上下文数量
-            contexts = contexts[:5]
             story_text = "\n\n---\n\n".join(contexts)
 
             from config.prompts.entity_recognition_prompt import \

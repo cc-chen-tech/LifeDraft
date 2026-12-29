@@ -481,6 +481,7 @@ async def test_rewound_branch_reusing_the_same_event_and_revision_cannot_revive_
 @pytest.mark.parametrize("reopen", [True, False])
 async def test_confirming_same_result_on_another_branch_retires_old_operation(provider, daily, reopen):
     from src.database.models import RegenerationReceipt, SessionLocal
+    from src.game.story_edit import story_source_digest
     from tests.story_snapshot_fixture import install_newer
 
     requests, _, _ = provider
@@ -509,7 +510,8 @@ async def test_confirming_same_result_on_another_branch_retires_old_operation(pr
                 assert snapshots(game) == saved and len(requests) == 3
                 with SessionLocal() as db:
                     assert db.query(RegenerationReceipt).one().result_digest is None
-                next_event = completed(await regenerate(api, game, new))
+                source = story_source_digest(restored.current_event, saved[-1]["save_branch"])
+                next_event = completed(await regenerate(api, game, new, source=source))
                 assert next_event["revision"] == answer["revision"] + 1
                 assert completed(await regenerate(api, game, new, stream=False)) == next_event
                 assert len(requests) == 6
@@ -875,6 +877,9 @@ async def test_rewind_rejects_a_new_action_from_a_tab_showing_the_identical_stor
                 assert branch and original["player_state"].get("save_branch") != branch
                 before = snapshots(game)
                 stale(await regenerate(tab, game, str(uuid4()), stream=stream, source=source))
+                for identity in (None, str(uuid4())):
+                    stale(await regenerate(tab, game, identity, stream=stream))
+                    stale(await regenerate(tab, game, identity, stream=stream, cursor=-1))
                 assert snapshots(game) == before and not requests
 
                 digest = story_source_digest(restored.current_event, branch)
@@ -888,9 +893,12 @@ async def test_rewind_rejects_a_new_action_from_a_tab_showing_the_identical_stor
                     other, game, operation, cursor=-1, source=digest
                 )) == accepted
                 assert len(requests) == 3
-                # Legacy clients without a source header remain supported.
-                assert completed(await regenerate(other, game, str(uuid4())))["revision"] == 5
-                assert len(requests) == 6
+                # Only the committed operation survives a lost source header and a cold reload.
+                saved = snapshots(game)
+                session_store.remove(game, user)
+                assert completed(await regenerate(other, game, operation, stream=stream)) == accepted
+                stale(await regenerate(other, game, str(uuid4()), stream=stream))
+                assert snapshots(game) == saved and len(requests) == 3
             finally:
                 restored.shutdown()
 
@@ -921,3 +929,54 @@ async def test_wrong_source_cannot_join_inflight_regeneration_even_with_the_same
             finally:
                 release.set()
             assert completed(await pending)["revision"] == 4 and len(requests) == 3
+
+
+@pytest.mark.parametrize("daily", [True, False])
+async def test_receipt_replays_are_subscriber_waits_without_another_generation(provider, daily):
+    import io
+    import logging
+    from config.logging_config import JsonLogFormatter
+    from tests.test_generation_snapshot_contract import before_provider_reply, install_newer
+
+    sink = io.StringIO()
+    handler = logging.StreamHandler(sink)
+    handler.setFormatter(JsonLogFormatter())
+    logger = logging.getLogger("story.delivery")
+    level = logger.level
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    requests, entered, release = provider
+    try:
+        with game_session(daily) as (game, user, reload_session):
+            op = str(uuid4())
+            async with client(user) as api:
+                source = ORIGINAL_SOURCES["zh", daily]
+                release.clear()
+                pending = asyncio.create_task(regenerate(api, game, op, source=source))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
+                    stale(await regenerate(api, game, str(uuid4()), cursor=-1))
+                finally:
+                    release.set()
+                first = completed(await pending)
+                reload_session()
+                assert completed(await regenerate(api, game, op, stream=False)) == first
+                assert completed(await regenerate(api, game, op, cursor=-1)) == first
+                stale(await regenerate(api, game, str(uuid4()), source=source))
+                assert len(requests) == 3
+                loop = session_store.get(game, user).game_loop
+                with before_provider_reply(loop, lambda: install_newer(game, loop)):
+                    stale(await regenerate(api, game, str(uuid4()), stream=False))
+                assert len(requests) == 6
+        records = [json.loads(line) for line in sink.getvalue().splitlines()]
+        jobs = [r for r in records if r["event"] == "story_delivery"]
+        assert [(job["outcome"], job["calls"]) for job in jobs] == [("delivered", 3), ("failed", 3)]
+        waits = [r for r in records if r["event"] == "story_wait"]
+        conflict, *waits = waits
+        assert (conflict["source"], conflict["outcome"]) == ("unresolved", "failed")
+        assert [r["source"] for r in waits[:3]] == ["generated", "replayed", "replayed"]
+        assert [r["outcome"] for r in waits[3:]] == ["failed", "failed"]
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        handler.close()

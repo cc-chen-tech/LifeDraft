@@ -11,6 +11,8 @@ from src.ai.budgets import (
     measure_narrative_length,
 )
 from src.observability.diagnostics import emit_diagnostic
+from src.observability.story_policy_shadow import observe_story
+from src.observability.story_delivery import note_overlength
 
 
 class StoryTooLongError(ValueError):
@@ -153,6 +155,7 @@ def generate_bounded_prose(
     status_callback: Optional[Callable[[str], None]] = None,
     opening_preview: Optional[Callable[[], str]] = None,
     selection: Optional[tuple[str, str]] = None,
+    shadow_owner: Optional[object] = None,
 ) -> str:
     """Keep edits, provider retries and continuations on the original tracker."""
     budget = tracker.budget
@@ -169,6 +172,19 @@ def generate_bounded_prose(
         changed = not story.startswith(preview)
         if not correction and not changed:
             return story
+        if shadow_owner is not None:
+            observe_story(
+                story, entry="opening" if opening else (
+                    "choice" if budget.kind == NarrativeKind.CONTINUATION else
+                    "selection" if selection is not None else budget.operation.value
+                ),
+                phase="length", old_action="reject", language=budget.language, owner=shadow_owner,
+                budget=budget, protected_prefix=preview,
+            )
+        if correction and (
+            budget.operation == GenerationOperation.REWRITE or budget.kind == NarrativeKind.CONTINUATION
+        ):
+            note_overlength()
         if opening:
             codes = ["story_too_long"] if correction else []
             if changed:

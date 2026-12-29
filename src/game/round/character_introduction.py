@@ -121,6 +121,7 @@ class CharacterIntroductionService:
                 existing_people=existing_people,
                 person_index=len(existing_people),
                 total_needed=len(existing_people) + 1,
+                allow_fallback=False,
             )
 
             new_name = _person_name(new_person)
@@ -159,7 +160,7 @@ class CharacterIntroductionService:
             return new_person
 
         except Exception as e:
-            logger.error(f"生成新人物失败：{e}")
+            logger.error("生成新人物失败 error_type=%s", type(e).__name__)
             return None
 
     def _name_taken(self, name: str, people: list) -> bool:

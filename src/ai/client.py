@@ -12,8 +12,9 @@ import logging
 import re
 import threading
 import time
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
@@ -21,8 +22,14 @@ import openai
 
 from config.feature_flags import get_feature
 from config.settings import settings
-from src.ai.budgets import GenerationBudgetError, GenerationCallTracker
-from src.ai.model_fallback import FallbackChain, ModelFallbackConfig
+from src.ai.budgets import GenerationBudgetError, GenerationBudgetExceeded, GenerationCallTracker
+from src.ai.model_fallback import ModelFallbackConfig
+from src.ai.provider_attempts import (
+    ProviderAttempts,
+    ProviderWindow,
+    provider_http_client,
+    retry_delay,
+)
 from src.ai.truncation_recovery import (
     AIResponseTruncatedError as AIResponseTruncatedError,
     CompletionPart,
@@ -33,27 +40,15 @@ from src.observability.model_telemetry import (
     ModelCallContext,
     emit_model_call,
     retry_feedback_message,
+    sanitize_error_message,
 )
 from src.observability.request_context import current_request_context
+from src.observability.story_policy_shadow import observe_provider_part
 
 logger = logging.getLogger(__name__)
 
 # ★ max_tokens 自动降级配置
 MAX_TOKENS_FALLBACK_LEVELS = [8000, 6000, 4000]  # 降级序列
-
-
-@contextmanager
-def _provider_slot(semaphore: threading.Semaphore, deadline: Optional[float]) -> Iterator[None]:
-    if deadline is None:
-        with semaphore:
-            yield
-        return
-    if not semaphore.acquire(timeout=max(0.0, deadline - time.monotonic())):
-        raise TimeoutError("AI provider queue deadline exceeded")
-    try:
-        yield
-    finally:
-        semaphore.release()
 
 
 # ★ 模型降级链默认备选模型
@@ -86,8 +81,15 @@ def _is_deepseek_v4(model: str) -> bool:
     return model.strip().lower().startswith("deepseek-v4-")
 
 
-def _is_max_tokens_error(error_message: str) -> bool:
-    """检查是否为 max_tokens 相关错误"""
+def _is_max_tokens_error(error: BaseException) -> bool:
+    """Only a rejected parameter can justify reducing the output allowance."""
+    if (
+        not isinstance(error, openai.APIStatusError)
+        or error.status_code not in (400, 422)
+        or error.response.headers.get("x-should-retry") == "false"
+    ):
+        return False
+    error_message = str(error)
     patterns = [
         r"Invalid max_tokens value",
         r"max_tokens.*valid range",
@@ -107,6 +109,32 @@ def _thinking_request_params(
     return {"extra_body": {"thinking": {"type": "disabled"}}}
 
 
+@dataclass
+class _Completion:
+    response: Any = field(repr=False)
+    model: str
+    max_tokens: int
+    window: ProviderWindow
+    output_size: int = 0
+    finish_reason: Optional[str] = None
+    usage: Any = None
+    error: Optional[Exception] = None
+
+    def chunks(self) -> Iterator[Any]:
+        for chunk in self.response:
+            self.window.remaining()
+            choices = getattr(chunk, "choices", None) or []
+            if choices:
+                delta = getattr(choices[0], "delta", None)
+                self.output_size += len(getattr(delta, "content", None) or "")
+                if choices[0].finish_reason:
+                    self.finish_reason = choices[0].finish_reason
+            if getattr(chunk, "usage", None) is not None:
+                self.usage = chunk.usage
+            yield chunk
+        self.window.remaining()
+
+
 class AIClient:
     """Base AI calling abstraction. All AI services depend on this."""
 
@@ -118,21 +146,25 @@ class AIClient:
         *,
         model: str,
         attempt: int,
-        fallback_attempt_index: int = 0,
         fallback_from: Optional[str] = None,
-        outer_retry_index: int = 0,
     ) -> ModelCallContext:
         request = current_request_context()
         return ModelCallContext(
             request_id=request.request_id if request is not None else "untracked",
             operation_id=request.operation_id if request is not None else None,
-            feature=(request.feature if request is not None and request.feature else "text_generation"),
-            operation=(request.operation if request is not None and request.operation else "chat_completion"),
+            feature=(
+                request.feature if request is not None and request.feature else "text_generation"
+            ),
+            operation=(
+                request.operation
+                if request is not None and request.operation
+                else "chat_completion"
+            ),
             phase="provider",
             provider="openai-compatible",
             model=model,
-            attempt=outer_retry_index + attempt + 1 + fallback_attempt_index,
-            retry_index=outer_retry_index + attempt + fallback_attempt_index,
+            attempt=attempt + 1,
+            retry_index=attempt,
             fallback_from=fallback_from,
         )
 
@@ -166,13 +198,181 @@ class AIClient:
         # ★ 添加超时设置，避免长时间请求导致连接错误
         client_kwargs["timeout"] = 300.0  # 5分钟超时，实体识别需要较长时间
 
-        self.client = openai.OpenAI(**client_kwargs)
+        # Budgeted calls must not follow redirects or retry inside the SDK.
+        self.client = openai.OpenAI(
+            **client_kwargs,
+            http_client=provider_http_client(),
+            max_retries=0,
+        )
 
     def require_openai_client(self) -> openai.OpenAI:
         """Return the OpenAI client, or fail when an AI call is actually requested."""
         if self.client is None:
             raise ValueError("OpenAI API key is required")
         return self.client
+
+    @contextmanager
+    def _completion(
+        self,
+        *,
+        attempts: ProviderAttempts,
+        generation_tracker: Optional[GenerationCallTracker],
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_tokens: int,
+        thinking: Optional[bool],
+        streamed: bool,
+        request_timeout: Optional[float],
+        request_deadline: Optional[float] = None,
+        continuation_index: int = 0,
+        **options: Any,
+    ) -> Iterator[_Completion]:
+        """Account for each HTTP attempt, including retries before a stream opens."""
+        deadline = request_deadline
+        if request_timeout is not None:
+            absolute = attempts.started_at + request_timeout
+            deadline = absolute if deadline is None else min(absolute, deadline)
+        window = ProviderWindow(
+            generation_tracker, deadline,
+            allow_redirect=generation_tracker is None and deadline is None and attempts.limit is None,
+        )
+        if generation_tracker is not None and (attempts.category is None or continuation_index):
+            attempts.category = generation_tracker.take_provider_category()
+        # A continuation starts a new completion after a successful HTTP request.
+        # It must consume the same explicit allowance as retries and model switches.
+        if attempts.limit is not None and attempts.sent >= attempts.limit:
+            raise GenerationBudgetExceeded("Provider attempt allowance exhausted")
+        category = attempts.category or "prose"
+        client = self.require_openai_client()
+        # The caller may supply an SDK instance configured with its own retries.
+        sdk_retries = getattr(client, "max_retries", 0)
+        if isinstance(sdk_retries, int) and sdk_retries:
+            client = client.with_options(max_retries=0)
+
+        config = ModelFallbackConfig(
+            primary_model=attempts.model,
+            fallback_models=[m for m in _DEFAULT_FALLBACK_MODELS if m != attempts.model],
+        )
+        fallback = iter(config.fallback_models[: config.max_fallback_attempts - 1])
+        tokens = iter(t for t in MAX_TOKENS_FALLBACK_LEVELS if t < max_tokens)
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        while True:
+            model = attempts.model
+            params = {**options, **_thinking_request_params(model, thinking)}
+            if streamed:
+                params["stream"] = True
+                if _is_deepseek_v4(model):
+                    params["stream_options"] = {"include_usage": True}
+            context = self._telemetry_context(
+                model=model, attempt=attempts.sent, fallback_from=attempts.fallback_from
+            )
+            delay: Optional[float] = None
+            with window.slot(self._semaphore, category):
+                # Queuing and continuation can outlive the requesting save. Check
+                # this call's owner before counting or dispatching any request.
+                if attempts.is_current is not None and not attempts.is_current():
+                    raise GenerationBudgetError("Provider request is no longer current")
+                timeout = window.timeout(request_timeout)
+                if timeout is not None:
+                    params["timeout"] = timeout
+                current_max_tokens = max_tokens
+                if generation_tracker is not None:
+                    generation_tracker.consume(category, dispatched=True)
+                started_at = time.monotonic()
+                attempts.sent += 1
+                completion = None
+                error: Optional[BaseException] = None
+                try:
+                    with window.sending():
+                        response = client.chat.completions.create(
+                            model=model,
+                            messages=messages,  # type: ignore[arg-type]
+                            temperature=temperature,
+                            max_tokens=current_max_tokens,
+                            **params,
+                        )
+                    completion = _Completion(response, model, max_tokens, window)
+                    window.remaining()
+                    yield completion
+                    error = completion.error
+                    return
+                except BaseException as exc:
+                    error = exc
+                    if window.rejected is not None:
+                        attempts.sent -= 1
+                        if generation_tracker is not None:
+                            generation_tracker.release_unsent(category)
+                        raise window.rejected from None
+                    token_error = _is_max_tokens_error(exc)
+                    if isinstance(exc, openai.APIError):
+                        # Service loggers and feedback prompts must never receive
+                        # an upstream message that might echo the story.
+                        exc.message = sanitize_error_message(exc)
+                        exc.args = (exc.message,)
+                        exc.body = exc.code = exc.param = exc.type = None
+                        # A deadline-bound caller may negotiate only in a later
+                        # reservation. Retain our classification, never upstream text.
+                        if token_error and request_deadline is not None:
+                            exc.code = "invalid_max_tokens"
+                    if isinstance(exc, openai.APIConnectionError):
+                        # A deadline raised by the HTTP hooks can be wrapped by
+                        # the SDK. Preserve the aggregate timeout classification.
+                        try:
+                            window.remaining()
+                        except (GenerationBudgetError, TimeoutError) as expired:
+                            error = expired
+                            raise
+                    if completion is not None or request_deadline is not None:
+                        raise
+                    if attempts.limit is not None and attempts.sent >= attempts.limit:
+                        raise
+                    if token_error:
+                        reduced = next(tokens, None)
+                        if reduced is None:
+                            raise
+                        max_tokens = reduced
+                        continue
+                    if continuation_index or attempts.sent >= (attempts.limit or 3):
+                        raise
+                    delay = retry_delay(exc, attempts.sent - 1)
+                    if delay is None or delay > 60:
+                        raise
+                    if (
+                        get_feature("model_fallback")
+                        and getattr(exc, "status_code", None) in config.retry_on_status_codes
+                    ):
+                        replacement = next(fallback, None)
+                        if replacement is None:
+                            raise
+                        attempts.fallback_from = model
+                        attempts.model = replacement
+                finally:
+                    if window.rejected is None:
+                        emit_model_call(
+                            context,
+                            "failure" if error is not None else "success",
+                            started_at,
+                            error=error,
+                            usage=completion.usage if completion else None,
+                            streamed=streamed,
+                            finish_reason=completion.finish_reason if completion else None,
+                            output_size=completion.output_size if completion else None,
+                            max_tokens=current_max_tokens,
+                            continuation_index=continuation_index,
+                            budget_category=attempts.category,
+                        )
+                    if streamed and completion is not None:
+                        close = getattr(completion.response, "close", None)
+                        if close is not None:
+                            close()
+            if generation_tracker is not None:
+                generation_tracker.assert_available(category)
+            if delay is not None:
+                window.backoff(delay)
 
     def stream(
         self,
@@ -185,88 +385,28 @@ class AIClient:
         generation_tracker: Optional[GenerationCallTracker] = None,
         request_timeout: Optional[float] = None,
     ) -> Iterator[Any]:
-        """Return a raw-compatible stream with one terminal telemetry event."""
-        use_model = model or self.model
-        started_at = time.monotonic()
-        telemetry_context = self._telemetry_context(model=use_model, attempt=0)
-        try:
-            if generation_tracker is not None:
-                generation_tracker.assert_before_provider_call()
-                remaining = generation_tracker.remaining_seconds
-                effective_timeout = (
-                    min(request_timeout, remaining)
-                    if request_timeout is not None and remaining is not None
-                    else request_timeout or remaining
-                )
-            else:
-                effective_timeout = request_timeout
-            client = self.require_openai_client()
-            extra_params: Dict[str, Any] = {}
-            if effective_timeout is not None:
-                extra_params["timeout"] = effective_timeout
-            extra_params.update(_thinking_request_params(use_model, thinking))
-            if _is_deepseek_v4(use_model):
-                extra_params["stream_options"] = {"include_usage": True}
-            source = client.chat.completions.create(
-                model=use_model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream=True,
-                **extra_params,
-            )
-        except BaseException as error:
-            emit_model_call(
-                telemetry_context,
-                "failure",
-                started_at,
-                error=error,
-                streamed=True,
-            )
-            raise
+        """Open eagerly so callers can handle an outage before showing any text."""
 
         def iter_with_telemetry() -> Iterator[Any]:
-            output_size = 0
-            finish_reason: Optional[str] = None
-            terminal_usage: Any = None
-            try:
-                for chunk in source:
-                    choices = getattr(chunk, "choices", None) or []
-                    if choices:
-                        delta = getattr(choices[0], "delta", None)
-                        chunk_text = getattr(delta, "content", None)
-                        if chunk_text is not None:
-                            output_size += len(chunk_text)
-                        if choices[0].finish_reason:
-                            finish_reason = choices[0].finish_reason
-                    if getattr(chunk, "usage", None) is not None:
-                        terminal_usage = chunk.usage
-                    yield chunk
-                emit_model_call(
-                    telemetry_context,
-                    "success",
-                    started_at,
-                    usage=terminal_usage,
-                    streamed=True,
-                    finish_reason=finish_reason,
-                    output_size=output_size,
-                )
-            except BaseException as error:
-                emit_model_call(
-                    telemetry_context,
-                    "failure",
-                    started_at,
-                    error=error,
-                    usage=terminal_usage,
-                    streamed=True,
-                    output_size=output_size,
-                )
-                raise
+            with self._completion(
+                attempts=ProviderAttempts(model or self.model),
+                generation_tracker=generation_tracker,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                thinking=thinking,
+                streamed=True,
+                request_timeout=request_timeout,
+            ) as completion:
+                # Prime the generator so even close() before the first chunk
+                # releases the provider slot and records cancellation.
+                yield None
+                yield from completion.chunks()
 
-        return iter_with_telemetry()
+        stream = iter_with_telemetry()
+        next(stream)
+        return stream
 
     # -------------------- Core Call --------------------
 
@@ -287,7 +427,7 @@ class AIClient:
         generation_tracker: Optional[GenerationCallTracker] = None,
         response_format: Optional[Dict[str, Any]] = None,
         _allow_truncation_recovery: bool = True,
-        _outer_retry_index: int = 0,
+        _attempts: Optional[ProviderAttempts] = None,
         language: str = "zh",
     ) -> str:
         """
@@ -311,7 +451,8 @@ class AIClient:
         from src.ai.e2e_story_provider import deterministic_e2e_response
 
         e2e_response = deterministic_e2e_response(
-            system_prompt, user_prompt=user_prompt,
+            system_prompt,
+            user_prompt=user_prompt,
             narrative_budget=generation_tracker.budget if generation_tracker else None,
         )
         if e2e_response is not None:
@@ -319,163 +460,21 @@ class AIClient:
                 stream_callback(e2e_response)
             return e2e_response
 
-        # C-04: 使用信号量限制并发调用
-        with _provider_slot(self._semaphore, request_deadline):
-            if generation_tracker is not None:
-                budget_check_started_at = time.monotonic()
-                try:
-                    generation_tracker.assert_before_provider_call()
-                except GenerationBudgetError as error:
-                    emit_model_call(
-                        self._telemetry_context(
-                            model=model or self.model,
-                            attempt=0,
-                            outer_retry_index=_outer_retry_index,
-                        ),
-                        "failure",
-                        budget_check_started_at,
-                        error=error,
-                    )
-                    raise
-            # ★ 模型降级链：开启时自动切换备选模型
-            if request_deadline is None and get_feature("model_fallback"):
-                return self._call_with_model_fallback(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    stream_callback=stream_callback,
-                    model=model,
-                    frequency_penalty=frequency_penalty,
-                    presence_penalty=presence_penalty,
-                    request_timeout=request_timeout,
-                    usage_callback=usage_callback,
-                    thinking=thinking,
-                    generation_tracker=generation_tracker,
-                    response_format=response_format,
-                    language=language,
-                    _allow_truncation_recovery=_allow_truncation_recovery,
-                    _outer_retry_index=_outer_retry_index,
-                )
-            return self._call_impl(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream_callback=stream_callback,
-                model=model,
-                frequency_penalty=frequency_penalty,
-                presence_penalty=presence_penalty,
-                request_timeout=request_timeout,
-                request_deadline=request_deadline,
-                usage_callback=usage_callback,
-                thinking=thinking,
-                generation_tracker=generation_tracker,
-                response_format=response_format,
-                language=language,
-                _allow_truncation_recovery=_allow_truncation_recovery,
-                _outer_retry_index=_outer_retry_index,
-            )
-
-    def _call_with_model_fallback(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        temperature: float = 0.8,
-        max_tokens: int = 2000,
-        stream_callback: Optional[Callable[[str], None]] = None,
-        model: Optional[str] = None,
-        frequency_penalty: float = 0.0,
-        presence_penalty: float = 0.0,
-        request_timeout: Optional[float] = None,
-        usage_callback: Optional[Callable[[AIUsage], None]] = None,
-        thinking: Optional[bool] = None,
-        generation_tracker: Optional[GenerationCallTracker] = None,
-        response_format: Optional[Dict[str, Any]] = None,
-        _allow_truncation_recovery: bool = True,
-        _outer_retry_index: int = 0,
-        language: str = "zh",
-    ) -> str:
-        """Call AI with automatic model fallback using FallbackChain config.
-
-        Uses ModelFallbackConfig for configuration and iterates through
-        available models on retryable API errors, calling _call_impl directly
-        to avoid semaphore re-entry.
-        """
-        use_model = model or self.model
-        fallback_models = [m for m in _DEFAULT_FALLBACK_MODELS if m != use_model]
-        config = ModelFallbackConfig(
-            primary_model=use_model,
-            fallback_models=fallback_models,
-        )
-        chain = FallbackChain(config, self)
-        models = chain.get_available_models()
-
-        last_error: Optional[Exception] = None
-        attempts = min(config.max_fallback_attempts, len(models))
-        for i in range(attempts):
-            current_model = models[i]
-            try:
-                if i > 0 and generation_tracker is not None:
-                    generation_tracker.consume_retry()
-                return self._call_impl(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    stream_callback=stream_callback,
-                    model=current_model,
-                    frequency_penalty=frequency_penalty,
-                    presence_penalty=presence_penalty,
-                    request_timeout=request_timeout,
-                    usage_callback=usage_callback,
-                    thinking=thinking,
-                    generation_tracker=generation_tracker,
-                    response_format=response_format,
-                    language=language,
-                    _allow_truncation_recovery=_allow_truncation_recovery,
-                    _fallback_attempt_index=i,
-                    _fallback_from=models[i - 1] if i > 0 else None,
-                    _outer_retry_index=_outer_retry_index,
-                )
-            except Exception as e:
-                last_error = e
-                status_code = getattr(e, "status_code", None)
-                is_retryable = (
-                    isinstance(e, openai.APIError)
-                    and status_code is not None
-                    and status_code in config.retry_on_status_codes
-                )
-                if is_retryable and i < attempts - 1:
-                    # Clear stream_callback for fallback attempts
-                    stream_callback = None
-                    continue
-                raise
-
-        raise last_error  # type: ignore[misc]
-
-    def _call_impl(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        *,
-        max_tokens: int,
-        stream_callback: Optional[Callable[[str], None]],
-        language: str,
-        generation_tracker: Optional[GenerationCallTracker],
-        response_format: Optional[Dict[str, Any]],
-        _allow_truncation_recovery: bool,
-        **request_kwargs: Any,
-    ) -> str:
-        # Keep the same model, penalties, thinking policy, usage callback and
-        # deadline for all fragments. Continuations never re-enter this method.
+        # Keep model choice and attempt numbering across all fragments.
+        attempts = _attempts or ProviderAttempts(model or self.model)
         request_part = partial(
             self._request_part,
+            attempts=attempts,
+            temperature=temperature,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            request_timeout=request_timeout,
+            request_deadline=request_deadline,
+            usage_callback=usage_callback,
+            thinking=thinking,
             generation_tracker=generation_tracker,
-            **request_kwargs,
         )
-        # Only the first request can produce a standalone JSON object.
-        # A continuation may need to start inside a string or an array.
+        # A continuation can start inside a JSON string or an array.
         first = request_part(
             response_format=response_format,
             system_prompt=system_prompt,
@@ -502,165 +501,88 @@ class AIClient:
             original_prompt=user_prompt,
             partial_response=first.text,
             max_tokens=first.max_tokens,
+            category=attempts.category,
             language=language,
             generation_tracker=generation_tracker,
         )
         if stream_callback is not None:
-            stream_callback(text[len(first.text):])
+            stream_callback(text[len(first.text) :])
         return text.strip()
 
     def _request_part(
         self,
         system_prompt: str,
         user_prompt: str,
-        temperature: float = 0.8,
-        max_tokens: int = 2000,
+        *,
+        attempts: ProviderAttempts,
+        temperature: float,
+        max_tokens: int,
+        frequency_penalty: float,
+        presence_penalty: float,
+        request_timeout: Optional[float],
+        request_deadline: Optional[float],
+        usage_callback: Optional[Callable[[AIUsage], None]],
+        thinking: Optional[bool],
+        generation_tracker: Optional[GenerationCallTracker],
         stream_callback: Optional[Callable[[str], None]] = None,
-        model: Optional[str] = None,
-        frequency_penalty: float = 0.0,
-        presence_penalty: float = 0.0,
-        request_timeout: Optional[float] = None,
-        request_deadline: Optional[float] = None,
-        usage_callback: Optional[Callable[[AIUsage], None]] = None,
-        thinking: Optional[bool] = None,
-        generation_tracker: Optional[GenerationCallTracker] = None,
         response_format: Optional[Dict[str, Any]] = None,
         continuation_index: int = 0,
-        _fallback_attempt_index: int = 0,
-        _fallback_from: Optional[str] = None,
-        _outer_retry_index: int = 0,
     ) -> CompletionPart:
-        """Request one part, preserving the finish reason and boundary whitespace."""
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        use_model = model or self.model
+        """Request one part, preserving finish reason and boundary whitespace."""
+        options: Dict[str, Any] = {}
+        if frequency_penalty > 0:
+            options["frequency_penalty"] = frequency_penalty
+        if presence_penalty > 0:
+            options["presence_penalty"] = presence_penalty
+        if response_format is not None:
+            options["response_format"] = response_format
+        streamed = stream_callback is not None
+        with self._completion(
+            attempts=attempts,
+            generation_tracker=generation_tracker,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            thinking=thinking,
+            streamed=streamed,
+            request_timeout=request_timeout,
+            request_deadline=request_deadline,
+            continuation_index=continuation_index,
+            **options,
+        ) as part:
+            if stream_callback is not None:
+                content = ""
+                for chunk in part.chunks():
+                    choices = getattr(chunk, "choices", None) or []
+                    delta = getattr(choices[0], "delta", None) if choices else None
+                    chunk_text = getattr(delta, "content", None)
+                    if chunk_text is not None:
+                        content += chunk_text
+                        attempts.published = True
+                        stream_callback(chunk_text)
+            else:
+                part.usage = getattr(part.response, "usage", None)
+                choice = part.response.choices[0]
+                part.finish_reason = choice.finish_reason
+                content = choice.message.content or ""
+                part.output_size = len(content)
 
-        # ★ max_tokens 自动降级重试逻辑
-        fallback_tokens = (
-            [t for t in MAX_TOKENS_FALLBACK_LEVELS if t < max_tokens]
-            if request_deadline is None else []
-        )
-        tokens_to_try = [max_tokens] + fallback_tokens
-
-        for attempt, current_max_tokens in enumerate(tokens_to_try):
-            attempt_started_at = time.monotonic()
-            telemetry_context = self._telemetry_context(
-                model=use_model,
-                attempt=attempt,
-                fallback_attempt_index=_fallback_attempt_index,
-                fallback_from=_fallback_from,
-                outer_retry_index=_outer_retry_index + continuation_index,
-            )
-            try:
-                if attempt > 0 and generation_tracker is not None:
-                    generation_tracker.consume_retry()
-                effective_request_timeout = request_timeout
-                if request_deadline is not None:
-                    remaining = request_deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("AI provider deadline exceeded")
-                    effective_request_timeout = min(request_timeout or remaining, remaining)
-                if generation_tracker is not None:
-                    generation_tracker.assert_before_provider_call()
-                    effective_request_timeout = generation_tracker.cap_timeout(effective_request_timeout)
-                client = self.require_openai_client()
-                if request_deadline is not None or continuation_index:
-                    client = client.with_options(max_retries=0)
-                extra_params: Dict[str, Any] = _thinking_request_params(use_model, thinking)
-                if frequency_penalty > 0:
-                    extra_params["frequency_penalty"] = frequency_penalty
-                if presence_penalty > 0:
-                    extra_params["presence_penalty"] = presence_penalty
-                if effective_request_timeout is not None:
-                    extra_params["timeout"] = effective_request_timeout
-                if response_format is not None:
-                    extra_params["response_format"] = response_format
-                if generation_tracker is not None:
-                    generation_tracker.assert_before_provider_call()
-                if stream_callback is not None:
-                    if _is_deepseek_v4(use_model):
-                        extra_params["stream_options"] = {"include_usage": True}
-                    stream = client.chat.completions.create(
-                        model=use_model,
-                        messages=messages,  # type: ignore[arg-type]
-                        temperature=temperature,
-                        max_tokens=current_max_tokens,
-                        stream=True,
-                        **extra_params,
-                    )
-                    content = ""
-                    finish_reason = None
-                    usage = None
-                    for chunk in stream:
-                        choices = getattr(chunk, "choices", None) or []
-                        delta = getattr(choices[0], "delta", None) if choices else None
-                        chunk_text = getattr(delta, "content", None)
-                        if chunk_text is not None:
-                            content += chunk_text
-                            stream_callback(chunk_text)
-                        if choices and choices[0].finish_reason:
-                            finish_reason = choices[0].finish_reason
-                        chunk_usage = getattr(chunk, "usage", None)
-                        if chunk_usage is not None:
-                            usage = chunk_usage
-                else:
-                    response = client.chat.completions.create(
-                        model=use_model,
-                        messages=messages,  # type: ignore[arg-type]
-                        temperature=temperature,
-                        max_tokens=current_max_tokens,
-                        **extra_params,
-                    )
-                    usage = getattr(response, "usage", None)
-                    finish_reason = response.choices[0].finish_reason
-                    content = response.choices[0].message.content or ""
-
-            except Exception as exc:
-                emit_model_call(
-                    telemetry_context,
-                    "failure",
-                    attempt_started_at,
-                    error=exc,
-                    streamed=stream_callback is not None,
-                    max_tokens=current_max_tokens,
-                    continuation_index=continuation_index,
-                )
-                if (
-                    isinstance(exc, openai.APIError)
-                    and attempt + 1 < len(tokens_to_try)
-                    and _is_max_tokens_error(str(exc))
-                ):
-                    continue
-                raise
-
-            # Record each physical attempt before recovery or user callbacks.
-            error: Optional[Exception] = None
-            if finish_reason == "length" or (
-                continuation_index and (finish_reason != "stop" or not content.strip())
+            if part.finish_reason == "length" or (
+                continuation_index and (part.finish_reason != "stop" or not content.strip())
             ):
-                error = AIResponseTruncatedError(current_max_tokens)
-            elif finish_reason != "stop":
-                error = ValueError("AI response missing a normal finish reason")
-            emit_model_call(
-                telemetry_context,
-                "failure" if error else "success",
-                attempt_started_at,
-                error=error,
-                usage=usage,
-                streamed=stream_callback is not None,
-                finish_reason=finish_reason,
-                output_size=len(content),
-                max_tokens=current_max_tokens,
-                continuation_index=continuation_index,
-            )
-            self._emit_usage(usage, use_model, stream_callback is not None, usage_callback)
-            if error is not None and finish_reason != "length":
-                raise error
-            return CompletionPart(content, finish_reason, current_max_tokens)
+                part.error = AIResponseTruncatedError(part.max_tokens)
+            elif part.finish_reason != "stop":
+                part.error = ValueError("AI response missing a normal finish reason")
 
-        raise RuntimeError("No token limit configured")
+        self._emit_usage(part.usage, part.model, streamed, usage_callback)
+        if part.finish_reason in ("length", "content_filter"):
+            observe_provider_part(
+                content, part.finish_reason, generation_tracker, part.model, attempts.category
+            )
+        if part.error is not None and part.finish_reason != "length":
+            raise part.error
+        return CompletionPart(content, part.finish_reason, part.max_tokens)
 
     @staticmethod
     def _emit_usage(
@@ -712,6 +634,7 @@ class AIClient:
             thinking: Disable thinking for DeepSeek V4 when False
             allow_truncation_recovery: Whether to recover length-truncated output
             language: Language for continuations inside JSON text values
+            response_format: Opt into a structured provider response with strict finish checks
 
         Returns:
             Parsed JSON dict, or None if extraction fails
@@ -795,6 +718,10 @@ class AIClient:
         """
         last_error: Optional[str] = None
 
+        attempts = ProviderAttempts(model or self.model, limit=retry_count)
+        if generation_tracker is not None:
+            attempts.category = generation_tracker.take_provider_category()
+            generation_tracker.assert_available(attempts.category)
         for attempt in range(retry_count):
             try:
                 prompt = user_prompt
@@ -814,8 +741,6 @@ class AIClient:
                 # Only use stream_callback on first attempt
                 cb = stream_callback if attempt == 0 else None
 
-                if generation_tracker is not None:
-                    generation_tracker.consume("prose")
                 return self.call(
                     system_prompt=system_prompt,
                     user_prompt=prompt,
@@ -828,22 +753,21 @@ class AIClient:
                     thinking=thinking,
                     generation_tracker=generation_tracker,
                     language=language,
-                    _outer_retry_index=attempt,
+                    _attempts=attempts,
                 )
 
-            except GenerationBudgetError:
+            except (GenerationBudgetError, CancelledError, TimeoutError):
                 raise
-            except openai.APIError as e:
-                last_error = retry_feedback_message(e)
-                if attempt == retry_count - 1:
-                    raise ValueError(
-                        f"AI call failed after {retry_count} attempts: {last_error}"
-                    )
+            except (openai.APIStatusError, openai.APIConnectionError) as e:
+                # The transport has already exhausted its bounded retry policy.
+                raise ValueError(
+                    f"AI call failed after {attempts.sent} attempts: {sanitize_error_message(e)}"
+                ) from e
             except Exception as e:
+                if attempts.published or not attempts.sent:
+                    raise
                 last_error = retry_feedback_message(e)
-                if attempt == retry_count - 1:
-                    raise ValueError(
-                        f"AI call failed after {retry_count} attempts: {last_error}"
-                    )
+                if attempts.sent >= retry_count or attempt == retry_count - 1:
+                    raise ValueError(f"AI call failed after {retry_count} attempts: {last_error}")
 
         raise ValueError("AI call failed after all retries")

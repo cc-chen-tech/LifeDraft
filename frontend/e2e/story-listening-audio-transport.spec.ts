@@ -301,7 +301,7 @@ async function expectRealPlayback(page: Page): Promise<void> {
   await expect.poll(
     () => page.locator('audio[data-active="true"]').evaluate(async (element) => {
       const audio = element as HTMLAudioElement;
-      if (!audio.currentSrc || audio.paused || audio.seeking || audio.ended) return false;
+      if (!audio.currentSrc || audio.muted || audio.paused || audio.seeking || audio.ended) return false;
       // A restored position can be nonzero even while play() is stalled.
       // Sample the same player across a short window, excluding seek jumps.
       const { currentSrc, currentTime } = audio;
@@ -313,7 +313,7 @@ async function expectRealPlayback(page: Page): Promise<void> {
       if (sought || audio.seeking || audio.currentSrc !== currentSrc
         || !audio.isConnected || audio.dataset.active !== 'true') return false;
       const advance = audio.currentTime - currentTime;
-      return audio.ended ? advance > 0 : !audio.paused && advance > 0.05;
+      return audio.ended ? advance > 0 : !audio.paused && !audio.muted && advance > 0.05;
     }),
     { timeout: 15_000, message: 'Expected the active audio clock to advance without seeking' },
   ).toBe(true);
@@ -414,6 +414,67 @@ function characterVisible(row: Locator, index: number) {
 }
 
 test.describe('StoryListeningExperience audio transport', () => {
+  test('buffers the next history chapter before the end and promotes the same player at its saved cue', async ({ page }) => {
+    const fixture = await installFixture(page, { history: true, progress: { paragraphIndex: 1, positionMs: 500 } });
+    await requireMediaGesture(page);
+    const next = '/api/voice-reading/audio/day-1.wav';
+    let nextReads = 0;
+    let nextWrites = 0;
+    page.on('request', request => {
+      if (request.url().endsWith('/voice-reading/read') && request.postDataJSON().context.day_index === 1) nextReads++;
+      if (request.method() === 'PATCH' && request.url().endsWith('/voice-reading/progress') &&
+          request.postDataJSON().day_index === 1) nextWrites++;
+    });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expect(page.getByText('语音已就绪，点播放继续朗读')).toBeVisible();
+    await selectFirstHistoryChapter(page);
+    const active = page.locator('audio[data-active=true]');
+    await expect(active).toHaveAttribute('src', /day-0.wav$/);
+    await expectRealPlayback(page);
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 7; });
+    const buffered = page.locator(`audio[src="${next}"]`);
+    await expect.poll(() => buffered.evaluateAll(nodes =>
+      nodes.some(n => (n as HTMLAudioElement).readyState >= HTMLMediaElement.HAVE_FUTURE_DATA),
+    ), { timeout: 3500 }).toBe(true);
+    await expect(active).toHaveAttribute('src', /day-0.wav$/);
+    await expect(page.getByText('第 1 章 / 共 2 章')).toBeVisible();
+    expect(await buffered.evaluate(el => {
+      const player = el as HTMLAudioElement;
+      player.dataset.prepared = 'yes';
+      player.addEventListener('loadstart', () => { player.dataset.reloaded = 'yes'; });
+      let endedAt: number;
+      document.querySelector('audio[data-active=true]')!.addEventListener('ended', () => {
+        endedAt = performance.now();
+      }, { once: true });
+      player.addEventListener('playing', () => {
+        player.dataset.startGap = String(performance.now() - endedAt);
+        const sample = () => {
+          if (player.paused || player.seeking || player.currentTime <= 4.55) return;
+          player.dataset.advanceGap = String(performance.now() - endedAt);
+          player.removeEventListener('timeupdate', sample);
+        };
+        player.addEventListener('timeupdate', sample);
+      }, { once: true });
+      return player.paused;
+    })).toBe(true);
+    expect(nextWrites).toBe(0);
+    expect(nextReads).toBe(1);
+    expect(fixture.audioRequests).toContain(next);
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 11.4; });
+    await expect(page.getByText('第 2 章 / 共 2 章')).toBeVisible();
+    await expect(active).toHaveAttribute('data-prepared', 'yes');
+    await expectRealPlayback(page);
+    await expect(active).not.toHaveAttribute('data-reloaded', 'yes');
+    // Bound the measured gap, independently of the normal 15s playback retry.
+    await expect(active).toHaveAttribute('data-advance-gap', /\d/);
+    const gaps = await active.evaluate(el => [Number(el.dataset.startGap), Number(el.dataset.advanceGap)]);
+    expect(gaps[0]).toBeLessThan(1200);
+    expect(gaps[1]).toBeLessThan(1800);
+    expect(await active.evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
+    expect(nextReads).toBe(1);
+    expect(fixture.choiceRequests).toBe(0);
+  });
+
   test('a history tap starts saved audio and carries permission through chapter changes', async ({ page }) => {
     await installFixture(page, { history: true, progress: { paragraphIndex: 1, positionMs: 500 } });
     await requireMediaGesture(page);
@@ -454,10 +515,28 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(next).toHaveAttribute('data-active', 'true');
     await expect(next).toHaveAttribute('data-warmed', 'yes');
     await expectRealPlayback(page);
+    const active = page.locator('audio[data-active=true]');
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 11; });
+    await expect(active).toHaveAttribute('src', /scene-2.wav$/);
+    await expectRealPlayback(page);
+    // If only separate scenes are available, the last one may warm the
+    // first scene of the next chapter. A manual advance can use it too.
+    await active.evaluate(el => { (el as HTMLAudioElement).currentTime = 7; });
+    const first = page.locator('audio[src$="scene-0.wav"]');
+    await expect(first).toHaveCount(1, { timeout: 3500 });
+    await first.evaluate(el => { el.dataset.incoming = 'yes'; });
+    await page.getByRole('button', { name: '下一章', exact: true }).click();
+    await expect(page.getByText('第 2 章 / 共 2 章')).toBeVisible();
+    await expect(active).toHaveAttribute('data-incoming', 'yes');
+    await expectRealPlayback(page);
   });
 
   test('manual history playback finishes every scene with next-chapter autoplay off', async ({ page }) => {
     const fixture = await installFixture(page, { history: true, autoRead: false, separateScenes: 'distinct' });
+    const reads: number[] = [];
+    page.on('request', request => {
+      if (request.url().endsWith('/voice-reading/read')) reads.push(request.postDataJSON().context.day_index);
+    });
     await requireMediaGesture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
     await expect(page.locator('audio[data-active=true]')).toHaveAttribute('src', /scene-0.wav$/);
@@ -477,6 +556,7 @@ test.describe('StoryListeningExperience audio transport', () => {
     await audio.evaluate(el => { (el as HTMLAudioElement).currentTime = 11; });
     await expect.poll(() => audio.evaluate(el => (el as HTMLAudioElement).ended)).toBe(true);
     await expect(page.getByText('第 1 章 / 共 2 章')).toBeVisible();
+    expect(reads).not.toContain(1);
   });
 
   test('follows word timestamps through a long pause, a fast passage and a backward seek', async ({ page }) => {
@@ -964,6 +1044,60 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expectRealPlayback(page);
   });
 
+  test('silences a second decoder that wakes at a different offset during a stall', async ({ page }) => {
+    await installFixture(page, { separateScenes: 'distinct' });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const active = page.locator('audio[data-active=true]');
+    const standby = page.locator('audio[src$="scene-1.wav"]');
+    await expect(standby).toHaveJSProperty('muted', true);
+    await expect.poll(() => standby.evaluate(node => (node as HTMLAudioElement).readyState)).toBeGreaterThan(2);
+    // The two URLs serve identical bytes. Simulate an interruption in
+    // which the OS also resumes the preloaded decoder at a different cue.
+    await active.evaluate(node => {
+      (node as HTMLAudioElement).pause();
+      node.dispatchEvent(new Event('stalled'));
+    });
+    await standby.evaluate(async node => {
+      const audio = node as HTMLAudioElement;
+      audio.currentTime = 4;
+      await audio.play().catch(() => undefined);
+    });
+    await expect(standby).toHaveJSProperty('paused', true);
+    await expect(standby).toHaveJSProperty('muted', true);
+    await expectRealPlayback(page);
+    await expect(page.getByText('第 1 段', { exact: true })).toBeVisible();
+    await expect(active).toHaveAttribute('src', /scene-0.wav$/);
+    expect(await page.locator('audio').evaluateAll(nodes =>
+      nodes.filter(node => node instanceof HTMLAudioElement && !node.muted && !node.paused).length)).toBe(1);
+  });
+
+  test('a second tab takes over the same recording without the first tab restarting it', async ({ page }) => {
+    await installFixture(page, { progress: { paragraphIndex: 1, positionMs: 500 } });
+    await page.goto(`/play?gameId=${GAME_ID}`);
+    await expectRealPlayback(page);
+    const old = page.locator('audio[data-active=true]');
+    await old.evaluate(node => node.dispatchEvent(new Event('stalled')));
+    const second = await page.context().newPage();
+    try {
+      await installFixture(second, { autoRead: false });
+      await second.goto(`/play?gameId=${GAME_ID}`);
+      await second.getByRole('button', { name: '播放朗读', exact: true }).click();
+      await expectRealPlayback(second);
+      await expect(old).toHaveJSProperty('paused', true);
+      await expect(old).toHaveJSProperty('muted', true);
+      await old.evaluate(node => {
+        node.dispatchEvent(new Event('canplay'));
+        node.dispatchEvent(new Event('playing'));
+      });
+      await expect(page.getByText('已暂停', { exact: true }).first()).toBeVisible();
+      await expectRealPlayback(second);
+      await expect(old).toHaveJSProperty('paused', true);
+    } finally {
+      await second.close();
+    }
+  });
+
   test('resumes a buffered interruption without reloading or tapping the controls', async ({ page }) => {
     const fixture = await installFixture(page);
     await page.goto(`/play?gameId=${GAME_ID}`);
@@ -1000,7 +1134,9 @@ test.describe('StoryListeningExperience audio transport', () => {
     });
 
     const retryButton = page.getByRole('button', { name: '网络不稳定，继续朗读' });
-    await expect(retryButton).toBeVisible({ timeout: STALL_WATCHDOG_MS + 2_000 });
+    await expect(page.getByText('网络不稳定，正在重新连接朗读')).toBeVisible({ timeout: STALL_WATCHDOG_MS + 2_000 });
+    await expect(retryButton).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '暂停朗读', exact: true })).toBeEnabled();
     const recovery = [...fixture.diagnostics]
       .reverse()
       .find((diagnostic) => diagnostic.mediaState === 'automatic_recovery');
@@ -1008,6 +1144,8 @@ test.describe('StoryListeningExperience audio transport', () => {
     expect((recovery?.observedAtMs ?? 0) - frozenAtMs).toBeLessThanOrEqual(STALL_WATCHDOG_MS + 1_000);
     await expect(page.getByRole('button', { name: '拆开信封' })).toBeEnabled();
 
+    // A second load must not compete with the first one while it is pending.
+    await expect(retryButton).toBeVisible({ timeout: STALL_WATCHDOG_MS + 2_000 });
     await activeAudio.evaluate((element) => {
       Reflect.deleteProperty(element, 'play');
     });

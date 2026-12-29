@@ -39,6 +39,7 @@ class FeatureFlags(TypedDict, total=False):
     daily_recommended_tts_prefetch: bool
     daily_world_projection_v1: bool
     ai_narration_plan: bool
+    professional_claim_scope: bool
 
 
 # Mapping from feature flag name -> environment variable name
@@ -63,6 +64,7 @@ _ENV_VAR_MAP: Dict[str, str] = {
     "daily_recommended_tts_prefetch": "ENABLE_DAILY_RECOMMENDED_TTS_PREFETCH",
     "daily_world_projection_v1": "ENABLE_DAILY_WORLD_PROJECTION_V1",
     "ai_narration_plan": "ENABLE_AI_NARRATION_PLAN",
+    "professional_claim_scope": "ENABLE_PROFESSIONAL_CLAIM_SCOPE",
 }
 
 FEATURE_DEFAULTS: FeatureFlags = {
@@ -85,6 +87,7 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "daily_recommended_prefetch": False,
     "daily_recommended_tts_prefetch": False,
     "daily_world_projection_v1": False,
+    "professional_claim_scope": False,
     # AI narration plans are the preferred path; the service has a deterministic
     # fallback and can be forced to use it with ENABLE_AI_NARRATION_PLAN=false.
     "ai_narration_plan": True,

@@ -762,9 +762,19 @@ class TestRegenerateDeletesDeactivatedFiles:
             description="test",
             entity_key="del_fail_key",
         )
-        # The old path can disappear before cleanup. Keep the replacement.
-        storage.get_full_path(first[0].storage_path).unlink()
-        result = service.regenerate_image(image_id=first[0].image_id)
+        # Lose the old file *after* it was read, before cleanup runs.
+        from sqlalchemy import event
+
+        old_path = storage.get_full_path(first[0].storage_path)
+
+        def remove_old_file(mapper, connection, target):
+            old_path.unlink()
+
+        event.listen(ImageModel, "after_insert", remove_old_file, once=True)
+        try:
+            result = service.regenerate_image(image_id=first[0].image_id)
+        finally:
+            event.remove(ImageModel, "after_insert", remove_old_file)
         assert "Image not found for deletion" in caplog.text
         assert len(result) == 1
         assert result[0].is_active is True
@@ -793,8 +803,8 @@ class TestRegenerateDeletesDeactivatedFiles:
         assert storage.deleted_paths == []
 
     @pytest.mark.parametrize("fresh", [False, True])
-    def test_deferred_regeneration_keeps_the_current_portrait(self, db_session, fresh):
-        storage = StubImageStorage()
+    def test_deferred_regeneration_keeps_the_current_portrait(self, db_session, tmp_path, fresh):
+        storage = ImageStorageService(storage_type="local", local_path=tmp_path)
         service = CharacterImageService(
             db_session, image_client=StubImageClient(), storage_service=storage,
         )
@@ -815,7 +825,7 @@ class TestRegenerateDeletesDeactivatedFiles:
         db_session.expire_all()
         assert db_session.get(ImageModel, source_id).is_active is True
         assert db_session.get(ImageModel, candidates[0].image_id).is_active is False
-        assert storage.deleted_paths == []
+        assert storage.get_full_path(first[0].storage_path).is_file()
 
 
 @pytest.mark.parametrize("failure", ["error", "empty"])

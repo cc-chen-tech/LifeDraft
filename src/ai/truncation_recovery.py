@@ -13,12 +13,14 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from src.ai.budgets import (
+    CallCategory,
     GenerationCallTracker,
     GenerationOperation,
     NarrativeBudget,
     NarrativeKind,
     measure_narrative_length,
 )
+from src.ai.narrative_body import narrative_body
 
 logger = logging.getLogger(__name__)
 
@@ -468,6 +470,7 @@ class TruncationRecovery:
         partial_response: str,
         language: str = "zh",
         generation_tracker: Optional[GenerationCallTracker] = None,
+        category: Optional[CallCategory] = None,
         **call_kwargs: Any,
     ) -> str:
         """Append raw fragments until the provider confirms a normal stop.
@@ -476,12 +479,14 @@ class TruncationRecovery:
         continuations, and every one is charged to the original operation.
         """
         full_text = partial_response
+        if generation_tracker is not None:
+            category = category or generation_tracker.last_category
         # The same tracker can also be used for validation or custom-choice
         # JSON. Neither is a scene, even when charged to the prose allowance.
         budget = (
             generation_tracker.budget
             if generation_tracker
-            and generation_tracker.last_category == "prose"
+            and category == "prose"
             and not full_text.lstrip().startswith(("{", "[", "```", "<"))
             else None
         )
@@ -494,7 +499,7 @@ class TruncationRecovery:
         with recovery_scope:
             for index in range(1, self._config.max_continuations + 1):
                 if generation_tracker is not None:
-                    generation_tracker.consume_retry()
+                    generation_tracker.consume_retry(category)
                 logger.info(
                     "Truncation recovery: continuation attempt %d/%d (max_tokens=%s)",
                     index,
@@ -523,7 +528,12 @@ class TruncationRecovery:
                 )
                 if not part.text.strip() or part.finish_reason not in {"length", "stop"}:
                     raise AIResponseTruncatedError(part.max_tokens)
-                suffix = _recovery_suffix(full_text, part.text, language, budget)
+                fragment = part.text
+                if budget and _tracks_story_length(budget):
+                    fragment = narrative_body(fragment, "story_continuation", fragment=True)
+                    if not fragment:
+                        raise AIResponseTruncatedError(part.max_tokens)
+                suffix = _recovery_suffix(full_text, fragment, language, budget)
                 if suffix is None:
                     logger.warning("Ambiguous continuation without requested overlap")
                     # After a sentence boundary the model may keep skipping

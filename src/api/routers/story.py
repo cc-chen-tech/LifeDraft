@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.api.deps import (
+    branch_replay_only,
     get_current_user_optional,
     require_session as _require_session,
     story_action_loop,
@@ -18,7 +19,7 @@ from src.api.deps import (
 from src.api.routers.gameplay.sse_helpers import (
     get_or_start_regeneration,
     wait_for_event_generation,
-    rewrite_current_story,
+    prepare_story_edit,
     rewrite_error,
     stream_regenerate,
     stream_rewrite,
@@ -32,10 +33,12 @@ from src.api.schemas import (
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import require_current_event
 from src.api.services.regeneration_receipts import regeneration_digest
-from src.api.services.session_service import story_delivery
+from src.api.services.session_service import discard_rewound_session, story_delivery
 from src.api.session_store import GameLoopSession
+from src.game.game_loop import GameLoop
 from src.game.assistant_grounding import AssistantGroundingService
 from src.observability.request_context import provided_operation_id
+from src.observability.story_delivery import SubscriberWait, operation_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -67,8 +70,11 @@ def _regeneration_digest(request: Request, game_id: int, user_id: Optional[int])
     return regeneration_digest(operation_id, game_id, user_id)
 
 
-def _rewrite_fields(req: RewriteStoryRequest, session: GameLoopSession) -> dict[str, Any]:
+def _rewrite_fields(
+    req: RewriteStoryRequest, session: GameLoopSession, request: Request, loop: GameLoop,
+) -> dict[str, Any]:
     fields = req.model_dump()
+    fields["replay_only"] = branch_replay_only(request, loop)
     if "language" not in req.model_fields_set and session.language in ("en", "zh"):
         fields["language"] = session.language
     return fields
@@ -83,13 +89,19 @@ async def rewrite_story(
 ):
     """Rewrite only the requested part of the current story."""
     session = _require_session(game_id, user_id, story_request=request)
-    game_loop, source_branch = story_action_loop(session, request)
+    game_loop, source_branch = story_action_loop(session, request, identified_edit=bool(req.request_id))
+    wait, pending = prepare_story_edit(
+        game_loop, game_id, transport="sync", session=session,
+        **_rewrite_fields(req, session, request, game_loop),
+    )
+    source = "unresolved"
     try:
         async with story_delivery(session, game_loop, source_branch):
-            return await asyncio.to_thread(
-                rewrite_current_story, game_loop, game_id, session=session, **_rewrite_fields(req, session)
-            )
+            result, source = await pending
+        wait.finish(source)
+        return result
     except Exception as exc:
+        wait.finish(source, "failed")
         status, message = rewrite_error(exc)
         raise HTTPException(status_code=status, detail=message) from exc
 
@@ -112,32 +124,47 @@ async def regenerate_story(
             detail="API contract probe should not trigger story regeneration",
         )
 
-    session = _require_session(game_id, user_id)
+    source_digest = _story_source(request)
+    session = _require_session(game_id, user_id, regeneration_source=source_digest or "")
     game_loop = session.game_loop
+    branch = getattr(game_loop.player_state, "save_branch", None) or "original"
 
+    wait = SubscriberWait(game_loop, "sync", "regeneration")
+    source = "unresolved"
     try:
         digest = _regeneration_digest(request, game_id, user_id)
-        operation, _ = get_or_start_regeneration(
-            game_loop, game_id, session, regeneration_digest=digest, source_digest=_story_source(request)
+        operation, started = get_or_start_regeneration(
+            game_loop, game_id, session, regeneration_digest=digest, source_digest=source_digest
         )
+        source = operation_source(operation, started)
         snapshot = await wait_for_event_generation(operation)
-        if snapshot.status == "failed" or snapshot.result is None:
-            code = (snapshot.failure or {}).get("code")
-            raise HTTPException(
-                status_code=409 if code == "STALE_EVENT_REVISION" else 500,
-                detail=snapshot.error or "Story regeneration failed",
+        if snapshot.replayed:
+            source = "replayed"
+        async with story_delivery(session, game_loop, branch):
+            if snapshot.status == "failed" or snapshot.result is None:
+                code = (snapshot.failure or {}).get("code")
+                raise HTTPException(
+                    status_code=409 if code == "STALE_EVENT_REVISION" else 500,
+                    detail=snapshot.error or "Story regeneration failed",
+                )
+            await asyncio.to_thread(
+                require_current_event, game_loop, game_id, session, snapshot.result,
+                regeneration_digest=digest,
             )
-        await asyncio.to_thread(
-            require_current_event, game_loop, game_id, session, snapshot.result,
-            regeneration_digest=digest,
-        )
+        wait.finish(source)
         return {
             "new_story": snapshot.result.event_description,
             "event": snapshot.result.model_dump(),
         }
     except EventGenerationConflict as exc:
+        await asyncio.to_thread(discard_rewound_session, session, game_loop)
+        wait.finish(source, "failed")
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except HTTPException:
+        wait.finish(source, "failed")
+        raise
     except asyncio.TimeoutError as exc:
+        wait.finish(source, "timeout")
         raise HTTPException(status_code=504, detail="Story regeneration is still running") from exc
 
 
@@ -150,10 +177,10 @@ async def rewrite_story_stream(
 ):
     """Send progress and one complete, durably saved edit over SSE."""
     session = _require_session(game_id, user_id, story_request=request)
-    game_loop, source_branch = story_action_loop(session, request)
+    game_loop, source_branch = story_action_loop(session, request, identified_edit=bool(req.request_id))
     return StreamingResponse(
         stream_rewrite(
-            game_loop, game_id, session=session, source_branch=source_branch, **_rewrite_fields(req, session)
+            game_loop, game_id, session=session, source_branch=source_branch, **_rewrite_fields(req, session, request, game_loop)
         ),
         media_type="text/event-stream",
         headers={
@@ -186,7 +213,8 @@ async def regenerate_story_stream(
             detail="API contract probe should not trigger story regeneration",
         )
 
-    session = _require_session(game_id, user_id)
+    source_digest = _story_source(request)
+    session = _require_session(game_id, user_id, regeneration_source=source_digest or "")
     game_loop = session.game_loop
 
     # Parse Last-Event-ID for reconnection support
@@ -200,7 +228,7 @@ async def regenerate_story_stream(
         stream_regenerate(
             game_loop, game_id, session, last_event_id,
             regeneration_digest=_regeneration_digest(request, game_id, user_id),
-            source_digest=_story_source(request),
+            source_digest=source_digest,
         ),
         media_type="text/event-stream",
         headers={

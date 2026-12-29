@@ -125,6 +125,7 @@ class GameLoop(RoundSystemMixin):
         # Choice settlement and current-day replacement share one commit lock so
         # a slow rewrite/regeneration cannot resurrect an already-settled day.
         self._daily_mutation_lock = RLock()
+        self._deferred_days: Optional[dict[str, tuple[Any, ...]]] = None
 
     def set_quality_level(
         self,
@@ -211,6 +212,7 @@ class GameLoop(RoundSystemMixin):
         Returns:
             Loaded PlayerState
         """
+        self._deferred_days = None
         stored_game_id = state_dict.get("_game_id")
         if (
             isinstance(stored_game_id, int)
@@ -422,25 +424,58 @@ class GameLoop(RoundSystemMixin):
             and complete(value)
         )
 
-    def _retry_pending_daily_postprocessing(self) -> None:
-        """Queue recoverable daily enrichment without blocking save restore."""
-        pending = [
-            record
-            for record in self.player_state.day_history
-            if isinstance(record, dict)
+    @staticmethod
+    def _pending_daily_work(state: PlayerState) -> dict[str, tuple[Any, ...]]:
+        from src.game.daily_enrichment import settled_record_identity
+
+        return {
+            str(record["event_id"]): (
+                settled_record_identity(record),
+                record.get("postprocessing_status"),
+                record.get("postprocessing"),
+            )
+            for record in state.day_history
+            if isinstance(record, dict) and record.get("event_id")
             and (
                 record.get("postprocessing_status") in {"pending", "failed"}
                 or (record.get("postprocessing_status") == "complete"
-                    and needs_period_repair(self.player_state, record))
+                    and needs_period_repair(state, record))
             )
-        ]
+        }
+
+    def defer_daily_workers(self) -> None:
+        """A receipt lookup cannot spend the recovery budget for an earlier day."""
+        if self.player_state is not None and self.player_state.timeline_version == 2:
+            self._deferred_days = self._pending_daily_work(self.player_state)
+
+    @property
+    def has_deferred_workers(self) -> bool:
+        return self._deferred_days is not None
+
+    def resume_deferred_daily_workers(self, saved: PlayerState) -> bool:
+        """Claim once under the owning session's locks on an explicit game load."""
+        prior, self._deferred_days = self._deferred_days, None
+        if prior is None or self._period_cancelled.is_set():
+            return False
+        # Another worker may already have enriched the same chapter. Do not
+        # repeat that work or claim a later settlement's independent retry.
+        outstanding = self._pending_daily_work(saved)
+        self._retry_pending_daily_postprocessing({
+            key: source for key, source in prior.items() if outstanding.get(key) == source
+        })
+        return True
+
+    def _retry_pending_daily_postprocessing(
+        self, prior: Optional[dict[str, tuple[Any, ...]]] = None
+    ) -> None:
+        pending = self._pending_daily_work(self.player_state)
+        if prior is not None:
+            pending = {key: source for key, source in pending.items() if prior.get(key) == source}
         if not pending:
             return
         logger.info("Daily post-processing retry pending for %d day(s)", len(pending))
-        for record in pending:
-            event_id = str(record.get("event_id") or "")
-            if event_id:
-                self._queue_daily_postprocessing(event_id)
+        for event_id in pending:
+            self._queue_daily_postprocessing(event_id)
 
     def _queue_daily_postprocessing(self, event_id: str) -> None:
         """Submit non-blocking summary/world extraction for one committed day."""

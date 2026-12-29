@@ -13,17 +13,18 @@ from sqlalchemy.orm import Session
 
 from src.ai.prompt_sanitizer import sanitize_user_input
 from src.api.schemas import PortraitCandidateBatchResponse, PortraitCandidateSlotResponse
+from src.database.collection_snapshot import record_publication
 from src.database.models import (Game, GameState, Image, PortraitCandidateBatch,
                                  PortraitCandidateSlot, PortraitImageGenerationJob,
                                  PortraitSelection, SessionLocal)
 from src.observability.request_context import bind_current_context, current_request_context
-from src.services.image.ownership import StoredImage
+from src.services.image.ownership import StoredImage, snapshot_image_ids
 from src.services.image_service import ImageService
 from src.services.portrait_image_jobs import (
     _attempt_identity, _claim_portrait_job, _job_diagnostic_fields,
     _origin_is_current, _record_job_failure, _safe_failure,
 )
-from src.services.portrait_selection import selected_portrait, set_default_portrait
+from src.services.portrait_selection import selected_portrait, selected_portrait_id, set_default_portrait
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,7 @@ def _snapshot(db, game):
     era, description = _candidate_visuals(settings)
     return {
         "operation": "candidate_batch", "game_id": game.game_id,
+        **({"save_branch": state["save_branch"]} if state.get("save_branch") else {}),
         "snapshot_version": 2, "origin_revision": revision,
         "name": state.get("player_name") or identity.get("name") or "主角",
         "era": era, "description": description, "character_settings": settings,
@@ -141,7 +143,7 @@ def enqueue_candidate_batch(db: Session, user_id: int, game_id: int, mode: str):
     active = _active_batch(db, game_id)
     if active is not None:
         existing = db.get(PortraitImageGenerationJob, active.job_id)
-        if active.origin_revision == revision:
+        if active.origin_revision == revision and _origin_is_current(db, existing):
             db.commit()
             return existing
         _supersede(db, existing, active)
@@ -151,7 +153,7 @@ def enqueue_candidate_batch(db: Session, user_id: int, game_id: int, mode: str):
         previous = db.query(PortraitCandidateBatch).filter_by(
             game_id=game_id, origin_revision=revision, mode="initial",
         ).order_by(PortraitCandidateBatch.batch_id.desc()).first()
-        if previous is not None:
+        if previous is not None and _origin_is_current(db, db.get(PortraitImageGenerationJob, previous.job_id)):
             # Failed slots are retried explicitly; a lost enqueue response must
             # never start a second paid batch for the same origin.
             db.commit()
@@ -217,23 +219,25 @@ def candidate_batch_state(db, game_id, user_id):
     _owned_game(db, game_id, user_id)
     batch = db.query(PortraitCandidateBatch).filter_by(game_id=game_id, user_id=user_id).order_by(
         PortraitCandidateBatch.batch_id.desc()).first()
-    if batch is None or not _origin_is_current(db, db.get(PortraitImageGenerationJob, batch.job_id)):
-        # Read-only recovery exposes only the current origin. A stale completed
-        # batch is not evidence that a new-origin POST was accepted.
-        return None
-    return _batch_state(db, batch)
+    return _batch_state(db, batch, polling=True) if batch is not None else None
 
 
-def _batch_state(db, batch):
+def _batch_state(db, batch, *, polling=False):
     job = db.get(PortraitImageGenerationJob, batch.job_id)
     slots = db.query(PortraitCandidateSlot).filter_by(batch_id=batch.batch_id).order_by(
         PortraitCandidateSlot.slot_index).all()
-    selected = selected_portrait(db, batch.game_id)
+    selected_id = selected_portrait_id(db, batch.game_id)
+    # A rewind can replace the selection while the slots are being read.
+    if not _origin_is_current(db, job):
+        # A previous branch's completed batch cannot acknowledge a new POST.
+        if polling:
+            return None
+        raise HTTPException(status_code=409, detail="存档已更新，请刷新后重试")
     return PortraitCandidateBatchResponse(
         batch_id=batch.batch_id, job_id=job.job_id, game_id=batch.game_id,
         mode=batch.mode, origin_revision=batch.origin_revision, status=job.status,
         completed_count=sum(slot.status == "ready" for slot in slots),
-        selected_image_id=selected.image_id if selected else None,
+        selected_image_id=selected_id,
         error_code=job.error_code, error_message=job.error_message,
         slots=[PortraitCandidateSlotResponse(
             slot_index=s.slot_index, status=s.status, image_id=s.image_id, error_code=s.error_code
@@ -272,9 +276,12 @@ def _discard_stale_candidate_images(db, batch, image_service_factory):
              and (image.metadata_json or {}).get("batch_id") == batch.batch_id]
     if not stale:
         return
-    retired = [StoredImage.capture(image) for image in stale]
+    retained = snapshot_image_ids(db, batch.game_id, map(StoredImage.capture, stale))
+    retired = []
     for image in stale:
-        db.delete(image)
+        if image.image_id not in retained:
+            retired.append(StoredImage.capture(image))
+            db.delete(image)
     db.commit()
     image_service_factory(db).delete_image_files(retired)
 
@@ -352,6 +359,7 @@ def _process_candidate_slot(job_id, index, *, session_factory, image_service_fac
                 or image.entity_key != "player_main"
             ):
                 raise ValueError("invalid saved candidate")
+            record_publication(image, request.get("save_branch"))
             image.is_active = True
             slot.status, slot.image_id, slot.error_code = "ready", image_id, None
             # Preserve an old game's usable portrait through a fresh batch.

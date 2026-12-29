@@ -368,3 +368,222 @@ def test_daily_load_does_not_enqueue_current_event_with_generated_placeholder_id
 
     with sessions() as observer:
         assert observer.query(DailyWorldProjection).count() == 0
+
+
+@pytest.fixture
+def daily_projection_provider(monkeypatch):
+    """The default worker uses the real OpenAI SDK, pointed at this local endpoint."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from config.settings import settings
+
+    requests = []
+    response = {"failure": None}
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append(self.path)
+            reason = response["failure"]
+            status = 503 if reason == "503" else 200
+            if status == 503:
+                data = {"error": {"type": "server_error", "message": "Unavailable"}}
+            else:
+                payload = {
+                    "story_patch": {},
+                    "option_patches": {
+                        "0": {"fact_updates": ["已登上小船。"]},
+                        "1": {"fact_updates": ["沿岸寻找船主。"]},
+                    },
+                }
+                data = {
+                    "id": "local-projection",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": request["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": reason or "stop",
+                            "message": {"role": "assistant", "content": json.dumps(payload)},
+                        }
+                    ],
+                }
+            content = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+    with HTTPServer(("127.0.0.1", 0), Endpoint) as server:
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        monkeypatch.setenv("E2E_DETERMINISTIC_STORY", "0")
+        monkeypatch.setenv("ENABLE_MODEL_FALLBACK", "1")
+        monkeypatch.setenv("ENABLE_TRUNCATION_RECOVERY", "1")
+        monkeypatch.setattr(settings, "OPENAI_API_KEY", "loopback-only")
+        monkeypatch.setattr(
+            settings, "OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1"
+        )
+        monkeypatch.setattr(settings, "OPENAI_MODEL", "deepseek-v4-flash")
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield response, requests
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.fixture
+def daily_projection_game(temp_db_file, monkeypatch):
+    from src.database.models import SessionLocal
+    from src.database.state_repository import StateRepository
+
+    engine, _ = temp_db_file
+    monkeypatch.setitem(SessionLocal.kw, "bind", engine)
+    with SessionLocal.begin() as session:
+        game = Game(initial_state={}, language="zh")
+        session.add(game)
+        session.flush()
+        game_id = int(game.game_id)
+    return game_id, StateRepository()
+
+
+@pytest.mark.parametrize(
+    "failure, error", [("503", "provider_error"), ("length", "provider_truncated")]
+)
+@pytest.mark.parametrize("settled_first", [True, False])
+def test_projection_reserves_each_transport_attempt_and_only_applies_a_complete_response(
+    daily_projection_provider, daily_projection_game, failure, error, settled_first
+):
+    from datetime import datetime, timedelta
+
+    from src.database.models import DailyWorldProjectionAttempt, GameState, SessionLocal
+    from src.game.round.daily_choice_processor import DailyChoiceProcessor
+    from src.services.daily_world_projection import RETRY_DELAYS
+
+    response, requests = daily_projection_provider
+    response["failure"] = failure
+    game_id, repository = daily_projection_game
+    event = _event()
+    state = _state(event)
+    assert repository.save_game_progress(game_id, state)
+    now = (datetime.utcnow() + timedelta(days=1)).replace(hour=12)
+    service = DailyWorldProjectionService(now_fn=lambda: now)
+    service.ensure_world_projection(game_id, event, state)
+
+    def settle():
+        processor = DailyChoiceProcessor(
+            player_state_getter=lambda: state,
+            game_id_getter=lambda: game_id,
+            current_event_getter=lambda: event,
+            current_event_setter=lambda value: setattr(state, "current_event_data", value),
+            language_getter=lambda: "zh",
+            projection_lookup=service.lookup_choice_projection,
+        )
+        processor.make_choice(
+            event_id=event.event_id,
+            revision=event.revision,
+            option_index=1,
+            persist_callback=lambda candidate: repository.save_game_progress(game_id, candidate),
+        )
+
+    if settled_first:
+        settle()
+    assert service.run_once() == 1
+    assert requests == ["/v1/chat/completions"]
+    with SessionLocal() as session:
+        row = session.query(DailyWorldProjection).one()
+        attempt = session.query(DailyWorldProjectionAttempt).one()
+        assert row.attempt_count == 1 and row.status == "failed_retryable"
+        assert row.next_attempt_at == now + timedelta(seconds=RETRY_DELAYS[0])
+        assert attempt.finished_at and attempt.outcome == "extraction_error"
+        assert attempt.error_code == error
+        saved = session.query(GameState).order_by(GameState.state_id.desc()).first().state_json
+        assert saved["world_projection_state"]["applied_sources"] == []
+        if settled_first:
+            assert saved["day_history"][0]["world_projection_status"] == "pending"
+        else:
+            assert saved["current_event_data"]["event_id"] == event.event_id
+    response["failure"] = None
+    assert service.run_once() == 0
+    assert len(requests) == 1
+    now += timedelta(seconds=RETRY_DELAYS[0])
+    assert service.run_once() == 1
+    if not settled_first:
+        settle()
+        service.apply_ready_for_game(game_id)
+    with SessionLocal() as session:
+        row = session.query(DailyWorldProjection).one()
+        assert row.attempt_count == len(requests) == 2
+        attempts = session.query(DailyWorldProjectionAttempt).order_by(
+            DailyWorldProjectionAttempt.attempt_id
+        )
+        assert [a.outcome for a in attempts] == ["extraction_error", "success"]
+        assert row.status == "applied"
+        saved = session.query(GameState).order_by(GameState.state_id.desc()).first().state_json
+        assert saved["day_history"][0]["world_projection_status"] == "applied"
+        layer = saved["world_projection_state"]
+        assert [item["option_index"] for item in layer["applied_sources"]] == [1]
+        assert [item["fact"] for item in layer["world"]["fact_updates"]] == ["沿岸寻找船主。"]
+
+
+def test_projection_stops_at_failure_and_daily_limits_then_resumes_next_day(
+    daily_projection_provider, daily_projection_game
+):
+    from datetime import datetime, timedelta, timezone
+
+    from src.database.models import DailyWorldProjectionAttempt, SessionLocal
+    from src.services.daily_world_projection import (
+        MAX_DAILY_MODEL_CALLS,
+        MAX_FAILED_EXTRACTION_ATTEMPTS,
+        RETRY_DELAYS,
+    )
+
+    response, requests = daily_projection_provider
+    response["failure"] = "503"
+    game_id, repository = daily_projection_game
+    now = (datetime.now(timezone.utc) + timedelta(days=1)).replace(
+        hour=4, minute=0, second=0, microsecond=0
+    )
+    midnight = now + timedelta(hours=12)  # Shanghai 00:00 is 16:00 UTC.
+    service = DailyWorldProjectionService(now_fn=lambda: now, time_zone="Asia/Shanghai")
+
+    # First revision exhausts its five attempts. A rewrite can use only the
+    # remaining three game-wide slots until the next local calendar day.
+    for revision in (1, 2):
+        event = _event(revision)
+        state = _state(event)
+        assert repository.save_game_progress(game_id, state)
+        service.ensure_replacement_world_projection(game_id, event, state)
+        for delay in RETRY_DELAYS[:MAX_FAILED_EXTRACTION_ATTEMPTS]:
+            assert service.run_once() == 1
+            now += timedelta(seconds=delay)
+            with SessionLocal() as session:
+                row = session.query(DailyWorldProjection).filter_by(revision=revision).one()
+                assert len(requests) == session.query(DailyWorldProjectionAttempt).count()
+                if row.error_code == "daily_call_cap":
+                    assert row.next_attempt_at == midnight.replace(tzinfo=None)
+                    break
+        if revision == 1:
+            assert row.status == "degraded_unknown"
+            assert len(requests) == MAX_FAILED_EXTRACTION_ATTEMPTS
+            assert service.run_once() == 0
+    assert row.error_code == "daily_call_cap"
+    assert len(requests) == MAX_DAILY_MODEL_CALLS
+    now = midnight - timedelta(microseconds=1)
+    assert service.run_once() == 0
+    response["failure"] = None
+    now = midnight
+    assert service.run_once() == 1
+    with SessionLocal() as session:
+        row = session.query(DailyWorldProjection).filter_by(revision=2).one()
+        assert row.status == "ready"
+        assert (
+            len(requests)
+            == session.query(DailyWorldProjectionAttempt).count()
+            == MAX_DAILY_MODEL_CALLS + 1
+        )

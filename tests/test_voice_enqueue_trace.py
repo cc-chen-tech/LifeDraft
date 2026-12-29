@@ -11,7 +11,8 @@ from sqlalchemy import event
 from src.api.deps import create_token, get_session
 from src.api.main import AuditLogMiddleware
 from src.api.routers.voice_reading import router
-from src.database.models import VoiceReadingJob
+from src.database.models import VoiceReadingJob, User
+from src.services.story_voice_reading import normalize_text_hash, paragraph_hash
 from src.services.story_tts_provider import DeterministicTTSProvider
 from src.services.story_voice_worker import StoryVoiceWorker
 from tests.test_story_voice_recovery import request, voice_db as _voice_db
@@ -149,3 +150,37 @@ def test_failed_enqueue_commit_records_failure_without_success_or_durable_job(
     )
     assert "private database" not in str(failed)
     assert "sk-secret" not in str(failed)
+
+
+def test_read_includes_only_the_listeners_matching_bookmark(voice_db, monkeypatch):
+    with voice_db() as db:
+        db.add(User(user_id=2, private_id="other", public_id="other", display_name="Other"))
+        db.commit()
+    app = voice_app(voice_db, monkeypatch)
+    paragraphs = ["过场结束了。", "屋里传来脚步声。"]
+    text = "\n\n".join(paragraphs)
+    context = {
+        "source_type": "current_story", "game_id": 998, "week": 1, "round_number": 1,
+        "day_index": 1, "stage": "event", "text": text, "text_hash": normalize_text_hash(text),
+    }
+    request = {"context": context, "voice_id": "warm_female", "include_progress": True}
+    bookmark = {
+        "game_id": 998, "day_index": 1, "voice_id": "warm_female", "speed": 1.0,
+        "text_hash": paragraph_hash(paragraphs), "paragraph_index": 1, "position_ms": 800,
+    }
+    with TestClient(app) as client:
+        client.cookies.set("auth_token", create_token(1))
+        read = "/api/voice-reading/read"
+        first = client.post(read, json=request).json()
+        assert first["progress"] is None
+        assert client.patch("/api/voice-reading/progress", json=bookmark).status_code == 200
+        resumed = client.post(read, json=request).json()
+        assert resumed["job_id"] == first["job_id"]
+        assert resumed["progress"]["position_ms"] == 800
+        assert resumed["progress"]["paragraph_index"] == 1
+        assert client.post(read, json={**request, "speed": 1.5}).json()["progress"] is None
+        context["text"] = " ".join(paragraphs)
+        assert client.post(read, json=request).json()["progress"] is None
+        context["text"] = text
+        client.cookies.set("auth_token", create_token(2))
+        assert client.post(read, json=request).json()["progress"] is None

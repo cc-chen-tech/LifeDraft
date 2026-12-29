@@ -257,7 +257,7 @@ def test_expert_length_drift_keeps_story_and_three_options(
     assert len(event.options) == 3
 
 
-def test_failed_shape_repair_recovers_latest_story_and_three_options(
+def test_option_deadline_keeps_a_qualified_story_without_reopening_prose(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "false")
@@ -276,9 +276,8 @@ def test_failed_shape_repair_recovers_latest_story_and_three_options(
         option_generator=FailingOptionGenerator(),
     )
 
-    # Expert mode spends its full three-request story budget before accepting
-    # the best warning-only candidate with deterministic fallback options.
-    assert client.calls == 3
+    # A failed option request is not a reason to regenerate accepted prose.
+    assert client.calls == 1
     assert event.event_description == story
     assert len(event.options) == 3
 
@@ -333,7 +332,9 @@ def test_successful_shape_repair_becomes_latest_fallback_story(
 ) -> None:
     monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "false")
     monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
-    overlong_story = _story_with_length(1329)
+    # Use an actual hard limit, not a failed options request, to request a repair.
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "true")
+    overlong_story = _story_with_length(1401)
     repaired_story = _story_with_length(900).replace("林岚", "周宁", 1)
 
     event = StoryGenerator(
@@ -357,7 +358,8 @@ def test_fallback_uses_latest_complete_story_not_longest_story(
 ) -> None:
     monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
     monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
-    longer_first_story = _story_with_length(1000)
+    # Force a real content repair before the option deadline.
+    longer_first_story = "任务完成，情绪值+10，" + _story_with_length(1000)
     latest_complete_story = _story_with_length(900).replace("林岚", "周宁", 1)
     generator = StoryGenerator(
         SequenceThenFailClient([longer_first_story, latest_complete_story]),

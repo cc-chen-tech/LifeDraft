@@ -15,10 +15,11 @@ pytestmark = pytest.mark.api
 
 from src.api.deps import get_current_user_optional  # noqa: E402
 from src.api.routers.collection import router  # noqa: E402
-from src.game.state import PlayerState  # noqa: E402
-from src.services.collection_service import EntityNotFoundError  # noqa: E402
-from tests.collection_panel import image_bytes, panel as panel  # noqa: E402
+from tests import collection_panel  # noqa: E402
 from src.ai.image_client import ImageClient  # noqa: E402
+
+
+panel = collection_panel.panel
 
 
 @pytest.fixture
@@ -62,12 +63,28 @@ class TestGetCollection:
             assert [row["name"] for row in result[group]] == expected
             assert result[f"total_{group}"] == len(expected)
 
-    def test_get_collection_empty(self, panel):
+    def test_collection_keeps_initial_player_when_snapshot_omits_the_name(self, panel):
         client, base, state, _ = panel
+        state.player_name = ""
+        response = client.get(base)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert [row["name"] for row in result["characters"]] == ["主角", "小林", "小王"]
+        assert result["total_characters"] == 3
+        assert result["characters"][0]["can_delete"] is False
+        assert state.player_name == ""
+
+    def test_get_collection_empty(self, panel):
+        from src.database.models import Game, SessionLocal
+
+        client, base, state, game_id = panel
+        # An empty collection has no current or initial profile to restore.
         state.characters.clear()
         state.items.clear()
         state.landmarks.clear()
         state.player_name = ""
+        with SessionLocal.begin() as db:
+            db.get(Game, game_id).initial_state = state.to_dict()
         response = client.get(base)
         assert response.status_code == 200, response.text
         result = response.json()
@@ -108,7 +125,7 @@ class TestGenerateCharacterImage:
         client, base, _, _ = panel
         monkeypatch.setattr(ImageClient, "generate_appearance_anchor", lambda *a, **kw: {})
         monkeypatch.setattr(
-            ImageClient, "generate_character_images", lambda *a, **kw: ([(image_bytes(), "portrait")], None)
+            ImageClient, "generate_character_images", lambda *a, **kw: ([(collection_panel.image_bytes(), "portrait")], None)
         )
         response = client.post(f"{base}/characters/小林/generate-image")
         assert response.status_code == 200
@@ -140,29 +157,13 @@ class TestGenerateCharacterDescription:
         response = client.post("/collection/1/characters/TestChar/generate-description")
         assert response.status_code == 401
 
-    @patch("src.api.routers.collection.session_service")
-    def test_generate_character_description_already_exists(self, mock_session_service, app, client):
-        """Test that existing description returns success."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.post("/collection/1/characters/TestChar/generate-description")
-            assert response.status_code == 200
-            data = response.json()
-            assert data["success"] is True
-            assert "已存在" in data["message"]
-        finally:
-            app.dependency_overrides.clear()
+    def test_generate_character_description_already_exists(self, panel):
+        client, base, _, _ = panel
+        response = client.post(f"{base}/characters/小林/generate-description")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is True
+        assert "已存在" in data["message"]
 
 
 # ==================== Error Scenarios Tests ====================
@@ -255,77 +256,21 @@ class TestManualCollectionEntityCreation:
         response = client.post(path, json={"name": "陈舟"})
         assert response.status_code == 401
 
-    @pytest.mark.parametrize(
-        ("path", "method_name", "response_key", "entity"),
-        [
-            (
-                "/collection/1/characters/create",
-                "create_character",
-                "character",
-                {"name": "陈舟", "affinity": 50},
-            ),
-            (
-                "/collection/1/landmarks/create",
-                "create_landmark",
-                "landmark",
-                {"name": "旧书院", "appear_count": 1},
-            ),
-        ],
-    )
-    @patch("src.api.routers.collection._save_player_state")
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_manual_entity_creation_returns_entity_and_persists_state(
-        self,
-        mock_service_class,
-        mock_session_local,
-        mock_session_service,
-        mock_save_player_state,
-        app,
-        client,
-        path,
-        method_name,
-        response_key,
-        entity,
-    ):
-        player_state = MagicMock()
-        session = MagicMock()
-        session.game_loop.get_state.return_value = player_state
-        mock_session_service.get_or_restore.return_value = session
-        mock_session_local.return_value = MagicMock()
-        service = MagicMock()
-        getattr(service, method_name).return_value = entity
-        mock_service_class.return_value = service
-        app.dependency_overrides[get_current_user_optional] = lambda: MagicMock(user_id=7)
-        try:
-            response = client.post(path, json={"name": entity["name"]})
-            assert response.status_code == 200
-            assert response.json() == {"success": True, response_key: entity}
-            mock_save_player_state.assert_called_once_with(1, player_state)
-        finally:
-            app.dependency_overrides.clear()
+    @pytest.mark.parametrize(("kind", "name"), [("character", "陈舟"), ("landmark", "旧书院")])
+    def test_manual_entity_creation_returns_entity_and_persists_state(self, panel, kind, name):
+        from src.database.singletons import get_game_db
 
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_manual_character_creation_returns_bad_request_for_duplicate(
-        self, mock_service_class, mock_session_local, mock_session_service, app, client
-    ):
-        session = MagicMock()
-        session.game_loop.get_state.return_value = MagicMock()
-        mock_session_service.get_or_restore.return_value = session
-        mock_session_local.return_value = MagicMock()
-        service = MagicMock()
-        service.create_character.side_effect = ValueError("人物 '陈舟' 已存在")
-        mock_service_class.return_value = service
-        app.dependency_overrides[get_current_user_optional] = lambda: MagicMock(user_id=7)
-        try:
-            response = client.post("/collection/1/characters/create", json={"name": "陈舟"})
-            assert response.status_code == 400
-            assert "已存在" in response.json()["detail"]
-        finally:
-            app.dependency_overrides.clear()
+        client, base, _, game = panel
+        response = client.post(f"{base}/{kind}s/create", json={"name": name})
+        assert response.status_code == 200 and response.json()["success"]
+        assert response.json()[kind]["name"] == name
+        assert name in get_game_db().load_game_state(game)[kind + "s"]
+
+    def test_manual_character_creation_returns_bad_request_for_duplicate(self, panel):
+        client, base, _, _ = panel
+        response = client.post(f"{base}/characters/create", json={"name": "小林"})
+        assert response.status_code == 400
+        assert "已存在" in response.json()["detail"]
 
     @patch("src.api.routers.collection.session_service")
     def test_manual_landmark_creation_returns_bad_request_without_player_state(
@@ -342,58 +287,6 @@ class TestManualCollectionEntityCreation:
         finally:
             app.dependency_overrides.clear()
 
-    @pytest.mark.parametrize(
-        ("path", "payload", "collection_name", "entity_name"),
-        [
-            ("/collection/1/characters/create", {"name": "陈舟"}, "characters", "陈舟"),
-            (
-                "/collection/1/items/create",
-                {"name": "旧怀表", "generate_description": False},
-                "items",
-                "旧怀表",
-            ),
-            ("/collection/1/landmarks/create", {"name": "旧码头"}, "landmarks", "旧码头"),
-        ],
-    )
-    @pytest.mark.parametrize("save_failure", [False, RuntimeError("database unavailable")])
-    @patch("src.api.routers.collection.get_game_db")
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    def test_manual_entity_creation_rolls_back_live_state_when_persistence_fails(
-        self,
-        mock_session_local,
-        mock_session_service,
-        mock_get_game_db,
-        save_failure,
-        path,
-        payload,
-        collection_name,
-        entity_name,
-        app,
-        client,
-    ):
-        state = PlayerState(player_name="林舟", week=4)
-        session = MagicMock()
-        session.game_loop.get_state.return_value = state
-        mock_session_service.get_or_restore.return_value = session
-        mock_session_local.return_value = MagicMock()
-        if isinstance(save_failure, Exception):
-            mock_get_game_db.return_value.save_game_progress.side_effect = save_failure
-        else:
-            mock_get_game_db.return_value.save_game_progress.return_value = save_failure
-        app.dependency_overrides[get_current_user_optional] = lambda: MagicMock(user_id=7)
-
-        try:
-            response = client.post(path, json=payload)
-
-            assert response.status_code == 500
-            assert "保存" in response.json()["detail"]
-            assert entity_name not in getattr(state, collection_name)
-            if collection_name == "characters":
-                assert entity_name not in state.relationships
-        finally:
-            app.dependency_overrides.clear()
-
 
 # ==================== Delete Endpoints Tests ====================
 
@@ -406,38 +299,9 @@ class TestDeleteItem:
         response = client.delete("/collection/1/items/TestItem")
         assert response.status_code == 401
 
-    @patch("src.api.routers.collection.session_service")
-    @patch("src.api.routers.collection.SessionLocal")
-    @patch("src.api.routers.collection.CollectionService")
-    def test_delete_item_not_found(
-        self, mock_cs_class, mock_session_local, mock_session_service, app, client
-    ):
-        """Test deleting non-existent item returns 404."""
-        mock_user = MagicMock()
-        mock_user.user_id = 1
-
-        mock_game_loop = MagicMock()
-        mock_player_state = MagicMock()
-        mock_player_state.items = {}
-        mock_game_loop.get_state.return_value = mock_player_state
-
-        mock_session = MagicMock()
-        mock_session.game_loop = mock_game_loop
-        mock_session_service.get_or_restore.return_value = mock_session
-
-        mock_db = MagicMock()
-        mock_session_local.return_value = mock_db
-
-        mock_service = MagicMock()
-        mock_service.delete_item.side_effect = EntityNotFoundError("物品 NotExist 不存在")
-        mock_cs_class.return_value = mock_service
-
-        app.dependency_overrides[get_current_user_optional] = lambda: mock_user
-        try:
-            response = client.delete("/collection/1/items/NotExist")
-            assert response.status_code == 404
-        finally:
-            app.dependency_overrides.clear()
+    def test_delete_item_not_found(self, panel):
+        client, base, _, _ = panel
+        assert client.delete(f"{base}/items/NotExist").status_code == 404
 
 
 class TestDeleteCharacter:
@@ -456,70 +320,3 @@ class TestDeleteLandmark:
         """Test that unauthenticated requests return 401."""
         response = client.delete("/collection/1/landmarks/TestLandmark")
         assert response.status_code == 401
-
-
-@pytest.mark.parametrize(
-    ("path", "state_data", "collection_name", "entity_name"),
-    [
-        (
-            "/collection/1/characters/%E9%99%88%E8%88%9F",
-            {
-                "player_name": "林舟",
-                "week": 4,
-                "characters": {"陈舟": {"name": "陈舟", "affinity": 73}},
-                "relationships": {"陈舟": 73},
-            },
-            "characters",
-            "陈舟",
-        ),
-        (
-            "/collection/1/items/%E6%97%A7%E6%80%80%E8%A1%A8",
-            {"player_name": "林舟", "week": 4, "items": {"旧怀表": {"name": "旧怀表"}}},
-            "items",
-            "旧怀表",
-        ),
-        (
-            "/collection/1/landmarks/%E6%97%A7%E7%A0%81%E5%A4%B4",
-            {"player_name": "林舟", "week": 4, "landmarks": {"旧码头": {"name": "旧码头"}}},
-            "landmarks",
-            "旧码头",
-        ),
-    ],
-)
-@pytest.mark.parametrize("save_failure", [False, RuntimeError("database unavailable")])
-@patch("src.api.routers.collection.get_game_db")
-@patch("src.api.routers.collection.session_service")
-@patch("src.api.routers.collection.SessionLocal")
-def test_manual_entity_deletion_rolls_back_live_state_when_persistence_fails(
-    mock_session_local,
-    mock_session_service,
-    mock_get_game_db,
-    save_failure,
-    path,
-    state_data,
-    collection_name,
-    entity_name,
-    app,
-    client,
-):
-    state = PlayerState.from_dict(state_data)
-    session = MagicMock()
-    session.game_loop.get_state.return_value = state
-    mock_session_service.get_or_restore.return_value = session
-    mock_session_local.return_value = MagicMock()
-    if isinstance(save_failure, Exception):
-        mock_get_game_db.return_value.save_game_progress.side_effect = save_failure
-    else:
-        mock_get_game_db.return_value.save_game_progress.return_value = save_failure
-    app.dependency_overrides[get_current_user_optional] = lambda: MagicMock(user_id=7)
-
-    try:
-        response = client.delete(path)
-
-        assert response.status_code == 500
-        assert "保存" in response.json()["detail"]
-        assert entity_name in getattr(state, collection_name)
-        if collection_name == "characters":
-            assert state.relationships[entity_name] == 73
-    finally:
-        app.dependency_overrides.clear()

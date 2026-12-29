@@ -7,7 +7,10 @@ and yearly summaries.
 import json
 import logging
 import re as _re
+import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+
+import openai
 
 from src.ai.budgets import (
     InformationBudget,
@@ -15,10 +18,11 @@ from src.ai.budgets import (
     measure_narrative_length,
     resolve_information_budget,
 )
-from src.ai.client import AIClient
+from src.ai.client import AIClient, AIResponseTruncatedError
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.system_prompts import get_system_prompt
 from src.ai.summary_quality import usable_summary
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.utils import extract_json
 from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, pack
 from src.utils.financial_narrative import sanitize_authoritative_financial_clauses
@@ -27,6 +31,8 @@ if TYPE_CHECKING:
     from src.game.world_projection_schema import WorldProjectionPayload
 
 logger = logging.getLogger(__name__)
+
+_PROJECTION_ATTEMPT_SECONDS = 60
 
 
 _ZH_SENTENCE_PATTERN = _re.compile(r"[^。！？!?]+[。！？!?](?:[”’\"']*)", _re.UNICODE)
@@ -418,11 +424,13 @@ class SummaryGenerator:
                         "habit_updates": [],
                     }
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
-        logger.error("compress_story failed after 2 attempts, using sentence fallback")
+        logger.error("compress_story failed, using sentence fallback")
         fallback = self._safe_fallback(story, language)
         return {
             "summary": fallback,
@@ -525,12 +533,14 @@ class SummaryGenerator:
                         "storyline_updates": [],
                     }
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[Narrative] compress_narrative failed after 2 attempts, using sentence fallback"
+            "[Narrative] compress_narrative failed, using sentence fallback"
         )
         fallback = self._safe_fallback(story, language)
         return {
@@ -616,12 +626,14 @@ class SummaryGenerator:
                 last_error = f"JSON解析失败，返回类型: {type(data).__name__}"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[WorldExtract] extract_world_updates failed after 2 attempts, returning empty"
+            "[WorldExtract] extract_world_updates failed, returning empty"
         )
         return {**_empty_result, "extraction_failed": True}
 
@@ -633,6 +645,7 @@ class SummaryGenerator:
         *,
         language: str = "zh",
         retry_count: int = 2,
+        reduced_tokens: bool = False,
     ) -> "WorldProjectionPayload":
         """Extract a typed daily projection without converting failures to empty data."""
         from config.prompts import get_daily_world_projection_prompt
@@ -653,8 +666,12 @@ class SummaryGenerator:
                     system_prompt=system_prompt,
                     user_prompt=prompt,
                     temperature=0.5,
-                    max_tokens=4096,
+                    max_tokens=4000 if reduced_tokens else 4096,
                     thinking=False,
+                    # One reservation funds one request. A deadline disables
+                    # transport retries, token fallback and model switching.
+                    request_deadline=time.monotonic() + _PROJECTION_ATTEMPT_SECONDS,
+                    response_format={"type": "json_object"},
                     allow_truncation_recovery=False,
                 )
                 if not isinstance(data, dict):
@@ -668,6 +685,22 @@ class SummaryGenerator:
                 return validate_projection_payload(data, story, options, tracked_state)
             except WorldProjectionExtractionError as exc:
                 last_error = exc
+            except AIResponseTruncatedError:
+                last_error = WorldProjectionExtractionError(
+                    "Daily world projection reached the output limit",
+                    code="provider_truncated",
+                )
+            except openai.APIStatusError as exc:
+                if exc.response.headers.get("x-should-retry") == "false":
+                    raise WorldProjectionExtractionError(
+                        "Daily world projection retry denied", code="provider_retry_denied"
+                    ) from exc
+                rejected = exc.code == "invalid_max_tokens"
+                reduced_tokens = reduced_tokens or rejected
+                last_error = WorldProjectionExtractionError(
+                    "Daily world projection provider rejected the request",
+                    code="provider_max_tokens_rejected" if rejected else "provider_error",
+                )
             except TimeoutError as exc:
                 last_error = WorldProjectionExtractionError(
                     f"Daily world projection provider timed out: {exc}",
@@ -765,12 +798,14 @@ class SummaryGenerator:
                 last_error = f"JSON缺少summary字段，返回keys: {list(data.keys()) if data else 'None'}"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[CombinedPostprocess] failed after 2 attempts; returning deterministic fallback"
+            "[CombinedPostprocess] failed, returning deterministic fallback"
         )
         fallback = self._safe_fallback(story, language)
         return {
@@ -853,11 +888,13 @@ class SummaryGenerator:
                 last_error = "JSON解析失败，未能提取有效结果"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = type(e).__name__
 
         # Fallback
-        logger.error("generate_weekly_summary failed after 2 attempts, using fallback")
+        logger.error("generate_weekly_summary failed, using fallback")
         return {
             "summary": (
                 "本周平静地度过了。"

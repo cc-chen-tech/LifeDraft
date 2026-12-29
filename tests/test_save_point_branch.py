@@ -497,6 +497,7 @@ def local_generation(monkeypatch, request):
 async def test_confirmed_rewind_can_generate_and_persist_once(local_generation, route, daily):
     from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
     from src.api.services.generation_snapshot import GenerationSnapshot
+    from src.game.story_edit import story_source_digest
     from tests.story_commit_fixture import OPTIONS, PROSE
 
     replace = route.startswith("regenerate")
@@ -520,11 +521,16 @@ async def test_confirmed_rewind_can_generate_and_persist_once(local_generation, 
                         "event_description"
                     ] == ORIGINAL
                 assert not local_generation
+                headers = {}
+                if replace:
+                    headers["X-Story-Source-SHA256"] = story_source_digest(
+                        session.game_loop.current_event, session.game_loop.player_state.save_branch
+                    )
                 if route in {"event", "regenerate-stream"}:
-                    generated = await api.get(url + "/" + route)
+                    generated = await api.get(url + "/" + route, headers=headers)
                     assert "event: complete" in generated.text
                 else:
-                    generated = await api.post(url + "/" + route, json={"language": "zh"})
+                    generated = await api.post(url + "/" + route, json={"language": "zh"}, headers=headers)
                 assert generated.status_code == 200
                 saved = snapshots(game_id)[-1]["current_event_data"]
                 assert saved["event_description"] == PROSE
@@ -714,7 +720,9 @@ finally:
         with before_provider_reply(loop, confirm_in_separate_process):
             _run_daily_regeneration_operation(op, loop, game_id, active)
         assert local_generation and not calls and committed
-        assert not active.retired
+        # The replacement failed, but the other worker's restore succeeded.
+        # Reload the durable branch even if the provider failed before saving.
+        assert active.retired and session_store.get(game_id, user) is None
         assert committed[-1]["current_event_data"]["revision"] == 1
         assert snapshots(game_id) == committed
         assert op.status == "failed" and op.snapshot_after(0).result is None
@@ -817,11 +825,17 @@ async def test_daily_choice_cursor_only_reads_a_committed_receipt(local_generati
             assert (await api.post(
                 url + "/confirm-save-point", headers={"If-Match": reply.headers["etag"]}
             )).json()["success"]
-            first = await api.post(url + "/choice", json=payload)
+            first = await api.post(
+                url + "/choice", json=payload,
+                headers={"X-Story-Source-Branch": session.game_loop.player_state.save_branch},
+            )
             session.game_loop._daily_postprocessor.shutdown(wait=True)
             before = snapshots(game_id)
             assert "event: complete" in first.text and len(before[-1]["day_history"]) == 1
             assert len(local_generation) == 3 and not calls
+            stale = await api.post(url + "/choice", json=payload, headers=headers)
+            assert stale.status_code == 409 and "event: complete" not in stale.text
+            headers["X-Story-Source-Branch"] = session.game_loop.player_state.save_branch
             same = await api.post(url + "/choice", json=payload, headers=headers)
             assert same.text == first.text
             wrong = await api.post(url + "/choice", json={**payload, "option_index": 1}, headers=headers)
@@ -835,6 +849,8 @@ async def test_daily_choice_cursor_only_reads_a_committed_receipt(local_generati
                 monkeypatch.setenv("ENABLE_DAILY_RECOMMENDED_PREFETCH", "true")
                 task, lease = _claim(active.game_loop, user)
                 assert _ready(task, lease, _next_event())
+                assert (await api.post(url + "/choice", json=payload, headers=headers)).status_code == 409
+                headers["X-Story-Source-Branch"] = active.game_loop.player_state.save_branch
                 response = await api.post(url + "/choice", json=payload, headers=headers)
                 active.game_loop._daily_postprocessor.shutdown(wait=True)
                 assert "event: error" in response.text and "event: complete" not in response.text

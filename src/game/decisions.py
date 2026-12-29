@@ -5,9 +5,11 @@ from typing import Any, Dict, List, Optional
 
 from config.prompts import get_result_generation_prompt
 from src.ai.generator import EventGenerator
+from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.system_prompts import get_system_prompt
 from src.game.state import PlayerState
 from src.game.effects import normalize_gameplay_effects
+from src.observability.story_policy_shadow import observe_story
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +238,20 @@ def process_decision(
                     thinking=False,
                     temperature=0.7,
                     max_tokens=4096,
+                )
+                raw = result_text
+                try:
+                    result_text = require_narrative(raw, "story_continuation")
+                except MissingNarrativeBody:
+                    observe_story(
+                        raw, entry="legacy_choice", phase="normalize", old_action="reject",
+                        language=language, owner=ai_generator,
+                    )
+                    raise
+                observe_story(
+                    raw, entry="legacy_choice", phase="normalize",
+                    old_action="accept" if raw == result_text else "normalize",
+                    language=language, owner=ai_generator,
                 )
             except Exception as e:
                 logger.warning(f"Failed to generate result text: {e}")

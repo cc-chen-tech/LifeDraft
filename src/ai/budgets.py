@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
+import weakref
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Callable, Iterator, Literal, Optional, Union
@@ -192,7 +195,7 @@ _CALL_LIMITS = {
     "expert": (5, 2, 2),
     "master": (10, 2, 2),
 }
-_DEADLINES = {"fast": 60, "expert": 120, "master": None}
+_DEADLINES = {"fast": 60, "expert": 120, "master": 240}
 _DISPLAY_SUMMARY_BANDS = {
     "week": {"zh": (80, 160), "en": (50, 100)},
     "month": {"zh": (180, 320), "en": (120, 220)},
@@ -213,6 +216,11 @@ _DISPLAY_SUMMARY_COVERAGE = {
     "life": ("timeline", "turning_points", "relationships", "commitments", "sources"),
 }
 _EN_WORD_PATTERN = re.compile(r"\b\w+(?:[-'’]\w+)*\b", re.UNICODE)
+# Count explicit list markers as formatting, not the numeric facts in prose.
+# Chinese punctuation cleanup may have joined numbered lines at "。".
+_LIST_PREFIX = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]+(\d+)[ \t]*$|(\d+)[.)、][ \t]+)|(?:^|(?<=。))(\d+)。(?=\S)"
+)
 _LEGACY_GENERATION_BUDGETS = {
     # fast 档 max_tokens 2048 → 4096（与 generation_budget.py 的 _DAILY_BUDGETS
     # 以及 _ROUND_OUTPUT_TOKENS 对齐）。500 字符目标长度需要更大的 token 预算。
@@ -233,6 +241,33 @@ def _normalized_quality(quality_level: str) -> str:
 
 def _normalized_language(language: str) -> str:
     return "zh" if str(language or "zh").lower().startswith("zh") else "en"
+
+
+def measure_distinct_narrative_length(text: str, language: str) -> int:
+    """Count the first unit and unique adjacent pairs for a whole-draft comparison."""
+    # An increasing series of dates or amounts is evidence, even when the
+    # punctuation resembles a list. Only strip numbering starting at 0 or 1.
+    # A preamble can put item 1 mid-line. Allow the next line to
+    # continue the list, but never strip numbers from the preamble.
+    first = _LIST_PREFIX.search(text)
+    inline_first = first and re.search(r"(?<!\d)1(?:[.)、][ \t]+|。(?=\S))", text[:first.start()])
+    expected = 2 if inline_first else 1
+
+    def remove_numbering(match: re.Match[str]) -> str:
+        nonlocal expected
+        label = match[1] or match[2] or match[3]
+        if label in ("0", "1") or label == str(expected):
+            expected = int(label) + 1
+            return ""
+        expected = 1
+        return str(match[0])
+
+    text = _LIST_PREFIX.sub(remove_numbering, text)
+    if _normalized_language(language) == "zh":
+        units = [char for char in text if not char.isspace()]
+    else:
+        units = _EN_WORD_PATTERN.findall(text.casefold())
+    return int(bool(units)) + len(set(zip(units, units[1:])))
 
 
 def measure_narrative_length(text: str, language: str) -> int:
@@ -357,6 +392,17 @@ def resolve_narrative_budget(
         option_call_limit=option_calls,
         total_deadline_seconds=_DEADLINES[quality],
     )
+
+
+def round_provider_budget(budget: NarrativeBudget) -> NarrativeBudget:
+    """Bound implicit option delivery at the legacy display allowance until rollout."""
+    from config.feature_flags import get_feature
+
+    if get_feature("unified_narrative_budgets"):
+        return budget
+    # Previously a transient failure could be recovered inside the SDK. Retries
+    # and any option repair now share one counted, request-wide allowance.
+    return replace(budget, option_call_limit=resolve_display_budget(budget.language).option_call_limit)
 
 
 def resolve_scene_budget(
@@ -504,6 +550,11 @@ def get_generation_budget(level: str) -> GenerationBudget:
         quality,
         "zh",
     )
+    # Keep the advertised 90–180 s master estimate and the shorter
+    # per-request timeout independent of its total safety deadline.
+    estimate = budget.total_deadline_seconds
+    if quality == "master" or estimate is None:
+        estimate = _LEGACY_GENERATION_BUDGETS[quality].expected_seconds
     return GenerationBudget(
         level=quality,
         min_length=budget.length.target_min,
@@ -511,17 +562,20 @@ def get_generation_budget(level: str) -> GenerationBudget:
         max_tokens=budget.max_output_tokens,
         allow_quick_regeneration=budget.prose_call_limit > 1,
         allow_ai_consistency=budget.validation_call_limit > 0,
-        expected_min_seconds=(
-            budget.total_deadline_seconds // 2
-            if budget.total_deadline_seconds is not None
-            else _LEGACY_GENERATION_BUDGETS[quality].expected_min_seconds
-        ),
-        expected_seconds=(
-            budget.total_deadline_seconds
-            if budget.total_deadline_seconds is not None
-            else _LEGACY_GENERATION_BUDGETS[quality].expected_seconds
-        ),
+        expected_min_seconds=estimate // 2,
+        expected_seconds=estimate,
     )
+
+
+class _Reservation:
+    """Owned by its tracker. Copied contexts can only redeem it once."""
+
+
+# Nested services may reserve with independent trackers before either dispatches.
+# Holding weak references here keeps abandoned tasks out of long-lived workers.
+_pending: ContextVar[tuple[weakref.ReferenceType[_Reservation], ...]] = ContextVar(
+    "generation_call_reservations", default=()
+)
 
 
 class GenerationCallTracker:
@@ -532,15 +586,24 @@ class GenerationCallTracker:
         budget: NarrativeBudget,
         *,
         clock: Callable[[], float] = time.monotonic,
+        deadline: Optional[float] = None,
     ) -> None:
         self.budget = budget
         self._clock = clock
         self._started_at = clock()
+        # An opening producer may have waited in a queue before a tracker exists.
+        # Both deadlines use the same monotonic clock.
+        self._deadline = deadline
+        if budget.total_deadline_seconds is not None:
+            limit = self._started_at + budget.total_deadline_seconds
+            self._deadline = min(limit, deadline) if deadline is not None else limit
         self.prose_calls = 0
         self.validation_calls = 0
         self.option_calls = 0
         self._recovery_active = False
         self._last_category: Optional[CallCategory] = None
+        self._reservations: dict[_Reservation, CallCategory] = {}
+        self._lock = threading.RLock()
 
     @property
     def total_calls(self) -> int:
@@ -558,9 +621,9 @@ class GenerationCallTracker:
     @property
     def remaining_seconds(self) -> Optional[float]:
         """Wall-clock time still available to the whole narrative request."""
-        if self.budget.total_deadline_seconds is None:
+        if self._deadline is None:
             return None
-        return max(0.0, self.budget.total_deadline_seconds - self.elapsed_seconds)
+        return max(0.0, self._deadline - self._clock())
 
     def cap_timeout(self, maximum: Optional[float] = None) -> Optional[float]:
         """Cap one provider timeout without inventing an aggregate deadline."""
@@ -572,9 +635,7 @@ class GenerationCallTracker:
         return max(0.001, min(maximum, remaining))
 
     def _assert_before_deadline(self) -> None:
-        if self.budget.total_deadline_seconds is None:
-            return
-        if self.elapsed_seconds >= self.budget.total_deadline_seconds:
+        if self.remaining_seconds == 0.0:
             raise GenerationDeadlineExceeded(
                 f"Narrative deadline exhausted after {self.elapsed_seconds:.3f}s"
             )
@@ -583,37 +644,71 @@ class GenerationCallTracker:
         """Reject a physical provider call that starts after queueing past deadline."""
         self._assert_before_deadline()
 
-    def consume(self, category: CallCategory) -> int:
-        """Consume one allowance before a provider call and return category count."""
+    def _available_counter(self, category: CallCategory) -> tuple[str, int]:
         self._assert_before_deadline()
-        attributes = {
-            "prose": ("prose_calls", self.budget.prose_call_limit),
-            "validation": (
-                "validation_calls",
-                self.budget.validation_call_limit,
-            ),
-            "option": ("option_calls", self.budget.option_call_limit),
+        limits = {
+            "prose": self.budget.prose_call_limit,
+            "validation": self.budget.validation_call_limit,
+            "option": self.budget.option_call_limit,
         }
-        if category not in attributes:
+        if category not in limits:
             raise ValueError(f"Unknown generation call category: {category}")
-        attribute, limit = attributes[category]
+        attribute = f"{category}_calls"
         current = int(getattr(self, attribute))
+        limit = limits[category]
         if current >= limit:
             raise GenerationBudgetExceeded(
                 f"{category} call allowance exhausted ({current}/{limit})"
             )
-        current += 1
-        setattr(self, attribute, current)
-        self._last_category = category
-        return current
+        return attribute, current
 
-    def consume_retry(self) -> int:
-        """Charge a provider retry to the category of the preceding call."""
-        if self._last_category is None:
+    def consume(self, category: CallCategory, *, dispatched: bool = False) -> int:
+        """Reserve at the service boundary or charge an actual transport attempt."""
+        with self._lock:
+            attribute, current = self._available_counter(category)
+            setattr(self, attribute, current + 1)
+            self._last_category = category
+            if not dispatched:
+                reservation = _Reservation()
+                self._reservations[reservation] = category
+                live = tuple(ref for ref in _pending.get() if ref() is not None)
+                _pending.set((*live, weakref.ref(reservation)))
+            return current + 1
+
+    def take_provider_category(self) -> CallCategory:
+        """Move one service reservation to the physical send, after the queue.
+
+        Direct AIClient callers without a reservation start a new prose request.
+        A queued request which never leaves the process must not spend a call.
+        """
+        with self._lock:
+            for ref in reversed(_pending.get()):
+                reservation = ref()
+                if reservation is not None and reservation in self._reservations:
+                    category = self._reservations.pop(reservation)
+                    self.release_unsent(category)
+                    return category
+            return "prose"
+
+    def release_unsent(self, category: CallCategory) -> None:
+        """Undo a reservation when a request is stopped before the transport."""
+        with self._lock:
+            attribute = f"{category}_calls"
+            setattr(self, attribute, getattr(self, attribute) - 1)
+
+    def assert_available(self, category: CallCategory) -> None:
+        """Avoid queuing or backing off for an attempt we cannot afford."""
+        with self._lock:
+            self._available_counter(category)
+
+    def consume_retry(self, category: Optional[CallCategory] = None) -> int:
+        """Preserve the category even if another call completed in a callback."""
+        category = category or self._last_category
+        if category is None:
             raise GenerationBudgetError(
                 "Cannot charge retry before an initial provider call"
             )
-        return self.consume(self._last_category)
+        return self.consume(category)
 
     @contextmanager
     def recovery_scope(self) -> Iterator[None]:

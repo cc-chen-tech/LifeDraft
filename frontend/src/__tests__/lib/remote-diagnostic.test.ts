@@ -29,3 +29,16 @@ it('drops values rejected by the server while preserving recovery outcome', () =
   reportDiagnostic('voice_poll_recovered', { phase: 'x'.repeat(65), gameId: 0, jobId: 81, httpStatus: 0, attempt: 10001, outcome: 'recovered' } as never);
   expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ error_code: 'voice_poll_recovered', job_id: 81, outcome: 'recovered' });
 });
+
+it('keeps bounded voice start timings including zero and rejects outliers', () => {
+  const fetchMock = jest.fn().mockResolvedValue({ ok: true });
+  global.fetch = fetchMock;
+  reportDiagnostic('voice_autoplay_attempt', { outcome: 'started', durationMs: 0 });
+  reportDiagnostic('voice_autoplay_playing', { outcome: 'success', durationMs: 39 });
+  reportDiagnostic('voice_autoplay_progress', { outcome: 'success', durationMs: 3_600_001 });
+  expect(fetchMock.mock.calls.map(call => JSON.parse(call[1].body))).toEqual([
+    { error_code: 'voice_autoplay_attempt', outcome: 'started', duration_ms: 0 },
+    { error_code: 'voice_autoplay_playing', outcome: 'success', duration_ms: 39 },
+    { error_code: 'voice_autoplay_progress', outcome: 'success' },
+  ]);
+});

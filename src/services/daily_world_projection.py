@@ -27,8 +27,10 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
+from src.database.collection_snapshot import new_game_state
 from src.database.models import (
     DailyWorldProjection,
+    DailyWorldProjectionAttempt,
     Game,
     GameState,
     SessionLocal,
@@ -485,8 +487,8 @@ class DailyWorldProjectionService:
         if self.before_projection_state_save is not None:
             self.before_projection_state_save()
         session.add(
-            GameState(
-                game_id=game_id,
+            new_game_state(
+                session, game_id=game_id,
                 week=state.week,
                 age=state.age,
                 state_json=state_output,
@@ -1166,8 +1168,21 @@ class DailyWorldProjectionService:
             if row is None or row.lease_owner != owner or row.status != "running":
                 return None
             game = session.get(Game, row.game_id)
+            # A retry can cross a day, a worker restart, or a different provider
+            # failure. Only the current projection's committed attempts count.
+            reduced_tokens = False
+            if self.extractor is None and row.attempt_count and isinstance(row, DailyWorldProjection):
+                history = (
+                    session.query(DailyWorldProjectionAttempt.error_code)
+                    .filter_by(projection_id=row.projection_id, game_id=row.game_id)
+                    .order_by(DailyWorldProjectionAttempt.attempt_id.desc())
+                    .limit(min(row.attempt_count, MAX_FAILED_EXTRACTION_ATTEMPTS))
+                )
+                reduced_tokens = any(code == "provider_max_tokens_rejected" for code, in history)
             return SimpleNamespace(
+                reduced_tokens=reduced_tokens,
                 user_id=getattr(game, "user_id", None),
+                language="en" if getattr(game, "language", None) == "en" else "zh",
                 projection_id=row.projection_id,
                 game_id=row.game_id,
                 event_id=row.event_id,
@@ -1460,8 +1475,11 @@ class DailyWorldProjectionService:
 
         def retry(session: Any, repo: Any) -> tuple[bool, bool]:
             if (
-                row.attempt_count >= MAX_FAILED_EXTRACTION_ATTEMPTS
-                and outcome in {"extraction_error", "unexpected_error"}
+                error_code == "provider_retry_denied"
+                or (
+                    row.attempt_count >= MAX_FAILED_EXTRACTION_ATTEMPTS
+                    and outcome in {"extraction_error", "unexpected_error"}
+                )
             ):
                 terminal = getattr(
                     repo, "mark_degraded_unknown_and_finish_attempt", None
@@ -1538,7 +1556,10 @@ class DailyWorldProjectionService:
 
         return bool(self._transaction(cancel_attempt))
 
-    def _extract(self, story: str, options: Sequence[Any], tracked_state: Any) -> Any:
+    def _extract(
+        self, story: str, options: Sequence[Any], tracked_state: Any, *,
+        language: str = "zh", reduced_tokens: bool = False,
+    ) -> Any:
         """Construct the model facade only after all DB sessions are closed."""
 
         if self.extractor is not None:
@@ -1546,7 +1567,8 @@ class DailyWorldProjectionService:
         from src.ai.generator import EventGenerator
 
         return EventGenerator().extract_daily_world_projection(
-            story, list(options), tracked_state, retry_count=1
+            story, list(options), tracked_state, retry_count=1,
+            language=language, reduced_tokens=reduced_tokens,
         )
 
     def _process_claim(
@@ -1621,7 +1643,10 @@ class DailyWorldProjectionService:
                 user_id=row.user_id, game_id=row.game_id,
                 job_id=row.projection_id, job_type="world_projection", attempt_id=str(attempt_id),
             ):
-                payload = self._extract(story, options, source.get("tracked_state"))
+                payload = self._extract(
+                    story, options, source.get("tracked_state"),
+                    language=row.language, reduced_tokens=row.reduced_tokens,
+                )
             done.set()
             if cancel is not None and cancel.is_set():
                 outcome, error_code = "cancelled", "cancelled"

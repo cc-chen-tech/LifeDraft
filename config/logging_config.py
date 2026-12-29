@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import select
+import stat
 import sys
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
@@ -59,7 +61,9 @@ class JsonLogFormatter(logging.Formatter):
             ),
         }
         from src.observability.diagnostics import context_metadata, exception_metadata
-        payload.update(context_metadata())
+        # Delivery rollups deliberately omit all request and player identities.
+        if record.name != "story.delivery":
+            payload.update(context_metadata())
         payload.update(source_file=Path(record.pathname).name, source_function=record.funcName, source_line=record.lineno)
         for key, value in record.__dict__.items():
             if key in _BUILTIN_LOG_RECORD_FIELDS or key.startswith("_"):
@@ -82,6 +86,39 @@ class JsonLogFormatter(logging.Formatter):
         if record.exc_info:
             payload.update(exception_metadata(record.exc_info[1]))
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+class _ShadowStdout(logging.Handler):
+    """One best-effort JSON line, never holding the application or stream lock."""
+
+    def __init__(self, level: int, formatter: logging.Formatter) -> None:
+        super().__init__(level)
+        self.setFormatter(formatter)
+        self._output = sys.stdout
+
+    def emit(self, record: logging.LogRecord) -> None:
+        data = (self.format(record) + "\n").encode("utf-8")
+        fd = self._output.fileno()
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISFIFO(info.st_mode)
+            or len(data) > 4096
+            or not select.select([], [fd], [], 0)[1]
+        ):
+            raise BlockingIOError
+        if sys.platform == "linux":
+            # A duplicate would share O_NONBLOCK with application logs. Reopen
+            # the ECS pipe independently for one atomic write within PIPE_BUF.
+            writer = os.open(f"/proc/self/fd/{fd}", os.O_WRONLY | os.O_NONBLOCK)
+            try:
+                os.write(writer, data)
+            finally:
+                os.close(writer)
+        elif sys.platform == "darwin" and not info.st_size and len(data) < info.st_blksize:
+            # macOS /dev/fd duplicates share flags. Only try an empty pipe.
+            os.write(fd, data)
+        else:
+            raise BlockingIOError
 
 
 def setup_logging(
@@ -139,6 +176,17 @@ def setup_logging(
         file_handler.setLevel(level)
         file_handler.setFormatter(formatter)
         root_logger.addHandler(file_handler)
+
+    # Shadow diagnostics go only to ECS stdout. Sharing app.log, stderr or
+    # a TextIOWrapper could stall delivery while the collector is congested.
+    if json_output and os.getenv("ENVIRONMENT", "").lower() == "production":
+        shadow = logging.getLogger("diagnostic.story_policy_shadow")
+        shadow.propagate = False
+        for handler in shadow.handlers[:]:
+            if isinstance(handler, _ShadowStdout):
+                shadow.removeHandler(handler)
+                handler.close()
+        shadow.addHandler(_ShadowStdout(level, formatter))
 
     # 设置第三方库的日志级别
     logging.getLogger("httpx").setLevel(logging.WARNING)

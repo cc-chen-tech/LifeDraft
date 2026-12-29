@@ -10,6 +10,8 @@ from typing import Any, Dict, Optional
 
 from config.settings import CACHE_DIR
 from src.ai.models import GameEvent
+from src.ai.narrative_body import is_plain_narrative
+from src.observability.story_policy_shadow import observe_story
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +145,13 @@ class EventCache:
             # 同一 (玩家, 周数, 资源档位) 状态返回同一缓存事件是合理语义，
             # 随机门槛把缓存命中率砍掉 70% 且没有任何收益。
             try:
-                return GameEvent.from_json(json.dumps(self._cache[cache_key]))
+                event = GameEvent.from_json(json.dumps(self._cache[cache_key]))
+                valid = is_plain_narrative(event.event_description)
+                observe_story(
+                    event.event_description, entry="legacy", phase="cache_read",
+                    old_action="accept" if valid else "reject", language=language, state=player_state,
+                )
+                return event if valid else None
             except Exception as e:
                 logger.warning(f"Failed to parse cached event: {e}")
                 return None
@@ -159,6 +167,13 @@ class EventCache:
             language: Language code
             event: GameEvent to cache
         """
+        valid = is_plain_narrative(event.event_description)
+        observe_story(
+            event.event_description, entry="legacy", phase="cache_write",
+            old_action="accept" if valid else "reject", language=language, state=player_state,
+        )
+        if not valid:
+            return
         cache_key = self._generate_cache_key(player_state, language)
 
         # Convert event to dict

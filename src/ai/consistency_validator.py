@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from src.ai.budgets import GenerationCallTracker
 from src.ai.generation_budget import get_generation_budget
 from src.ai.system_prompts import get_system_prompt
+from src.observability.story_delivery import model_phase
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ class ConsistencyIssue:
     description: str  # Human-readable description of the issue
     fix_suggestion: str  # Suggested fix for the issue
     evidence: str = ""  # Exact excerpt from the rejected story, when available
-    rule_code: str = ""  # Deterministic ledger rule; never copied from provider prose.
+    rule_code: str = ""  # Local rule or parse failure, never copied from provider prose.
 
 
 @dataclass
@@ -138,6 +139,7 @@ class ConsistencyValidator:
         """
         self.client = client
 
+    @model_phase("validation")
     def validate_story(
         self,
         story_text: str,
@@ -294,6 +296,7 @@ class ConsistencyValidator:
             issues=[
                 ConsistencyIssue(
                     dimension="validation_response",
+                    rule_code="invalid_review",
                     severity="CRITICAL",
                     description=description,
                     fix_suggestion=fix_suggestion,
@@ -516,6 +519,7 @@ class ConsistencyValidator:
             logger.error("Failed to parse validation response error_type=%s", type(e).__name__)
             return self._invalid_response_result(language)
 
+    @model_phase("validation")
     def validate_with_history(
         self,
         story_text: str,

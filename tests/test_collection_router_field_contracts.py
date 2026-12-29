@@ -3,6 +3,8 @@
 import pytest
 from fastapi import HTTPException
 
+from scripts.model_smoke import _create_owned_fixture
+from src.database.singletons import get_game_db
 from src.api.routers.collection import (
     _build_eligible_recognition_characters,
     _build_entity_recognition_history,
@@ -19,7 +21,6 @@ from src.game.state import PlayerState
 pytestmark = [pytest.mark.api]
 
 
-
 def _session_loop(player_state: PlayerState) -> GameLoop:
     game_loop = GameLoop(language="zh")
     game_loop.player_state = player_state
@@ -27,10 +28,10 @@ def _session_loop(player_state: PlayerState) -> GameLoop:
 
 
 def test_collection_user_requirement_and_session_player_state_are_real() -> None:
-    game_id = 782_001
-    user_id = 762_001
+    user_id, game_id = _create_owned_fixture(language="zh")
     player_state = PlayerState(player_name="林岚", week=3, current_round=1)
     game_loop = _session_loop(player_state)
+    assert get_game_db().save_game_progress(game_id, player_state)
     session_service.put(game_id, game_loop, user_id=user_id, language="zh")
 
     try:
@@ -102,8 +103,7 @@ def test_recognition_history_and_eligible_names_include_unfinished_current_story
 
 @pytest.mark.asyncio
 async def test_existing_description_commands_do_not_call_generation_providers() -> None:
-    game_id = 782_002
-    user_id = 762_002
+    user_id, game_id = _create_owned_fixture(language="zh")
     item_name = "旧 书"
     player_state = PlayerState(
         player_name="林岚",
@@ -114,11 +114,12 @@ async def test_existing_description_commands_do_not_call_generation_providers() 
             }
         },
     )
+    assert get_game_db().save_game_progress(game_id, player_state)
     session_service.put(game_id, _session_loop(player_state), user_id=user_id, language="zh")
 
     try:
         character = await generate_character_description(game_id, "导师", user_id=user_id)
-        item = await generate_item_description(game_id, "旧%20书", user_id=user_id)
+        item = await generate_item_description(game_id, item_name, user_id=user_id)
 
         assert character.success is True
         assert character.message == "人物 导师 描述已存在"

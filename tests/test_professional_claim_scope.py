@@ -1,6 +1,11 @@
 """The shared prose guard must preserve an explicit warning and qualify real guarantees."""
 
+import json
+from time import monotonic
+
 import pytest
+
+from config.feature_flags import FEATURE_DEFAULTS, reset_features, set_feature
 
 from src.ai.professional_risk import (
     apply_professional_risk_guardrail,
@@ -10,6 +15,48 @@ from src.ai.quick_validator import quick_validate_story
 from src.ai.text_quality import normalize_generated_story
 
 pytestmark = [pytest.mark.unit]
+
+
+@pytest.fixture(autouse=True)
+def scoped_prose():
+    set_feature("professional_claim_scope", True)
+    try:
+        yield
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("warning,expected", [
+    ("医生说手术不是零风险。", "warning"),
+    ("医生说没有证据表明手术不是零风险。", "notice"),
+    ("医生说没有任何疗效非常显著的治疗措施不是绝对安全的。", "correction"),
+    ("The doctor said surgery is not risk-free.", "warning"),
+    ("The doctor said surgery is risk-free.", "correction"),
+    ("她走出大厅。", None),
+])
+def test_shadow_classification_never_affects_the_delivery_policy(warning, expected):
+    from src.ai.story_policy import StoryCandidate
+    from src.observability.story_policy_shadow import _Pair, _compare
+
+    assert FEATURE_DEFAULTS["professional_claim_scope"] is False
+    set_feature("professional_claim_scope", False)
+    raw = apply_professional_risk_guardrail(warning)
+    old = find_unsafe_professional_claims(warning)
+    candidate = StoryCandidate(warning, language="en" if warning.startswith("The") else "zh")
+    pair = _Pair("daily", "quick", "reject", "unknown", "expert", candidate, monotonic() + 5)
+    record = _compare(pair, 0)
+    assert record["outcome"] == "compared"
+    assert record.get("claim_scope") == expected
+    assert warning not in json.dumps(record, ensure_ascii=False)
+    assert bool(old) == bool(expected)
+    assert find_unsafe_professional_claims(warning) == old
+    assert apply_professional_risk_guardrail(warning) == raw
+    if expected == "warning":
+        assert raw != warning
+        set_feature("professional_claim_scope", True)
+        assert apply_professional_risk_guardrail(warning) == warning
+        set_feature("professional_claim_scope", False)
+        assert apply_professional_risk_guardrail(warning) == raw
 
 
 @pytest.mark.parametrize(
@@ -280,3 +327,165 @@ def test_nested_guarantees_cannot_reintroduce_an_earlier_span(modifier):
     assert result.count("存在现实风险和不确定性") == 1 + int("零风险" in modifier)
     assert not find_unsafe_professional_claims(result)
     assert apply_professional_risk_guardrail(result, "zh") == result
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "医生说没有任何疗效非常显著的治疗措施不是绝对安全的。",
+        "律师说没有任何对双方都适用的商业合同不是完全合法的。",
+        "医生说没有任何医生和患者都认可的治疗不是零风险的。",
+        "医生说没有任何临床上非常常见的药物不是绝对安全的。",
+        "医生说没有医生推荐的手术不是零风险的。",
+        "The doctor said there was no drug that was not absolutely safe.",
+        "医生驳斥了这种说法：“手术并非零风险。”",
+        "手术并非几乎没有，零风险。",
+    ],
+)
+def test_unresolved_polarity_and_universal_guarantees_still_require_review(text):
+    assert find_unsafe_professional_claims(text)
+    fixed = apply_professional_risk_guardrail(text)
+    assert not find_unsafe_professional_claims(fixed)
+    assert apply_professional_risk_guardrail(fixed) == fixed
+    assert "不是存在" not in fixed and "not subject to real risks" not in fixed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "医生说没有麻醉但进行手术不是零风险。",
+        "医生说没有消毒并进行手术不是零风险。",
+        "医生说没有任何准备就做复杂的手术不是零风险。",
+        "医生说没有任何准备便进行需要麻醉的手术不是零风险。",
+        "律师说没有核实就签订合同不是完全合法的。",
+        "没有律师说合同不是完全合法的。",
+        "没有医生否认药物不是绝对安全。",
+        "The doctor said surgery is not guaranteed safe.",
+    ],
+)
+def test_earlier_actions_do_not_reverse_a_separate_warning(text):
+    assert not find_unsafe_professional_claims(text)
+    assert apply_professional_risk_guardrail(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "医生认为没有任何联合使用的降压药物不是绝对安全。",
+        "律师说，没有任何经备案并公示过的公司章程不是完全合法的。",
+        "医生说没有任何适合儿童又便于携带的药物不是绝对安全的。",
+        "医生说没有任何患者使用并认可的器械不是绝对安全的。",
+        "医生说没有任何通过审批并取得认证的医疗器械不是绝对安全的。",
+    ],
+)
+def test_a_relative_clause_can_contain_actions_without_breaking_the_guarantee(text):
+    assert find_unsafe_professional_claims(text)
+    result = normalize_generated_story(text, language="zh")
+    assert text.partition("任何")[2].partition("不是")[0] in result
+    assert not find_unsafe_professional_claims(result)
+    assert apply_professional_risk_guardrail(result) == result
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "医生说没有任何证据表明手术不是零风险的。",
+        "医生说没有证据表明手术不是零风险。",
+        "医生说没有数据表示手术不是零风险的。",
+        "医生驳斥了这种说法：“手术并非零风险。”",
+        "没有医生参与的手术不是零风险的。",
+    ],
+)
+def test_unresolved_negation_keeps_the_entire_statement_and_the_review_together(text):
+    assert find_unsafe_professional_claims(text)
+    result = normalize_generated_story(text, language="zh")
+    assert result.endswith(text)
+    reminder = result[: -len(text)]
+    assert "有资质的医疗专业人士" in reminder
+    assert not find_unsafe_professional_claims(result)
+    assert normalize_generated_story(result, language="zh") == result
+    assert "unsafe_professional_guarantee" not in quick_validate_story(result, language="zh").issues
+    for damaged in (result[1:], reminder[:-1] + text, reminder + "她离开了。" + text):
+        assert find_unsafe_professional_claims(damaged)
+        assert (
+            "unsafe_professional_guarantee" in quick_validate_story(damaged, language="zh").issues
+        )
+    for unsafe in ("医生说手术绝对安全。", "医生说没有一种手术不是零风险的。"):
+        assert find_unsafe_professional_claims(reminder + unsafe)
+        assert find_unsafe_professional_claims(reminder + text[:-1] + "，但她坚持" + unsafe)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "谣言：手术不是零风险。",
+        "没有医生参与的手术不是零风险的。",
+        "没有律师推荐的安排不是完全合法的。",
+    ],
+)
+def test_an_incomplete_review_does_not_disarm_the_claim(statement):
+    guarded = apply_professional_risk_guardrail(statement)
+    assert guarded.endswith(statement) and guarded != statement
+    notice = guarded[: -len(statement)]
+    for i in range(len(notice)):
+        assert find_unsafe_professional_claims(notice[:i] + notice[i + 1 :] + statement)
+        assert find_unsafe_professional_claims(notice[:i] + statement)
+        assert find_unsafe_professional_claims(notice[i + 1 :] + statement)
+
+
+@pytest.mark.parametrize("topic", ["心脏搭桥手术", "膝关节置换手术", "神经修复手术"])
+def test_a_compound_without_a_terminal_particle_is_not_a_reporting_exemption(topic):
+    claim = f"医生说没有{topic}不是零风险。"
+    assert find_unsafe_professional_claims(claim)
+    result = apply_professional_risk_guardrail(claim)
+    assert "有资质的" in result and topic in result
+    assert not find_unsafe_professional_claims(result)
+
+
+def test_review_and_a_positive_claim_can_begin_at_the_same_offset():
+    context = "医生说没有任何证据表明手术不是零风险的。"
+    raw = "绝对安全，" + context
+    guarded = apply_professional_risk_guardrail(raw)
+    assert guarded.endswith(context) and "绝对安全" not in guarded
+    assert "有资质的医疗专业人士" in guarded
+    assert not find_unsafe_professional_claims(guarded)
+    assert apply_professional_risk_guardrail(guarded) == guarded
+
+
+@pytest.mark.parametrize(
+    "language, text",
+    [
+        ("zh", "医生说：没有一种手术是零风险的。"),
+        ("zh", "医生说：没有哪种药物是绝对安全的。"),
+        ("zh", "医生说没有任何治疗是零风险的。"),
+        ("zh", "医生说没有任何一种手术是无风险的。"),
+        ("en", "No surgery is risk-free."),
+        ("en", "The doctor said no medicine is absolutely safe."),
+        ("en", "No drug is risk-free."),
+    ],
+)
+def test_an_explicit_negative_subject_denies_the_copular_guarantee(language, text):
+    assert not find_unsafe_professional_claims(text)
+    assert apply_professional_risk_guardrail(text, language) == text
+    assert normalize_generated_story(text, language=language) == text
+    assert "unsafe_professional_guarantee" not in quick_validate_story(text, language=language).issues
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "医生说没有麻醉的手术是零风险的。",
+        "医生说没有任何防护的手术是零风险的。",
+        "医生说没有任何手术不是零风险的。",
+        "没有一种手术是零风险的，但药物绝对安全。",
+        "No doubt surgery is risk-free.",
+        "No surgery is risk-free, but this medication is absolutely safe.",
+        "The clinician said no therapy was not risk-free.",
+    ],
+)
+def test_a_negative_subject_cannot_hide_another_guarantee(text):
+    assert find_unsafe_professional_claims(text)
+    guarded = apply_professional_risk_guardrail(text)
+    assert not find_unsafe_professional_claims(guarded)
+    assert "有资质的" in guarded or "qualified" in guarded
+    assert apply_professional_risk_guardrail(guarded) == guarded

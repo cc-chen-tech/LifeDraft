@@ -153,7 +153,8 @@ export function reportError(error: Error, context?: Record<string, unknown>): vo
 
 
 type DiagnosticContext = {
-  outcome?: 'failed' | 'recovered' | 'retry' | 'cancelled';
+  outcome?: 'failed' | 'recovered' | 'retry' | 'cancelled' | 'started' | 'success';
+  durationMs?: number;
   phase?: string; gameId?: number; jobId?: number; assetId?: number;
   operationId?: string; requestId?: string; httpStatus?: number; attempt?: number;
 };
@@ -169,16 +170,17 @@ export function reportDiagnostic(errorCode: string, context: DiagnosticContext =
   for (const [key, value] of Object.entries(context)) {
     const names: Record<string, string> = { outcome: 'outcome', phase: 'phase', gameId: 'game_id', jobId: 'job_id',
       assetId: 'asset_id', operationId: 'operation_id', requestId: 'request_id',
-      httpStatus: 'http_status', attempt: 'attempt' };
+      httpStatus: 'http_status', attempt: 'attempt', durationMs: 'duration_ms' };
     if (!names[key]) continue;
     if (typeof value === 'number' && Number.isSafeInteger(value)) {
       const valid = key === 'httpStatus' ? value >= 100 && value <= 599
+        : key === 'durationMs' ? value >= 0 && value <= 3_600_000
         : key === 'attempt' ? value >= 0 && value <= 10000 : value >= 1;
       if (valid) payload[names[key]] = value;
     }
     if (typeof value === 'string' && safeDiagnosticToken.test(value)) {
       if (key === 'phase' && value.length > 64) continue;
-      if (key === 'outcome' && !['failed', 'recovered', 'retry', 'cancelled'].includes(value)) continue;
+      if (key === 'outcome' && !['failed', 'recovered', 'retry', 'cancelled', 'started', 'success'].includes(value)) continue;
       payload[names[key]] = value;
     }
   }

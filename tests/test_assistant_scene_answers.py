@@ -233,3 +233,165 @@ def test_an_adverb_before_a_verb_is_not_a_new_person(reply):
     provider = _Provider(reply, reply)
     result = AssistantGroundingService(provider).answer("纸样是怎么回事？", game)
     assert not result.uncertain
+
+
+def _two_days():
+    game = _game()
+    game["timeline"] = build_daily_timeline(start_date="2026-04-05", day_index=2)
+    game["continuity_ledger"]["timeline"].append(
+        {
+            "event_id": "two",
+            "date_info": {"day_index": 1, "story_date": "2026-04-06"},
+            "status": "committed",
+            "summary": "林岚到了纸坊，遇见苏敏。",
+            "choice": "回家翻阅手记",
+        }
+    )
+    return game
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["最近两天我分别做了什么选择？按日期列一下。", "最近2次我分别做了什么选择？按日期列一下。"],
+)
+def test_recent_choices_use_completed_days_without_substituting_today(question):
+    game = _two_days()
+    provider = _Provider("4月6日回家翻阅手记。今天还没选。")
+    result = AssistantGroundingService(provider).answer(question, game)
+    assert result.citations == ["event:one", "event:two"]
+    assert "2026-04-05" in result.reply and "2026-04-06" in result.reply
+    assert result.reply.index("把稿子留在纸坊") < result.reply.index("回家翻阅手记")
+    assert "2026-04-07" not in result.reply
+    assert not provider.calls
+
+
+@pytest.mark.parametrize("key", ["choice", "date_info"])
+def test_incomplete_recent_choices_do_not_substitute_an_earlier_record(key):
+    game = _two_days()
+    game["continuity_ledger"]["timeline"][1].pop(key)
+    provider = _Provider({"reply": "最近一次的选择缺少记录。", "uncertain": True})
+    result = AssistantGroundingService(provider).answer("最近两天我分别做了什么选择？", game)
+    assert provider.calls and result.uncertain
+
+
+def test_recent_choices_do_not_swallow_related_questions():
+    provider = _Provider("你选了把稿子留在纸坊。")
+    result = AssistantGroundingService(provider).answer(
+        "最近两天我分别做了什么选择？之后都见了谁？", _two_days()
+    )
+    assert provider.calls and "纸坊" in result.reply
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["严格说不是。林岚次日才到纸坊。", "严格来说，林岚次日才到纸坊。", "苏敏本是亲笔记录的人。"],
+)
+def test_discourse_markers_do_not_invalidate_the_chronology(reply):
+    provider = _Provider(reply, reply)
+    result = AssistantGroundingService(provider).answer("林岚当天就到了纸坊吗？", _game())
+    assert result.reply == reply and len(provider.calls) == 1
+
+
+@pytest.mark.parametrize("reply", ["严青说林岚到了纸坊。", "李华本是亲笔记录的人。"])
+def test_unknown_name_still_needs_evidence_in_scene_answers(reply):
+    provider = _Provider(reply, reply)
+    result = AssistantGroundingService(provider).answer("纸坊来了谁？", _game())
+    assert result.uncertain
+
+
+def _shared_scene():
+    game = _game()
+    game["continuity_ledger"]["timeline"][0]["summary"] = (
+        "苏敏点头：“我亲笔记录。”"
+        "林岚读完，交代道：“请将誊清的稿子留在纸坊，另外抄一份送回书院。”"
+    )
+    return game
+
+
+@pytest.mark.parametrize("link", ["并说", "还说", "又说"])
+def test_retelling_someone_elses_instruction_after_a_correct_quote_retries(link):
+    provider = _Provider(
+        f"当时是苏敏记下证言，言明“我亲笔记录”，{link}会把稿子留在纸坊，另外抄一份送回书院。",
+        "是苏敏。",
+    )
+    result = AssistantGroundingService(provider).answer("当时是谁记录的证言？", _shared_scene())
+    assert len(provider.calls) == 2 and result.reply == "是苏敏。"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "林岚读完稿子，还说请将誊清的稿子留在纸坊，另外抄一份送回书院。",
+        "苏敏说“我亲笔记录”，林岚还说要把稿子留在纸坊，另外抄一份送回书院。",
+        "苏敏没有说要把稿子留在纸坊，另外抄一份送回书院。",
+        "苏敏还说林岚要求把稿子留在纸坊，另外抄一份送回书院。",
+    ],
+)
+def test_a_change_of_speaker_or_a_denial_does_not_invent_an_attribution(reply):
+    provider = _Provider(reply, reply)
+    result = AssistantGroundingService(provider).answer("纸坊里说了什么？", _shared_scene())
+    assert not result.uncertain and len(provider.calls) == 1
+
+
+@pytest.mark.parametrize("reply", ["尚不见已经到了纸坊的记载。", "东西若是留在纸坊，手记可作证。"])
+def test_conditional_and_absence_of_evidence_are_not_peoples_names(reply):
+    provider = _Provider(reply, reply)
+    result = AssistantGroundingService(provider).answer("纸坊发生过什么？", _game())
+    assert not result.uncertain and len(provider.calls) == 1
+
+
+def test_long_save_recent_choices_keep_the_last_week_in_order():
+    from tests.test_assistant_history import _long_game
+
+    provider = _Provider()
+    result = AssistantGroundingService(provider).answer("最近七天我分别选了什么？", _long_game())
+    assert not provider.calls
+    assert result.citations == [f"event:ev-{i}" for i in range(664, 671)]
+    assert "第664次记录" not in result.reply
+    assert "第665次记录行程" in result.reply and "第671次记录行程" in result.reply
+
+
+def test_retelling_with_an_explicit_denial_is_not_continuing_the_quote():
+    reply = "苏敏说“我亲笔记录”，又说从未承诺把稿子留在纸坊，另外抄一份送回书院。"
+    provider = _Provider(reply, reply)
+    result = AssistantGroundingService(provider).answer("纸坊里说了什么？", _shared_scene())
+    assert not result.uncertain
+
+
+def test_topic_followed_by_a_question_is_not_a_person_with_surname_yu():
+    reply = "昨天选择把稿子留在纸坊。至于送信是否已经完成，尚无记录。"
+    provider = _Provider(reply, reply)
+    answer = AssistantGroundingService(provider).answer("昨天就已经送信了吗？", _game())
+    assert answer.reply == reply and len(provider.calls) == 1
+
+
+def test_filtered_recent_choice_is_not_replaced_by_an_older_decision():
+    game = _two_days()
+    game["continuity_ledger"]["timeline"][1]["choice"] = "支付10元买书"
+    provider = _Provider({"reply": "无法确认上次选择。", "uncertain": True})
+    answer = AssistantGroundingService(provider).answer("最近一次我选了什么？", game)
+    assert provider.calls and answer.uncertain
+    assert "10元" not in str(provider.calls)
+
+
+@pytest.mark.parametrize("separator", ["、", "，", ","])
+def test_retold_lists_still_match_when_the_model_changes_the_separator(separator):
+    game = _game()
+    game["continuity_ledger"]["timeline"][0]["summary"] = (
+        "苏敏点头：“手记我来写。”林岚抬头：“请把手记抄好，纸坊存一份，书院存一份。”"
+    )
+    reply = f"苏敏说“手记我来写”，并说会抄好手记，纸坊存一份{separator}书院存一份。"
+    provider = _Provider(reply, "苏敏说“手记我来写”。")
+    answer = AssistantGroundingService(provider).answer("谁写的手记？", game)
+    assert len(provider.calls) == 2 and answer.reply == "苏敏说“手记我来写”。"
+
+
+def test_a_clause_repeated_by_both_speakers_is_ambiguous_even_with_different_separators():
+    game = _game()
+    game["continuity_ledger"]["timeline"][0]["summary"] = (
+        "苏敏点头：“手记我来写。纸坊存一份、书院存一份。”"
+        "林岚抬头：“请把手记抄好，纸坊存一份，书院存一份。”"
+    )
+    reply = "苏敏说“手记我来写”，并说会抄好手记，纸坊存一份，书院存一份。"
+    provider = _Provider(reply)
+    assert AssistantGroundingService(provider).answer("苏敏说了什么？", game).reply == reply

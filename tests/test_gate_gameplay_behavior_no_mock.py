@@ -20,7 +20,6 @@ from src.ai.text_quality import (normalize_chinese_punctuation,
 pytestmark = [pytest.mark.unit]
 
 
-
 def test_option_generator_rejects_generic_options_for_specific_decision_point() -> None:
     event = GameEvent(
         event_description=(
@@ -78,6 +77,23 @@ def test_chinese_punctuation_normalizer_handles_parenthesis_endings_and_closes_q
     assert "（" not in cleaned
     assert "." not in cleaned
     assert "A）开始。B）结束。" == cleaned
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("船票上写着103.25元.", "船票上写着103.25元。"),
+        ("她记下1,023.50,又改成2,000元.", "她记下1,023.50，又改成2,000元。"),
+        ("药铺的温度是-2.5度...她关上窗.", "药铺的温度是-2.5度。。。她关上窗。"),
+        ("数字有12.34和5.6.\n\n他摇头.", "数字有12.34和5.6。\n\n他摇头。"),
+    ],
+)
+def test_chinese_normalization_preserves_numeric_punctuation(raw, expected):
+    assert normalize_chinese_punctuation(raw) == expected
+    assert normalize_generated_story(raw, language="zh") == expected
+    assert StoryGenerator._normalize_punctuation(raw, language="zh") == expected
+    assert StoryGenerator._normalize_punctuation(expected, language="zh") == expected
+    assert StoryGenerator._normalize_punctuation(raw, language="en") == raw
 
 
 def test_normalized_story_closes_unbalanced_dialogue_quote() -> None:
@@ -293,7 +309,8 @@ def test_opening_story_prompt_forbids_replacing_player_with_template_hero() -> N
     )
 
     assert "主角姓名必须是：林见微" in prompt
-    assert "绝对禁止把主角改名为狄仁杰" in prompt
+    assert "禁止给主角改名，或用名人、模板人物、新角色替换主角" in prompt
+    assert "狄仁杰" not in prompt
     assert "主角性别必须是：女" in prompt
 
 

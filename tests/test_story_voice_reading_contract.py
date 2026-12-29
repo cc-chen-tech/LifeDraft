@@ -146,7 +146,10 @@ def test_daily_listener_uses_chapter_audio_with_browser_speech_fallback() -> Non
     assert "createStoryVoiceProgressSession" in component
     assert ".write(progress, retainAfterRelease)" in component
     assert "api.voice_reading.updateProgress" in progress_helper
-    assert "storyVoiceTextToHash" in component
+    inputs = (ROOT / "frontend/src/components/game/historyChapterPreload.ts").read_text(encoding="utf-8")
+    assert "loadReadingInputs(context.game_id, storyText, paragraphs" in component
+    assert "loadReadingInputs(context.game_id, context.text, paragraphs" in inputs
+    assert "storyVoiceTextToHash(text)" in inputs and "storyVoiceTextToHash(paragraphs)" in inputs
     assert "crypto.subtle.digest" in hash_helper
     assert "speechSynthesis" in component
     assert "SpeechSynthesisUtterance" in component
@@ -161,6 +164,7 @@ def test_story_voice_reading_routes_are_registered_before_browser_e2e() -> None:
 
     assert "/api/voice-reading/settings" in routes
     assert "/api/voice-reading/read" in routes
+    assert "/api/voice-reading/history-cast-cache" in routes
     assert "/api/voice-reading/jobs/{job_id}" in routes
     assert "/api/voice-reading/progress" in routes
     assert "/api/voice-reading/upload-consent" in routes
