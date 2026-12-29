@@ -993,6 +993,21 @@ def test_second_stop_cannot_erase_terminal_failure(endpoint: Endpoint, reason):
     assert len(endpoint.requests) == 1 and shown == ["序章。"]
 
 
+def test_a_second_body_after_stop_is_not_a_valid_preview(endpoint: Endpoint):
+    frames = [
+        {"choices": [{"delta": {"content": part}, "finish_reason": "stop"}]}
+        for part in ("孩子走到渡口。", "雨" * 700 + "。")
+    ]
+    data = "".join(f"data: {json.dumps(row)}\n\n" for row in frames) + "data: [DONE]\n\n"
+    endpoint.replies.append(Reply(raw_response=data, error_content_type="text/event-stream"))
+    shown = []
+    with pytest.raises(ValueError, match="after finish"):
+        endpoint.client.call_with_retry("system", "user", stream_callback=shown.append)
+    event, = endpoint.events
+    assert len(endpoint.requests) == 1 and shown == ["孩子走到渡口。"]
+    assert event["error_kind"] == "invalid_output" and event["finish_reason"] == "stop"
+
+
 def test_invalid_response_after_a_send_still_uses_a_call(endpoint: Endpoint) -> None:
     tracker = tracker_for("fast")
     endpoint.replies.extend([Reply(finish="invalid"), Reply()])

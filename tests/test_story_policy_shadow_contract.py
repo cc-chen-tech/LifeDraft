@@ -69,7 +69,10 @@ def local_provider(*replies, model="deepseek-v4-flash", quality="expert"):
             content = json.dumps(payload)
             if streaming:
                 frames = []
-                for fragment in (text if isinstance(text, list) else [text]):
+                parts = text if isinstance(text, list) else [text]
+                for index, fragment in enumerate(parts):
+                    # Only the final content frame terminates a completion.
+                    payload["choices"][0]["finish_reason"] = reason if index == len(parts) - 1 else None
                     payload["choices"][0]["delta"]["content"] = fragment
                     frames.append(f"data: {json.dumps(payload)}\n\n")
                 content = "".join(frames) + "data: [DONE]\n\n"
