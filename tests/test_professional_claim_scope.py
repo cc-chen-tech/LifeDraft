@@ -38,6 +38,9 @@ def test_shadow_classification_never_affects_the_delivery_policy(warning, expect
     from src.ai.story_policy import StoryCandidate
     from src.observability.story_policy_shadow import _Pair, _compare
 
+    from src.game.world_projection_coverage import _pos_tokens
+
+    assert _pos_tokens("治疗")
     assert FEATURE_DEFAULTS["professional_claim_scope"] is False
     set_feature("professional_claim_scope", False)
     raw = apply_professional_risk_guardrail(warning)
@@ -489,3 +492,52 @@ def test_a_negative_subject_cannot_hide_another_guarantee(text):
     assert not find_unsafe_professional_claims(guarded)
     assert "有资质的" in guarded or "qualified" in guarded
     assert apply_professional_risk_guardrail(guarded) == guarded
+
+
+@pytest.mark.parametrize("text", [
+    "医生说没有任何经过三家医院先后共同评估并在不同人群中长期随访后确认有效的治疗措施不是绝对安全的。",
+    "律师说，没有任何双方协商后签署的劳动合同不是完全合法的。",
+    "The doctor said no major surgery is not risk-free.",
+    "The doctor said no emergency surgery is not risk-free.",
+])
+def test_uncertain_scope_cannot_authorize_a_guarantee(text):
+    assert find_unsafe_professional_claims(text)
+    result = apply_professional_risk_guardrail(text)
+    assert not find_unsafe_professional_claims(result)
+    assert apply_professional_risk_guardrail(result) == result
+    if result.endswith(text):
+        assert "不能作为专业保证" in result or "not a professional guarantee" in result
+    else:
+        assert "exempt from professional assessment" in result or "有资质的" in result
+
+
+def test_cold_comparison_keeps_the_legacy_decision_without_loading_a_dictionary():
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-B", "-c", """
+from time import monotonic
+from src.ai.story_policy import StoryCandidate
+from src.observability.story_policy_shadow import _compare, _Pair
+from src.game import world_projection_coverage as coverage
+from config.feature_flags import set_feature
+set_feature("professional_claim_scope", False)
+assert coverage._pos_tagger is None
+pair = _Pair("daily", "quick", "reject", "other", "fast",
+             StoryCandidate("医生说没有麻醉但进行手术不是零风险。", "zh"), monotonic()+5)
+report = _compare(pair, 0)
+assert report["outcome"] == "compared" and report["reason"] == "safety"
+assert "claim_scope" not in report and coverage._pos_tagger is None
+assert coverage._pos_tokens("手术")
+report = _compare(pair, 0)
+assert report["outcome"] == "compared" and report["claim_scope"] == "warning"
+"""], check=True, timeout=15)
+
+
+def test_an_indirect_english_negative_keeps_its_attribution_inside_the_notice():
+    original = "The doctor said no one thought the surgery was not risk-free."
+    result = apply_professional_risk_guardrail(original)
+    assert result.endswith(original) and "not a professional guarantee" in result
+    assert not find_unsafe_professional_claims(result)
+    assert find_unsafe_professional_claims(result[1:])
+    assert apply_professional_risk_guardrail(result) == result

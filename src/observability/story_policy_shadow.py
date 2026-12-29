@@ -122,13 +122,8 @@ def _compare(pair: _Pair, dropped: int) -> dict[str, Any]:
 
         if monotonic() < pair.deadline:
             result = evaluate_story(pair.candidate)
-            if monotonic() >= pair.deadline:
-                return payload
-            scope = shadow_claim_action(pair.candidate.text)
             if monotonic() < pair.deadline:
                 payload.update(outcome="compared", new_action=result.action)
-                if scope:
-                    payload["claim_scope"] = scope
                 finding = result.primary
                 if finding:
                     payload.update(
@@ -137,6 +132,14 @@ def _compare(pair: _Pair, dropped: int) -> dict[str, Any]:
                         severity=finding.severity,
                         evidence_type=finding.evidence,
                     )
+                # Optional claim evidence may fail or run out of time. It
+                # must never invalidate the completed primary comparison.
+                try:
+                    scope = shadow_claim_action(pair.candidate.text)
+                    if scope and monotonic() < pair.deadline:
+                        payload["claim_scope"] = scope
+                except Exception:
+                    return payload
     except Exception:
         # Neither exception messages nor request context may reach this stream.
         payload["outcome"] = "error"

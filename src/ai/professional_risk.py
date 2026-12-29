@@ -8,6 +8,7 @@ uncertain discussions of law or medicine untouched.
 from __future__ import annotations
 
 import re
+import sys
 from typing import Iterator, Literal, Optional
 
 from config.feature_flags import get_feature
@@ -107,17 +108,35 @@ _DENIAL = re.compile(
 _EN_NEGATIVE_RELATIVE = re.compile(r"\bno\s+(?:[\w'-]+\s+)+(?:that|which|who)\s+$", re.I)
 
 
+class _NoScope(Exception):
+    """Optional diagnostics must not initialize an expensive language model."""
+
+
+def _tokens(text: str, shadow: bool) -> tuple[tuple[str, str], ...]:
+    if shadow:
+        # Even importing the word segmenter can exceed the comparison window.
+        coverage = sys.modules.get("src.game.world_projection_coverage")
+        ready = getattr(coverage, "ready_pos_tokens", None)
+        if ready is None or not (tokens := ready(text)):
+            raise _NoScope()
+        return tokens
+    from src.game.world_projection_coverage import _pos_tokens
+
+    return _pos_tokens(text)
+
+
 def _negative_subject(
-    sentence: str, begin: int, end: int, nominal: bool
+    sentence: str, begin: int, end: int, nominal: bool, shadow: bool
 ) -> tuple[Optional[re.Match[str]], bool]:
     """Return the scope of the outer negative and whether its role is uncertain."""
     subject = _NEGATED_SUBJECT.search(sentence, begin, end)
     if not subject or not (subject["noun"] or subject["bare"]):
         return subject, False
-    from src.game.world_projection_coverage import _pos_tokens
-
-    tokens = _pos_tokens((subject["quantifier"] or "") + (subject["noun"] or subject["bare"]))
-    if tokens and tokens[0][0] == "任何":
+    term = (subject["quantifier"] or "") + (subject["noun"] or subject["bare"])
+    tokens = _tokens(term, shadow)
+    if not tokens:
+        return subject, True
+    if tokens[0][0] == "任何":
         tokens = tokens[1:]
     counted = bool(tokens and tokens[0][1] == "m")
     if counted:
@@ -130,7 +149,7 @@ def _negative_subject(
         if word == "时" or (
             tag == "f" and (i > relative and not counted or action and tokens[0][1] != "p")
         ):
-            return None, False
+            return (subject, True) if tag == "f" and i < relative else (None, False)
         separates = tag == "c" and word not in ("与", "和", "或")
         if i > relative and (tag in {"d", "ad", "r", "zg"} or separates):
             return None, False
@@ -158,7 +177,7 @@ def _negative_subject(
     # The same surface form can be a noun compound or a speaker introducing
     # another proposition. Never manufacture evidence by deleting 没有.
     if subject["bare"]:
-        left = _pos_tokens(sentence[: subject.start()])
+        left = _tokens(sentence[: subject.start()], shadow) if subject.start() else ()
         if left:
             actor = _LEGAL_DOMAIN.fullmatch(left[-1][0]) or _MEDICAL_DOMAIN.fullmatch(left[-1][0])
             if actor and actor["person"]:
@@ -181,7 +200,7 @@ def _negative_subject(
         and len(second) == 2
         and not _domain_for_sentence(tokens[-1][0])
     ):
-        left_part, right_part = _pos_tokens(second[0]), _pos_tokens(second[1])
+        left_part, right_part = _tokens(second[0], shadow), _tokens(second[1], shadow)
         if left_part and right_part and left_part[0][1] == "v" and right_part[0][1] in {"n", "m"}:
             return subject, False
     return subject, len(tokens) >= 3 or bool(_domain_for_sentence(tokens[-1][0]))
@@ -190,11 +209,17 @@ def _negative_subject(
 def _review_prefix(sentence: str) -> str:
     # One sentence: a trailing length cut cannot leave the disputed quote
     # in place while silently removing its qualification.
+    if not re.search(r"[\u4e00-\u9fff]", sentence):
+        role = "legal" if _LEGAL_DOMAIN.search(sentence) else "medical"
+        return (
+            "(This unverified claim is not a professional guarantee, "
+            f"consult a qualified {role} professional) "
+        )
     caution = _ZH_LEGAL_CAUTION if _LEGAL_DOMAIN.search(sentence) else _ZH_MEDICAL_CAUTION
     return "（" + caution[:-1].replace("；", "，") + "，以下说法未经核实，不能作为专业保证）"
 
 
-def _disputed_quote(sentence: str, start: int) -> bool:
+def _disputed_quote(sentence: str, start: int, shadow: bool) -> bool:
     lead, colon, _ = sentence[:start].rpartition("：")
     if not colon:
         return False
@@ -208,13 +233,13 @@ def _disputed_quote(sentence: str, start: int) -> bool:
 
     if is_pronoun_speech_cue(lead.strip()):
         return False
-    from src.game.world_projection_coverage import _pos_tokens
-
-    intro = _pos_tokens(lead)
+    intro = _tokens(lead, shadow)
+    if not intro:
+        return True
     return (len(intro) == 1 and intro[0][1] == "n") or sum(tag == "v" for _, tag in intro) > 1
 
 
-def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
+def _corrections(sentence: str, *, shadow: bool = False) -> Iterator[tuple[int, int, str]]:
     """Evaluate each predicate separately. A denial only binds its own claim."""
     reviewed = False
     for match in _GUARANTEE.finditer(sentence):
@@ -243,15 +268,20 @@ def _corrections(sentence: str) -> Iterator[tuple[int, int, str]]:
             uncertain = False
             if not outer and not denial["neg"]:
                 outer, uncertain = _negative_subject(
-                    sentence, window, start, sentence[end:].startswith("的")
+                    sentence, window, start, sentence[end:].startswith("的"), shadow
                 )
-            if denial["neg"] and _EN_NEGATIVE_RELATIVE.search(sentence, 0, start):
-                review = " " + denial["marks"] + "exempt from professional assessment"
-                yield denial.start("neg"), end, review
-                continue
+                # A bounded parse cannot prove the absence of an outer
+                # negation. Never silently exempt a longer noun phrase.
+                if outer is None and window:
+                    earlier = _NEGATED_SUBJECT.search(sentence, 0, start)
+                    uncertain = bool(earlier and earlier.start() < window)
+            if denial["neg"] and re.search(r"\bno\s+(?:[\w'-]+\s+)+$", sentence[:start], re.I):
+                # The subject may be qualified or reporting another claim.
+                # Do not rewrite an attribution as an assertion by the speaker.
+                uncertain = True
             malformed = re.search("[，,]", match.group()) or _GUARANTEE.search(match.group(), 1)
             if not malformed and not sentence.endswith(("?", "？")):
-                if uncertain or outer is None and _disputed_quote(sentence, start):
+                if uncertain or outer is None and _disputed_quote(sentence, start, shadow):
                     # A complete, adjacent qualification only covers an
                     # unresolved denial, never a separate guarantee.
                     notice = _review_prefix(sentence)
@@ -292,16 +322,19 @@ def _domain_for_sentence(sentence: str) -> Optional[RiskDomain]:
 
 def shadow_claim_action(text: str) -> Optional[str]:
     """Report only the proposed treatment of a legacy match, never its text."""
-    action = None
-    for sentence in _SENTENCES.split(text):
-        if not _domain_for_sentence(sentence) or not _GUARANTEE.search(sentence):
-            continue
-        action = action or "warning"
-        for start, end, _ in _corrections(sentence):
-            if start != end:
-                return "correction"
-            action = "notice"
-    return action
+    try:
+        action = None
+        for sentence in _SENTENCES.split(text):
+            if not _domain_for_sentence(sentence) or not _GUARANTEE.search(sentence):
+                continue
+            action = action or "warning"
+            for start, end, _ in _corrections(sentence, shadow=True):
+                if start != end:
+                    return "correction"
+                action = "notice"
+        return action
+    except _NoScope:
+        return None
 
 
 def _qualify_claims(sentence: str) -> str:
