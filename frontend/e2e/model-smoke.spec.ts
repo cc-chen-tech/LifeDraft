@@ -13,13 +13,29 @@ test.describe('protected real-provider release smoke evidence', () => {
     const report = JSON.parse(fs.readFileSync(reportPath as string, 'utf8')) as {
       schema_version: number;
       status: string;
-      checks: Array<{ name: string; outcome: string; details?: { delivery_mode?: string; event_id?: string } }>;
+      checks: Array<{ name: string; outcome: string; error_kind?: string; details?: { persisted?: boolean; delivery_mode?: string; option_source?: string; event_id?: string } }>;
       model_events: { count: number; fallback_count: number; unknown_error_count: number };
     };
     expect(report.schema_version).toBe(1);
-    expect(report.checks).toContainEqual(expect.objectContaining({
-      name: 'daily_opening_delivery', outcome: 'passed',
-    }));
+    const delivery = report.checks.find((check) => check.name === 'daily_opening_delivery');
+    // Verify the actual save in both cases. Only the separate quality gate
+    // below can accept a model delivery for release.
+    expect(delivery?.details?.persisted).toBe(true);
+    if (delivery?.details?.delivery_mode === 'safe_first_day') {
+      expect(report.status).toBe('failed');
+      expect(delivery.outcome).toBe('failed');
+      expect(delivery.error_kind).toBe('daily_opening_used_safe_fallback');
+    } else {
+      expect(delivery?.details?.delivery_mode).toBe('model');
+      if (delivery?.details?.option_source === 'model') {
+        expect(delivery.outcome).toBe('passed');
+      } else {
+        expect(report.status).toBe('failed');
+        expect(delivery?.outcome).toBe('failed');
+        expect(delivery?.error_kind).toBe(delivery?.details?.option_source === 'includes_local'
+          ? 'daily_opening_used_local_options' : 'daily_opening_option_source_unknown');
+      }
+    }
     const sessionPath = path.join(path.dirname(reportPath as string), 'data/model-smoke/smoke-browser-session.json');
     const session = JSON.parse(fs.readFileSync(sessionPath, 'utf8')) as { game_id: number; auth_token: string };
     const origin = `http://localhost:${process.env.E2E_FRONTEND_PORT ?? '3000'}`;
@@ -31,7 +47,6 @@ test.describe('protected real-provider release smoke evidence', () => {
     expect(saved.ok()).toBeTruthy();
     const body = await saved.json();
     const event = body.current_event as { event_id: string; revision: number; delivery_notice?: { code: string }; story_date: string; event_description: string; options: Array<{ text: string }> };
-    const delivery = report.checks.find((check) => check.name === 'daily_opening_delivery');
     // A prior attempt reaches settlement only after the owned UI/reload checks.
     // If its POST committed but readback failed, validate that exact receipt
     // instead of trying to render an already-cleared first-day event.
@@ -102,7 +117,10 @@ test.describe('protected real-provider release smoke evidence', () => {
     expect(report.checks).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ name: 'text_generation_and_constraints', outcome: 'passed' }),
-        expect.objectContaining({ name: 'daily_opening_delivery', outcome: 'passed' }),
+        expect.objectContaining({
+          name: 'daily_opening_delivery', outcome: 'passed',
+          details: expect.objectContaining({ delivery_mode: 'model', option_source: 'model', persisted: true }),
+        }),
         expect.objectContaining({ name: 'story_origin_generation', outcome: 'passed' }),
         expect.objectContaining({ name: 'image_generation_persistence_and_resource', outcome: 'passed' }),
         expect.objectContaining({ name: 'tts_generation_persistence_and_playability', outcome: 'passed' }),

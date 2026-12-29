@@ -110,6 +110,29 @@ def _safe_error(error: BaseException) -> Dict[str, Any]:
         return {"error_kind": "unknown", "error_message": type(error).__name__}
 
 
+def _checked_delivery(check: Dict[str, Any]) -> Dict[str, Any]:
+    """Saving and reloading a playable fallback is not a real-model delivery."""
+    if check.get("name") != "daily_opening_delivery" or check.get("outcome") != "passed":
+        return check
+    details = check.get("details")
+    if not isinstance(details, dict):
+        details = {}
+    mode = details.get("delivery_mode")
+    if mode == "safe_first_day":
+        reason = "daily_opening_used_safe_fallback"
+    elif mode != "model":
+        reason = "daily_opening_source_unknown"
+    elif details.get("option_source") == "includes_local":
+        reason = "daily_opening_used_local_options"
+    elif details.get("option_source") != "model":
+        reason = "daily_opening_option_source_unknown"
+    elif details.get("persisted") is not True:
+        reason = "daily_opening_persistence_unconfirmed"
+    else:
+        return check
+    return {**check, "outcome": "failed", "error_kind": reason, "error_message": reason}
+
+
 def _check(
     checks: List[Dict[str, Any]],
     name: str,
@@ -132,6 +155,7 @@ def _check(
     except Exception as error:
         result.update(_safe_error(error))
     result["duration_ms"] = round((time.monotonic() - started) * 1000, 2)
+    result = _checked_delivery(result)
     checks.append(result)
     print(json.dumps({"smoke_check": result}, ensure_ascii=False), flush=True)
 
@@ -366,6 +390,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
     from src.game.game_loop import GameLoop
     from src.game.state import PlayerState
     from src.observability.diagnostics import diagnostic_context
+    from src.observability.story_delivery import delivery_scope
 
     # Isolate MASTER tier settings while sharing the configured real provider.
     generator = copy.copy(generator)
@@ -404,7 +429,7 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
     generator.ai_client.call = bounded_call
     try:
         with diagnostic_context(user_id=user_id, game_id=game_id, feature="release_model_smoke",
-                                operation_id=f"{FIXTURE_PREFIX}:daily:{uuid.uuid4().hex}"):
+                                operation_id=f"{FIXTURE_PREFIX}:daily:{uuid.uuid4().hex}"), delivery_scope(loop) as delivery:
             event = loop.generate_round_event(force_regenerate=True)
             if event is None:
                 raise ValueError("daily_opening_missing")
@@ -444,7 +469,17 @@ def _run_daily_opening_check(generator: Any, artifact_dir: Path, base_url: Optio
             descriptor = os.open(session_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump({"game_id": game_id, "auth_token": create_token(user_id)}, handle)
+            # The final candidate can keep model prose while filling just one
+            # missing slot locally. A provider retry alone says nothing about it.
+            counts = delivery.counts
+            option_source = "unknown"
+            if counts.option_fallback is True:
+                option_source = "includes_local"
+            elif counts.option_fallback is False and counts.option_calls > 0:
+                option_source = "model"
+            delivery.finish("delivered")
             return {"game_id": game_id, "event_id": event.event_id, "persisted": True,
+                    "option_source": option_source,
                     "options": len(event.options), "paragraphs": len(paragraphs), "provider_calls": calls,
                     "quality_level": generator.story_gen.quality_level.value, "story_date": event.story_date,
                     "story_units": units, "story_limit": limit, "delivery_mode": delivery_mode}
@@ -737,6 +772,7 @@ def _build_report(
 ) -> Dict[str, Any]:
     """Build the stable, payload-free report consumed by CI and Playwright."""
 
+    checks = [_checked_delivery(check) for check in checks]
     fallback_events = [event for event in events if event.get("fallback_from")]
     failed_events = [event for event in events if event.get("outcome") == "failure"]
     provider_failures = [event for event in failed_events if event.get("phase") == "provider"]
@@ -748,9 +784,14 @@ def _build_report(
         errors.append("provider_capacity_exhausted")
     if len(provider_failures) > len(capacity_failures) and not unknown_events:
         warnings.append("provider_retry_observed")
-    if any(check.get("name") == "daily_opening_delivery"
-           and (check.get("details") or {}).get("delivery_mode") == "safe_first_day" for check in checks):
+    daily = [check for check in checks if check.get("name") == "daily_opening_delivery"]
+    if any(isinstance(check.get("details"), dict) and check["details"].get("delivery_mode") == "safe_first_day"
+           for check in daily):
         errors.append("daily_opening_used_safe_fallback")
+    for reason in ("daily_opening_source_unknown", "daily_opening_used_local_options",
+                   "daily_opening_option_source_unknown", "daily_opening_persistence_unconfirmed"):
+        if any(check.get("error_kind") == reason for check in daily):
+            errors.append(reason)
     if fallback_events:
         errors.append("fallback_requires_manual_confirmation")
     if unknown_events:
