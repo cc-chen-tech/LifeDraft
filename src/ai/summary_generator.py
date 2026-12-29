@@ -20,7 +20,7 @@ from src.ai.budgets import (
     resolve_information_budget,
 )
 from src.ai.client import AIClient, AIResponseTruncatedError
-from src.ai.period_summary import PeriodSource, monthly_source, recover_period, weekly_source
+from src.ai.period_summary import recover_period
 from src.ai.professional_risk import (
     apply_professional_risk_guardrail,
     find_unsafe_professional_claims,
@@ -278,7 +278,7 @@ class SummaryGenerator:
     @classmethod
     def _checked_candidate(
         cls, value: Any, budget: InformationBudget, *, intermediate: bool = False,
-        allow_envelope: bool = False, period: Optional[PeriodSource] = None,
+        allow_envelope: bool = False, settling_period: bool = False,
     ) -> tuple[str, bool]:
         """Never settle a reward or mark extraction complete on a placeholder."""
         if not isinstance(value, str):
@@ -303,23 +303,21 @@ class SummaryGenerator:
         unsafe = bool(find_unsafe_professional_claims(compact)) or (
             source != cleaned and mixed_claim_language(source)
         )
-        if period is not None and (shortened or unsafe):
-            candidate, award = recover_period(
-                source, budget, period, corrected="" if shortened else compact,
-            )
+        if settling_period and (shortened or unsafe):
+            candidate = recover_period(source, cleaned, budget)
             # Preserve ordinary hard-content recovery if even the first
             # sentence cannot fit. Do not retry an unsafe or disputed cut.
             if (not candidate and not usable_summary(compact)
                     and not unsafe and not find_unsafe_professional_claims(source)):
                 raise ValueError("summary exceeds available space")
-            return candidate, award
+            return candidate, False
         if unsafe or (shortened and find_unsafe_professional_claims(source)):
             compact = _compact_guarded_summary(source, budget)
             if find_unsafe_professional_claims(compact):
                 raise ValueError("unsafe summary")
         if not usable_summary(compact):
             raise ValueError("summary exceeds available space")
-        return compact, period is None or source == cleaned
+        return compact, not settling_period or source == cleaned
 
     @classmethod
     def _safe_fallback(cls, story: str, language: str) -> str:
@@ -339,7 +337,7 @@ class SummaryGenerator:
         fallback: str,
         temperature: float = 0.7,
         evidence: Optional[list[str]] = None,
-        period: Optional[PeriodSource] = None,
+        settling_period: bool = False,
         intermediate: bool = False,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
@@ -380,7 +378,7 @@ class SummaryGenerator:
                 language=language,
             )
             text, _ = self._checked_candidate(
-                summary, budget, intermediate=intermediate, allow_envelope=True, period=period,
+                summary, budget, intermediate=intermediate, allow_envelope=True, settling_period=settling_period,
             )
             return text or fallback
         except Exception as exc:
@@ -926,7 +924,6 @@ class SummaryGenerator:
         prompt = get_weekly_summary_prompt(
             snapshot, character_settings, language, game_date_info
         )
-        period = weekly_source(snapshot)
         sys_prompt = get_system_prompt("weekly_summary", language)
 
         last_error: Optional[str] = None
@@ -953,7 +950,7 @@ class SummaryGenerator:
                 data = extract_json(content)
                 if isinstance(data, dict):
                     summary, award = self._checked_candidate(
-                        data.get("summary"), resolve_information_budget("week", language), period=period,
+                        data.get("summary"), resolve_information_budget("week", language), settling_period=True,
                     )
                     if not summary or rounds != snapshot:
                         break
@@ -1013,9 +1010,7 @@ class SummaryGenerator:
         from config.prompts.summary_prompts import four_week_material, get_four_week_summary_prompt
 
         evidence = None
-        period = PeriodSource()
         if game_date_info and game_date_info.get("timeline_version") == 2:
-            period = monthly_source(stories, decisions)
             prompt, evidence = four_week_material(stories, decisions, language, game_date_info)
         else:
             prompt = get_four_week_summary_prompt(
@@ -1024,8 +1019,7 @@ class SummaryGenerator:
         return self.generate_display_summary(
             summary_kind="month",
             evidence=evidence,
-            # Legacy stories may contain only a pre-choice 200-character excerpt.
-            period=period,
+            settling_period=True,
             is_current=is_current,
             prompt=prompt,
             language=language,

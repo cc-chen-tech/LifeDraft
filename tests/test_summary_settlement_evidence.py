@@ -77,6 +77,18 @@ def _settle(kind, language, record, draft, earlier=None):
             loop.shutdown()
 
 
+def _held(text, bonus, kind, language):
+    fallback = "本周平静地度过了。" if language == "zh" else "This week passed quietly."
+    assert text == (fallback if kind == "week" else "")
+    assert not bonus
+
+
+def _delivered(kind, language, record, draft):
+    text, bonus = _settle(kind, language, record, draft)
+    assert text == draft
+    assert bonus == ({"mood": 9} if kind == "week" else {})
+
+
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize("kind", ["week", "month"])
 @pytest.mark.parametrize("case", [
@@ -128,14 +140,12 @@ def test_only_settled_context_can_survive_a_lossy_correction(language, kind, cas
     if case in {"clean", "short"}:
         assert text == draft
         assert bonus == ({"mood": 9} if kind == "week" else {})
-    elif case in {"before", "near"}:
-        assert text.endswith(join([order, refusal]))
-        assert not bonus
-    elif case in {"reuse", "continuation"}:
-        assert action in text and usable_summary(text)
     else:
-        assert action not in text and order not in text
-        assert not bonus
+        _held(text, bonus, kind, language)
+        if case in {"before", "near"}:
+            _delivered(kind, language, record, join([order, refusal]))
+        if case in {"reuse", "continuation"}:
+            _delivered(kind, language, record, join([refusal, action]))
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -186,15 +196,20 @@ def test_legacy_display_uses_originals_without_promoting_decisions(language, kin
         else:
             entry = MonthlySummaryGenerator(gen).generate_summary(0, 0, 3, *args)
         assert len(calls) == 1
-        if actual:
-            assert entry["summary_text"] == ("" if zh else " ").join([order, denied])
+        # A receipt must never authorize dropping a whole risky passage.
+        assert order not in entry["summary_text"] and denied not in entry["summary_text"]
+    clean = ("" if zh else " ").join([order, denied])
+    with loopback(clean) as (gen, calls):
+        if kind == "week":
+            entry = WeeklySummaryGenerator(gen).generate_summary(0, *args)
         else:
-            assert order not in entry["summary_text"]
+            entry = MonthlySummaryGenerator(gen).generate_summary(0, 0, 3, *args)
+        assert len(calls) == 1 and entry["summary_text"] == clean
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
 @pytest.mark.parametrize("kind", ["week", "month"])
-def test_large_actually_independent_opening_is_not_lost_with_a_terminal_disclaimer(language, kind):
+def test_an_overflowing_disclaimer_cannot_be_dropped_to_reuse_a_recorded_opening(language, kind):
     zh = language == "zh"
     waiting = "她在门前等了几分钟。" if zh else "She waited by the door."
     claim = "医生说手术绝对安全。" if zh else "The doctor said surgery was absolutely safe."
@@ -204,8 +219,10 @@ def test_large_actually_independent_opening_is_not_lost_with_a_terminal_disclaim
     while measure_narrative_length(join([waiting, draft]), language) <= limit:
         draft = join([waiting, draft])
     lead = draft[:-len(claim)].strip()
-    text, _ = _settle(kind, language, {"story_continuation": lead}, draft)
-    assert text == lead
+    record = {"story_continuation": lead}
+    text, bonus = _settle(kind, language, record, draft)
+    _held(text, bonus, kind, language)
+    _delivered(kind, language, record, lead)
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -240,11 +257,9 @@ def test_a_complete_follow_up_requires_support_if_the_original_will_not_fit(kind
     if corroborated:
         entry["choice"] = action
     text, bonus = _settle(kind, language, entry, request + action)
-    assert not bonus
-    if corroborated:
-        assert text == action
-    else:
-        assert not usable_summary(text)
+    # Equal wording in a choice and outcome does not make a safety edit lossless.
+    _held(text, bonus, kind, language)
+    _delivered(kind, language, entry, action)
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -328,10 +343,9 @@ def test_later_evidence_and_intentions_are_not_interchangeable(kind, language, c
         record = {"event_description": join([order, "她关上门。" if zh else "She shut the door."]), "choice": refusal}
 
     text, bonus = _settle(kind, language, record, draft)
+    _held(text, bonus, kind, language)
     if case == "with_follow_up":
-        assert refusal in text
-    else:
-        assert order not in text and not bonus
+        _delivered(kind, language, record, join([order, refusal]))
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -609,11 +623,9 @@ def test_recovery_keeps_context_between_a_claim_and_a_quoted_outcome(language, k
         "story_continuation": order,
     }
     text, bonus = _settle(kind, language, record, join([risk, refusal, order]))
-    # The saved scene explicitly identifies who read the order aloud.
-    # Do not infer this attribution from an unverified paraphrase.
-    assert text.startswith(record["event_description"]) and not bonus
-    assert record["choice"] in text
-    assert text.endswith(f"「{order}」" if zh else f"“{order}”")
+    _held(text, bonus, kind, language)
+    assert record["choice"] not in text
+    _delivered(kind, language, record, join([refusal, order]))
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -664,7 +676,8 @@ def test_an_intervening_claim_does_not_strip_the_attribution_from_a_quote(langua
     order = "现在就签字。" if zh else "Sign now, Xiaoye."
     entry = {"event_description": context, "story_continuation": order}
     text, bonus = _settle(kind, language, entry, join([context, claim, order]))
-    assert text == join([context, order]) and not bonus
+    _held(text, bonus, kind, language)
+    _delivered(kind, language, entry, join([context, order]))
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -751,8 +764,7 @@ def test_omission_keeps_both_sides_of_an_exchange_across_the_period(language, ki
         return
     # A different middle could be the correction of the opening claim.
     # The recorded event is not evidence that any draft sentence may go.
-    fallback = "本周平静地度过了。" if zh else "This week passed quietly."
-    assert text == (fallback if kind == "week" else "")
+    _held(text, bonus, kind, language)
 
     # At the exact limit, keep everything including the original middle,
     # decision and ending. Do not insert absent material from the record.
@@ -795,13 +807,9 @@ def test_an_unverified_lead_is_not_the_context_for_a_quoted_order(kind, language
     record = {"event_description": story, "story_continuation": order,
               "choice": "拒绝签字" if zh else "Refuse to sign"}
     summary, bonus = _settle(kind, language, record, join([claim, unrelated, order]))
-    assert not bonus
-    if long:
-        assert order not in summary
-    else:
-        assert summary.startswith(decision) and unrelated not in summary
-        assert record["choice"] in summary
-        assert summary.endswith(f"「{order}」" if zh else f"“{order}”")
+    _held(summary, bonus, kind, language)
+    assert decision not in summary and record["choice"] not in summary
+    _delivered(kind, language, record, join([decision, order]))
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
@@ -823,13 +831,13 @@ def test_an_outcome_alone_cannot_certify_a_choice_or_reproduce_private_input(kin
         "is_custom": personal,
     }
     text, bonus = _settle(kind, language, record, join([bad, explanation, signed]))
-    assert not bonus
-    if personal:
-        assert intent not in text and signed not in text
+    assert not bonus and intent not in text and scene not in text
+    if zh:
+        _held(text, bonus, kind, language)
     else:
-        assert text.startswith(scene) and intent in text
-        assert text.endswith(f"「{signed}」" if zh else f"“{signed}”")
-        assert text.index(intent) < text.index(signed)
+        # The full in-place correction is safe here. Preserve the fiction frame.
+        assert explanation in text and text.endswith(signed)
+    _delivered(kind, language, record, join([explanation, signed]))
 
 
 @pytest.mark.parametrize("signed", [False, True])
@@ -867,7 +875,7 @@ def test_a_one_unit_overflow_does_not_split_hearsay_from_a_correction(signed, la
     text, bonus = _settle("week", language, current, draft, earlier)
     # A separate record may still introduce or qualify the next one.
     # With no exact duplicate, the existing safe failure path applies.
-    assert text == ("本周平静地度过了。" if zh else "This week passed quietly.")
+    _held(text, bonus, "week", language)
     assert claim not in text and truth not in text and lead not in text
     assert not bonus
 
@@ -954,8 +962,7 @@ def test_shortening_cannot_start_inside_the_last_episode(kind, language, prior, 
             assert refusal in text and text.endswith(result)
             assert text.count(quote) >= 1
         else:
-            fallback = "本周平静地度过了。" if zh else "This week passed quietly."
-            assert text == (fallback if kind == "week" else "")
+            _held(text, bonus, kind, language)
 
 
 @pytest.mark.parametrize("kind", ["week", "month"])
@@ -1073,3 +1080,73 @@ def test_previous_record_can_frame_the_next_as_fiction(language, kind, delta, cu
     else:
         assert text == draft
         assert bonus == ({"mood": 9} if kind == "week" else {})
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("width", ["short", "limit", "over", "mixed", "different"])
+def test_professional_edits_cannot_change_a_draft_into_a_different_decision(
+    language, kind, custom, width,
+):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    opening = "雨停了。" if zh else "The rain stopped."
+    intent = "看完桌上的笔记本" if zh else "Finish reading the notebook"
+    old = "她在租约上签了字。" if zh else "She signed the lease."
+    fact = "现实中她没有签字" if zh else "She did not sign in real life"
+    story = fact + (
+        "，她写了一篇关于医生声称手术绝对安全的小说。" if zh
+        else " and wrote a story about a doctor saying surgery was risk-free."
+    )
+    last = "她签下了那份合同。" if zh else "She signed the contract."
+    scene = opening
+    cap = resolve_information_budget(kind, language).target_max
+    draft = join([story, last])
+    if width in {"limit", "over"}:
+        gap = cap + int(width == "over") - measure_narrative_length(draft, language)
+        clause = "窗外雨水沿着屋檐流进水桶，" if zh else "Rain dripped from the roof into a pail "
+        background = (clause * 48)[:gap - 1] + "。" if zh else " ".join((clause * 48).split()[:gap]) + "."
+        draft = join([story, background, last])
+        assert measure_narrative_length(draft, language) == cap + int(width == "over")
+    elif width == "mixed":
+        draft = ("Mara" if zh else "") + story.replace("risk-free", "绝对安全") + ("" if zh else " ") + last
+    elif width == "different":
+        scene = join([opening, old])
+        risk = "医生说手术 risk-free。" if zh else "The doctor said surgery was 绝对安全."
+        last = "她回到了店里。" if zh else "She returned to the shop."
+        draft = join([risk, fact + ("。" if zh else "."), last])
+    entry = {"event_description": scene, "choice": intent, "is_custom": custom, "story_continuation": last}
+    text, bonus = _settle(kind, language, entry, draft)
+    assert not bonus and old not in text and intent not in text
+    if width == "short":
+        assert fact in text and last in text
+    assert last not in text or fact in text and text.index(fact) < text.index(last)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_a_notice_cannot_erase_the_frame_of_a_novel_at_the_weekly_limit(language, custom):
+    zh = language == "zh"
+    opening, scene, last = (
+        ("林岚现实中没有签字，她写了一篇关于医生声称手术绝对安全的小说。",
+         "清晨，雨水顺着屋檐滴进水桶。她推开窗户，修鞋铺的灯还亮着，门口放着一双小小的红鞋。"
+         "屋里的钟走得慢了，她把指针拨回原位，拿起桌上的钢笔。对面的男人把纸张往前推了一点，"
+         "等她看完最后一行，才把放在旁边的印泥盒打开。薄薄的信纸在他的指尖上轻轻颤动。",
+         "她签下了那份合同。") if zh else
+        ("Mara never signed in real life and wrote a story about a doctor saying surgery was risk-free.",
+         "Rain dripped from the roof into a pail outside the window. The little shop across the road was "
+         "still open. A pair of red shoes sat on the step. She set the clock on the mantel and picked up "
+         "the pen. Across the desk a man pushed the papers toward her. He waited for her to finish reading "
+         "before he opened the small red box. The thin sheet of paper rustled beneath his fingers as the clock struck nine.",
+         "She signed the contract.")
+    )
+    join = ("" if zh else " ").join
+    draft = join([opening, scene, last])
+    assert measure_narrative_length(draft, language) == resolve_information_budget("week", language).target_max
+    record = {"event_description": scene, "is_custom": custom, "choice": "读下去" if zh else "Read on",
+              "story_continuation": last}
+    text, bonus = _settle("week", language, record, draft)
+    _held(text, bonus, "week", language)
+    safe = "林岚没有签字。她在写小说。" if zh else "Mara wrote this scene. She never signed in real life."
+    _delivered("week", language, record, join([safe, scene, last]))

@@ -21,6 +21,7 @@ pytestmark = pytest.mark.integration
 
 @pytest.mark.usefixtures("story_edit_db")
 @pytest.mark.parametrize("weekly,limit", [(True, 160), (False, 320)])
+@pytest.mark.parametrize("with_notice", [False, True])
 @pytest.mark.parametrize(
     "ending,follow_up",
     [
@@ -28,10 +29,10 @@ pytestmark = pytest.mark.integration
         ("医生说没有治疗措施不是绝对安全的。", "相关结论尚不确定，请咨询有资质的专业人士。"),
     ],
 )
-def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, limit, ending, follow_up):
+def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, limit, ending, follow_up, with_notice):
     waiting = "你们在候诊室等了很久。"
     lead = waiting * ((limit - 24) // len(waiting))
-    raw = lead + ending + ("\n\n" + follow_up if follow_up else "")
+    raw = lead + (ending if with_notice else "") + ("\n\n" + follow_up if follow_up else "")
     reply = json.dumps({"summary": raw, "bonus_effects": {"mood": 2}}) if weekly else raw
     record = {"story_continuation": lead + ("\n\n" + follow_up if follow_up else "")}
     _, game = _create_owned_fixture(language="zh")
@@ -39,8 +40,6 @@ def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, li
         loop = GameLoop(language="zh", ai_generator=gen)
         try:
             if weekly:
-                # The award belongs to a complete recorded outcome, including
-                # the follow-up. A prior abstract alone cannot establish it.
                 state = PlayerState(round_history=[{
                     "week": 0, "round": 0, "summary": lead,
                     **record,
@@ -50,7 +49,7 @@ def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, li
                 loop._finalizer.defer_post_week_enrichment = True
                 result = {}
                 loop._finalizer.finalize_week(result)
-                assert result["bonus_effects"] == {"mood": 2}
+                assert result.get("bonus_effects", {}) == ({} if with_notice else {"mood": 2})
                 field = "weekly_summaries"
             else:
                 day = {
@@ -65,12 +64,23 @@ def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, li
                     day_history=[day],
                 )
                 loop.player_state = state
-                assert loop._generate_daily_milestone_summaries(day)
+                if with_notice:
+                    with pytest.raises(ValueError, match="incomplete_period_summary"):
+                        loop._generate_daily_milestone_summaries(day)
+                else:
+                    assert loop._generate_daily_milestone_summaries(day)
                 field = "four_week_summaries"
             assert len(calls) == 1
             db = get_game_db()
             assert db.save_game_progress(game, state)
-            stored = db.load_game_state(game)[field][-1]
+            entries = db.load_game_state(game)[field]
+            if with_notice:
+                if weekly:
+                    assert entries[-1]["summary"] == "本周平静地度过了。"
+                else:
+                    assert not entries and not state.four_week_summaries
+                return
+            stored = entries[-1]
             text = summary_text(stored)
             assert text == stored["summary"] == getattr(state, field)[-1]["summary"]
             assert text.startswith(lead) and measure_narrative_length(text, "zh") <= limit
@@ -116,7 +126,7 @@ def test_weekly_summary_final_pass_cannot_restore_an_overflowing_notice():
             0, {}, PlayerState(), [{"story_continuation": lead}],
         )
     text = result["summary_text"]
-    assert len(calls) == 1 and text.startswith(lead)
+    assert len(calls) == 1 and lead not in text and "医生说" not in text
     assert measure_narrative_length(text, "zh") <= 160
     assert not find_unsafe_professional_claims(text)
 
