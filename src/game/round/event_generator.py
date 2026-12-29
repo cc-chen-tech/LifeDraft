@@ -52,7 +52,7 @@ from src.ai.option_generator import OptionGenerator
 from src.ai.provider_attempts import AuxiliaryBudget
 from src.ai.story_exceptions import CurrentStoryRetained, GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding
-from src.game.daily_generation_intent import is_complete_daily_event
+from src.game.daily_generation_intent import is_complete_daily_event, saved_daily_story
 from src.game.daily_timeline import narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
@@ -295,7 +295,10 @@ class RoundEventGenerator:
                 force_regenerate
                 and event.delivery_notice is not None
                 and event.delivery_notice.code == "SAFE_FIRST_DAY_FALLBACK"
-                and is_complete_daily_event(original_event)
+                and (
+                    is_complete_daily_event(original_event)
+                    or saved_daily_story(original_state) is not None
+                )
             ):
                 raise CurrentStoryRetained(
                     "No replacement for the current chapter",

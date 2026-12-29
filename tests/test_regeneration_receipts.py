@@ -1099,3 +1099,152 @@ async def test_retained_opening_must_still_be_the_current_version(provider, stre
         stale(result)
         assert "已保留" not in result.text and requests
         assert snapshots(game)[-1]["current_event_data"] == newer
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("first_day", [True, False])
+@pytest.mark.parametrize("menu", ["empty", "one", "blank"])
+@pytest.mark.parametrize(
+    "valid,provider",
+    [(False, (("于谦拿出智能手机拍照。", "stop"),)), (True, GENERATION)],
+    indirect=["provider"],
+)
+async def test_daily_replacement_preserves_a_saved_story_with_partial_choices(
+    provider, stream, first_day, menu, valid
+):
+    from src.ai.models import StoryDeliveryNotice
+    from src.game.story_edit import story_source_digest
+
+    requests, _, _ = provider
+    with game_session(True, first_day=first_day) as (game, user, reload_session):
+        loop = reload_session().game_loop
+        saved = loop.current_event.model_dump()
+        saved["delivery_notice"] = StoryDeliveryNotice(
+            summary="先前提示", reason="已经展示", attempts_used=1,
+        ).model_dump()
+        if menu == "blank":
+            saved["options"][1]["text"] = " "
+        else:
+            saved["options"] = saved["options"][:1] if menu == "one" else []
+        loop.player_state.current_event_data = saved
+        assert get_game_db().save_game_progress(game, loop.player_state)
+        restored = reload_session().game_loop
+        async with client(user) as api:
+            visible = (await api.get(f"/api/games/{game}")).json()["current_event"]
+            assert visible["event_description"] == ORIGINAL and not requests
+            source = story_source_digest(restored.current_event)
+            before = snapshots(game)
+            op = str(uuid4())
+            result = await regenerate(api, game, op, stream=stream, source=source)
+            calls = len(requests)
+            assert calls > 0
+            if valid:
+                event = completed(result)
+                assert event["event_description"] == PROSE
+                assert event["event_id"] == saved["event_id"] and event["revision"] == 4
+                assert reload_session().game_loop.current_event.model_dump() == event
+                replay = await regenerate(api, game, op, stream=not stream, source=source)
+                assert completed(replay) == event
+            else:
+                assert snapshots(game) == before
+                if first_day:
+                    assert "已保留原章节" in result.text
+                if stream:
+                    assert "event: story" not in result.text and "event: complete" not in result.text
+                else:
+                    # Only a rejected local opening has a distinct retention response.
+                    assert result.status_code == (503 if first_day else 500)
+                assert visible == restored.current_event.model_dump() == saved
+                assert reload_session().game_loop.current_event.model_dump() == saved
+                stale(await regenerate(api, game, op, stream=not stream, source=source))
+                assert snapshots(game) == before
+            assert len(requests) == calls
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("first_day", [True, False])
+@pytest.mark.parametrize("damage", ["missing", "null", "malformed"])
+async def test_corrupt_current_menu_blocks_explicit_regeneration_before_writing_a_marker(
+    provider, stream, first_day, damage
+):
+    with game_session(True, first_day=first_day) as (game, user, reload_session):
+        loop = reload_session().game_loop
+        saved = loop.current_event.model_dump()
+        if damage == "missing":
+            del saved["options"]
+        else:
+            saved["options"] = None if damage == "null" else ["broken"]
+        loop.player_state.current_event_data = saved
+        assert get_game_db().save_game_progress(game, loop.player_state)
+        reload_session()
+        async with client(user) as api:
+            visible = (await api.get(f"/api/games/{game}")).json()["current_event"]
+            assert visible["event_description"] == ORIGINAL
+            before = snapshots(game)
+            stale(await regenerate(api, game, str(uuid4()), stream=stream))
+            assert snapshots(game) == before and not provider[0]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("first_day", [True, False])
+@pytest.mark.parametrize("phase", ["failed", "generating", "result", "summary"])
+async def test_pending_saved_day_cannot_become_a_new_story_on_regeneration(
+    provider, stream, first_day, phase
+):
+    with game_session(True, first_day=first_day) as (game, user, reload_session):
+        loop = reload_session().game_loop
+        saved = loop.current_event.model_dump()
+        saved["options"] = []
+        loop.player_state.current_event_data = saved
+        loop.player_state.resume_view = {"phase": phase, "error": "上次操作中断"}
+        assert get_game_db().save_game_progress(game, loop.player_state)
+        reload_session()
+        async with client(user) as api:
+            visible = (await api.get(f"/api/games/{game}")).json()["current_event"]
+            assert visible["event_description"] == ORIGINAL
+            before = snapshots(game)
+            stale(await regenerate(api, game, str(uuid4()), stream=stream))
+            assert snapshots(game) == before and not provider[0]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("first_day", [True, False])
+@pytest.mark.parametrize(
+    "damage", ["missing", "broken", "empty_legacy", "failed", "unverified"],
+)
+async def test_refresh_must_not_overwrite_a_saved_day_without_verified_choices(
+    provider, stream, first_day, damage
+):
+    language = "zh" if first_day else "en"
+    with game_session(True, first_day=first_day, language=language) as (game, user, reload_session):
+        loop = reload_session().game_loop
+        saved = loop.current_event.model_dump()
+        saved["options"] = []
+        if damage == "missing":
+            del saved["options"]
+        elif damage == "broken":
+            saved["options"] = ["broken"]
+        elif damage == "empty_legacy":
+            del saved["delivery_notice"]
+        elif damage == "failed":
+            loop.player_state.resume_view = {"phase": "failed", "error": "旧错误"}
+        # A canonical empty menu without an exact previously published set is not repairable.
+        loop.player_state.current_event_data = saved
+        assert get_game_db().save_game_progress(game, loop.player_state)
+        reload_session()
+        async with client(user) as api:
+            before = snapshots(game)
+            path = f"/api/games/{game}/event"
+            response = await api.get(path) if stream else await api.post(path + "-sync")
+            assert not provider[0] and snapshots(game) == before
+            hint = "存档列表" if first_day else "save list"
+            if stream:
+                assert "event: story" not in response.text and "event: complete" not in response.text
+                error = json.loads(response.text.split("event: error\ndata: ")[1].splitlines()[0])
+                assert error["code"] == "INVALID_STORY_STRUCTURE" and error["retryable"] is False
+                assert error["attempts_used"] == 0 and hint in error["summary"]
+            else:
+                assert response.status_code == (503 if damage == "unverified" else 409)
+                assert hint in response.json()["detail"]
+            assert saved["event_description"] not in response.text and "旧错误" not in response.text
+            assert reload_session().game_loop.player_state.current_event_data == saved

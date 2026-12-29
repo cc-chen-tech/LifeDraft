@@ -301,11 +301,13 @@ class GameLoop(RoundSystemMixin):
                             self.player_state.current_event_data.get("options") or []
                         )
                         try:
-                            from src.game.daily_generation_intent import pending_daily_choices
+                            from src.game.daily_generation_intent import read_daily_story, saved_daily_story
 
-                            self.current_event = pending_daily_choices(self.player_state) or RecoverableGameEvent(
-                                event_description=event_description,
-                                options=saved_options,
+                            self.current_event = (
+                                read_daily_story(saved_daily_story(self.player_state))
+                                or RecoverableGameEvent(
+                                    event_description=event_description, options=saved_options,
+                                )
                             )
                         except Exception as recoverable_error:
                             logger.warning(

@@ -51,31 +51,59 @@ def is_complete_daily_event(value: PersistedDailyEvent) -> bool:
     )
 
 
+def versioned_daily_story(state: Any) -> Optional[dict[str, Any]]:
+    """A pending view can prevent replacement without invalidating the saved prose."""
+    raw = getattr(state, "current_event_data", None)
+    if (
+        not isinstance(raw, dict)
+        or not isinstance(raw.get("event_id"), str) or not raw["event_id"].strip()
+        or type(raw.get("revision")) is not int or raw["revision"] < 1
+        or not isinstance(raw.get("event_description"), str) or not raw["event_description"].strip()
+        or not is_daily_timeline(state) or getattr(state, "timeline_version", None) != 2
+        or type(state.timeline.get("day_index")) is not int
+        or getattr(state, "_loaded_weekly_slot", None) is not None
+        or "pending_weekly" in state.scene_versions
+    ):
+        return None
+    try:
+        timeline = normalize_daily_timeline(state.timeline)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if (
+        raw.get("story_date") != timeline["current_date"] or timeline.get("game_over")
+        or raw["story_date"] != state.timeline.get("current_date")
+    ):
+        return None
+    return raw
+
+
+def saved_daily_story(state: Any) -> Optional[dict[str, Any]]:
+    """A published day can have incomplete choices. A pending view prevents replacement."""
+    if getattr(state, "resume_view", None) is not None:
+        return None
+    return versioned_daily_story(state)
+
+
+def read_daily_story(raw: Optional[dict[str, Any]]) -> Optional[RecoverableGameEvent]:
+    """An absent or damaged menu cannot stand in for an explicitly empty one."""
+    if raw is None or "options" not in raw:
+        return None
+    try:
+        return RecoverableGameEvent.model_validate(raw, strict=True)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def pending_daily_choices(state: Any) -> Optional[RecoverableGameEvent]:
     """Only a versioned current-day event with explicitly empty choices can resume."""
     raw = getattr(state, "current_event_data", None)
     if (
         not isinstance(raw, dict) or raw.get("options") != []
         or raw.keys() != GameEvent.model_fields.keys()
-        or not is_daily_timeline(state) or state.timeline_version != 2
-        or type(state.timeline.get("day_index")) is not int
-        or state.resume_view is not None
-        or getattr(state, "_loaded_weekly_slot", None) is not None
-        or "pending_weekly" in state.scene_versions
+        or getattr(state, "resume_view", None) is not None
     ):
         return None
-    try:
-        event = RecoverableGameEvent.model_validate(raw, strict=True)
-        timeline = normalize_daily_timeline(state.timeline)
-    except (ValueError, TypeError, OverflowError):
-        return None
-    if (
-        not event.event_id.strip() or not event.event_description.strip()
-        or event.story_date != timeline["current_date"] or timeline.get("game_over")
-        or event.story_date != state.timeline.get("current_date")
-    ):
-        return None
-    return event
+    return read_daily_story(versioned_daily_story(state))
 
 
 def resolve_daily_generation_intent(
