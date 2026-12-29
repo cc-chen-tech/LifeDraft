@@ -77,7 +77,8 @@ def test_failed_extraction_is_retryable_and_does_not_apply_partial_results(respo
     assert "postprocessing" not in record
     assert "provider unavailable" not in record["postprocessing_error"]
     assert not state.items
-    assert len(calls) == 2
+    # A timed-out request has no content to revise. A later job may still recover the day.
+    assert len(calls) == (1 if isinstance(response, TimeoutError) else 2)
     assert not derive_legacy_freshness(state.day_history).world_derivations_are_fresh
 
     recovered, retry_calls, _ = _loop('{"fact_updates":[]}')
@@ -98,7 +99,8 @@ def test_narrative_fallback_cannot_mark_a_day_complete(response):
     loop, _, calls = _loop('{"fact_updates":[]}', response)
     loop._process_daily_record("shop")
     assert loop.player_state.day_history[0]["postprocessing_status"] == "failed"
-    assert len(calls) == 2
+    # A timed-out request has no content to revise. A later job may still recover the day.
+    assert len(calls) == (1 if isinstance(response, TimeoutError) else 2)
     assert not loop.player_state.items
 
 

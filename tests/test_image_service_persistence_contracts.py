@@ -19,7 +19,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 def _service(db_session, storage_root: Path) -> ImageService:
     service = ImageService.__new__(ImageService)
     service.db = db_session
@@ -98,7 +97,7 @@ def test_foreign_player_image_id_falls_back_to_local_primary_and_compresses_refe
     service = _service(db_session, tmp_path)
     owner_game = _game(db_session)
     foreign_game = _game(db_session)
-    primary_path = "owner/character/primary.png"
+    primary_path = f"{owner_game.game_id}/character/primary.png"
     full_path = service.storage_service.get_full_path(primary_path)
     full_path.parent.mkdir(parents=True)
     image = PillowImage.new("RGBA", (900, 600), color=(38, 85, 117, 180))
@@ -117,7 +116,7 @@ def test_foreign_player_image_id_falls_back_to_local_primary_and_compresses_refe
         assert decoded.mode == "RGB"
         assert decoded.size == (512, 341)
     assert service.get_image_data(primary) == full_path.read_bytes()
-    assert service.get_image_url(primary) == "/api/images/file/owner/character/primary.png"
+    assert service.get_image_url(primary) == f"/api/images/file/{primary_path}"
 
 
 def test_scene_and_opening_reference_persisted_choice_in_fresh_session(db_session, tmp_path: Path) -> None:
@@ -126,7 +125,7 @@ def test_scene_and_opening_reference_persisted_choice_in_fresh_session(db_sessio
     game = _game(db_session)
     images = []
     for index in (1, 2):
-        path = f"portrait/{index}.png"
+        path = f"{game.game_id}/character/{index}.png"
         full = tmp_path / path
         full.parent.mkdir(parents=True, exist_ok=True)
         PillowImage.new("RGB", (32, 32), color=(index * 30, 20, 20)).save(full)
@@ -152,7 +151,7 @@ def test_staged_candidate_does_not_change_scene_reference(db_session, tmp_path: 
     game.user_id = user.user_id
     images = []
     for index in (1, 2):
-        path = f"portrait/{index}.png"
+        path = f"{game.game_id}/character/{index}.png"
         full = tmp_path / path
         full.parent.mkdir(parents=True, exist_ok=True)
         PillowImage.new("RGB", (32, 32)).save(full)
@@ -175,7 +174,7 @@ def test_staged_candidate_does_not_change_scene_reference(db_session, tmp_path: 
 def test_explicit_inactive_or_npc_portrait_falls_back_to_selected(db_session, tmp_path: Path) -> None:
     service = _service(db_session, tmp_path)
     game = _game(db_session)
-    path = "portrait/valid.png"
+    path = f"{game.game_id}/character/valid.png"
     full = tmp_path / path
     full.parent.mkdir(parents=True, exist_ok=True)
     PillowImage.new("RGB", (32, 32)).save(full)
@@ -224,3 +223,34 @@ def test_saved_character_context_prefers_latest_state_then_initial_state(db_sess
         {"era": {"era_name": "唐代"}},
         "初始回退名",
     )
+
+
+@pytest.mark.parametrize("case", ["current", "relative", "moved", "alias", "outside", "absent", "empty"])
+def test_reference_reads_only_an_owned_nonempty_file(case, db_session, tmp_path: Path) -> None:
+    from src.services.image.reference_source import read_reference
+    from src.services.image_storage import ImageStorageError
+
+    game = _game(db_session)
+    storage = ImageStorageService(storage_type="local", local_path=tmp_path)
+    key = f"{game.game_id}/character/source.png"
+    target = storage.get_full_path(key)
+    target.parent.mkdir(parents=True)
+    if case != "absent":
+        target.write_bytes(b"" if case == "empty" else b"portrait")
+    stored = key
+    if case == "current":
+        stored = str(target)
+    elif case == "moved":
+        stored = "/moved/data/images/" + key
+    elif case == "alias":
+        stored = f"{game.game_id}/character/legacy.png"
+        storage.get_full_path(stored).symlink_to(target)
+    elif case == "outside":
+        stored = "unpublished.png"
+        storage.get_full_path(stored).write_bytes(b"unpublished")
+    row = _image(db_session, game, stored)
+    if case in {"current", "relative", "moved", "alias"}:
+        assert read_reference(db_session, storage, row) == b"portrait"
+    else:
+        with pytest.raises(ImageStorageError):
+            read_reference(db_session, storage, row)

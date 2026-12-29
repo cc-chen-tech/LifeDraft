@@ -1,37 +1,9 @@
-from typing import Any
-
 from src.api.schemas import CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem
 from src.game.state import PlayerState
 from src.services.collection_service import CollectionService
 import pytest
 
 pytestmark = [pytest.mark.api]
-
-
-
-class _EmptyQuery:
-    def filter(self, *args, **kwargs):
-        return self
-
-    def order_by(self, *args, **kwargs):
-        return self
-
-    def all(self):
-        return []
-
-    def first(self):
-        return None
-
-    def count(self):
-        return 0
-
-
-class _FakeDb:
-    def query(self, *_):
-        return _EmptyQuery()
-
-    def close(self):
-        return None
 
 
 class TestCollectionRecognitionHelpersContracts:
@@ -226,17 +198,8 @@ class TestCollectionRecognitionHelpersContracts:
 class TestCollectionServiceContractCoverage:
     """Contract tests for collection response shape and totals."""
 
-    def _make_service(self) -> CollectionService:
-        return CollectionService(db=_FakeDb())
-
-    def test_collection_response_counts_match_payload_sections(self, monkeypatch):
-        service = self._make_service()
-
-        def fake_image_batch(_: int, _type: str):
-            return {}
-
-        monkeypatch.setattr(service, "_get_entity_images_batch", fake_image_batch)
-
+    def test_collection_response_counts_match_payload_sections(self, db_session):
+        service = CollectionService(db=db_session)
         player_state = PlayerState(
             player_name="主角",
             character_settings={
@@ -273,9 +236,8 @@ class TestCollectionServiceContractCoverage:
             "母亲": False,
         }
 
-    def test_materialized_preset_people_remain_non_deletable(self, monkeypatch):
-        service = self._make_service()
-        monkeypatch.setattr(service, "_get_entity_images_batch", lambda *_: {})
+    def test_materialized_preset_people_remain_non_deletable(self, db_session):
+        service = CollectionService(db=db_session)
         player_state = PlayerState(
             player_name="主角",
             character_settings={

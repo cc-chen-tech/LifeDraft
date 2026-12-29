@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -25,7 +24,6 @@ from src.services.image_storage import ImageStorageService
 pytestmark = [pytest.mark.unit]
 
 
-
 def _owner_game(db_session) -> tuple[User, Game]:
     owner = User(
         private_id="image-delivery-owner",
@@ -45,9 +43,10 @@ def _request() -> Request:
 
 
 @pytest.mark.asyncio
-async def test_local_image_file_returns_stored_bytes_with_webp_cache_metadata() -> None:
+async def test_local_image_file_returns_stored_bytes_with_webp_cache_metadata(db_session) -> None:
     storage = ImageStorageService()
-    game_id = 780_001
+    owner, game = _owner_game(db_session)
+    game_id = game.game_id
     image_type = "contract-local-delivery"
     filename = "scene.webp"
     expected_bytes = b"RIFF-contract-webp-bytes"
@@ -56,16 +55,19 @@ async def test_local_image_file_returns_stored_bytes_with_webp_cache_metadata() 
     image_path.write_bytes(expected_bytes)
 
     try:
-        mock_db = MagicMock()
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-        mock_db.query.return_value.filter.return_value.first.return_value = mock_game
-        response = await get_image_file(game_id, image_type, filename, db=mock_db, user=1)
+        db_session.add(ImageModel(
+            game_id=game_id, image_type=image_type, entity_name="local", prompt_text="test",
+            storage_path=str(image_path), storage_type="local", is_active=True,
+        ))
+        db_session.commit()
+        response = await get_image_file(
+            game_id, image_type, filename, db=db_session, user=owner.user_id,
+        )
 
         assert response.body == expected_bytes
         assert response.media_type == "image/webp"
-        assert response.headers["cache-control"] == "public, max-age=3600"
-        assert "expires" in response.headers
+        assert response.headers["cache-control"] == "private, no-store"
+        assert "expires" not in response.headers
     finally:
         image_path.unlink(missing_ok=True)
         for directory in (image_path.parent, image_path.parent.parent):

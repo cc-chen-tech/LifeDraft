@@ -36,8 +36,10 @@ from src.ai.budgets import (
     NarrativeBudget,
     NarrativeKind,
     length_correction,
+    measure_distinct_narrative_length,
     measure_narrative_length,
     resolve_narrative_budget,
+    round_provider_budget,
 )
 from src.ai.client import AIClient
 from src.ai.harness.diagnostics import ConstraintViolationDiagnostic
@@ -58,6 +60,7 @@ from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 from src.ai.prose_length import draft_correction
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import (
     FindingSeverity,
@@ -66,6 +69,7 @@ from src.ai.story_validation import (
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
+from src.observability.story_policy_shadow import observe_story
 
 if TYPE_CHECKING:
     from src.ai.cache import EventCache
@@ -118,6 +122,42 @@ _TERMINAL_CONTINUITY_CONSTRAINTS = frozenset(
         "cause_effect_consistency",
     }
 )
+
+
+class _IncompleteStoryReplacement(ValueError):
+    """The provider answered a request for the entire story with a fragment."""
+
+
+class _WholeDrafts:
+    """Compare complete responses to this request, never isolated edits or other chapters."""
+
+    def __init__(self, budget: NarrativeBudget):
+        self.budget = budget
+        self.source = ""
+        self.distinct_units = 0
+        self.reference_units = 0
+
+    def check(self, text: str) -> None:
+        length = measure_narrative_length(text, self.budget.language)
+        distinct = measure_distinct_narrative_length(text, self.budget.language)
+        body = " ".join(text.split())
+        # A short draft alone is valid. Require a real loss of distinct
+        # prose compared with this request. Padding a fragment with copies
+        # of itself can reach the requested length without restoring it.
+        short = 2 * length < self.reference_units
+        repeated = 16 * distinct < length
+        fragment = 16 * distinct < self.reference_units and (short or repeated)
+        excerpt = 8 * length < self.reference_units and body in self.source
+        if 2 * distinct < self.distinct_units and (fragment or excerpt):
+            emit_diagnostic(
+                "story_validation", phase="shape", outcome="rejected",
+                finding_codes=["incomplete_story_replacement"],
+            )
+            raise _IncompleteStoryReplacement("incomplete_story_replacement")
+        if distinct > self.distinct_units:
+            self.source = body
+            self.distinct_units = distinct
+            self.reference_units = min(self.budget.length.target_min, length)
 
 
 def _localized_story_shape_issues(
@@ -236,47 +276,7 @@ class StoryGenerator:
         """Backward-compatible punctuation normalization helper used by contract tests."""
         if text is None or language != "zh":
             return text
-        if not text:
-            return text
-
-        converted_quotes = []
-        quote_open = True
-        for char in text:
-            if char == '"':
-                converted_quotes.append("“" if quote_open else "”")
-                quote_open = not quote_open
-            else:
-                converted_quotes.append(char)
-
-        normalized = normalize_generated_story(
-            "".join(converted_quotes), language=language
-        )
-
-        # Convert remaining ASCII punctuation artifacts used by legacy contract expectations.
-        normalized = normalized.replace("(", "（").replace(")", "）")
-
-        converted_chars = []
-        quote_open = True
-        for char in normalized:
-            if char == '"':
-                converted_chars.append("“" if quote_open else "”")
-                quote_open = not quote_open
-            else:
-                converted_chars.append(char)
-        normalized = "".join(converted_chars)
-
-        # Preserve existing conversion semantics for commas, periods, question marks and spaces.
-        normalized = (
-            normalized.replace(".", "。")
-            .replace("?", "？")
-            .replace("!", "！")
-            .replace(",", "，")
-        )
-        normalized = (
-            normalized.replace("；", "；").replace(":", "：").replace(";", "；")
-        )
-
-        return normalized
+        return normalize_generated_story(text, language=language)
 
     @staticmethod
     def _resolve_temperature(
@@ -294,6 +294,29 @@ class StoryGenerator:
         if attempt <= 0:
             return base_temperature
         return max(min_temperature, base_temperature - attempt * decay)
+
+    def _round_execution(
+        self,
+        language: str,
+        daily: bool,
+        budget: Optional[NarrativeBudget],
+        tracker: Optional[GenerationCallTracker],
+    ) -> tuple[Optional[NarrativeBudget], GenerationCallTracker]:
+        """Legacy prompt and length settings do not disable provider accounting."""
+        if tracker is None:
+            resolved = budget or resolve_narrative_budget(
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level.value, language
+            )
+            tracker = GenerationCallTracker(
+                resolved if budget is not None else round_provider_budget(resolved)
+            )
+        else:
+            resolved = tracker.budget
+        if daily or self._unified_narrative_budgets:
+            # Keep the original number of semantic option attempts. A transient
+            # transport retry does not grant an extra rewrite of a daily reply.
+            budget = budget or resolved
+        return budget, tracker
 
     def _story_request_timeout_seconds(
         self,
@@ -319,6 +342,8 @@ class StoryGenerator:
         *,
         language: str,
         generation_tracker: Optional[GenerationCallTracker] = None,
+        shadow_state: Optional[Dict[str, Any]] = None,
+        shadow_settings: Optional[Dict[str, Any]] = None,
         **call_kwargs: Any,
     ) -> str:
         """Generate required round prose in non-thinking mode and reject blanks."""
@@ -334,6 +359,13 @@ class StoryGenerator:
             narrative_body(provider_story),
             language=language,
         )
+        if not story_text or story_text != provider_story:
+            observe_story(
+                provider_story or "", entry="round", phase="normalize",
+                old_action="normalize" if story_text else "reject", language=language,
+                owner=self, budget=generation_tracker.budget if generation_tracker else None,
+                state=shadow_state, settings=shadow_settings,
+            )
         if not story_text.strip():
             raise _EmptyStoryProviderOutput("Story provider returned empty text")
         return story_text
@@ -513,16 +545,10 @@ class StoryGenerator:
         """
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
-        if daily_mode or self._unified_narrative_budgets or narrative_budget is not None:
-            narrative_budget = narrative_budget or resolve_narrative_budget(
-                NarrativeKind.ROUND,
-                GenerationOperation.GENERATE,
-                self.quality_level.value,
-                language,
-            )
-            generation_tracker = generation_tracker or GenerationCallTracker(
-                narrative_budget
-            )
+        narrative_budget, generation_tracker = self._round_execution(
+            language, daily_mode, narrative_budget, generation_tracker
+        )
+        if narrative_budget is not None:
             retry_count = min(retry_count, narrative_budget.prose_call_limit)
 
         style_id = str(
@@ -616,6 +642,7 @@ class StoryGenerator:
         base_temperature = 0.85
         temperature_decay = 0.15  # 每次重试降低 0.15
 
+        whole_drafts = _WholeDrafts(narrative_budget or generation_tracker.budget)
         for attempt in range(retry_count):
             try:
                 # Step 1: Generate story text (pure narrative, no JSON)
@@ -656,12 +683,25 @@ class StoryGenerator:
                     generation_tracker=generation_tracker,
                 )
 
-                story_text = normalize_generated_story(narrative_body(story_text), language=language)
+                raw_story = story_text
+                story_text = normalize_generated_story(narrative_body(raw_story), language=language)
+                if not story_text or story_text != raw_story:
+                    observe_story(
+                        raw_story, entry="legacy", phase="normalize", language=language,
+                        old_action="normalize" if story_text else "reject",
+                        owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+                    )
                 if not story_text:
                     raise _EmptyStoryProviderOutput("Story provider returned empty text")
+                whole_drafts.check(story_text)
                 if narrative_budget is not None:
                     correction = length_correction(story_text, narrative_budget)
                     if correction:
+                        observe_story(
+                            story_text, entry="legacy", phase="length", old_action="reject",
+                            language=language, owner=self, state=player_state,
+                            settings=character_settings, budget=narrative_budget,
+                        )
                         raise ValueError(f"story_too_long. {correction}")
                 logger.info(f"Generated story with {len(story_text)} characters")
 
@@ -675,6 +715,11 @@ class StoryGenerator:
                     character_settings=character_settings,
                     available_people=available_people_names,
                     language=language,
+                )
+                observe_story(
+                    story_text, entry="legacy", phase="quick", language=language,
+                    old_action="accept" if quick_result.passed else "reject",
+                    owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
                 )
                 if not quick_result.passed:
                     raise ValueError("; ".join(quick_result.issues))
@@ -692,7 +737,10 @@ class StoryGenerator:
                     player_state=player_state,
                     character_settings=character_settings,
                     language=language,
-                    retry_count=retry_count,
+                    retry_count=(
+                        min(retry_count, narrative_budget.option_call_limit)
+                        if narrative_budget else retry_count
+                    ),
                     history_prefix=history_prefix,
                     generation_tracker=generation_tracker,
                 )
@@ -712,17 +760,10 @@ class StoryGenerator:
                     language=language,
                 )
 
-                if stream_callback:
-                    stream_callback(story_text)
-                # Cache the event
-                if cache:
-                    cache.set(player_state, language, event)
-
-                logger.info(
-                    f"Successfully generated event with {len(event.options)} options"
-                )
-                return event
-
+            except _IncompleteStoryReplacement:
+                raise
+            except PROVIDER_STOP_ERRORS as exc:
+                raise ValueError("Event provider request failed") from exc
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
                 last_error = str(e)
                 logger.warning("Event attempt %d failed error_type=%s", attempt + 1, type(e).__name__)
@@ -738,6 +779,19 @@ class StoryGenerator:
                 if attempt == retry_count - 1:
                     raise ValueError(f"Event generation failed: {e}")
                 continue
+            else:
+                # The story and its options are final. A subscriber failure must
+                # propagate without retrying the model or caching a failed delivery.
+                if stream_callback:
+                    stream_callback(story_text)
+                # Cache the event
+                if cache:
+                    cache.set(player_state, language, event)
+
+                logger.info(
+                    f"Successfully generated event with {len(event.options)} options"
+                )
+                return event
 
         raise ValueError("Event generation failed after all retries")
 
@@ -808,20 +862,9 @@ class StoryGenerator:
             # A restarted timeline has no yesterday. Isolate every prompt builder
             # (including long context and options) without changing the save.
             player_state = {**player_state, "day_history": []}
-        if (
-            daily_mode
-            or self._unified_narrative_budgets
-            or narrative_budget is not None
-        ):
-            narrative_budget = narrative_budget or resolve_narrative_budget(
-                NarrativeKind.ROUND,
-                GenerationOperation.GENERATE,
-                self.quality_level.value,
-                language,
-            )
-            generation_tracker = generation_tracker or GenerationCallTracker(
-                narrative_budget
-            )
+        narrative_budget, generation_tracker = self._round_execution(
+            language, daily_mode, narrative_budget, generation_tracker
+        )
 
         logger.info(
             f"Generating round event: round={round_number}, "
@@ -1056,6 +1099,13 @@ class StoryGenerator:
                 warnings=result.warnings,
                 source="quick_validator",
             )
+            if model_draft:
+                observe_story(
+                    candidate, entry="round", phase="quick", language=language,
+                    old_action="accept" if result.passed else "reject", owner=self,
+                    state=player_state, settings=character_settings, budget=narrative_budget,
+                    required_people=required_people_names,
+                )
             emit_diagnostic("story_validation", phase="quick", outcome="passed" if result.passed else "rejected",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, finding_codes=[f.code for f in result.findings])
@@ -1097,6 +1147,8 @@ class StoryGenerator:
         provider_requests_used = 0
         generation_operation_id = operation_id or uuid.uuid4().hex
 
+        whole_drafts = _WholeDrafts(narrative_budget or generation_tracker.budget)
+
         def _call_candidate_story(**kwargs: Any) -> str:
             nonlocal provider_requests_used
             if provider_requests_used >= max_story_requests:
@@ -1131,16 +1183,25 @@ class StoryGenerator:
                 emit_diagnostic("story_candidate", phase="provider", outcome="started",
                                 attempt=provider_requests_used, max_attempts=max_story_requests)
                 try:
-                    candidate = self._call_required_round_story(**kwargs)
+                    candidate = self._call_required_round_story(
+                        shadow_state=player_state, shadow_settings=character_settings, **kwargs
+                    )
                 except Exception as exc:
                     emit_diagnostic("story_candidate", phase="provider", outcome="failed", error=exc,
                                     attempt=provider_requests_used, max_attempts=max_story_requests)
                     raise
                 emit_diagnostic("story_candidate", phase="provider", outcome="passed",
                                 attempt=provider_requests_used, size_bytes=len(candidate.encode("utf-8")))
+            whole_drafts.check(candidate)
             return candidate
 
-        def _emit_selected_story(candidate: str) -> None:
+        def _emit_selected_story(candidate: str, *, local_opening: bool = False) -> None:
+            observe_story(
+                candidate, entry="safe_first_day" if local_opening else "round", phase="selected",
+                old_action="accept", language=language, owner=None if local_opening else self,
+                state=player_state, settings=character_settings, budget=narrative_budget,
+                required_people=required_people_names,
+            )
             emit_diagnostic("story_generation", phase="accepted", outcome="passed",
                             game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                             attempt=provider_requests_used, persisted=False)
@@ -1274,6 +1335,7 @@ class StoryGenerator:
             nonlocal story_text, last_findings, final_shape_issues
             if candidate == story_text:
                 return
+            whole_drafts.check(candidate)
             # Keep rejection diagnostics attached to the actual revised text.
             story_text = candidate
             quick = _quick_validate_round_story(candidate)
@@ -1987,6 +2049,12 @@ class StoryGenerator:
                             diagnostic_report=diagnostic_report,
                             attempt=attempt,
                         )
+                    observe_story(
+                        story_text, entry="round", phase="harness", language=language,
+                        old_action="reject" if terminal_validation_failed else "accept",
+                        owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+                        required_people=required_people_names,
+                    )
                     if should_retry:
                         emit_diagnostic("story_retry", phase="harness", outcome="retrying",
                                         game_id=player_state.get("game_id"), operation_id=generation_operation_id,
@@ -2047,6 +2115,7 @@ class StoryGenerator:
                     player_state=player_state,
                     character_settings=character_settings,
                     language=language,
+                    retry_count=(narrative_budget or generation_tracker.budget).option_call_limit,
                     history_prefix=history_prefix,
                     generation_tracker=generation_tracker,
                 )
@@ -2089,8 +2158,6 @@ class StoryGenerator:
                     ),
                     bool(previous_failure),
                 )
-                _emit_selected_story(story_text)
-                return event
 
             except _EmptyStoryProviderOutput as e:
                 if not self._soft_narrative_lengths:
@@ -2160,6 +2227,14 @@ class StoryGenerator:
                         )
                         continue
                     break
+            except _IncompleteStoryReplacement as exc:
+                last_generation_error = exc
+                break
+            except PROVIDER_STOP_ERRORS as exc:
+                # Allow the existing qualified candidate / first-day fallback
+                # selection below, without another charge for the same prompt.
+                last_generation_error = exc
+                break
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
                 logger.warning(
                     "Round event attempt %d failed error_type=%s", attempt + 1, type(e).__name__
@@ -2178,6 +2253,11 @@ class StoryGenerator:
                     attempt + 1, type(e).__name__, exc_info=True,
                 )
                 last_generation_error = e
+            else:
+                # Delivery is outside candidate recovery. Even a subscriber timeout
+                # must not reselect a fallback with different options.
+                _emit_selected_story(story_text)
+                return event
 
             # A provider error during the extra opening must not start a new chain.
             if fresh_opening:
@@ -2346,7 +2426,7 @@ class StoryGenerator:
                     emit_diagnostic("story_fallback", phase="selection", outcome="accepted",
                                     game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                     attempt=provider_requests_used, used_fallback=True, reason="safe_first_day")
-                    _emit_selected_story(safe_opening)
+                    _emit_selected_story(safe_opening, local_opening=True)
                     return event
                 logger.warning("Safe first-day opening rejected count=%d", len(safe_result.issues))
 
@@ -2374,6 +2454,11 @@ class StoryGenerator:
         raise StoryGenerationFailure(
             message,
             findings=last_findings,
+            failure_code=(
+                GenerationFailureCode.INVALID_STORY_STRUCTURE
+                if isinstance(last_generation_error, _IncompleteStoryReplacement)
+                else None
+            ),
             attempts_used=attempts_used,
         ) from last_generation_error
 
@@ -2566,6 +2651,7 @@ class StoryGenerator:
         story_call: Optional[Callable[..., str]] = None,
         validation_observer: Optional[Callable[[Any, str, str], None]] = None,
         selection_only: bool = False,
+        shadow_entry: str = "round",
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2608,6 +2694,11 @@ class StoryGenerator:
 
             if validation_observer is not None:
                 validation_observer(validation, "initial", story_text)
+            observe_story(
+                story_text, entry=shadow_entry, phase="review", language=language,
+                old_action="accept" if validation.passed or not validation.has_critical_issues else "reject",
+                review=validation, owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+            )
             if validation.passed:
                 return story_text
 
@@ -2735,6 +2826,11 @@ class StoryGenerator:
                 )
                 if validation_observer is not None:
                     validation_observer(repaired_validation, "repair", retry_story)
+                observe_story(
+                    retry_story, entry=shadow_entry, phase="review", language=language,
+                    old_action="accept" if repaired_validation.passed or not repaired_validation.has_critical_issues else "reject",
+                    review=repaired_validation, owner=self, state=player_state, settings=character_settings, budget=narrative_budget,
+                )
                 if (
                     repaired_validation.passed
                     or not repaired_validation.has_critical_issues
@@ -2777,6 +2873,7 @@ class StoryGenerator:
 
         except (
             _EmptyStoryProviderOutput,
+            _IncompleteStoryReplacement,
             GenerationBudgetError,
             StoryGenerationFailure,
         ):

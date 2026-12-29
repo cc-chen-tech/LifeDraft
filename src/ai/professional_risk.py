@@ -154,7 +154,7 @@ _SENTENCE_END = re.compile(r"[。！？!?]+|\.")
 _GUARD_END = re.compile(r"[。！？!?；;\n]|\.(?=\s|$)")
 
 
-def _summary_passages(text: str) -> Iterator[str]:
+def summary_passages(text: str) -> Iterator[str]:
     """Only divide at complete sentences outside quotations."""
     quotes = quoted_passages(text, closed=True)
     quote = next(quotes, None)
@@ -183,9 +183,20 @@ def _summary_passages(text: str) -> Iterator[str]:
         yield text[start:]
 
 
+def mixed_claim_language(text: str, language: str = "auto") -> bool:
+    """A cross-language replacement can lose its attribution or qualification."""
+    foreign = _ZH_REPLACEMENTS if _english(text, language) else _EN_REPLACEMENTS
+    return any(pattern.search(sentence)
+               for sentence in find_unsafe_professional_claims(text)
+               for pattern, _ in foreign)
+
+
 def guarded_summary_units(text: str) -> Iterator[tuple[str, bool, bool]]:
     """Keep each correction and qualification together in the original language."""
     language = "en" if _english(text, "auto") else "zh"
-    for passage in _summary_passages(text):
+    for passage in summary_passages(text):
         guarded = apply_professional_risk_guardrail(passage, language)
-        yield guarded, guarded != passage, bool(_GUARANTEE.search(guarded))
+        unresolved = bool(_GUARANTEE.search(guarded)) or (
+            guarded != passage and mixed_claim_language(passage, language)
+        )
+        yield guarded, guarded != passage, unresolved

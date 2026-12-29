@@ -4,6 +4,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from src.ai.generator import EventGenerator
+from src.ai.period_summary import weekly_source
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.summary_generator import SummaryGenerator
 from src.game.period_summaries import decision_material
@@ -111,6 +112,7 @@ Generate a vivid weekly summary describing the main changes and feelings."""
                 summary_kind="week",
                 prompt=prompt,
                 evidence=decision_material(decisions, language),
+                period=weekly_source(decisions),
                 language=language,
                 fallback=self._get_fallback_summary(week, changes, language),
                 temperature=0.7,

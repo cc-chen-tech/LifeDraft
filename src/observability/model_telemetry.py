@@ -214,7 +214,8 @@ def retry_feedback_message(error: BaseException) -> str:
 
 def _usage_value(usage: Any, name: str) -> Optional[int]:
     value = usage.get(name) if isinstance(usage, Mapping) else getattr(usage, name, None)
-    return int(value) if isinstance(value, (int, float)) else None
+    # Never turn boolean, fractional or nonfinite values into reported usage.
+    return value if type(value) is int and value >= 0 else None
 
 
 def _token_usage(usage: Any) -> Optional[Dict[str, int]]:
@@ -231,6 +232,42 @@ def _token_usage(usage: Any) -> Optional[Dict[str, int]]:
         )
     }
     return {name: value for name, value in values.items() if value is not None}
+
+
+def _reported_error_usage(error: BaseException) -> Optional[Dict[str, int]]:
+    """The SDK raises before creating a completion on non-2xx responses."""
+    from openai import APIStatusError
+
+    if not isinstance(error, APIStatusError) or not 400 <= error.status_code < 600:
+        return None
+    response = error.response
+    media = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    is_json = media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
+    if not response.is_stream_consumed or not is_json:
+        return None
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> Dict[str, Any]:
+        # A duplicate usage object or counter can shadow a nonzero amount.
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("ambiguous usage")
+        return result
+
+    # Never read from the network or inspect free-form messages for usage.
+    try:
+        body = response.json(object_pairs_hook=unique_fields)
+    except (ValueError, RuntimeError):
+        return None
+    raw = body.get("usage") if isinstance(body, dict) else None
+    counts = _token_usage(raw) if isinstance(raw, dict) else None
+    if not counts:
+        return None
+    if "total_tokens" in counts:
+        parts = [counts[key] for key in ("prompt_tokens", "completion_tokens") if key in counts]
+        total = counts["total_tokens"]
+        if sum(parts) > total or (len(parts) == 2 and sum(parts) != total):
+            return None
+    return counts
 
 
 def _json_safe_event(event: ModelCallEvent) -> Dict[str, Any]:
@@ -254,6 +291,7 @@ def emit_model_call(
     output_size: Optional[int] = None,
     max_tokens: Optional[int] = None,
     continuation_index: Optional[int] = None,
+    budget_category: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
 ) -> Dict[str, Any]:
     """Emit and return one terminal event for a provider attempt."""
@@ -264,6 +302,11 @@ def emit_model_call(
         None, "stop", "length", "content_filter", "tool_calls", "function_call",
     ):
         finish_reason = "unknown"
+    if (
+        usage is None and error is not None
+        and context.phase == "provider" and context.provider == "openai-compatible"
+    ):
+        usage = _reported_error_usage(error)
     status_code = _status_code(error) if error is not None else None
     event = ModelCallEvent(
         schema_version=1,
@@ -297,6 +340,8 @@ def emit_model_call(
         error_message=sanitize_error_message(error) if error is not None else None,
     )
     payload = _json_safe_event(event)
+    if budget_category is not None:
+        payload["budget_category"] = budget_category
     from .diagnostics import context_metadata, exception_metadata
     identity = context_metadata()
     for key in ("user_id", "game_id", "job_id", "job_type", "segment_index", "attempt_id"):

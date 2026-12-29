@@ -5,12 +5,19 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
 
 from src.database.game_repository import saved_story_settings
+from src.database.collection_snapshot import (
+    CollectionImageRef,
+    card_key,
+    decode_collection_state,
+    encoded_collection_images,
+    new_game_state,
+)
 from src.database.models import Game, GameState, SessionLocal
 from src.observability.diagnostics import exception_metadata
 
@@ -24,6 +31,14 @@ def snapshot_digest(data: Dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+def _source_digest(state: Dict[str, Any], encoded: Optional[Union[bytes, str]]) -> str:
+    # Bind confirmation to the original encoding, including unsupported or
+    # damaged data. Two different unreadable snapshots are not interchangeable.
+    raw = encoded.encode() if isinstance(encoded, str) else encoded
+    media = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    return snapshot_digest({"state": state, "images": media})
+
+
 @dataclass(frozen=True)
 class SavePointSource:
     """Only the owned snapshot selected against this exact head can become current."""
@@ -34,18 +49,37 @@ class SavePointSource:
     head_id: int
     digest: str
     settings_digest: str
+    images: Optional[tuple[CollectionImageRef, ...]]
+    unknown_cards: frozenset[str] = frozenset()
+
+    def knows_collection_card(self, kind: str, name: str) -> bool:
+        """Only a known card may be switched or cleared on restoration."""
+        if self.images is None:
+            return False
+        if not self.unknown_cards:
+            return True
+        if kind in self.unknown_cards:
+            return any(ref.kind == kind and ref.name == name for ref in self.images)
+        return card_key(kind, name) not in self.unknown_cards
 
     def matches(self, db: Session, locked_game: Game) -> bool:
         # These fields can change independently of the latest GameState.
         if snapshot_digest(saved_story_settings(locked_game)) != self.settings_digest:
             return False
-        data = (
-            db.query(GameState.state_json)
+        row = (
+            db.query(GameState.state_json, encoded_collection_images(db))
             .filter(GameState.game_id == self.game_id, GameState.state_id == self.state_id)
             .with_for_update()
-            .scalar()
+            .one_or_none()
         )
-        return isinstance(data, dict) and snapshot_digest(data) == self.digest
+        if row is None or not isinstance(row[0], dict):
+            return False
+        # Check both the original bytes and the exact server-owned references
+        # that will be used at commit. No client-supplied media identifier counts.
+        return (
+            _source_digest(row[0], row[1]) == self.digest
+            and decode_collection_state(row[1]) == (self.images, self.unknown_cards)
+        )
 
 
 class SavePointRepository:
@@ -90,8 +124,8 @@ class SavePointRepository:
                 raise StaleGameState("stale_save_point")
 
             # 创建存档点
-            save_point = GameState(
-                game_id=game_id,
+            save_point = new_game_state(
+                db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=player_state.to_dict(),
@@ -185,22 +219,24 @@ class SavePointRepository:
                 .scalar_subquery()
             )
             selected = (
-                db.query(GameState, Game, latest)
+                db.query(GameState, Game, latest, encoded_collection_images(db))
                 .join(Game, Game.game_id == GameState.game_id)
                 .filter(GameState.state_id == state_id, Game.user_id == user_id)
                 .one_or_none()
             )
             if selected is None:
                 return None
-            point, game, head_id = selected
+            point, game, head_id, images = selected
             settings = saved_story_settings(game)
             if not isinstance(point.state_json, dict) or not point.state_json:
                 return None
             source = SavePointSource(
                 int(point.game_id), user_id, state_id, int(head_id),
-                snapshot_digest(point.state_json), snapshot_digest(settings),
+                _source_digest(point.state_json, images),
+                snapshot_digest(settings), *decode_collection_state(images),
             )
             data = {**point.state_json, "_game_id": source.game_id, **settings}
+            data.pop("collection_images", None)  # Only the separate server-owned column is authoritative.
             if point.is_save_point is True:
                 data["_loaded_save_point_state_id"] = state_id
             return source, data
@@ -245,8 +281,12 @@ class SavePointRepository:
             if not game:
                 return False
 
+            from src.services.image.collection_retirement import release_retired_images
+
+            game_id = int(save_point.game_id)
             db.delete(save_point)
             db.commit()
+            release_retired_images(db, game_id)
             return True
         finally:
             db.close()

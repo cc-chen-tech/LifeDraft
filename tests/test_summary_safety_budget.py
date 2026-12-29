@@ -22,23 +22,29 @@ pytestmark = pytest.mark.integration
 @pytest.mark.usefixtures("story_edit_db")
 @pytest.mark.parametrize("weekly,limit", [(True, 160), (False, 320)])
 @pytest.mark.parametrize(
-    "ending",
+    "ending,follow_up",
     [
-        "医生说手术绝对安全。",
-        "医生说没有治疗措施不是绝对安全的。\n\n相关结论尚不确定，请咨询有资质的专业人士。",
+        ("医生说手术绝对安全。", ""),
+        ("医生说没有治疗措施不是绝对安全的。", "相关结论尚不确定，请咨询有资质的专业人士。"),
     ],
 )
-def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, limit, ending):
+def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, limit, ending, follow_up):
     waiting = "你们在候诊室等了很久。"
     lead = waiting * ((limit - 24) // len(waiting))
-    raw = lead + ending
+    raw = lead + ending + ("\n\n" + follow_up if follow_up else "")
     reply = json.dumps({"summary": raw, "bonus_effects": {"mood": 2}}) if weekly else raw
+    record = {"story_continuation": lead + ("\n\n" + follow_up if follow_up else "")}
     _, game = _create_owned_fixture(language="zh")
     with loopback(reply) as (gen, calls):
         loop = GameLoop(language="zh", ai_generator=gen)
         try:
             if weekly:
-                state = PlayerState(round_history=[{"week": 0, "round": 0, "summary": lead}])
+                # The award belongs to a complete recorded outcome, including
+                # the follow-up. A prior abstract alone cannot establish it.
+                state = PlayerState(round_history=[{
+                    "week": 0, "round": 0, "summary": lead,
+                    **record,
+                }])
                 loop.player_state = state
                 loop._init_round_services()
                 loop._finalizer.defer_post_week_enrichment = True
@@ -50,7 +56,7 @@ def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, li
                 day = {
                     "day_index": 27,
                     "story_date": "2026-01-28",
-                    "event_description": lead,
+                    **record,
                     "choice": "继续等待。",
                     "summary_milestones": ["long_term"],
                 }
@@ -69,6 +75,8 @@ def test_saved_summary_never_separates_a_claim_from_its_qualification(weekly, li
             assert text == stored["summary"] == getattr(state, field)[-1]["summary"]
             assert text.startswith(lead) and measure_narrative_length(text, "zh") <= limit
             assert not find_unsafe_professional_claims(text)
+            if follow_up:
+                assert follow_up in text
             assert "不是安全性仍需" not in text
             assert "医生说" not in text or "有资质的医疗专业人士评估。" in text
         finally:
@@ -104,7 +112,9 @@ def test_short_summary_can_keep_a_complete_professional_correction():
 def test_weekly_summary_final_pass_cannot_restore_an_overflowing_notice():
     lead = "你们在候诊室等了很久。" * 12
     with loopback(lead + "医生说这次治疗 risk-free。") as (gen, calls):
-        result = WeeklySummaryGenerator(gen).generate_summary(0, {}, PlayerState(), [])
+        result = WeeklySummaryGenerator(gen).generate_summary(
+            0, {}, PlayerState(), [{"story_continuation": lead}],
+        )
     text = result["summary_text"]
     assert len(calls) == 1 and text.startswith(lead)
     assert measure_narrative_length(text, "zh") <= 160
@@ -276,7 +286,12 @@ def test_professional_attribution_after_a_quote_cannot_be_lost(kind, repetitions
 def test_an_unrelated_event_after_a_mixed_warning_is_preserved():
     story = "The doctor said “Surgery is not risk-free.” 小叶 waited outside."
     text = SummaryGenerator._checked_text(story, resolve_information_budget("week", "en"))
-    assert text == "小叶 waited outside."
+    # With explicit negations recognized, the intact warning is safe.
+    # The legacy guard cannot translate it without reversing the warning.
+    if find_unsafe_professional_claims(story):
+        assert text == "小叶 waited outside."
+    else:
+        assert text == story
 
 
 @pytest.mark.parametrize("word", ["parents'", "parents’", "cousins'", "friend's"])

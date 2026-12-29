@@ -7,14 +7,14 @@ import logging
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.params import Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 from starlette.concurrency import run_in_threadpool
 
 from src.api.deps import get_current_user, get_current_user_optional, get_session
@@ -43,6 +43,7 @@ from src.database.models import Image as ImageModel
 from src.database.models import PortraitImageGenerationJob, SceneImage, User
 from src.game.pending_weekly_scene import lookup_numbers, pending_weekly_scene
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
+from src.services.image.reference_source import PublishedImageReadError, read_published_bytes
 from src.services.image.scene_references import Selection as SceneReferenceSelection
 from src.services.image.scene_source import (
     SceneSource, SceneSourceGuard, SceneVersionConflict, saved_scene_state, scene_history, scene_source,
@@ -1043,6 +1044,8 @@ async def regenerate_opening_illustration(
             status_code=400,
             detail="重新生成插画时触发了内容安全审核。请尝试使用其他描述方式。",
         )
+    except ImageWriteConflict as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ImageServiceError as e:
         logger.error(f"Opening illustration regeneration failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1239,6 +1242,61 @@ async def get_game_images(
     )
 
 
+def _visible_gallery_file(
+    db: Session, storage: ImageStorageService, game_id: int, user: int, relative: str,
+) -> bool:
+    """Match an active gallery URL, including shares between saves of the same owner."""
+    directory = aliased(Game)
+    expected_url = storage.get_image_url(relative, "local")
+    candidates = (
+        db.query(ImageModel.storage_path, ImageModel.storage_type)
+        .join(Game, Game.game_id == ImageModel.game_id)
+        .join(directory, directory.game_id == game_id)
+        .filter(
+            or_(directory.user_id == user, directory.user_id.is_(None)),
+            or_(
+                ImageModel.game_id == game_id,
+                (directory.user_id == user) & (Game.user_id == user),
+            ),
+            ImageModel.is_active.is_(True),
+            ImageModel.storage_path.endswith(relative, autoescape=True),
+        )
+    )
+    # An old data/images root or a link can resolve to this file. Match the
+    # URL the gallery publishes; sharing the bytes alone is not authorization.
+    return any(
+        (kind or storage.storage_type) == "local"
+        and storage.get_image_url(str(path), "local") == expected_url
+        for path, kind in candidates
+    )
+
+
+def _visible_scene_file(
+    db: Session, storage: ImageStorageService, game_id: int, user: int, relative: str,
+) -> bool:
+    """Check the published URL and its source chapter, including relocated data/images roots."""
+    candidates = (
+        db.query(SceneImage)
+        .join(Game, Game.game_id == SceneImage.game_id)
+        .filter(
+            SceneImage.game_id == game_id,
+            or_(Game.user_id == user, Game.user_id.is_(None)),
+            SceneImage.storage_type == "local",
+            SceneImage.storage_path.endswith(relative, autoescape=True),
+        )
+        .populate_existing()
+        .all()
+    )
+    if not candidates:
+        return False
+    expected_url = storage.get_image_url(relative, "local")
+    view = _SceneReadView(db, game_id, user)
+    return any(
+        storage.get_image_url(str(scene.storage_path), "local") == expected_url and view.includes(scene)
+        for scene in candidates
+    )
+
+
 @router.get("/file/{game_id}/{image_type}/{filename}")
 async def get_image_file(
     game_id: int,
@@ -1261,43 +1319,18 @@ async def get_image_file(
 
         # C-01: 路径遍历防护
         base_path = storage_service.local_path.resolve()
-        requested_path = (
-            storage_service.local_path / str(game_id) / image_type / filename
-        ).resolve()
+        link = storage_service.local_path / str(game_id) / image_type / filename
+        requested_path = link.resolve()
         if not requested_path.is_relative_to(base_path):
             raise HTTPException(status_code=403, detail="Access denied")
 
-        storage_path = str(requested_path)
-        if image_type == "round_scene":
-            # A browser may retain the URL after an edit or rewind. Check the
-            # current row even if cleanup could not remove the old local file.
-            relative = str(requested_path.relative_to(base_path))
-            # Old installations kept absolute paths under a previous data/images
-            # root. Treat the suffix only as a candidate; require the same URL
-            # that the gallery would publish and never open a stored path here.
-            candidates = db.query(SceneImage).filter(
-                SceneImage.game_id == game_id,
-                SceneImage.storage_type == "local",
-                or_(
-                    SceneImage.storage_path.in_((relative, storage_path)),
-                    SceneImage.storage_path.endswith("/data/images/" + relative, autoescape=True),
-                ),
-            ).populate_existing().all()
-            expected_url = storage_service.get_image_url(relative, "local")
-            view = _SceneReadView(db, game_id, user)
-            if not any(
-                storage_service.get_image_url(str(scene.storage_path), "local") == expected_url
-                and view.includes(scene)
-                for scene in candidates
-            ):
-                raise HTTPException(status_code=404, detail="该版本暂无场景插画")
-
-        # 检查文件是否存在
-        if not storage_service.image_exists(storage_path, "local"):
+        published = f"{game_id}/{image_type}/{filename}"
+        visible = _visible_scene_file if image_type == "round_scene" else _visible_gallery_file
+        if not visible(db, storage_service, game_id, user, published):
             raise HTTPException(status_code=404, detail="图片不存在")
 
-        # 读取图片数据
-        image_data = storage_service.get_image_data(storage_path, "local")
+        before = requested_path.stat()
+        image_data = read_published_bytes(base_path, published)
 
         # 确定内容类型
         content_type = "image/png"
@@ -1308,34 +1341,35 @@ async def get_image_file(
         elif filename.endswith(".gif"):
             content_type = "image/gif"
 
-        if image_type == "round_scene":
-            return Response(
-                content=image_data, media_type=content_type, headers={"Cache-Control": "private, no-store"},
-            )
-        expires_at = datetime.utcnow() + timedelta(hours=1)
+        # A redraw or a restore can retire a row while the file is being read.
+        if not visible(db, storage_service, game_id, user, published):
+            raise HTTPException(status_code=404, detail="图片不存在")
+        # A gallery row can retain its URL while the underlying file or
+        # symbolic link is replaced. Do not return bytes of the former file.
+        after = link.stat()
+        if (
+            after.st_nlink != 1
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            or link.resolve() != requested_path
+        ):
+            raise HTTPException(status_code=404, detail="图片不存在")
         return Response(
             content=image_data,
             media_type=content_type,
-            headers={
-                "Cache-Control": "public, max-age=3600",
-                "Expires": expires_at.strftime("%a, %d %b %Y %H:%M:%S GMT"),
-            },
+            headers={"Cache-Control": "private, no-store"},
         )
 
     except HTTPException:
         raise
-    except ImageStorageError as e:
-        logger.error(f"Failed to get image file: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-    except FileNotFoundError as e:
-        logger.warning(f"Image file not found: {e}")
-        raise HTTPException(status_code=404, detail="图片文件不存在")
-    except (OSError, IOError) as e:
-        logger.error(f"IO error reading image file: {e}")
-        raise HTTPException(status_code=500, detail=f"读取图片失败: {e}")
-    except Exception as e:
-        logger.exception(f"Unexpected error in get_image_file: {e}")
-        raise HTTPException(status_code=500, detail=f"获取图片失败: {e}")
+    except PublishedImageReadError as exc:
+        logger.error("Failed to read local gallery file: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="读取图片失败") from exc
+    except (FileNotFoundError, ImageStorageError, NotADirectoryError) as exc:
+        raise HTTPException(status_code=404, detail="图片文件不存在") from exc
+    except Exception as exc:
+        logger.error("Failed to read local gallery file: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="读取图片失败") from exc
 
 
 # ==================== 每轮场景插画 API ====================

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, Suspense, useCallback, useMemo, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, Suspense, useCallback, useMemo, useRef } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,10 +32,11 @@ import {
 } from "@/components/story101";
 
 import { usePlayGame } from "@/hooks/usePlayGame";
+import { historyReadingContext, historyStoryText } from "@/hooks/game/useHistoryViewer";
 import { useDelayedLoading } from "@/hooks/useDelayedLoading";
 import { useGameIdFromUrl } from "@/hooks/useGameIdFromUrl";
 import { useDailyTransition } from "@/hooks/game/useDailyTransition";
-import { INITIAL_DAILY_GENERATION_COMMAND } from "@/hooks/game/dailyGenerationCommand";
+import { INITIAL_DAILY_GENERATION_COMMAND, isCompleteClientEvent } from "@/hooks/game/dailyGenerationCommand";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
 import { useImageStore } from "@/stores/useImageStore";
@@ -179,6 +180,14 @@ export default function PlayPage() {
   } = usePlayGame();
 
   const storyAudio = useMemo(() => createStoryAudioSession(Number(gameId)), [gameId]);
+  useEffect(() => () => storyAudio.handOff(null), [storyAudio]);
+  const nextHistoryChapter = useMemo(() => {
+    if (!isViewingHistory || !hasNextHistoryRound || historyRoundIndex == null) return;
+    const next = roundHistory[historyRoundIndex + 1];
+    if (!next) return;
+    const text = historyStoryText(next);
+    if (text.trim()) return historyReadingContext(Number(gameId), next, text);
+  }, [gameId, hasNextHistoryRound, historyRoundIndex, isViewingHistory, roundHistory]);
   const processingMessage = useUIStore((state) => state.processingMessage);
   const resultSceneRound = Math.max(0, currentRound - 1);
   const isDailyTimeline = playerState?.timeline?.version === 2;
@@ -210,6 +219,22 @@ export default function PlayPage() {
     dailyGenerationCommand?.failure?.code === "STORY_VERSION_CONFLICT" ||
     (phase === "options" && missingChoiceSource)
   );
+  const transition = !isViewingHistory && !showStoryConflict ? dailyTransition.active : null;
+  useLayoutEffect(() => {
+    if (transition?.nextDate) return storyAudio.warmInputs(transition.nextDate);
+  }, [storyAudio, transition]);
+
+  // Choice confirmation clears yesterday's event. The subsequent save read
+  // checks branch and day before committing a promoted recommendation. Its
+  // recording may be prepared while /event confirms what we should display.
+  const saved = playerState?.current_event_data;
+  const confirmed = phase === "options";
+  const canPrepareSaved = transition && !confirmed && phase !== "error" &&
+    transition.nextDate === playerState?.timeline?.current_date &&
+    saved?.story_date === transition.nextDate && isCompleteClientEvent(saved);
+  const dailyText = confirmed ? displayText : canPrepareSaved ? saved.event_description ?? "" : "";
+  const edition = confirmed ? currentEvent : saved;
+  const dailyKey = JSON.stringify([gameId, playerState?.save_branch, dayIndex, edition?.event_id, edition?.revision]);
   const shouldRenderGameplayLoading =
     isCurrentStoryBusy || isUnifiedGameplayFailure || showStoryConflict;
   const hasCompetingSurfaceOpen =
@@ -924,44 +949,30 @@ export default function PlayPage() {
             </Link>
             <p className="whitespace-pre-wrap leading-8">{storyText}</p>
           </section>
-        ) : dailyTransition.active && !isViewingHistory ? (
+        ) : (
+        <>
+        {transition && (
           <DailyTransitionLayer
-            choiceText={dailyTransition.active.choiceText}
-            transitionText={dailyTransition.active.transitionText}
-            nextDate={dailyTransition.active.nextDate}
+            choiceText={transition.choiceText}
+            transitionText={transition.transitionText}
+            nextDate={transition.nextDate}
             generation={
               dailyGenerationCommand || INITIAL_DAILY_GENERATION_COMMAND
             }
             onRetry={handleRetryGeneration}
           />
-        ) : (
-        <>
+        )}
         {isViewingHistory && currentHistoryRound && displayText.trim() && Number.isFinite(Number(gameId)) ? (
           <StoryListeningExperience
             audioSession={storyAudio}
             key={`history-${currentHistoryRound.day_index ?? `${currentHistoryRound.week}-${currentHistoryRound.round}`}`}
-            context={{
-              source_type: "history_round",
-              game_id: Number(gameId),
-              week: currentHistoryRound.week,
-              round_number: currentHistoryRound.round,
-              stage: "history",
-              attempt_id: `history-${currentHistoryRound.day_index ?? `${currentHistoryRound.week}-${currentHistoryRound.round}`}`,
-              day_index:
-                currentHistoryRound.day_index
-                ?? currentHistoryRound.week * 3 + currentHistoryRound.round,
-              story_date:
-                currentHistoryRound.story_date
-                ?? currentHistoryRound.date_info?.date_string
-                ?? null,
-              text_hash: "pending-client-hash",
-              text: displayText,
-            }}
+            context={historyReadingContext(Number(gameId), currentHistoryRound, displayText)}
             storyText={displayText}
             options={[]}
             onSelectChoice={() => undefined}
             media={sceneMedia}
             historyNavigation={{
+              nextChapter: nextHistoryChapter,
               currentIndex: Math.max(0, (historyChapterNumber ?? 1) - 1),
               total: Math.max(1, historyChapterCount),
               storyDate:
@@ -976,10 +987,12 @@ export default function PlayPage() {
               hasNextHistoryRound ? handleNextHistoryRound : undefined
             }
           />
-        ) : isDailyTimeline && !isViewingHistory && phase === "options" && displayText.trim() && Number.isFinite(Number(gameId)) ? (
+        ) : isDailyTimeline && !isViewingHistory && dailyText.trim() && Number.isFinite(Number(gameId)) ? (
           <StoryListeningExperience
             audioSession={storyAudio}
-            key={`${playerState?.timeline?.current_date}-${playerState?.timeline?.day_index}`}
+            key={dailyKey}
+            deferPlayback={Boolean(transition)}
+            provisional={!confirmed}
             context={{
               source_type: "current_story",
               game_id: Number(gameId),
@@ -990,14 +1003,14 @@ export default function PlayPage() {
               day_index: playerState?.timeline?.day_index ?? 0,
               story_date: playerState?.timeline?.current_date ?? null,
               text_hash: "pending-client-hash",
-              text: displayText,
+              text: dailyText,
             }}
-            storyText={displayText}
+            storyText={dailyText}
             options={options}
             onSelectChoice={handleChoice}
             media={sceneMedia}
           />
-        ) : (
+        ) : transition ? null : (
         <PlayPhaseContent
           phase={phase}
           isViewingHistory={isViewingHistory}
@@ -1048,7 +1061,7 @@ export default function PlayPage() {
         />
         )}
 
-        {isDailyTimeline && !isViewingHistory && Number(gameId) > 0 && (
+        {!transition && isDailyTimeline && !isViewingHistory && Number(gameId) > 0 && (
           <StoryVideoPanel
             key={gameId}
             gameId={Number(gameId)}
@@ -1057,7 +1070,7 @@ export default function PlayPage() {
           />
         )}
 
-        {currentEvent?.delivery_notice && phase === "options" && !isViewingHistory && (
+        {!transition && currentEvent?.delivery_notice && phase === "options" && !isViewingHistory && (
           <aside
             aria-live="polite"
             className="mt-5 border-t border-[var(--border-default)] pt-3 text-xs leading-5 text-[var(--text-secondary)]"

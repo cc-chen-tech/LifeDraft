@@ -570,10 +570,13 @@ def test_story_voice_production_controls_expose_persistent_auto_read_toggle() ->
     component = (
         ROOT / "frontend" / "src" / "components" / "game" / "StoryListeningExperience.tsx"
     ).read_text(encoding="utf-8")
+    inputs = (ROOT / "frontend/src/components/game/historyChapterPreload.ts").read_text(encoding="utf-8")
 
     auto_read_label = "下一章自动播放"
     assert auto_read_label in component
-    assert "api.voice_reading.getSettings" in component
+    assert 'from "./historyChapterPreload"' in component
+    assert "await loadReadingInputs(" in component
+    assert "api.voice_reading.getSettings" in inputs
     assert "api.voice_reading.updateSettings" in component
     assert "settings.auto_read_enabled" in component
     assert "autoReadRef.current" in component
@@ -583,13 +586,16 @@ def test_story_voice_production_controls_expose_voice_selection() -> None:
     component = (
         ROOT / "frontend" / "src" / "components" / "game" / "StoryListeningExperience.tsx"
     ).read_text(encoding="utf-8")
+    inputs = (ROOT / "frontend/src/components/game/historyChapterPreload.ts").read_text(encoding="utf-8")
 
     assert "音色" in component
-    assert "warm_female" in component
-    assert "calm_male" in component
-    assert "clear_neutral" in component
+    assert "warm_female" in inputs
+    assert "calm_male" in inputs
+    assert "clear_neutral" in inputs
     assert "selectedVoice" in component
-    assert "settings.selected_voice_color" in component
+    assert "settings.selected_voice_color" in inputs
+    assert "settings.selected_speed" in inputs
+    assert "setSelectedVoice(voice)" in component
     assert "voice_id: selectedVoice" in component
     assert "selected_speed" in component
 

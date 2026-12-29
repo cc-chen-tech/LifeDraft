@@ -52,8 +52,9 @@ def test_double_cut_preserves_all_parts_language_and_usage(stream):
     if stream:
         assert "".join(chunks) == story
     assert [body["max_tokens"] for body, _ in requests] == [240, 496, 496]
-    for body, timeout in requests[1:]:
-        assert timeout == 7.5
+    # Recovery must use the remaining time, not restart a 7.5 s timer.
+    assert 0 < requests[2][1] < requests[1][1] < requests[0][1] <= 7.5
+    for body, _ in requests[1:]:
         assert body["thinking"] == {"type": "disabled"}
         assert "Continue" in body["messages"][-1]["content"]
         assert "截断" not in body["messages"][-1]["content"]
@@ -1058,7 +1059,11 @@ async def test_opening_cache_rejects_an_unfinished_raw_stream_from_a_legacy_crea
 @pytest.mark.asyncio
 async def test_opening_sse_keeps_the_local_fallback_on_initial_provider_outage(opening_sse):
     set_feature("model_fallback", False)
-    unavailable = httpx.Response(503, json={"error": {"message": "private provider data"}})
+    unavailable = httpx.Response(
+        503,
+        headers={"x-should-retry": "false"},
+        json={"error": {"message": "private provider data"}},
+    )
     with provider(unavailable) as (gen, requests, events):
         result = await opening_sse(gen, "en")
     assert result[-1][0] == "complete"

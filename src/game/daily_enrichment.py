@@ -77,13 +77,13 @@ def summary_window(
     return days, periods
 
 
-def daily_prose(day: dict[str, Any]) -> str:
+def daily_prose(day: dict[str, Any], *, allow_summary: bool = True) -> str:
     original = str(day.get("event_description") or "")
     if not original.strip():
         original = "\n\n".join(str(day[key]) for key in (
             "legacy_event_description", "legacy_story_continuation",
         ) if day.get(key))
-    if not original.strip() and usable_summary(day.get("summary")):
+    if allow_summary and not original.strip() and usable_summary(day.get("summary")):
         original = day["summary"]
     return "\n".join(filter(None, (original, str(day.get("story_continuation") or ""))))
 
@@ -97,7 +97,7 @@ def summary_source(
     } if yearly else set()
     return (
         [(settled_record_identity(row), row.get("transition_text"),
-          daily_prose(row) if row["day_index"] not in covered else "") for row in days],
+          (daily_prose(row), daily_prose(row, allow_summary=False)) if row["day_index"] not in covered else "") for row in days],
         [(row["start_day"], row["end_day"], row["summary"]) for row in periods],
     )
 

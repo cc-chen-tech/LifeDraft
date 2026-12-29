@@ -11,6 +11,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from src.database.game_repository import saved_story_settings
+from src.database.collection_snapshot import new_game_state
 from src.database.models import (
     CollectionImageJob,
     DailyWorldProjection,
@@ -115,8 +116,8 @@ class StateRepository:
         with get_db() as db:
             self._lock_game_for_projection_merge(db, game_id)
             self.require_save_branch(db, game_id, player_state)
-            state = GameState(
-                game_id=game_id,
+            state = new_game_state(
+                db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=player_state.to_dict(),
@@ -251,8 +252,8 @@ class StateRepository:
                     "已恢复存档，旧分支的收集图片任务已取消。",
                 )
             self._protect_reused_scene_slot(db, game_id, payload)
-            state = GameState(
-                game_id=game_id,
+            state = new_game_state(
+                db, game_id=game_id,
                 week=player_state.week,
                 age=player_state.age,
                 state_json=payload,
@@ -636,6 +637,10 @@ class StateRepository:
             .delete(synchronize_session=False)
         )
         db.commit()
+        if deleted:
+            from src.services.image.collection_retirement import release_retired_images
+
+            release_retired_images(db, game_id)
         return int(deleted)
 
     @staticmethod
@@ -670,33 +675,28 @@ class StateRepository:
         if story_origin_is_locked(current_state):
             raise StoryOriginLocked("story_origin_locked")
 
-        if expected_revision is not None:
-            from src.game.story_origin import normalize_legacy_story_origin
+        from config.prompts._helpers import scene_era_label
+        from src.game.story_origin import normalize_legacy_story_origin
+        from src.services.image.collection_keys import origin_image_scope
 
-            current_settings = (
-                current_state.get("character_settings", {})
-                if isinstance(current_state, dict)
-                else {}
-            )
-            current_origin, _ = normalize_legacy_story_origin(current_settings)
-            if current_origin["revision"] != expected_revision:
-                raise StoryOriginRevisionConflict("story_origin_revision_conflict")
+        current_settings = current_state.get("character_settings")
+        if not isinstance(current_settings, dict):
+            current_settings = {}
+        current_origin, _ = normalize_legacy_story_origin(current_settings)
+        if expected_revision is not None and current_origin["revision"] != expected_revision:
+            raise StoryOriginRevisionConflict("story_origin_revision_conflict")
 
-        db.add(
-            GameState(
-                game_id=game_id,
-                week=player_state.week,
-                age=player_state.age,
-                state_json=player_state.to_dict(),
-            )
-        )
         game.updated_at = datetime.now(timezone.utc)
         game.narrative_style_id = None
+        # Match the era cue used to render collection cards. An age-only
+        # change leaves that art valid. Retire old references, not files,
+        # before the new snapshot can bind them to a different world.
+        previous_era = scene_era_label({"story_origin": current_origin})
+        changed = previous_era != scene_era_label(player_state.character_settings)
         db.query(Image).filter(
             Image.game_id == game_id,
-            Image.image_type == "character",
-            Image.entity_key == "player_main",
             Image.is_active.is_(True),
+            origin_image_scope(with_saved_profile(current_state, game.initial_state) if changed else None),
         ).update({"is_active": False}, synchronize_session=False)
         db.query(PortraitImageGenerationJob).filter(
             PortraitImageGenerationJob.game_id == game_id,
@@ -713,6 +713,14 @@ class StateRepository:
         StateRepository._cancel_collection_images(
             db, game_id, user_id, "story_origin_superseded",
             "故事起点已更新，已取消旧的收集图片任务。",
+        )
+        db.add(
+            new_game_state(
+                db, game_id=game_id,
+                week=player_state.week,
+                age=player_state.age,
+                state_json=player_state.to_dict(),
+            )
         )
         db.commit()
 

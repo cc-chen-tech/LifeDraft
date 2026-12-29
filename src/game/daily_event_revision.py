@@ -8,8 +8,10 @@ from threading import RLock
 from typing import Any, Optional
 
 from src.ai.models import GameEvent
+from src.ai.story_rewriter import RevisionTracker
 from src.game.story_edit import StoryEdit, StoryEditConflict, require_source_event
 from src.game.story_scene_version import mark_scene_replacement
+from src.observability.story_policy_shadow import shadow_source
 
 
 def _require_current(loop: Any) -> GameEvent:
@@ -100,11 +102,12 @@ def regenerate_daily_event_atomically(
         replacement_operation_id = operation_id or uuid.uuid4().hex
         loop._active_daily_replacement_operation_id = replacement_operation_id
         try:
-            candidate: Optional[GameEvent] = loop.generate_round_event(
-                force_regenerate=True,
-                operation_id=replacement_operation_id,
-                **generation_kwargs,
-            )
+            with shadow_source("daily_regenerate"):
+                candidate: Optional[GameEvent] = loop.generate_round_event(
+                    force_regenerate=True,
+                    operation_id=replacement_operation_id,
+                    **generation_kwargs,
+                )
             if candidate is None:
                 raise ValueError("invalid_daily_event_candidate")
             if not candidate.event_description or len(candidate.options) < 2:
@@ -171,7 +174,14 @@ def rewrite_daily_event_atomically(
         )
         if edit.is_replay(original, state):
             return original
+        tracker = RevisionTracker.for_edit(
+            loop.ai_generator,
+            language,
+            daily=True,
+            original_story=original.event_description,
+        )
         rewritten = loop.ai_generator.rewrite_story_segment(
+            generation_tracker=tracker,
             full_story=original.event_description,
             segment_to_replace=edit.target,
             user_instruction=user_instruction,
@@ -181,6 +191,7 @@ def rewrite_daily_event_atomically(
             language=language,
         )
         options_event = loop.ai_generator.generate_options_only(
+            generation_tracker=tracker,
             story_description=rewritten,
             player_state=state.to_dict(),
             character_settings=deepcopy(state.character_settings),

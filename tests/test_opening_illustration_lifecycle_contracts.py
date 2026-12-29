@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from src.database.models import Game, Image
-from src.services.image.scene_service import SceneImageService
 import pytest
 
-pytestmark = [pytest.mark.unit]
+from src.database.models import Game, Image
+from src.services.image.scene_service import SceneImageService
+from src.services.image_storage import ImageStorageService
 
+pytestmark = [pytest.mark.unit]
 
 
 class _RecordingImageClient:
@@ -31,8 +32,9 @@ class _RecordingImageClient:
         return [(b"regenerated-bytes", "ignored-provider-url")]
 
 
-class _RecordingStorage:
+class _RecordingStorage(ImageStorageService):
     def __init__(self) -> None:
+        super().__init__(storage_type="local")
         self.saved: list[dict[str, object]] = []
         self.deleted: list[str] = []
 

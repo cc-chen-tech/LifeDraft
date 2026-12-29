@@ -20,7 +20,7 @@ from src.api.routers.images import router, verify_image_ownership
 from src.ai.image_exceptions import ImageProviderError  # noqa: E402
 from src.services.image_service import (ImageContentError,  # noqa: E402
                                         ImageProviderServiceError)
-from src.services.image_storage import ImageStorageError  # noqa: E402
+from src.services.image_storage import ImageStorageService  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -406,101 +406,50 @@ class TestVerifyImageOwnership:
         assert exc.value.status_code == 404
 
 
-class TestGetImageFileEndpoint:
-    """Test /file/{game_id}/{image_type}/{filename} endpoint."""
+@pytest.mark.parametrize("scenario", ["active", "storage_error", "unowned"])
+def test_gallery_file_requires_ownership_and_readable_storage(
+    gallery_client, db_session, sample_user, tmp_path, scenario,
+):
+    from config.settings import settings
+    from src.database.models import Game, Image
 
-    @patch("src.api.routers.images.ImageStorageService")
-    def test_get_image_file_success(self, mock_storage_class, app, client):
-        """Test getting image file."""
-        from pathlib import Path
+    previous = vars(settings).get("IMAGE_LOCAL_PATH")
+    settings.IMAGE_LOCAL_PATH = tmp_path
+    try:
+        game = Game(user_id=sample_user.user_id)
+        db_session.add(game)
+        db_session.flush()
+        if scenario == "unowned":
+            from src.database.models import User
 
-        # Mock auth dependency
-        app.dependency_overrides[get_current_user] = lambda: 1
-
-        mock_storage = MagicMock()
-        mock_storage.image_exists.return_value = True
-        mock_storage.get_image_data.return_value = b"fake_image_data"
-        mock_storage.local_path = Path("/data/images")
-        mock_storage_class.return_value = mock_storage
-
-        # P0-IDOR 修复后，端点先做归属校验：mock 一个属于 user_id=1 的游戏
-        mock_db = MagicMock()
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-        mock_db.query.return_value.filter.return_value.first.return_value = mock_game
-
-        def override_get_session():
-            yield mock_db
-
-        app.dependency_overrides[get_session] = override_get_session
-        try:
-            response = client.get("/images/file/1/character/test.png")
-
-            assert response.status_code == 200
-            assert response.content == b"fake_image_data"
-        finally:
-            app.dependency_overrides.clear()
-
-    @patch("src.api.routers.images.ImageStorageService")
-    def test_get_image_file_storage_error(self, mock_storage_class, app, client):
-        """Test handling storage error."""
-        from pathlib import Path
-
-        # Mock auth dependency
-        app.dependency_overrides[get_current_user] = lambda: 1
-
-        mock_storage = MagicMock()
-        mock_storage.image_exists.return_value = True
-        mock_storage.get_image_data.side_effect = ImageStorageError("Storage error")
-        mock_storage.local_path = Path("/data/images")
-        mock_storage_class.return_value = mock_storage
-
-        mock_db = MagicMock()
-        mock_game = MagicMock()
-        mock_game.user_id = 1
-        mock_db.query.return_value.filter.return_value.first.return_value = mock_game
-
-        def override_get_session():
-            yield mock_db
-
-        app.dependency_overrides[get_session] = override_get_session
-        try:
-            response = client.get("/images/file/1/character/test.png")
-
-            assert response.status_code == 500
-        finally:
-            app.dependency_overrides.clear()
-
-    @patch("src.api.routers.images.ImageStorageService")
-    def test_get_image_file_rejects_unowned_game(self, mock_storage_class, app, client):
-        """P0-IDOR：图片文件属于他人游戏时返回 404，而不是返回图片内容。"""
-        from pathlib import Path
-
-        # Mock auth dependency
-        app.dependency_overrides[get_current_user] = lambda: 1
-
-        mock_storage = MagicMock()
-        mock_storage.image_exists.return_value = True
-        mock_storage.get_image_data.return_value = b"fake_image_data"
-        mock_storage.local_path = Path("/data/images")
-        mock_storage_class.return_value = mock_storage
-
-        # 游戏属于 user_id=999，当前用户是 1 → 归属校验必须拦截
-        mock_db = MagicMock()
-        mock_game = MagicMock()
-        mock_game.user_id = 999
-        mock_db.query.return_value.filter.return_value.first.return_value = mock_game
-
-        def override_get_session():
-            yield mock_db
-
-        app.dependency_overrides[get_session] = override_get_session
-        try:
-            response = client.get("/images/file/1/character/test.png")
-
-            assert response.status_code == 404
-        finally:
-            app.dependency_overrides.clear()
+            other = User(private_id="other-gallery-reader", public_id="other-image-owner")
+            db_session.add(other)
+            db_session.flush()
+            game.user_id = other.user_id
+        key = f"{game.game_id}/character/test.png"
+        db_session.add(Image(
+            game_id=game.game_id, image_type="character", entity_name="林岚",
+            prompt_text="portrait", storage_path=key, storage_type="local",
+        ))
+        db_session.commit()
+        path = ImageStorageService("local").get_full_path(key)
+        path.parent.mkdir(parents=True)
+        if scenario == "storage_error":
+            path.mkdir()  # exists but cannot be read as an image
+        else:
+            path.write_bytes(b"portrait")
+        response = gallery_client.get(f"/images/file/{key}")
+        assert response.status_code == {"active": 200, "storage_error": 500, "unowned": 404}[scenario]
+        if scenario == "active":
+            assert response.content == b"portrait"
+            assert response.headers["cache-control"] == "private, no-store"
+        else:
+            assert str(tmp_path) not in response.text
+    finally:
+        if previous is None:
+            vars(settings).pop("IMAGE_LOCAL_PATH", None)
+        else:
+            settings.IMAGE_LOCAL_PATH = previous
 
 
 @pytest.fixture

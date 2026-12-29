@@ -581,7 +581,9 @@ def test_round_generation_uses_a_bounded_provider_timeout(
         option_generator=option_generator,
     )
 
-    assert client.call.call_args.kwargs["request_timeout"] == 120.0
+    request = client.call.call_args.kwargs
+    assert request["generation_tracker"].budget.total_deadline_seconds == 120
+    assert 0 < request["request_timeout"] <= 120.0
 
 
 def test_round_generation_rejects_an_overlong_story_after_shape_retry(

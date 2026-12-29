@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { waitFor } from "@testing-library/react";
 import { startLoopback } from "@/__tests__/helpers/loopback";
 import { useCollectionStore as collection } from "@/stores/useCollectionStore";
 import { useSessionStore as session } from "@/stores/useSessionStore";
@@ -248,3 +249,80 @@ it.each(["before", "after"])("keeps a pre-conflict load out when it returns %s t
     release.open();
   }
 });
+
+function portrait(version: string, pending?: string) {
+  return {
+    ...empty, game_id: game,
+    characters: [{ name: "陆明", image_url: "/portrait", image_generated: true, image_fingerprint: version }],
+    pending_images: pending
+      ? [{ job_id: pending, name: "陆明", entity_type: "character", status: "running", redraw: true }]
+      : [],
+  };
+}
+
+it("refreshes the selected portrait on cancellation without restarting the cancelled job", async () => {
+  const state = collection.getState;
+  serve = ({ url }) => {
+    if (url.endsWith("-image")) return { success: true, data: { job_id: "old" } };
+    if (url.endsWith("/image-jobs/old")) return { job_id: "old", status: "cancelled" };
+    // A pending list can have been read just before the cancellation.
+    return calls.length === 1 ? portrait("a") : portrait("b", "old");
+  };
+  await state().fetchCollection(game);
+  state().selectCharacter(state().characters[0]);
+  expect(await state().regenerateCharacterImage(game, "陆明", "换衣服", undefined, "a")).toBe(false);
+  expect(state().selectedCharacter?.image_fingerprint).toBe("b");
+  await state().fetchCollection(game);
+  expect(state().characters).toEqual(portrait("b").characters);
+  expect(state().imageTasks).toEqual([]);
+  expect(calls.map(c => c.url.split("/").pop())).toEqual(["details", "regenerate-image", "old", "details"]);
+});
+
+it.each(["new selection", "different feedback", "overlapping refresh", "branch switch"])(
+  "follows the other tab's pending receipt after a conflict with %s", async mode => {
+    const state = collection.getState;
+    const submitted = gate(), respond = gate(), finish = gate();
+    const version = mode === "different feedback" ? "a" : "b";
+    let completed = false;
+    serve = async ({ url, source }) => {
+      if (source === restored) return portrait("restored");
+      if (url.endsWith("-image")) {
+        submitted.open();
+        await respond.wait;
+        return { detail: "原图片已变更，请刷新后重试。" };
+      }
+      if (url.endsWith("/image-jobs/peer")) {
+        await finish.wait;
+        completed = true;
+        return { job_id: "peer", status: "succeeded", image_fingerprint: "c" };
+      }
+      if (calls.length === 1) return portrait("a");
+      return completed ? portrait("c") : portrait(version, "peer");
+    };
+    await state().fetchCollection(game);
+    state().selectCharacter(state().characters[0]);
+    const edit = state().regenerateCharacterImage(game, "陆明", "换衣服", undefined, "a");
+    try {
+      await submitted.wait;
+      if (mode === "overlapping refresh") await state().fetchCollection(game, true);
+      respond.open();
+      expect(await edit).toBe(false);
+      expect(state().selectedCharacter?.image_fingerprint).toBe(version);
+      expect(state().imageTasks).toHaveLength(1);
+      await waitFor(() => expect(calls.some(c => c.url.endsWith("/image-jobs/peer"))).toBe(true));
+      if (mode === "branch switch") {
+        selectBranch(restored);
+        await state().fetchCollection(game);
+      }
+      finish.open();
+      await waitFor(() => expect(completed && state().imageTasks.length === 0).toBe(true));
+      const expected = mode === "branch switch" ? "restored" : "c";
+      expect(state().characters).toEqual(portrait(expected).characters);
+      expect(calls.filter(c => c.method === "POST" && c.url.includes("/collection/"))).toHaveLength(1);
+      expect(calls.filter(c => c.url.includes("/image-jobs/"))).toHaveLength(1);
+    } finally {
+      respond.open();
+      finish.open();
+    }
+  },
+);

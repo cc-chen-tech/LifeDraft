@@ -317,9 +317,13 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
         });
       }
 
-      // ★ 404 未找到 - 对于场景图片查询，这是正常的未生成状态，不显示错误日志
-      if (response.status === 404 && url.includes('/images/scene/')) {
-        // 静默处理，前端会轮询直到图片生成完成
+      // Missing optional assets and a first listen are expected lookup misses.
+      // Preserve the status for fallback without reporting a playback failure.
+      if (response.status === 404 && (
+        url.includes('/images/scene/') ||
+        url === '/voice-reading/history-cast-cache' || url === '/voice-reading/current-cache' ||
+        (url.startsWith('/voice-reading/progress?') && (options?.method ?? 'GET') === 'GET')
+      )) {
         throw Object.assign(new Error(errorMessage), {
           status: response.status,
           code: errorCode,
@@ -479,7 +483,7 @@ function requestCollectionImage(
   url: string,
   operationId = createSSEOperationId(),
   saveBranch?: string,
-  edits?: { feedback?: string; image_id?: number },
+  edits?: { feedback?: string; image_id?: number; image_fingerprint?: string },
 ) {
   return fetchJson<{ success: boolean; data?: { job_id?: string; image_id?: number } }>(url, {
     method: 'POST',
@@ -805,6 +809,21 @@ export const api = {
       }),
     requestReading: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
       fetchJson<StoryVoiceReadingResponse>('/voice-reading/read', {
+        timeout: 10_000,
+        signal,
+        method: 'POST',
+        body: JSON.stringify(data),
+      }),
+    lookupCurrent: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
+      fetchJson<StoryVoiceReadingResponse>('/voice-reading/current-cache', {
+        timeout: 2_000,
+        signal,
+        method: 'POST',
+        body: JSON.stringify(data),
+      }),
+    lookupHistoryCast: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
+      fetchJson<StoryVoiceReadingResponse>('/voice-reading/history-cast-cache', {
+        timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
         signal,
         method: 'POST',
         body: JSON.stringify(data),
@@ -812,6 +831,7 @@ export const api = {
     getJob: (jobId: number, signal?: AbortSignal) =>
       fetchJson<VoiceReadingJobResponse>(`/voice-reading/jobs/${jobId}`, {
         timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
+        headers: { Prefer: 'wait=1' },
         signal,
       }),
     getProgress: (identity: Pick<VoiceReadingProgress, 'game_id' | 'day_index' | 'text_hash' | 'voice_id' | 'speed'> & {
@@ -825,7 +845,8 @@ export const api = {
         speed: String(identity.speed),
       });
       if (identity.legacy_text_hash) query.set('legacy_text_hash', identity.legacy_text_hash);
-      return fetchVoicePlaybackInput<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`, signal);
+      // Compatibility with servers that do not return progress in /read.
+      return fetchJson<VoiceReadingProgress>(`/voice-reading/progress?${query.toString()}`, { signal, timeout: 2_000 });
     },
     updateProgress: (data: VoiceReadingProgress) =>
       fetchJson<VoiceReadingProgress>('/voice-reading/progress', {
@@ -1074,8 +1095,8 @@ export const api = {
     // Character image generation
     generateCharacterImage: (gameId: number, name: string, operationId?: string, saveBranch?: string) =>
       requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-image`, operationId, saveBranch),
-    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string, saveBranch?: string) =>
-      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, saveBranch, { feedback, image_id: imageId }),
+    regenerateCharacterImage: (gameId: number, name: string, feedback?: string, imageId?: number, operationId?: string, saveBranch?: string, imageFingerprint?: string) =>
+      requestCollectionImage(`/collection/${gameId}/characters/${encodeURIComponent(name)}/regenerate-image`, operationId, saveBranch, { feedback, image_id: imageId, image_fingerprint: imageFingerprint }),
     // Character description generation
     generateCharacterDescription: (gameId: number, name: string, saveBranch?: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/characters/${encodeURIComponent(name)}/generate-description`, {
@@ -1085,8 +1106,8 @@ export const api = {
     // Item image generation
     generateItemImage: (gameId: number, itemName: string, operationId?: string, saveBranch?: string) =>
       requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-image`, operationId, saveBranch),
-    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string, saveBranch?: string) =>
-      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, saveBranch, { feedback }),
+    regenerateItemImage: (gameId: number, itemName: string, feedback?: string, operationId?: string, saveBranch?: string, imageFingerprint?: string) =>
+      requestCollectionImage(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/regenerate-image`, operationId, saveBranch, { feedback, image_fingerprint: imageFingerprint }),
     // Item description generation
     generateItemDescription: (gameId: number, itemName: string, saveBranch?: string) =>
       fetchJson<{ description: string; success: boolean }>(`/collection/${gameId}/items/${encodeURIComponent(itemName)}/generate-description`, {

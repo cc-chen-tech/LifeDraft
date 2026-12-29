@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional, cast
 
 from sqlalchemy.orm import Session
 
-from src.ai.budgets import NarrativeKind, measure_narrative_length, resolve_scene_budget
+from src.ai.budgets import NarrativeBudget, NarrativeKind, measure_narrative_length, resolve_scene_budget
 from src.ai.models import GameEvent
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.professional_risk import find_unsafe_professional_claims
@@ -33,6 +33,7 @@ from src.services.daily_recommended_prefetch_repository import (
     same_prefetch_source,
 )
 from src.observability.request_context import bind_current_context
+from src.observability.story_policy_shadow import observe_story, shadow_source
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ def generate_speculative_next_event(
 
 def _read_cached_event(
     task: Any, *, expected_date: str, language: str, quality_level: str, history: Any,
+    state: Any = None, before_choice: bool = False,
 ) -> tuple[Optional[GameEvent], Optional[str]]:
     """Recheck the deliverable without running any generation or editorial pass."""
     payload = task.next_event_json
@@ -129,22 +131,40 @@ def _read_cached_event(
         or event.revision != 1
         or any(isinstance(day, dict) and day.get("event_id") == event.event_id for day in history or ())
         or not is_complete_daily_event(event)
-        or not is_plain_narrative(event.event_description)
     ):
+        return None, "invalid_payload"
+
+    def observe_body(action: str, budget: Optional[NarrativeBudget] = None) -> None:
+        observe_story(
+            event.event_description, entry="prefetch", phase="cache_read", language=language,
+            quality=quality_level, old_action=action, budget=budget,
+            prefetch_state=state, before_choice=before_choice,
+            state={"timeline": {"version": 2, "current_date": expected_date}},
+        )
+
+    if not is_plain_narrative(event.event_description):
+        observe_body("reject")
         return None, "invalid_payload"
     if event.story_date != expected_date:
         return None, "stale_story_date"
     story = event.event_description
     grade = getattr(quality_level, "value", quality_level)
-    band = resolve_scene_budget(NarrativeKind.ROUND, grade, language).length
+    budget = resolve_scene_budget(NarrativeKind.ROUND, grade, language)
+    band = budget.length
     if len(story) > band.absolute_max_chars or measure_narrative_length(story, language) > band.target_max:
+        observe_body("reject", budget)
         return None, "story_too_long"
     fields = [story, *(option.text for option in event.options)]
     if not all(any(ch.isalnum() for ch in text) for text in fields):
         return None, "invalid_payload"
     fields.extend(option.transition_text for option in event.options if option.transition_text)
-    if any(contains_interface_instruction(text) or find_unsafe_professional_claims(text) for text in fields):
-        return None, "unsafe_content"
+    for index, text in enumerate(fields):
+        if contains_interface_instruction(text) or find_unsafe_professional_claims(text):
+            # An invalid option or transition is not a rejected story.
+            if index == 0:
+                observe_body("reject", budget)
+            return None, "unsafe_content"
+    observe_body("accept", budget)
     return event, None
 
 
@@ -187,6 +207,7 @@ def resolve_choice_prefetch(
             next_event, invalid_reason = _read_cached_event(
                 task, expected_date=following["current_date"], language=language, quality_level=quality_level,
                 history=state.get("day_history") if isinstance(state, dict) else state.day_history,
+                state=state, before_choice=True,
             )
     fallback_reason = invalid_reason or (
         "identity_miss" if task is None else "prefetch_pending" if next_event is None else "none"
@@ -623,19 +644,26 @@ def _generate_with_isolated_game_loop(
     )
     speculative_loop.player_state = projected_state
     speculative_loop.current_event = None
-    event = speculative_loop.generate_round_event(
-        session=None,
-        operation_id="daily-recommended-prefetch",
-    )
+    with shadow_source("prefetch"):
+        event = speculative_loop.generate_round_event(
+            session=None,
+            operation_id="daily-recommended-prefetch",
+        )
     if event is None:
         raise RuntimeError("recommended_prefetch_returned_no_event")
     return event
 
 
-def _validate_prefetch_event_date(state: Any, event: GameEvent) -> None:
+def _validate_prefetch_event_date(
+    state: Any, event: GameEvent, *, language: str = "", owner: Any = None,
+) -> None:
     """Reject generated events that are not for the projected next day."""
 
     if not is_plain_narrative(event.event_description):
+        observe_story(
+            event.event_description, entry="prefetch", phase="cache_write", language=language,
+            owner=owner, old_action="reject",
+        )
         raise RuntimeError("recommended_prefetch_invalid_body")
     expected_story_date = normalize_daily_timeline(state.timeline)["current_date"]
     if event.story_date != expected_story_date:
@@ -643,6 +671,11 @@ def _validate_prefetch_event_date(state: Any, event: GameEvent) -> None:
             "recommended_prefetch_story_date_mismatch: "
             f"expected {expected_story_date}, got {event.story_date}"
         )
+    observe_story(
+        event.event_description, entry="prefetch", phase="cache_write", language=language,
+        owner=owner, old_action="accept", prefetch_state=state,
+        state={"timeline": {"version": 2, "current_date": expected_story_date}},
+    )
 
 
 def _run_prefetch_task(worker: Callable[..., None], **kwargs: Any) -> None:
@@ -752,7 +785,9 @@ def _run_prefetch_worker_impl(
         )
         next_event = _generate_with_isolated_game_loop(source_loop, projection.state)
         phase = "validation"
-        _validate_prefetch_event_date(projection.state, next_event)
+        _validate_prefetch_event_date(
+            projection.state, next_event, language=language, owner=source_loop,
+        )
         emit_diagnostic("prefetch_operation", phase=phase, outcome="passed", user_id=user_id)
         phase = "save"
         ready_db = SessionLocal()
@@ -848,7 +883,9 @@ def _run_demanded_prefetch_worker_impl(
         try:
             next_event = _generate_with_isolated_game_loop(source_loop, projected_state)
             phase = "validation"
-            _validate_prefetch_event_date(projected_state, next_event)
+            _validate_prefetch_event_date(
+                projected_state, next_event, owner=source_loop,
+            )
             emit_diagnostic("prefetch_operation", phase=phase, outcome="passed", user_id=user_id)
             phase = "save"
             ready_db = SessionLocal()
@@ -939,7 +976,7 @@ def _candidate_after_choice(
         return None, None
     return _read_cached_event(
         task, expected_date=normalize_daily_timeline(state.timeline)["current_date"],
-        history=state.day_history,
+        history=state.day_history, state=state,
         language=getattr(game_loop, "language", "zh"),
         quality_level=getattr(game_loop, "quality_level", "expert"),
     )
@@ -1139,7 +1176,7 @@ def _prefetch_story_voice(
         if response.status == "queued":
             from src.services.story_voice_worker import submit_story_voice_job
 
-            submit_story_voice_job(user_id, response.job_id)
+            submit_story_voice_job(user_id, response.job_id, prefetch=True)
         logger.info(
             "daily_recommended_prefetch_metric action=tts_submitted task_id=%s "
             "game_id=%s status=%s duration_ms=%s voice_id=%s speed=%s",

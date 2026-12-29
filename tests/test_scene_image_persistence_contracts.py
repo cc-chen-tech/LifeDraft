@@ -15,7 +15,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 def _session() -> Session:
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
@@ -120,13 +119,13 @@ def test_redraw_requires_matching_scene_and_preserves_its_date(tmp_path: Path) -
     with _session() as session:
         game = _game(session)
         storage = ImageStorageService(storage_type="local", local_path=tmp_path)
-        target = storage.get_full_path("story/previous.png")
+        target = storage.get_full_path(f"{game.game_id}/round_scene/previous.png")
         target.parent.mkdir(parents=True)
         target.write_bytes(b"previous")
         scene = SceneImage(
             game_id=game.game_id, week=1, round_number=9, stage="event",
             story_date="2026-08-22", day_index=9, scene_description="书店门口",
-            final_prompt="old", storage_path="story/previous.png", storage_type="local",
+            final_prompt="old", storage_path=f"{game.game_id}/round_scene/previous.png", storage_type="local",
         )
         session.add(scene)
         session.commit()
@@ -194,13 +193,14 @@ def test_repeated_redraw_does_not_reselect_a_scene_from_the_story_prefix(tmp_pat
         game = _game(session)
         storage = ImageStorageService(storage_type="local", local_path=tmp_path)
         if with_file:
-            storage.get_full_path("walk.png").write_bytes(b"original")
+            storage.get_full_path(f"{game.game_id}/round_scene/walk.png").parent.mkdir(parents=True)
+            storage.get_full_path(f"{game.game_id}/round_scene/walk.png").write_bytes(b"original")
         excerpt = "从铺子里出来，江蓝沿着石板路往北走。"
         first = "清晨，江蓝站在周志强那间空铺门口。"
         scene = SceneImage(
             game_id=game.game_id, week=0, round_number=2, stage="event",
             story_date="2026-08-15", day_index=2, scene_description=excerpt,
-            final_prompt="旧要求", storage_path="walk.png", storage_type="local",
+            final_prompt="旧要求", storage_path=f"{game.game_id}/round_scene/walk.png", storage_type="local",
         )
         session.add(scene)
         session.commit()
@@ -244,12 +244,13 @@ def test_redraw_removes_only_unpublished_files(tmp_path: Path, monkeypatch, outc
     with _session() as session:
         game = _game(session)
         storage = ImageStorageService(storage_type="local", local_path=tmp_path)
-        original = storage.get_full_path("original.png")
+        original = storage.get_full_path(f"{game.game_id}/round_scene/original.png")
+        original.parent.mkdir(parents=True)
         original.write_bytes(b"original")
         scene = SceneImage(
             game_id=game.game_id, week=0, round_number=2, stage="event",
             story_date="2026-08-15", day_index=2, scene_description="江蓝在老街。",
-            final_prompt="旧要求", storage_path="original.png", storage_type="local",
+            final_prompt="旧要求", storage_path=f"{game.game_id}/round_scene/original.png", storage_type="local",
         )
         session.add(scene)
         session.commit()

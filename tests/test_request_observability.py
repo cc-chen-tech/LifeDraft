@@ -109,3 +109,13 @@ def test_client_recovery_is_not_reported_as_failure(client, caplog):
     event = next(r for r in caplog.records if getattr(r, 'event', None) == 'client_diagnostic')
     assert event.outcome == 'recovered'
     assert event.levelno == logging.INFO
+
+
+def test_voice_start_diagnostics_accept_bounded_latency_without_story_content(client, caplog):
+    caplog.set_level(logging.INFO, logger='diagnostic')
+    for outcome, duration in [('started', 0), ('success', 47)]:
+        payload = {'error_code': 'voice_autoplay_playing', 'outcome': outcome, 'duration_ms': duration}
+        assert client.post('/api/client-log', json=payload).status_code == 200
+    assert client.post('/api/client-log', json={'duration_ms': 3_600_001}).status_code == 422
+    logs = [r for r in caplog.records if getattr(r, 'event', None) == 'client_diagnostic']
+    assert [(r.outcome, r.duration_ms) for r in logs] == [('started', 0), ('success', 47)]

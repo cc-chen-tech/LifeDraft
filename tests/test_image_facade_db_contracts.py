@@ -5,11 +5,10 @@ from pathlib import Path
 from src.database.models import Game
 from src.database.models import Image as ImageModel
 from src.services.image import ImageService
-from src.services.image_storage import ImageStorageService
+from src.services.image_storage import ImageStorageError, ImageStorageService
 import pytest
 
 pytestmark = [pytest.mark.integration]
-
 
 
 def _service(db_session, storage_root: Path) -> ImageService:
@@ -77,7 +76,7 @@ def test_facade_selects_newest_active_image_and_filters_game_assets(db_session, 
 def test_facade_normalizes_character_context_and_local_image_data(db_session, tmp_path: Path) -> None:
     service = _service(db_session, tmp_path)
     game = _game(db_session)
-    storage_path = "assets/linlan.png"
+    storage_path = f"{game.game_id}/character/linlan.png"
     full_path = service.storage_service.get_full_path(storage_path)
     full_path.parent.mkdir(parents=True)
     full_path.write_bytes(b"image-contract-bytes")
@@ -104,4 +103,16 @@ def test_facade_normalizes_character_context_and_local_image_data(db_session, tm
         "age": "",
     }
     assert service.get_image_data(image) == b"image-contract-bytes"
-    assert service.get_image_url(image) == "/api/images/file/assets/linlan.png"
+    assert service.get_image_url(image) == f"/api/images/file/{storage_path}"
+
+
+def test_facade_does_not_use_an_unassigned_asset_as_a_player_reference(db_session, tmp_path: Path) -> None:
+    service = _service(db_session, tmp_path)
+    game = _game(db_session)
+    storage_path = "assets/linlan.png"
+    asset = service.storage_service.get_full_path(storage_path)
+    asset.parent.mkdir(parents=True)
+    asset.write_bytes(b"unassigned")
+    image = _image(db_session, int(game.game_id), entity_name="林岚", storage_path=storage_path)
+    with pytest.raises(ImageStorageError):
+        service.get_image_data(image)

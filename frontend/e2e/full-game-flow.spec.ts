@@ -70,20 +70,20 @@ async function createGameWithSavedVoiceProgress(context: BrowserContext, playerN
   expect(matchesSavedVoiceProgress(written.status(), await written.json(), saved)).toBe(true);
   const persisted = await context.request.get(progressURL);
   expect(matchesSavedVoiceProgress(persisted.status(), await persisted.json(), saved)).toBe(true);
-  return { gameId, saved };
+  return { gameId, saved, progressURL };
 }
 
-async function observeSavedProgress(page: Page, saved: SavedVoiceProgress, navigate: () => Promise<unknown>) {
+async function observeSavedProgress(page: Page, saved: SavedVoiceProgress, progressURL: string, navigate: () => Promise<unknown>) {
   const received = page.waitForResponse(response => {
     const url = new URL(response.url());
     return url.origin === new URL(BASE_URL).origin
-      && url.pathname === '/api/voice-reading/progress'
-      && response.request().method() === 'GET'
-      && url.searchParams.get('game_id') === String(saved.game_id);
+      && url.pathname === '/api/voice-reading/read'
+      && response.request().method() === 'POST'
+      && response.request().postDataJSON().context.game_id === saved.game_id;
   }, { timeout: 45_000 });
   await navigate();
   const response = await received;
-  expect(matchesSavedVoiceProgress(response.status(), await response.json(), saved)).toBe(true);
+  expect(matchesSavedVoiceProgress(response.status(), (await response.json()).progress, saved)).toBe(true);
   const listening = page.getByTestId('story-listening-experience');
   await expect(listening.locator('[data-slot="choice-branch-row"]').first()).toBeEnabled({ timeout: 90_000 });
   await expect(listening.getByRole('button', { name: '播放朗读', exact: true })).toBeEnabled({ timeout: 45_000 });
@@ -98,7 +98,7 @@ async function observeSavedProgress(page: Page, saved: SavedVoiceProgress, navig
   })), { timeout: 45_000 }).toEqual({ metadataReady: true, paused: true, seeking: false, restored: true });
   await expect(listening.getByText('第 1 段', { exact: true })).toBeVisible();
   // Check after real metadata/seek handling, which may itself write progress.
-  const persisted = await page.request.get(response.url());
+  const persisted = await page.request.get(progressURL);
   expect(matchesSavedVoiceProgress(persisted.status(), await persisted.json(), saved)).toBe(true);
 }
 
@@ -245,10 +245,10 @@ test.describe('Full Game Flow - Game Loop', () => {
   });
 
   test('5. Verify all game page API endpoints', async ({ page, context }) => {
-    const { gameId, saved } = await createGameWithSavedVoiceProgress(context, '历史接口测试角色');
+    const { gameId, saved, progressURL } = await createGameWithSavedVoiceProgress(context, '历史接口测试角色');
     const monitor = startNetworkMonitoring(page);
 
-    await observeSavedProgress(page, saved, () => page.goto(`${BASE_URL}/play?gameId=${gameId}`));
+    await observeSavedProgress(page, saved, progressURL, () => page.goto(`${BASE_URL}/play?gameId=${gameId}`));
 
     const tools = await openPlayTools(page);
     await tools.getByRole('button', { name: '打开历史回顾', exact: true }).click();
@@ -256,7 +256,7 @@ test.describe('Full Game Flow - Game Loop', () => {
     const history = page.getByRole('dialog', { name: '历史回顾', exact: true });
     await expect(history).toBeVisible({ timeout: 10000 });
 
-    await observeSavedProgress(page, saved, () => page.reload());
+    await observeSavedProgress(page, saved, progressURL, () => page.reload());
     // Responses are recorded synchronously: do not race asynchronous body capture
     // or inherit the monitor's unrelated scene-image 502 exclusion.
     expect(monitor.responses.filter(response => response.status() >= 400)).toHaveLength(0);
@@ -269,10 +269,10 @@ test.describe('Full Game Flow - Save and Load', () => {
   });
 
   test('6. Save game flow', async ({ page, context }) => {
-    const { gameId, saved } = await createGameWithSavedVoiceProgress(context, '存档接口测试角色');
+    const { gameId, saved, progressURL } = await createGameWithSavedVoiceProgress(context, '存档接口测试角色');
     const monitor = startNetworkMonitoring(page);
 
-    await observeSavedProgress(page, saved, () => page.goto(`${BASE_URL}/play?gameId=${gameId}`));
+    await observeSavedProgress(page, saved, progressURL, () => page.goto(`${BASE_URL}/play?gameId=${gameId}`));
 
     const tools = await openPlayTools(page);
     const saveResponsePromise = page.waitForResponse(response =>
@@ -284,7 +284,7 @@ test.describe('Full Game Flow - Save and Load', () => {
     await waitForNetworkIdle(page);
 
     expect(saveResponse.ok()).toBeTruthy();
-    await observeSavedProgress(page, saved, () => page.reload());
+    await observeSavedProgress(page, saved, progressURL, () => page.reload());
     // Responses are recorded synchronously: do not race asynchronous body capture
     // or inherit the monitor's unrelated scene-image 502 exclusion.
     expect(monitor.responses.filter(response => response.status() >= 400)).toHaveLength(0);

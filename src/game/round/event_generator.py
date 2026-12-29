@@ -50,6 +50,7 @@ from src.game.relationship_authority import (
     build_required_cast_constraints,
     extract_required_key_people,
 )
+from src.observability.story_policy_shadow import observe_story
 
 logger = logging.getLogger(__name__)
 
@@ -885,6 +886,11 @@ class RoundEventGenerator:
         quick_result.warnings.extend(daily_warnings)
         if daily_hard:
             quick_result.passed = False
+        observe_story(
+            existing_story, entry="resume", phase="quick", language=language,
+            old_action="accept" if quick_result.passed else "reject",
+            owner=self.ai_generator, state=player_state, settings=character_settings,
+        )
         if quick_result.passed:
             if quick_result.warnings:
                 logger.info("Resume warnings count=%d", len(quick_result.warnings))
@@ -1121,20 +1127,13 @@ class RoundEventGenerator:
                 getattr(self.ai_generator, "quality_level", None) or "expert"
             )
             quality_level = str(getattr(raw_quality_level, "value", raw_quality_level))
-            narrative_budget = (
-                resolve_narrative_budget(
-                    NarrativeKind.ROUND,
-                    GenerationOperation.GENERATE,
-                    quality_level,
-                    self.language,
-                )
-                if is_daily_timeline(player_state)
-                or get_feature("unified_narrative_budgets")
-                else None
+            execution_budget = resolve_narrative_budget(
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, quality_level, self.language
             )
-            generation_tracker = (
-                GenerationCallTracker(narrative_budget)
-                if narrative_budget is not None
+            generation_tracker = GenerationCallTracker(execution_budget)
+            narrative_budget = (
+                execution_budget
+                if daily_mode or get_feature("unified_narrative_budgets")
                 else None
             )
             max_attempts = (
@@ -1169,8 +1168,7 @@ class RoundEventGenerator:
                             }
                         )
 
-                if generation_tracker is not None:
-                    generation_tracker.consume("prose")
+                generation_tracker.consume("prose")
                 response = self.ai_generator.ai_client.call(
                     language=self.language,
                     system_prompt=sys_prompt,
@@ -1184,21 +1182,30 @@ class RoundEventGenerator:
                     # The provider emits a JSON event, never display its raw chunks.
                     stream_callback=None,
                     thinking=False,
-                    request_timeout=(
-                        generation_tracker.cap_timeout()
-                        if generation_tracker is not None
-                        else None
-                    ),
+                    request_timeout=generation_tracker.cap_timeout(),
                     generation_tracker=generation_tracker,
                 )
 
                 data = extract_json(response)
 
                 if data:
-                    event_desc = narrative_body(data.get("event_description")).strip()
+                    raw_body = data.get("event_description")
+                    event_desc = narrative_body(raw_body).strip()
+                    if not event_desc or event_desc != raw_body:
+                        observe_story(
+                            raw_body if isinstance(raw_body, str) else "", entry="scheduled",
+                            phase="normalize", old_action="normalize" if event_desc else "reject",
+                            language=self.language, owner=self.ai_generator, state=state_dict,
+                            settings=character_settings, budget=narrative_budget,
+                        )
                     if narrative_budget is not None:
                         correction = length_correction(event_desc, narrative_budget)
                         if correction:
+                            observe_story(
+                                event_desc, entry="scheduled", phase="length", old_action="reject",
+                                language=self.language, owner=self.ai_generator, state=state_dict,
+                                settings=character_settings, budget=narrative_budget,
+                            )
                             last_validation_error = correction
                             last_rejected_story = event_desc
                             last_validation_findings = []
@@ -1250,6 +1257,12 @@ class RoundEventGenerator:
                         quick_result.warnings.extend(daily_warnings)
                         if daily_hard:
                             quick_result.passed = False
+                        observe_story(
+                            event_desc, entry="scheduled", phase="quick", language=self.language,
+                            old_action="accept" if quick_result.passed else "reject", owner=self.ai_generator,
+                            state=state_dict, settings=character_settings, budget=narrative_budget,
+                            required_people=all_parties,
+                        )
                         if not quick_result.passed:
                             last_validation_error = "; ".join(quick_result.issues)
                             last_rejected_story = event_desc

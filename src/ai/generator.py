@@ -15,20 +15,21 @@ import logging
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional
 
-from config.feature_flags import get_feature
 from config.settings import PRESETS_DIR, settings
 from src.ai.budgets import (
     GenerationCallTracker,
     GenerationOperation,
     NarrativeKind,
     resolve_narrative_budget,
+    round_provider_budget,
 )
 from src.ai.cache import EventCache
 from src.ai.client import AIClient
 from src.ai.models import GameEvent
 from src.ai.option_generator import OptionGenerator
+from src.ai.provider_attempts import ProviderAttempts
 from src.ai.story_generator import StoryGenerator
-from src.ai.story_rewriter import StoryRewriter
+from src.ai.story_rewriter import RevisionTracker, StoryRewriter
 from src.ai.summary_generator import SummaryGenerator
 from src.observability.request_context import (
     RequestContext,
@@ -37,6 +38,7 @@ from src.observability.request_context import (
     resolve_operation_id,
     resolve_request_id,
 )
+from src.observability.story_policy_shadow import observe_story
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +123,8 @@ class EventGenerator:
         thinking: Optional[bool] = None,
         generation_tracker: Optional[GenerationCallTracker] = None,
         request_deadline: Optional[float] = None,
+        *,
+        provider_attempts: Optional[ProviderAttempts] = None,
     ) -> str:
         """Public AI text generation interface.
 
@@ -134,8 +138,11 @@ class EventGenerator:
             retry_count: Number of attempts (1 = no retry, 2+ = retry with error feedback)
             language: Language for error feedback and truncation recovery
             thinking: Disable thinking for DeepSeek V4 when False
+            provider_attempts: An outer correction loop may own the physical call limit.
         """
         if retry_count > 1:
+            if provider_attempts is not None:
+                raise ValueError("Only one retry policy may own provider attempts")
             return self.ai_client.call_with_retry(
                 system_prompt=system_prompt,
                 user_prompt=prompt,
@@ -152,6 +159,9 @@ class EventGenerator:
             )
         if generation_tracker is not None:
             generation_tracker.consume("prose")
+        options: Dict[str, Any] = {}
+        if provider_attempts is not None:
+            options["_attempts"] = provider_attempts
         return self.ai_client.call(
             language=language,
             system_prompt=system_prompt,
@@ -164,6 +174,7 @@ class EventGenerator:
             request_deadline=request_deadline,
             thinking=thinking,
             generation_tracker=generation_tracker,
+            **options,
         )
 
     def generate_completion_json(
@@ -297,6 +308,10 @@ class EventGenerator:
         if week is not None:
             preset_event = self._get_preset_milestone_event(week, language)
             if preset_event:
+                observe_story(
+                    preset_event.event_description, entry="preset", phase="selected",
+                    old_action="accept", language=language, state=player_state, settings=character_settings,
+                )
                 logger.info(f"Using preset milestone event for 第{week + 1}周")
                 return preset_event
 
@@ -409,15 +424,15 @@ class EventGenerator:
         generation_tracker: Optional[GenerationCallTracker] = None,
     ) -> GameEvent:
         """Generate options for an existing story."""
-        if get_feature("unified_narrative_budgets"):
+        if generation_tracker is None:
             budget = resolve_narrative_budget(
                 NarrativeKind.ROUND,
                 GenerationOperation.GENERATE,
                 self.quality_level,
                 language,
             )
-            generation_tracker = generation_tracker or GenerationCallTracker(budget)
-            retry_count = min(retry_count, budget.option_call_limit)
+            generation_tracker = GenerationCallTracker(round_provider_budget(budget))
+        retry_count = min(retry_count, generation_tracker.budget.option_call_limit)
         return self.option_gen.generate_options_only(
             story_description=story_description,
             player_state=player_state,
@@ -488,6 +503,7 @@ class EventGenerator:
         *,
         language: str = "zh",
         retry_count: int = 2,
+        reduced_tokens: bool = False,
     ):
         """Extract the typed daily projection; legacy weekly extraction stays separate."""
         return self.summary_gen.extract_daily_world_projection(
@@ -496,6 +512,7 @@ class EventGenerator:
             tracked_state,
             language=language,
             retry_count=retry_count,
+            reduced_tokens=reduced_tokens,
         )
 
     def compress_and_extract(
@@ -584,6 +601,7 @@ class EventGenerator:
         status_callback: Optional[Callable[[str], None]] = None,
         world_model=None,
         player_state: Optional[Dict[str, Any]] = None,
+        generation_tracker: Optional[RevisionTracker] = None,
     ) -> str:
         """Rewrite a specified segment of the story."""
         return self.rewriter.rewrite_story_segment(
@@ -597,6 +615,7 @@ class EventGenerator:
             status_callback=status_callback,
             world_model=world_model,
             player_state=player_state,
+            generation_tracker=generation_tracker,
         )
 
     def regenerate_story(

@@ -54,7 +54,8 @@ def scene_setup(tmp_path, monkeypatch):
             (5, "location", "望海楼", "location_1"), (6, "location", "旧码头", "location_2"),
             (7, "character", "周芸", "npc_3"), (8, "character", "周芸", "npc_4"),
         ):
-            path = f"asset{i}.png"
+            path = f"{2 if i == 8 else 1}/{kind}/asset{i}.png"
+            storage.get_full_path(path).parent.mkdir(exist_ok=True, parents=True)
             storage.get_full_path(path).write_bytes(photo(i * 10))
             db.add(Image(image_id=i, game_id=2 if i == 8 else 1, image_type=kind, entity_name=name,
                          entity_key=key, is_active=i != 7, is_primary=i == 1,
@@ -63,7 +64,8 @@ def scene_setup(tmp_path, monkeypatch):
         db.add(PortraitSelection(game_id=1, image_id=2, is_user_selected=True))
         for n, desc in ((1, "望海楼由木头搭起。"), (2, "周芸在旧码头等船。"),
                         (3, "陈刚在车站。"), (4, "望海楼旧版本。"), (6, "旧码头未来。")):
-            path = f"history{n}.png"
+            path = f"1/round_scene/history{n}.png"
+            storage.get_full_path(path).parent.mkdir(exist_ok=True, parents=True)
             storage.get_full_path(path).write_bytes(photo(100 + n))
             db.add(SceneImage(game_id=1, week=0, round_number=n, stage="event",
                               scene_description=desc, final_prompt="unused", storage_path=path,
@@ -121,7 +123,7 @@ def test_round_redraw_reloads_references_and_skips_missing_assets(scene_setup):
     db, storage, client, server = scene_setup
     service = ImageService(db, client, storage)
     first = service.generate_round_scene_image(**scene_args())
-    storage.get_full_path("asset5.png").unlink()
+    storage.get_full_path("1/location/asset5.png").unlink()
     service.regenerate_round_scene_image(
         game_id=1, round_number=5, current_scene_id=first.scene_id, story_text=STORY,
         player_name="沈安", character_settings={}, user_prompt="改成雨天", player_image_id=2,

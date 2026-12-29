@@ -64,7 +64,8 @@ def _wire(monkeypatch, *replies):
             if self.path != "/v1/chat/completions":
                 self.send_error(404)
                 return
-            calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(dict(body, read_timeout=self.headers.get("x-stainless-read-timeout")))
             item = replies[len(calls) - 1] if len(calls) <= len(replies) else 400
             if isinstance(item, int):
                 self.send_error(item)
@@ -219,6 +220,17 @@ async def test_opening_outage_delivers_once_then_allows_model_recovery(monkeypat
     assert second[-1] == third[-1] == ("complete", {"full_story": recovered})
     assert third[0] == ("status", {"phase": "cached"})
     assert len(calls) == 2 and all(call["stream"] for call in calls)
+
+
+@pytest.mark.parametrize("timeout", [10.0, 180.0])
+async def test_opening_sdk_inherits_the_shorter_singleflight_deadline(monkeypatch, timeout):
+    monkeypatch.setattr(character, "OPENING_STORY_HARD_TIMEOUT", timeout)
+    story = "于谦收起舆图。"
+    with _wire(monkeypatch, story) as calls:
+        rows = await _events(await character.generate_opening_story(_request()))
+    assert rows[-1] == ("complete", {"full_story": story})
+    assert len(calls) == 1
+    assert 0 < float(calls[0]["read_timeout"]) <= min(timeout, 120)
 
 
 @pytest.mark.parametrize("finished", [True, False])

@@ -22,7 +22,6 @@ import {
   AddEntityDialog,
   DeleteConfirmDialog,
   type CollectionTab,
-  type RegenerateType,
   type EntityToDelete,
 } from "./collection";
 
@@ -92,9 +91,16 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
   } = useCollectionStore();
 
   // 修改图片相关状态
-  const [showRegenerateInput, setShowRegenerateInput] = useState(false);
-  const [regenerateFeedback, setRegenerateFeedback] = useState("");
-  const [regenerateType, setRegenerateType] = useState<RegenerateType>(null);
+  const [draft, setDraft] = useState<{
+    type: "character" | "item"; name: string; url: string; fingerprint?: string; feedback: string;
+  } | null>(null);
+  const shown = draft?.type === "character" ? selectedCharacter : selectedItem;
+  // Signed URLs can rotate while the same image is still selected.
+  if (draft && (shown?.name !== draft.name || !shown.image_url ||
+      (shown.image_fingerprint ?? undefined) !== draft.fingerprint ||
+      (draft.fingerprint === undefined && shown.image_url !== draft.url))) {
+    setDraft(null);
+  }
 
   // 识别相关状态
   const [showRecognizeDialog, setShowRecognizeDialog] = useState(false);
@@ -181,25 +187,19 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
 
   const handleCharacterClick = (character: CharacterCollectionItem) => {
     rememberDialogOpener(detailReturnFocusRef);
-    setShowRegenerateInput(false);
-    setRegenerateFeedback("");
-    setRegenerateType(null);
+    setDraft(null);
     selectCharacter(character);
   };
 
   const handleItemClick = (item: ItemCollectionItem) => {
     rememberDialogOpener(detailReturnFocusRef);
-    setShowRegenerateInput(false);
-    setRegenerateFeedback("");
-    setRegenerateType(null);
+    setDraft(null);
     selectItem(item);
   };
 
   const handleLandmarkClick = (landmark: LandmarkCollectionItem) => {
     rememberDialogOpener(detailReturnFocusRef);
-    setShowRegenerateInput(false);
-    setRegenerateFeedback("");
-    setRegenerateType(null);
+    setDraft(null);
     selectLandmark(landmark);
   };
 
@@ -207,9 +207,7 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
     selectCharacter(null);
     selectItem(null);
     selectLandmark(null);
-    setShowRegenerateInput(false);
-    setRegenerateFeedback("");
-    setRegenerateType(null);
+    setDraft(null);
   };
 
   // ==================== 生成处理函数 ====================
@@ -240,42 +238,26 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
 
   // ==================== 修改处理函数 ====================
 
-  const handleStartRegenerateCharacter = () => {
-    setRegenerateType("character");
-    setShowRegenerateInput(true);
-    setRegenerateFeedback("");
+  const startRedraw = (type: "character" | "item") => {
+    const card = type === "character" ? selectedCharacter : selectedItem;
+    if (!card?.image_url) return;
+    setDraft({ type, name: card.name, url: card.image_url, fingerprint: card.image_fingerprint ?? undefined, feedback: "" });
   };
 
-  const handleStartRegenerateItem = () => {
-    setRegenerateType("item");
-    setShowRegenerateInput(true);
-    setRegenerateFeedback("");
-  };
+  const setRegenerateFeedback = (feedback: string) => setDraft(current => current && { ...current, feedback });
 
-  const handleCancelRegenerate = () => {
-    setShowRegenerateInput(false);
-    setRegenerateFeedback("");
-    setRegenerateType(null);
-  };
-
-  const handleSubmitRegenerateCharacter = async () => {
-    if (!selectedCharacter || !regenerateFeedback.trim()) return;
-    const updated = await regenerateCharacterImage(gameId, selectedCharacter.name, regenerateFeedback.trim());
-    if (updated === false) return;
-    if (useCollectionStore.getState().selectedCharacter?.name !== selectedCharacter.name) return;
-    setShowRegenerateInput(false);
-    setRegenerateFeedback("");
-    setRegenerateType(null);
-  };
-
-  const handleSubmitRegenerateItem = async () => {
-    if (!selectedItem || !regenerateFeedback.trim()) return;
-    const updated = await regenerateItemImage(gameId, selectedItem.name, regenerateFeedback.trim());
-    if (updated === false) return;
-    if (useCollectionStore.getState().selectedItem?.name !== selectedItem.name) return;
-    setShowRegenerateInput(false);
-    setRegenerateFeedback("");
-    setRegenerateType(null);
+  const submitRedraw = async () => {
+    if (!draft?.feedback.trim()) return;
+    const { type, name, feedback, fingerprint } = draft;
+    const args = [gameId, name, feedback.trim()] as const;
+    const legacy = type === "character" ? regenerateCharacterImage : regenerateItemImage;
+    const updated = fingerprint === undefined
+      ? await legacy(...args)
+      : type === "character"
+        ? await regenerateCharacterImage(...args, undefined, fingerprint)
+        : await regenerateItemImage(...args, fingerprint);
+    // A late receipt must not close a new editor, even on the same card.
+    if (updated) setDraft(current => current === draft ? null : current);
   };
 
   // ==================== 识别处理函数 ====================
@@ -546,16 +528,16 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
         onClose={handleCloseDetail}
         onCloseAutoFocus={restoreDialogOpener(detailReturnFocusRef)}
         onGenerateImage={handleGenerateCharacterImage}
-        onStartRegenerate={handleStartRegenerateCharacter}
-        onCancelRegenerate={handleCancelRegenerate}
-        onSubmitRegenerate={handleSubmitRegenerateCharacter}
+        onStartRegenerate={() => startRedraw("character")}
+        onCancelRegenerate={() => setDraft(null)}
+        onSubmitRegenerate={submitRedraw}
         onOpenDeleteConfirm={(name) => handleOpenDeleteConfirm("character", name)}
         error={detailError}
         generatingImageFor={busyImage("character", selectedCharacter?.name)}
         regeneratingImageFor={busyImage("character", selectedCharacter?.name, true)}
-        showRegenerateInput={showRegenerateInput}
-        regenerateType={regenerateType}
-        regenerateFeedback={regenerateFeedback}
+        showRegenerateInput={!!draft}
+        regenerateType={draft?.type ?? null}
+        regenerateFeedback={draft?.feedback ?? ""}
         onRegenerateFeedbackChange={setRegenerateFeedback}
         isDeleting={isDeleting}
       />
@@ -567,17 +549,17 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
         onCloseAutoFocus={restoreDialogOpener(detailReturnFocusRef)}
         onGenerateImage={handleGenerateItemImage}
         onGenerateDescription={handleGenerateItemDescription}
-        onStartRegenerate={handleStartRegenerateItem}
-        onCancelRegenerate={handleCancelRegenerate}
-        onSubmitRegenerate={handleSubmitRegenerateItem}
+        onStartRegenerate={() => startRedraw("item")}
+        onCancelRegenerate={() => setDraft(null)}
+        onSubmitRegenerate={submitRedraw}
         onOpenDeleteConfirm={(name) => handleOpenDeleteConfirm("item", name)}
         error={detailError}
         generatingImageFor={busyImage("item", selectedItem?.name)}
         generatingDescriptionFor={generatingDescriptionFor}
         regeneratingImageFor={busyImage("item", selectedItem?.name, true)}
-        showRegenerateInput={showRegenerateInput}
-        regenerateType={regenerateType}
-        regenerateFeedback={regenerateFeedback}
+        showRegenerateInput={!!draft}
+        regenerateType={draft?.type ?? null}
+        regenerateFeedback={draft?.feedback ?? ""}
         onRegenerateFeedbackChange={setRegenerateFeedback}
         isDeleting={isDeleting}
       />

@@ -5,15 +5,25 @@ mode="${1:-test}"
 coverage_xml_path="${COVERAGE_XML_PATH:-coverage.xml}"
 
 maintained_tests=(
+  tests/test_story_delivery_report.py
+  tests/test_story_transport_retries.py
+  tests/test_provider_attempts.py
+  tests/test_docker_compose_contract.py
+  tests/test_story_policy_entry_contract.py
+  tests/test_story_policy_shadow_contract.py
+  tests/test_provider_read_deadline.py
   tests/test_story_policy_shadow.py
   tests/test_story_policy.py
   tests/test_story_policy_date_intervals.py
   tests/test_narrative_envelopes.py
   tests/test_daily_projection_enqueue.py
+  tests/test_projection_retry_capacity.py
+  tests/test_projection_game_language.py
   tests/test_regeneration_receipts.py
   tests/test_story_absolute_ceiling.py
   tests/test_safety_delivery.py
   tests/test_summary_safety_budget.py
+  tests/test_summary_settlement_evidence.py
   tests/test_consistency_parser_contracts.py
   tests/test_daily_worker_fence.py
   tests/test_save_point_branch.py
@@ -24,14 +34,19 @@ maintained_tests=(
   tests/test_story_action_branch.py
   tests/test_generation_snapshot_contract.py
   tests/test_daily_worker_fence.py
+  tests/test_summary_provider_stop.py
   tests/test_weekly_choice_authority.py
   tests/test_weekly_choice_enrichment.py
   tests/test_story_edit_contracts.py
   tests/test_story_origin_generation.py
+  tests/test_character_provider_stop.py
+  tests/test_character_introduction_provider.py
   tests/test_ai_client_thinking_contract.py
   tests/test_daily_recommended_prefetch.py
   tests/test_daily_prefetch_commit.py
   tests/test_story_cache.py
+  tests/test_life_provider_stop.py
+  tests/test_life_summary_provider_scope.py
   tests/test_entity_collection_reliability_no_mock.py
   tests/test_entity_collection_reliability_db_no_mock.py
   tests/test_collection_entity_lifecycle_db_contracts.py
@@ -50,6 +65,8 @@ maintained_tests=(
   tests/test_portrait_publication_ownership.py
   tests/test_round_illustration_contracts.py
   tests/test_scene_analysis_preflight.py
+  tests/test_image_cache_contract.py
+  tests/test_image_facade_db_contracts.py
   tests/test_image_service_persistence_contracts.py
   tests/test_diagnostic_lifecycle.py
   tests/test_validation_evidence.py
@@ -79,6 +96,17 @@ maintained_tests=(
   tests/test_era_context_regnal_dates.py
   tests/test_continuity_ledger.py
   tests/test_collection_field_db_contract_no_mock.py
+  tests/test_collection_assembly_contracts.py
+  tests/test_collection_image_receipts.py
+  tests/test_collection_service_state_contracts.py
+  tests/test_collection_shape_contracts.py
+  tests/test_collection_snapshot_refs.py
+  tests/test_collection_snapshot_retention.py
+  tests/test_collection_snapshot_source.py
+  tests/test_collection_release_commit.py
+  tests/test_collection_snapshot_release.py
+  tests/test_collection_snapshot_batch.py
+  tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py
   tests/test_shift_left_e2e_contract_no_mock.py
   tests/test_choice_sse_stream_contracts.py

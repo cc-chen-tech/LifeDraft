@@ -10,9 +10,11 @@ from src.ai.image_client import ImageClient
 from src.api.deps import get_current_user_optional
 from src.api.routers import collection
 from src.database.models import CollectionImageJob, Game, GameState, Image, SessionLocal
+from src.database.singletons import get_game_db
 from src.services.collection_service import CollectionService, EntityNotFoundError
-from src.services.image_service import get_image_thread_pool
+from src.services.image_service import get_image_thread_pool, shutdown_image_thread_pool
 from tests import collection_panel
+from tests.test_collection_image_receipts import wait_cancelled
 
 image_bytes = collection_panel.image_bytes
 panel = collection_panel.panel
@@ -28,20 +30,6 @@ def wait_result(client, base, job_id):
             return result
         time.sleep(0.025)
     pytest.fail("collection image job did not finish")
-
-
-def wait_cancelled(job_id):
-    # An old receipt can no longer be read from the current branch.
-    # Check the worker's actual terminal state on a separate connection.
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        with SessionLocal() as db:
-            job = db.get(CollectionImageJob, job_id)
-            if job.status not in ("queued", "running"):
-                assert job.status == "cancelled" and job.image_id is None
-                return
-        time.sleep(0.025)
-    pytest.fail("superseded image was not cancelled")
 
 
 def test_portrait_does_not_block_delete_or_run_twice(panel, monkeypatch):
@@ -91,7 +79,7 @@ def test_portrait_does_not_block_delete_or_run_twice(panel, monkeypatch):
         assert db.query(Image).filter_by(game_id=game_id, is_active=True).count() == 1
 
 
-def test_landmark_uses_real_location_image_and_removes_both_historical_types(panel):
+def test_landmark_removes_dedicated_location_and_legacy_landmark_only(panel):
     client, base, _, game_id = panel
     with SessionLocal() as db:
         for image_type in ("landmark", "location", "item"):
@@ -100,6 +88,7 @@ def test_landmark_uses_real_location_image_and_removes_both_historical_types(pan
                     game_id=game_id,
                     image_type=image_type,
                     entity_name="旧桥",
+                    entity_key="landmark_旧桥" if image_type == "location" else None,
                     prompt_text="bridge",
                     storage_path=f"{game_id}/{image_type}/bridge.jpg",
                 )
@@ -393,19 +382,21 @@ def test_late_image_never_publishes_across_a_rewind(panel, monkeypatch):
     finally:
         release.set()
     key = job.json()["data"]["job_id"]
+    wait_cancelled(key)
     assert client.get(f"{base}/image-jobs/{key}").status_code == 409
     client.headers["X-Story-Source-Branch"] = state.save_branch
-    wait_cancelled(key)
+    assert client.get(f"{base}/image-jobs/{key}").status_code == 409
     assert not client.get(f"{base}/details").json()["items"][0]["image_generated"]
 
 
 def test_portrait_and_feedback_share_the_current_story_and_npc(panel, monkeypatch):
-    client, base, state, _ = panel
+    client, base, state, game_id = panel
     state.character_settings = {
         "story_origin": {"start_date": "0698-01-01", "era_description": "唐代"},
         "era": {"era_name": "旧设定"},
     }
     state.characters["小林"]["occupation"] = "宫廷画工"
+    assert get_game_db().save_game_progress(game_id, state)
     renders = []
 
     def capture(self, **request):
@@ -427,7 +418,9 @@ def test_portrait_and_feedback_share_the_current_story_and_npc(panel, monkeypatc
     assert renders[1]["reference_image_url"]
 
 
-def test_saved_deletion_blocks_late_image_even_when_cleanup_is_unavailable(panel, monkeypatch):
+def test_saved_deletion_blocks_late_image_even_when_cleanup_is_unavailable(
+    panel, monkeypatch, tmp_path
+):
     client, base, _, game_id = panel
     started, release = threading.Event(), threading.Event()
 
@@ -447,11 +440,22 @@ def test_saved_deletion_blocks_late_image_even_when_cleanup_is_unavailable(panel
         job_id = job.json()["data"]["job_id"]
         assert started.wait(2)
         assert client.delete(path).status_code == 200
+        # The deletion itself must cancel the receipt while the provider is
+        # still blocked, even when post-commit cleanup is unavailable.
+        receipt = client.get(f"{base}/image-jobs/{job_id}")
+        assert receipt.status_code == 200
+        pending = receipt.json()
+        assert pending["status"] == "cancelled" and pending["image_id"] is None
+        with SessionLocal() as db:
+            assert not db.query(Image).filter_by(game_id=game_id).count()
     finally:
         release.set()
+        # Cancellation precedes the worker discarding its inactive candidate.
+        shutdown_image_thread_pool(wait=True)
     assert wait_result(client, base, job_id)["status"] == "cancelled"
     with SessionLocal() as db:
         assert not db.query(Image).filter_by(game_id=game_id).count()
+    assert not any(file.is_file() for file in (tmp_path / str(game_id)).rglob("*"))
 
 
 @pytest.mark.parametrize("change_selection", [False, True])
@@ -679,7 +683,8 @@ def test_first_collection_portrait_cannot_cross_a_story_origin_change(
             release.set()
         response = waiting.result(timeout=5)
     assert response.status_code == 409
-    assert wait_result(client, base, op)["status"] == "cancelled"
+    wait_cancelled(op)
+    assert client.get(f"{base}/image-jobs/{op}").status_code == 409
     # A stale tab must not launch another old-origin job after the change.
     assert client.post(path, headers={"Prefer": "respond-async"}).status_code == 409
     with SessionLocal() as db:
@@ -748,6 +753,7 @@ def test_restored_branch_can_render_same_name_before_old_render_finishes(
             assert not pending
             if restore_snapshot:
                 wait_cancelled(first)
+            assert client.get(f"{base}/image-jobs/{first}").status_code == 409
             assert (
                 client.post(
                     path, headers={"Prefer": "respond-async", "X-Operation-ID": first}

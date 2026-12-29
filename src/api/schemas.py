@@ -404,6 +404,7 @@ class StoryVoiceReadingRequest(BaseModel):
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     auto_play: bool = False
     force_retry: bool = False
+    include_progress: bool = False
 
 
 class VoiceReadingSegmentResponse(BaseModel):
@@ -423,6 +424,7 @@ class VoiceReadingSegmentResponse(BaseModel):
 
 
 class StoryVoiceReadingResponse(BaseModel):
+    progress: Optional["VoiceReadingProgressResponse"] = None
     job_id: int
     status: str
     audio_url: Optional[str] = None
@@ -802,6 +804,7 @@ class CharacterCollectionItem(BaseModel):
     occupation: Optional[str] = None
     personality_traits: List[str] = Field(default_factory=list)
     image_url: Optional[str] = None
+    image_fingerprint: Optional[str] = None
     image_generated: bool = False
     description_generated: bool = False
     can_delete: bool = False
@@ -818,6 +821,7 @@ class ItemCollectionItem(BaseModel):
     acquired_context: str = ""
     is_key_item: bool = False
     image_url: Optional[str] = None
+    image_fingerprint: Optional[str] = None
     image_generated: bool = False
     description_generated: bool = False
     metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -847,6 +851,7 @@ class CollectionImageStatus(BaseModel):
     redraw: bool
     status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
     image_id: Optional[int] = None
+    image_fingerprint: Optional[str] = None
     error_code: Optional[str] = None
     error_message: Optional[str] = None
 
@@ -871,12 +876,14 @@ class RegenerateCharacterImageRequest(BaseModel):
     image_id: Optional[int] = Field(
         None, description="可选：指定要修改的图片ID，不传则使用当前活跃图片"
     )
+    image_fingerprint: Optional[str] = Field(None, max_length=64, description="开始修改时展示的图片版本")
 
 
 class RegenerateItemImageRequest(BaseModel):
     """重新生成物品图片请求"""
 
     feedback: str = Field(..., max_length=FEEDBACK_MAX_CHARS, description="用户修改意见")
+    image_fingerprint: Optional[str] = Field(None, max_length=64, description="开始修改时展示的图片版本")
 
 
 # ==================== Entity Recognition (实体识别) ====================

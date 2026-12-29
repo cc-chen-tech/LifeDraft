@@ -5,7 +5,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 def _service() -> CollectionService:
     return CollectionService.__new__(CollectionService)
 
@@ -20,7 +19,10 @@ def test_collection_character_builders_preserve_first_seen_identity_and_cached_i
             "occupation": {"occupation": "记者"},
         },
     )
-    cache = {"林见微": ("/player.png", True), "沈砚": ("/shen.png", True)}
+    cache = {
+        "林见微": {"image_url": "/player.png", "image_generated": True, "image_fingerprint": "a" * 64},
+        "沈砚": {"image_url": "/shen.png", "image_generated": True},
+    }
     added: set[str] = set()
 
     player = service._build_player_character(1, state, state.character_settings, added, cache)
@@ -30,7 +32,9 @@ def test_collection_character_builders_preserve_first_seen_identity_and_cached_i
     assert player is not None
     assert player.description == "28岁，女，记者"
     assert player.image_url == "/player.png"
+    assert player.image_fingerprint == "a" * 64
     assert npc is not None and npc.image_generated is True
+    assert npc.image_fingerprint is None
     assert duplicate is None
 
 

@@ -1,6 +1,7 @@
 """Tests for AI layer: cache, client, consistency_validator, utils, system_prompts, profile_synthesizer."""
 
 import json
+import time
 from unittest.mock import Mock, patch
 
 import pytest
@@ -608,9 +609,11 @@ class TestAIClient:
         mock_openai_cls.return_value = mock_client
 
         client = AIClient(api_key="test-key")
+        started = time.monotonic()
         client.call("sys prompt", "user prompt", request_timeout=25.0)
 
-        assert mock_client.chat.completions.create.call_args.kwargs["timeout"] == 25.0
+        timeout = mock_client.chat.completions.create.call_args.kwargs["timeout"]
+        assert 25.0 - (time.monotonic() - started) <= timeout <= 25.0
 
     @patch("src.ai.client.openai.OpenAI")
     def test_call_json_method(self, mock_openai_cls):

@@ -16,11 +16,12 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 if TYPE_CHECKING:
-    from src.ai.budgets import GenerationCallTracker, NarrativeBudget
+    from src.ai.budgets import CallCategory, GenerationCallTracker, NarrativeBudget
     from src.ai.consistency_validator import ValidationResult
     from src.ai.story_policy import StoryCandidate
 
 _LOG = logging.getLogger("diagnostic.story_policy_shadow")
+_COMPARISON_WINDOW_SECONDS = 0.25
 _MODELS = {"deepseek-v4-flash", "deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"}
 _ENTRIES = {
     "round",
@@ -210,13 +211,17 @@ def _current_date(timeline: dict[str, Any]) -> Optional[date]:
 
 
 def observe_provider_part(
-    text: str, finish_reason: str, tracker: Optional[GenerationCallTracker], model: str
+    text: str,
+    finish_reason: str,
+    tracker: Optional[GenerationCallTracker],
+    model: str,
+    category: Optional[CallCategory],
 ) -> None:
     """Observe a single physical stop before any existing continuation handling."""
     try:
         if finish_reason not in {"length", "content_filter"}:
             return
-        if not _percent() or tracker is None or tracker.last_category != "prose":
+        if not _percent() or tracker is None or category != "prose":
             return
         budget = tracker.budget
         observe_story(
@@ -347,7 +352,7 @@ def observe_story(
             confirmed_conflict=any(i.rule_code in _AUTHORITY for i in issues),
             advisory=bool(issues),
         )
-        expires = monotonic() + 0.25
+        expires = monotonic() + _COMPARISON_WINDOW_SECONDS
         _submit(
             _Pair(
                 entry,

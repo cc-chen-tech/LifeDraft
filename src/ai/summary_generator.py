@@ -7,7 +7,11 @@ and yearly summaries.
 import json
 import logging
 import re as _re
+import time
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+
+import openai
 
 from src.ai.budgets import (
     InformationBudget,
@@ -15,14 +19,17 @@ from src.ai.budgets import (
     measure_narrative_length,
     resolve_information_budget,
 )
-from src.ai.client import AIClient
+from src.ai.client import AIClient, AIResponseTruncatedError
+from src.ai.period_summary import PeriodSource, monthly_source, recover_period, weekly_source
 from src.ai.professional_risk import (
     apply_professional_risk_guardrail,
     find_unsafe_professional_claims,
     guarded_summary_units,
+    mixed_claim_language,
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.summary_quality import usable_summary
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.utils import extract_json
 from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, pack
 from src.utils.financial_narrative import sanitize_authoritative_financial_clauses
@@ -31,6 +38,8 @@ if TYPE_CHECKING:
     from src.game.world_projection_schema import WorldProjectionPayload
 
 logger = logging.getLogger(__name__)
+
+_PROJECTION_ATTEMPT_SECONDS = 60
 
 
 # Match boundaries, not whole sentences. Searching for complete sentences
@@ -261,6 +270,16 @@ class SummaryGenerator:
         cls, value: Any, budget: InformationBudget, *, intermediate: bool = False,
         allow_envelope: bool = False,
     ) -> str:
+        text, _ = cls._checked_candidate(
+            value, budget, intermediate=intermediate, allow_envelope=allow_envelope,
+        )
+        return text
+
+    @classmethod
+    def _checked_candidate(
+        cls, value: Any, budget: InformationBudget, *, intermediate: bool = False,
+        allow_envelope: bool = False, period: Optional[PeriodSource] = None,
+    ) -> tuple[str, bool]:
         """Never settle a reward or mark extraction complete on a placeholder."""
         if not isinstance(value, str):
             raise ValueError("invalid summary type")
@@ -278,17 +297,27 @@ class SummaryGenerator:
         if not usable_summary(cleaned):
             raise ValueError("invalid summary content")
         if intermediate:
-            return cleaned
+            return cleaned, True
         compact = compact_display_summary(cleaned, budget)
-        if find_unsafe_professional_claims(compact) or (
-            not compact.startswith(cleaned) and find_unsafe_professional_claims(source)
-        ):
+        shortened = not compact.startswith(cleaned)
+        unsafe = bool(find_unsafe_professional_claims(compact)) or (
+            source != cleaned and mixed_claim_language(source)
+        )
+        if period is not None and (shortened or unsafe):
+            candidate, award = recover_period(source, budget, period)
+            # Preserve ordinary hard-content recovery if even the first
+            # sentence cannot fit. Do not retry an unsafe or disputed cut.
+            if (not candidate and not usable_summary(compact)
+                    and not unsafe and not find_unsafe_professional_claims(source)):
+                raise ValueError("summary exceeds available space")
+            return candidate, award
+        if unsafe or (shortened and find_unsafe_professional_claims(source)):
             compact = _compact_guarded_summary(source, budget)
             if find_unsafe_professional_claims(compact):
                 raise ValueError("unsafe summary")
         if not usable_summary(compact):
             raise ValueError("summary exceeds available space")
-        return compact
+        return compact, True
 
     @classmethod
     def _safe_fallback(cls, story: str, language: str) -> str:
@@ -308,6 +337,7 @@ class SummaryGenerator:
         fallback: str,
         temperature: float = 0.7,
         evidence: Optional[list[str]] = None,
+        period: Optional[PeriodSource] = None,
         intermediate: bool = False,
         is_current: Optional[Callable[[], bool]] = None,
     ) -> str:
@@ -347,9 +377,10 @@ class SummaryGenerator:
                 max_tokens=2048,
                 language=language,
             )
-            return self._checked_text(
-                summary, budget, intermediate=intermediate, allow_envelope=True,
+            text, _ = self._checked_candidate(
+                summary, budget, intermediate=intermediate, allow_envelope=True, period=period,
             )
+            return text or fallback
         except Exception as exc:
             logger.warning("Display summary failed error_type=%s", type(exc).__name__)
             return fallback
@@ -465,11 +496,13 @@ class SummaryGenerator:
                         "habit_updates": [],
                     }
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
-        logger.error("compress_story failed after 2 attempts, using sentence fallback")
+        logger.error("compress_story failed, using sentence fallback")
         fallback = self._safe_fallback(story, language)
         return {
             "summary": fallback,
@@ -572,12 +605,14 @@ class SummaryGenerator:
                         "storyline_updates": [],
                     }
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[Narrative] compress_narrative failed after 2 attempts, using sentence fallback"
+            "[Narrative] compress_narrative failed, using sentence fallback"
         )
         fallback = self._safe_fallback(story, language)
         return {
@@ -663,12 +698,14 @@ class SummaryGenerator:
                 last_error = f"JSON解析失败，返回类型: {type(data).__name__}"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[WorldExtract] extract_world_updates failed after 2 attempts, returning empty"
+            "[WorldExtract] extract_world_updates failed, returning empty"
         )
         return {**_empty_result, "extraction_failed": True}
 
@@ -680,6 +717,7 @@ class SummaryGenerator:
         *,
         language: str = "zh",
         retry_count: int = 2,
+        reduced_tokens: bool = False,
     ) -> "WorldProjectionPayload":
         """Extract a typed daily projection without converting failures to empty data."""
         from config.prompts import get_daily_world_projection_prompt
@@ -700,8 +738,12 @@ class SummaryGenerator:
                     system_prompt=system_prompt,
                     user_prompt=prompt,
                     temperature=0.5,
-                    max_tokens=4096,
+                    max_tokens=4000 if reduced_tokens else 4096,
                     thinking=False,
+                    # One reservation funds one request. A deadline disables
+                    # transport retries, token fallback and model switching.
+                    request_deadline=time.monotonic() + _PROJECTION_ATTEMPT_SECONDS,
+                    response_format={"type": "json_object"},
                     allow_truncation_recovery=False,
                 )
                 if not isinstance(data, dict):
@@ -715,6 +757,22 @@ class SummaryGenerator:
                 return validate_projection_payload(data, story, options, tracked_state)
             except WorldProjectionExtractionError as exc:
                 last_error = exc
+            except AIResponseTruncatedError:
+                last_error = WorldProjectionExtractionError(
+                    "Daily world projection reached the output limit",
+                    code="provider_truncated",
+                )
+            except openai.APIStatusError as exc:
+                if exc.response.headers.get("x-should-retry") == "false":
+                    raise WorldProjectionExtractionError(
+                        "Daily world projection retry denied", code="provider_retry_denied"
+                    ) from exc
+                rejected = exc.code == "invalid_max_tokens"
+                reduced_tokens = reduced_tokens or rejected
+                last_error = WorldProjectionExtractionError(
+                    "Daily world projection provider rejected the request",
+                    code="provider_max_tokens_rejected" if rejected else "provider_error",
+                )
             except TimeoutError as exc:
                 last_error = WorldProjectionExtractionError(
                     f"Daily world projection provider timed out: {exc}",
@@ -812,12 +870,14 @@ class SummaryGenerator:
                 last_error = f"JSON缺少summary字段，返回keys: {list(data.keys()) if data else 'None'}"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = str(e)
                 logger.warning("Summary attempt %d/2 failed error_type=%s", attempt + 1, type(e).__name__)
 
         logger.error(
-            "[CombinedPostprocess] failed after 2 attempts; returning deterministic fallback"
+            "[CombinedPostprocess] failed, returning deterministic fallback"
         )
         fallback = self._safe_fallback(story, language)
         return {
@@ -858,13 +918,19 @@ class SummaryGenerator:
 
         logger.info(f"Generating weekly summary for {len(rounds)} rounds")
 
+        # A stale answer (including malformed JSON) cannot authorize another
+        # request or a reward on a newly edited record with the same wording.
+        snapshot = deepcopy(rounds)
         prompt = get_weekly_summary_prompt(
-            rounds, character_settings, language, game_date_info
+            snapshot, character_settings, language, game_date_info
         )
+        period = weekly_source(snapshot)
         sys_prompt = get_system_prompt("weekly_summary", language)
 
         last_error: Optional[str] = None
         for attempt in range(2):
+            if rounds != snapshot:
+                break
             try:
                 user_prompt = prompt
                 if attempt > 0 and last_error:
@@ -884,15 +950,17 @@ class SummaryGenerator:
                 # Extract JSON
                 data = extract_json(content)
                 if isinstance(data, dict):
-                    summary = self._checked_text(
-                        data.get("summary"), resolve_information_budget("week", language)
+                    summary, award = self._checked_candidate(
+                        data.get("summary"), resolve_information_budget("week", language), period=period,
                     )
+                    if not summary or rounds != snapshot:
+                        break
                     bonus_effects = data.get("bonus_effects")
                     valid_bonus = {}
-                    if isinstance(bonus_effects, dict):
+                    if award and isinstance(bonus_effects, dict):
                         for key in ("energy", "mood", "knowledge"):
                             val = bonus_effects.get(key)
-                            if type(val) in (int, float) and -20 <= val <= 20:
+                            if (type(val) is int or type(val) is float) and -20 <= val <= 20:
                                 valid_bonus[key] = int(val)
 
                     return {"summary": summary, "bonus_effects": valid_bonus}
@@ -900,11 +968,13 @@ class SummaryGenerator:
                 last_error = "JSON解析失败，未能提取有效结果"
                 logger.warning("Invalid summary on attempt %d/2", attempt + 1)
 
+            except PROVIDER_STOP_ERRORS:
+                break
             except Exception as e:
                 last_error = type(e).__name__
 
         # Fallback
-        logger.error("generate_weekly_summary failed after 2 attempts, using fallback")
+        logger.error("generate_weekly_summary failed, using fallback")
         return {
             "summary": (
                 "本周平静地度过了。"
@@ -941,7 +1011,9 @@ class SummaryGenerator:
         from config.prompts.summary_prompts import four_week_material, get_four_week_summary_prompt
 
         evidence = None
+        period = PeriodSource()
         if game_date_info and game_date_info.get("timeline_version") == 2:
+            period = monthly_source(stories, decisions)
             prompt, evidence = four_week_material(stories, decisions, language, game_date_info)
         else:
             prompt = get_four_week_summary_prompt(
@@ -950,6 +1022,8 @@ class SummaryGenerator:
         return self.generate_display_summary(
             summary_kind="month",
             evidence=evidence,
+            # Legacy stories may contain only a pre-choice 200-character excerpt.
+            period=period,
             is_current=is_current,
             prompt=prompt,
             language=language,

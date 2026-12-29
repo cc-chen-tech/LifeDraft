@@ -739,6 +739,8 @@ class GameLoop(RoundSystemMixin):
                 [
                     {
                         "choice": item.get("choice", ""),
+                        "story_continuation": item.get("story_continuation", ""),
+                        "_summary_only": daily_prose(item, allow_summary=False) != daily_prose(item),
                         "transition_text": item.get("transition_text", ""),
                         "effects": item.get("effects_applied", {}),
                         "story_date": item.get("story_date"),
@@ -1025,17 +1027,27 @@ class GameLoop(RoundSystemMixin):
         from src.services.life_history import life_history
 
         start_week = current_week - 4
-        records = [
-            entry for entry in life_history(self.player_state, for_review=True)
-            if start_week <= entry["week"] < current_week
+        owner = self.player_state
+
+        def window() -> list[dict[str, Any]]:
+            return [
+                entry for entry in life_history(owner, for_review=True)
+                if start_week <= entry["week"] < current_week
+            ]
+
+        records = window()
+        # Keep the actual transition with its event. The separate choices
+        # list omits records without a choice and is not positionally aligned.
+        stories = [
+            "\n".join(filter(None, (entry["story_text"], entry.get("transition_text"))))
+            for entry in records
         ]
-        stories = [entry["story_text"] for entry in records if entry["story_text"]]
         decisions = [
             {"week": entry["week"], "choice": entry["choice_text"], "effects": entry.get("effects", {})}
             for entry in records if entry.get("choice_text")
         ]
 
-        if not stories and not decisions:
+        if not any(stories) and not decisions:
             return
 
         try:
@@ -1048,7 +1060,7 @@ class GameLoop(RoundSystemMixin):
                 game_date_info=self.player_state.get_game_date_info(),
             )
 
-            if not usable_summary(summary_text):
+            if self.player_state is not owner or window() != records or not usable_summary(summary_text):
                 return
             summary_entry = {
                 "start_week": start_week,
