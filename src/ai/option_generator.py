@@ -46,6 +46,12 @@ RESOURCE_EFFECT_LIMIT = 30
 _OPTION_BASE = SchemaValidator(
     core_schema.str_schema(pattern=r"[^\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{Mn}\p{Me}]")
 )
+_IGNORABLE = SchemaValidator(core_schema.str_schema(pattern=r"\p{Default_Ignorable_Code_Point}"))
+
+
+def _replacement_key(text: str) -> str:
+    """Do not promote a visually identical command. Keep the display text untouched."""
+    return "".join(ch for ch in text if not _IGNORABLE.isinstance_python(ch))
 
 
 def _normalize_option_text(text: str) -> str:
@@ -303,10 +309,9 @@ class OptionGenerator:
                         logger.info("Options generated successfully!")
                         event = GameEvent(
                             event_description=story_description,
-                            options=prepare_daily_option_transitions(
-                                retained_options,
-                                player_state,
-                                language=language,
+                            options=self._prepare_display_options(
+                                retained_options, player_state, language=language, recovery=recovery,
+                                screened=parsed_options,
                             ),
                         )
                         return selected(event)
@@ -372,12 +377,52 @@ class OptionGenerator:
         )
         return GameEvent(
             event_description=story_description,
-            options=prepare_daily_option_transitions(
-                completed_options,
-                player_state,
-                language=language,
+            options=cls._prepare_display_options(
+                completed_options, player_state, language=language, recovery=recovery,
             ),
         )
+
+    @classmethod
+    def _prepare_display_options(
+        cls,
+        options: List[EventOption],
+        player_state: Dict[str, Any],
+        *,
+        language: str,
+        recovery: Optional["RoundOptionRecovery"],
+        screened: Optional[List[EventOption]] = None,
+    ) -> List[EventOption]:
+        if recovery is not None:
+            from src.ai.story_cache import is_interface_option
+
+            # Check only the final slots. Preserve the other actions and their
+            # flags before assigning daily transitions and the recommendation.
+            slots = [i for i, option in enumerate(options) if is_interface_option(option.text)]
+            if slots:
+                recovery.reasons.append("option_unsafe")
+                recovery.rejected.update(options[i].text for i in slots)
+                kept = [option for i, option in enumerate(options) if i not in slots]
+                # A larger reply may already contain an approved replacement.
+                # Apply the same length, uniqueness and recent-choice rules.
+                history = recent_decisions(player_state)
+                budget = resolve_display_budget(language)
+                filled = cls._merge_usable_options(
+                    kept, [o for o in screened or () if not is_interface_option(_replacement_key(o.text))],
+                    display_budget=budget, decision_history=history, language=language,
+                )
+                missing = len(options) - len(filled)
+                if missing:
+                    filled = cls._complete_with_contextual_fallbacks(
+                        filled, story_description=recovery.story, language=language,
+                        decision_history=history, display_budget=budget, recovery=recovery,
+                    )
+                    recovery.fallback_count += missing
+                options = list(options)
+                for slot, replacement in zip(slots, filled[len(kept):]):
+                    if replacement.likely_choice and any(o.likely_choice for o in kept):
+                        replacement.likely_choice = False
+                    options[slot] = replacement
+        return prepare_daily_option_transitions(options, player_state, language=language)
 
     @staticmethod
     def _parse_candidate_options(
