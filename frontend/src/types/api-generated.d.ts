@@ -2196,6 +2196,8 @@ export interface components {
             personality_traits?: string[];
             /** Image Url */
             image_url?: string | null;
+            /** Image Fingerprint */
+            image_fingerprint?: string | null;
             /**
              * Image Generated
              * @default false
@@ -2283,6 +2285,8 @@ export interface components {
             status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
             /** Image Id */
             image_id?: number | null;
+            /** Image Fingerprint */
+            image_fingerprint?: string | null;
             /** Error Code */
             error_code?: string | null;
             /** Error Message */
@@ -2762,6 +2766,8 @@ export interface components {
             is_key_item: boolean;
             /** Image Url */
             image_url?: string | null;
+            /** Image Fingerprint */
+            image_fingerprint?: string | null;
             /**
              * Image Generated
              * @default false
@@ -3183,6 +3189,11 @@ export interface components {
              * @description 可选：指定要修改的图片ID，不传则使用当前活跃图片
              */
             image_id?: number | null;
+            /**
+             * Image Fingerprint
+             * @description 开始修改时展示的图片版本
+             */
+            image_fingerprint?: string | null;
         };
         /**
          * RegenerateFreshImageRequest
@@ -3226,6 +3237,11 @@ export interface components {
              * @description 用户修改意见
              */
             feedback: string;
+            /**
+             * Image Fingerprint
+             * @description 开始修改时展示的图片版本
+             */
+            image_fingerprint?: string | null;
         };
         /**
          * RegenerateOpeningIllustrationRequest

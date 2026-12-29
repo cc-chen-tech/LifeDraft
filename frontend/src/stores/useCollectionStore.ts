@@ -4,7 +4,7 @@
  * 管理人物、物品和标志物收集数据
  */
 import { create } from "zustand";
-import type { CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem, CollectionResponse, RecognizedEntity, EntityRecognitionResponse } from "@/lib/types";
+import type { CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem, CollectionResponse, CollectionImageStatus, RecognizedEntity, EntityRecognitionResponse } from "@/lib/types";
 import api from "@/lib/api";
 import { rejectPendingLoad, useSessionStore, type SessionState } from "./useSessionStore";
 import { createSSEOperationId } from "@/lib/sse";
@@ -18,10 +18,16 @@ function mergeVisibleEntityData<T extends CollectionEntity>(nextItems: T[], curr
     const current = currentItems.find((item) => item.name === next.name);
     if (!current) return next;
 
+    // A versioned response owns the entire image, including an explicit removal.
+    // Only legacy partial responses need to retain the previous image and token.
+    const retainImage = !next.image_url && !("image_fingerprint" in next);
     return {
       ...next,
-      image_url: next.image_url || current.image_url,
-      image_generated: next.image_generated || current.image_generated,
+      ...(retainImage && {
+        image_url: current.image_url,
+        image_generated: current.image_generated,
+        ...("image_fingerprint" in current && { image_fingerprint: current.image_fingerprint }),
+      }),
       description: next.description || current.description,
       ...("description_generated" in next && "description_generated" in current
         ? { description_generated: next.description_generated || current.description_generated }
@@ -205,8 +211,8 @@ interface CollectionState {
   generateCharacterDescription: (gameId: number, name: string) => Promise<void>;
   generateItemDescription: (gameId: number, itemName: string) => Promise<void>;
   generateLandmarkDescription: (gameId: number, landmarkName: string) => Promise<void>;
-  regenerateCharacterImage: (gameId: number, name: string, feedback: string, imageId?: number) => Promise<boolean>;
-  regenerateItemImage: (gameId: number, itemName: string, feedback: string) => Promise<boolean>;
+  regenerateCharacterImage: (gameId: number, name: string, feedback: string, imageId?: number, imageFingerprint?: string) => Promise<boolean>;
+  regenerateItemImage: (gameId: number, itemName: string, feedback: string, imageFingerprint?: string) => Promise<boolean>;
 
   // 识别相关 Actions
   recognizeEntities: (gameId: number, minAppearances?: number) => Promise<EntityRecognitionResponse | null>;
@@ -310,7 +316,8 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
         isLoading: false, isRefreshing: false,
       });
       for (const job of result.pending_images ?? []) {
-        void runImage(gameId, job.entity_type, job.name, { resume: job.job_id, redraw: job.redraw });
+        if (!current()) break;
+        followImageJob(gameId, job);
       }
       return true;
     } catch (err) {
@@ -324,37 +331,54 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
     }
   }
 
+  function followImageJob(gameId: number, job: CollectionImageStatus) {
+    if (!job.job_id || (job.status !== "queued" && job.status !== "running")) return;
+    void runImage(gameId, job.entity_type, job.name, { resume: job.job_id, redraw: job.redraw });
+  }
+
   async function runImage(
     gameId: number, type: Kind, name: string,
-    options: { feedback?: string; imageId?: number; resume?: string; redraw?: boolean; batch?: boolean } = {},
+    options: { feedback?: string; imageId?: number; imageFingerprint?: string; resume?: string; redraw?: boolean; batch?: boolean } = {},
   ): Promise<boolean> {
     if (!gameId || !name || (options.redraw && !options.resume && !options.feedback?.trim())) return false;
     const { current, branch } = enterGame(gameId) ?? {};
     if (!current) return false;
     const task = { type, name, redraw: !!options.redraw };
     if (get().imageTasks.some(other => sameEntity(other, task))) return false;
-    const active = () => current() && get().imageTasks.includes(task);
+    const { feedback, imageId, imageFingerprint } = options;
+    const visibleVersion = () => {
+      const row = get()[collectionKey[type]].find(entity => entity.name === name);
+      return row && "image_fingerprint" in row ? row.image_fingerprint : undefined;
+    };
+    if (imageFingerprint !== undefined) {
+      const selected = type === "character" ? get().selectedCharacter : get().selectedItem;
+      if (selected?.name !== name || selected.image_fingerprint !== imageFingerprint ||
+          visibleVersion() !== imageFingerprint) return false;
+    }
+    const pending = () => current() && get().imageTasks.includes(task);
+    const active = () => pending() && (imageFingerprint === undefined || visibleVersion() === imageFingerprint);
     const report = (message: string) => {
       const deleting = get().deletingEntity;
       if (active() && (!deleting || !sameEntity(deleting, task))) {
         set({ error: message, errorTarget: { type, name } });
       }
     };
+    const startingCache = _collectionCache;
+    let jobId = options.resume;
     set({ ...imageState([...get().imageTasks, task]), ...(!options.resume && { error: null, errorTarget: null }) });
     const previousUrl = get()[collectionKey[type]].find(entity => entity.name === name)?.image_url;
     try {
-      let jobId = options.resume;
+      let resultVersion: string | null | undefined;
       let missingReceipt = false;
       if (!jobId) {
         const operationId = createSSEOperationId();
-        const { feedback, imageId } = options;
         const submit = () => {
           if (type === "landmark") return api.collection.generateLandmarkImage(gameId, name, operationId, branch);
           if (type === "item") return feedback
-            ? api.collection.regenerateItemImage(gameId, name, feedback, operationId, branch)
+            ? api.collection.regenerateItemImage(gameId, name, feedback, operationId, branch, imageFingerprint)
             : api.collection.generateItemImage(gameId, name, operationId, branch);
           return feedback
-            ? api.collection.regenerateCharacterImage(gameId, name, feedback, imageId, operationId, branch)
+            ? api.collection.regenerateCharacterImage(gameId, name, feedback, imageId, operationId, branch, imageFingerprint)
             : api.collection.generateCharacterImage(gameId, name, operationId, branch);
         };
         try {
@@ -377,7 +401,10 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
           if ((result.name && result.name !== name) || (result.entity_type && result.entity_type !== type)) {
             throw new Error("图片任务不匹配");
           }
-          if (result.status === "succeeded") break;
+          if (result.status === "succeeded") {
+            resultVersion = result.image_fingerprint;
+            break;
+          }
           if (result.status === "cancelled" && (result.error_code === "save_branch_superseded" ||
               result.error_code === "story_origin_superseded")) {
             // Same game ID, different story. Never carry the old cache,
@@ -390,6 +417,8 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
           }
           if (result.status === "failed" || result.status === "cancelled") {
             report(result.error_message || (result.status === "failed" ? "图片生成失败，请稍后重试。" : "图片生成已取消。"));
+            // A different tab may have chosen another portrait during rendering.
+            if (result.status === "cancelled" && !options.batch && active()) await get().fetchCollection(gameId, true);
             return false;
           }
           if (result.status !== "queued" && result.status !== "running") throw new Error("图片任务状态异常");
@@ -401,7 +430,7 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
             const refreshed = await get().fetchCollection(gameId, true);
             if (!active()) return false;
             const url = get()[collectionKey[type]].find(entity => entity.name === name)?.image_url;
-            if (refreshed && url && url !== previousUrl) return true;
+            if (imageFingerprint === undefined && refreshed && url && url !== previousUrl) return true;
             // Another tab may already have submitted this request. Its receipt
             // has the original tab's ID, not the one lost with this POST.
             const pending = _collectionCache?.pending?.find(job =>
@@ -426,12 +455,26 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
       if (!options.batch && !await get().fetchCollection(gameId, true) && active()) {
         report("图片已生成，但列表同步失败。请重新打开收集查看，无需重复生成。");
       }
-      return active();
+      // The final read can already show another tab's newer selection.
+      return imageFingerprint !== undefined && resultVersion ? pending() && visibleVersion() === resultVersion : active();
     } catch (err) {
-      if (!superseded(active, err)) report(readableError(err, "图片生成失败，请稍后重试。"));
+      if (!superseded(active, err)) {
+        report(readableError(err, "图片生成失败，请稍后重试。"));
+        if (imageFingerprint !== undefined && httpStatus(err) === 409 && active()) {
+          await get().fetchCollection(gameId, true);
+        }
+      }
       return false;
     } finally {
-      if (active()) set(imageState(get().imageTasks.filter(other => other !== task)));
+      if (pending()) {
+        // A list refresh may have found another tab's job while this card was
+        // busy. Hand off only a different receipt from a newer list, never POST.
+        const next = _collectionCache !== startingCache && _collectionCache?.pending?.find(job =>
+          job.entity_type === type && job.name === name && job.job_id !== jobId
+        );
+        set(imageState(get().imageTasks.filter(other => other !== task)));
+        if (next && current()) followImageJob(gameId, next);
+      }
     }
   }
 
@@ -622,11 +665,11 @@ export const useCollectionStore = create<CollectionState>((set, get, store) => {
     generateItemDescription: (id, name) => describe(id, "item", name),
     generateLandmarkDescription: (id, name) => describe(id, "landmark", name),
 
-    regenerateCharacterImage: async (gameId, name, feedback, imageId) => {
-      return runImage(gameId, "character", name, { redraw: true, feedback, imageId });
+    regenerateCharacterImage: async (gameId, name, feedback, imageId, imageFingerprint) => {
+      return runImage(gameId, "character", name, { redraw: true, feedback, imageId, imageFingerprint });
     },
-    regenerateItemImage: async (gameId, name, feedback) => {
-      return runImage(gameId, "item", name, { redraw: true, feedback });
+    regenerateItemImage: async (gameId, name, feedback, imageFingerprint) => {
+      return runImage(gameId, "item", name, { redraw: true, feedback, imageFingerprint });
     },
 
     batchGenerateLandmarkImages: async (gameId) => {

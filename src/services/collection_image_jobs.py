@@ -71,12 +71,16 @@ class ImageCommand:
     name: str
     feedback: Optional[str] = None
     image_id: Optional[int] = None
+    image_fingerprint: Optional[str] = None
 
     def active_key(self, state: PlayerState) -> str:
         return f"{_scope(state)}{self.game_id}:{self.kind}:{self.name}"
 
     def digest(self, state: PlayerState) -> str:
         fields = [self.active_key(state), self.user_id, self.feedback, self.image_id]
+        # Preserve the digest of requests sent before cards carried a version.
+        if self.image_fingerprint is not None:
+            fields.append(self.image_fingerprint)
         return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
     def accepts_candidate(self, image: StoredImage) -> bool:
@@ -331,6 +335,8 @@ def image_status(
                     "error_message": "原图片已变更，请刷新后重试。",
                 }
             )
+        else:
+            result.image_fingerprint = str(job.result_fingerprint)
     # Terminal rows have released their active key. Older receipts without a
     # recorded scope are valid only on the original, unrevised story.
     if not _belongs_to_scope(job, _saved_scope(db, game_id, source_branch)):
@@ -354,6 +360,14 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
         if existing.request_digest != command.digest(state) or not _belongs_to_scope(existing, _scope(state)):
             raise ImageWriteConflict()
         return Submission(existing.job_id)
+
+    # Replays keep their receipt. A new edit must still target the displayed
+    # version, even when another operation is already rendering this card.
+    origin = None
+    if command.image_fingerprint is not None:
+        origin = _current_origin(db, command, state)
+        if origin is None or origin.image.fingerprint() != command.image_fingerprint:
+            raise ImageWriteConflict()
 
     key = command.active_key(state)
     active = db.query(Job).filter_by(active_key=key).first()
@@ -380,7 +394,7 @@ def submit_image(db: Session, command: ImageCommand, job_id: str, state: PlayerS
     )
     if not source.attached(command) or not source.persisted(db, command):
         raise ImageWriteConflict()
-    origin = _current_origin(db, command, state)
+    origin = origin or _current_origin(db, command, state)
     if command.feedback is not None and (
         origin is None
         or (command.image_id is not None and origin.image.image_id != command.image_id)

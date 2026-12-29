@@ -571,6 +571,7 @@ export interface CharacterCollectionItem {
   occupation: string | null;
   personality_traits: string[];
   image_url: string | null;
+  image_fingerprint?: string | null;
   image_generated: boolean;
   description_generated: boolean;
 }
@@ -585,6 +586,7 @@ export interface ItemCollectionItem {
   acquired_context: string;
   is_key_item: boolean;
   image_url: string | null;
+  image_fingerprint?: string | null;
   image_generated: boolean;
   description_generated: boolean;
   metadata: Record<string, unknown>; // Intentionally flexible for metadata

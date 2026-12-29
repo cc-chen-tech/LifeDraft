@@ -537,7 +537,10 @@ async def regenerate_character_image(
 ) -> MessageResponse:
     """根据修改意见重绘人物画像。"""
     return await _image_request(
-        ImageCommand(game_id, _require_user(user_id), "character", name, request.feedback, request.image_id),
+        ImageCommand(
+            game_id, _require_user(user_id), "character", name, request.feedback,
+            image_id=request.image_id, image_fingerprint=request.image_fingerprint,
+        ),
         options, response, story_request,
     )
 
@@ -552,7 +555,10 @@ async def regenerate_item_image(
 ) -> MessageResponse:
     """根据修改意见重绘物品图片。"""
     return await _image_request(
-        ImageCommand(game_id, _require_user(user_id), "item", item_name, request.feedback),
+        ImageCommand(
+            game_id, _require_user(user_id), "item", item_name, request.feedback,
+            image_fingerprint=request.image_fingerprint,
+        ),
         options, response, story_request,
     )
 

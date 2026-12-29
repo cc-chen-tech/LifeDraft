@@ -6262,6 +6262,17 @@
             ],
             "title": "Image Url"
           },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint"
+          },
           "image_generated": {
             "type": "boolean",
             "title": "Image Generated",
@@ -6507,6 +6518,17 @@
               }
             ],
             "title": "Image Id"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint"
           },
           "error_code": {
             "anyOf": [
@@ -7496,6 +7518,17 @@
               }
             ],
             "title": "Image Url"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint"
           },
           "image_generated": {
             "type": "boolean",
@@ -8541,6 +8574,19 @@
             ],
             "title": "Image Id",
             "description": "可选：指定要修改的图片ID，不传则使用当前活跃图片"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint",
+            "description": "开始修改时展示的图片版本"
           }
         },
         "type": "object",
@@ -8616,6 +8662,19 @@
             "maxLength": 500,
             "title": "Feedback",
             "description": "用户修改意见"
+          },
+          "image_fingerprint": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 64
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Image Fingerprint",
+            "description": "开始修改时展示的图片版本"
           }
         },
         "type": "object",
