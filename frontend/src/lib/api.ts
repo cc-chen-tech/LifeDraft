@@ -805,6 +805,14 @@ export const api = {
       }),
     requestReading: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
       fetchJson<StoryVoiceReadingResponse>('/voice-reading/read', {
+        timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
+        signal,
+        method: 'POST',
+        body: JSON.stringify(data),
+      }),
+    lookupHistoryCast: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
+      fetchJson<StoryVoiceReadingResponse>('/voice-reading/history-cast-cache', {
+        timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
         signal,
         method: 'POST',
         body: JSON.stringify(data),

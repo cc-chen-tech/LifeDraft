@@ -524,7 +524,7 @@ function StoryListeningSession({
     const restoreAutoRead = audioSession.beginSettingsRead();
     const incoming = audioSession.takeChapter(entryKey);
     const read = async () => {
-      const preload = incoming ? await incoming.claim() : null;
+      const preload = incoming?.claim() ?? null;
       if (!active) return;
       if (!preload) incoming?.cancel();
       const { settings, hash, cast: savedCast, layoutHash, catalog, voice, speed: rate } =
@@ -750,10 +750,12 @@ function StoryListeningSession({
       }
     }
 
+    const incoming = initialReading.current;
+    initialReading.current = null;
     const run = async () => {
-      const prefetched = initialReading.current;
-      initialReading.current = null;
       try {
+        const prefetched = incoming ? await incoming.reading : null;
+        if (!active || generation !== generationRef.current) return;
         if (!continuing) {
           try {
             const progress = prefetched ? prefetched.progress : await api.voice_reading.getProgress({
@@ -825,6 +827,7 @@ function StoryListeningSession({
     void run();
     return () => {
       active = false;
+      incoming?.cancel();
       controller.abort();
     };
   }, [

@@ -438,7 +438,7 @@ describe('API Error Handling', () => {
       await handled;
     });
 
-    it('aborts a stalled voice job poll instead of waiting indefinitely', async () => {
+    it.each(['getJob', 'requestReading', 'lookupHistoryCast'] as const)('aborts a stalled voice request (%s)', async operation => {
       jest.useFakeTimers();
       global.fetch = jest.fn((_url: string, options?: RequestInit) => new Promise((_resolve, reject) => {
         options?.signal?.addEventListener('abort', () => {
@@ -448,10 +448,16 @@ describe('API Error Handling', () => {
         });
       }));
 
-      const request = api.voice_reading.getJob(19);
+      const request = operation === 'getJob' ? api.voice_reading.getJob(19) : api.voice_reading[operation]({
+        context: { source_type: 'history_round', game_id: 42, text: '这一天。', text_hash: 'hash' },
+        cast_revision: 1, voice_id: 'female-shaonv', speed: 1, auto_play: true,
+      });
       const abortedRequest = expect(request).rejects.toMatchObject({ name: 'AbortError' });
+      if (operation === 'lookupHistoryCast') {
+        expect((global.fetch as jest.Mock).mock.calls[0][0]).toMatch(/\/voice-reading\/history-cast-cache$/);
+      }
       await jest.advanceTimersByTimeAsync(STORY_VOICE_JOB_REQUEST_TIMEOUT_MS);
-
+      expect((global.fetch as jest.Mock).mock.calls[0][1].signal.aborted).toBe(true);
       await abortedRequest;
       expect(global.fetch).toHaveBeenCalledTimes(1);
     });

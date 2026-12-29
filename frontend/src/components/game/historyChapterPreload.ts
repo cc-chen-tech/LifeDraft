@@ -35,15 +35,20 @@ export function chapterKey(context: ReadingContext, text: string) {
     context.week, context.round_number, context.story_date, context.stage, text]);
 }
 
+interface ReadingResult {
+  progress: VoiceReadingProgress | null;
+  job: VoiceReadingJobResponse | null;
+}
+
 export interface PreparedReading {
   inputs: Awaited<ReturnType<typeof loadReadingInputs>>;
-  progress: VoiceReadingProgress | null;
-  job: VoiceReadingJobResponse;
+  reading: Promise<ReadingResult | null>;
+  cancel(): void;
 }
 
 export interface HistoryChapterPreload {
   key: string;
-  claim(): Promise<PreparedReading | null>;
+  claim(): PreparedReading | null;
   takeAudio(src: string): HTMLAudioElement | null;
   cancel(): void;
 }
@@ -55,6 +60,7 @@ export function preloadHistoryChapter(
   const controller = new AbortController();
   const { signal } = controller;
   const polling = new AbortController();
+  let loadedInputs: PreparedReading["inputs"] | null = null;
   let player: HTMLAudioElement | null = null;
   let latest: VoiceReadingJobResponse | null = null;
   let position = 0;
@@ -71,13 +77,20 @@ export function preloadHistoryChapter(
     player = null;
   }
 
+  function cancel() {
+    controller.abort();
+    polling.abort();
+    releasePlayer();
+  }
+
   const paragraphs = splitStoryVoiceParagraphs(context.text);
-  const load = async () => {
+  const load = async (): Promise<ReadingResult | null> => {
     const inputs = await loadReadingInputs(context.game_id, context.text, paragraphs, signal);
     if (signal.aborted || !session.autoRead || !inputs.settings.auto_read_enabled) return null;
     // Voice and speed are applied before their PATCH finishes. Don't turn an
     // older settings response into a stale recording for the next chapter.
     if (inputs.voice !== current.voice || inputs.speed !== current.speed) return null;
+    loadedInputs = inputs;
     const revision = inputs.cast.enabled ? inputs.cast.revision : undefined;
     const suffix = revision == null ? "" : "-cast-" + revision;
     const voice = { voice_id: inputs.voice, speed: inputs.speed };
@@ -91,10 +104,21 @@ export function preloadHistoryChapter(
       if ((error as { status?: number })?.status !== 404) return null;
     }
     if (signal.aborted || !session.autoRead) return null;
-    const job = await api.voice_reading.requestReading({
-      context: { ...context, text_hash: inputs.hash },
-      ...voice, cast_revision: revision, auto_play: true, force_retry: false,
-    }, signal);
+    const request = { context: { ...context, text_hash: inputs.hash },
+      ...voice, cast_revision: revision, auto_play: true, force_retry: false };
+    // A formal cast read can publish characters and spend a design slot.
+    // A cache miss must wait for actual chapter entry before doing either.
+    let job: VoiceReadingJobResponse;
+    if (inputs.cast.enabled) {
+      try {
+        job = await api.voice_reading.lookupHistoryCast(request, signal);
+      } catch (error) {
+        if ((error as { status?: number })?.status === 404) return { progress, job: null };
+        throw error;
+      }
+    } else {
+      job = await api.voice_reading.requestReading(request, signal);
+    }
     if (signal.aborted) return null;
 
     const resume = progress && !progress.completed ? progress : null;
@@ -122,20 +146,40 @@ export function preloadHistoryChapter(
     // snapshot and let the visible reader take over polling, without a second POST.
     void pollStoryVoiceJob(job, polling.signal, update, () => {}, () => false, { gameId: context.game_id })
       .catch(() => { /* The foreground reader can resume the same job. */ });
-    return { inputs, progress, job };
+    return { progress, job };
   };
-  const pending = load().catch(() => null);
+  const pending = load().catch(() => {
+    loadedInputs = null;
+    return null;
+  });
+
+  async function finishReading(): Promise<ReadingResult | null> {
+    // A wedged speculative request must not block the visible player. Let a
+    // recent request finish, then fall back even if the fetch ignores abort.
+    const result = await new Promise<ReadingResult | null>(resolve => {
+      const timer = setTimeout(() => { cancel(); resolve(null); }, 1_500);
+      void pending.then(value => { clearTimeout(timer); resolve(value); });
+    });
+    if (!result || signal.aborted) return null;
+    const job = latest ?? result.job;
+    // A failed chapter assembly can still have fully playable scene files.
+    // Otherwise the foreground POST requeues missing scenes.
+    if (job?.status === "failed") {
+      const playable = new Set(job.segments.filter(s => s.audio_url).map(s => s.paragraph_index));
+      if (!paragraphs.every((_, index) => playable.has(index))) {
+        releasePlayer();
+        return { progress: result.progress, job: null };
+      }
+    }
+    return { progress: result.progress, job };
+  }
 
   return {
     key: chapterKey(context, context.text),
-    async claim() {
+    claim() {
       polling.abort();
-      const result = await pending;
-      if (!result || signal.aborted) return null;
-      // A failed chapter assembly can still have fully playable scene files.
-      const job = latest ?? result.job;
-      if (job.status === "failed" && !job.segments.some(segment => segment.audio_url)) return null;
-      return { ...result, job };
+      if (!loadedInputs || signal.aborted) return null;
+      return { inputs: loadedInputs, reading: finishReading(), cancel };
     },
     takeAudio(src: string) {
       if (!player || player.error || player.getAttribute("src") !== src) {
@@ -147,10 +191,6 @@ export function preloadHistoryChapter(
       player = null;
       return prepared;
     },
-    cancel() {
-      controller.abort();
-      polling.abort();
-      releasePlayer();
-    },
+    cancel,
   };
 }

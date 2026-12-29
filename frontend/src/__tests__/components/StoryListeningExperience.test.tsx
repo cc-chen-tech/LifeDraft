@@ -18,6 +18,7 @@ jest.mock("@/lib/api", () => ({
       preview: jest.fn(),
       updateSettings: jest.fn(),
       requestReading: jest.fn(),
+      lookupHistoryCast: jest.fn(),
       getJob: jest.fn(),
       getProgress: jest.fn(),
       updateProgress: jest.fn(),
@@ -560,7 +561,7 @@ describe("StoryListeningExperience", () => {
     it("waits for the final 12 seconds and sufficient buffered audio, then reuses the ready cast job once", async () => {
       voiceApi.getCast.mockResolvedValue({ enabled: true, revision: 7, actors: [] });
       const { audio, advance, openNext, onChapterComplete } = await startHistory();
-      voiceApi.getJob.mockResolvedValueOnce(ready);
+      voiceApi.lookupHistoryCast.mockResolvedValueOnce(ready);
       await advance(27);
       await advance(30, 31);
       expect(voiceApi.getSettings).toHaveBeenCalledTimes(1);
@@ -573,7 +574,7 @@ describe("StoryListeningExperience", () => {
       expect(voiceApi.getProgress).toHaveBeenLastCalledWith(expect.objectContaining({
         day_index: 8, text_hash: "chapter-text-hash-cast-7", legacy_text_hash: "chapter-text-hash-cast-7",
       }), expect.any(AbortSignal));
-      expect(voiceApi.requestReading).toHaveBeenLastCalledWith(expect.objectContaining({
+      expect(voiceApi.lookupHistoryCast).toHaveBeenCalledWith(expect.objectContaining({
         cast_revision: 7, context: { ...nextChapter, text_hash: "chapter-text-hash" },
       }), expect.any(AbortSignal));
       expect(voiceApi.updateProgress.mock.calls.every(([p]) => p.day_index === 7)).toBe(true);
@@ -582,8 +583,22 @@ describe("StoryListeningExperience", () => {
       openNext();
       await waitFor(() => expect(play.mock.instances).toEqual([audio, warmed]));
       expect(voiceApi.getSettings).toHaveBeenCalledTimes(2);
-      expect(voiceApi.getJob).toHaveBeenCalledTimes(2);
+      expect(voiceApi.getJob).toHaveBeenCalledTimes(1);
+      expect(voiceApi.requestReading).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not request cast synthesis or custom voice design on a cache miss until entry", async () => {
+      voiceApi.getCast.mockResolvedValue({ enabled: true, revision: 7, actors: [], design_limit: 2 });
+      const { audio, advance, openNext } = await startHistory();
+      voiceApi.lookupHistoryCast.mockRejectedValueOnce({ status: 404 });
+      await advance(39);
+      expect(voiceApi.lookupHistoryCast).toHaveBeenCalledTimes(1);
+      expect(voiceApi.requestReading).toHaveBeenCalledTimes(1);
+      fireEvent.ended(audio);
+      openNext();
+      await waitFor(() => expect(play).toHaveBeenCalledTimes(2));
       expect(voiceApi.requestReading).toHaveBeenCalledTimes(2);
+      expect(voiceApi.requestReading.mock.calls[1][0]).toMatchObject({ cast_revision: 7, context: { day_index: 8 } });
     });
 
     it("adopts a still pending next request without posting twice", async () => {
@@ -598,6 +613,28 @@ describe("StoryListeningExperience", () => {
       expect(play).toHaveBeenCalledTimes(2);
       expect(document.querySelector("audio[data-active]")).toHaveAttribute("src", nextSource);
       expect(voiceApi.requestReading).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["timeout", "speed change"])("abandons a stalled preloaded request on %s after entry", async reason => {
+      jest.useFakeTimers();
+      const { audio, advance, openNext } = await startHistory();
+      const late = deferred<typeof ready>();
+      voiceApi.requestReading.mockReturnValueOnce(late.promise);
+      await advance(39);
+      const signal = voiceApi.requestReading.mock.calls[1][1]!;
+      fireEvent.ended(audio);
+      openNext();
+      if (reason === "speed change") {
+        fireEvent.click(screen.getByRole("button", { name: "朗读设置" }));
+        fireEvent.change(screen.getByRole("combobox", { name: "语速" }), { target: { value: "1.25" } });
+      }
+      await act(async () => { await jest.advanceTimersByTimeAsync(reason === "timeout" ? 2000 : 0); });
+      expect(signal.aborted).toBe(true);
+      expect(voiceApi.requestReading).toHaveBeenCalledTimes(3);
+      expect(voiceApi.requestReading.mock.calls[2][0].speed).toBe(reason === "timeout" ? 1 : 1.25);
+      await act(async () => late.resolve(ready));
+      expect(document.querySelector("audio[data-active]")).toHaveAttribute("src", segments[0].audio_url);
+      expect(play).toHaveBeenCalledTimes(2);
     });
 
     it("never hands off a stale speed while the new preference is saving", async () => {
@@ -675,9 +712,14 @@ describe("StoryListeningExperience", () => {
       expect(onChapterComplete).not.toHaveBeenCalled();
     });
 
-    it.each(["text changed", "request failed"])("uses the normal load path if the %s", async reason => {
+    it.each(["text changed", "request failed", "job failed partway"])("uses the normal load path if the %s", async reason => {
       const { audio, advance, openNext } = await startHistory();
       if (reason === "request failed") voiceApi.requestReading.mockRejectedValueOnce(new Error("network"));
+      else if (reason === "job failed partway") voiceApi.getJob.mockResolvedValueOnce({
+        ...ready, status: "failed", segments: [
+          { ...ready.segments[0], status: "failed", audio_url: null }, ready.segments[1],
+        ],
+      });
       else voiceApi.requestReading.mockResolvedValueOnce(ready);
       await advance(35);
       const text = reason === "text changed" ? "改写的下一章。\n\n结尾。" : nextChapter.text;

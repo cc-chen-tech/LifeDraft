@@ -439,9 +439,23 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(active).toHaveAttribute('src', /day-0.wav$/);
     await expect(page.getByText('第 1 章 / 共 2 章')).toBeVisible();
     expect(await buffered.evaluate(el => {
-      el.dataset.prepared = 'yes';
-      el.addEventListener('loadstart', () => { el.dataset.reloaded = 'yes'; });
-      return (el as HTMLAudioElement).paused;
+      const player = el as HTMLAudioElement;
+      player.dataset.prepared = 'yes';
+      player.addEventListener('loadstart', () => { player.dataset.reloaded = 'yes'; });
+      let endedAt: number;
+      document.querySelector('audio[data-active=true]')!.addEventListener('ended', () => {
+        endedAt = performance.now();
+      }, { once: true });
+      player.addEventListener('playing', () => {
+        player.dataset.startGap = String(performance.now() - endedAt);
+        const sample = () => {
+          if (player.paused || player.seeking || player.currentTime <= 4.55) return;
+          player.dataset.advanceGap = String(performance.now() - endedAt);
+          player.removeEventListener('timeupdate', sample);
+        };
+        player.addEventListener('timeupdate', sample);
+      }, { once: true });
+      return player.paused;
     })).toBe(true);
     expect(nextWrites).toBe(0);
     expect(nextReads).toBe(1);
@@ -451,6 +465,11 @@ test.describe('StoryListeningExperience audio transport', () => {
     await expect(active).toHaveAttribute('data-prepared', 'yes');
     await expectRealPlayback(page);
     await expect(active).not.toHaveAttribute('data-reloaded', 'yes');
+    // Bound the measured gap, independently of the normal 15s playback retry.
+    await expect(active).toHaveAttribute('data-advance-gap', /\d/);
+    const gaps = await active.evaluate(el => [Number(el.dataset.startGap), Number(el.dataset.advanceGap)]);
+    expect(gaps[0]).toBeLessThan(1200);
+    expect(gaps[1]).toBeLessThan(1800);
     expect(await active.evaluate(el => (el as HTMLAudioElement).currentTime)).toBeGreaterThanOrEqual(4.5);
     expect(nextReads).toBe(1);
     expect(fixture.choiceRequests).toBe(0);
