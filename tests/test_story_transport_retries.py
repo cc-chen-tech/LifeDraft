@@ -9,7 +9,7 @@ import pytest
 
 from src.ai.generator import EventGenerator
 from src.ai.story_exceptions import StoryContinuationFailure, StoryGenerationFailure
-from src.game.daily_timeline import build_daily_timeline
+from src.game.daily_timeline import build_daily_timeline, is_daily_timeline
 from src.game.round.event_generator import RoundEventGenerator
 from src.game.state import PlayerState
 from src.game.story_service import StoryService
@@ -49,17 +49,16 @@ def legacy_settings():
 
 
 def setup_story(endpoint: Endpoint, quality: str, daily: bool = True):
-    state = PlayerState.from_dict(
-        {
-            "player_name": "于谦",
-            "week": 5,
-            "age": 25,
-            "character_settings": {"name": "于谦", "era": {"year": 1421}, "age": {"age": 25}},
-        }
+    # Select the requested format directly. Loading an old saved dictionary
+    # can silently promote the weekly case when daily migration is enabled.
+    state = PlayerState(
+        player_name="于谦", week=5, age=25,
+        character_settings={"name": "于谦", "era": {"year": 1421}, "age": {"age": 25}},
     )
     if daily:
         state.timeline_version = 2
         state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=1)
+    assert is_daily_timeline(state.to_dict()) is daily
     gen = EventGenerator(api_key="test-only", quality_level=quality, use_cache=False)
     gen.ai_client.require_openai_client().close()
     gen.ai_client.client = endpoint.client.require_openai_client()
@@ -183,15 +182,56 @@ def test_option_refusal_keeps_the_selected_prose(
     replies = [Reply(text=initial)]
     if needs_repair:
         replies.append(Reply(text=revised))
-    replies.extend([Reply(text='{"issues":[]}'), Reply(429, should_retry="false")])
+    categories = ["prose"] * len(replies)
+    if surface == "daily":
+        replies.append(Reply(text='{"issues":[]}'))
+        categories.append("validation")
+    replies.append(Reply(429, should_retry="false"))
+    categories.append("option")
     endpoint.replies.extend(replies)
     visible = []
     event = run_story(gen, state, surface, visible.append)
     assert visible == [accepted] == [event.event_description]
     assert len(event.options) == 3
     assert len(endpoint.requests) == len(replies)
+    assert [e["budget_category"] for e in endpoint.events] == categories
     assert not endpoint.replies
     assert accepted[:28] in json.dumps(endpoint.requests[-1]["messages"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("before, after", [(1000, 900), (1329, 900), (900, 1329)])
+def test_latest_qualified_draft_survives_a_later_option_refusal(
+    endpoint: Endpoint, daily: bool, before: int, after: int
+) -> None:
+    from tests.test_soft_narrative_length_recovery import _story_with_length
+
+    gen, state = setup_story(endpoint, "expert", daily=daily)
+    state.player_name = "林岚"
+    state.character_settings = {"name": "林岚", "era": {"year": 2026}}
+    if daily:
+        state.timeline = build_daily_timeline(start_date="2026-04-10", day_index=1)
+    initial = _story_with_length(before)
+    revised = _story_with_length(after).replace("林岚", "周宁", 1)
+    # Both drafts are valid. The first option set has an out-of-range effect.
+    options = [
+        {"text": "细读合作条款", "likely_choice": True, "effects": {"mood": 50}},
+        {"text": "请伙伴一起把关", "effects": {"energy": 2}},
+        {"text": "先锁定关键风险", "effects": {"knowledge": 1}},
+    ]
+    checks = [Reply(text='{"issues":[]}')] if daily else []
+    endpoint.replies.extend([
+        Reply(text=initial), *checks, Reply(text=json.dumps({"options": options})),
+        Reply(text=revised), *checks, Reply(429, should_retry="false"),
+    ])
+    visible = []
+    event = run_story(gen, state, "daily" if daily else "weekly", visible.append)
+    assert visible == [revised] == [event.event_description]
+    assert len(event.options) == 3
+    cycle = ["prose", "validation", "option"] if daily else ["prose", "option"]
+    assert [e["budget_category"] for e in endpoint.events] == cycle * 2
+    for pos, draft in [(len(cycle) - 1, initial), (-1, revised)]:
+        assert draft[:28] in json.dumps(endpoint.requests[pos]["messages"], ensure_ascii=False)
 
 
 def test_do_not_undo_reduced_max_tokens_400(endpoint: Endpoint):
