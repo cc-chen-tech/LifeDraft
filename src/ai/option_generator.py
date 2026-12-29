@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from src.ai.budgets import (
     DisplayBudget,
     GenerationCallTracker,
+    GenerationOperation,
     measure_option_length,
     resolve_display_budget,
 )
@@ -317,6 +318,10 @@ class OptionGenerator:
             player_state=player_state,
             language=language,
             recovery=recovery,
+            for_edit=(
+                generation_tracker is not None
+                and generation_tracker.budget.operation == GenerationOperation.REWRITE
+            ),
         )
 
     @classmethod
@@ -328,6 +333,7 @@ class OptionGenerator:
         player_state: Dict[str, Any],
         language: str,
         recovery: Optional["RoundOptionRecovery"] = None,
+        for_edit: bool = False,
     ) -> GameEvent:
         """Fill only missing slots, without constructing a new model request."""
         display_budget = resolve_display_budget(language)
@@ -343,6 +349,7 @@ class OptionGenerator:
             decision_history=recent_decisions(player_state),
             display_budget=display_budget,
             recovery=recovery,
+            for_edit=for_edit,
         )
         return GameEvent(
             event_description=story_description,
@@ -428,16 +435,19 @@ class OptionGenerator:
         decision_history: Any,
         display_budget: DisplayBudget,
         recovery: Optional["RoundOptionRecovery"] = None,
+        for_edit: bool = False,
     ) -> List[EventOption]:
         # Recovery already has approved prose. Only model-provided options can
         # safely assume a particular event occurred. Fill empty slots with the
         # independent pool below, even when the story quotes a plausible event.
         fallback_pool = (
             cls.build_contextual_fallback_options(story_description, language)
-            if recovery is None
+            if recovery is None and not for_edit
             else []
         )
-        if language == "zh":
+        if for_edit:
+            fallback_pool = cls._edit_fallbacks(language)
+        elif language == "zh":
             fallback_pool.extend(
                 [
                     EventOption(text="先观察局势变化", effects={"knowledge": 4}),
@@ -460,7 +470,8 @@ class OptionGenerator:
                     ),
                 ]
             )
-        fallback_pool.extend(cls._build_diverse_contingency_options(language))
+        if not for_edit:
+            fallback_pool.extend(cls._build_diverse_contingency_options(language))
         if recovery is not None and recovery.rejected:
             blocked = {_normalize_option_text(text) for text in recovery.rejected}
             fallback_pool = [
@@ -477,6 +488,29 @@ class OptionGenerator:
             raise ValueError("Unable to build three unique contextual options")
         note_option_fallback(len(completed) - len(retained))
         return completed
+
+    @staticmethod
+    def _edit_fallbacks(language: str) -> List[EventOption]:
+        # The old menu predates the edit. A mention in the new prose need not
+        # imply an active scene. Leave room for 12 recent choices plus 3 slots.
+        actions = (
+            ("停下来听听周围的动静", "Pause to listen closely", {"knowledge": 4}),
+            ("回想刚才忽略的细节", "Recall what might have gone unnoticed", {"mood": 2}),
+            ("先试一个随时能收手的办法", "Try one small reversible step", {"energy": -2, "knowledge": 3}),
+            ("缓一口气再行动", "Catch your breath before acting", {"energy": 3}),
+            ("从头理一理事情的经过", "Trace the events from the beginning", {"knowledge": 3}),
+            ("换个角度审视处境", "Look at the situation from another angle", {"mood": 1, "knowledge": 2}),
+            ("找出眼下最要紧的事", "Decide what matters most right now", {"knowledge": 2}),
+            ("先想好不顺利时的退路", "Plan a way out if things go wrong", {"energy": -1, "knowledge": 3}),
+            ("把下一步拆成几件小事", "Break the next step into smaller tasks", {"energy": 1}),
+            ("静候片刻看看有何变化", "Wait a moment to see what changes", {"energy": 2}),
+            ("想想此刻最不愿失去什么", "Consider what is most worth protecting", {"mood": 2}),
+            ("仔细辨认身边的环境", "Examine the immediate surroundings", {"knowledge": 3}),
+            ("先做最有把握的事", "Start with the surest course", {"energy": -2, "mood": 3}),
+            ("重新权衡得失", "Weigh the costs against the benefits", {"knowledge": 2}),
+            ("顺着直觉迈出第一步", "Follow your instincts and take a step", {"energy": -3, "mood": 4}),
+        )
+        return [EventOption(text=zh if language == "zh" else en, effects=effects) for zh, en, effects in actions]
 
     @staticmethod
     def _build_diverse_contingency_options(language: str) -> List[EventOption]:
