@@ -721,17 +721,6 @@ class StoryGenerator:
                     language=language,
                 )
 
-                if stream_callback:
-                    stream_callback(story_text)
-                # Cache the event
-                if cache:
-                    cache.set(player_state, language, event)
-
-                logger.info(
-                    f"Successfully generated event with {len(event.options)} options"
-                )
-                return event
-
             except PROVIDER_STOP_ERRORS as exc:
                 raise ValueError("Event provider request failed") from exc
             except (ValueError, ValidationError, json.JSONDecodeError) as e:
@@ -749,6 +738,19 @@ class StoryGenerator:
                 if attempt == retry_count - 1:
                     raise ValueError(f"Event generation failed: {e}")
                 continue
+            else:
+                # The story and its options are final. A subscriber failure must
+                # propagate without retrying the model or caching a failed delivery.
+                if stream_callback:
+                    stream_callback(story_text)
+                # Cache the event
+                if cache:
+                    cache.set(player_state, language, event)
+
+                logger.info(
+                    f"Successfully generated event with {len(event.options)} options"
+                )
+                return event
 
         raise ValueError("Event generation failed after all retries")
 
@@ -2111,8 +2113,6 @@ class StoryGenerator:
                     ),
                     bool(previous_failure),
                 )
-                _emit_selected_story(story_text)
-                return event
 
             except _EmptyStoryProviderOutput as e:
                 if not self._soft_narrative_lengths:
@@ -2205,6 +2205,11 @@ class StoryGenerator:
                     attempt + 1, type(e).__name__, exc_info=True,
                 )
                 last_generation_error = e
+            else:
+                # Delivery is outside candidate recovery. Even a subscriber timeout
+                # must not reselect a fallback with different options.
+                _emit_selected_story(story_text)
+                return event
 
             # A provider error during the extra opening must not start a new chain.
             if fresh_opening:
