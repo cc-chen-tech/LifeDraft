@@ -96,7 +96,7 @@ class ConsistencyIssue:
     description: str  # Human-readable description of the issue
     fix_suggestion: str  # Suggested fix for the issue
     evidence: str = ""  # Exact excerpt from the rejected story, when available
-    rule_code: str = ""  # Deterministic ledger rule; never copied from provider prose.
+    rule_code: str = ""  # Local rule or parse failure, never copied from provider prose.
 
 
 @dataclass
@@ -294,6 +294,7 @@ class ConsistencyValidator:
             issues=[
                 ConsistencyIssue(
                     dimension="validation_response",
+                    rule_code="invalid_review",
                     severity="CRITICAL",
                     description=description,
                     fix_suggestion=fix_suggestion,

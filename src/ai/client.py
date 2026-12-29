@@ -35,6 +35,7 @@ from src.observability.model_telemetry import (
     retry_feedback_message,
 )
 from src.observability.request_context import current_request_context
+from src.observability.story_policy_shadow import observe_provider_part
 
 logger = logging.getLogger(__name__)
 
@@ -656,6 +657,8 @@ class AIClient:
                 continuation_index=continuation_index,
             )
             self._emit_usage(usage, use_model, stream_callback is not None, usage_callback)
+            if finish_reason in ("length", "content_filter"):
+                observe_provider_part(content, finish_reason, generation_tracker, use_model)
             if error is not None and finish_reason != "length":
                 raise error
             return CompletionPart(content, finish_reason, current_max_tokens)

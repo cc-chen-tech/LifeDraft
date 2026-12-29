@@ -25,12 +25,13 @@ from src.ai.budgets import (
 )
 from src.ai.prose_length import generate_bounded_prose
 from src.ai.generator import EventGenerator
-from src.ai.narrative_body import hold_preview, opening_stream, require_narrative
+from src.ai.narrative_body import MissingNarrativeBody, hold_preview, opening_stream, require_narrative
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.opening_profile import opening_person, opening_profile_text
 from src.game.story_origin import validate_story_origin
 from src.game.world_fact_safety import concise_generated_world
+from src.observability.story_policy_shadow import observe_story
 
 logger = logging.getLogger(__name__)
 _STORY_ORIGIN_DEADLINE_SECONDS = 45.0
@@ -1297,7 +1298,14 @@ class CharacterCreator:
                 stream_callback=forward, request_timeout=tracker.cap_timeout(),
             )
             hold = True
-            return require_narrative(story, "opening_story")
+            try:
+                return require_narrative(story, "opening_story")
+            except MissingNarrativeBody:
+                observe_story(
+                    story, entry="opening", phase="normalize", old_action="reject",
+                    language=self.language, owner=self.ai_generator, budget=budget,
+                )
+                raise
 
         try:
             if stream_callback is None:
@@ -1305,7 +1313,15 @@ class CharacterCreator:
                     **request, prompt=prompt, request_timeout=tracker.cap_timeout()
                 )
                 return opening_stream(iter(stream))
-            story = generate_bounded_prose(prompt, tracker, generate, opening_preview=lambda: preview)
+            story = generate_bounded_prose(
+                prompt, tracker, generate, opening_preview=lambda: preview,
+                shadow_owner=self.ai_generator,
+            )
+            observe_story(
+                story, entry="opening", phase="length", old_action="accept", language=self.language,
+                owner=self.ai_generator, settings=character_settings, player=player_name,
+                budget=budget, protected_prefix=preview,
+            )
             if len(story) > len(preview):
                 stream_callback(story[len(preview):])
             return story

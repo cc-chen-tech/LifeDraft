@@ -37,6 +37,7 @@ from src.observability.request_context import (
     resolve_operation_id,
     resolve_request_id,
 )
+from src.observability.story_policy_shadow import observe_story
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +298,10 @@ class EventGenerator:
         if week is not None:
             preset_event = self._get_preset_milestone_event(week, language)
             if preset_event:
+                observe_story(
+                    preset_event.event_description, entry="preset", phase="selected",
+                    old_action="accept", language=language, state=player_state, settings=character_settings,
+                )
                 logger.info(f"Using preset milestone event for 第{week + 1}周")
                 return preset_event
 
