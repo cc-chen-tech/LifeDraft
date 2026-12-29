@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Union, cast
 
 from pydantic import ValidationError
 
+from config.feature_flags import protect_narrative_candidates
 from config.prompts import get_round_event_prompt, get_story_only_prompt
 from config.prompts._helpers import (
     _build_style_constraints_text,
@@ -61,6 +62,7 @@ from src.ai.option_generator import OptionGenerator
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name
 from src.ai.prose_length import draft_correction
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
+from src.ai.round_options import deliver_approved_round
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import (
     FindingSeverity,
@@ -1142,6 +1144,8 @@ class StoryGenerator:
         if isinstance(opening_story, str) and opening_story.strip():
             committed_stories.append(opening_story)
 
+        protect_candidate = protect_narrative_candidates(player_state.get("game_id"))
+        approved_story: Optional[str] = None
         best_valid_story_text = ""
         best_soft_story_text = ""
         best_soft_story_rank: Optional[tuple[int, float, int, int]] = None
@@ -2096,6 +2100,11 @@ class StoryGenerator:
                             "Story harness validation failed after final attempt"
                         )
 
+                if protect_candidate:
+                    # Option errors and callbacks must never re-enter the prose retry loop.
+                    approved_story = story_text
+                    break
+
                 # This exact text has now passed quick, shape, repetition,
                 # consistency, and Harness hard gates. Only now may it become
                 # a historical or soft-warning fallback candidate.
@@ -2292,6 +2301,23 @@ class StoryGenerator:
                 continue
 
             break
+
+        if approved_story is not None:
+            event = deliver_approved_round(
+                approved_story,
+                option_generator=option_generator,
+                player_state=player_state,
+                character_settings=character_settings,
+                available_people=available_people_names,
+                language=language,
+                history_prefix=history_prefix,
+                generation_tracker=generation_tracker,
+                operation_id=generation_operation_id,
+                attempts_used=provider_requests_used,
+                status_callback=status_callback,
+            )
+            _emit_selected_story(approved_story)
+            return event
 
         if len(best_soft_story_text) > 20:
             logger.info(
