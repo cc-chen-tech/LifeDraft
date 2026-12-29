@@ -105,9 +105,6 @@ _DENIAL = re.compile(
 )
 
 
-_EN_NEGATIVE_RELATIVE = re.compile(r"\bno\s+(?:[\w'-]+\s+)+(?:that|which|who)\s+$", re.I)
-
-
 class _NoScope(Exception):
     """Optional diagnostics must not initialize an expensive language model."""
 
@@ -285,8 +282,9 @@ def _corrections(sentence: str, *, shadow: bool = False) -> Iterator[tuple[int, 
                     # A complete, adjacent qualification only covers an
                     # unresolved denial, never a separate guarantee.
                     notice = _review_prefix(sentence)
-                    if not reviewed and not sentence.startswith(notice):
-                        yield 0, 0, notice
+                    edge = len(sentence) - len(sentence.lstrip())
+                    if not reviewed and not sentence.startswith(notice, edge):
+                        yield edge, edge, notice
                     reviewed = True
                     continue
                 if outer is None:

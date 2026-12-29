@@ -541,3 +541,16 @@ def test_an_indirect_english_negative_keeps_its_attribution_inside_the_notice():
     assert not find_unsafe_professional_claims(result)
     assert find_unsafe_professional_claims(result[1:])
     assert apply_professional_risk_guardrail(result) == result
+
+
+@pytest.mark.parametrize("blank", [" ", "  ", "\t", "\u3000", "\n"])
+def test_a_notice_preserves_the_boundary_with_the_previous_sentence(blank):
+    heading = "She closed the door." + blank
+    claim = "The doctor said no major surgery is not risk-free."
+    original = heading + claim
+    assert find_unsafe_professional_claims(original) == [claim]
+    text = apply_professional_risk_guardrail(original)
+    assert text.startswith(heading + "(This unverified")
+    assert text.endswith(claim) and text.count("professional guarantee") == 1
+    assert not find_unsafe_professional_claims(text)
+    assert apply_professional_risk_guardrail(text) == text
