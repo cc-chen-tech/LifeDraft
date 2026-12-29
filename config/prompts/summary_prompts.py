@@ -1033,11 +1033,12 @@ def get_weekly_summary_prompt(
     rounds_text = ""
     for r in rounds:
         round_idx = r.get("round", 0)
-        choice = r.get("choice") or r.get("choice_text") or ""
-        event = r.get("event_description") or r.get("story") or r.get("story_text")
+        # An explicitly cleared current field supersedes any older spelling.
+        choice = r.get("choice", r.get("choice_text")) or ""
+        event = r.get("event_description", r.get("story", r.get("story_text")))
         if not event:
             event = ("旧摘要：" if language == "zh" else "Prior summary: ") + str(r.get("summary", ""))
-        continuation = r.get("story_continuation") or r.get("continuation", "")
+        continuation = r.get("story_continuation", r.get("continuation")) or ""
         if r.get("transition_text"):
             continuation = f"{continuation}\n{r['transition_text']}".strip()
         if language == "zh":

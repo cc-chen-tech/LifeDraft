@@ -27,14 +27,20 @@ _MEDICAL_DOMAIN = re.compile(
     r"diagnosis|drug|medication|dialysis)\b",
     re.IGNORECASE,
 )
-_GUARANTEE = re.compile(
+# Explicit risk/safety assertions can continue a qualified statement.
+# General assurances require professional context in their own clause.
+_EXPLICIT_GUARANTEE = (
     r"零风险|无风险|没有风险|几乎(?:没有|不存在).{0,4}风险|风险几乎为零|"
     r"风险可控|保证合法|完全合法|绝对合法|合法合规(?:的路径)?|确保合规|合规路径|"
-    r"绝对安全|万无一失|肯定没问题|保证不会有任何风险|不会有任何风险|"
+    r"绝对安全|保证不会有任何风险|不会有任何风险|"
     r"\b(?:zero[- ]risk|no risk|risk[- ]free|guaranteed (?:legal|compliant|safe)|"
-    r"completely legal|absolutely (?:legal|safe)|compliant path|foolproof)\b",
+    r"completely legal|absolutely (?:legal|safe)|compliant path)\b"
+)
+_GUARANTEE = re.compile(
+    _EXPLICIT_GUARANTEE + r"|万无一失|肯定没问题|\bfoolproof\b",
     re.IGNORECASE,
 )
+
 
 _ZH_LEGAL_CAUTION = (
     "现实中的法律与合规结论取决于具体事实；涉及亲属名义、实际控制、利益冲突或"
@@ -151,7 +157,7 @@ def apply_professional_risk_guardrail(text: str, language: str = "auto") -> str:
 
 
 _SENTENCE_END = re.compile(r"[。！？!?]+|\.")
-_GUARD_END = re.compile(r"[。！？!?；;\n]|\.(?=\s|$)")
+_GUARD_END = re.compile(r"([。！？!?；;]|\n(?:[^\S\n]*\n)*|\.(?=\s|$))")
 
 
 def summary_passages(text: str) -> Iterator[str]:
@@ -185,6 +191,7 @@ def summary_passages(text: str) -> Iterator[str]:
 
 # The English word boundaries here may touch CJK prose without a space.
 _SUMMARY_GUARANTEE = re.compile(_GUARANTEE.pattern, re.I | re.ASCII)
+_LINKED_GUARANTEE = re.compile(_EXPLICIT_GUARANTEE, re.I | re.ASCII)
 
 
 _ZH_MASK = "〔已隐去〕"
@@ -193,11 +200,11 @@ _EN_MASK = "(redacted)"
 
 def is_display_correction(text: object) -> bool:
     """Do not promote an earlier display-only qualification to new evidence."""
-    if not isinstance(text, str) or (_ZH_MASK not in text and _EN_MASK not in text):
+    if not isinstance(text, str):
         return False
     normalized = "".join(text.split())
     return any(
-        marker in text and "".join(notice.split()) in normalized
+        marker in normalized and "".join(notice.split()) in normalized
         for marker, notice in (
             (_ZH_MASK, _ZH_MEDICAL_CAUTION), (_ZH_MASK, _ZH_LEGAL_CAUTION),
             (_EN_MASK, _EN_MEDICAL_CAUTION), (_EN_MASK, _EN_LEGAL_CAUTION),
@@ -215,29 +222,31 @@ def guard_summary_claims(text: str, language: str = "auto") -> str:
     notices: list[str] = []
     connected = False
     for passage in summary_passages(text):
-        # Keep quoted prose together for display, but evidence of a domain
-        # and a guarantee must come from one original guard clause.
-        domains = {
-            _domain_for_sentence(clause)
-            for clause in _GUARD_END.split(passage) if _SUMMARY_GUARANTEE.search(clause)
-        }
-        domains.discard(None)
-        for domain in ("medical", "legal"):
-            if domain not in domains:
-                continue
-            if domain == "legal":
-                notice = _EN_LEGAL_CAUTION if english else _ZH_LEGAL_CAUTION
-            else:
-                notice = _EN_MEDICAL_CAUTION if english else _ZH_MEDICAL_CAUTION
-            if notice not in notices:
-                notices.append(notice)
-        # A quoted full stop can end a display passage inside a guard clause.
-        # Never carry context past a guard boundary or into a new paragraph.
-        continuation = connected and "\n" not in passage[:len(passage) - len(passage.lstrip())]
-        connected = bool(domains) and not any(end.end() == len(passage) for end in _GUARD_END.finditer(passage))
-        if domains or continuation:
-            passage = _SUMMARY_GUARANTEE.sub(mask, passage)
-        parts.append(passage)
+        # Keep delimiters intact. Only a clause containing both pieces of
+        # evidence can start a correction. A later guarantee in the same
+        # passage may qualify it, but cannot retroactively change the lead.
+        if connected and "\n" in passage[:len(passage) - len(passage.lstrip())]:
+            connected = False
+        for clause in _GUARD_END.split(passage):
+            if clause.count("\n") > 1:
+                connected = False
+            domain = _domain_for_sentence(clause)
+            if domain and _SUMMARY_GUARANTEE.search(clause):
+                connected = True
+                clause = _SUMMARY_GUARANTEE.sub(mask, clause)
+                if domain == "legal":
+                    notice = _EN_LEGAL_CAUTION if english else _ZH_LEGAL_CAUTION
+                else:
+                    notice = _EN_MEDICAL_CAUTION if english else _ZH_MEDICAL_CAUTION
+                if notice not in notices:
+                    notices.append(notice)
+            elif connected:
+                clause = _LINKED_GUARANTEE.sub(mask, clause)
+            parts.append(clause)
+        # Only an attributed quotation can end without a guard boundary.
+        connected = connected and not any(
+            end.end() == len(passage) for end in _GUARD_END.finditer(passage)
+        )
     if not notices:
         return text
     return "".join(parts).rstrip() + "\n" + "".join(notices).lstrip()

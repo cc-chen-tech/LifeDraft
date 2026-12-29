@@ -1215,10 +1215,57 @@ def test_old_display_notices_cannot_be_recycled_for_settlement(language, kind):
     shown = SummaryGenerator._checked_text(claim + truth, resolve_information_budget("week", language))
     assert mask in shown and truth in shown
     record = {"summary": shown, "choice": "暂缓" if zh else "Wait"}
-    for repeated in (shown, shown.replace("\n", " ")):
+    spaced = mask[0] + " " + mask[1:-1] + " " + mask[-1]
+    _settle(kind, language, {**record, "summary": shown.replace(mask, spaced)}, truth, excluded=spaced)
+    for repeated in (shown, shown.replace("\n", " "), shown.replace(mask, spaced)):
         text, bonus = _settle(kind, language, record, repeated, excluded=mask)
         _held(text, bonus, kind, language)
     _delivered(kind, language, record, truth)
     # A book title alone is not evidence of a system-generated notice.
     title = "书名叫〔已隐去〕。" if zh else "She opened a book called (redacted)."
     _delivered(kind, language, {"event_description": title}, title)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("paragraph", [False, True])
+def test_a_real_professional_claim_does_not_hide_an_unrelated_clause(language, reverse, paragraph):
+    zh = language == "zh"
+    claim = "医生说手术绝对安全" if zh else "The doctor called surgery risk-free"
+    chess = "小叶觉得这盘棋万无一失" if zh else "Mara believed her chess plan was foolproof"
+    separator = "\n\n" if paragraph else ("；" if zh else "; ")
+    draft = separator.join([chess, claim] if reverse else [claim, chess]) + ("。" if zh else ".")
+    with loopback(json.dumps({"summary": draft})) as (generator, calls):
+        result = generator.compress_story(draft, "暂缓" if zh else "Wait", language)["summary"]
+    assert len(calls) == 1 and chess in result and claim not in result
+    assert not find_unsafe_professional_claims(result)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("canonical", ["", None, "Updated"])
+def test_cleared_weekly_inputs_override_older_fields(language, canonical):
+    from config.prompts.summary_prompts import get_weekly_summary_prompt
+
+    old = {"story_text": "Old scene.", "choice_text": "Old choice", "continuation": "Old ending."}
+    prompt = get_weekly_summary_prompt([old], None, language)
+    assert all(value in prompt for value in old.values())
+    current = {**old, "event_description": canonical, "choice": canonical, "story_continuation": canonical}
+    prompt = get_weekly_summary_prompt([current], None, language)
+    assert all(value not in prompt for value in old.values())
+    assert ("Updated" in prompt) == bool(canonical)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("quoted", [True, False])
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n  \r\n"])
+def test_a_new_paragraph_does_not_inherit_an_earlier_guarantee(language, quoted, separator):
+    from src.ai.professional_risk import guard_summary_claims
+
+    zh = language == "zh"
+    claim = "医生说手术绝对安全" if zh else "The doctor called surgery risk-free"
+    if quoted:
+        claim = "医生说：“手术绝对安全。”" if zh else "The doctor said, “Surgery is risk-free.”"
+    book = "她看了小说《零风险》。" if zh else "She read the novel “no risk.”"
+    result = guard_summary_claims(claim + separator + book, language)
+    assert claim not in result and separator + book in result
+    assert not find_unsafe_professional_claims(result)
