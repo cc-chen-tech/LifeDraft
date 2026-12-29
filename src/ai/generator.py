@@ -493,6 +493,7 @@ class EventGenerator:
         *,
         language: str = "zh",
         retry_count: int = 2,
+        reduced_tokens: bool = False,
     ):
         """Extract the typed daily projection; legacy weekly extraction stays separate."""
         return self.summary_gen.extract_daily_world_projection(
@@ -501,6 +502,7 @@ class EventGenerator:
             tracked_state,
             language=language,
             retry_count=retry_count,
+            reduced_tokens=reduced_tokens,
         )
 
     def compress_and_extract(
