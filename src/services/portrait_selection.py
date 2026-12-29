@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 from sqlalchemy.sql.elements import ColumnElement
 
-from src.database.collection_snapshot import branch_visibility
+from src.database.collection_snapshot import CardVisibility, branch_visibility
 from src.database.models import (Image, PortraitCandidateBatch, PortraitCandidateSlot,
                                  PortraitImageGenerationJob, PortraitSelection)
 from src.services.image_storage import ImageStorageError, ImageStorageService
@@ -68,6 +68,41 @@ def selected_portrait(db: Session, game_id: int) -> Optional[Image]:
     if identity is None or not scope.permits("player", identity):
         return None
     return cast(Image, row[0])
+
+
+def scene_reference_scope(db: Session, game_id: int) -> Optional[CardVisibility]:
+    # A legacy save may display unverified art. Passing it to a model needs
+    # the same branch evidence as recording it in a new snapshot.
+    return branch_visibility(db, game_id, for_snapshot=True)
+
+
+def scene_portrait(db: Session, game_id: int, requested_id: Optional[int] = None) -> Optional[Image]:
+    """The live selection outranks a client ID captured before a rewind or a new choice."""
+    from src.services.image.collection_keys import card_identity, card_query, ready_candidate_ids
+
+    row = card_query(db, _selected_portrait_query(db, game_id)).first()
+    legacy = row is None
+    # Older saves can have an explicit single portrait with no primary flag
+    # or selection. A batch candidate is never such a legacy portrait.
+    if legacy and requested_id:
+        single = db.query(Image).filter(
+            Image.game_id == game_id, Image.image_id == requested_id, Image.is_active.is_(True),
+            Image.image_type == "character", Image.entity_key == "player_main",
+            ~Image.image_id.in_(ready_candidate_ids(game_id)),
+        )
+        row = card_query(db, single).first()
+    if row is None:
+        return None
+    # Treat damaged optional media as unavailable without hiding database errors
+    # or borrowing the next portrait in the ranking.
+    image = card_identity(db, row)
+    if image is None:
+        return None
+    metadata = image.metadata_json
+    if legacy and isinstance(metadata, dict) and metadata.get("batch_id") is not None:
+        return None
+    scope = scene_reference_scope(db, game_id)
+    return image if scope is None or scope.permits("player", image) else None
 
 
 def selected_portrait_id(db: Session, game_id: int) -> Optional[int]:

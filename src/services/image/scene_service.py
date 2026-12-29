@@ -33,7 +33,7 @@ from src.observability.diagnostics import diagnostic_context, emit_diagnostic
 from src.services.image.scene_prefetch import DailyScene, RenderedScene, scene_prefetch
 from src.services.image.scene_source import (SceneSourceGuard, SceneVersionConflict, commit_scene, saved_scene_state,
                                              scene_source)
-from src.services.portrait_selection import selected_portrait
+from src.services.portrait_selection import scene_portrait
 
 logger = logging.getLogger(__name__)
 
@@ -451,9 +451,7 @@ class SceneImageService:
             if (stage == "event" and day_index is not None and story_date
                     and round_number == day_index and week == day_index // 7):
                 def current_portrait() -> Optional[int]:
-                    if player_image_id is not None:
-                        return player_image_id
-                    portrait = selected_portrait(self.db, game_id)
+                    portrait = scene_portrait(self.db, game_id, player_image_id)
                     return int(portrait.image_id) if portrait is not None else None
 
                 rendered = scene_prefetch.take(
