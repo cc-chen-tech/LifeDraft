@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from config.settings import settings
 from src.ai.budgets import resolve_information_budget
 from src.ai.models import GameEvent
+from src.ai.provider_attempts import bind_choice_auxiliary
 from src.ai.summary_generator import compact_display_summary
 from src.game.narrative_manager import NarrativeManager
 from src.game.continuity_ledger import ContinuityLedger
@@ -271,7 +272,9 @@ class RoundChoiceProcessor:
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             combined_future = executor.submit(
-                bind_delivery_worker(self.story_service.compress_and_extract),
+                bind_delivery_worker(
+                    bind_choice_auxiliary(self.story_service.compress_and_extract, limit=2)
+                ),
                 full_story,
                 choice_text,
                 pending_storylines,
@@ -279,7 +282,9 @@ class RoundChoiceProcessor:
                 character_habits,
             )
             analyzer_future = executor.submit(
-                bind_delivery_worker(WorldModelUpdater.run_story_analyzer),
+                bind_delivery_worker(
+                    bind_choice_auxiliary(WorldModelUpdater.run_story_analyzer, limit=1)
+                ),
                 player_state,
                 full_story,
                 choice_text,
@@ -518,7 +523,8 @@ class RoundChoiceProcessor:
 
         # 8. If week is complete, finalize
         if need_weekly_summary and finalize_week_callback:
-            finalize_week_callback(result, status_callback=status_callback)
+            finalize = bind_choice_auxiliary(finalize_week_callback, limit=2)
+            finalize(result, status_callback=status_callback)
 
         # 9. Clean up and check game over
         self._set_current_event(None)

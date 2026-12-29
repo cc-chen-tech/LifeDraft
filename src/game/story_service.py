@@ -16,7 +16,7 @@ from src.ai.generator import EventGenerator
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
 from src.ai.prose_length import check_prose_limit, generate_bounded_prose
-from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS, ChoiceBudget, bind_choice_auxiliary
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story
@@ -36,7 +36,13 @@ class StoryService:
         self.ai_generator = ai_generator
         self.language = language
 
+    def choice_budget(self) -> ChoiceBudget:
+        return ChoiceBudget(self._choice_tracker())
+
     def _choice_tracker(self) -> GenerationCallTracker:
+        current = ChoiceBudget.current_tracker()
+        if current is not None:
+            return current
         quality = getattr(self.ai_generator, "quality_level", None) or "expert"
         return GenerationCallTracker(
             resolve_scene_budget(NarrativeKind.CONTINUATION, quality, self.language)
@@ -556,13 +562,17 @@ class StoryService:
         )
 
         last_error = None
-        for attempt in range(2):
+        attempts = 2
+        send = bind_choice_auxiliary(
+            self.ai_generator.generate_completion_json, attempts, tracker=self._choice_tracker()
+        )
+        for attempt in range(attempts):
             try:
                 prompt = user_prompt
                 if attempt > 0 and last_error:
                     prompt += f"\n\n【上次生成失败，原因：{last_error}。请避免同样的问题，确保输出有效的JSON格式。】"
 
-                result = self.ai_generator.generate_completion_json(
+                result = send(
                     prompt=prompt,
                     system_prompt=system_prompt,
                     language=self.language,

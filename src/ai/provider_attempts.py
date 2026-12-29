@@ -10,10 +10,11 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, TypeVar
 
 import httpx
 import openai
+from typing_extensions import ParamSpec
 
 # OpenAI 2 uses HTTPX, 3 uses HTTPX2. The SDK's response requires its
 # matching public byte-stream interface before it can parse any events.
@@ -86,6 +87,70 @@ class ProviderAttempts:
     is_current: Optional[Callable[[], bool]] = field(default=None, repr=False)
 
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_choice: ContextVar[Optional["ChoiceBudget"]] = ContextVar("weekly_choice_budget", default=None)
+
+
+@dataclass
+class ChoiceBudget:
+    """One choice deadline. A helper's existing attempt limit includes transport retries."""
+
+    tracker: GenerationCallTracker
+    limit: Optional[int] = None
+    sent: int = 0
+    deadline: Optional[float] = None
+
+    @classmethod
+    def optional(cls, tracker: GenerationCallTracker, limit: int) -> "ChoiceBudget":
+        # Unrequested enrichment runs before the core task. Reserve at least
+        # 90% of the remaining window for the story. All retries share this cutoff.
+        now = time.monotonic()
+        remaining = tracker.remaining_seconds
+        seconds = min(6.0, remaining / 10) if remaining is not None else 6.0
+        return cls(tracker, limit=limit, deadline=now + seconds)
+
+    @contextmanager
+    def active(self) -> Iterator[None]:
+        token = _choice.set(self)
+        try:
+            yield
+        finally:
+            _choice.reset(token)
+
+    @staticmethod
+    def current_tracker() -> Optional[GenerationCallTracker]:
+        choice = _choice.get()
+        return choice.tracker if choice is not None else None
+
+    @staticmethod
+    def auxiliary(attempts: ProviderAttempts) -> Optional["ChoiceBudget"]:
+        """Clamp an inner retry wrapper without granting new attempts on each correction."""
+        choice = _choice.get()
+        if choice is None or choice.limit is None:
+            return None
+        ceiling = attempts.sent + choice.limit - choice.sent
+        attempts.limit = min(attempts.limit, ceiling) if attempts.limit is not None else ceiling
+        return choice
+
+
+def bind_choice_auxiliary(
+    work: Callable[_P, _T], limit: int, *, tracker: Optional[GenerationCallTracker] = None,
+    optional: bool = False,
+) -> Callable[_P, _T]:
+    """Bind once outside the correction loop, including explicitly awaited child threads."""
+    tracker = tracker or ChoiceBudget.current_tracker()
+    if tracker is None:
+        return work
+    choice = ChoiceBudget.optional(tracker, limit) if optional else ChoiceBudget(tracker, limit=limit)
+
+    def run(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        with choice.active():
+            return work(*args, **kwargs)
+
+    return run
+
+
 @dataclass
 class ProviderWindow:
     tracker: Optional[GenerationCallTracker]
@@ -132,9 +197,9 @@ class ProviderWindow:
     def slot(
         self,
         semaphore: threading.Semaphore,
-        category: CallCategory,
+        category: Optional[CallCategory],
     ) -> Iterator[None]:
-        if self.tracker is not None:
+        if self.tracker is not None and category is not None:
             self.tracker.assert_available(category)
         remaining = self.remaining()
         if not semaphore.acquire(timeout=remaining):

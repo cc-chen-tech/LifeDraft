@@ -115,7 +115,10 @@ def settle_weekly_choice(
         raise ValueError("stale_event_revision")
     if wait is not None:
         wait.source = "generated"
-    with delivery_scope(loop, request.entry) as delivery:
+    with (
+        delivery_scope(loop, request.entry) as delivery,
+        tx.draft.story_service.choice_budget().active(),
+    ):
         if request.custom_text is not None:
             result = tx.draft.make_custom_choice(
                 custom_text=request.custom_text,

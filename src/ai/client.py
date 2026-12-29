@@ -25,6 +25,7 @@ from config.settings import settings
 from src.ai.budgets import GenerationBudgetError, GenerationBudgetExceeded, GenerationCallTracker
 from src.ai.model_fallback import ModelFallbackConfig
 from src.ai.provider_attempts import (
+    ChoiceBudget,
     ProviderAttempts,
     ProviderWindow,
     provider_http_client,
@@ -233,9 +234,13 @@ class AIClient:
         if request_timeout is not None:
             absolute = attempts.started_at + request_timeout
             deadline = absolute if deadline is None else min(absolute, deadline)
+        auxiliary = ChoiceBudget.auxiliary(attempts) if generation_tracker is None else None
+        if auxiliary is not None and auxiliary.deadline is not None:
+            deadline = min(deadline, auxiliary.deadline) if deadline is not None else auxiliary.deadline
+        owner = auxiliary.tracker if auxiliary else generation_tracker
         window = ProviderWindow(
-            generation_tracker, deadline,
-            allow_redirect=generation_tracker is None and deadline is None and attempts.limit is None,
+            owner, deadline,
+            allow_redirect=owner is None and deadline is None and attempts.limit is None,
         )
         if generation_tracker is not None and (attempts.category is None or continuation_index):
             attempts.category = generation_tracker.take_provider_category()
@@ -268,10 +273,12 @@ class AIClient:
                 if _is_deepseek_v4(model):
                     params["stream_options"] = {"include_usage": True}
             context = self._telemetry_context(
-                model=model, attempt=attempts.sent, fallback_from=attempts.fallback_from
+                model=model,
+                attempt=auxiliary.sent if auxiliary else attempts.sent,
+                fallback_from=attempts.fallback_from,
             )
             delay: Optional[float] = None
-            with window.slot(self._semaphore, category):
+            with window.slot(self._semaphore, category if generation_tracker else None):
                 # Queuing and continuation can outlive the requesting save. Check
                 # this call's owner before counting or dispatching any request.
                 if attempts.is_current is not None and not attempts.is_current():
@@ -284,6 +291,8 @@ class AIClient:
                     generation_tracker.consume(category, dispatched=True)
                 started_at = time.monotonic()
                 attempts.sent += 1
+                if auxiliary:
+                    auxiliary.sent += 1
                 completion = None
                 error: Optional[BaseException] = None
                 try:
@@ -304,6 +313,8 @@ class AIClient:
                     error = exc
                     if window.rejected is not None:
                         attempts.sent -= 1
+                        if auxiliary:
+                            auxiliary.sent -= 1
                         if generation_tracker is not None:
                             generation_tracker.release_unsent(category)
                         raise window.rejected from None
@@ -363,7 +374,7 @@ class AIClient:
                             output_size=completion.output_size if completion else None,
                             max_tokens=current_max_tokens,
                             continuation_index=continuation_index,
-                            budget_category=attempts.category,
+                            budget_category="auxiliary" if auxiliary else attempts.category,
                         )
                     if streamed and completion is not None:
                         close = getattr(completion.response, "close", None)

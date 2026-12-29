@@ -87,6 +87,7 @@ def game(db_engine: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
 def origin(
     *replies: str | tuple[str, str] | int,
     quality: str = "expert",
+    delay_reply: tuple[int, float] = (1, 0.2),
     day: int | None = 1,
     language: str = "zh",
     timeouts: list[float] | None = None,
@@ -99,14 +100,14 @@ def origin(
         def do_POST(self) -> None:
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(body["model"])
-            if timeouts is not None:
-                timeouts.append(float(self.headers.get("x-stainless-read-timeout", "inf")))
-                if len(timeouts) == 1:
-                    time.sleep(0.2)
             if not tape:
                 self.send_error(400)
                 return
             part = tape.popleft()
+            if timeouts is not None:
+                timeouts.append(float(self.headers.get("x-stainless-read-timeout", "inf")))
+                if len(timeouts) == delay_reply[0]:
+                    time.sleep(delay_reply[1])
             if isinstance(part, int):
                 self.send_response(part)
                 self.send_header("retry-after-ms", "1")
@@ -898,13 +899,16 @@ _WEEKLY_SUMMARY = (
 
 @contextmanager
 def choice_game(
-    *parts: str, daily: bool = False
+    *parts: str | int, daily: bool = False, timeouts: list[float] | None = None,
+    delay_reply: tuple[int, float] = (1, 0.2),
 ) -> Iterator[tuple[GameLoopSession, int, dict[str, str], list[str]]]:
     from src.ai.models import GameEvent
     from src.api.deps import create_token
     from src.api.session_store import session_store
 
-    with origin(*parts, day=1 if daily else None) as (loop, game_id, user, calls):
+    with origin(
+        *parts, day=1 if daily else None, timeouts=timeouts, delay_reply=delay_reply
+    ) as (loop, game_id, user, calls):
         event = GameEvent(
             event_description="于谦正沿山路前往城楼。", event_id="tower", revision=1,
             story_date="1421-04-11" if daily else "", options=json.loads(OPTIONS)["options"],
@@ -1068,3 +1072,103 @@ async def test_weekly_subscriber_timeout_has_one_terminal_while_worker_still_com
         (wait,) = (r for r in rows if r["event"] == "story_wait")
         assert job["outcome"] == "delivered" and job["calls"] == len(calls) == 4
         assert wait["source"] == "unresolved" and wait["outcome"] == "timeout"
+
+
+def test_effects_prose_and_parallel_extraction_share_the_weekly_deadline(
+    game: Any, delivered: io.StringIO, client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.ai.budgets import _DEADLINES
+
+    monkeypatch.setitem(_DEADLINES, "expert", 20)
+    timeouts: list[float] = []
+    parts = [_WEEKLY_EFFECTS, STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY]
+    with choice_game(*parts, timeouts=timeouts) as (_, game_id, headers, calls):
+        response = client.post(
+            f"/api/games/{game_id}/custom-choice-sync", headers=headers,
+            json={"custom_text": "沿着城墙查看粮道。"},
+        )
+        assert response.status_code == 200 and STORY[:10] in response.text
+        assert len(calls) == len(timeouts) == 5
+        assert 0 < timeouts[0] <= 20
+        assert all(0 < remaining <= timeouts[0] - 0.15 for remaining in timeouts[1:])
+        rows = [json.loads(line) for line in delivered.getvalue().splitlines()]
+        (job,) = (r for r in rows if r["event"] == "story_delivery")
+        assert job["calls"] == job["usage_calls"] == 5
+        assert job["duration_ms"] >= 200 and job["known_tokens"] == 55
+        assert job["prose_calls"] == 1 and job["repairs"] == 0
+
+
+@pytest.mark.parametrize(
+    "family_retry,summary_retry,slow_family",
+    [(False, False, False), (True, False, False), (False, True, False),
+     (True, True, False), (False, False, True)],
+)
+def test_legacy_family_enrichment_does_not_spend_the_weekly_summary_attempts(
+    game: Any, delivered: io.StringIO, client: Any, monkeypatch: pytest.MonkeyPatch,
+    family_retry: bool, summary_retry: bool, slow_family: bool,
+) -> None:
+    from src.ai.budgets import _DEADLINES
+
+    timeouts: list[float] = []
+    if slow_family:
+        monkeypatch.setitem(_DEADLINES, "expert", 3)
+    text = "查明粮道受阻，告知守门卫兵。"
+    parts: list[str | int] = [STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY]
+    if family_retry:
+        parts.append(503)
+    parts.append(json.dumps({"members": [{"name": "于将军", "role": "父亲"}]}))
+    if summary_retry:
+        parts.append(503)
+    parts.append(json.dumps({"summary": text, "bonus_effects": {"knowledge": 2}}))
+    with choice_game(
+        *parts, timeouts=timeouts if slow_family else None, delay_reply=(5, 0.8),
+    ) as (session, game_id, headers, calls):
+        state = session.game_loop.player_state
+        assert state and state.character_settings
+        state.current_round = state.rounds_per_week - 1
+        state.round_history = [
+            {"week": state.week, "round": i, "event_description": STORY, "summary": text,
+             "choice": "进城", "story_continuation": STORY}
+            for i in range(state.current_round)
+        ]
+        state.character_settings["family"] = {"family_members": ["父亲"]}
+        assert get_game_db().save_game_progress(game_id, state)
+        response = client.post(
+            f"/api/games/{game_id}/choice-sync", headers=headers, json={"option_index": 0}
+        )
+        session.game_loop._daily_postprocessor.shutdown(wait=True)
+        assert response.status_code == 200
+        data = response.json()
+        assert data["weekly_summary"] == text
+        assert data["bonus_effects"]["knowledge"] == 2
+        current = session.game_loop.player_state
+        assert current and current.weekly_summaries[-1]["summary"] == text
+        rows = [json.loads(line) for line in delivered.getvalue().splitlines()]
+        (job,) = (r for r in rows if r["event"] == "story_delivery")
+        # Background collection work is separate from the awaited choice.
+        assert job["calls"] == len(parts) <= len(calls)
+        assert job["usage_calls"] == (5 if slow_family else 6)
+        if slow_family:
+            assert 0 < timeouts[4] <= 0.3 < timeouts[5] < 2.8
+        assert job["prose_calls"] == 1 and job["first_retained"]
+
+
+def test_failed_weekly_postprocessing_has_bounded_spend_and_unknown_cost(
+    game: Any, delivered: io.StringIO, client: Any
+) -> None:
+    from scripts.story_delivery_report import report
+
+    # Two existing attempts for compression, one for independent analysis.
+    with choice_game(STORY, JUDGE, 503, 503, 503) as (_, game_id, headers, calls):
+        result = client.post(
+            f"/api/games/{game_id}/choice-sync", headers=headers, json={"option_index": 0}
+        )
+        assert result.status_code == 200 and STORY[:10] in result.text
+        assert len(calls) == 5
+        stats = report(iter([io.BytesIO(delivered.getvalue().encode())]), None, None)
+        (group,) = stats["deliveries"]
+        assert group["first_direct"]["rate"] == 1 and group["repairs"] == 0
+        usage = group["usage"]
+        assert usage["prose_calls"] == usage["validation_calls"] == 1
+        assert usage["calls"] == 5 and usage["usage_calls"] == 2 and usage["known_tokens"] == 22
+        assert usage["total_tokens"] is None and usage["cost_per_success"] is None
