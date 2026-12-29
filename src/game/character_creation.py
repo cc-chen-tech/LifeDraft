@@ -1218,6 +1218,7 @@ class CharacterCreator:
         life_vision: str,
         *,
         stream_callback: Optional[Callable[[str], None]] = None,
+        request_deadline: Optional[float] = None,
     ) -> Union[str, Iterator[Any]]:
         """
         Generate an opening story based on all character settings.
@@ -1242,7 +1243,7 @@ class CharacterCreator:
         )
         quality = getattr(self.ai_generator, "quality_level", None) or "expert"
         budget = resolve_scene_budget(NarrativeKind.OPENING, quality, self.language)
-        tracker = GenerationCallTracker(budget)
+        tracker = GenerationCallTracker(budget, deadline=request_deadline)
         length_requirement = f"{format_length_requirement(budget)}. {format_length_guard(budget)}"
 
         prompt = get_opening_story_prompt(

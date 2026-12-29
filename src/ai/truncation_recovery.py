@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from src.ai.budgets import (
+    CallCategory,
     GenerationCallTracker,
     GenerationOperation,
     NarrativeBudget,
@@ -469,6 +470,7 @@ class TruncationRecovery:
         partial_response: str,
         language: str = "zh",
         generation_tracker: Optional[GenerationCallTracker] = None,
+        category: Optional[CallCategory] = None,
         **call_kwargs: Any,
     ) -> str:
         """Append raw fragments until the provider confirms a normal stop.
@@ -477,12 +479,14 @@ class TruncationRecovery:
         continuations, and every one is charged to the original operation.
         """
         full_text = partial_response
+        if generation_tracker is not None:
+            category = category or generation_tracker.last_category
         # The same tracker can also be used for validation or custom-choice
         # JSON. Neither is a scene, even when charged to the prose allowance.
         budget = (
             generation_tracker.budget
             if generation_tracker
-            and generation_tracker.last_category == "prose"
+            and category == "prose"
             and not full_text.lstrip().startswith(("{", "[", "```", "<"))
             else None
         )
@@ -495,7 +499,7 @@ class TruncationRecovery:
         with recovery_scope:
             for index in range(1, self._config.max_continuations + 1):
                 if generation_tracker is not None:
-                    generation_tracker.consume_retry()
+                    generation_tracker.consume_retry(category)
                 logger.info(
                     "Truncation recovery: continuation attempt %d/%d (max_tokens=%s)",
                     index,

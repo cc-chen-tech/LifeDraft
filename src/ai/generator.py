@@ -15,20 +15,20 @@ import logging
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional
 
-from config.feature_flags import get_feature
 from config.settings import PRESETS_DIR, settings
 from src.ai.budgets import (
     GenerationCallTracker,
     GenerationOperation,
     NarrativeKind,
     resolve_narrative_budget,
+    round_provider_budget,
 )
 from src.ai.cache import EventCache
 from src.ai.client import AIClient
 from src.ai.models import GameEvent
 from src.ai.option_generator import OptionGenerator
 from src.ai.story_generator import StoryGenerator
-from src.ai.story_rewriter import StoryRewriter
+from src.ai.story_rewriter import RevisionTracker, StoryRewriter
 from src.ai.summary_generator import SummaryGenerator
 from src.observability.request_context import (
     RequestContext,
@@ -414,15 +414,15 @@ class EventGenerator:
         generation_tracker: Optional[GenerationCallTracker] = None,
     ) -> GameEvent:
         """Generate options for an existing story."""
-        if get_feature("unified_narrative_budgets"):
+        if generation_tracker is None:
             budget = resolve_narrative_budget(
                 NarrativeKind.ROUND,
                 GenerationOperation.GENERATE,
                 self.quality_level,
                 language,
             )
-            generation_tracker = generation_tracker or GenerationCallTracker(budget)
-            retry_count = min(retry_count, budget.option_call_limit)
+            generation_tracker = GenerationCallTracker(round_provider_budget(budget))
+        retry_count = min(retry_count, generation_tracker.budget.option_call_limit)
         return self.option_gen.generate_options_only(
             story_description=story_description,
             player_state=player_state,
@@ -589,6 +589,7 @@ class EventGenerator:
         status_callback: Optional[Callable[[str], None]] = None,
         world_model=None,
         player_state: Optional[Dict[str, Any]] = None,
+        generation_tracker: Optional[RevisionTracker] = None,
     ) -> str:
         """Rewrite a specified segment of the story."""
         return self.rewriter.rewrite_story_segment(
@@ -602,6 +603,7 @@ class EventGenerator:
             status_callback=status_callback,
             world_model=world_model,
             player_state=player_state,
+            generation_tracker=generation_tracker,
         )
 
     def regenerate_story(

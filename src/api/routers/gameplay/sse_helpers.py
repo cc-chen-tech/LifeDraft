@@ -1771,6 +1771,7 @@ def rewrite_current_story(
         elif replay_only:
             raise StoryEditConflict("stale_story_edit")
         else:
+            from src.ai.story_rewriter import RevisionTracker
             from src.game.world_model import WorldModel
 
             # Old unversioned clients may preview a story with no current event.
@@ -1778,7 +1779,14 @@ def rewrite_current_story(
             # draft must not leave even those changes in the live session.
             context = state.model_copy(deep=True) if state else None
             world_model = WorldModel.from_player_state(context) if validate_world and context else None
+            tracker = RevisionTracker.for_edit(
+                game_loop.ai_generator,
+                edit.language,
+                daily=False,
+                original_story=edit.full_story,
+            )
             story = game_loop.ai_generator.rewrite_story_segment(
+                generation_tracker=tracker,
                 full_story=edit.full_story,
                 segment_to_replace=edit.target,
                 user_instruction=edit.user_instruction,
@@ -1794,6 +1802,7 @@ def rewrite_current_story(
                 raise StoryRewriteFailure("empty_rewrite")
             if original is not None:
                 options_event = game_loop.ai_generator.generate_options_only(
+                    generation_tracker=tracker,
                     story_description=story,
                     player_state=context.to_dict(),
                     character_settings=context.character_settings,

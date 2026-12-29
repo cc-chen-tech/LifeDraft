@@ -254,6 +254,7 @@ def emit_model_call(
     output_size: Optional[int] = None,
     max_tokens: Optional[int] = None,
     continuation_index: Optional[int] = None,
+    budget_category: Optional[str] = None,
     logger: Optional[logging.Logger] = None,
 ) -> Dict[str, Any]:
     """Emit and return one terminal event for a provider attempt."""
@@ -297,6 +298,8 @@ def emit_model_call(
         error_message=sanitize_error_message(error) if error is not None else None,
     )
     payload = _json_safe_event(event)
+    if budget_category is not None:
+        payload["budget_category"] = budget_category
     from .diagnostics import context_metadata, exception_metadata
     identity = context_metadata()
     for key in ("user_id", "game_id", "job_id", "job_type", "segment_index", "attempt_id"):

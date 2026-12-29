@@ -282,6 +282,7 @@ def _produce_opening(
     req: OpeningStoryRequest,
     budget: NarrativeBudget,
     preview: Callable[[str], None],
+    deadline: float,
 ) -> _OpeningResult:
     creator = CharacterCreator(language=req.language)
     visible = ""
@@ -297,6 +298,7 @@ def _produce_opening(
         player_name=req.player_name,
         life_vision=req.life_vision,
         stream_callback=publish,
+        request_deadline=deadline,
     )
     if isinstance(response, str):
         if not response.startswith(visible):
@@ -381,7 +383,7 @@ async def _opening_frames(
             return
         result = _OpeningResult("", "Opening story generation failed")
         try:
-            result = _produce_opening(req, budget, notify)
+            result = _produce_opening(req, budget, notify, producer.deadline)
         except AIResponseTruncatedError:
             result = _OpeningResult("", "Opening story appears truncated")
         except Exception as exc:

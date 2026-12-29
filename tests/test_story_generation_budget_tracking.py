@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -172,12 +173,11 @@ def test_retry_wrapper_propagates_budget_exhaustion_without_provider_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = AIClient(api_key="test-key", model="test-model")
-    # fast 档 prose_call_limit=2；先用完 1 次预算（模拟已经做过一次成功生成），
-    # 让 call_with_retry 的首次 attempt 仍能 consume（2 == 2 通过），但进入
-    # retry 后第 2 次 consume（2+1=3）必须 raise GenerationBudgetExceeded。
+    # Both sends have already left the process. A pending reservation is
+    # redeemable by the wrapper and does not simulate a completed request.
     tracker = _tracker(quality="fast")
-    tracker.consume("prose")
-    tracker.consume("prose")
+    tracker.consume("prose", dispatched=True)
+    tracker.consume("prose", dispatched=True)
     provider_call_count = 0
 
     def unexpected_call(**_kwargs: Any) -> str:
@@ -561,45 +561,30 @@ def test_options_only_facade_creates_active_quality_tracker(
     assert call["retry_count"] == tracker.budget.option_call_limit == 2
 
 
-def test_ai_client_rechecks_deadline_after_waiting_for_semaphore(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    now = [0.0]
+def test_ai_client_rechecks_deadline_after_waiting_for_semaphore() -> None:
+    slot = threading.Semaphore(1)
+
+    def clock() -> float:
+        # Only time spent after the real semaphore is acquired crosses the deadline.
+        if slot.acquire(blocking=False):
+            slot.release()
+            return 0.0
+        return 61.0
+
     tracker = GenerationCallTracker(
-        resolve_narrative_budget("round", "generate", "fast", "zh"),
-        clock=lambda: now[0],
+        resolve_narrative_budget("round", "generate", "fast", "zh"), clock=clock
     )
     tracker.consume("prose")
-    provider_calls = 0
+    client = AIClient(api_key="test-key", model="test-model", base_url="http://127.0.0.1:1/v1")
+    client._semaphore = slot
+    try:
+        with pytest.raises(GenerationDeadlineExceeded):
+            client.call("system", "story", generation_tracker=tracker)
+    finally:
+        client.require_openai_client().close()
 
-    class AdvancingSemaphore:
-        def __enter__(self) -> None:
-            now[0] = 61.0
-
-        def __exit__(self, *_args: Any) -> None:
-            return None
-
-    class Completions:
-        def create(self, **_kwargs: Any) -> None:
-            nonlocal provider_calls
-            provider_calls += 1
-
-    client = AIClient(api_key="test-key", model="test-model")
-    client._semaphore = AdvancingSemaphore()  # type: ignore[assignment]
-    monkeypatch.setattr(
-        client,
-        "require_openai_client",
-        lambda: SimpleNamespace(chat=SimpleNamespace(completions=Completions())),
-    )
-
-    with pytest.raises(GenerationDeadlineExceeded):
-        client.call(
-            system_prompt="system",
-            user_prompt="story",
-            generation_tracker=tracker,
-        )
-
-    assert provider_calls == 0
+    assert tracker.total_calls == 0
+    assert slot.acquire(blocking=False)
 
 
 def test_consistency_provider_call_consumes_validation_and_uses_request_tokens() -> (
@@ -711,7 +696,7 @@ def test_opening_stream_uses_opening_budget_and_shared_tracker(
 
 
 @pytest.mark.parametrize(
-    ("quality", "deadline"), [("fast", 60), ("expert", 120), ("master", None)]
+    ("quality", "deadline"), [("fast", 60), ("expert", 120), ("master", 240)]
 )
 def test_opening_inherits_active_quality_deadline(
     monkeypatch: pytest.MonkeyPatch, quality: str, deadline: int | None

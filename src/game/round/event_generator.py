@@ -1127,20 +1127,13 @@ class RoundEventGenerator:
                 getattr(self.ai_generator, "quality_level", None) or "expert"
             )
             quality_level = str(getattr(raw_quality_level, "value", raw_quality_level))
-            narrative_budget = (
-                resolve_narrative_budget(
-                    NarrativeKind.ROUND,
-                    GenerationOperation.GENERATE,
-                    quality_level,
-                    self.language,
-                )
-                if is_daily_timeline(player_state)
-                or get_feature("unified_narrative_budgets")
-                else None
+            execution_budget = resolve_narrative_budget(
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, quality_level, self.language
             )
-            generation_tracker = (
-                GenerationCallTracker(narrative_budget)
-                if narrative_budget is not None
+            generation_tracker = GenerationCallTracker(execution_budget)
+            narrative_budget = (
+                execution_budget
+                if daily_mode or get_feature("unified_narrative_budgets")
                 else None
             )
             max_attempts = (
@@ -1175,8 +1168,7 @@ class RoundEventGenerator:
                             }
                         )
 
-                if generation_tracker is not None:
-                    generation_tracker.consume("prose")
+                generation_tracker.consume("prose")
                 response = self.ai_generator.ai_client.call(
                     language=self.language,
                     system_prompt=sys_prompt,
@@ -1190,11 +1182,7 @@ class RoundEventGenerator:
                     # The provider emits a JSON event, never display its raw chunks.
                     stream_callback=None,
                     thinking=False,
-                    request_timeout=(
-                        generation_tracker.cap_timeout()
-                        if generation_tracker is not None
-                        else None
-                    ),
+                    request_timeout=generation_tracker.cap_timeout(),
                     generation_tracker=generation_tracker,
                 )
 
