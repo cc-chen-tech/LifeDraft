@@ -16,7 +16,7 @@ from src.services.image import scene_references
 from src.services.image_service import ImageService
 from src.services.image_storage import ImageStorageService
 from tests import test_collection_image_receipts as receipts
-from tests.story_commit_fixture import OPTIONS
+from tests.story_commit_fixture import OPTIONS, saved_event_origin
 from tests.test_collection_snapshot_restore import confirm
 from tests.test_h3_scene_references import photo
 
@@ -175,7 +175,9 @@ def test_unknown_rewound_identity_never_triggers_automatic_portrait_generation(s
         _timeline(game, user, case, False, storage)
         with SessionLocal() as db:
             service = RoundIllustrationService(ImageClient(), storage, db)
-            result = service._generate_entity_image(game, name, "character", "青衣", "宋代")
+            result = service._generate_entity_image(
+                game, name, "character", "青衣", "宋代", origin=saved_event_origin(db, game)
+            )
             assert not started.is_set()
             assert result is None
 
@@ -422,7 +424,9 @@ def test_legacy_unverified_item_is_not_automatically_regenerated(slow_models):
         _timeline(game, user, "legacy", False, storage)
         with SessionLocal() as db:
             service = RoundIllustrationService(ImageClient(), storage, db)
-            result = service._generate_entity_image(game, "木盒", "item", "旧盒", "宋代")
+            result = service._generate_entity_image(
+                game, "木盒", "item", "旧盒", "宋代", origin=saved_event_origin(db, game)
+            )
             assert not started.is_set()
             assert result is None
 
