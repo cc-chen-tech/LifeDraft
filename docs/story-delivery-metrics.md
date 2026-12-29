@@ -19,7 +19,7 @@ python -B scripts/story_delivery_report.py \
 
 同一维度下出现无法校验的终局记录时，已观测到的 token 仍列在 `known_tokens`。该组完整用量、每次成功用量和费用保留 `null`，其他组独立计算。模板与保留首稿同时为真、没有正文请求却声称保留首稿等冲突记录计入 `invalid`。
 
-`deliveries` 按入口、语言、质量档位和实际请求的模型分组。多模型任务归入 `mixed`，无模型调用为 `none`。`first_day`、`daily`、`weekly`、`scheduled`、`regeneration` 分别表示首日、后续每日、周回合、预定事件和每日整章重生。`resume_options` 保留现有正文补选项，`existing` 复用已有事件。
+`deliveries` 按入口、语言、质量档位和实际请求的模型分组。多模型任务归入 `mixed`，无模型调用为 `none`。`first_day`、`daily`、`weekly`、`scheduled`、`regeneration` 分别表示首日、后续每日、周回合、预定事件和每日或周回合整章重生。`resume_options` 保留现有正文补选项，`existing` 复用已有事件。
 
 - `jobs` 统计已终结的工作任务。`delivered` 要求玩家存档写入成功，失败计入 `failed`。后台 `prefetch` 和按需恢复的 `demanded_prefetch` 单列，仅在领取成功且开始生成后计数。预取写入缓存计 `ready`，过期计 `stale`。这些任务均不计入玩家存档交付。
 - 比例包含分子、分母和比值，分母为零时比值为 `null`。对预取组，涉及成功产物的指标仅衡量缓存就绪时的正文与选项。
@@ -64,3 +64,9 @@ python -B scripts/story_delivery_report.py \
 
 - `opening` 以单次开场生成任务为单位。成功为 `ready`，本地备用开场只交付给当前订阅者并记录 `template`，不会写入缓存，生成错误、过期或被更新任务取代时计 `failed`。原订阅、共同等待与缓存复用分别进入 `generated`、`shared`、`existing` 等待组。开场无选项，选项指标分母为零。
 - `selected_edit` 和 `whole_edit` 分别统计修改选段与请求改写整篇的工作。只有写入存档后才计 `delivered`。旧客户端未持久化的预览单列 `preview`。同一改写重放只计 `replayed` 等待，版本冲突或参数错误在调用前终止时只计失败等待。分组采用实际改写语言，未指定语言时沿用会话语言。选段改写的初次请求是该工作的首稿，后续校正属于 `repairs`。
+
+## 周回合选择
+
+- `weekly_choice` 和 `weekly_custom_choice` 分别统计预设选择和自定义选择。只有选择结果成功写入存档才算交付。每日选择在本地结算，后台资料更新单独运行，均不计入周回合故事样本。
+- 正文与一致性校验分别计数。自定义效果、摘要和动态事实提取等辅助请求计入 `calls`、总用量和费用，不参与正文修订或选项的分母。等待时间包括存档前并行执行的工作。后台物品、地点提取和插画分析在交付任务之外运行，费用不包含这些独立请求。
+- 已经进入队列的同一选择复用结果时记 `shared`，完成后再次读取回执记 `replayed`。二者只计订阅。若暂停期间存档已变更，订阅记失败，保留先前已成功写入的任务记录。
