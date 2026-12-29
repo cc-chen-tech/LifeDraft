@@ -35,8 +35,15 @@ _ZH_EXPLICIT = (
     r"风险可控|保证合法|完全合法|绝对合法|合法合规(?:的路径)?|确保合规|合规路径|"
     r"绝对安全|保证不会有任何风险|不会有任何风险"
 )
+
+
+def _compound_forms(phrase: str) -> tuple[str, str]:
+    """Use both spellings of compound modifiers in previews and final checks."""
+    return phrase.replace(" ", "-"), phrase
+
+
 _EN_PHRASES = (
-    "zero-risk", "zero risk", "no risk", "risk-free", "risk free",
+    *_compound_forms("zero risk"), "no risk", *_compound_forms("risk free"),
     "guaranteed legal", "guaranteed compliant", "guaranteed safe",
     "completely legal", "absolutely legal", "absolutely safe", "compliant path",
 )
