@@ -8,7 +8,7 @@
 """
 
 import logging
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from sqlalchemy.orm import Session
 
@@ -20,7 +20,7 @@ from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError)
 from src.database.models import Image as ImageModel
 from src.services.image.collection_keys import (
-    card_identity, card_query, image_role, ready_candidate_ids, visible_card_images,
+    card_identity, card_query, image_role,
 )
 from src.database.models import SceneImage
 from src.services.image import scene_references
@@ -192,7 +192,7 @@ class RoundIllustrationService:
             # Step 2: 检查并获取参考图片
             multi = scene_references.uses_h3(self.image_client)
             reference_urls = []
-            referenced_image_ids = []
+            referenced_image_ids: List[int] = []
 
             # The worker may have been queued before a rewind. A stale gallery
             # row must never become the protagonist when no selection survives.
@@ -216,7 +216,7 @@ class RoundIllustrationService:
                 )  # ★ 传递 game_id 验证归属
                 if ref_url:
                     reference_urls.append(ref_url)
-                    referenced_image_ids.append(player_image.get("image_id"))
+                    referenced_image_ids.append(player_image["image_id"])
 
             # 检查故事中涉及的其他人物/物件/地点
             involved_entities = self._extract_involved_entities(
@@ -225,6 +225,7 @@ class RoundIllustrationService:
                 world_model_data=world_model_data,
                 established_facts=established_facts,
             )
+            available: Optional[List[ImageModel]] = None
             for entity in involved_entities:
                 entity_name = entity.get("name")
                 entity_type = entity.get("type", "character")
@@ -240,26 +241,22 @@ class RoundIllustrationService:
                 if matches:
                     if multi:
                         continue
-                    if len(matches) > 1 and entity_type in ("character", "item"):
-                        # A rewind may preserve a hidden older row alongside a
-                        # new publication. Resolve the card before reading bytes
-                        # so an unreadable winner never promotes its predecessor.
-                        scope = scene_reference_scope(self.db, game_id)
-                        if scope is not None:
-                            current = next(visible_card_images(
-                                self.db, game_id, player_name=player_name, image_type=entity_type,
-                                entity_name=entity_name, scope=scope,
-                            ), None)
-                            if current is None:
-                                continue
-                            matches = [img for img in matches if img.get("image_id") == current[2].image_id]
-                    # A collection landmark and a gallery location can share a
-                    # name. A hidden landmark must not mask the separate place.
-                    for entity_image in matches if entity_type == "location" else matches[:1]:
+                    # A queued list may contain stale or inactive versions.
+                    # Only an identity present both now and in that request can
+                    # be sent. Never upgrade an old request behind the reader.
+                    if available is None:
+                        available = scene_references.entity_candidates(self.db, game_id, player_name)
+                    queued = {img.get("image_id"): img for img in matches}
+                    for candidate in available:
+                        if candidate.entity_name != entity_name or candidate.image_type not in kinds:
+                            continue
+                        if candidate.image_id not in queued:
+                            continue
+                        entity_image = queued[candidate.image_id]
                         ref_url = self._get_image_url_as_base64(entity_image, game_id=game_id)
                         if ref_url:
                             reference_urls.append(ref_url)
-                            referenced_image_ids.append(entity_image.get("image_id"))
+                            referenced_image_ids.append(entity_image["image_id"])
                             break
                 elif settings.AUTO_GENERATE_ENTITY_IMAGES_FOR_SCENES:
                     # ★ 如果实体没有图片，自动生成
@@ -286,7 +283,7 @@ class RoundIllustrationService:
                             )  # ★ 传递 game_id
                             if ref_url:
                                 reference_urls.append(ref_url)
-                                referenced_image_ids.append(new_image.image_id)
+                                referenced_image_ids.append(cast(int, new_image.image_id))
                                 logger.info(
                                     f"[RoundIllustration] Auto-generated {entity_type} image for '{entity_name}': image_id={new_image.image_id}"
                                 )
@@ -490,7 +487,7 @@ class RoundIllustrationService:
                 )
                 row = card_query(self.db, rows).add_columns(
                     image_role("location").label("gallery"),
-                    ImageModel.image_id.in_(ready_candidate_ids(game_id)).label("in_slot"),
+                    ImageModel.image_id.in_(scene_references.portrait_ids(game_id)).label("in_slot"),
                 ).first()
                 if row is None:
                     return None

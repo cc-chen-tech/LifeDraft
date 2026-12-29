@@ -503,3 +503,132 @@ def test_scene_queues_keep_their_active_filter_and_existing_fields(slow_models):
             assert rows[current] == {
                 **weekly[0], "storage_type": "local", "storage_path": f"{game}/character/portrait-20.png",
             }
+
+
+@pytest.mark.parametrize("kind,name", [("character", "友人"), ("item", "木盒")])
+@pytest.mark.parametrize("damage", ["none", "unreadable", "metadata"])
+def test_scene_uses_the_recorded_card_when_two_legacy_versions_are_active(
+    slow_models, kind, name, damage,
+):
+    from src.database.collection_snapshot import read_collection_images
+    from src.services.image.collection_keys import visible_card_images
+
+    slow_models[1].set()
+    storage = ImageStorageService()
+    with receipts.reader() as (game, user, _):
+        older = receipts.seed_image(game, kind, name)
+        current = receipts.seed_image(game, kind, name)
+        with SessionLocal.begin() as db:
+            old = db.get(Image, older)
+            old.is_primary = True
+            old.version = 9
+            chosen = db.get(Image, current)
+            assert old.storage_path != chosen.storage_path
+            storage.get_full_path(chosen.storage_path).write_bytes(
+                b"unreadable" if damage == "unreadable" else photo(145)
+            )
+            if damage == "metadata":
+                db.connection().exec_driver_sql(
+                    "UPDATE images SET metadata_json=? WHERE image_id=?", ("{", current),
+                )
+        state = session_store.get(game, user).game_loop.get_state()
+        point = get_game_db().create_save_point(game, user, state)
+        assert point
+        with SessionLocal() as db:
+            cards = list(visible_card_images(
+                db, game, player_name="陆明", image_type=kind, entity_name=name,
+            ))
+            saved = read_collection_images(db.get(GameState, point).collection_images)
+            expected = [] if damage == "metadata" else [current]
+            assert [row.image_id for _, _, row in cards] == expected
+            assert [ref.image_id for ref in saved or ()] == expected
+            scene = scene_references.collect(db, storage, game, f"陆明在门口发现了{name}。", "陆明")
+            assert scene.ids == ([current] if damage == "none" else [])
+
+
+@pytest.mark.parametrize("kind,key", [
+    ("item", "item_木盒"), ("location", "landmark_古桥"), ("location", "location_1"),
+    ("location", "location_古桥"), ("character", "npc_友人"), ("character", None),
+])
+@pytest.mark.parametrize("signal", ["slot", "batch", "selection", "main"])
+def test_mistyped_portrait_cannot_supply_an_object_or_a_place(slow_models, kind, key, signal):
+    from src.services.image.collection_keys import visible_card_images
+    from tests.test_portrait_rewind_branch import completed_batch
+
+    slow_models[1].set()
+    storage = ImageStorageService()
+    name = {"item": "木盒", "location": "古桥", "character": "友人"}[kind]
+    with receipts.reader() as (game, user, _):
+        if signal in {"slot", "selection"}:
+            _, _, image_id = completed_batch(storage.local_path, user, game)
+        else:
+            image_id = receipts.seed_image(game, kind, name)
+        with SessionLocal.begin() as db:
+            if signal == "slot":
+                db.delete(db.get(PortraitSelection, game))
+            row = db.get(Image, image_id)
+            row.entity_name, row.image_type = name, kind
+            row.entity_key = "player_main" if signal == "main" else key
+            row.metadata_json = {"batch_id": 1} if signal == "batch" else None
+            if signal == "selection":
+                from src.database.models import PortraitCandidateSlot
+
+                slot = db.query(PortraitCandidateSlot).filter_by(image_id=image_id).one()
+                slot.status = "failed"
+        with SessionLocal() as db:
+            scene = scene_references.collect(
+                db, storage, game, f"陆明在门口看到了{name}。", "陆明", portrait=(None, None),
+            )
+            assert scene.ids == []
+            service = RoundIllustrationService(ImageClient(), storage, db)
+            queued = {"image_id": image_id, "entity_key": key, "entity_name": name, "image_type": kind}
+            assert service._get_image_url_as_base64(queued, game) is None
+            assert all(
+                image.image_id != image_id
+                for _, _, image in visible_card_images(db, game, player_name="陆明")
+            )
+
+
+@pytest.mark.parametrize("slow_models", ["image-01", "MiniMax-H3-Image"], indirect=True)
+@pytest.mark.parametrize("kind,name", [("character", "友人"), ("item", "木盒"), ("location", "古桥")])
+@pytest.mark.parametrize("older_active,with_paths", [(True, False), (True, True), (False, True)])
+def test_scene_providers_use_the_card_version_even_if_the_queue_starts_with_an_old_image(
+    request, slow_models, kind, name, older_active, with_paths,
+):
+    slow_models[1].set()
+    storage = ImageStorageService()
+    with receipts.reader() as (game, user, _):
+        story = f"陆明转过街角，远远看见了{name}。"
+        state = session_store.get(game, user).game_loop.get_state()
+        state.current_event_data = GameEvent(
+            event_description=story, options=OPTIONS, event_id="card", revision=1, story_date="",
+        ).model_dump()
+        older, current = (receipts.seed_image(game, kind, name) for _ in range(2))
+        with SessionLocal.begin() as db:
+            old = db.get(Image, older)
+            old.version, old.is_primary, old.is_active = 9, True, older_active
+            latest = db.get(Image, current)
+            if kind == "location":
+                old.entity_key = latest.entity_key = f"landmark_{name}"
+            storage.get_full_path(latest.storage_path).write_bytes(photo(145))
+        assert get_game_db().create_save_point(game, user, state)
+        with SessionLocal() as db:
+            queued = scene_references.queued_images(db, game, active_only=not with_paths, include_paths=with_paths)
+            queued.sort(key=lambda image: image["image_id"])
+            assert [image["image_id"] for image in queued] == [older, current]
+            client = ImageClient()
+            service = RoundIllustrationService(client, storage, db)
+            preview = scene_references.preview if scene_references.uses_h3(client) else service._compress_reference_image
+            sent = request.node.stash[receipts._IMAGE_REQUESTS]
+            sent["expected"] = base64.b64encode(preview(photo(145))).decode("ascii")
+            service._generate_round_illustration_sync(
+                game_id=game, week=0, round_number=0, stage="event", story_text=story, player_name="陆明",
+                character_settings={"relationships": {"key_people": [{"name": "友人"}]}},
+                existing_images=queued,
+                established_facts=[
+                    {"category": kind, "subject": name, "fact": action + name}
+                    for action in ("看到", "走近", "离开")
+                ],
+            )
+            assert db.query(SceneImage).filter_by(game_id=game, round_number=0).one().referenced_images == [current]
+            assert sent["matches"] == [True]

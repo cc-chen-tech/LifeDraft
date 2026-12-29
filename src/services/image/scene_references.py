@@ -13,17 +13,17 @@ from typing import Any, Callable, Optional, Union
 
 from PIL import Image as Bitmap
 from PIL import ImageOps
-from sqlalchemy import LargeBinary, and_, cast, or_
+from sqlalchemy import LargeBinary, and_, cast, or_, select
 from sqlalchemy.orm import Session
 
 from src.ai.h3_image import H3_MODELS
 from src.database.collection_snapshot import CardVisibility
-from src.services.image.collection_keys import card_identity, card_query, image_role, ready_candidate_ids
+from src.services.image.collection_keys import card_identity, card_query, image_role, ready_candidate_ids, visible_card_images
 from src.services.image.reference_source import read_reference
 from src.ai.image_client import ImageClient
 from src.ai.image_exceptions import ImageGenerationError, ImageProviderError
 from src.ai.illustration_review import CORRECTIONS, rejection_message, review
-from src.database.models import Image, SceneImage
+from src.database.models import Image, PortraitSelection, SceneImage
 from src.services.image.scene_source import saved_scene_state, scene_history, scene_source
 from src.services.image_storage import ImageStorageError, ImageStorageService
 from src.services.portrait_selection import scene_reference_scope, scene_portrait
@@ -62,13 +62,20 @@ def queued_images(
     return images
 
 
+def portrait_ids(game_id: int) -> Any:
+    """Never read the selection as a prop, even if its batch slot has expired."""
+    selected = select(PortraitSelection.image_id).where(
+        PortraitSelection.game_id == game_id, PortraitSelection.image_id.isnot(None),
+    )
+    return ready_candidate_ids(game_id).union(selected)
+
+
 def reference_allowed(image: Image, scope: Optional[CardVisibility], gallery_location: bool) -> bool:
     """Collection cards require branch evidence. Standalone locations have a separate owner."""
     kind = str(image.image_type)
-    if kind == "character":
-        metadata = image.metadata_json
-        if image.entity_key == "player_main" or (isinstance(metadata, dict) and metadata.get("batch_id") is not None):
-            return False
+    metadata = image.metadata_json
+    if image.entity_key == "player_main" or (isinstance(metadata, dict) and metadata.get("batch_id") is not None):
+        return False
     if scope is None or gallery_location:
         return True
     return scope.permits("landmark" if kind == "location" else kind, image)
@@ -152,6 +159,41 @@ def _places(passage: str) -> set[str]:
     return names
 
 
+def entity_candidates(db: Session, game_id: int, player_name: str) -> list[Image]:
+    """Resolve current entity rows once, in the same priority order for both providers."""
+    # One authoritative row per card, including the legacy case where
+    # two versions remain active. Never retry an older version just
+    # because decoding the visible one failed.
+    scope = scene_reference_scope(db, game_id)
+    assets = [
+        image for kind, name, image in visible_card_images(
+            db, game_id, player_name=player_name, scope=scope,
+        )
+        if kind != "player" and name != player_name
+    ]
+    # Standalone locations are independent of the collection's landmarks.
+    # Numeric location keys predate name-based gallery keys. They are
+    # usable before a restore but cannot establish a saved card's origin.
+    location = image_role("location")
+    if scope is None:
+        location = or_(location, and_(
+            Image.image_type == "location", Image.entity_key.startswith("location_", autoescape=True),
+        ))
+    rows = (
+        db.query(Image)
+        .filter(Image.game_id == game_id, Image.is_active.is_(True), location,
+                ~Image.image_id.in_(portrait_ids(game_id)))
+        .order_by(Image.is_primary.desc(), Image.version.desc(), Image.image_id.desc())
+    )
+    for row in card_query(db, rows):
+        image = card_identity(db, row)
+        if image is None or image.entity_name == player_name:
+            continue
+        if reference_allowed(image, scope, True):
+            assets.append(image)
+    return assets
+
+
 @dataclass(frozen=True)
 class Selection:
     game_id: int
@@ -164,24 +206,10 @@ class Selection:
         return _revision(*self.candidates(db))
 
     def candidates(self, db: Session) -> tuple[list[Image], list[tuple[SceneImage, str]]]:
-        rows = (
-            db.query(Image)
-            .filter(Image.game_id == self.game_id, Image.is_active.is_(True),
-                    Image.image_type.in_(tuple(_LIMITS)),
-                    or_(Image.entity_key.is_(None), Image.entity_key != "player_main"),
-                    ~Image.image_id.in_(ready_candidate_ids(self.game_id)))
-            .order_by(Image.is_primary.desc(), Image.version.desc(), Image.image_id.desc())
-        )
-        scope = scene_reference_scope(db, self.game_id)
-        assets = []
-        for row in card_query(db, rows).add_columns(image_role("location").label("gallery")):
-            image = card_identity(db, row)
-            if image is None or image.entity_name == self.player_name:
-                continue
-            if not reference_allowed(image, scope, row.gallery):
-                continue
-            if _mentioned(str(image.entity_name), self.passage):
-                assets.append(image)
+        assets = [
+            row for row in entity_candidates(db, self.game_id, self.player_name)
+            if _mentioned(str(row.entity_name), self.passage)
+        ]
         anchors = {n for n in self.people if n != self.player_name and _mentioned(n, self.passage)}
         anchors.update(str(row.entity_name) for row in assets)
         anchors.update(_places(self.passage))
@@ -267,7 +295,8 @@ def collect(
         remember(ReferenceSnapshot(selection, _revision(rows, frames)))
     for kind, limit in _LIMITS.items():
         matched: set[str] = set()
-        candidates = [r for r in rows if r.image_type == kind]
+        kinds = ("location", "landmark") if kind == "location" else (kind,)
+        candidates = [r for r in rows if r.image_type in kinds]
         for row in sorted(candidates, key=lambda r: passage.lower().find(str(r.entity_name).lower())):
             name = str(row.entity_name)
             if name not in matched and load(row, f"{_LABELS[kind]} · {name}"):
