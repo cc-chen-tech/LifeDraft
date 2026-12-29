@@ -218,8 +218,19 @@ def wait_cancelled(job_id):
 
 async def result(client, base, job_id):
     async with asyncio.timeout(5):
+        busy = 0
         while True:
             response = await client.get(f"{base}/image-jobs/{job_id}")
+            if response.status_code == 503:
+                # As in the client, retry only the original receipt, never
+                # the paid operation. Keep both the pool and total deadlines.
+                assert response.json() == {"detail": {"code": "image_receipt_busy"}}
+                assert response.headers["retry-after"] == "1"
+                assert response.headers["cache-control"] == "no-store"
+                busy += 1
+                assert busy < 3
+                await asyncio.sleep(1)
+                continue
             assert response.status_code == 200
             job = response.json()
             if job["status"] not in ("queued", "running"):
@@ -793,6 +804,33 @@ async def test_clock_rollback_cannot_publish_an_invisible_redraw(slow_models, ki
                 assert {row.image_id for row in rows} == set(images) and all(row.is_active for row in rows)
             assert await visible() == expected
             assert all(path.read_bytes() == data for path, data in files.items())
+
+
+async def test_busy_receipt_is_retryable_without_replaying_the_paid_request(slow_models, request):
+    slow_models[1].set()
+    with reader() as (game, _, auth):
+        base = f"/api/collection/{game}"
+        original = seed_image(game, "item", "木盒")
+        async with asgi(auth) as client:
+            response = await client.post(
+                base + "/items/木盒/regenerate-image", headers=headers(), json={"feedback": "蓝色"}
+            )
+            assert response.status_code == 202
+            key = response.json()["data"]["job_id"]
+            async with asyncio.timeout(5):
+                await asyncio.to_thread(shutdown_image_thread_pool, wait=True)
+                # Keep the only connection checked out through the first read.
+                with SessionLocal.kw["bind"].connect():
+                    busy = await client.get(f"{base}/image-jobs/{key}")
+                assert busy.status_code == 503
+                assert busy.headers["retry-after"] == "1"
+                assert busy.headers["cache-control"] == "no-store"
+                assert busy.json() == {"detail": {"code": "image_receipt_busy"}}
+                final = await result(client, base, key)
+            assert final["status"] == "succeeded" and final["image_id"] != original
+            assert len(request.node.stash[_IMAGE_REQUESTS]["matches"]) == 1
+            with SessionLocal() as db:
+                assert db.query(CollectionImageJob).filter_by(game_id=game).one().job_id == key
 
 
 async def test_item_with_a_stray_portrait_key_cannot_outrank_the_latest_item(slow_models):
