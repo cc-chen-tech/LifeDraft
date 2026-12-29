@@ -547,3 +547,46 @@ def test_delayed_observation_still_checks_content_and_respects_explicit_deadline
     first, expired = observations(caplog, "length")
     assert first["outcome"] == "compared" and first["new_action"] == "accept"
     assert expired["outcome"] == "timeout" and "new_action" not in expired
+
+
+@pytest.mark.parametrize("language,story", [
+    ("zh", "她翻开那本旧书，正要"),
+    ("en", "She turned the key and was about to"),
+    ("zh", "巷口的灯还亮着"),
+])
+def test_uncertain_ending_is_not_a_transport_failure(language, story):
+    from src.ai.story_policy import StoryCandidate, evaluate_story
+
+    decision = evaluate_story(StoryCandidate(story, language))
+    assert decision.action == "warn"
+    finding = decision.primary
+    assert finding.code == "uncertain_ending"
+    assert finding.confidence == "low" and finding.span is None
+    cut = evaluate_story(StoryCandidate(story, language, truncated=True))
+    assert cut.action == "block" and cut.primary.code == "truncated"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_stop_ending_warning_never_changes_streaming_or_option_calls(enabled, caplog, monkeypatch):
+    monkeypatch.setenv("STORY_POLICY_SHADOW_PERCENT", "100" if enabled else "0")
+    story = "夜色从河岸退去，柜台上的账册露出一小角。她伸手去拿，却"
+    chunks = []
+    with local_provider(story, json.dumps(_OPTIONS)) as (gen, calls):
+        event = gen.generate_round_event(
+            player_state={"timeline": _STATE["timeline"], "timeline_version": 2, "week": 0},
+            language="zh",
+            round_number=0,
+            round_context="",
+            character_settings={},
+            stream_callback=chunks.append,
+        )
+    assert len(calls) == 2 and len(event.options) == 3
+    assert chunks == [event.event_description] == [story]
+    pairs = observations(caplog, "quick")
+    if not enabled:
+        assert not pairs
+        return
+    (seen,) = pairs
+    assert (seen["old_action"], seen["new_action"]) == ("accept", "warn")
+    assert seen["reason"] == "uncertain_ending" and seen["confidence"] == "low"
+    assert "账册" not in json.dumps(pairs, ensure_ascii=False)

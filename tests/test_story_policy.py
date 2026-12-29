@@ -5,6 +5,7 @@ from dataclasses import FrozenInstanceError, replace
 import pytest
 
 from src.ai.budgets import resolve_narrative_budget
+from src.ai.ending_review import needs_ending_review
 
 pytestmark = pytest.mark.unit
 
@@ -558,3 +559,23 @@ def test_unrelated_text_cannot_supply_an_era_to_the_snapshot(settings, expected)
     from src.observability.story_policy_shadow import _era
 
     assert _era(settings) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "她把书放回原处", "She put the book away", "门开了，", "她摸到一页纸、",
+    "The bell rang,", "脚步声停住了；", "The note read:", "星图上只剩 3",
+])
+def test_a_boundary_is_a_question_for_the_reviewer_not_a_verdict(text):
+    assert needs_ending_review(text)
+
+
+@pytest.mark.parametrize("text", [
+    "", "  \n", "，", "她在纸上写下：“等我查完这本书，再……”窗口的敲击声又响了。",
+    "“可我刚刚明明看见……”", "「等一等——」", "“我……”", "“你听到了吗？”",
+    "“Wait, I—”", '“Not yet...”', "'Wait,'", "She stopped...", "失踪的人是——",
+    "她合上门。\n——于谦", "The door closed.\n—Mara", "她并未离开。（完）",
+    "他读到最后一页。*未完待续*", "*The key turned.*", "**‘Did it?’**", "_Silence…_",
+    "She had signed it (M.).", "The note read “Return home”", "天亮了。\n  ",
+])
+def test_unambiguous_terminal_boundaries_do_not_solicit_an_append(text):
+    assert not needs_ending_review(text)

@@ -8,6 +8,7 @@ from datetime import date
 from typing import Literal, Optional
 
 from src.ai.budgets import ABSOLUTE_MAX_NARRATIVE_CHARS, NarrativeBudget, measure_narrative_length
+from src.ai.ending_review import needs_ending_review
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.narrative_evidence import asserted_clause_matches, mask_quoted_passages, sentence_evidence
 from src.ai.professional_risk import find_unsafe_professional_claims
@@ -154,4 +155,9 @@ def evaluate_story(candidate: StoryCandidate) -> StoryDecision:
             edits.append(Finding(code, "hard", "high", "explicit", "local_edit", span))
         elif code not in warnings:
             warnings[code] = Finding(code, "warning", "low", "ambiguous", "warn", span)
+    # Unpunctuated prose can be complete. Preserve explicit findings first.
+    if needs_ending_review(text):
+        warnings["uncertain_ending"] = Finding(
+            "uncertain_ending", "warning", "low", "ambiguous", "warn"
+        )
     return StoryDecision((*edits, *warnings.values()))
