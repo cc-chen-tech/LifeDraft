@@ -47,8 +47,8 @@ def _settle(kind, language, record, draft, earlier=None):
                 if earlier:
                     days[-2].update(earlier)
                 days[-1].pop("event_description")
-                if "choice_text" in record and "choice" not in record:
-                    days[-1].pop("choice")  # A genuinely legacy record has no current field.
+                # Keep the same last choice (including no choice) as the weekly fixture.
+                days[-1].pop("choice")
                 days[-1].update(**record, summary_milestones=["long_term"])
                 state = PlayerState(
                     week=4, timeline=build_daily_timeline(start_date="2026-01-01", day_index=28),
@@ -819,7 +819,8 @@ def test_an_outcome_alone_cannot_certify_a_choice_or_reproduce_private_input(kin
 
 @pytest.mark.parametrize("signed", [False, True])
 @pytest.mark.parametrize("language", ["zh", "en"])
-def test_a_one_unit_overflow_does_not_split_hearsay_from_a_correction(signed, language):
+@pytest.mark.parametrize("reordered", [False, True])
+def test_a_one_unit_overflow_does_not_split_hearsay_from_a_correction(signed, language, reordered):
     zh = language == "zh"
     join = ("" if zh else " ").join
     claim = "房东告诉街坊，林岚已经续签了租约。" if zh else "The landlord said that Mara had signed the lease."
@@ -843,13 +844,16 @@ def test_a_one_unit_overflow_does_not_split_hearsay_from_a_correction(signed, la
         "in the blue ledger that the clerk had left in a box under the counter"
     )
     first = (context[:needed - 1] + "，" if zh else " ".join(context.split()[:needed]) + " ") + first
-    draft = join([lead, claim, truth, first, second, result])
+    past = [claim, truth, lead] if reordered else [lead, claim, truth]
+    draft = join([*past, first, second, result])
     assert measure_narrative_length(draft, language) == resolve_information_budget("week", language).target_max + 1
-    earlier = {"event_description": join([lead, claim, truth])}
+    earlier = {"event_description": join(past)}
     current = {"event_description": join([first, second]), "story_continuation": result}
     text, bonus = _settle("week", language, current, draft, earlier)
-    assert text.startswith(lead) and text.endswith(result)
-    assert (claim in text) == (truth in text)
+    # The only safe cut here is between episodes. No sentence of the
+    # newer one may go, and no detached part of the older one may remain.
+    assert text == join([first, second, result])
+    assert claim not in text and truth not in text and lead not in text
     assert not bonus
 
 
@@ -869,3 +873,66 @@ def test_monthly_source_never_restores_superseded_aliases(canonical):
     assert summary_source([current], [], False) == summary_source([
         {**current, "choice_text": "Changed", "continuation": "Changed."}
     ], [], False)
+
+
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("personal", [True, False])
+@pytest.mark.parametrize("placement", ["before", "between"])
+def test_a_safety_edit_preserves_the_difference_between_fiction_and_a_real_signature(
+    kind, language, personal, placement,
+):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    opening = "她翻开了笔记本。" if zh else "Mara opened her notebook."
+    intention = "写下虚构结局，不在现实中签字" if zh else "Write a fictional ending without actually signing"
+    truth = "Mara现实中并未签字" if zh else "Mara never signed in real life"
+    story = truth + (
+        "，她把医生声称手术绝对安全的说法写进小说。" if zh
+        else " and made up a story about a doctor saying 绝对安全."
+    )
+    end = "Mara签下了合同。" if zh else "Mara signed the contract."
+    entry = {
+        "event_description": opening, "choice": intention,
+        "story_continuation": end, "is_custom": personal,
+    }
+    lead = [opening, story] if placement == "between" else [story, opening]
+    summary, bonus = _settle(kind, language, entry, join([*lead, end]))
+    assert not bonus
+    assert truth in summary and end in summary and summary.index(truth) < summary.index(end)
+    assert intention not in summary and "绝对安全" not in summary
+
+
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("prior", [False, True])
+@pytest.mark.parametrize("delta", [0, 1])
+def test_shortening_cannot_start_inside_the_last_episode(kind, language, prior, delta):
+    zh = language == "zh"
+    join = ("" if zh else " ").join
+    cap = resolve_information_budget(kind, language).target_max
+    lead = "她走到了门口。" if zh else "She stopped by the door."
+    refusal = "她拒绝照办，只把纸条最后一句读给记者听。" if zh else "She refused and read the note aloud."
+    quote = "马上签字。" if zh else "Sign the letter now."
+    next_line = "她站起身。" if zh else "She got to her feet."
+    result = "她把文件收进了袋子。" if zh else "She put the papers in her bag."
+    past = [lead] if prior else []
+    needed = cap + delta - measure_narrative_length(join([*past, refusal, quote, next_line, result]), language)
+    setting = (
+        "那天下午，她把上星期从办公室带来的材料摊开在两盏灯之间，对照日期和手中单据，整理所有文件，"
+        if zh else "That afternoon she spread out the documents on the table and checked the dates on the receipts "
+    )
+    padding = (setting * 10)[:needed - 1] + "，" if zh else " ".join((setting * 16).split()[:needed]) + " "
+    event = join([refusal, quote, padding + next_line])
+    draft = join([*past, event, result])
+    assert measure_narrative_length(draft, language) == cap + delta
+    entry = {"event_description": event, "story_continuation": result, "choice": "离开" if zh else "Leave"}
+    earlier = {"event_description": lead} if prior else None
+    text, bonus = _settle(kind, language, entry, draft, earlier)
+    if not delta:
+        assert text == draft
+    else:
+        assert not bonus
+        assert quote not in text or refusal in text and text.index(refusal) < text.index(quote)
+        if prior:
+            assert text == join([event, result])

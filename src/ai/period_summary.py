@@ -77,12 +77,13 @@ def _protected_units(parts: list[str], source: PeriodSource) -> tuple[set[int], 
                 supported.add(i)
             if part in outcome or (choice and choice in part):
                 protected.update((i - 1, i))
-        # Older events can cover the entire summary. Avoid cutting between
-        # their closing lines, but allow a complete earlier episode to go.
+        # A quoted command can follow a refusal anywhere in the scene.
+        # Keep adjacent distinct lines of *each* source scene together.
         if index == len(source.context) - 1:
             protected.update(represented[-2:])
-        elif len(represented) >= 2 and represented[-2] + 1 == represented[-1]:
-            joined.add(represented[-1])
+        for a, b in zip(represented, represented[1:]):
+            if a + 1 == b and parts[a] != parts[b]:
+                joined.add(b)
     # A paraphrased exchange bracketed by verified events does not gain
     # independent sentence boundaries just because the wording changed.
     if supported:
@@ -142,7 +143,26 @@ def _ordinary_excerpt(text: str, budget: InformationBudget, source: PeriodSource
                 removed, abs(start + end - len(parts)), start, end - 1,
             ))
     if not candidates:
-        return ""
+        # Starting later is safe only at a proven episode boundary. A
+        # match on either side of a cut can come from the very same record.
+        if len(source.context) < 2 or not source.event or source.custom:
+            return ""
+        event = _verified_units(source.event)
+        outcome = _verified_units(source.outcome)
+        if not event or not outcome:
+            return ""
+        split = len(parts) - len(event) - len(outcome)
+        if (split <= 0 or split not in edges or parts[split:] != event + outcome
+                or any(i in protected for i in range(split))):
+            return ""
+        older = source.context[-2][0]
+        if parts[:split] != _verified_units(older):
+            return ""
+        suffix = text[starts[split]:]
+        if (measure_narrative_length(suffix, language) > budget.compression_threshold
+                or not usable_summary(suffix) or find_unsafe_professional_claims(suffix)):
+            return ""
+        return suffix
     *_, left, right = min(candidates)
     candidate = text[:ends[left - 1]] + marker + text[starts[right + 1]:]
     if (measure_narrative_length(candidate, language) > budget.compression_threshold
@@ -167,7 +187,7 @@ def _exchange(event: list[str], choice: str, outcome: str, language: str) -> lis
 
 
 def recover_period(
-    text: str, budget: InformationBudget, source: PeriodSource,
+    text: str, budget: InformationBudget, source: PeriodSource, *, corrected: str,
 ) -> tuple[str, bool]:
     """Never turn detached dialogue into an outcome or award a replacement excerpt."""
     language = "zh" if budget.unit == "characters" else "en"
@@ -213,7 +233,15 @@ def recover_period(
             retained = event + verified
             if measure_narrative_length(join(retained), language) > budget.compression_threshold:
                 return "", False
-            if choice and ordinary != retained:
+            if choice and (source.custom or choice.strip() != source.event.strip() or ordinary != retained):
+                # The omitted line may explain that the recorded outcome
+                # was fictional. Keep that entire account when a local safety
+                # correction succeeded and both original passages agree.
+                if (ordinary == retained and corrected and usable_summary(corrected)
+                        and not find_unsafe_professional_claims(corrected)
+                        and not (source.custom and choice in corrected)
+                        and measure_narrative_length(corrected, language) <= budget.compression_threshold):
+                    return corrected, False
                 if source.custom:
                     return "", False
                 retained = _exchange(event, choice, source.outcome, language)

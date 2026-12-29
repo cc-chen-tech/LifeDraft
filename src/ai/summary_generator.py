@@ -304,7 +304,9 @@ class SummaryGenerator:
             source != cleaned and mixed_claim_language(source)
         )
         if period is not None and (shortened or unsafe):
-            candidate, award = recover_period(source, budget, period)
+            candidate, award = recover_period(
+                source, budget, period, corrected="" if shortened else compact,
+            )
             # Preserve ordinary hard-content recovery if even the first
             # sentence cannot fit. Do not retry an unsafe or disputed cut.
             if (not candidate and not usable_summary(compact)
