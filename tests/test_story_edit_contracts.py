@@ -20,6 +20,10 @@ from tests.story_edit_case import (
     sse,
 )
 
+# Admission reads and edit commits overlap. StaticPool would let the reader's
+# rollback discard the writer's pending snapshot on the same DBAPI connection.
+from tests.story_snapshot_fixture import db_engine  # noqa: F401
+
 pytestmark = [pytest.mark.api, pytest.mark.usefixtures("story_edit_db")]
 
 
@@ -123,6 +127,48 @@ def test_concurrent_same_request_commits_once(client):
         assert len(calls) == 2
         assert [r.status_code for r in responses] == [200, 200]
         assert responses[0].json() == responses[1].json()
+        assert len(snapshots(loop.game_id)) == 2
+
+
+def test_late_retry_reads_last_committed_snapshot_while_first_edit_is_flushing(client):
+    """A concurrent branch read must not see or roll back the pending edit."""
+    from threading import Event
+
+    from sqlalchemy import event
+
+    from src.database.models import GameState
+
+    engine = SessionLocal.kw["bind"]
+    inserted = Event()
+    reader_done = Event()
+
+    with editing(UPDATED, OPTIONS_REPLY) as (loop, calls, headers):
+        url = f"/api/games/{loop.game_id}/rewrite"
+
+        def pause_writer(session, _context):
+            if any(isinstance(row, GameState) for row in session.new):
+                inserted.set()
+                assert reader_done.wait(10), "second request did not finish its branch read"
+
+        def on_checkin(_connection, _record):
+            if inserted.is_set():
+                reader_done.set()
+
+        event.listen(SessionLocal, "after_flush", pause_writer)
+        event.listen(engine, "checkin", on_checkin)
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(client.post, url, json=EDIT, headers=headers)
+                assert inserted.wait(10), "first request did not flush its edit"
+                second = pool.submit(client.post, url, json=EDIT, headers=headers)
+                replies = [req.result(timeout=20) for req in (first, second)]
+        finally:
+            event.remove(engine, "checkin", on_checkin)
+            event.remove(SessionLocal, "after_flush", pause_writer)
+
+        assert [r.status_code for r in replies] == [200, 200]
+        assert replies[0].json() == replies[1].json()
+        assert len(calls) == 2
         assert len(snapshots(loop.game_id)) == 2
 
 
