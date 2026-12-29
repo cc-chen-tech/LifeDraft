@@ -925,3 +925,55 @@ def test_projection_reply_cannot_attach_to_a_new_game_after_deletion(projection_
         assert db.get(Game, crossed["old"]) is None
         assert db.get(Game, crossed["new"]).initial_state == {"player_name": "new traveler"}
         assert not db.query(GameState).filter_by(game_id=crossed["new"]).count()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "case, limit",
+    [("single", 4), ("full", 8), ("supplement", 8), ("unfinished_option", 8)],
+)
+def test_daily_release_allowance_counts_each_send_including_continuations(
+    endpoint, tmp_path, monkeypatch, case, limit,
+):
+    from src.ai.generator import EventGenerator
+    from tests.test_narrative_envelopes import OPTIONS, REVIEW
+    from tests.test_provider_attempts import Reply
+
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    monkeypatch.setenv("ENABLE_TRUNCATION_RECOVERY", "true")
+    generator = EventGenerator(api_key="test-only", model=endpoint.client.model, use_cache=False)
+    generator.ai_client.client = endpoint.client.require_openai_client()
+    prefix = "于谦端详着窗前的一本旧书，想起早上的"
+    ending = "约定。\n\n窗外有人轻轻敲门。\n\n他放下书，打算先去问个明白。"
+    replies = endpoint.replies
+    for line in ([] if case == "single" else ["他重新展开旧图。", "他翻开窗边的书。"]):
+        replies.extend([Reply(text=prefix, finish="length"), Reply(text=ending + line * 340)])
+    replies.extend([Reply(text=prefix, finish="length"), Reply(text=ending), Reply(text=REVIEW)])
+    if case == "supplement":
+        choices = json.loads(OPTIONS)["options"]
+        replies.extend(Reply(text=json.dumps({"options": group})) for group in (choices[:2], choices[2:]))
+    elif case == "unfinished_option":
+        replies.extend([Reply(text=OPTIONS[:25], finish="length"), Reply(text=OPTIONS[25:])])
+    else:
+        replies.append(Reply(text=OPTIONS))
+    checks = []
+    previous = random.getstate()
+    try:
+        random.seed(0)
+        model_smoke._check(
+            checks, "daily_opening_delivery", "openai-compatible", generator.ai_client.model,
+            lambda: model_smoke._run_daily_opening_check(generator, tmp_path, None),
+        )
+    finally:
+        random.setstate(previous)
+    assert len(endpoint.requests) == len(endpoint.events) == limit
+    result = checks[0]
+    if case in {"single", "full"}:
+        assert result["outcome"] == "passed"
+        assert len(result["details"]["drafts"]) == (1 if case == "single" else 3)
+    else:
+        assert result["outcome"] == "failed"
+    if result.get("details"):
+        assert result["details"]["provider_calls"] == limit
