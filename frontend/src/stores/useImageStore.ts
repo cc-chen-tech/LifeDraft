@@ -14,6 +14,8 @@ import api, { type PortraitCandidateState, type PortraitImageGenerationJob } fro
 const PORTRAIT_JOB_POLL_INTERVAL_MS = 3_000;
 let portraitJobPollTimer: ReturnType<typeof setTimeout> | null = null;
 let activePortraitJobGameId: number | null = null;
+let portraitRead = 0;
+let confirmedPortrait: { game_id: number; image_id: number } | null = null;
 
 function clearPortraitJobPollTimer(): void {
   if (portraitJobPollTimer !== null) {
@@ -52,10 +54,33 @@ export interface RoundSceneImage {
   created_at: string;
 }
 
+// Legacy consumers use playerImages[0] for portraits and illustration
+// references. A gallery entry may join that list only after server selection.
+function portraitState(
+  rows: Array<ImageResponse & { entity_key?: string }>,
+  requested: number | null,
+  previous: ImageResponse | null,
+  confirmed: number | null = null,
+) {
+  const galleryPortraits = rows.filter(row => row.entity_key === "player_gallery" &&
+    (row.image_id !== confirmed || row.image_id !== requested));
+  const hidden = (id: number | null) => galleryPortraits.some(row => row.image_id === id);
+  const playerImages = galleryPortraits.length ? rows.filter(row => !hidden(row.image_id)) : rows;
+  const choice = hidden(requested) ? null : requested;
+  const selected = playerImages.find(row => row.image_id === choice) ??
+    (choice === null ? playerImages[0] : previous && !hidden(previous.image_id) ? previous : null);
+  return {
+    galleryPortraits, playerImages, playerImage: selected ?? null,
+    selectedImageId: selected?.image_id ?? choice,
+    selectedImageIndex: Math.max(0, playerImages.findIndex(row => row.image_id === selected?.image_id)),
+  };
+}
+
 interface ImageState {
   // 玩家形象
   playerImage: ImageResponse | null;
   playerImages: ImageResponse[];
+  galleryPortraits: ImageResponse[];
   selectedImageIndex: number;
   selectedImageId: number | null;
   portraitCandidates: PortraitCandidateState | null;
@@ -105,6 +130,7 @@ export const useImageStore = create<ImageState>()(
     // 玩家形象初始状态
     playerImage: null,
     playerImages: [],
+    galleryPortraits: [],
     selectedImageIndex: 0,
     selectedImageId: null,
     portraitCandidates: null,
@@ -121,35 +147,39 @@ export const useImageStore = create<ImageState>()(
 
     // Player Image Actions
     setPlayerImage: (image) => set({
-      playerImage: image,
-      playerImages: image ? [image] : [],
-      selectedImageIndex: 0,
-      selectedImageId: image?.image_id ?? null,
+      ...portraitState(image ? [image] : [], image?.image_id ?? null, null),
       imageGenerationError: image ? null : get().imageGenerationError,
     }),
-    setPlayerImages: (images) => set((state) => {
-      const selected = images.find(image => image.image_id === state.selectedImageId) ??
-        (state.selectedImageId === null ? images[0] : state.playerImage);
-      return {
-        playerImages: images,
-        selectedImageId: selected?.image_id ?? state.selectedImageId,
-        selectedImageIndex: Math.max(0, images.findIndex(image => image.image_id === selected?.image_id)),
-        playerImage: selected ?? null,
-      };
-    }),
+    setPlayerImages: (images) => set((state) =>
+      portraitState(images, state.selectedImageId, state.playerImage)),
     // Compatibility for consumers that already have a server-confirmed index.
     setSelectedImageIndex: (index) => set((state) => ({ selectedImageIndex: index,
       selectedImageId: state.playerImages[index]?.image_id ?? null, playerImage: state.playerImages[index] || null })),
     selectPlayerImage: async (imageId) => {
-      const image = get().playerImages.find(image => image.image_id === imageId);
+      const activeBefore = activePortraitJobGameId;
+      const clickBefore = confirmedPortrait;
+      const { playerImages, galleryPortraits } = get();
+      const image = [...playerImages, ...galleryPortraits].find(row => row.image_id === imageId);
       if (!image?.game_id) throw new Error("图片不属于当前游戏");
       const result = await api.images.selectPortrait(image.game_id, imageId);
-      if (!get().playerImages.some(current => current.game_id === image.game_id)) return;
-      set((state) => ({ selectedImageId: result.image_id,
-        selectedImageIndex: state.playerImages.findIndex(current => current.image_id === result.image_id),
-        playerImage: state.playerImages.find(current => current.image_id === result.image_id) ?? null,
-        portraitCandidates: state.portraitCandidates ? { ...state.portraitCandidates, selected_image_id: result.image_id } : null,
-      }));
+      if (result.game_id !== image.game_id || result.image_id !== imageId) return;
+      if (activePortraitJobGameId !== activeBefore && activePortraitJobGameId !== result.game_id) return;
+      const current = get();
+      const rows = [...current.playerImages, ...current.galleryPortraits];
+      const target = rows.find(row => row.game_id === result.game_id && row.image_id === imageId);
+      if (!target) return;
+      const refreshed = target !== image && (galleryPortraits.includes(image) || current.galleryPortraits.includes(target));
+      const superseded = clickBefore !== confirmedPortrait && confirmedPortrait?.game_id === result.game_id;
+      if (refreshed || superseded) {
+        // A delayed receipt cannot establish which choice committed last.
+        if (activePortraitJobGameId === result.game_id) await current.loadPlayerImages(result.game_id);
+        return;
+      }
+      confirmedPortrait = result;
+      set({
+        ...portraitState(rows, imageId, null, imageId),
+        portraitCandidates: current.portraitCandidates ? { ...current.portraitCandidates, selected_image_id: imageId } : null,
+      });
     },
     enqueuePortraitCandidates: async (gameId, mode) => {
       if (!gameId) throw new Error("游戏ID不存在，请先完成角色创建");
@@ -381,6 +411,8 @@ export const useImageStore = create<ImageState>()(
 
     stopPortraitImagePolling: () => {
       activePortraitJobGameId = null;
+      portraitRead++;
+      confirmedPortrait = null;
       clearPortraitJobPollTimer();
     },
 
@@ -444,6 +476,8 @@ export const useImageStore = create<ImageState>()(
     loadPlayerImages: async (gameId) => {
       if (!gameId) return;
       activePortraitJobGameId = gameId;
+      const read = ++portraitRead;
+      const clickBefore = confirmedPortrait;
       const selectedBefore = get().selectedImageId;
       set({ isLoadingPlayerImages: true });
       try {
@@ -453,23 +487,27 @@ export const useImageStore = create<ImageState>()(
           api.images.getPortraitCandidates(gameId).catch(() => undefined),
           api.images.getSelectedPortrait(gameId).catch(() => undefined),
         ]);
-        if (activePortraitJobGameId !== gameId) return;
+        if (read !== portraitRead || activePortraitJobGameId !== gameId) return;
         const batch = candidateResult?.batch_id ? candidateResult : candidateResult === null ? null : get().portraitCandidates;
-        const images = (result.images ?? []).filter(image => image.entity_key === "player_main" || (!image.entity_key && image.entity_name))
+        const images = (result.images ?? []).filter(image =>
+          image.entity_key === "player_main" || image.entity_key === "player_gallery" || (!image.entity_key && image.entity_name))
           .map(image => ({ ...image, game_id: gameId }));
         // A selection confirmed while these reads were in flight takes precedence.
-        const selectedId = get().selectedImageId !== selectedBefore ? get().selectedImageId :
-          selection === null ? null : selection?.image_id ?? batch?.selected_image_id ?? get().selectedImageId;
-        const selected = images.find(image => image.image_id === selectedId) ??
-          (selectedId == null ? images[0] : get().playerImage?.game_id === gameId ? get().playerImage : null);
-        set({ playerImages: images, playerImage: selected ?? null,
-          selectedImageId: selected?.image_id ?? selectedId,
-          selectedImageIndex: Math.max(0, images.findIndex(image => image.image_id === selected?.image_id)),
+        const current = get();
+        const click = confirmedPortrait !== clickBefore && confirmedPortrait?.game_id === gameId
+          ? confirmedPortrait : null;
+        const changed = current.selectedImageId !== selectedBefore && current.playerImage?.game_id === gameId;
+        const selectedId = click?.image_id ?? (changed ? current.selectedImageId :
+          selection === null ? null : selection?.image_id ?? batch?.selected_image_id ?? current.selectedImageId);
+        const confirmed = click?.image_id ?? (selection?.game_id === gameId ? selection.image_id : null);
+        const previous = current.playerImage?.game_id === gameId ? current.playerImage : null;
+        set({
+          ...portraitState(images, selectedId, previous, confirmed),
           portraitCandidates: batch ?? null, isLoadingPlayerImages: false,
           imageGenerationError: batch?.error_message ?? null,
         });
       } catch (error) {
-        if (activePortraitJobGameId !== gameId) return;
+        if (read !== portraitRead || activePortraitJobGameId !== gameId) return;
         set({ isLoadingPlayerImages: false, imageGenerationError: "暂时无法刷新人物形象，请刷新状态继续查看。" });
       }
     },
@@ -544,6 +582,7 @@ export const useImageStore = create<ImageState>()(
       set({
         playerImage: null,
         playerImages: [],
+        galleryPortraits: [],
         selectedImageIndex: 0,
         selectedImageId: null,
         portraitCandidates: null,
