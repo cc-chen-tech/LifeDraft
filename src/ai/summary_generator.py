@@ -22,10 +22,9 @@ from src.ai.budgets import (
 from src.ai.client import AIClient, AIResponseTruncatedError
 from src.ai.period_summary import recover_period
 from src.ai.professional_risk import (
-    apply_professional_risk_guardrail,
     find_unsafe_professional_claims,
-    guarded_summary_units,
-    mixed_claim_language,
+    guard_summary_claims,
+    is_display_correction,
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.summary_quality import usable_summary
@@ -211,41 +210,6 @@ def compact_display_summary(text: str, budget: InformationBudget) -> str:
     return separator.join(selected) or display_summary_overflow_fallback(language)
 
 
-def _compact_guarded_summary(source: str, budget: InformationBudget) -> str:
-    """Budget one complete source sentence and its qualification as a unit."""
-    language = "zh" if budget.unit == "characters" else "en"
-    separator = "" if language == "zh" else " "
-    remaining = budget.compression_threshold
-    selected: dict[int, str] = {}
-    corrections: dict[int, str] = {}
-    if not source.rstrip("”’」』\"'").endswith(("。", "！", "？", ".", "!", "?")):
-        source += "。" if language == "zh" else "."
-    # Only consider complete corrections within the original budgeted prefix.
-    # Later independent narration can fill gaps, never a new guarantee.
-    prefix_space = remaining
-    for index, (part, corrected, guarantee) in enumerate(guarded_summary_units(source)):
-        part = part.strip()
-        if not part:
-            continue
-        size = measure_narrative_length(part, language)
-        prefix_space -= size
-        if corrected or guarantee:
-            if corrected and guarantee:
-                prefix_space = 0
-            elif prefix_space >= 0:
-                corrections[index] = part
-        elif size <= remaining:
-            selected[index] = part
-            remaining -= size
-    for index, part in corrections.items():
-        size = measure_narrative_length(part, language)
-        if size > remaining:
-            break
-        selected[index] = part
-        remaining -= size
-    return separator.join(selected[i] for i in sorted(selected))
-
-
 class SummaryGenerator:
     """Generates summaries and compresses stories."""
 
@@ -293,31 +257,36 @@ class SummaryGenerator:
             if not usable_summary(value):
                 raise ValueError("invalid nested summary")
         source = cls._summary_body(value)
-        cleaned = apply_professional_risk_guardrail(source)
-        if not usable_summary(cleaned):
+        language = "zh" if budget.unit == "characters" else "en"
+        if settling_period and is_display_correction(source):
+            return "", False
+        cleaned = guard_summary_claims(source, language)
+        if not usable_summary(cleaned) or find_unsafe_professional_claims(cleaned):
             raise ValueError("invalid summary content")
+        if source != cleaned:
+            # A visible redaction is suitable for display. It cannot certify
+            # the whole period, alter the timeline, or grant a reward.
+            if settling_period:
+                return "", False
+            end = source.rstrip().rstrip("”’」』\"'")
+            if not end.endswith(("。", "！", "？", ".", "!", "?")) or end.endswith("..."):
+                return display_summary_overflow_fallback(language), False
+            if intermediate or measure_narrative_length(cleaned, language) <= budget.compression_threshold:
+                return cleaned, False
+            reduced = recover_period(cleaned, cleaned, budget)
+            return reduced or display_summary_overflow_fallback(language), False
         if intermediate:
             return cleaned, True
+
         compact = compact_display_summary(cleaned, budget)
-        shortened = not compact.startswith(cleaned)
-        unsafe = bool(find_unsafe_professional_claims(compact)) or (
-            source != cleaned and mixed_claim_language(source)
-        )
-        if settling_period and (shortened or unsafe):
+        if settling_period and not compact.startswith(cleaned):
             candidate = recover_period(source, cleaned, budget)
-            # Preserve ordinary hard-content recovery if even the first
-            # sentence cannot fit. Do not retry an unsafe or disputed cut.
-            if (not candidate and not usable_summary(compact)
-                    and not unsafe and not find_unsafe_professional_claims(source)):
+            if not candidate and not usable_summary(compact):
                 raise ValueError("summary exceeds available space")
             return candidate, False
-        if unsafe or (shortened and find_unsafe_professional_claims(source)):
-            compact = _compact_guarded_summary(source, budget)
-            if find_unsafe_professional_claims(compact):
-                raise ValueError("unsafe summary")
-        if not usable_summary(compact):
-            raise ValueError("summary exceeds available space")
-        return compact, not settling_period or source == cleaned
+        if not usable_summary(compact) or find_unsafe_professional_claims(compact):
+            raise ValueError("invalid summary after compaction")
+        return compact, True
 
     @classmethod
     def _safe_fallback(cls, story: str, language: str) -> str:
@@ -921,8 +890,12 @@ class SummaryGenerator:
         # A stale answer (including malformed JSON) cannot authorize another
         # request or a reward on a newly edited record with the same wording.
         snapshot = deepcopy(rounds)
+        evidence = [
+            {**entry, "summary": ""} if is_display_correction(entry.get("summary")) else entry
+            for entry in snapshot
+        ]
         prompt = get_weekly_summary_prompt(
-            snapshot, character_settings, language, game_date_info
+            evidence, character_settings, language, game_date_info
         )
         sys_prompt = get_system_prompt("weekly_summary", language)
 
@@ -1082,7 +1055,7 @@ class SummaryGenerator:
 
     @staticmethod
     def _clean_summary_text(summary: str) -> str:
-        return apply_professional_risk_guardrail(SummaryGenerator._summary_body(summary))
+        return guard_summary_claims(SummaryGenerator._summary_body(summary))
 
     @staticmethod
     def _summary_body(summary: str) -> str:

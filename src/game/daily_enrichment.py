@@ -4,6 +4,7 @@ from collections import defaultdict
 from copy import deepcopy
 from typing import Any
 
+from src.ai.professional_risk import is_display_correction
 from src.ai.summary_quality import usable_summary
 from src.ai.daily_scene import assign_consequence_ids
 from src.game.daily_timeline import legacy_position_day_index
@@ -94,7 +95,8 @@ def daily_prose(day: dict[str, Any], *, allow_summary: bool = True) -> str:
         original = "\n\n".join(str(day[key]) for key in (
             "legacy_event_description", "legacy_story_continuation",
         ) if day.get(key))
-    if allow_summary and not original.strip() and usable_summary(day.get("summary")):
+    if (allow_summary and not original.strip() and usable_summary(day.get("summary"))
+            and not is_display_correction(day.get("summary"))):
         original = day["summary"]
     return "\n".join(filter(None, (original, daily_decision(day)[1])))
 

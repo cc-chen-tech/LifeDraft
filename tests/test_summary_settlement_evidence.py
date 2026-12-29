@@ -18,7 +18,7 @@ from tests.test_narrative_envelopes import loopback
 pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("story_edit_db")]
 
 
-def _settle(kind, language, record, draft, earlier=None):
+def _settle(kind, language, record, draft, earlier=None, *, excluded=None):
     _, game = _create_owned_fixture(language=language)
     database = get_game_db()
     weekly = kind == "week"
@@ -62,6 +62,8 @@ def _settle(kind, language, record, draft, earlier=None):
                     assert str(exc) == "incomplete_period_summary"
                     assert not state.four_week_summaries
             assert len(calls) == 1
+            if excluded is not None:
+                assert excluded not in calls[0]["messages"][-1]["content"]
             assert database.save_game_progress(game, state)
             saved = database.load_game_state(game)
             entries = saved["weekly_summaries" if weekly else "four_week_summaries"]
@@ -832,11 +834,7 @@ def test_an_outcome_alone_cannot_certify_a_choice_or_reproduce_private_input(kin
     }
     text, bonus = _settle(kind, language, record, join([bad, explanation, signed]))
     assert not bonus and intent not in text and scene not in text
-    if zh:
-        _held(text, bonus, kind, language)
-    else:
-        # The full in-place correction is safe here. Preserve the fiction frame.
-        assert explanation in text and text.endswith(signed)
+    _held(text, bonus, kind, language)
     _delivered(kind, language, record, join([explanation, signed]))
 
 
@@ -922,7 +920,13 @@ def test_a_safety_edit_preserves_the_difference_between_fiction_and_a_real_signa
     lead = [opening, story] if placement == "between" else [story, opening]
     summary, bonus = _settle(kind, language, entry, join([*lead, end]))
     assert not bonus
-    assert truth in summary and end in summary and summary.index(truth) < summary.index(end)
+    _held(summary, bonus, kind, language)
+    # The display-only view retains the frame and the ending together.
+    from src.ai.summary_generator import SummaryGenerator
+    shown = SummaryGenerator._checked_text(
+        join([*lead, end]), resolve_information_budget(kind, language),
+    )
+    assert truth in shown and end in shown and shown.index(truth) < shown.index(end)
     assert intention not in summary and "绝对安全" not in summary
 
 
@@ -1119,8 +1123,11 @@ def test_professional_edits_cannot_change_a_draft_into_a_different_decision(
     entry = {"event_description": scene, "choice": intent, "is_custom": custom, "story_continuation": last}
     text, bonus = _settle(kind, language, entry, draft)
     assert not bonus and old not in text and intent not in text
+    _held(text, bonus, kind, language)
     if width == "short":
-        assert fact in text and last in text
+        from src.ai.summary_generator import SummaryGenerator
+        shown = SummaryGenerator._checked_text(draft, resolve_information_budget(kind, language))
+        assert fact in shown and last in shown
     assert last not in text or fact in text and text.index(fact) < text.index(last)
 
 
@@ -1150,3 +1157,68 @@ def test_a_notice_cannot_erase_the_frame_of_a_novel_at_the_weekly_limit(language
     _held(text, bonus, "week", language)
     safe = "林岚没有签字。她在写小说。" if zh else "Mara wrote this scene. She never signed in real life."
     _delivered("week", language, record, join([safe, scene, last]))
+
+
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("first", [
+    "No risk was what the doctor promised.",
+    "Risk-free surgery sounded implausible to Mara.",
+    "Completely legal was how the lawyer described the contract.",
+    "绝对安全 was what the doctor claimed.",
+])
+def test_a_mask_at_the_start_is_not_mistaken_for_a_json_array(kind, first):
+    refusal = "Mara refused to sign."
+    draft = first + " " + refusal
+    text, bonus = _settle(kind, "en", {"event_description": draft}, draft)
+    _held(text, bonus, kind, "en")
+    from src.ai.summary_generator import SummaryGenerator
+    shown = SummaryGenerator._checked_text(draft, resolve_information_budget(kind, "en"))
+    assert refusal in shown and "qualified" in shown and not shown.startswith("[")
+
+
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("suffix", ["", "…", "...", "，", "—"])
+def test_a_notice_cannot_finish_an_unresolved_decision(kind, language, suffix):
+    zh = language == "zh"
+    draft = ("医生说手术绝对安全。小叶答应" if zh else
+             "The doctor called surgery risk-free. Mara agreed") + suffix
+    original = "小叶没有签字。" if zh else "Mara did not sign."
+    text, bonus = _settle(kind, language, {"event_description": original}, draft)
+    _held(text, bonus, kind, language)
+
+
+@pytest.mark.parametrize("kind", ["week", "month"])
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("break_type", ["semicolon", "newline", "paragraph", "full_stop"])
+def test_unrelated_roles_cannot_supply_evidence_across_clauses(language, kind, break_type):
+    zh = language == "zh"
+    role = "张医生骑车回家" if zh else "The doctor rode home"
+    comment = "小叶则认为自己的棋局万无一失。" if zh else "Mara thought her chess strategy was foolproof."
+    bridge = {"semicolon": "；" if zh else "; ", "newline": "\n", "paragraph": "\n\n",
+              "full_stop": "。" if zh else ". "}[break_type]
+    draft = role + bridge + comment
+    _delivered(kind, language, {"event_description": draft}, draft)
+    from src.ai.summary_generator import SummaryGenerator
+    assert SummaryGenerator._checked_text(draft, resolve_information_budget(kind, language)) == draft
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("kind", ["week", "month"])
+def test_old_display_notices_cannot_be_recycled_for_settlement(language, kind):
+    from src.ai.summary_generator import SummaryGenerator
+
+    zh = language == "zh"
+    claim = "医生说手术绝对安全。" if zh else "The doctor said surgery was risk-free. "
+    truth = "小叶拒绝签字。" if zh else "Mara refused to sign."
+    mask = "〔已隐去〕" if zh else "(redacted)"
+    shown = SummaryGenerator._checked_text(claim + truth, resolve_information_budget("week", language))
+    assert mask in shown and truth in shown
+    record = {"summary": shown, "choice": "暂缓" if zh else "Wait"}
+    for repeated in (shown, shown.replace("\n", " ")):
+        text, bonus = _settle(kind, language, record, repeated, excluded=mask)
+        _held(text, bonus, kind, language)
+    _delivered(kind, language, record, truth)
+    # A book title alone is not evidence of a system-generated notice.
+    title = "书名叫〔已隐去〕。" if zh else "She opened a book called (redacted)."
+    _delivered(kind, language, {"event_description": title}, title)

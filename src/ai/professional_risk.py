@@ -183,22 +183,61 @@ def summary_passages(text: str) -> Iterator[str]:
         yield text[start:]
 
 
-def mixed_claim_language(text: str, language: str = "auto") -> bool:
-    """A cross-language replacement can lose its attribution or qualification."""
-    foreign = _ZH_REPLACEMENTS if _english(text, language) else _EN_REPLACEMENTS
-    for sentence in find_unsafe_professional_claims(text):
-        if (re.search(r"[a-zA-Z]{2}", sentence) and re.search(r"[\u4e00-\u9fff]", sentence)
-                or any(pattern.search(sentence) for pattern, _ in foreign)):
-            return True
-    return False
+# The English word boundaries here may touch CJK prose without a space.
+_SUMMARY_GUARANTEE = re.compile(_GUARANTEE.pattern, re.I | re.ASCII)
 
 
-def guarded_summary_units(text: str) -> Iterator[tuple[str, bool, bool]]:
-    """Keep each correction and qualification together in the original language."""
-    language = "en" if _english(text, "auto") else "zh"
-    for passage in summary_passages(text):
-        guarded = apply_professional_risk_guardrail(passage, language)
-        unresolved = bool(_GUARANTEE.search(guarded)) or (
-            guarded != passage and mixed_claim_language(passage, language)
+_ZH_MASK = "〔已隐去〕"
+_EN_MASK = "(redacted)"
+
+
+def is_display_correction(text: object) -> bool:
+    """Do not promote an earlier display-only qualification to new evidence."""
+    if not isinstance(text, str) or (_ZH_MASK not in text and _EN_MASK not in text):
+        return False
+    normalized = "".join(text.split())
+    return any(
+        marker in text and "".join(notice.split()) in normalized
+        for marker, notice in (
+            (_ZH_MASK, _ZH_MEDICAL_CAUTION), (_ZH_MASK, _ZH_LEGAL_CAUTION),
+            (_EN_MASK, _EN_MEDICAL_CAUTION), (_EN_MASK, _EN_LEGAL_CAUTION),
         )
-        yield guarded, guarded != passage, unresolved
+    )
+
+
+def guard_summary_claims(text: str, language: str = "auto") -> str:
+    """Withhold only the claim, never infer a new opinion or change its speaker."""
+    if not text:
+        return text
+    english = _english(text, language)
+    mask = _EN_MASK if english else _ZH_MASK
+    parts: list[str] = []
+    notices: list[str] = []
+    connected = False
+    for passage in summary_passages(text):
+        # Keep quoted prose together for display, but evidence of a domain
+        # and a guarantee must come from one original guard clause.
+        domains = {
+            _domain_for_sentence(clause)
+            for clause in _GUARD_END.split(passage) if _SUMMARY_GUARANTEE.search(clause)
+        }
+        domains.discard(None)
+        for domain in ("medical", "legal"):
+            if domain not in domains:
+                continue
+            if domain == "legal":
+                notice = _EN_LEGAL_CAUTION if english else _ZH_LEGAL_CAUTION
+            else:
+                notice = _EN_MEDICAL_CAUTION if english else _ZH_MEDICAL_CAUTION
+            if notice not in notices:
+                notices.append(notice)
+        # A quoted full stop can end a display passage inside a guard clause.
+        # Never carry context past a guard boundary or into a new paragraph.
+        continuation = connected and "\n" not in passage[:len(passage) - len(passage.lstrip())]
+        connected = bool(domains) and not any(end.end() == len(passage) for end in _GUARD_END.finditer(passage))
+        if domains or continuation:
+            passage = _SUMMARY_GUARANTEE.sub(mask, passage)
+        parts.append(passage)
+    if not notices:
+        return text
+    return "".join(parts).rstrip() + "\n" + "".join(notices).lstrip()

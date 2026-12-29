@@ -1,7 +1,7 @@
 """Preserve the original scope of claims and corrections in settled summaries."""
 
 from src.ai.budgets import InformationBudget, measure_narrative_length
-from src.ai.professional_risk import find_unsafe_professional_claims, guarded_summary_units
+from src.ai.professional_risk import find_unsafe_professional_claims, summary_passages
 from src.ai.summary_quality import usable_summary
 
 
@@ -10,12 +10,12 @@ def _verified_units(text: str) -> list[str]:
     if not text or not usable_summary(text):
         return []
     parts = []
-    for chunk, changed, _ in guarded_summary_units(text):
+    for chunk in summary_passages(text):
         part = chunk.strip()
         if not part:
             continue
         end = part.rstrip("”’」』\"'")
-        if changed or not end.endswith(("。", "！", "？", ".", "!", "?")) or end.endswith("..."):
+        if not end.endswith(("。", "！", "？", ".", "!", "?")) or end.endswith("..."):
             return []
         parts.append(part)
     return parts

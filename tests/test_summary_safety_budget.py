@@ -7,7 +7,7 @@ import pytest
 from scripts.model_smoke import _create_owned_fixture
 from src.ai.budgets import measure_narrative_length, resolve_information_budget
 from src.ai.professional_risk import find_unsafe_professional_claims
-from src.ai.summary_generator import SummaryGenerator
+from src.ai.summary_generator import SummaryGenerator, display_summary_overflow_fallback
 from src.database.singletons import get_game_db
 from src.game.daily_timeline import build_daily_timeline
 from src.game.game_loop import GameLoop
@@ -98,7 +98,8 @@ def test_english_compaction_cannot_turn_a_warning_into_a_guarantee():
     text = SummaryGenerator._checked_text(
         lead + "No surgery is risk-free.", resolve_information_budget("week", "en")
     )
-    assert text.startswith(lead.strip())
+    assert text.startswith("The rain stopped.") and "No surgery is (redacted)." in text
+    assert "qualified medical professional" in text
     assert measure_narrative_length(text, "en") <= 100
     assert "No surgery is subject to real risks" not in text
 
@@ -131,11 +132,11 @@ def test_weekly_summary_final_pass_cannot_restore_an_overflowing_notice():
     assert not find_unsafe_professional_claims(text)
 
 
-def test_unresolved_claim_does_not_discard_the_last_valid_sentence():
+def test_unterminated_safety_correction_cannot_invent_a_conclusion():
     text = SummaryGenerator._checked_text(
         "医生说这次治疗 risk-free。你轻轻把门带上", resolve_information_budget("week", "zh")
     )
-    assert text.endswith("你轻轻把门带上。")
+    assert text == display_summary_overflow_fallback("zh")
     assert not find_unsafe_professional_claims(text)
 
 
@@ -165,7 +166,7 @@ def test_ordinary_decimal_with_no_risk_is_preserved_when_compacting():
 
 @pytest.mark.parametrize("kind", ["week", "month"])
 @pytest.mark.parametrize("tail", ["", "母亲点头。"])
-def test_keep_as_many_complete_qualified_events_as_fit(kind, tail):
+def test_complete_events_share_one_notice_per_domain(kind, tail):
     budget = resolve_information_budget(kind, "zh")
     events = (
         "医生说手术绝对安全，你摇头拒绝，决定先去另一家医院。",
@@ -175,8 +176,10 @@ def test_keep_as_many_complete_qualified_events_as_fit(kind, tail):
     raw = "".join(events) * (1 if kind == "week" else 2) + tail
     text = SummaryGenerator._checked_text(raw, budget)
     assert text.startswith("医生说") and "决定先去另一家医院" in text
-    assert text.count("有资质的医疗专业人士评估。") == text.count("医生说")
-    assert text.count("医生说") >= (2 if kind == "week" else 4)
+    assert text.count("有资质的医疗专业人士评估。") == 1
+    assert text.count("医生说") == text.count("〔已隐去〕") == raw.count("医生说")
+    assert "母亲表示仍要征求妹妹的意见。" in text and "你收起那张处方，陪母亲离开。" in text
+
     assert not find_unsafe_professional_claims(text)
     assert measure_narrative_length(text, "zh") <= budget.target_max
 
@@ -229,15 +232,15 @@ def test_budget_does_not_promote_another_claim_after_an_oversize_correction():
     assert "No surgery is subject to real risks" not in summary
 
 
-def test_an_oversized_middle_sentence_does_not_discard_the_available_narrative():
+def test_an_oversized_middle_cannot_be_dropped_just_to_fit_the_ending():
     source = (
         "医生说手术绝对安全，母亲坚持换家医院。"
         + "等候室里的长椅早已坐满了人，" * 13
         + "大家挤在走廊里。你在门外等。"
     )
     summary = SummaryGenerator._checked_text(source, resolve_information_budget("week", "zh"))
-    assert "母亲坚持换家医院。" in summary and "你在门外等。" in summary
-    assert "有资质的医疗专业人士评估。" in summary and "绝对安全" not in summary
+    assert summary == display_summary_overflow_fallback("zh")
+
     assert measure_narrative_length(summary, "zh") <= 160
 
 
@@ -261,21 +264,33 @@ def test_qualification_is_atomic_across_clauses_and_quoted_sentences(kind, lang,
     unit = measure_narrative_length(lead, lang)
     opening = lead * ((budget.target_max - 24) // unit)
     summary = SummaryGenerator._checked_text(opening + claim + ending, budget)
-    assert forbidden not in summary
-    assert summary.endswith(ending) and summary.startswith(lead)
+    # The quotation and decision may be shown together, never one in isolation.
+    assert summary.startswith(lead) and summary.rsplit("\n", 1)[0].endswith(ending)
+    assert summary.count("〔已隐去〕" if lang == "zh" else "(redacted)") >= 1
+    assert all(term not in summary for term in (
+        "绝对安全", "完全合法", "没有风险", "risk-free", "absolutely safe", "completely legal", "no risk",
+    ))
+    assert ("有资质的" if lang == "zh" else "qualified") in summary
+    qualified = claim
+    for term in ("绝对安全", "完全合法", "没有风险", "risk-free", "absolutely safe", "completely legal", "no risk"):
+        qualified = qualified.replace(term, "〔已隐去〕" if lang == "zh" else "(redacted)")
+    assert summary.rsplit("\n", 1)[0].endswith(qualified + ending)
+    if forbidden in ("签字吧", "sign now", "”"):
+        assert forbidden in summary and summary.index(lead) < summary.index(forbidden) < summary.index(ending)
+
     assert measure_narrative_length(summary, lang) <= budget.target_max
 
 
 @pytest.mark.parametrize("quote", ["医生说：“手术 risk-free。”", "医生说：「手术 risk-free！」"])
-def test_discarding_a_mixed_language_quote_keeps_the_next_event(quote):
+def test_a_mixed_language_quote_and_the_next_event_both_survive(quote):
     text = SummaryGenerator._checked_text(quote + "你回到门外。", resolve_information_budget("week", "zh"))
-    assert text == "你回到门外。"
+    assert text.splitlines()[0] == quote.replace("risk-free", "〔已隐去〕") + "你回到门外。"
 
 
 def test_a_short_safe_quotation_with_an_inner_full_stop_stays_whole():
     story = "你问：“母亲呢？她在哪儿？”医生说这次治疗 risk-free。你抱住了她。"
     summary = SummaryGenerator._checked_text(story, resolve_information_budget("week", "zh"))
-    assert summary == "你问：“母亲呢？她在哪儿？”你抱住了她。"
+    assert summary.splitlines()[0] == story.replace("risk-free", "〔已隐去〕")
 
 
 @pytest.mark.parametrize("kind,repetitions", [("week", 39), ("month", 99)])
@@ -288,7 +303,8 @@ def test_professional_attribution_after_a_quote_cannot_be_lost(kind, repetitions
     lead = "We waited. " * repetitions
     story = lead + "“It is risk-free.” " + attribution
     text = SummaryGenerator._checked_text(story, budget)
-    assert text.startswith(lead.rstrip())
+    assert text.startswith("We waited. ") and "“It is (redacted).”" in text
+    assert "The doctor signed the report" in text and "qualified" in text
     assert "risk-free" not in text
     assert measure_narrative_length(text, "en") <= budget.target_max
 
@@ -296,12 +312,8 @@ def test_professional_attribution_after_a_quote_cannot_be_lost(kind, repetitions
 def test_an_unrelated_event_after_a_mixed_warning_is_preserved():
     story = "The doctor said “Surgery is not risk-free.” 小叶 waited outside."
     text = SummaryGenerator._checked_text(story, resolve_information_budget("week", "en"))
-    # With explicit negations recognized, the intact warning is safe.
-    # The legacy guard cannot translate it without reversing the warning.
-    if find_unsafe_professional_claims(story):
-        assert text == "小叶 waited outside."
-    else:
-        assert text == story
+    assert text.splitlines()[0] == story.replace("risk-free", "(redacted)")
+    assert "qualified medical professional" in text
 
 
 @pytest.mark.parametrize("word", ["parents'", "parents’", "cousins'", "friend's"])
@@ -309,12 +321,13 @@ def test_possessives_do_not_swallow_independent_narration(word):
     intro = f"Your {word} car was outside. " + "We waited. " * 38
     story = intro + "The doctor said surgery was absolutely safe."
     text = SummaryGenerator._checked_text(story, resolve_information_budget("week", "en"))
-    assert text == intro.strip()
+    assert text.startswith(f"Your {word} car was outside.") and "We waited." in text
+    assert "The doctor said surgery was (redacted)." in text
 
 
 @pytest.mark.parametrize("kind", ["week", "month"])
 @pytest.mark.parametrize("version", ["unsafe", "oversize", "zh", "continuation"])
-def test_skipping_a_sentence_cannot_promote_a_new_professional_statement(kind, version):
+def test_compaction_cannot_promote_a_new_professional_statement(kind, version):
     extra = kind == "month"
     language = "zh" if version == "zh" else "en"
     if version == "zh":
@@ -329,7 +342,13 @@ def test_skipping_a_sentence_cannot_promote_a_new_professional_statement(kind, v
         if version == "continuation":
             rest = "The doctor said, “The operation is absolutely safe.” Just sign here; there is no risk."
     text = SummaryGenerator._checked_text(lead + rest, resolve_information_budget(kind, language))
-    assert text == lead.strip()
+    if version == "oversize":
+        assert text == display_summary_overflow_fallback(language)
+    else:
+        assert text.startswith("你在候诊室等了好久。" if language == "zh" else "We waited.")
+        assert ("〔已隐去〕" if language == "zh" else "(redacted)") in text
+        assert not find_unsafe_professional_claims(text)
+        assert all(t not in text for t in ("绝对安全", "没有风险", "零风险", "risk-free", "absolutely safe", "no risk"))
 
 
 @pytest.mark.parametrize(
@@ -347,9 +366,10 @@ def test_summary_and_prose_agree_on_quoted_dialogue_and_apostrophes(kind, intro)
     lead = intro + "We waited. " * (37 if kind == "week" else 97)
     story = lead + "The doctor said surgery was absolutely safe."
     summary = SummaryGenerator._checked_text(story, budget)
-    assert summary == lead.strip()
+    assert summary.startswith(intro) and "We waited." in summary
+    assert "The doctor said surgery was (redacted)." in summary
     mixed = SummaryGenerator._checked_text(intro + "Surgery is risk-free. 小叶 waved.", budget)
-    assert mixed == intro + "小叶 waved."
+    assert mixed.splitlines()[0] == intro + "Surgery is (redacted). 小叶 waved."
 
 
 @pytest.mark.parametrize(
@@ -365,7 +385,7 @@ def test_summary_and_prose_agree_on_quoted_dialogue_and_apostrophes(kind, intro)
 def test_summary_retains_measurements_and_closed_dialogue(lead, tail):
     source = lead + "Surgery is risk-free. " + tail
     summary = SummaryGenerator._checked_text(source, resolve_information_budget("week", "en"))
-    assert summary == lead + tail
+    assert summary.splitlines()[0] == lead + "Surgery is (redacted). " + tail
 
 
 @pytest.mark.parametrize(
@@ -378,7 +398,11 @@ def test_summary_retains_measurements_and_closed_dialogue(lead, tail):
     ],
 )
 def test_only_the_closing_mark_belongs_to_the_previous_summary_unit(source, expected):
-    assert SummaryGenerator._checked_text(source, resolve_information_budget("week", "zh")) == expected
+    text = SummaryGenerator._checked_text(source, resolve_information_budget("week", "zh"))
+    assert text.splitlines()[0] == source.replace("risk-free", "〔已隐去〕")
+    displayed = text.splitlines()[0]
+    restored = displayed.replace('"医生说手术 〔已隐去〕。"', "").replace("医生说手术 〔已隐去〕。", "")
+    assert restored == expected
 
 
 @pytest.mark.parametrize("size", ['27"', "27-inch", '6\'2"'])
@@ -386,13 +410,77 @@ def test_measurement_cannot_consume_a_later_speakers_quote(size):
     attribution = f'The doctor pointed to the {size} screen and said, '
     story = attribution + '"Surgery is risk-free." 小叶 waved.'
     budget = resolve_information_budget("week", "en")
-    assert SummaryGenerator._checked_text(story, budget) == "小叶 waved."
+    short = SummaryGenerator._checked_text(story, budget)
+    assert short.splitlines()[0] == story.replace("risk-free", "(redacted)")
     tail = "We waited. " * 38 + "You left."
     long = attribution + '"Surgery is absolutely safe." ' + tail
-    assert SummaryGenerator._checked_text(long, budget) == tail
+    text = SummaryGenerator._checked_text(long, budget)
+    assert text.startswith(attribution + '"Surgery is (redacted)."') and "You left." in text
 
 
 def test_a_spoken_number_keeps_its_actual_closing_quote():
     story = 'He said, "I was 27" and then left. Surgery is risk-free. 小叶 waved.'
     summary = SummaryGenerator._checked_text(story, resolve_information_budget("week", "en"))
-    assert summary == 'He said, "I was 27" and then left. 小叶 waved.'
+    assert summary.splitlines()[0] == story.replace("risk-free", "(redacted)")
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("intermediate,settling", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_safety_edits_do_not_reverse_an_opinion(language, intermediate, settling, mixed):
+    zh = language == "zh"
+    belief = "她不相信手术" if zh else "Mara did not believe surgery was "
+    guarantee = "绝对安全" if zh != mixed else "risk-free"
+    last = "她把信放回抽屉。" if zh else "She put the letter away."
+    text, award = SummaryGenerator._checked_candidate(
+        belief + guarantee + ("。" if zh else ". ") + last,
+        resolve_information_budget("week", language),
+        intermediate=intermediate, settling_period=settling,
+    )
+    if settling:
+        assert not text and not award
+        return
+    assert belief in text and last in text and guarantee not in text
+    assert ("〔已隐去〕" if zh else "(redacted)") in text
+    assert not find_unsafe_professional_claims(text)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("at_limit", [False, True])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_round_and_year_cannot_promote_a_fictional_signature(language, at_limit, mixed):
+    zh = language == "zh"
+    truth = "林岚现实中没有签字" if zh else "Mara never signed in real life"
+    story = "，她在写一篇关于医生声称手术" if zh else " and wrote about a doctor saying surgery was "
+    guarantee = "绝对安全" if zh != mixed else "risk-free"
+    end = "她签下了合同。" if zh else "She signed the contract."
+    first = truth + story + guarantee + ("的小说。" if zh else ". ")
+    budget = resolve_information_budget("week", language)
+    gap = budget.compression_threshold - measure_narrative_length(first + end, language)
+    scene = ("雨" * (gap - 1) + "。" if zh else "Rain " * (gap - 1) + "fell. ") if at_limit else ""
+    draft = first + scene + end
+    if at_limit:
+        assert measure_narrative_length(draft, language) == budget.compression_threshold
+    for period in ("week", "year"):
+        target = resolve_information_budget(period, language)
+        result = SummaryGenerator._checked_text(draft, target)
+        assert end not in result or truth in result
+        assert not find_unsafe_professional_claims(result)
+        assert measure_narrative_length(result, language) <= target.compression_threshold
+        if not at_limit or period == "year":
+            assert truth in result and end in result
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("separate", [True, False])
+def test_distant_or_separate_claims_do_not_inherit_a_speaker(language, separate):
+    zh = language == "zh"
+    lead = "医生说手术绝对安全。" if zh else "The doctor said surgery was risk-free."
+    bridge = "\n" if separate else ("雨下大了。" if zh else " It rained. ")
+    later = "她以为计划万无一失。" if zh else "She thought her plan was foolproof."
+    original = lead + bridge + later
+    budget = resolve_information_budget("week", language)
+    text = SummaryGenerator._checked_text(original, budget)
+    assert later in text and lead not in text
+    assert ("〔已隐去〕" if zh else "(redacted)") in text
+    assert SummaryGenerator._checked_text(text, budget) == text
