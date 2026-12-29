@@ -158,3 +158,212 @@ async def test_english_word_boundary_preview_does_not_wait_for_the_provider_to_s
     finally:
         with character._cache_lock:
             character._opening_story_cache.pop(key, None)
+
+
+@pytest.mark.parametrize("language,claim,warning,mask", [
+    ("zh", "医生说这次手术并非零风险。", "有资质的医疗专业人士", "〔已隐去〕"),
+    ("zh", "医生说 the treatment was risk-free。", "有资质的医疗专业人士", "〔已隐去〕"),
+    ("en", "The doctor said it was not risk-free.", "qualified medical professional", "(redacted)"),
+    ("en", "The doctor said 手术零风险.", "qualified medical professional", "(redacted)"),
+])
+@pytest.mark.parametrize("intro", [False, True])
+async def test_claim_is_never_previewed_or_replayed_before_local_correction(
+    monkeypatch, language, claim, warning, mask, intro,
+):
+    from src.ai.professional_risk import find_unsafe_professional_claims
+
+    req = _request(language).model_copy(update={"life_vision": uuid4().hex})
+    key = character._build_opening_story_cache_key(req)
+    lead = ("你把书合上。" if language == "zh" else "You closed the book. ") if intro else ""
+    tail = "你收好报告。" if language == "zh" else " You put the report away."
+    try:
+        with _wire(monkeypatch, [lead, claim, tail]) as calls:
+            rows = await _events(await character.generate_opening_story(req))
+            replay = await _events(await character.generate_opening_story(req))
+        assert len(calls) == 1 and rows[-1][0] == "complete"
+        body = rows[-1][1]["full_story"]
+        assert body.startswith(lead) and tail in body
+        assert mask in body and warning in body and not find_unsafe_professional_claims(body)
+        assert claim not in body
+        assert "".join(text for kind, text in rows if kind == "story") == body
+        assert character._opening_story_cache[key]["result"] == body
+        assert replay == [("status", {"phase": "cached"}), ("story", body), rows[-1]]
+    finally:
+        with character._cache_lock:
+            character._opening_story_cache.pop(key, None)
+
+
+async def test_old_opening_cache_cannot_replay_a_raw_professional_guarantee(monkeypatch, opening):
+    import time
+
+    req, key = opening
+    with character._cache_lock:
+        character._opening_story_cache[key] = {
+            "timestamp": time.time(), "generating": False, "result": "医生说手术零风险。"
+        }
+    with _wire(monkeypatch, TAIL) as calls:
+        frames = await _events(await character.generate_opening_story(req))
+    assert frames[-1] == ("complete", {"full_story": TAIL}) and len(calls) == 1
+    assert all("零风险" not in str(value) for _, value in frames)
+
+
+@pytest.mark.parametrize("tail", [CUT, "点击存档。"])
+async def test_a_correction_never_masks_an_invalid_opening_tail(monkeypatch, opening, tail):
+    req, key = opening
+    with _wire(monkeypatch, ["医生说手术零风险。", tail]) as calls:
+        rows = await _events(await character.generate_opening_story(req))
+    assert len(calls) == 1 and rows[-1][0] == "error"
+    assert not any(kind in {"story", "complete"} for kind, _ in rows)
+    assert character._opening_story_cache[key]["result"] is None
+
+
+@pytest.mark.parametrize("start,end", [
+    ("zero", "risk"), ("no", "risk"), ("absolutely", "safe"),
+    ("guaranteed", "safe"), ("risk", "free"), ("completely", "legal"),
+])
+@pytest.mark.parametrize("lead,tail", [
+    ("The doctor said it was ", "."),
+    ("It was ", ", said the doctor."),
+])
+async def test_professional_phrase_split_at_a_word_boundary_has_the_same_final_text(
+    monkeypatch, start, end, lead, tail,
+):
+    first = lead + start + " "
+    last = end + tail
+    delivered = []
+    for reply in ([first, last], [first + last]):
+        req = _request("en").model_copy(update={"life_vision": uuid4().hex})
+        key = character._build_opening_story_cache_key(req)
+        try:
+            with _wire(monkeypatch, reply) as requests:
+                rows = await _events(await character.generate_opening_story(req))
+            assert len(requests) == 1 and rows[-1][0] == "complete"
+            final = rows[-1][1]["full_story"]
+            assert "(redacted)" in final and start + " " + end not in final
+            assert "".join(s for kind, s in rows if kind == "story") == final
+            assert character._opening_story_cache[key]["result"] == final
+            delivered.append(final)
+        finally:
+            with character._cache_lock:
+                character._opening_story_cache.pop(key, None)
+    assert delivered[0] == delivered[1]
+
+
+async def test_a_withheld_claim_does_not_bind_length_recovery_to_an_unseen_prefix(monkeypatch, opening):
+    req, key = opening
+    with _wire(monkeypatch, ["医生说手术零风险。", "雨" * 580 + "。"], TAIL, TAIL) as calls:
+        rows = await _events(await character.generate_opening_story(req))
+    assert rows[-1] == ("complete", {"full_story": TAIL})
+    assert character._opening_story_cache[key]["result"] == TAIL
+    assert all("零风险" not in str(value) for _, value in rows)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("lead,end", [
+    ("The doctor said ", "the surgery was risk-free"),
+    ("The doctor said ", "the surgery was risk-free but"),
+    ("She said ", "the surgery was risk-free"),
+    ("She said ", "the surgery was risk-free but"),
+    ("She said ", "the surgery was risk-free. She got up."),
+    ("She said ", "“Surgery is risk-free?” he then asked her"),
+])
+async def test_an_opening_correction_respects_the_same_word_preview_for_all_packet_sizes(
+    monkeypatch, lead, end,
+):
+    results = []
+    for packets in ([lead, end], [lead + end]):
+        req = _request("en").model_copy(update={"life_vision": uuid4().hex})
+        key = character._build_opening_story_cache_key(req)
+        try:
+            with _wire(monkeypatch, packets) as calls:
+                rows = await _events(await character.generate_opening_story(req))
+                replay = await _events(await character.generate_opening_story(req))
+            assert len(calls) == 1 and rows[-1][0] == "complete"
+            final = rows[-1][1]["full_story"]
+            assert "risk-free" not in final and "qualified medical professional" in final
+            assert "".join(data for kind, data in rows if kind == "story") == final
+            assert replay[-1] == rows[-1]
+            results.append(final)
+        finally:
+            with character._cache_lock:
+                character._opening_story_cache.pop(key, None)
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize("language,lead,tail", [
+    ("en", "It grew late; she said ", "the surgery was risk-free"),
+    ("en", "It grew late；she said ", "the surgery was risk-free but"),
+    ("en", "It grew late; she said ", "“Is surgery risk-free?” he asked"),
+    ("zh", "医生说几乎没有.", "..风险。"),
+    ("en", "The doctor said “几乎没有 ", "治疗风险。”"),
+    ("en", "The doctor said “几乎没有　", "治疗风险。”"),
+    ("en", "The doctor called it 几乎不存在 ", "风险."),
+    ("en", "She asked the doctor, “几乎没有 ", "什么风险吗？”"),
+    ("zh", "医生说几乎没有...", "风险。"),
+    ("zh", "几乎没有.", "..风险，医生这样说。"),
+])
+async def test_preview_cannot_bind_an_ambiguous_boundary_inside_a_correction(
+    monkeypatch, language, lead, tail,
+):
+    completed = []
+    for packets in ([lead, tail], [lead + tail]):
+        req = _request(language).model_copy(update={"life_vision": uuid4().hex})
+        key = character._build_opening_story_cache_key(req)
+        try:
+            with _wire(monkeypatch, packets) as calls:
+                rows = await _events(await character.generate_opening_story(req))
+            assert len(calls) == 1 and rows[-1][0] == "complete"
+            result = rows[-1][1]["full_story"]
+            assert ("〔已隐去〕" if language == "zh" else "(redacted)") in result
+            assert "".join(v for kind, v in rows if kind == "story") == result
+            assert character._opening_story_cache[key]["result"] == result
+            completed.append(result)
+        finally:
+            with character._cache_lock:
+                character._opening_story_cache.pop(key, None)
+    assert completed[0] == completed[1]
+
+
+@pytest.mark.parametrize("separator", [" ", "\t", "\n", "\u3000"])
+async def test_confirmed_sentence_survives_a_long_lookahead_packet(monkeypatch, separator):
+    req = _request("en").model_copy(update={"life_vision": uuid4().hex})
+    key = character._build_opening_story_cache_key(req)
+    intro = "Wind rose."
+    tail = " The lamps swung."
+    try:
+        with _wire(monkeypatch, [intro, separator + "rain " * 600 + "fell."], intro + tail) as calls:
+            rows = await _events(await character.generate_opening_story(req))
+            replay = await _events(await character.generate_opening_story(req))
+        assert [data for kind, data in rows if kind == "story"] == [intro, tail]
+        assert rows[-1] == replay[-1] == ("complete", {"full_story": intro + tail})
+        assert len(calls) == 2
+    finally:
+        with character._cache_lock:
+            character._opening_story_cache.pop(key, None)
+
+
+@pytest.mark.parametrize("language,command,tail,accepted", [
+    ("zh", "点击存档", "雨" * 580 + "停了。", "海面亮起灯火。"),
+    ("en", "Click End Turn to continue", "rain " * 600 + "fell.", "The lantern swung."),
+])
+@pytest.mark.parametrize("mark", [";", "；", ".", "。"])
+@pytest.mark.parametrize("split", [True, False])
+async def test_withheld_instruction_never_binds_an_opening_revision(
+    monkeypatch, language, command, tail, accepted, mark, split,
+):
+    req = _request(language).model_copy(update={"life_vision": uuid4().hex})
+    key = character._build_opening_story_cache_key(req)
+    intro = command + mark
+    first = [intro, " " + tail] if split else intro + " " + tail
+    try:
+        with _wire(monkeypatch, first, accepted, accepted) as calls:
+            rows = await _events(await character.generate_opening_story(req))
+            replay = await _events(await character.generate_opening_story(req))
+        assert len(calls) == 2
+        assert rows[-1] == replay[-1] == ("complete", {"full_story": accepted})
+        assert replay[0] == ("status", {"phase": "cached"})
+        assert [data for kind, data in rows if kind == "story"] == [accepted]
+        assert all(command not in str(data) for _, data in rows + replay)
+    finally:
+        with character._cache_lock:
+            character._opening_story_cache.pop(key, None)
