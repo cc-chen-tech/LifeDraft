@@ -281,8 +281,12 @@ class SavePointRepository:
             if not game:
                 return False
 
+            from src.services.image.collection_retirement import release_retired_images
+
+            game_id = int(save_point.game_id)
             db.delete(save_point)
             db.commit()
+            release_retired_images(db, game_id)
             return True
         finally:
             db.close()

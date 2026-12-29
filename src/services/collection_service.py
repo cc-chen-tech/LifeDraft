@@ -18,10 +18,11 @@ from src.api.schemas import (CharacterCollectionItem, CollectionResponse,
                              ItemCollectionItem, LandmarkCollectionItem)
 from src.ai.image_exceptions import ImageProviderError
 from src.database.models import Game
-from src.services.image.collection_keys import cancel_named_image_jobs, image_role, visible_card_images
+from src.services.image.collection_keys import cancel_named_image_jobs, image_role, locked_card_rows, visible_card_images
+from src.services.image.collection_retirement import retire_card_rows, retire_collection_images
 from src.services.image.reference_source import read_reference
 from src.services.image.ownership import (
-    ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game, snapshot_image_ids,
+    ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game,
 )
 from src.database.models import Image as ImageModel
 from src.game.state import PlayerState
@@ -798,9 +799,7 @@ class CollectionService:
             old_images = self.db.query(ImageModel).filter_by(
                 game_id=game_id, image_type="item", entity_name=item_name, is_active=True
             ).all()
-            for image in old_images:
-                retired.append(StoredImage.capture(image))
-                image.is_active = False
+            retired = retire_collection_images(self.db, game_id, old_images)
 
         # 创建新图片记录
         new_image = ImageModel(
@@ -1028,16 +1027,14 @@ class CollectionService:
             image_role(image_type),
             ImageModel.entity_name == entity_name,
         )
-        images = rows.populate_existing().with_for_update().all()
-        assets = [StoredImage.capture(image) for image in images]
-        retained = snapshot_image_ids(self.db, game_id, assets)
-        for image, asset in zip(images, assets):
-            if asset.image_id in retained:
-                image.is_active = False
-            else:
+        images = list(locked_card_rows(self.db, rows))
+        assets = retire_card_rows(self.db, game_id, images)
+        removable = {asset.image_id for asset in assets}
+        for image, _ in images:
+            if int(image.image_id) in removable:
                 self.db.delete(image)
         self.db.commit()
-        self.image_service.delete_image_files([a for a in assets if a.image_id not in retained])
+        self.image_service.delete_image_files(assets)
 
     def delete_item(
         self,

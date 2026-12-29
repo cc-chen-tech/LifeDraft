@@ -2,11 +2,11 @@
 
 import json
 from datetime import datetime
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Optional, cast
 
 from sqlalchemy import LargeBinary, Text, and_, case, func, or_, select
 from sqlalchemy import cast as sql_cast
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import InstrumentedAttribute, Query, Session, load_only
 from sqlalchemy.sql.elements import ColumnElement
 
 from src.database.models import (CollectionImageJob, Image, PortraitCandidateBatch,
@@ -84,6 +84,30 @@ def _card_values(image: Any, sqlite: bool) -> dict[str, Any]:
         if values["version"] is not None:
             values["version"] = int(values["version"])
     return values
+
+
+def locked_card_rows(db: Session, rows: Query[Image]) -> Iterator[tuple[Image, Optional[Image]]]:
+    """Lock by ID. Only decoded media may authorize file cleanup or reactivation."""
+    sqlite = db.get_bind().dialect.name == "sqlite"
+    raw = sql_cast(Image.metadata_json, LargeBinary) if sqlite else sql_cast(Image.metadata_json, Text)
+    records = rows.options(load_only(cast(InstrumentedAttribute[int], Image.image_id))).add_columns(
+        Image.game_id, Image.image_type, *_card_scalars(sqlite), raw.label("encoded"),
+        Image.is_active.is_(True).label("active"), Image.is_primary.is_(True).label("primary"),
+    ).with_for_update()
+    for row in records:
+        usable, metadata = _card_metadata(row.encoded)
+        if usable:
+            try:
+                fields = _card_values(row, sqlite)
+            except ValueError:
+                usable = False
+        if not usable:
+            yield row[0], None
+            continue
+        yield row[0], Image(
+            **fields, image_id=row[0].image_id, game_id=row.game_id, image_type=row.image_type,
+            metadata_json=metadata, is_active=row.active, is_primary=row.primary,
+        )
 
 
 def visible_card_images(
@@ -308,10 +332,13 @@ def cancel_named_image_jobs(db: Session, game_id: int, kind: str, name: str) -> 
 
 def detach_collection_images(db: Session, game_id: int, kind: str, name: str) -> None:
     # A new entry can reuse the name immediately after commit, before file cleanup.
+    from src.services.image.collection_retirement import retire_card_rows
+
     cancel_named_image_jobs(db, game_id, kind, name)
-    db.query(Image).filter(
+    rows = db.query(Image).filter(
         Image.game_id == game_id,
         image_role(kind),
         Image.entity_name == name,
         Image.is_active.is_(True),
-    ).update({"is_active": False}, synchronize_session=False)
+    )
+    retire_card_rows(db, game_id, locked_card_rows(db, rows))

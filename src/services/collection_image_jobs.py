@@ -32,6 +32,7 @@ from src.services.collection_service import (
 )
 from src.services.image import ImageContentError, ImageProviderServiceError
 from src.services.image.collection_keys import LANDMARK_PREFIX, visible_card_images
+from src.services.image.collection_retirement import retire_collection_images
 from src.services.image.ownership import (
     ImageWriteConflict,
     ImageWriteOrigin,
@@ -560,8 +561,8 @@ def _publish(
         previous = origin.reload(db, for_update=True)
         if previous is None:
             raise ImageWriteConflict()
-        previous.is_active = False
         if command.kind == "character" and origin.image.entity_key == "player_main":
+            previous.is_active = False
             batches = select(PortraitCandidateBatch.batch_id).where(
                 PortraitCandidateBatch.game_id == command.game_id,
                 PortraitCandidateBatch.user_id == command.user_id,
@@ -575,6 +576,8 @@ def _publish(
                 game_id=command.game_id, image_id=origin.image.image_id
             ).update({"image_id": asset.image_id}, synchronize_session=False)
             candidate.is_primary = previous.is_primary
+        else:
+            retire_collection_images(db, command.game_id, [previous])
     candidate.is_active = True
     job.source_scope = _scope(source.state)
     job.image_id, job.status, job.active_key = asset.image_id, "succeeded", None
