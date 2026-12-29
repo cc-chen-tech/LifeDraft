@@ -385,3 +385,37 @@ def test_a_duplicate_json_field_cannot_change_record_outcome() -> None:
     assert result["records"]["malformed"] == 1
     assert result["records"]["accepted"] == 1
     assert not result["deliveries"]
+
+
+@pytest.mark.parametrize("missing", ["usage_calls", "calls", "known_tokens"])
+def test_invalid_failure_in_same_group_disqualifies_complete_usage(missing: str) -> None:
+    broken = {**BASE, "outcome": "failed"}
+    del broken[missing]
+    report = run(BASE, broken, BASE | {"language": "en"})
+    assert report["records"]["invalid"] == 1
+    groups = {row["language"]: row["usage"] for row in report["deliveries"]}
+    assert groups["en"]["total_tokens"] == 33
+    assert groups["zh"]["known_tokens"] == 33
+    for field in ("tokens_per_success", "total_tokens", "cost_per_success", "prompt_tokens"):
+        assert groups["zh"][field] is None
+
+
+@pytest.mark.parametrize("conflict", [{"body_source": "template"}, {"prose_calls": 0}])
+def test_impossible_direct_delivery_does_not_inflate_the_rate(conflict: dict[str, Any]) -> None:
+    report = run(BASE | conflict)
+    assert report["records"]["invalid"] == 1
+    assert report["deliveries"] == []
+
+
+def test_options_between_files_and_unknown_options_do_not_echo_private_paths(tmp_path: Path) -> None:
+    files = [tmp_path / f"private-{n}.log" for n in range(2)]
+    for path in files:
+        path.write_text(json.dumps(BASE) + "\n", encoding="utf-8")
+    invalid = subprocess.run(
+        [sys.executable, str(SCRIPT), "--private-unknown", str(files[0])],
+        text=True, capture_output=True, cwd=ROOT, timeout=30,
+    )
+    assert invalid.returncode == 2
+    assert "private" not in invalid.stdout + invalid.stderr
+    data = run(args=(str(files[0]), *prices(tmp_path, RATE), str(files[1])))
+    assert data["records"]["accepted"] == 2

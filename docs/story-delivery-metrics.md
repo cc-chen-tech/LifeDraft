@@ -17,6 +17,8 @@ python -B scripts/story_delivery_report.py \
 
 ## 生成任务
 
+同一维度下出现无法校验的终局记录时，已观测到的 token 仍列在 `known_tokens`。该组完整用量、每次成功用量和费用保留 `null`，其他组独立计算。模板与保留首稿同时为真、没有正文请求却声称保留首稿等冲突记录计入 `invalid`。
+
 `deliveries` 按入口、语言、质量档位和实际请求的模型分组。多模型任务归入 `mixed`，无模型调用为 `none`。`first_day`、`daily`、`weekly`、`scheduled`、`regeneration` 分别表示首日、后续每日、周回合、预定事件和每日整章重生。`resume_options` 保留现有正文补选项，`existing` 复用已有事件。
 
 - `jobs` 统计已终结的工作任务。`delivered` 要求玩家存档写入成功，失败计入 `failed`。后台 `prefetch` 和按需恢复的 `demanded_prefetch` 单列，仅在领取成功且开始生成后计数。预取写入缓存计 `ready`，过期计 `stale`。这些任务均不计入玩家存档交付。

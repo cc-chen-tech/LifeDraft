@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, DecimalException
 from pathlib import Path
-from typing import Any, BinaryIO, Iterator, Optional
+from typing import Any, BinaryIO, Iterator, NoReturn, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.observability.story_delivery import EDITS, ENTRIES, MODELS, WAIT_SOURCES
@@ -144,6 +144,7 @@ class _Group:
     elapsed: list[float] = field(default_factory=list)
     delivered_ms: list[float] = field(default_factory=list)
     cost_millionths: Optional[Decimal] = Decimal(0)
+    invalid_usage: bool = False
 
     def add(self, r: dict[str, Any], price: Optional[_Price] = None) -> None:
         outcome = r["outcome"]
@@ -215,7 +216,10 @@ class _Group:
         n = len(self.elapsed)
         tokens = (
             c["known_tokens"]
-            if c["calls"] and c["usage_calls"] == c["calls"] and not c["incomplete"]
+            if c["calls"]
+            and c["usage_calls"] == c["calls"]
+            and not c["incomplete"]
+            and not self.invalid_usage
             else None
         )
         split = tokens is not None and not c["split_unknown"]
@@ -302,6 +306,10 @@ def _valid(r: dict[str, Any], producer: bool) -> bool:
         and r["calls"] >= r["prose_calls"] + r["validation_calls"] + r["option_calls"]
         and r["calls"] >= r["usage_calls"]
         and r["continuations"] <= r["prose_calls"]
+        and not (
+            r.get("first_retained") is True
+            and (not r["prose_calls"] or r.get("body_source") == "template")
+        )
         and (r["usage_calls"] > 0 or not r["known_tokens"])
         and type(r.get("truncated")) is bool
         and type(r.get("overlength")) is bool
@@ -354,7 +362,7 @@ def report(
         }
     )
     jobs: dict[tuple[str, ...], _Group] = defaultdict(_Group)
-    unpriced: set[tuple[str, ...]] = set()
+    invalid_groups: set[tuple[str, ...]] = set()
     waits: dict[tuple[str, ...], _Group] = defaultdict(_Group)
     for stream in streams:
         for r in _rows(stream):
@@ -380,9 +388,9 @@ def report(
                 continue
             if at is None or not _valid(r, producer):
                 records["invalid"] += 1
-                if producer and prices:
-                    # Excluding a malformed attempt can otherwise lower the estimate.
-                    unpriced.add(_key(r, PRODUCER))
+                if producer:
+                    # A malformed attempt can hide both cost and token usage.
+                    invalid_groups.add(_key(r, PRODUCER))
                 continue
             if producer:
                 key = _key(r, PRODUCER)
@@ -391,8 +399,8 @@ def report(
             else:
                 waits[_key(r, SUBSCRIBER)].add(r)
             records["accepted"] += 1
-    for key in unpriced.intersection(jobs):
-        jobs[key].cost_millionths = None
+    for key in invalid_groups.intersection(jobs):
+        jobs[key].invalid_usage = True
     return {
         "schema_version": 1,
         "records": records,
@@ -425,15 +433,21 @@ def _streams(files: list[Path]) -> Iterator[BinaryIO]:
             yield stream
 
 
+class _ReportParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse includes unexpected option names and paths in its errors.
+        self.exit(2, "Invalid report arguments. See --help.\n")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _ReportParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "files", nargs="*", type=Path, help="Non-overlapping app.log files. Omit for stdin."
     )
     parser.add_argument("--start", help="Inclusive ISO timestamp with timezone.")
     parser.add_argument("--end", help="Exclusive ISO timestamp with timezone.")
     parser.add_argument("--prices", type=Path, help="Optional local price schedule in JSON.")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     try:
         start = _instant(args.start) if args.start else None
         end = _instant(args.end) if args.end else None
