@@ -1366,3 +1366,50 @@ def test_slow_optional_person_cannot_expire_the_story(
         assert job["first_retained"] and job["repairs"] == job["rewrites"] == 0
         assert 0 < timeouts[0] <= 0.3
         assert all(timeouts[0] < timeout < 2.75 for timeout in timeouts[1:])
+
+
+@pytest.mark.parametrize("daily, stream", [(True, False), (False, True)])
+@pytest.mark.parametrize(
+    "missing", ["\ufeff", "\u200b\u200d", "\x01", "\ufe0f", "\u0301", "\u20dd", "\u115f\u1160\u3164\uffa0", None],
+)
+def test_edit_repairs_only_invisible_options(
+    game: Any, delivered: io.StringIO, client: Any, daily: bool, stream: bool, missing: str | None,
+) -> None:
+    from tests.story_edit_case import sse
+
+    updated = "于谦正沿石阶前往城楼。"
+    labels = ["查看石阶🧑\u200d🚒", "Cafe\u0301 표지판", missing or "🏮"]
+    offered = json.dumps({"options": [
+        {"text": text, "effects": {"mood": 1}, "likely_choice": i == 0}
+        for i, text in enumerate(labels)
+    ]})
+    replies = [updated] + ([JUDGE] if stream and not daily else []) + [offered]
+    if missing:
+        replies.append('{"options":[]}')
+    with choice_game(*replies, daily=daily) as (session, game_id, headers, calls):
+        source = session.game_loop.current_event
+        request = dict(
+            event_id=source.event_id, revision=source.revision, request_id="edit",
+            full_story=source.event_description, segment_to_replace="山路", user_instruction="改为石阶",
+        )
+        url = f"/api/games/{game_id}/rewrite" + ("-stream" if stream else "")
+        response = client.post(url, headers=headers, json=request)
+        assert response.status_code == 200
+        data = sse(response)[-1][1] if stream else response.json()
+        event = data["event"]
+        assert data["persisted"] and data["new_story"] == event["event_description"] == updated
+        texts = [o["text"] for o in event["options"]]
+        assert len(texts) == 3 and texts[:2] == labels[:2]
+        if missing:
+            assert any(c.isalnum() for c in texts[2])
+        else:
+            assert texts == labels
+        if daily:
+            assert sum(o["likely_choice"] for o in event["options"]) == 1
+        session.game_loop.load_game(snapshot(game_id, session.user_id))
+        assert session.game_loop.current_event.model_dump() == event
+        assert len(calls) == len(replies)
+    records = map(json.loads, delivered.getvalue().splitlines())
+    (job,) = (r for r in records if r["event"] == "story_delivery")
+    assert job["option_calls"] == 1 + int(bool(missing))
+    assert job["option_fallback"] is bool(missing) and job["prose_calls"] == 1
