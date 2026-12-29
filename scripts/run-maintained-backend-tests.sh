@@ -5,6 +5,7 @@ mode="${1:-test}"
 coverage_xml_path="${COVERAGE_XML_PATH:-coverage.xml}"
 
 maintained_tests=(
+  tests/test_story_delivery_report.py
   tests/test_story_transport_retries.py
   tests/test_provider_attempts.py
   tests/test_docker_compose_contract.py
@@ -31,14 +32,19 @@ maintained_tests=(
   tests/test_story_action_branch.py
   tests/test_generation_snapshot_contract.py
   tests/test_daily_worker_fence.py
+  tests/test_summary_provider_stop.py
   tests/test_weekly_choice_authority.py
   tests/test_weekly_choice_enrichment.py
   tests/test_story_edit_contracts.py
   tests/test_story_origin_generation.py
+  tests/test_character_provider_stop.py
+  tests/test_character_introduction_provider.py
   tests/test_ai_client_thinking_contract.py
   tests/test_daily_recommended_prefetch.py
   tests/test_daily_prefetch_commit.py
   tests/test_story_cache.py
+  tests/test_life_provider_stop.py
+  tests/test_life_summary_provider_scope.py
   tests/test_entity_collection_reliability_no_mock.py
   tests/test_entity_collection_reliability_db_no_mock.py
   tests/test_collection_entity_lifecycle_db_contracts.py
@@ -90,6 +96,7 @@ maintained_tests=(
   tests/test_collection_field_db_contract_no_mock.py
   tests/test_collection_assembly_contracts.py
   tests/test_collection_image_receipts.py
+  tests/test_collection_service_state_contracts.py
   tests/test_collection_shape_contracts.py
   tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py

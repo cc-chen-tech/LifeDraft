@@ -7,7 +7,7 @@
 import base64
 import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union
 from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
@@ -62,6 +62,12 @@ class CharacterInfo:
 # Direct callers consume a published ID. A worker needs the immutable identity
 # of the verified candidate until the publication transaction takes its lock.
 _ImageResult = Union[int, StoredImage]
+
+
+class _CardImage(TypedDict, total=False):
+    image_url: str
+    image_generated: bool
+    image_fingerprint: str
 
 
 class CollectionService:
@@ -171,7 +177,6 @@ class CollectionService:
             if name in added_names:
                 continue
             added_names.add(name)
-            image_url, image_generated = image_cache.get(name, (None, False))
             characters.append(
                 CharacterCollectionItem(
                     name=name,
@@ -183,8 +188,7 @@ class CollectionService:
                     gender=char_data.get("gender"),
                     occupation=char_data.get("occupation"),
                     personality_traits=char_data.get("personality_traits", []),
-                    image_url=image_url,
-                    image_generated=image_generated,
+                    **image_cache.get(name, {}),
                     description_generated=True,
                     can_delete=name.strip() not in protected_names,
                 )
@@ -247,7 +251,7 @@ class CollectionService:
         player_state: PlayerState,
         character_settings: Dict[str, Any],
         added_names: set[str],
-        image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
+        image_cache: Optional[Dict[str, _CardImage]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建主角信息。"""
         player_name = player_state.player_name or character_settings.get("player_name", "")
@@ -255,11 +259,9 @@ class CollectionService:
             return None
 
         added_names.add(player_name)
-        if image_cache is not None:
-            image_url, image_generated = image_cache.get(player_name, (None, False))
-        else:
-            image_url, image_generated = self._get_entity_image(
-                game_id, "character", player_name, player_name=player_name
+        if image_cache is None:
+            image_cache = self._get_entity_images_batch(
+                game_id, "character", entity_name=player_name, player_name=player_name
             )
 
         # 处理可能的嵌套字典
@@ -288,8 +290,7 @@ class CollectionService:
             gender=gender_val,
             occupation=occupation_val,
             personality_traits=character_settings.get("personality_traits", []),
-            image_url=image_url,
-            image_generated=image_generated,
+            **image_cache.get(player_name, {}),
             description_generated=True,
             can_delete=False,
         )
@@ -299,7 +300,7 @@ class CollectionService:
         game_id: int,
         person: Dict[str, Any],
         added_names: set[str],
-        image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
+        image_cache: Optional[Dict[str, _CardImage]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建关键人物信息。"""
         name = person.get("name", "")
@@ -307,10 +308,10 @@ class CollectionService:
             return None
         added_names.add(name)
 
-        if image_cache is not None:
-            image_url, image_generated = image_cache.get(name, (None, False))
-        else:
-            image_url, image_generated = self._get_entity_image(game_id, "character", name)
+        if image_cache is None:
+            image_cache = self._get_entity_images_batch(
+                game_id, "character", entity_name=name
+            )
 
         return CharacterCollectionItem(
             name=name,
@@ -323,8 +324,7 @@ class CollectionService:
             personality_traits=(
                 [person.get("personality", "")] if person.get("personality") else []
             ),
-            image_url=image_url,
-            image_generated=image_generated,
+            **image_cache.get(name, {}),
             description_generated=True,
             can_delete=False,
         )
@@ -334,7 +334,7 @@ class CollectionService:
         game_id: int,
         member: Dict[str, Any],
         added_names: set[str],
-        image_cache: Optional[Dict[str, Tuple[Optional[str], bool]]] = None,
+        image_cache: Optional[Dict[str, _CardImage]] = None,
     ) -> Optional[CharacterCollectionItem]:
         """构建家庭成员信息。"""
         name = member.get("name", "")
@@ -342,10 +342,10 @@ class CollectionService:
             return None
         added_names.add(name)
 
-        if image_cache is not None:
-            image_url, image_generated = image_cache.get(name, (None, False))
-        else:
-            image_url, image_generated = self._get_entity_image(game_id, "character", name)
+        if image_cache is None:
+            image_cache = self._get_entity_images_batch(
+                game_id, "character", entity_name=name
+            )
 
         return CharacterCollectionItem(
             name=name,
@@ -356,8 +356,7 @@ class CollectionService:
             gender=member.get("gender"),
             occupation=None,
             personality_traits=[],
-            image_url=image_url,
-            image_generated=image_generated,
+            **image_cache.get(name, {}),
             description_generated=True,
             can_delete=False,
         )
@@ -372,7 +371,6 @@ class CollectionService:
         # 批量获取所有 item 图片，避免 N+1 查询
         image_cache = self._get_entity_images_batch(game_id, "item")
         for name, item_data in player_state.items.items():
-            image_url, image_generated = image_cache.get(name, (None, False))
             items.append(
                 ItemCollectionItem(
                     name=name,
@@ -382,8 +380,7 @@ class CollectionService:
                     acquired_week=item_data.get("acquired_week", 0),
                     acquired_context=item_data.get("acquired_context", ""),
                     is_key_item=item_data.get("is_key_item", False),
-                    image_url=image_url,
-                    image_generated=image_generated,
+                    **image_cache.get(name, {}),
                     description_generated=item_data.get("description_generated", False),
                     metadata=item_data.get("metadata", {}),
                 )
@@ -400,7 +397,7 @@ class CollectionService:
         # 批量获取所有 landmark 图片，避免 N+1 查询
         image_cache = self._get_entity_images_batch(game_id, "landmark")
         for name, landmark_data in player_state.landmarks.items():
-            image_url, image_generated = image_cache.get(name, (None, False))
+            card = image_cache.get(name)
             landmarks.append(
                 LandmarkCollectionItem(
                     name=name,
@@ -412,33 +409,35 @@ class CollectionService:
                     last_appear_week=landmark_data.get("last_appear_week", 0),
                     context=landmark_data.get("context", ""),
                     is_key_location=landmark_data.get("is_key_location", False),
-                    image_url=image_url,
-                    image_generated=image_generated,
+                    image_url=card["image_url"] if card else None,
+                    image_generated=card is not None,
                     metadata=landmark_data.get("metadata", {}),
                 )
             )
         return landmarks
 
     def _get_entity_images_batch(
-        self, game_id: int, image_type: str, *, player_name: str = "",
-    ) -> Dict[str, Tuple[Optional[str], bool]]:
-        """批量读取卡片图片，按快照相同的身份和优先级选择。"""
-        return {
-            name: (self.image_service.get_image_url(image), True)
-            for _, name, image in visible_card_images(
-                self.db, game_id, image_type=image_type, player_name=player_name
-            )
-        }
+        self, game_id: int, image_type: str, *, player_name: str = "", entity_name: Optional[str] = None,
+    ) -> Dict[str, _CardImage]:
+        """Derive the URL and edit version from the same visible row."""
+        result: Dict[str, _CardImage] = {}
+        for _, name, image in visible_card_images(
+            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name
+        ):
+            card = _CardImage(image_url=self.image_service.get_image_url(image), image_generated=True)
+            if image_type in ("character", "item"):
+                card["image_fingerprint"] = StoredImage.capture(image).fingerprint()
+            result[name] = card
+        return result
 
     def _get_entity_image(
         self, game_id: int, image_type: str, entity_name: str, *, player_name: str = "",
     ) -> Tuple[Optional[str], bool]:
         """单卡片读取和列表使用同一查询。"""
-        for _, _, image in visible_card_images(
-            self.db, game_id, image_type=image_type, entity_name=entity_name, player_name=player_name
-        ):
-            return self.image_service.get_image_url(image), True
-        return None, False
+        card = self._get_entity_images_batch(
+            game_id, image_type, entity_name=entity_name, player_name=player_name
+        ).get(entity_name)
+        return (card["image_url"], True) if card else (None, False)
 
     def _extract_nested_value(self, value: Any, key: str) -> Any:
         """提取可能嵌套在字典中的值。"""

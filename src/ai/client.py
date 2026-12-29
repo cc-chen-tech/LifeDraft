@@ -272,6 +272,10 @@ class AIClient:
             )
             delay: Optional[float] = None
             with window.slot(self._semaphore, category):
+                # Queuing and continuation can outlive the requesting save. Check
+                # this call's owner before counting or dispatching any request.
+                if attempts.is_current is not None and not attempts.is_current():
+                    raise GenerationBudgetError("Provider request is no longer current")
                 timeout = window.timeout(request_timeout)
                 if timeout is not None:
                     params["timeout"] = timeout

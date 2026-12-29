@@ -15,6 +15,8 @@ from typing import Any, Callable, Optional, TypeVar, Union
 from uuid import uuid4
 
 from config.settings import settings
+from src.ai.generator import EventGenerator
+from src.ai.provider_attempts import PROVIDER_STOP_ERRORS, ProviderAttempts, ProviderWindow, retry_delay
 from src.database.life_summary_repository import prune_summaries, read_summary, remember_summary
 from src.services.life_summary_grounding import (
     build_grounded_fallback,
@@ -125,10 +127,15 @@ class LifeSummaryJob:
         if cached and validated_summary(cached, part, language=language) == cached:
             return key, cached
 
-        for _ in range(attempts):
-            if not current():
+        # A deadline disables automatic transport retries. Corrections, bounded
+        # backoff and any continuation must fit in this same evidence window.
+        timeout = settings.LIFE_SUMMARY_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
+        calls = ProviderAttempts(str(model), limit=attempts, is_current=current)
+        options = {"provider_attempts": calls} if isinstance(generator, EventGenerator) else {}
+        for attempt in range(attempts):
+            if calls.sent >= attempts or not current() or time.monotonic() >= deadline:
                 return None
-            timeout = settings.LIFE_SUMMARY_TIMEOUT_SECONDS
             try:
                 text = generator.generate_completion(
                     prompt=prompt,
@@ -137,9 +144,22 @@ class LifeSummaryJob:
                     temperature=0.4,
                     max_tokens=1600,
                     request_timeout=timeout,
-                    request_deadline=time.monotonic() + timeout,
+                    request_deadline=deadline,
                     thinking=False,
+                    **options,
                 )
+            except PROVIDER_STOP_ERRORS as exc:
+                logger.warning("Life summary provider failed (%s)", type(exc).__name__)
+                delay = retry_delay(exc, attempt)
+                if delay is None or delay > 60 or calls.sent >= attempts or attempt + 1 == attempts:
+                    return None
+                if not current():
+                    return None
+                try:
+                    ProviderWindow(None, deadline).backoff(delay)
+                except TimeoutError:
+                    return None
+                continue
             except Exception as exc:
                 logger.warning("Life summary request failed (%s)", type(exc).__name__)
                 continue
