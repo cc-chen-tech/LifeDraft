@@ -1393,7 +1393,7 @@ class StoryGenerator:
                                 if language == "zh"
                                 else "The revision failed length or paragraph checks."
                             ),
-                            repair_instruction=_build_shape_retry_instruction(final_shape_issues, candidate),
+                            repair_instruction=_build_shape_retry_instruction(final_shape_issues),
                         )
                     ],
                     attempts_used=provider_requests_used,
@@ -1419,10 +1419,23 @@ class StoryGenerator:
             return candidate
 
         def _build_shape_retry_instruction(
-            hard_shape_issues: list[str], candidate: str
+            hard_shape_issues: list[str], *, draft: Optional[str] = None
         ) -> str:
             if "story_too_long" in hard_shape_issues and narrative_budget is not None:
-                correction = draft_correction(candidate, narrative_budget)
+                if draft is None:
+                    # A fresh request has no source text to shorten or ending to preserve.
+                    goal = narrative_budget.length.revision_target // 4
+                    if language == "zh":
+                        return (
+                            f"根据本轮设定重新写一个紧凑的完整场景。写四个自然段，每段约{goal}字，含对白。"
+                            "从关键行动写起，省去支线，让情节自然收束。只返回完整正文。"
+                        )
+                    return (
+                        "Write a fresh, self-contained scene grounded in the current setting. "
+                        f"Use four paragraphs of about {goal} words each, dialogue included. "
+                        "Start with the main action, omit subplots and give the scene a complete ending."
+                    )
+                correction = draft_correction(draft, narrative_budget)
                 if language == "zh":
                     return "\n\n【篇幅与分段修正】" + correction + "只返回精简后的完整正文。"
                 return (
@@ -1610,11 +1623,17 @@ class StoryGenerator:
             story_text = None
             candidate_validation_score = 100.0
             harness_soft_warning_count = 0
+            length_restart = narrative_budget is not None and "story_too_long" in final_shape_issues
             final_shape_issues = []
             try:
-                attempt_prompt = prompt
+                generation_prompt = prompt
                 if retry_hint:
-                    attempt_prompt = prompt + f"\n\n[Retry Hint]\n{retry_hint}"
+                    generation_prompt += f"\n\n[Retry Hint]\n{retry_hint}"
+                # Spend the length hint on this fresh request, even if it returns no text.
+                # Subsequent repairs must refer solely to their attached draft.
+                if length_restart:
+                    retry_hint = None
+                attempt_prompt = prompt if length_restart else generation_prompt
 
                 current_temp = self._resolve_temperature(
                     attempt,
@@ -1631,7 +1650,7 @@ class StoryGenerator:
                     language=language,
                     generation_tracker=generation_tracker,
                     system_prompt=sys_prompt,
-                    user_prompt=attempt_prompt,
+                    user_prompt=generation_prompt,
                     temperature=current_temp,
                     max_tokens=active_max_tokens,
                     stream_callback=stream_callback,
@@ -1697,7 +1716,7 @@ class StoryGenerator:
                             if finding.code == "HIGH_CONFIDENCE_UNKNOWN_PERSON"
                         ),
                         shape_instruction=(
-                            _build_shape_retry_instruction(initial_shape_issues, story_text)
+                            _build_shape_retry_instruction(initial_shape_issues, draft=story_text)
                             if initial_shape_issues else ""
                         ),
                     )
@@ -1815,7 +1834,7 @@ class StoryGenerator:
                     logger.warning("Story shape validation failed count=%d", len(hard_shape_issues))
                     if status_callback:
                         status_callback("retry")
-                    instruction = _build_shape_retry_instruction(hard_shape_issues, story_text)
+                    instruction = _build_shape_retry_instruction(hard_shape_issues, draft=story_text)
                     repair_prompt = attempt_prompt + instruction
                     if "story_too_long" in hard_shape_issues and narrative_budget is not None:
                         limit_unit = (
@@ -1851,7 +1870,7 @@ class StoryGenerator:
                             + "; ".join(final_shape_issues + retry_quick_result.issues)
                         )
                 if final_shape_issues:
-                    retry_hint = _build_shape_retry_instruction(final_shape_issues, story_text)
+                    retry_hint = _build_shape_retry_instruction(final_shape_issues)
                     raise ValueError(
                         "Story shape validation failed: " + "; ".join(final_shape_issues)
                     )
@@ -1935,7 +1954,7 @@ class StoryGenerator:
                             + "; ".join(issues)
                         )
                     if repeat_retry_shape_issues:
-                        retry_hint = _build_shape_retry_instruction(repeat_retry_shape_issues, story_text)
+                        retry_hint = _build_shape_retry_instruction(repeat_retry_shape_issues)
                         raise ValueError(
                             "Story rewrite failed shape validation: "
                             + "; ".join(repeat_retry_shape_issues)
