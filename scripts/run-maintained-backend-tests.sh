@@ -5,8 +5,9 @@ mode="${1:-test}"
 coverage_xml_path="${COVERAGE_XML_PATH:-coverage.xml}"
 
 maintained_tests=(
-  tests/test_provider_attempts.py
   tests/test_story_transport_retries.py
+  tests/test_provider_attempts.py
+  tests/test_docker_compose_contract.py
   tests/test_story_policy_entry_contract.py
   tests/test_story_policy_shadow_contract.py
   tests/test_provider_read_deadline.py
@@ -54,6 +55,7 @@ maintained_tests=(
   tests/test_portrait_publication_ownership.py
   tests/test_round_illustration_contracts.py
   tests/test_scene_analysis_preflight.py
+  tests/test_image_facade_db_contracts.py
   tests/test_image_service_persistence_contracts.py
   tests/test_diagnostic_lifecycle.py
   tests/test_validation_evidence.py
@@ -83,6 +85,8 @@ maintained_tests=(
   tests/test_era_context_regnal_dates.py
   tests/test_continuity_ledger.py
   tests/test_collection_field_db_contract_no_mock.py
+  tests/test_collection_image_receipts.py
+  tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py
   tests/test_shift_left_e2e_contract_no_mock.py
   tests/test_choice_sse_stream_contracts.py

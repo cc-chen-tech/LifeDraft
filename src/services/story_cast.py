@@ -695,6 +695,7 @@ def prepare(
     *,
     projected: Optional[Record] = None,
     revision: Optional[int] = None,
+    lookup_only: bool = False,
 ) -> None:
     game, row = owned(db, user_id, context["game_id"])
     if not row or not row.enabled or row.revision != revision:
@@ -738,6 +739,11 @@ def prepare(
     plan = assign(roster, paragraphs, actors, narrator, position=position)
     context["cast_scope"] = row.scope
     context["cast_plan"] = plan
+    if lookup_only:
+        # Compute the same cache identity from a private actor snapshot. No
+        # actor, dialogue sample or paid voice reservation is written here.
+        design.plan_request(db, user_id, row, context, actors=actors)
+        return
     formal = context["source_type"] != "recommended_prefetch"
     if any(not p["speaker"] for group in plan["groups"] for p in group):
         # Keep the original plan for job deduplication. Changing the narrator

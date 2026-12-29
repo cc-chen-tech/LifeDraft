@@ -317,9 +317,13 @@ async function fetchJson<T>(url: string, options?: RequestInit & { timeout?: num
         });
       }
 
-      // ★ 404 未找到 - 对于场景图片查询，这是正常的未生成状态，不显示错误日志
-      if (response.status === 404 && url.includes('/images/scene/')) {
-        // 静默处理，前端会轮询直到图片生成完成
+      // Missing optional assets and a first listen are expected lookup misses.
+      // Preserve the status for fallback without reporting a playback failure.
+      if (response.status === 404 && (
+        url.includes('/images/scene/') ||
+        url === '/voice-reading/history-cast-cache' ||
+        url.startsWith('/voice-reading/progress?')
+      )) {
         throw Object.assign(new Error(errorMessage), {
           status: response.status,
           code: errorCode,
@@ -805,6 +809,14 @@ export const api = {
       }),
     requestReading: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
       fetchJson<StoryVoiceReadingResponse>('/voice-reading/read', {
+        timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
+        signal,
+        method: 'POST',
+        body: JSON.stringify(data),
+      }),
+    lookupHistoryCast: (data: StoryVoiceReadingRequest, signal?: AbortSignal) =>
+      fetchJson<StoryVoiceReadingResponse>('/voice-reading/history-cast-cache', {
+        timeout: STORY_VOICE_JOB_REQUEST_TIMEOUT_MS,
         signal,
         method: 'POST',
         body: JSON.stringify(data),

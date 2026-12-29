@@ -293,6 +293,15 @@ class StoryVoiceReadingService:
             allow_recommended_prefetch=False,
         )
 
+    def lookup_history_cast(
+        self, user_id: int, request: StoryVoiceReadingRequest
+    ) -> StoryVoiceReadingResponse:
+        if request.context.source_type != "history_round" or request.cast_revision is None:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Expected a history cast")
+        return self._request_reading(
+            user_id, request, allow_recommended_prefetch=False, lookup_only=True
+        )
+
     def request_recommended_prefetch(
         self,
         user_id: int,
@@ -315,6 +324,7 @@ class StoryVoiceReadingService:
         *,
         allow_recommended_prefetch: bool,
         projected: Optional[Dict[str, Any]] = None,
+        lookup_only: bool = False,
     ) -> StoryVoiceReadingResponse:
         if not is_supported_voice(request.voice_id):
             raise HTTPException(
@@ -370,7 +380,7 @@ class StoryVoiceReadingService:
         if request.cast_revision is not None:
             story_cast.prepare(
                 self.repository.db, user_id, context, paragraphs, request.voice_id,
-                projected=projected, revision=request.cast_revision,
+                projected=projected, revision=request.cast_revision, lookup_only=lookup_only,
             )
             cast_identity = ["cast-v5", context["cast_scope"], story_cast.fingerprint(
                 [context["cast_plan"], context.get("narration_plan")]
@@ -400,6 +410,20 @@ class StoryVoiceReadingService:
                 prior_plan = legacy.context_json.get("narration_plan")
                 if cast_identity or _solo_audio_key(provider, layout, request.speed, prior_plan) == layout:
                     job = legacy
+        if lookup_only:
+            # Stop before creation, retries, asset invalidation or publishing
+            # samples. Recommended previews still need a formal first read.
+            if (
+                job is None
+                or job.user_id != user_id
+                or job.status != "ready"
+                or job.context_json.get("source_type") == "recommended_prefetch"
+                or job.asset is None
+                or job.asset.status != "ready"
+                or not self._is_valid_cached_asset(job.asset)
+            ):
+                raise HTTPException(404, "History recording unavailable")
+            return self._reading_response(job, provider_metadata.provider, provider_metadata.model)
         if job is None:
             try:
                 job = self.repository.create_chapter_job(

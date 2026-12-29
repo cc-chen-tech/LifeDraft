@@ -107,15 +107,18 @@ def selected(actor: Record, phase: str, *, preview: bool = False) -> Optional[Re
     return {"id": design["id"], "pitch": max(-3, min(3, delta))}
 
 
-def plan_request(db: Session, user_id: int, row: StoryCast, context: Record) -> None:
+def plan_request(
+    db: Session, user_id: int, row: StoryCast, context: Record, *, actors: Optional[Record] = None,
+) -> None:
     if not row.design_limit or context["source_type"] == "recommended_prefetch":
         return
     limit = min(row.design_limit, allowance(db, user_id))
     if limit:
+        roster = row.actors if actors is None else actors
         roles = {
             key: {"phase": sound["phase"], "prompt": instructions(sound)}
             for key in context["cast_plan"]["voices"]
-            if (sound := active_recipe(row.actors.get(key, {})))
+            if (sound := active_recipe(roster.get(key, {})))
         }
         if roles:
             context["design_request"] = {"revision": row.revision, "limit": limit, "roles": roles}
