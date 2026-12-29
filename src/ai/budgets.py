@@ -502,6 +502,7 @@ def resolve_prompt_length_requirement(
     operation: Union[GenerationOperation, str] = GenerationOperation.GENERATE,
     original_length: Optional[int] = None,
     daily: bool = False,
+    first_day: bool = False,
 ) -> str:
     """Resolve prompt wording without duplicating product ranges in templates."""
     from config.feature_flags import get_feature
@@ -516,6 +517,19 @@ def resolve_prompt_length_requirement(
             localized_language,
             original_length=original_length,
         )
+        if (
+            daily and first_day
+            and budget.kind == NarrativeKind.ROUND
+            and budget.operation == GenerationOperation.GENERATE
+            and budget.language == "zh"
+            and budget.quality_level == "master"
+            and get_feature("compact_daily_opening_prompt")
+        ):
+            # One planning target. The actual limits and measured repair stay unchanged.
+            return (
+                f"按约{budget.length.target_min}字的短篇构思，聚焦一个场景，抉择出现就完整收束。"
+                f"含标点、忽略空白，绝不超过{budget.length.target_max}字。"
+            )
         requirement = format_length_requirement(budget)
         if daily:
             return f"{requirement} ({format_length_guard(budget)})"
