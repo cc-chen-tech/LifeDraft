@@ -17,7 +17,7 @@ from src.database.game_repository import GameRepository
 from src.database.models import CharacterPreset, Decision, Game, init_db
 from src.database.save_point_repository import SavePointRepository, SavePointSource
 from src.database.session_repository import SessionRepository
-from src.database.state_repository import StateRepository
+from src.database.state_repository import ProfileRevision, StateRepository
 from src.game.state import PlayerState
 
 logger = logging.getLogger(__name__)
@@ -120,6 +120,7 @@ class GameDatabase:
         player_state: "PlayerState",
         *,
         expected_event: Optional[GameEvent] = None,
+        expected_profile: Optional[ProfileRevision] = None,
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
         commit_guard: Optional[ContextManager[None]] = None,
@@ -128,6 +129,8 @@ class GameDatabase:
     ) -> bool:
         """保存游戏进度（更新最新状态）。"""
         checks: Dict[str, Any] = {"preserve_collection_access": True} if preserve_collection_access else {}
+        if expected_profile is not None:
+            checks["expected_profile"] = expected_profile
         return self._state_repo.save_game_progress(
             game_id, player_state, expected_event=expected_event,
             expected_state_id=expected_state_id, snapshot_guard=snapshot_guard,
@@ -140,6 +143,7 @@ class GameDatabase:
         user_id: int,
         player_state: "PlayerState",
         expected_revision: Optional[int] = None,
+        expected_profile: Optional[ProfileRevision] = None,
     ) -> bool:
         """Persist an origin rebase and invalidate its old media atomically."""
         return self._state_repo.save_story_origin_progress(
@@ -147,7 +151,13 @@ class GameDatabase:
             user_id,
             player_state,
             expected_revision=expected_revision,
+            expected_profile=expected_profile,
         )
+
+    def load_profile_source(
+        self, game_id: int, user_id: int,
+    ) -> Optional[tuple[Dict[str, Any], ProfileRevision]]:
+        return self._state_repo.load_profile_source(game_id, user_id)
 
     def load_saved_game(self, game_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         """加载已保存的游戏（验证用户权限）。"""

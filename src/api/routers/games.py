@@ -549,12 +549,13 @@ async def update_character_settings(
         game_session = session_store.get(game_id, user_id=user_id)
         require_confirmed_session(game_session)
         db = get_db()
-        state_data = db.load_saved_game(game_id, user_id)
-        if state_data is None:
+        source = db.load_profile_source(game_id, user_id)
+        if source is None:
             raise HTTPException(
                 status_code=404, detail="Game not found or not owned by user"
             )
 
+        state_data, version = source
         existing_settings = state_data.get("character_settings") or {}
         if not isinstance(existing_settings, dict):
             existing_settings = {}
@@ -584,7 +585,11 @@ async def update_character_settings(
         profile_refreshed = refresh_draft_profile(state_data, updated_state)
         player_state = PlayerState.from_dict(updated_state)
 
-        if not db.save_game_progress(game_id, player_state):
+        try:
+            saved = db.save_game_progress(game_id, player_state, expected_profile=version)
+        except StaleGameState as exc:
+            raise HTTPException(409, detail={"code": "character_settings_conflict"}) from exc
+        if not saved:
             raise HTTPException(status_code=500, detail="Failed to save character settings")
 
         settings_changed = (
@@ -633,10 +638,11 @@ async def replace_story_origin(
         game_session = session_store.get(game_id, user_id=user_id)
         require_confirmed_session(game_session)
         db = get_db()
-        state_data = db.load_saved_game(game_id, user_id)
-        if state_data is None:
+        source = db.load_profile_source(game_id, user_id)
+        if source is None:
             raise HTTPException(status_code=404, detail="Game not found or not owned by user")
 
+        state_data, version = source
         try:
             updated_state = rebase_draft_story_origin(
                 state_data,
@@ -657,17 +663,10 @@ async def replace_story_origin(
             raise HTTPException(status_code=422, detail={"code": str(exc)})
 
         player_state = PlayerState.from_dict(updated_state)
-        save_origin = getattr(db, "save_story_origin_progress", None)
         try:
-            saved = (
-                save_origin(
-                    game_id,
-                    user_id,
-                    player_state,
-                    expected_revision=req.expected_revision,
-                )
-                if callable(save_origin)
-                else db.save_game_progress(game_id, player_state)
+            saved = db.save_story_origin_progress(
+                game_id, user_id, player_state,
+                expected_revision=req.expected_revision, expected_profile=version,
             )
         except StoryOriginRevisionConflict:
             raise HTTPException(
