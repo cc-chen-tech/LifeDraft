@@ -6,8 +6,12 @@ from dataclasses import replace
 import re
 from typing import List, Mapping, Optional, Sequence
 
-from src.ai.budgets import format_information_budget_requirement, resolve_information_budget
-from src.ai.professional_risk import apply_professional_risk_guardrail
+from src.ai.budgets import (
+    format_information_budget_requirement,
+    measure_narrative_length,
+    resolve_information_budget,
+)
+from src.ai.professional_risk import guard_display_claims
 from src.ai.summary_generator import compact_display_summary, display_summary_overflow_fallback
 from src.ai.summary_quality import usable_summary
 from src.services.life_summary_parts import EVIDENCE_MAX_CHARS, Evidence, chapter, range_label
@@ -132,7 +136,7 @@ def build_life_summary_prompt(
 
 
 def build_grounded_fallback(
-    story_history: Sequence[StoryItem], start_week: int, end_week: int
+    story_history: Sequence[StoryItem], start_week: int, end_week: int, *, language: str = "zh",
 ) -> str:
     """Create a deterministic summary from complete representative event sentences."""
     entries = list(
@@ -166,7 +170,8 @@ def build_grounded_fallback(
     prefix = f"{range_label(start_week, end_week)}："
     if partial:
         prefix += "（历史摘录）"
-    body_limit = max(1, _summary_output_limit(story_history) - len(prefix) - len(caution))
+    limit = _summary_output_limit(story_history)
+    body_limit = max(1, limit - len(prefix) - len(caution))
     if excerpts:
         excerpt_limit = max(1, body_limit // len(excerpts))
         event_budget = replace(
@@ -192,7 +197,17 @@ def build_grounded_fallback(
     result = f"{prefix}{body}{caution}"
     if contains_authoritative_financial_state(result):
         return f"{prefix}相关经济处境有所变化。"
-    return result
+    # Both the original excerpts and the selected actions can come from
+    # old saves. Check their assembled text, including post-correction size.
+    guarded = guard_display_claims(result, language)
+    # Excerpt selection uses non-space characters in both languages.
+    # The absolute response cap still counts every character.
+    if (
+        not guarded or len(guarded) > _display_limit(language)
+        or measure_narrative_length(guarded, "zh") > limit
+    ):
+        return prefix + display_summary_overflow_fallback(language) + caution
+    return guarded
 
 
 def _ordinal_number(label: str) -> int:
@@ -301,12 +316,16 @@ def _unsupported_fact(summary: str, part: Evidence) -> bool:
     return bool(set(_NUMBER_PATTERN.findall(body)) - set(_NUMBER_PATTERN.findall(facts)))
 
 
+def _display_limit(language: str) -> int:
+    return 4096 if language == "en" else _LIFE_SUMMARY_OUTPUT_MAX_CHARS
+
+
 def validated_summary(summary: str, part: Evidence, *, language: str = "zh") -> Optional[str]:
     """Only a valid provider result may be cached or used by a parent stage."""
     if not isinstance(summary, str):
         return None
     summary = summary.strip()
-    limit = 4096 if language == "en" else _LIFE_SUMMARY_OUTPUT_MAX_CHARS
+    limit = _display_limit(language)
     if (
         not summary
         or len(summary) > limit
@@ -315,8 +334,8 @@ def validated_summary(summary: str, part: Evidence, *, language: str = "zh") -> 
         or _unsupported_fact(summary, part)
     ):
         return None
-    guarded = apply_professional_risk_guardrail(summary, language=language)
-    return guarded if len(guarded) <= limit else None
+    guarded = guard_display_claims(summary, language=language)
+    return guarded if guarded and len(guarded) <= limit else None
 
 
 def validate_or_fallback_life_summary(

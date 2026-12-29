@@ -9,7 +9,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from src.ai.professional_risk import apply_professional_risk_guardrail
+from src.ai.professional_risk import guard_display_claims
 from src.api.deps import (
     branch_replay_only,
     get_current_user_optional,
@@ -262,9 +262,10 @@ async def story_assistant_chat(
             game_loop.player_state,
             language=req.language,
         )
-        return StoryChatResponse(
-            reply=apply_professional_risk_guardrail(answer.reply, language=req.language)
-        )
+        reply = guard_display_claims(answer.reply, language=req.language)
+        if reply is None:
+            reply = AssistantGroundingService._fallback(req.language).reply
+        return StoryChatResponse(reply=reply)
     except HTTPException:
         raise
     except Exception as e:

@@ -27,6 +27,8 @@ maintained_tests=(
   tests/test_projection_game_language.py
   tests/test_regeneration_receipts.py
   tests/test_story_absolute_ceiling.py
+  tests/test_story_claim_correction.py
+  tests/test_story_display_claims.py
   tests/test_safety_delivery.py
   tests/test_professional_claim_scope.py
   tests/test_consistency_parser_contracts.py

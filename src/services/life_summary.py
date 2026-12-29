@@ -197,7 +197,9 @@ class LifeSummaryJob:
                     return
                 # Preserve the old short synchronous endpoint contract only.
                 self.fallback = True
-                text = build_grounded_fallback(history, part.start_week, part.end_week)
+                text = build_grounded_fallback(
+                    history, part.start_week, part.end_week, language=language,
+                )
             else:
                 key, text = value
                 self.checkpoints[key] = text
