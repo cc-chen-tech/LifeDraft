@@ -52,6 +52,7 @@ maintained_tests=(
   tests/test_portrait_publication_ownership.py
   tests/test_round_illustration_contracts.py
   tests/test_scene_analysis_preflight.py
+  tests/test_image_facade_db_contracts.py
   tests/test_image_service_persistence_contracts.py
   tests/test_diagnostic_lifecycle.py
   tests/test_validation_evidence.py
@@ -81,6 +82,8 @@ maintained_tests=(
   tests/test_era_context_regnal_dates.py
   tests/test_continuity_ledger.py
   tests/test_collection_field_db_contract_no_mock.py
+  tests/test_collection_image_receipts.py
+  tests/test_h3_scene_references.py
   tests/test_gate_contracts_no_mock.py
   tests/test_shift_left_e2e_contract_no_mock.py
   tests/test_choice_sse_stream_contracts.py

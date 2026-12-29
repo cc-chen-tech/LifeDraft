@@ -10,16 +10,17 @@ from sqlalchemy.orm import Session
 
 from config.prompts._helpers import _build_image_era_constraints
 from src.ai.image_client import ImageClient
+from src.services.image.reference_source import read_reference
 from src.ai.image_exceptions import (ContentInspectionError,
                                      ImageGenerationError,
                                      ImageProviderError)
 from src.database.models import Image as ImageModel
-from src.database.models import PortraitCandidateBatch, PortraitCandidateSlot
+from src.database.models import PortraitCandidateBatch
 from src.services.image import (ImageContentError, PortraitReferenceUnavailable,
                                 ImageProviderServiceError,
                                 ImageServiceError)
 from src.services.image.ownership import ImageWriteConflict, ImageWriteOrigin, StoredImage, lock_image_game
-from src.services.image_storage import ImageStorageService
+from src.services.image_storage import ImageStorageError, ImageStorageService
 from src.observability.diagnostics import emit_diagnostic
 
 logger = logging.getLogger(__name__)
@@ -397,29 +398,22 @@ class CharacterImageService:
         if extract_era_func:
             era = extract_era_func(char_settings) or "现代"
 
-        requires_reference = bool(metadata.get("batch_id")) or self.db.query(
-            PortraitCandidateSlot
-        ).filter_by(image_id=image_id).first() is not None
-        # The collection worker owns this session and rechecks the immutable
-        # origin during publication. Release its connection before storage I/O.
-        if defer_activation and expected_origin is not None:
-            self.db.close()
-        reference_url = None
         try:
-            image_data = self._get_image_data(original)
-            if requires_reference and not image_data:
-                raise ImageServiceError("参考图片为空")
+            if defer_activation and expected_origin is not None:
+                image_data = read_reference(self.db, self.storage_service, original, release_connection=True)
+            else:
+                image_data = self._get_image_data(original)
+            if not image_data:
+                raise PortraitReferenceUnavailable()
             ext = original.storage_path.rsplit(".", 1)[-1].lower()
             mime_type = "image/png" if ext == "png" else "image/jpeg"
             base64_data = base64.b64encode(image_data).decode("utf-8")
             reference_url = f"data:{mime_type};base64,{base64_data}"
             logger.info(f"Using current image as reference (base64, {len(image_data)} bytes)")
-        except Exception as e:
-            if requires_reference:
-                raise PortraitReferenceUnavailable() from e
-            logger.warning(
-                f"Failed to convert image to base64: {e}, will generate without reference"
-            )
+        except (OSError, ImageStorageError) as exc:
+            if defer_activation and expected_origin is not None:
+                raise ImageWriteConflict() from exc
+            raise PortraitReferenceUnavailable() from exc
 
         try:
             # ★ 修复：使用 keep_old_active=True 避免生成过程中的"空窗期"
@@ -537,8 +531,4 @@ class CharacterImageService:
             raise ImageServiceError(f"完全重新生成失败: {e}")
 
     def _get_image_data(self, image_model: ImageModel) -> bytes:
-        """获取图片二进制数据"""
-        return self.storage_service.get_image_data(
-            str(image_model.storage_path),  # type: ignore[arg-type]
-            str(image_model.storage_type) if image_model.storage_type else None,  # type: ignore[arg-type]
-        )
+        return read_reference(self.db, self.storage_service, image_model)
