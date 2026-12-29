@@ -20,6 +20,7 @@ from src.api.routers.gameplay.sse_helpers import (
 )
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import GenerationSnapshot, require_current_event
+from src.observability.story_delivery import SubscriberWait, operation_source
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -69,10 +70,17 @@ async def acknowledge_resume_view(
     return {"acknowledged": True}
 
 
-async def _require_saved_event(game_loop: Any, game_id: int, session: Any, event: Any) -> None:
+async def _require_saved_event(
+    game_loop: Any, game_id: int, session: Any, event: Any, wait: SubscriberWait, source: str,
+    *, regeneration_digest: Optional[str] = None,
+) -> None:
     try:
-        await asyncio.to_thread(require_current_event, game_loop, game_id, session, event)
+        await asyncio.to_thread(
+            require_current_event, game_loop, game_id, session, event,
+            regeneration_digest=regeneration_digest,
+        )
     except EventGenerationConflict as exc:
+        wait.finish(source, "failed")
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
@@ -163,7 +171,9 @@ async def generate_event(
 
         event = game_loop.current_event
         if event and event.options:
-            await _require_saved_event(game_loop, game_id, session, event)
+            wait = SubscriberWait(game_loop, "sse")
+            source = "replayed" if last_event_id is not None else "existing"
+            await _require_saved_event(game_loop, game_id, session, event, wait, source)
             try:
                 from src.services.daily_recommended_prefetch import (
                     ensure_daily_recommended_prefetch,
@@ -178,11 +188,11 @@ async def generate_event(
                 logger.exception("Failed to resume daily recommended prefetch")
             if last_event_id is not None:
                 stream = replay_cached_then_complete(
-                    session, last_event_id, event, game_loop=game_loop, game_id=game_id
+                    session, last_event_id, event, game_loop=game_loop, game_id=game_id, wait=wait
                 )
             else:
                 stream = return_existing_event(
-                    event, game_loop=game_loop, game_id=game_id, session=session
+                    event, game_loop=game_loop, game_id=game_id, session=session, wait=wait
                 )
         else:
             stream = stream_round_event(
@@ -226,9 +236,10 @@ async def generate_event_sync(
     if game_loop.is_game_over():
         raise HTTPException(status_code=400, detail="Game is already over")
 
+    wait = SubscriberWait(game_loop, "sync")
     event = game_loop.current_event
     if event and event.options:
-        await _require_saved_event(game_loop, game_id, session, event)
+        await _require_saved_event(game_loop, game_id, session, event, wait, "existing")
         try:
             from src.services.daily_recommended_prefetch import (
                 ensure_daily_recommended_prefetch,
@@ -241,39 +252,53 @@ async def generate_event_sync(
             )
         except Exception:
             logger.exception("Failed to resume daily recommended prefetch")
+        wait.finish("existing")
         return event.model_dump()
 
     try:
         prefetched_event = await wait_for_demanded_daily_prefetch(game_loop, game_id)
     except asyncio.TimeoutError as exc:
+        wait.finish("prefetch", "timeout")
         raise HTTPException(
             status_code=504,
             detail="Recommended next-day generation is still running; reconnect to continue waiting",
         ) from exc
     if prefetched_event is not None:
-        await _require_saved_event(game_loop, game_id, session, prefetched_event)
+        await _require_saved_event(game_loop, game_id, session, prefetched_event, wait, "prefetch")
+        wait.finish("prefetch")
         return prefetched_event.model_dump()
 
     try:
-        operation, _ = get_or_start_round_event_generation(game_loop, game_id, session)
+        operation, started = get_or_start_round_event_generation(game_loop, game_id, session)
     except EventGenerationConflict as exc:
+        wait.finish("unresolved", "failed")
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    source = operation_source(operation, started)
     try:
         snapshot = await wait_for_event_generation(operation)
     except asyncio.TimeoutError as exc:
+        wait.finish(source, "timeout")
         raise HTTPException(
             status_code=504,
             detail="Event generation is still running; reconnect to continue waiting",
         ) from exc
 
+    if snapshot.replayed:
+        source = "replayed"
     if snapshot.status == "failed":
+        wait.finish(source, "failed")
         stale = (snapshot.failure or {}).get("code") == "STALE_EVENT_REVISION"
         raise HTTPException(
             status_code=409 if stale else 503,
             detail=snapshot.error or "Event generation failed",
         )
     if snapshot.result is None:
+        wait.finish(source, "failed")
         raise HTTPException(status_code=503, detail="Event generation returned no result")
-    await _require_saved_event(game_loop, game_id, session, snapshot.result)
+    await _require_saved_event(
+        game_loop, game_id, session, snapshot.result, wait, source,
+        regeneration_digest=operation.key.regeneration_digest,
+    )
+    wait.finish(source)
     return snapshot.result.model_dump()

@@ -61,7 +61,9 @@ class JsonLogFormatter(logging.Formatter):
             ),
         }
         from src.observability.diagnostics import context_metadata, exception_metadata
-        payload.update(context_metadata())
+        # Delivery rollups deliberately omit all request and player identities.
+        if record.name != "story.delivery":
+            payload.update(context_metadata())
         payload.update(source_file=Path(record.pathname).name, source_function=record.funcName, source_line=record.lineno)
         for key, value in record.__dict__.items():
             if key in _BUILTIN_LOG_RECORD_FIELDS or key.startswith("_"):

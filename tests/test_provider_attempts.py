@@ -165,6 +165,8 @@ def tracker_for(quality: str = "expert", **limits: Any) -> GenerationCallTracker
 def test_retry_counts_only_usage_reported_by_each_request(
     endpoint: Endpoint, streamed: bool, success_reports: bool
 ) -> None:
+    from src.observability.story_delivery import delivery_scope
+
     failed = {
         "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
         "prompt_cache_hit_tokens": 3, "prompt_cache_miss_tokens": 7,
@@ -179,13 +181,18 @@ def test_retry_counts_only_usage_reported_by_each_request(
         Reply(usage=succeeded if success_reports else None),
     ])
     tracker = tracker_for()
-    assert endpoint.client.call(
-        "system", "user", generation_tracker=tracker,
-        stream_callback=[].append if streamed else None,
-    ) == "finished."
-    assert len(endpoint.requests) == tracker.total_calls == 2
+    with delivery_scope(None, "opening", language="zh") as delivery:
+        assert endpoint.client.call(
+            "system", "user", generation_tracker=tracker,
+            stream_callback=[].append if streamed else None,
+        ) == "finished."
+        delivery.finish("delivered")
+    assert len(endpoint.requests) == tracker.total_calls == delivery.counts.calls == 2
     assert [r["token_usage"] for r in endpoint.events] == [failed, succeeded if success_reports else None]
     assert private not in json.dumps(endpoint.events)
+    assert delivery.counts.usage_calls == (2 if success_reports else 1)
+    assert delivery.counts.known_tokens == (19 if success_reports else 12)
+    assert delivery.counts.uncached_prompt_tokens == (11 if success_reports else None)
 
 
 @pytest.mark.parametrize("fields,expected", [
@@ -768,6 +775,7 @@ def test_provider_filter_keeps_its_category_after_a_nested_call(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from src.observability.story_delivery import delivery_scope
     from src.observability.story_policy_shadow import _PENDING
 
     monkeypatch.setenv("STORY_POLICY_SHADOW_PERCENT", "100")
@@ -780,10 +788,13 @@ def test_provider_filter_keeps_its_category_after_a_nested_call(
         tracker.consume(nested)
         assert endpoint.client.call("s", "nested", generation_tracker=tracker) == "finished."
 
-    with pytest.raises(ValueError, match="finish reason"):
-        endpoint.client.call("s", "outer", stream_callback=on_chunk, generation_tracker=tracker)
+    with delivery_scope(tracker.budget, "daily") as job:
+        with pytest.raises(ValueError, match="finish reason"):
+            endpoint.client.call("s", "outer", stream_callback=on_chunk, generation_tracker=tracker)
     assert [e["budget_category"] for e in endpoint.events] == [nested, outer]
-    assert tracker.total_calls == len(endpoint.requests) == 2
+    assert job.counts.calls == tracker.total_calls == len(endpoint.requests) == 2
+    assert job.counts.prose_calls == job.counts.option_calls == 1
+    assert job.counts.usage_calls == 0 and job.counts.uncached_prompt_tokens is None
     _PENDING.join()
     pairs = [
         record.__dict__["event_data"]

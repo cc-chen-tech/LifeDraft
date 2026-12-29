@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from contextlib import contextmanager
@@ -103,7 +104,8 @@ def _wire(monkeypatch, *replies):
 
 
 @pytest.mark.parametrize("age", [0, 75])
-async def test_only_one_active_opening_survives_disconnect_and_reconnect(monkeypatch, age):
+async def test_only_one_active_opening_survives_disconnect_and_reconnect(monkeypatch, age, caplog):
+    caplog.set_level(logging.INFO, logger="story.delivery")
     req = _request()
     key = character._build_opening_story_cache_key(req)
     release = threading.Event()
@@ -128,6 +130,11 @@ async def test_only_one_active_opening_survives_disconnect_and_reconnect(monkeyp
     assert "".join(s for event, s in rows if event == "story") == expected
     assert rows[-1] == again[-1] == ("complete", {"full_story": expected})
     assert again[0] == ("status", {"phase": "cached"})
+    records = [r for r in caplog.records if r.name == "story.delivery"]
+    jobs = [r for r in records if r.event == "story_delivery"]
+    assert len(jobs) == jobs[0].calls == jobs[0].prose_calls == 1
+    # The first reader disconnected before reaching a terminal result.
+    assert [r.source for r in records if r.event == "story_wait"] == ["shared", "existing"]
 
 
 async def test_replaced_opening_cannot_publish_or_overwrite_a_newer_result(monkeypatch):
@@ -207,7 +214,10 @@ async def test_all_subscriber_callbacks_run_after_cache_commit_and_unlock(error)
 
 
 @pytest.mark.parametrize("language,recovered", [("zh", "于谦在城门边展开了舆图。"), ("en", "Mara unfolded the map.")])
-async def test_opening_outage_delivers_once_then_allows_model_recovery(monkeypatch, language, recovered):
+async def test_opening_outage_delivers_once_then_allows_model_recovery(
+    monkeypatch, language, recovered, caplog
+):
+    caplog.set_level(logging.INFO, logger="story.delivery")
     req = _request(language)
     key = character._build_opening_story_cache_key(req)
     with _wire(monkeypatch, 400, recovered) as calls:
@@ -220,6 +230,12 @@ async def test_opening_outage_delivers_once_then_allows_model_recovery(monkeypat
     assert second[-1] == third[-1] == ("complete", {"full_story": recovered})
     assert third[0] == ("status", {"phase": "cached"})
     assert len(calls) == 2 and all(call["stream"] for call in calls)
+    records = [r for r in caplog.records if r.name == "story.delivery"]
+    jobs = [r for r in records if r.event == "story_delivery"]
+    assert [(job.body_source, job.calls) for job in jobs] == [("template", 1), ("model", 1)]
+    assert [r.source for r in records if r.event == "story_wait"] == [
+        "generated", "generated", "existing"
+    ]
 
 
 @pytest.mark.parametrize("timeout", [10.0, 180.0])

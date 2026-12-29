@@ -20,6 +20,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, TextIO, Union
 
+from .story_delivery import observe_model
+
 
 @dataclass(frozen=True)
 class ModelCallContext:
@@ -343,6 +345,7 @@ def emit_model_call(
     if budget_category is not None:
         payload["budget_category"] = budget_category
     from .diagnostics import context_metadata, exception_metadata
+    observe_model(payload)
     identity = context_metadata()
     for key in ("user_id", "game_id", "job_id", "job_type", "segment_index", "attempt_id"):
         payload[key] = identity.get(key)
