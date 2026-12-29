@@ -151,7 +151,11 @@ def _negative_subject(
         if i > relative and (tag in {"d", "ad", "r", "zg"} or separates):
             return None, False
         if action and i + 2 < relative and (tag in {"d", "ad", "zg"} or separates):
-            # Two coordinated predicates may share an object in a modifier.
+            # An actor before the predicate can govern the entire modifier.
+            # POS tags cannot tell a reported assertion from a nested action.
+            # Preserve the statement for review instead of exempting it.
+            if i == 1 and tokens[0][1] in {"n", "r"}:
+                return subject, True
             if word not in ("都", "也"):
                 if i > 1 and (separates or tokens[0][1] == "v" and tokens[i - 1][1] == "n"):
                     return subject, True

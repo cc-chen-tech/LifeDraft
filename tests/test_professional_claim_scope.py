@@ -554,3 +554,21 @@ def test_a_notice_preserves_the_boundary_with_the_previous_sentence(blank):
     assert text.endswith(claim) and text.count("professional guarantee") == 1
     assert not find_unsafe_professional_claims(text)
     assert apply_professional_risk_guardrail(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "医生说没有任何患者立即开始服用的药物不是绝对安全的。",
+    "医生说没有任何患者立即开始长期服用的药物不是绝对安全的。",
+    "律师说没有任何企业立即开始执行的条款不是完全合法的。",
+    "律师说没有任何他马上决定执行的合同不是完全合法的。",
+])
+def test_a_modifier_with_an_actor_is_not_a_separate_condition(text):
+    from src.ai.professional_risk import shadow_claim_action
+
+    assert find_unsafe_professional_claims(text)
+    assert "unsafe_professional_guarantee" in quick_validate_story(text, language="zh").issues
+    assert shadow_claim_action(text) in {"notice", "correction"}
+    corrected = normalize_generated_story(text, language="zh")
+    assert text.partition("任何")[2].partition("不是")[0] in corrected
+    assert not find_unsafe_professional_claims(corrected)
+    assert normalize_generated_story(corrected, language="zh") == corrected
