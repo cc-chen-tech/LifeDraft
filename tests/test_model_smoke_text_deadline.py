@@ -275,8 +275,8 @@ def test_narrower_call_timeout_remains_active_under_outer_limit():
 
 
 def test_unaffordable_option_backoff_does_not_pass_on_local_fill():
-    with text_endpoint((*NORMAL[:2], 429, STRUCTURED), retry_ms=2000) as (gen, requests, events, _):
-        result = run_check(gen)
+    with text_endpoint((*NORMAL[:2], 429, STRUCTURED), retry_ms=8000) as (gen, requests, events, _):
+        result = run_check(gen, PROMPT_DEADLINE)
         assert result["outcome"] == "failed" and result["error_kind"] == "timeout"
         assert result["error_message"] == "ProviderBackoffTimeout"
         assert len(requests) == len(events) == 3
