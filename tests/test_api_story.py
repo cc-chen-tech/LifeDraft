@@ -445,12 +445,25 @@ class TestRegenerateStreamSSE:
             assert "generate_missing" in result and "event: complete" in result
             assert len(calls) == 3 and loop.current_event.event_description == PROSE
 
-    def test_regenerate_stream_handles_empty_result(self, client):
-        with saved_story(*([("", "stop")] * 6), daily=False) as (game_id, user, loop, calls):
+    @pytest.mark.parametrize("empty, reason", [("", "stop"), ("  \n  ", "stop"), ("", "length")])
+    def test_regenerate_stream_handles_empty_result(self, client, empty, reason):
+        with saved_story(*([(empty, reason)] * 6), daily=False) as (game_id, user, loop, calls):
             original = loop.current_event.model_dump()
             result = _regenerate(client, game_id, user)
             assert "event: error" in result and "EMPTY_OUTPUT" in result
-            assert calls and loop.current_event.model_dump() == original
+            assert "event: complete" not in result and "RETRY_EXHAUSTED" not in result
+            assert len(calls) == 3 and loop.current_event.model_dump() == original
+
+    @pytest.mark.parametrize("empty, reason", [("", "stop"), ("  ", "stop"), ("", "length")])
+    def test_empty_review_does_not_start_another_story(self, client, empty, reason):
+        with saved_story(GENERATION[0], (empty, reason), *GENERATION, daily=False) as (
+            game_id, user, loop, calls,
+        ):
+            original = loop.current_event.model_dump()
+            result = _regenerate(client, game_id, user)
+            assert "event: error" in result and "VALIDATION_SERVICE_ERROR" in result
+            assert "event: complete" not in result and len(calls) == 2
+            assert loop.current_event.model_dump() == original
 
     def test_regenerate_stream_handles_no_options(self, client):
         responses = [*GENERATION[:2], ('{"options":[]}', "stop"), GENERATED_OPTIONS_REPLY]

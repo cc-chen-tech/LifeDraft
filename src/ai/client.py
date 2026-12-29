@@ -119,6 +119,10 @@ class InvalidResponseMessage(ValueError):
     """The provider returned a choice without a usable assistant message."""
 
 
+class InvalidResponseEmptyText(InvalidResponseMessage):
+    """The provider returned no usable text at the start of an answer."""
+
+
 @dataclass
 class _Completion:
     response: Any = field(repr=False)
@@ -630,7 +634,7 @@ class AIClient:
             # A continuation requires an actual prefix. Empty success is
             # neither a story nor permission to publish a detached suffix.
             if not continuation_index and part.finish_reason in ("stop", "length") and not content.strip():
-                raise InvalidResponseMessage("Invalid response text")
+                raise InvalidResponseEmptyText("Invalid response: empty output")
 
             if part.finish_reason == "length" or (
                 continuation_index and (part.finish_reason != "stop" or not content.strip())
