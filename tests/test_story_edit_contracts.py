@@ -587,7 +587,9 @@ def test_weekly_choice_cannot_settle_replaced_options_by_index(client, route, so
         response = client.post(f"{root}/{route}", json={"option_index": 0, **source}, headers=headers)
         if route == "choice":
             frames = sse(response)
-            assert frames[-1] == ("error", {"error": "stale_event_revision"})
+            assert frames[-1] == ("error", {
+                "error": "stale_event_revision", "code": "STALE_EVENT_REVISION", "status": 409,
+            })
             assert not any(kind in ("story", "complete") for kind, _ in frames)
         else:
             assert response.status_code == 409 and response.json()["detail"] == "stale_event_revision"

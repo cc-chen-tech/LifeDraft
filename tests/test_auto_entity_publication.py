@@ -13,6 +13,7 @@ from src.api.session_store import session_store
 from src.database.collection_snapshot import read_collection_images
 from src.database.models import CollectionImageJob, GameState, Image, SceneImage, SessionLocal
 from src.database.singletons import get_game_db
+from src.database.state_repository import StaleGameState
 from src.game.round.illustration_service import RoundIllustrationService
 from src.services.collection_image_jobs import ImageCommand
 from src.services.image import scene_references
@@ -73,6 +74,11 @@ def test_automatic_publication(automatic_images, request, slow_models, kind, nam
                 db.get(GameState, point).collection_images = None
         if mode == "different":
             state.current_event_data = _event(story, "new")
+            # Replacing a published first menu requires a new click revision.
+            # An ID change alone cannot distinguish the old bare choice index.
+            with pytest.raises(StaleGameState, match="stale_event_revision"):
+                database.save_game_progress(game, state)
+            state.current_event_data["revision"] = 2
             assert database.save_game_progress(game, state)
         # Use a separate SQLite connection while the actual SDK call is in flight.
         engine = create_engine(SessionLocal.kw["bind"].url)

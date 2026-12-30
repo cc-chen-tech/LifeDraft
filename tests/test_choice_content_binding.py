@@ -220,8 +220,12 @@ async def test_replay_only_when_older_menus_agree_with_the_receipt(mode, provide
 
 @pytest.mark.parametrize("provider", [REGULAR], indirect=True)
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("damage", ["long", "wrong_type"])
-async def test_damaged_daily_receipt_has_a_public_error_only(provider, stream, damage, caplog):
+@pytest.mark.parametrize("bound", [True, False])
+@pytest.mark.parametrize("damage", [
+    "long", "wrong_type", "missing", "empty", "body", "order", "effects", "choice", "date",
+    "relationships_list",
+])
+async def test_damaged_daily_receipt_has_a_public_error_only(provider, stream, damage, caplog, bound):
     from copy import deepcopy
     from src.database.models import GameState
 
@@ -231,7 +235,9 @@ async def test_damaged_daily_receipt_has_a_public_error_only(provider, stream, d
         body = dict(action("choice"), revision=1)
         path = f"/api/games/{game}/choice"
         async with client(user) as api:
-            initial = await api.post(path + "-sync", json=body)
+            event = session_store.get(game, user).game_loop.current_event
+            headers = {SOURCE: story_source_digest(event)} if bound else {}
+            initial = await api.post(path + "-sync", json=body, headers=headers)
             assert initial.status_code == 200
             session_store.get(game, user).game_loop._daily_postprocessor.shutdown(wait=True)
             with SessionLocal.begin() as db:
@@ -240,12 +246,28 @@ async def test_damaged_daily_receipt_has_a_public_error_only(provider, stream, d
                 receipt = changed["day_history"][-1]
                 if damage == "long":
                     receipt["options"][0]["text"] = marker + "x" * 210
+                elif damage == "missing":
+                    receipt.pop("options")
+                elif damage == "empty":
+                    receipt["options"] = []
+                elif damage == "body":
+                    receipt["event_description"] = marker
+                elif damage == "order":
+                    receipt["options"].reverse()
+                elif damage == "effects":
+                    receipt["options"][-1]["effects"] = {"mood": 5}
+                elif damage == "relationships_list":
+                    receipt["options"][0]["effects"]["relationships"] = []
+                elif damage == "date":
+                    receipt["story_date"] = "1421-04-10"
+                elif damage == "choice":
+                    receipt["choice"] = marker
                 else:
                     receipt["options"] = [marker]
                 row.state_json = changed
             reload_session()
             after, count = snapshots(game), len(requests)
-            replay = await api.post(path if stream else path + "-sync", json=body)
+            replay = await api.post(path if stream else path + "-sync", json=body, headers=headers)
             _rejected(replay, stream)
             assert marker not in replay.text and marker not in caplog.text
             assert "validation error" not in replay.text
@@ -292,3 +314,75 @@ async def test_late_conflict_after_weekly_prose_finishes_with_a_public_error(pro
         assert len(final) == 1 and "event: error" in final[0] and "STALE_EVENT_REVISION" in final[0]
         assert "event: complete" not in final[0] and "event: story" not in final[0]
         assert snapshots(game) == after and len(requests) == count
+
+
+@pytest.mark.parametrize("daily,route,provider", MODES, indirect=["provider"])
+@pytest.mark.parametrize("table", ["games", "game_states"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_transient_menu_read_before_settlement_is_retryable(
+    request, daily, route, provider, stream, table, caplog,
+):
+    from sqlalchemy import event
+
+    engine = request.getfixturevalue("db_engine")
+    with game_session(daily) as (game, user, _):
+        owner = session_store.get(game, user)
+        before = snapshots(game)
+        path = f"/api/games/{game}/{route}" + ("" if stream else "-sync")
+        lock = engine.raw_connection()
+        interrupted = []
+
+        # Release this real SQLite lock immediately after the menu query
+        # fails. A second failure on the final branch read must not mask it.
+        def block_menu(connection, cursor, statement, parameters, *args):
+            if (
+                not interrupted and f"FROM {table}" in statement and "JSON_EXTRACT" in statement
+                and "current_event_data" in str(parameters)
+            ):
+                connection.connection.driver_connection.execute("PRAGMA busy_timeout=10")
+                lock.execute("BEGIN EXCLUSIVE")
+
+        def unlock(context):
+            interrupted.append(type(context.original_exception).__name__)
+            lock.rollback()
+
+        async with client(user) as api:
+            event.listen(engine, "before_cursor_execute", block_menu)
+            event.listen(engine, "handle_error", unlock)
+            try:
+                blocked = await api.post(path, json=action(route))
+            finally:
+                event.remove(engine, "before_cursor_execute", block_menu)
+                event.remove(engine, "handle_error", unlock)
+                lock.rollback()
+                lock.close()
+
+            assert interrupted == ["OperationalError"]
+            if stream:
+                assert blocked.text.count("event: error") == 1
+                assert '"status": 503' in blocked.text and '"retryable": true' in blocked.text
+            else:
+                assert blocked.status_code == 503
+            assert not any(part in blocked.text for part in (
+                "event: story", "event: complete", "SELECT", "locked", "STALE_EVENT_REVISION", "parameters",
+            ))
+            assert "database is locked" not in caplog.text
+            assert not provider[0] and snapshots(game) == before
+            assert session_store.get(game, user) is owner and not owner.retired
+            retry = await api.post(path, json=action(route))
+            assert retry.status_code == 200 and (not stream or "event: complete" in retry.text)
+
+
+@pytest.mark.parametrize("daily,route,provider", MODES, indirect=["provider"])
+async def test_wrong_source_sends_recoverable_conflict_code(daily, route, provider):
+    with game_session(daily) as (game, user, _):
+        before = snapshots(game)
+        async with client(user) as api:
+            error = await api.post(
+                f"/api/games/{game}/{route}", json=action(route), headers={SOURCE: "0" * 64},
+            )
+            _rejected(error, True)
+            assert error.text.count("event: error") == 1
+            assert '"code": "STALE_EVENT_REVISION"' in error.text
+            assert '"status": 409' in error.text
+            assert not provider[0] and snapshots(game) == before

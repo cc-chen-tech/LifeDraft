@@ -31,6 +31,35 @@ export function choiceSourceDigest(event: ChoiceSource | null): string | undefin
   return storySourceDigest(event);
 }
 
+// Check the persisted source before adopting a lost acknowledgement. Older
+// receipts can prove a match by retaining the full playable event instead.
+export function matchesChoiceReceiptSource(
+  target: { sourceDigest?: string; sourceStory?: string; saveBranch?: string },
+  receipt: {
+    choice_source_digest?: unknown; event_description?: unknown; options?: unknown;
+    event_id?: unknown; revision?: unknown; story_date?: unknown;
+  },
+  mode: "daily" | "weekly",
+): boolean {
+  const { choice_source_digest: digest, event_description: story, options, event_id, revision, story_date } = receipt;
+  if (digest !== undefined && digest !== target.sourceDigest) return false;
+  if (!target.sourceDigest) return true;
+  if (typeof story !== "string" || story !== target.sourceStory) return false;
+
+  // Weekly settlements normally save the digest and prose without options.
+  if (mode === "weekly" && options === undefined) return digest === target.sourceDigest;
+  if (typeof event_id !== "string" || typeof revision !== "number" ||
+      (story_date !== undefined && typeof story_date !== "string") || !hasReadableOptions(options)) return false;
+  // pairs() would treat arrays as maps with numeric names, including an empty map.
+  if (options.some(({ effects, likely_choice }) =>
+    (effects !== undefined && (!effects || typeof effects !== "object" ||
+      Array.isArray(effects) || Object.values(effects).some(Array.isArray))) ||
+    (likely_choice !== undefined && typeof likely_choice !== "boolean"))) return false;
+
+  return storySourceDigest({ event_id, revision, story_date, story, options, save_branch: target.saveBranch })
+    === target.sourceDigest;
+}
+
 // Match story_source_digest on the server. Preserve the original line breaks
 // and choice order. Maps become pairs so even numeric names stay sorted.
 function pairs(fields: Record<string, unknown>): unknown[] {

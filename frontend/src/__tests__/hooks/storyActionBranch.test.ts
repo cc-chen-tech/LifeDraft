@@ -30,7 +30,7 @@ let mode: "assistant-edit" | "weekly-stale" | "expired-one" | "expired-blank" | 
   "expired-defaults" | "expired-absent" | "expired-effects" | "expired-incomplete" | "expired-missing" | "expired-options" | "expired-story" | "empty" | "conflict" | "sync";
 let savedBranch: string;
 let readError: number | undefined;
-let settled: { source: GameEvent; digest?: string } | undefined;
+let settled: { source: GameEvent; menu: unknown; digest?: string } | undefined;
 const revised = {
   ...version, event_description: "于谦走下城楼。", revision: 4, options: [options[0], { text: "去驿站" }],
 };
@@ -125,7 +125,7 @@ const server = createServer(async (req, res) => {
           save_branch: savedBranch, timeline: nextTimeline,
           day_history: [{
             ...version, day_index: 1, story_date: settled.source.story_date,
-            event_description: settled.source.story, options: settled.source.options,
+            event_description: settled.source.story, options: settled.menu,
             choice, choice_option_index: 0, choice_source_digest: settled.digest,
           }],
         },
@@ -139,8 +139,10 @@ const server = createServer(async (req, res) => {
       "expired-one", "expired-blank", "expired-absent", "expired-effects", "expired-defaults",
     ].includes(mode);
     const record = {
-      ...version, ...result, event_description: settled?.source.story ?? story,
-      choice: mode === "expired-invalid" ? "别的选择" : choice, choice_source_digest: settled?.digest,
+      ...(settled ? { event_id: settled.source.event_id, revision: settled.source.revision } : version),
+      ...result, event_description: settled?.source.story ?? story,
+      choice: mode === "expired-invalid" ? "别的选择" : choice,
+      options: settled?.menu, choice_source_digest: settled ? settled.digest : weeklyDigest,
       is_custom: custom, choice_option_index: custom ? null : 0,
       choice_result: result, week: 1, round: 2,
     };
@@ -467,17 +469,36 @@ it.each([
 
 describe.each(["expired-receipt", "empty"] as const)("read-only choice receipts after %s", response => {
   describe.each(["daily", "weekly", "custom"])("%s", route => {
-    it.each(["body", "effects", "matching", "legacy"])("checks the submitted source against %s", async variant => {
+    it.each([
+      ["body", "recorded", true], ["effects", "recorded", true],
+      ["matching", "recorded", false], ["matching", "legacy", false],
+      ["body", "legacy", true], ["effects", "legacy", true], ["absent", "legacy", true],
+      ["body", "captured", true], ["effects", "captured", true], ["absent", "captured", route === "daily"],
+      ["unselected", "legacy", true], ["unselected", "captured", true],
+      ["invalid", "captured", true], ["empty", "captured", true], ["defaults", "legacy", false],
+      ["array", "captured", true], ["numeric", "legacy", false],
+    ] as const)("checks the submitted source against %s with %s digest", async (variant, evidence, conflict) => {
       mode = response;
       savedBranch = old;
       const daily = route === "daily";
-      const displayed = { ...event, save_branch: old, story_date: daily ? "1449-10-11" : undefined };
+      const original = variant === "array" || variant === "numeric"
+        ? [options[0], { ...options[1], effects: { relationships: { "0": 1 } } }] : options;
+      const displayed = { ...event, options: original, save_branch: old, story_date: daily ? "1449-10-11" : undefined };
       const source = {
         ...displayed,
         story: variant === "body" ? story + "天色转暗。" : story,
-        options: variant === "effects" ? [{ ...options[0], effects: { mood: -3 } }, options[1]] : options,
+        options: variant === "effects" ? [{ ...options[0], effects: { mood: -3 } }, options[1]]
+          : variant === "unselected" ? [options[0], { ...options[1], effects: { energy: 1 } }] : original,
       };
-      settled = { source, digest: variant === "legacy" ? undefined : storySourceDigest(source) };
+      // A normal weekly acknowledgement retains the digest and prose, not the entire menu.
+      const menu = variant === "absent" || (!daily && variant === "body" && evidence === "captured") ? undefined
+        : variant === "invalid" ? [options[0], { ...options[1], effects: [] }]
+        : variant === "array" ? [options[0], { ...options[1], effects: { relationships: [1] } }]
+        : variant === "empty" ? []
+        : variant === "defaults" ? options.map(option => ({ ...option, likely_choice: false, effects: {} }))
+        : source.options;
+      const digest = evidence === "legacy" ? undefined : storySourceDigest(evidence === "captured" ? displayed : source);
+      settled = { source, menu, digest };
       useSessionStore.setState({
         gameId: 17, playerState: { ...useGameStore.getState().playerState!, save_branch: old },
       });
@@ -494,7 +515,6 @@ describe.each(["expired-receipt", "empty"] as const)("read-only choice receipts 
       }
       expect(calls.map(x => x.path)).toEqual([route === "custom" ? "/custom-choice" : "/choice", ""]);
       expect(calls[0].digest).toBe(storySourceDigest(displayed));
-      const conflict = variant === "body" || variant === "effects";
       expect(ui.phase).toBe(conflict ? "error" : daily ? "loading" : "result");
       expect(ui.conflict).toBe(conflict);
       expect(nextDay).toBe(daily && !conflict ? 1 : 0);
@@ -510,6 +530,39 @@ describe.each(["expired-receipt", "empty"] as const)("read-only choice receipts 
       }
     });
   });
+});
+
+it.each(["daily", "weekly", "custom"])("retires a %s click on the server's stale-revision SSE error", async route => {
+  mode = "expired-receipt";
+  savedBranch = old;
+  const daily = route === "daily";
+  const displayed = { ...event, save_branch: old, story_date: daily ? "1449-10-11" : undefined };
+  readError = 409;
+  useGameStore.getState().setCurrentEvent(displayed);
+  const { result, ui } = reader();
+  const frames = (daily ? "" : 'event: story\ndata: "未提交的片段"\n\n')
+    + 'event: error\ndata: {"error":"stale_event_revision","code":"STALE_EVENT_REVISION","status":409}\n\n';
+  pauseNextRead(false, 200, frames).release();
+  await act(() => route === "custom" ? result.current.handleCustomChoice(choice) : result.current.handleChoice(0));
+  expect(ui).toEqual({ phase: "error", conflict: true });
+  expect(useGameStore.getState()).toMatchObject({ currentEvent: displayed, storyText: story });
+  await act(() => result.current.handleChoice(0, true));
+  await act(() => result.current.recoverChoiceGeneration());
+  expect(calls.map(x => x.path)).toEqual([route === "custom" ? "/custom-choice" : "/choice"]);
+});
+
+it("keeps unversioned weekly recovery without a digest on either side", async () => {
+  mode = "expired-receipt";
+  savedBranch = old;
+  const original = { story, options, save_branch: old };
+  settled = { source: original, menu: undefined };
+  useSessionStore.setState({ gameId: 17, playerState: { ...useGameStore.getState().playerState!, save_branch: old } });
+  useGameStore.getState().setCurrentEvent(original);
+  const { result, ui } = reader();
+  await act(() => result.current.handleChoice(0));
+  expect(calls.map(x => [x.path, x.digest])).toEqual([["/choice", undefined], ["", undefined]]);
+  expect(ui).toEqual({ phase: "result", conflict: false });
+  expect(useGameStore.getState().storyText).toContain("他展开舆图。");
 });
 
 it("recovers a same-branch receipt by GET when the connection closes before frame zero", async () => {

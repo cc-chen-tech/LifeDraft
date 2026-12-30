@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { useGameStore, useSessionStore } from "@/stores/useGameStore";
-import { choiceSourceDigest, storySourceDigest } from "@/lib/storySource";
+import { choiceSourceDigest, matchesChoiceReceiptSource, storySourceDigest } from "@/lib/storySource";
 import { streamChoice, streamCustomChoice } from "@/lib/sse";
 import type { StreamActivityKind } from "@/lib/sse";
 import type { EventOption, GameEvent, DailyTimeline } from "@/lib/types";
@@ -97,6 +97,7 @@ interface ChoiceRecoveryTarget {
   storyDate?: string;
   saveBranch?: string;
   sourceDigest?: string;
+  sourceStory?: string;
   dayIndex?: number;
   optionTexts?: string[];
   sessionExpired?: boolean;
@@ -224,7 +225,7 @@ export function useChoiceHandler({
           (target.storyDate && day.story_date !== target.storyDate) ||
           !target.choiceText || day.choice !== target.choiceText
         ) return "failed";
-        if (day.choice_source_digest !== undefined && day.choice_source_digest !== target.sourceDigest) return "conflict";
+        if (!matchesChoiceReceiptSource(target, day, "daily")) return "conflict";
 
         commitSessionFields(snapshot, isLive);
         if (!isLive()) return "pending";
@@ -423,6 +424,7 @@ export function useChoiceHandler({
       storyDate: currentEvent?.story_date,
       saveBranch: currentEvent?.save_branch,
       sourceDigest: choiceSourceDigest(currentEvent),
+      sourceStory: currentEvent?.story,
       dayIndex: playerState?.timeline?.day_index,
       optionTexts: currentEvent?.options?.map(option => option.text),
     };
@@ -488,6 +490,7 @@ export function useChoiceHandler({
 
       if ((error as { code?: unknown } | null)?.code === "STALE_EVENT_REVISION") {
         // Chunks preceding a rejected settlement were never committed.
+        recoveryTargetRef.current = null;
         if (storyChunkReceived) setStoryText(baseStory);
         onStoryConflict?.();
         finishFailed();

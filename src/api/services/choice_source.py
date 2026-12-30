@@ -21,14 +21,38 @@ def require_choice_source(
 
 
 def require_choice_receipt(
-    game_id: int, record: dict[str, Any], branch: Optional[str], digest: Optional[str], *, bare: bool = False,
+    game_id: int, record: dict[str, Any], branch: Optional[str], digest: Optional[str], *,
+    bare: bool = False, daily: bool = False,
 ) -> None:
-    """A legacy request and receipt both lacking a digest do not establish identity."""
+    """Check the saved source as well as the receipt's copy of the request digest."""
     if record.get("choice_source_digest") != digest:
         raise ValueError("stale_event_revision")
+    event = None
+    if daily:
+        # Unlike weekly receipts, daily receipts retain the whole menu.
+        # Never infer the mode from a possibly damaged options field.
+        try:
+            event = GameEvent.model_validate(record, strict=True)
+        except ValueError:
+            raise ValueError("stale_event_revision") from None
+        # Model generation can normalize malformed effects to an empty map.
+        # A saved menu must actually contain the maps being compared.
+        for option in record["options"]:
+            effects = option["effects"]
+            if not isinstance(effects, dict) or not isinstance(effects.get("relationships", {}), dict):
+                raise ValueError("stale_event_revision")
+        index = record.get("choice_option_index")
+        if (
+            type(index) is not int or not 0 <= index < len(event.options)
+            or event.options[index].text != record.get("choice")
+            or not event.event_description.strip()
+            or (digest is not None and story_source_digest(event, branch) != digest)
+        ):
+            raise ValueError("stale_event_revision")
     if digest is None:
         _require_unambiguous_menu(
-            game_id, record.get("event_id"), record.get("revision"), branch, bare, receipt=record,
+            game_id, record.get("event_id"), record.get("revision"), branch, bare,
+            event=event, receipt=record,
         )
 
 
@@ -39,13 +63,6 @@ def _require_unambiguous_menu(
     """Only older clients need the retained-snapshot check."""
     if not event_id or not revision:
         raise ValueError("stale_event_revision")
-    if receipt is not None and receipt.get("options"):
-        # Daily receipts retain the full menu. Weekly receipts only have
-        # the text and the selected action, so also compare previous copies.
-        try:
-            event = RecoverableGameEvent.model_validate(receipt)
-        except ValueError:
-            raise ValueError("stale_event_revision") from None
 
     def check(raw: Any, prior_branch: Optional[str], week: Any, turn: Any) -> None:
         nonlocal event

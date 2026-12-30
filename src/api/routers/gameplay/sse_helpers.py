@@ -1255,7 +1255,7 @@ def _settle_daily_choice(
         source_id, source = _daily_choice_snapshot(game_loop, game_id, event if settling else None, event_id)
         prior = next((row for row in reversed(source.day_history) if row.get("event_id") == event_id), None)
         if prior is not None:
-            require_choice_receipt(game_id, prior, source.save_branch, source_digest)
+            require_choice_receipt(game_id, prior, source.save_branch, source_digest, daily=True)
         elif settling:
             require_choice_source(game_id, event, source.save_branch, source_digest)
         require_owner()
@@ -1339,11 +1339,18 @@ async def stream_choice(
                     game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
                     session=session, reconnect=last_event_id is not None, source_digest=source_digest,
                 )
-        except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
-            if source_branch is None:
-                discard_rewound_session(session, game_loop)
-            logger.warning(f"[stream_choice] Data error in run(): {e}")
+        except (SQLAlchemyError, StoryDeliveryUnavailable) as e:
+            # The first menu read may fail even if the final branch read
+            # succeeds. Carry the exception to the same public handler.
             error_holder[0] = e
+        except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
+            if isinstance(e, EventGenerationConflict) or e.args == ("stale_event_revision",):
+                error_holder[0] = EventGenerationConflict(str(e))
+            else:
+                if source_branch is None:
+                    discard_rewound_session(session, game_loop)
+                logger.warning("[stream_choice] Data error in run type=%s", type(e).__name__)
+                error_holder[0] = e
         except Exception as e:
             logger.exception(f"[stream_choice] Unexpected error in run(): {e}")
             error_holder[0] = e
@@ -1402,10 +1409,13 @@ async def stream_choice(
                 if saved != result:
                     raise EventGenerationConflict(STALE)
 
-        if error_holder[0] is not None:
+        error = error_holder[0]
+        if isinstance(error, (SQLAlchemyError, StoryDeliveryUnavailable, EventGenerationConflict)):
+            raise error
+        if error is not None:
             if wait is not None:
                 wait.finish(outcome="timeout" if timed_out else "failed")
-            yield make_sse_event("error", {"error": str(error_holder[0])})
+            yield make_sse_event("error", {"error": str(error)})
             return
         if result is None:
             if wait is not None:
@@ -1427,7 +1437,7 @@ async def stream_choice(
             await asyncio.to_thread(discard_rewound_session, session, game_loop)
         if wait is not None:
             wait.finish(outcome="failed")
-        yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION"})
+        yield make_sse_event("error", {"error": str(exc), "code": "STALE_EVENT_REVISION", "status": 409})
         return
     except (SQLAlchemyError, StoryDeliveryUnavailable) as exc:
         if wait is not None:

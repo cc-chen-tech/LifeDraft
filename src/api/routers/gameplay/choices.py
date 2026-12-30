@@ -13,6 +13,7 @@ from typing import Any, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.api.deps import (
@@ -26,7 +27,7 @@ from src.api.routers.gameplay.events import _parse_last_event_id
 from src.api.routers.gameplay.sse_helpers import _get_game_state_lock, _settle_daily_choice, stream_choice
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE
-from src.api.services.session_service import story_delivery
+from src.api.services.session_service import StoryDeliveryUnavailable, story_delivery
 from src.api.services.weekly_choice import WeeklyChoice, settle_weekly_choice
 from src.api.session_store import GameLoopSession, session_store
 from src.api.schemas import CustomChoiceRequest, MakeChoiceRequest
@@ -266,6 +267,9 @@ async def _weekly_choice_sync(
     except (ValueError, EventGenerationConflict) as exc:
         wait.finish(outcome="failed")
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        wait.finish(outcome="failed")
+        raise StoryDeliveryUnavailable() from exc
     except Exception:
         wait.finish(outcome="failed")
         raise
@@ -311,6 +315,8 @@ async def make_choice_sync(
         raise _retryable_continuation_error(exc) from exc
     except (ValueError, EventGenerationConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        raise StoryDeliveryUnavailable() from exc
 
 
 @router.post("/{game_id}/custom-choice-sync")

@@ -1,7 +1,11 @@
+import { matchesChoiceReceiptSource } from "@/lib/storySource";
+
 interface WeeklyTarget {
   eventId?: string;
   revision?: number;
   sourceDigest?: string;
+  sourceStory?: string;
+  saveBranch?: string;
   choiceText: string;
   operation: { kind: "normal"; optionIndex: number } | { kind: "custom" };
 }
@@ -23,7 +27,7 @@ export function checkWeeklyReceipt(
   const visible = resume?.phase === "result" || resume?.phase === "summary" || resume?.phase === "ending";
   if (!last) return visible ? "failed" : "pending";
   if (last.choice !== target.choiceText) return "failed";
-  if (last.choice_source_digest !== undefined && last.choice_source_digest !== target.sourceDigest) return "conflict";
+  if (!matchesChoiceReceiptSource(target, last, "weekly")) return "conflict";
 
   // Old saves without versioned events can only be matched to their last round.
   if (target.eventId == null && target.revision == null && last.event_id == null && last.revision == null) {
