@@ -141,7 +141,14 @@ def rewound_character_gallery(db: Session, game_id: int) -> Optional[list[Image]
                     continue
                 # Legacy clients choose their first player_main or keyless
                 # image by default. Label only this detached gallery response.
-                setattr(image, "entity_key", "player_gallery")
+                # Display permission survives a rewind even when a keyless
+                # portrait or a retired batch is no longer selectable. Use
+                # the same eligibility check as the PUT, which rechecks it
+                # under lock before changing the selection.
+                selectable = image.entity_key == "player_main" and is_selectable_candidate(
+                    db, game_id, image.image_id,
+                )
+                setattr(image, "entity_key", "player_gallery" if selectable else "player_gallery_view_only")
         setattr(image, "prompt_text", row.prompt_text)
         result.append(image)
     return result

@@ -66,16 +66,26 @@ function hasDeliveredPortrait(state: ImageState, id: number | null | undefined) 
     (state.loadedPortraitSource === portraitSource() && state.galleryPortraits.some(image => image.image_id === id));
 }
 
+export function isViewOnlyPortrait(image: ImageResponse) {
+  return image.entity_key === "player_gallery_view_only";
+}
+
+function viewOnlyIds(images: ImageResponse[]) {
+  return new Set(images.filter(isViewOnlyPortrait).map(row => row.image_id));
+}
+
 // Legacy consumers use playerImages[0] for portraits and illustration
 // references. A gallery entry may join that list only after server selection.
 function portraitState(
-  rows: Array<ImageResponse & { entity_key?: string }>,
+  rows: ImageResponse[],
   requested: number | null,
   previous: ImageResponse | null,
   confirmed: number | null = null,
 ) {
-  const galleryPortraits = rows.filter(row => row.entity_key === "player_gallery" &&
-    (row.image_id !== confirmed || row.image_id !== requested));
+  const archived = viewOnlyIds(rows);
+  const galleryPortraits = rows.filter(row => isViewOnlyPortrait(row) ||
+    (row.entity_key === "player_gallery" && !archived.has(row.image_id) &&
+      (row.image_id !== confirmed || row.image_id !== requested)));
   const hidden = (id: number | null) => galleryPortraits.some(row => row.image_id === id);
   const playerImages = galleryPortraits.length ? rows.filter(row => !hidden(row.image_id)) : rows;
   const choice = hidden(requested) ? null : requested;
@@ -178,6 +188,7 @@ export const useImageStore = create<ImageState>()(
       const { playerImages, galleryPortraits } = get();
       const image = [...playerImages, ...galleryPortraits].find(row => row.image_id === imageId);
       if (!image?.game_id) throw new Error("图片不属于当前游戏");
+      if (isViewOnlyPortrait(image)) return;
       if (galleryPortraits.includes(image) && get().loadedPortraitSource !== source) return;
       const result = await api.images.selectPortrait(image.game_id, imageId);
       if (source !== portraitSource()) return;
@@ -186,7 +197,7 @@ export const useImageStore = create<ImageState>()(
       const current = get();
       const rows = [...current.playerImages, ...current.galleryPortraits];
       const target = rows.find(row => row.game_id === result.game_id && row.image_id === imageId);
-      if (!target) return;
+      if (!target || isViewOnlyPortrait(target)) return;
       const refreshed = target !== image && (galleryPortraits.includes(image) || current.galleryPortraits.includes(target));
       const superseded = clickBefore !== confirmedPortrait && confirmedPortrait?.game_id === result.game_id;
       if (refreshed || superseded) {
@@ -502,6 +513,30 @@ export const useImageStore = create<ImageState>()(
       set({ isLoadingPlayerImages: true, loadedPortraitSource: null });
       try {
         const result = await api.images.listByGame(gameId, "character");
+        const images = (result.images ?? []).filter(image =>
+          image.entity_key === "player_main" || image.entity_key === "player_gallery" ||
+          isViewOnlyPortrait(image) || (!image.entity_key && image.entity_name))
+          .map(image => ({ ...image, game_id: gameId }));
+
+        // Revoke old access immediately. A pending PUT can finish while the
+        // selection and batch reads are still in flight.
+        const archived = viewOnlyIds(images);
+        if (archived.size && read === portraitRead && activePortraitJobGameId === gameId && source === portraitSource()) {
+          const before = get();
+          const keep = (row: ImageResponse) => !archived.has(row.image_id);
+          const playerImages = before.playerImages.filter(keep);
+          const galleryPortraits = before.galleryPortraits.filter(keep);
+          const revoked = (before.selectedImageId !== null && archived.has(before.selectedImageId)) ||
+            (before.playerImage && !keep(before.playerImage));
+          if (revoked || playerImages.length !== before.playerImages.length ||
+              galleryPortraits.length !== before.galleryPortraits.length) {
+            set({
+              playerImages, galleryPortraits,
+              selectedImageIndex: Math.max(0, playerImages.findIndex(row => row.image_id === before.selectedImageId)),
+              ...(revoked && { selectedImageId: null, playerImage: null }),
+            });
+          }
+        }
         // A failed state request must not erase a known batch or a confirmed selection.
         const [candidateResult, selection] = await Promise.all([
           api.images.getPortraitCandidates(gameId).catch(() => undefined),
@@ -513,9 +548,6 @@ export const useImageStore = create<ImageState>()(
           return;
         }
         const batch = candidateResult?.batch_id ? candidateResult : candidateResult === null ? null : get().portraitCandidates;
-        const images = (result.images ?? []).filter(image =>
-          image.entity_key === "player_main" || image.entity_key === "player_gallery" || (!image.entity_key && image.entity_name))
-          .map(image => ({ ...image, game_id: gameId }));
         // A selection confirmed while these reads were in flight takes precedence.
         const current = get();
         const click = confirmedPortrait !== clickBefore && confirmedPortrait?.game_id === gameId

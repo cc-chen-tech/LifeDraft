@@ -779,3 +779,64 @@ def test_branch_gallery_label_is_read_only_and_disappears_after_explicit_selecti
         assert select_portrait(db, game, old).image_id == old
         gallery = {row.image_id: row.entity_key for row in rewound_character_gallery(db, game)}
         assert gallery[old] == "player_main"
+
+
+def saved_gallery_portrait(tmp_path, kind):
+    from src.database.collection_snapshot import record_publication
+    from src.services.portrait_selection import select_portrait
+
+    user, game = _create_owned_fixture(language="zh")
+    with SessionLocal.begin() as db:
+        old = picture(db, tmp_path, game, "character", "陆明",
+                      None if kind == "keyless" else "player_main", is_primary=True)
+        if kind == "retired":
+            job = PortraitImageGenerationJob(
+                game_id=game, user_id=user, image_id=old, status="succeeded",
+                request_json={"operation": "candidate_batch", "origin_revision": None},
+            )
+            db.add(job)
+            db.flush()
+            batch = PortraitCandidateBatch(game_id=game, user_id=user, job_id=job.job_id, mode="initial")
+            db.add(batch)
+            db.flush()
+            db.get(Image, old).metadata_json = {"batch_id": batch.batch_id, "slot_index": 0}
+            db.add(PortraitCandidateSlot(batch_id=batch.batch_id, slot_index=0, image_id=old, status="ready"))
+    if kind != "keyless":
+        with SessionLocal() as db:
+            assert select_portrait(db, game, old).image_id == old
+    point = SavePointRepository().create_save_point(game, user, PlayerState(player_name="陆明"))
+    state = confirm(game, user, point)
+    with SessionLocal.begin() as db:
+        new = picture(db, tmp_path, game, "character", "陆明", "player_main")
+        record_publication(db.get(Image, new), state.save_branch)
+    with SessionLocal() as db:
+        assert select_portrait(db, game, new).image_id == new
+    return user, game, state, old, new, point
+
+
+@pytest.mark.parametrize("kind", ["keyless", "retired", "single"])
+async def test_rewound_gallery_distinguishes_view_only_and_selectable_portraits(tmp_path, kind):
+    from src.api.routers.images import get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+    from src.services.portrait_selection import scene_portrait
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal() as db:
+        entries = (await get_game_images(game, "character", db, user)).images
+        gallery = {row.image_id: row.entity_key for row in entries}
+        assert gallery == {
+            old: "player_gallery" if kind == "single" else "player_gallery_view_only", new: "player_main",
+        }
+        assert not db.dirty
+        assert scene_portrait(db, game, old).image_id == new
+        request = SelectPortraitRequest(game_id=game, image_id=old)
+        if kind == "single":
+            assert put_portrait_selection(request, db, user).image_id == old
+        else:
+            with pytest.raises(HTTPException) as exc:
+                put_portrait_selection(request, db, user)
+            assert exc.value.status_code == 422
+    with SessionLocal() as db:
+        assert db.get(Image, old).entity_key == (None if kind == "keyless" else "player_main")
+        assert selected_portrait(db, game).image_id == (old if kind == "single" else new)

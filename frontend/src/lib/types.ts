@@ -516,6 +516,7 @@ export type PartialRoundInfo = Partial<RoundInfo>;
 // Image types
 export interface ImageResponse {
   image_id: number;
+  entity_key?: string;
   image_url: string;
   image_type?: string;
   game_id?: number;
