@@ -195,8 +195,9 @@ async def test_unkeyed_first_scene_is_only_kept_for_the_same_story(
 
 @pytest.mark.parametrize("slot,day", [((0, 0), 0), ((0, 1), 2), ((2, 1), 16)])
 @pytest.mark.parametrize("binding", ["current", "edited", "retired", "untagged", "wrong_marker"])
+@pytest.mark.parametrize("source", ["weekly", "daily", "answered"])
 async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
-    slot, day, binding, tmp_path, picture_server, publish_ready, monkeypatch,
+    slot, day, binding, source, tmp_path, picture_server, publish_ready, monkeypatch,
 ):
     from src.game.story_scene_version import scene_version_key
 
@@ -210,7 +211,8 @@ async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
         row = pending.draw(service, game, slot, current)
         raw = snapshots(game)[-1]
         old = "驿站拴着两匹白马。"
-        raw["round_history"] = [dict(week=str(slot[0]), round=f"{slot[1]}.0", event_description=old)]
+        history = "story_history" if source == "answered" else "round_history"
+        raw[history] = [dict(week=str(slot[0]), round=f"{slot[1]}.0", event_description=old)]
         if binding == "untagged":
             row.source_key = None
         elif binding == "retired":
@@ -221,13 +223,52 @@ async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
             raw.setdefault("scene_versions", {})[f"{slot[0]}:{slot[1]}"] = row.source_key
         service.db.commit()
         publish_ready(row, "competing-draft.png")
-        store(game, raw)
-        pending.load_calendar(loop, game, user, monkeypatch)
+        if source != "weekly":
+            from src.game.daily_timeline import migrate_legacy_state
+
+            # Prior releases projected the event but copied the old art tag,
+            # without distinguishing same-position drafts.
+            saved = migrate_legacy_state(raw)
+            saved["scene_versions"] = dict(
+                raw.get("scene_versions") or {}, pending_weekly=saved["scene_versions"]["pending_weekly"],
+            )
+            store(game, saved)
+            loop.load_game(db.load_saved_game(game, user), resume_workers=False)
+            assert loop.player_state._loaded_weekly_slot is None
+        else:
+            store(game, raw)
+            pending.load_calendar(loop, game, user, monkeypatch)
         observations = []
-        for resave in (False, True):
-            if resave:
+        phases = ("load", "save", "choose", "reload")
+        if source == "answered":
+            phases = ("choose", "load", "save", "reload")
+        for phase in phases:
+            if phase == "save":
                 assert db.save_game_progress(game, loop.player_state)
-                loop.load_game(db.load_saved_game(game, user))
+            if phase in ("save", "reload"):
+                loop.load_game(db.load_saved_game(game, user), resume_workers=False)
+            if phase == "choose":
+                pending.DailyChoiceProcessor(
+                    player_state_getter=lambda: loop.player_state,
+                    current_event_getter=lambda: loop.current_event,
+                    current_event_setter=lambda event: setattr(loop, "current_event", event),
+                ).make_choice(
+                    event_id=loop.current_event.event_id,
+                    revision=loop.current_event.revision,
+                    option_index=0,
+                    persist_callback=lambda state: db.save_game_progress(game, state),
+                )
+                assert loop.player_state.day_history[-1]["event_description"] == current
+                assert loop.player_state.replaced_weekly_records[-1]["record"]["event_description"] == old
+                if source == "answered":
+                    # Prior releases kept the unchosen alternative in story_history
+                    # alongside the chosen calendar day and its original art marker.
+                    legacy = snapshots(game)[-1]
+                    legacy.pop("replaced_weekly_records")
+                    legacy["story_history"] = raw["story_history"]
+                    legacy["scene_versions"] = saved["scene_versions"]
+                    store(game, legacy)
+                    loop.load_game(db.load_saved_game(game, user), resume_workers=False)
             service.db.expire_all()
             try:
                 hit = await pending.lookup(service, game, user, day)
@@ -237,5 +278,5 @@ async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
             else:
                 observations.append(hit["scene_id"])
         expected = row.scene_id if binding in ("current", "edited") else None
-        assert observations == [expected, expected]
+        assert observations == [expected] * 4
         assert len(picture_server.requests_seen) == 1

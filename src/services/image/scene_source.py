@@ -201,6 +201,8 @@ def scene_source(
     number: int,
     history: Optional[dict[tuple[int, int], dict[str, Any]]] = None,
 ) -> SceneSource:
+    from src.game.weekly_records import weekly_draft_scene_key
+
     version = (state.get("scene_versions") or {}).get(f"{week}:{number}")
     current = state.get("current_event_data")
     current = current if isinstance(current, dict) else {}
@@ -210,8 +212,6 @@ def scene_source(
         slot = (week, number)
         active = weekly_scene_slot(state.get("week"), state.get("current_round"))
         if slot == active and story_text(current):
-            from src.game.weekly_records import weekly_draft_scene_key
-
             binding = weekly_draft_scene_key(state, slot)
             if binding:
                 return _weekly_source(current, binding)
@@ -262,6 +262,9 @@ def scene_source(
     key = scene_version_key(record, date) if text else None
     if projected and pending is not None:
         if key == pending.original_key and date == pending.story_date == record.get("story_date"):
+            version = weekly_draft_scene_key(
+                state, pending.physical, settled_day=None if record is current else record,
+            ) or version
             return replace(_weekly_source(record, version), day_index=index, story_date=date)
         return SceneSource(key, False, index, date, text)
     return SceneSource(key, version is None and bool(text), index, date, text)

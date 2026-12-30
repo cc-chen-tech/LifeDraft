@@ -84,13 +84,31 @@ def weekly_history_blocks(state: Any, slot: tuple[int, int]) -> bool:
     return False
 
 
-def weekly_draft_scene_key(state: Any, slot: tuple[int, int]) -> str | None:
-    """When a physical position identifies multiple drafts, require a keyed image."""
+def weekly_draft_scene_key(
+    state: Any, slot: tuple[int, int], *, settled_day: dict[str, Any] | None = None,
+) -> str | None:
+    """Require a keyed image when more than one story occupies a weekly slot."""
+    from src.game.daily_timeline import is_daily_timeline
+    from src.game.pending_weekly_scene import pending_weekly_scene
     from src.game.story_scene_version import scene_version_key, story_text
 
-    current = _get(state, "current_event_data")
+    current = settled_day if settled_day is not None else _get(state, "current_event_data")
     body = story_text(current).strip() if isinstance(current, dict) else ""
-    if not body or weekly_history_blocks(state, slot):
+    if not isinstance(current, dict) or not body or weekly_history_blocks(state, slot):
+        return None
+    if is_daily_timeline(state):
+        timeline = _get(state, "timeline")
+        marker = pending_weekly_scene({"timeline": timeline, "scene_versions": _get(state, "scene_versions")})
+        # Previous releases could preserve the alternate in story_history
+        # even after the accepted chapter had moved to day_history.
+        index = (timeline if settled_day is None else settled_day).get("day_index")
+        if (
+            marker is None or marker.physical != slot or type(index) is not int or marker.day_index != index
+            or marker.story_date != current.get("story_date")
+            or marker.original_key != scene_version_key(current, marker.story_date)
+        ):
+            return None
+    elif settled_day is not None:
         return None
     for name in _WEEKLY_LISTS:
         for row in _get(state, name, []) or []:
@@ -111,12 +129,11 @@ def weekly_draft_scene_key(state: Any, slot: tuple[int, int]) -> str | None:
 
 def archive_weekly_drafts(state: Any, slot: tuple[int, int]) -> None:
     """Only the accepted version belongs in gameplay, prompts and calendar history."""
-    from src.game.daily_timeline import is_daily_timeline
-
-    if not is_daily_timeline(state):
-        binding = weekly_draft_scene_key(state, slot)
-        if binding:
-            state.scene_versions[f"{slot[0]}:{slot[1]}"] = binding
+    # Old calendar saves may predate the binding set during migration.
+    # Retain it before moving the competing evidence out of live history.
+    binding = weekly_draft_scene_key(state, slot)
+    if binding:
+        state.scene_versions[f"{slot[0]}:{slot[1]}"] = binding
 
     def matches(row: Any) -> bool:
         return isinstance(row, dict) and weekly_slot(row.get("week", 0), row.get("round", 0)) == slot
