@@ -458,7 +458,7 @@ class ContinuityLedger:
                 roles=[role] if role else [],
                 relationships=["主角"],
                 description=employer,
-                age_baseline=_int_or_none(_value(player_state, "age", None)),
+                age_baseline=_opening_age(settings, player_state),
                 life_status="alive",
                 source_path="player_state",
             )
@@ -1128,6 +1128,21 @@ def _unique_text(values: Iterable[Any]) -> List[str]:
         if text and text not in result:
             result.append(text)
     return result
+
+
+def _opening_age(settings: Mapping[str, Any], player_state: Any) -> Optional[int]:
+    """A missing ledger can be rebuilt years after the story began."""
+    origin = settings.get("story_origin")
+    projected = settings.get("age")
+    initial = origin.get("starting_age") if isinstance(origin, Mapping) else None
+    legacy = projected.get("age") if isinstance(projected, Mapping) else None
+    if isinstance(legacy, str) and re.fullmatch(r"[0-9]{1,3}", legacy.strip()):
+        legacy = int(legacy.strip())
+    for age in (initial, legacy):
+        if type(age) is int and 0 <= age <= 120:
+            return age
+    # Preserve compatibility with saves that only have the player field.
+    return _int_or_none(_value(player_state, "age", None))
 
 
 def _int_or_none(value: Any) -> Optional[int]:
