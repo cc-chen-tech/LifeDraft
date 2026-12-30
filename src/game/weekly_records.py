@@ -90,11 +90,15 @@ def weekly_draft_scene_key(
     """Require a keyed image when more than one story occupies a weekly slot."""
     from src.game.daily_timeline import is_daily_timeline
     from src.game.pending_weekly_scene import pending_weekly_scene
-    from src.game.story_scene_version import scene_version_key, story_text
+    from src.game.story_scene_version import matches_weekly_art, scene_version_key, story_text
 
     current = settled_day if settled_day is not None else _get(state, "current_event_data")
     body = story_text(current).strip() if isinstance(current, dict) else ""
-    if not isinstance(current, dict) or not body or weekly_history_blocks(state, slot):
+    if not isinstance(current, dict) or not body:
+        return None
+    # Weekly settlement guards decide if a new choice is allowed. Older saves
+    # can contain both a real decision and an unrelated unchosen picture.
+    if settled_day is None and weekly_history_blocks(state, slot):
         return None
     if is_daily_timeline(state):
         timeline = _get(state, "timeline")
@@ -110,6 +114,15 @@ def weekly_draft_scene_key(
             return None
     elif settled_day is not None:
         return None
+    versions = _get(state, "scene_versions") or {}
+    version = versions.get(f"{slot[0]}:{slot[1]}")
+    if isinstance(version, str) and version:
+        if matches_weekly_art(current, version, versions):
+            return version
+        if current.get("event_id") and type(current.get("revision")) is int:
+            # Do not associate an unrelated edit with a versioned chapter,
+            # even if no copy of the alternative survived in a history table.
+            return scene_version_key({"event_description": body}, None)
     for name in _WEEKLY_LISTS:
         for row in _get(state, name, []) or []:
             if not isinstance(row, dict) or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot:
@@ -118,9 +131,6 @@ def weekly_draft_scene_key(
             if not old and isinstance(row.get("event"), str):
                 old = row["event"].strip()
             if old and old != body:
-                version = (_get(state, "scene_versions") or {}).get(f"{slot[0]}:{slot[1]}")
-                if isinstance(version, str) and version == scene_version_key(current, None):
-                    return version
                 # The normal weekly renderer uses the prose key for unedited
                 # events. Persist it here to deny untagged or stale sidecars.
                 return scene_version_key({"event_description": body}, None)

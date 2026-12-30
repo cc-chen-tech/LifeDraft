@@ -195,7 +195,7 @@ async def test_unkeyed_first_scene_is_only_kept_for_the_same_story(
 
 @pytest.mark.parametrize("slot,day", [((0, 0), 0), ((0, 1), 2), ((2, 1), 16)])
 @pytest.mark.parametrize("binding", ["current", "edited", "retired", "untagged", "wrong_marker"])
-@pytest.mark.parametrize("source", ["weekly", "daily", "answered"])
+@pytest.mark.parametrize("source", ["weekly", "daily", "answered", "answered_copy"])
 async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
     slot, day, binding, source, tmp_path, picture_server, publish_ready, monkeypatch,
 ):
@@ -211,7 +211,8 @@ async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
         row = pending.draw(service, game, slot, current)
         raw = snapshots(game)[-1]
         old = "驿站拴着两匹白马。"
-        history = "story_history" if source == "answered" else "round_history"
+        answered = source in {"answered", "answered_copy"}
+        history = "story_history" if answered else "round_history"
         raw[history] = [dict(week=str(slot[0]), round=f"{slot[1]}.0", event_description=old)]
         if binding == "untagged":
             row.source_key = None
@@ -240,7 +241,7 @@ async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
             pending.load_calendar(loop, game, user, monkeypatch)
         observations = []
         phases = ("load", "save", "choose", "reload")
-        if source == "answered":
+        if answered:
             phases = ("choose", "load", "save", "reload")
         for phase in phases:
             if phase == "save":
@@ -260,12 +261,19 @@ async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
                 )
                 assert loop.player_state.day_history[-1]["event_description"] == current
                 assert loop.player_state.replaced_weekly_records[-1]["record"]["event_description"] == old
-                if source == "answered":
+                if answered:
                     # Prior releases kept the unchosen alternative in story_history
                     # alongside the chosen calendar day and its original art marker.
                     legacy = snapshots(game)[-1]
                     legacy.pop("replaced_weekly_records")
                     legacy["story_history"] = raw["story_history"]
+                    if source == "answered_copy":
+                        chosen = legacy["day_history"][-1]
+                        legacy["decision_history"] = [dict(
+                            week=slot[0], round=slot[1], event_description=current, choice=chosen["choice"],
+                        )]
+                        if not slot[1]:
+                            legacy["decision_history"][0].pop("round")
                     legacy["scene_versions"] = saved["scene_versions"]
                     store(game, legacy)
                     loop.load_game(db.load_saved_game(game, user), resume_workers=False)
@@ -279,4 +287,154 @@ async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
                 observations.append(hit["scene_id"])
         expected = row.scene_id if binding in ("current", "edited") else None
         assert observations == [expected] * 4
+        assert len(picture_server.requests_seen) == 1
+
+
+@pytest.mark.parametrize("slot,day", [((0, 0), 0), ((2, 1), 16)])
+@pytest.mark.parametrize("mode", ["menu", "earlier_menu", "conflict", "replacement", "wrong_marker"])
+async def test_weekly_art_source_tracks_prose_across_menu_revisions(
+    slot, day, mode, tmp_path, picture_server, publish_ready, monkeypatch,
+):
+    with weekly.weekly(tmp_path, picture_server, edited=False) as (game, user, loop, service):
+        db = get_game_db()
+        state = loop.player_state
+        state.week, state.current_round = slot
+        assert db.save_game_progress(game, state)
+        persist_rewritten_current_event(loop, game, pending.REWRITE)
+        state = loop.player_state
+        row = pending.draw(service, game, slot, pending.REWRITE)
+        publish_ready(row, "edited-before-menu.png")
+        original = snapshots(game)[-1]
+        assert scene_source(original, *slot).key == row.source_key
+        if mode == "earlier_menu":
+            # The previous publisher kept the event id while incrementing the menu.
+            original["current_event_data"]["revision"] += 1
+            store(game, original)
+        else:
+            for _ in range(3):
+                event = state.current_event_data
+                previous = event["options"]
+                state.current_event_data = dict(event, options=[])
+                assert db.save_game_progress(game, state)
+                state.current_event_data = dict(event, options=previous, revision=event["revision"] + 1)
+                assert db.save_game_progress(game, state)
+                assert scene_source(snapshots(game)[-1], *slot).key == row.source_key
+        raw = snapshots(game)[-1]
+        if mode in ("replacement", "wrong_marker"):
+            # A marker inherited by a different body cannot authorize the old picture,
+            # including when no copy of that body survives in weekly history.
+            raw["current_event_data"]["event_description"] = pending.ORIGINAL
+            if mode == "wrong_marker":
+                raw["current_event_data"]["revision"] += 1
+        if mode in ("conflict", "earlier_menu"):
+            raw["story_history"] = [dict(week=slot[0], round=slot[1], event_description=pending.ORIGINAL)]
+        store(game, raw)
+        keep = mode not in ("replacement", "wrong_marker")
+        assert (scene_source(raw, *slot).key == row.source_key) == keep
+        pending.load_calendar(loop, game, user, monkeypatch)
+        for resave in (False, True):
+            if resave:
+                assert db.save_game_progress(game, loop.player_state)
+                loop.load_game(db.load_saved_game(game, user), resume_workers=False)
+            service.db.expire_all()
+            if keep:
+                assert (await pending.lookup(service, game, user, day))["scene_id"] == row.scene_id
+            else:
+                with pytest.raises(HTTPException) as gone:
+                    await pending.lookup(service, game, user, day)
+                assert gone.value.status_code == 404
+        assert len(picture_server.requests_seen) == 1
+
+
+@pytest.mark.parametrize("damage", ["swap_id", "jump", "not_menu", "retired", "normal"])
+def test_direct_save_cannot_link_a_picture_to_an_unrelated_identity(
+    damage, tmp_path, picture_server,
+):
+    with weekly.weekly(tmp_path, picture_server) as (game, _, loop, _):
+        state = loop.player_state
+        db = get_game_db()
+        original = snapshots(game)[-1]
+        event = original["current_event_data"]
+        previous_key = original["scene_versions"]["0:0"]
+        if damage != "not_menu":
+            state.current_event_data = dict(event, options=[])
+            assert db.save_game_progress(game, state)
+        updated = dict(event, revision=event["revision"] + (3 if damage in {"not_menu", "jump"} else 1))
+        if damage == "swap_id":
+            updated["event_id"] = "different-event"
+        if damage == "retired":
+            updated["event_description"] = pending.ORIGINAL
+        state.current_event_data = updated
+        assert db.save_game_progress(game, state)
+        latest = snapshots(game)[-1]
+        assert (scene_source(latest, 0, 0).key == previous_key) == (damage == "normal")
+        if damage != "normal":
+            assert not latest["scene_versions"].get("weekly_menu_art")
+
+
+@pytest.mark.parametrize("source", ["single", "repeated", "branch", "position", "changed", "missing", "no_attempt", "broken_chain"])
+@pytest.mark.parametrize("already_daily", [False, True])
+async def test_legacy_new_id_needs_a_same_branch_menu_repair_to_keep_art(
+    source, already_daily, tmp_path, picture_server, publish_ready, monkeypatch,
+):
+    from src.game.daily_timeline import migrate_legacy_state
+
+    with weekly.weekly(tmp_path, picture_server, edited=False) as (game, user, loop, service):
+        db = get_game_db()
+        loop.player_state.current_round = 1
+        assert db.save_game_progress(game, loop.player_state)
+        persist_rewritten_current_event(loop, game, pending.REWRITE)
+        picture = pending.draw(service, game, (0, 1), pending.REWRITE)
+        publish_ready(picture, "before-identity-change.png")
+        start = snapshots(game)[-1]
+        event = start["current_event_data"]
+        original_versions = start["scene_versions"]
+        assert original_versions["0:1"] == picture.source_key
+        for turn in range(3 if source in ("repeated", "broken_chain") else 1):
+            pending_menu = dict(start, current_event_data=dict(event, options=[]))
+            if source == "branch":
+                pending_menu["save_branch"] = "other-save"
+            if source == "position":
+                pending_menu["current_round"] = 2
+            if source != "missing":
+                store(game, pending_menu)
+                if source != "no_attempt":
+                    store(game, dict(pending_menu, resume_view={"phase": "generating"}))
+            if source == "broken_chain" and turn == 1:
+                store(game, dict(pending_menu, current_round=0))
+            event = dict(event, event_id=f"evt_{turn:032x}", revision=1)
+            if source == "changed":
+                event["event_description"] = pending.ORIGINAL
+            stored = dict(start, current_event_data=event)
+            store(game, stored)
+        if already_daily:
+            calendar = migrate_legacy_state(stored)
+            calendar["scene_versions"] = dict(
+                original_versions, pending_weekly=calendar["scene_versions"]["pending_weekly"],
+            )
+            store(game, calendar)
+        before = snapshots(game)
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        for resave in (False, True):
+            if resave:
+                assert db.save_game_progress(game, loop.player_state)
+            loop.load_game(db.load_saved_game(game, user), resume_workers=False)
+            service.db.expire_all()
+            if source in ("single", "repeated"):
+                from src.api.routers.gameplay.sse_helpers import _daily_choice_snapshot
+                from src.api.services.generation_snapshot import _saved_state
+
+                assert (await pending.lookup(service, game, user, 2))["scene_id"] == picture.scene_id
+                with SessionLocal() as read:
+                    locked = _saved_state(read, game)
+                active = loop.current_event
+                _, choice = _daily_choice_snapshot(loop, game, active, active.event_id)
+                for projection in (locked, choice):
+                    assert scene_source(projection.to_dict(), 0, 1).key == picture.source_key
+            else:
+                with pytest.raises(HTTPException) as gone:
+                    await pending.lookup(service, game, user, 2)
+                assert gone.value.status_code == 404
+            if not resave:
+                assert snapshots(game) == before
         assert len(picture_server.requests_seen) == 1

@@ -41,7 +41,9 @@ def saved_scene_state(db: Session, game_id: int, *, lock: bool = False) -> dict[
         if latest
         else db.query(Game.initial_state).filter(Game.game_id == game_id).scalar()
     )
-    return data if isinstance(data, dict) else {}
+    from src.database.weekly_scene_history import recover_weekly_art
+
+    return recover_weekly_art(db, game_id, data) if isinstance(data, dict) else {}
 
 
 @dataclass(frozen=True)
