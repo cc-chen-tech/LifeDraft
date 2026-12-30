@@ -26,7 +26,7 @@ from src.database.collection_snapshot import _RESTRICTED, decode_collection_stat
 from src.database.models import Game, GameState, SessionLocal
 from src.database.save_point_repository import snapshot_digest
 from src.database.singletons import get_game_db
-from src.database.state_repository import StaleGameState, snapshot_profile
+from src.database.state_repository import StaleGameState, gameplay_snapshot
 from src.game.daily_enrichment import settled_record_identity
 from src.game.daily_generation_intent import is_complete_daily_event, pending_daily_choices
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
@@ -214,7 +214,7 @@ def _saved_state(
     # Use the same profile as a normal game load. Otherwise a background
     # worker can clear the restored fields as it persists a summary.
     if latest:
-        data = snapshot_profile(db, game_id, data)
+        data = gameplay_snapshot(db, game_id, data)
     # An explicit resume, summary or ending reads the projected history.
     # Only chapter generation needs the physical slot to authorize a write.
     if not require_generation_source:

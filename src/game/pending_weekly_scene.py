@@ -39,8 +39,14 @@ def remember_pending_scene(state: dict[str, Any]) -> None:
         or event.get("story_date") != timeline["current_date"]
     ):
         return
+    from src.game.weekly_records import weekly_draft_scene_key
+
     key = scene_version_key(event, timeline["current_date"])
-    state.setdefault("scene_versions", {})[_MARKER] = f"{week}:{number}:{key}"
+    versions = state.setdefault("scene_versions", {})
+    versions[_MARKER] = f"{week}:{number}:{key}"
+    binding = weekly_draft_scene_key(state, slot)
+    if binding:
+        versions[f"{week}:{number}"] = binding
 
 
 @dataclass(frozen=True)

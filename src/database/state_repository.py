@@ -66,6 +66,13 @@ def snapshot_profile(
     return with_saved_profile(data, initial)
 
 
+def gameplay_snapshot(db: Session, game_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebuild the same read-only evidence for locked saves and choice commits."""
+    from src.database.weekly_scene_history import recover_weekly_art
+
+    return recover_weekly_art(db, game_id, snapshot_profile(db, game_id, data))
+
+
 def latest_snapshot_branch(db: Session, game_id: int) -> Optional[str]:
     """Distinguish a legacy snapshot from a save with no snapshots yet."""
     # SQLite may evaluate JSON_EXTRACT on older rows before ORDER BY ... LIMIT.
@@ -399,18 +406,11 @@ class StateRepository:
                 and (previous.get("scene_versions") or {}).get(slot) == versions[slot]
             ):
                 from src.game.daily_generation_intent import is_complete_daily_event
-                from src.game.story_scene_version import scene_version_key, story_text
+                from src.game.story_scene_version import retain_weekly_art
 
                 prior = previous.get("current_event_data") or {}
-                if (
-                    isinstance(prior, dict) and story_text(prior) != story_text(current)
-                    and is_complete_daily_event(current)
-                ):
-                    # A damaged save can lack the prose but still carry the old
-                    # identity. Prove a same-body recovery against the saved key.
-                    restored = dict(prior, event_description=story_text(current))
-                    if scene_version_key(restored, None) != versions[slot]:
-                        versions[slot] = scene_version_key(current, None)
+                if isinstance(prior, dict) and is_complete_daily_event(current):
+                    retain_weekly_art(versions, slot, prior, current)
             return
         legacy = db.query(SceneImage.scene_id).filter_by(
             game_id=game_id, week=week, round_number=number, source_key=None
@@ -904,6 +904,9 @@ class StateRepository:
                 return None
             version = ProfileRevision.capture(game, latest_state)
             if state_data:
+                from src.database.weekly_scene_history import recover_weekly_art
+
+                state_data = recover_weekly_art(db, game_id, state_data)
                 state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
                 state_data.update(version.settings)
 

@@ -938,7 +938,15 @@ class RoundEventGenerator:
         saved = state.current_event_data
         replacing = self._current_event is not None or (isinstance(saved, dict) and bool(saved))
         if replacing and event.revision == 1:
-            return event.model_copy(update={"event_id": f"evt_{uuid.uuid4().hex}", "revision": 2})
+            event = event.model_copy(update={"event_id": f"evt_{uuid.uuid4().hex}", "revision": 2})
+            # Only the publisher knows that it just issued a new identity.
+            # An unrelated same-text save cannot grant this permission.
+            slot = f"{state.week}:{state.current_round}"
+            versions = getattr(state, "scene_versions", None)
+            if isinstance(saved, dict) and saved.get("options") == [] and versions and slot in versions:
+                from src.game.story_scene_version import retain_weekly_art
+
+                retain_weekly_art(versions, slot, saved, event.model_dump(), issued_menu=True)
         return event
 
     @staticmethod

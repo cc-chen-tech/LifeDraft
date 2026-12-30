@@ -1176,7 +1176,7 @@ def _daily_choice_snapshot(
     game_loop: Any, game_id: int, event: Any, event_id: Optional[str],
 ) -> tuple[int, Any]:
     from src.database.models import GameState, SessionLocal
-    from src.database.state_repository import snapshot_profile
+    from src.database.state_repository import gameplay_snapshot
     from src.game.round.daily_choice_processor import matches_daily_source
     from src.game.state import PlayerState
 
@@ -1189,7 +1189,7 @@ def _daily_choice_snapshot(
         )
         if latest is None or not isinstance(latest.state_json, dict) or game_loop.game_id != game_id:
             raise ValueError("stale_event_revision")
-        saved = snapshot_profile(session, game_id, latest.state_json)
+        saved = gameplay_snapshot(session, game_id, latest.state_json)
     # Never let a queued worker adopt a new branch from an identical saved chapter.
     if saved.get("save_branch") != game_loop.player_state.save_branch:
         raise ValueError("stale_event_revision")
@@ -1901,16 +1901,15 @@ def regenerate_weekly_event(
             game_loop.current_event = None
             state.last_round_full_story = ""
             state.current_event_data = None
-            state.round_history = [
-                entry for entry in state.round_history
-                if (entry.get("week"), entry.get("round")) != (state.week, state.current_round)
-            ]
-            # Bypass the options cache without disturbing the original on failure.
-            # Keep the streaming provider path, but withhold its candidate chunks until commit.
-            event = game_loop.generate_round_event(
-                stream_callback=(lambda _chunk: None) if status_callback is not None else None,
-                status_callback=status_callback,
-            )
+            from src.game.weekly_records import weekly_replacement_history
+
+            # Bypass the old options cache. Hold streamed text until the
+            # draft is committed and its source history has been restored.
+            with weekly_replacement_history(state):
+                event = game_loop.generate_round_event(
+                    stream_callback=(lambda _chunk: None) if status_callback is not None else None,
+                    status_callback=status_callback,
+                )
             if not event or not event.options:
                 raise ValueError("Failed to generate valid event with options")
             if previous_event is not None:

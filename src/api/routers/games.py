@@ -101,6 +101,9 @@ def _public_player_state(state: Any, game_loop: GameLoop) -> Dict[str, Any]:
     payload = dict(state.to_dict())
     payload.pop("last_story_rewrite", None)
     payload.pop("four_week_rejections", None)
+    from src.game.weekly_records import story_view
+
+    payload = story_view(payload)
     language = getattr(game_loop, "language", None)
     if language in ("zh", "en"):
         payload["language"] = language
