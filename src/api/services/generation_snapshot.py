@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 from threading import RLock
 from typing import Any, Iterator, Optional
 
+from sqlalchemy import LargeBinary, Text
 from sqlalchemy.orm import Session
 
 from src.ai.models import GameEvent
@@ -18,6 +21,7 @@ from src.api.services.regeneration_receipts import (
 )
 from src.api.session_store import session_store
 from src.database.models import Game, GameState, SessionLocal
+from src.database.save_point_repository import snapshot_digest
 from src.database.singletons import get_game_db
 from src.database.state_repository import StaleGameState, snapshot_profile
 from src.game.daily_enrichment import settled_record_identity
@@ -228,6 +232,42 @@ def _merge_current_value(field: str, before: Any, draft: Any, current: Any) -> A
     return result
 
 
+@dataclass(frozen=True)
+class _Publication:
+    state_id: int
+    state_json: dict[str, Any] = dataclass_field(repr=False)
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous snapshot")
+    return result
+
+
+def _choice_chain(db: Session, game_id: int, user: int, *, lock: bool = False) -> list[Any]:
+    # Only inspect older rows after Save duplicated an empty menu. Never
+    # deserialize unrelated old JSON through the ORM, even on a damaged save.
+    payload = (
+        GameState.state_json.cast(LargeBinary) if db.get_bind().dialect.name == "sqlite"
+        else GameState.state_json.cast(Text)
+    )
+    query = (
+        db.query(GameState.state_id, payload)
+        .join(Game, Game.game_id == GameState.game_id)
+        .filter(GameState.game_id == game_id, Game.user_id == user)
+        .order_by(GameState.state_id.desc()).limit(4)
+    )
+    return list((query.with_for_update() if lock else query).all())
+
+
+def _chain_proof(rows: list[Any]) -> tuple[tuple[int, bytes], ...]:
+    return tuple(
+        (pk, hashlib.sha256(data.encode() if isinstance(data, str) else data).digest())
+        for pk, data in rows
+    )
+
+
 @dataclass
 class GenerationSnapshot:
     loop: GameLoop
@@ -236,6 +276,7 @@ class GenerationSnapshot:
     source: PlayerState
     draft: GameLoop
     regeneration_receipt_id: Optional[int] = None
+    _copies: tuple[tuple[int, bytes], ...] = dataclass_field(default=(), init=False, repr=False)
 
     @classmethod
     def start(cls, loop: GameLoop, game_id: int, session: Any = None) -> GenerationSnapshot:
@@ -268,6 +309,7 @@ class GenerationSnapshot:
         self.draft.current_event = copy.deepcopy(self.loop.current_event)
 
     def _choice_sources(self) -> list[Any]:
+        self._copies = ()
         with SessionLocal() as db:
             rows = (
                 db.query(GameState.state_id, GameState.state_json)
@@ -275,9 +317,39 @@ class GenerationSnapshot:
                 .filter(GameState.game_id == self.game_id, Game.user_id == self.session.user_id)
                 .order_by(GameState.state_id.desc()).limit(2).all()
             )
-        if not rows or not _matches_choice_row(rows[0].state_json, self.source):
-            raise EventGenerationConflict(STALE)
+            if not rows or not _matches_choice_row(rows[0].state_json, self.source):
+                raise EventGenerationConflict(STALE)
+            if len(rows) == 2 and rows[0].state_json == rows[1].state_json:
+                extended = self._original_menu(db, rows)
+                if extended is not None:
+                    return [rows[0], extended]
         return list(rows)
+
+    def _original_menu(self, db: Session, rows: list[Any]) -> Optional[_Publication]:
+        chain = _choice_chain(db, self.game_id, self.session.user_id)
+        if [row[0] for row in chain[:2]] != [row.state_id for row in rows]:
+            raise EventGenerationConflict(STALE)
+        # Byte-identical copies only. Stop at the very first different row.
+        for i, (pk, payload) in enumerate(chain[1:], 1):
+            if payload == chain[0][1]:
+                continue
+            if i == 1:
+                break
+            try:
+                head = json.loads(chain[0][1], object_pairs_hook=_unique_keys)
+                previous = json.loads(payload, object_pairs_hook=_unique_keys)
+                raw = previous.get("current_event_data") if isinstance(previous, dict) else None
+                if not isinstance(raw, dict) or not raw.get("options"):
+                    break
+                empty = dict(previous, current_event_data=dict(raw, options=[]))
+                digest = snapshot_digest(head)
+                if snapshot_digest(empty) != digest or digest != snapshot_digest(rows[0].state_json):
+                    break
+            except (TypeError, ValueError, RecursionError):
+                break
+            self._copies = _chain_proof(chain[:i + 1])
+            return _Publication(pk, previous)
+        return None
 
     def restore_weekly_choices(self) -> Optional[GameEvent]:
         """Reuse only an exact prior publication. Never consult the text-only cache."""
@@ -295,26 +367,26 @@ class GenerationSnapshot:
         raw = previous.get("current_event_data") if isinstance(previous, dict) else None
         projected = self.source._loaded_weekly_slot is not None
         restore_ids = (rows[0].state_id, None)
+        event = None
         if (
             isinstance(previous, dict) and isinstance(raw, dict) and raw.get("options") != []
             and dict(previous, current_event_data=dict(raw, options=[])) == rows[0].state_json
         ):
             try:
                 event = GameEvent.model_validate(raw, strict=True)
-            except ValueError as exc:
-                if projected:
-                    return None
-                raise invalid from exc
-            labels = {published_option_key(o.text) for o in event.options}
+            except ValueError:
+                pass
+            labels = {published_option_key(o.text) for o in event.options} if event else set()
             if (
-                event.model_dump(exclude_unset=True) != raw
+                event is None or event.model_dump(exclude_unset=True) != raw
                 or not weekly_body_complete(event.event_description, self.draft.language)
                 or not all(labels) or len(labels) != len(event.options)
                 or not all(o.effects for o in event.options)
             ):
-                if projected:
-                    return None
-                raise invalid
+                if not projected and not self._copies:
+                    raise invalid
+                event = None
+        if event is not None and isinstance(raw, dict):
             if projected:
                 if (raw.get("event_id"), raw.get("revision")) != (partial.event_id, partial.revision):
                     return None
@@ -403,6 +475,10 @@ class GenerationSnapshot:
                 ):
                     return False
                 if restore_ids[1] is not None:
+                    if self._copies:
+                        chain = _choice_chain(db, self.game_id, self.session.user_id, lock=True)
+                        if _chain_proof(chain[:len(self._copies)]) != self._copies:
+                            return False
                     # The prior save point can disappear without moving the head.
                     published = (
                         db.query(GameState.state_json)
