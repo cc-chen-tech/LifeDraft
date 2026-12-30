@@ -1165,7 +1165,10 @@ async def _stream_saved_operation(
         now = asyncio.get_running_loop().time()
         if now - last_heartbeat >= HEARTBEAT_INTERVAL:
             last_heartbeat = now
-            yield make_sse_event("status", {"phase": snapshot.phase, "heartbeat": True})
+            # A restart is an edge, not a phase that a keepalive may replay.
+            # Older clients act on "retry" even when the heartbeat flag is set.
+            phase = "processing" if snapshot.phase == "retry" else snapshot.phase
+            yield make_sse_event("status", {"phase": phase, "heartbeat": True})
         await asyncio.sleep(0.1)
 
 

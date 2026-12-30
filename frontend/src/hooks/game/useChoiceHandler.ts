@@ -596,6 +596,8 @@ export function useChoiceHandler({
     const callbacks = {
       onActivity: (kind: StreamActivityKind) => {
         if (!acceptFrame()) return;
+        // A heartbeat alone still proves this choice reached the stream.
+        if (kind === "status") sseSucceeded = true;
         if (kind === "complete" || kind === "error") {
           clearWatchdog();
           return;
