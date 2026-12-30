@@ -127,9 +127,18 @@ def _origin_is_current(
         return False
     if game.created_at and job.created_at and game.created_at > job.created_at:
         return False
-    request = job.request_json or {}
+    return _matches_portrait_source(
+        job.request_json, _portrait_source(db, int(job.game_id)), selected_slot=selected_slot,
+    )
+
+
+def _matches_portrait_source(
+    request: dict[str, Any], source: tuple[Optional[int], Optional[str]], *, selected_slot: bool,
+) -> bool:
+    if not isinstance(request, dict):
+        return False
     requested = _job_origin_revision(request)
-    revision, branch = _portrait_source(db, int(job.game_id))
+    revision, branch = source
     # A restored portrait may still own a ready slot from an older branch.
     # That permits editing the selected image, never resuming its old job.
     if not selected_slot and request.get("save_branch") != branch:

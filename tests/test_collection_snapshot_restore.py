@@ -781,7 +781,7 @@ def test_branch_gallery_label_is_read_only_and_disappears_after_explicit_selecti
         assert gallery[old] == "player_main"
 
 
-def saved_gallery_portrait(tmp_path, kind):
+def saved_gallery_portrait(tmp_path, kind, *, before_switch=False):
     from src.database.collection_snapshot import record_publication
     from src.services.portrait_selection import select_portrait
 
@@ -806,6 +806,8 @@ def saved_gallery_portrait(tmp_path, kind):
             assert select_portrait(db, game, old).image_id == old
     point = SavePointRepository().create_save_point(game, user, PlayerState(player_name="陆明"))
     state = confirm(game, user, point)
+    if before_switch:
+        return user, game, state, old, None, point
     with SessionLocal.begin() as db:
         new = picture(db, tmp_path, game, "character", "陆明", "player_main")
         record_publication(db.get(Image, new), state.save_branch)
@@ -840,3 +842,110 @@ async def test_rewound_gallery_distinguishes_view_only_and_selectable_portraits(
     with SessionLocal() as db:
         assert db.get(Image, old).entity_key == (None if kind == "keyless" else "player_main")
         assert selected_portrait(db, game).image_id == (old if kind == "single" else new)
+
+
+@pytest.mark.parametrize("kind", ["keyless", "retired", "single"])
+@pytest.mark.parametrize("before_switch", [True, False])
+async def test_restored_portrait_prerequisites_apply_even_before_next_save(tmp_path, kind, before_switch):
+    from src.api.routers.images import get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+    from src.services.portrait_selection import scene_portrait
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind, before_switch=before_switch)
+    before = latest(game)
+    readonly = kind == "keyless" or (kind == "retired" and not before_switch)
+    with SessionLocal() as db:
+        entries = (await get_game_images(game, "character", db, user)).images
+        by_id = {row.image_id: row.entity_key for row in entries}
+        assert by_id[old] == ("player_gallery_view_only" if readonly else "player_main")
+        current = scene_portrait(db, game, old)
+        if kind == "keyless" and before_switch:
+            assert current is None
+        else:
+            assert current.image_id == (old if before_switch else new)
+        if readonly:
+            with pytest.raises(HTTPException) as exc:
+                put_portrait_selection(SelectPortraitRequest(game_id=game, image_id=old), db, user)
+            assert exc.value.status_code == 422
+        else:
+            assert put_portrait_selection(SelectPortraitRequest(game_id=game, image_id=old), db, user).image_id == old
+    assert latest(game) == before
+
+
+def add_old_portrait_batch(db, game, user):
+    job = PortraitImageGenerationJob(
+        game_id=game, user_id=user, status="succeeded", request_json={"operation": "candidate_batch"},
+    )
+    db.add(job)
+    db.flush()
+    db.add(PortraitCandidateBatch(game_id=game, user_id=user, job_id=job.job_id, mode="initial"))
+    return job
+
+
+@pytest.mark.parametrize("kind", ["single", "retired"])
+@pytest.mark.parametrize("damage", ["date", "json", "text", "list", "invalid_bytes"])
+async def test_corrupt_historical_batch_cannot_hide_unrelated_art(tmp_path, kind, damage):
+    from src.api.routers.images import get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal.begin() as db:
+        job = (
+            db.query(PortraitImageGenerationJob).filter_by(game_id=game).one()
+            if kind == "retired" else add_old_portrait_batch(db, game, user)
+        )
+        if damage == "date":
+            db.connection().exec_driver_sql(
+                "UPDATE portrait_image_generation_jobs SET created_at=? WHERE job_id=?", ("?", job.job_id),
+            )
+        elif damage in ("json", "invalid_bytes"):
+            db.connection().exec_driver_sql(
+                "UPDATE portrait_image_generation_jobs SET request_json=? WHERE job_id=?",
+                ("{" if damage == "json" else b"\xff", job.job_id),
+            )
+        else:
+            job.request_json = ["old"] if damage == "list" else "old"
+    with SessionLocal() as db:
+        entries = (await get_game_images(game, "character", db, user)).images
+        by_id = {row.image_id: row.entity_key for row in entries}
+        assert by_id[new] == "player_main"
+        assert by_id[old] == ("player_gallery" if kind == "single" else "player_gallery_view_only")
+        request = SelectPortraitRequest(game_id=game, image_id=old)
+        if kind == "single":
+            assert put_portrait_selection(request, db, user).image_id == old
+        else:
+            with pytest.raises(HTTPException) as exc:
+                put_portrait_selection(request, db, user)
+            assert exc.value.status_code == 422
+
+
+@pytest.mark.parametrize("kind", ["single", "retired"])
+def test_rewound_gallery_query_count_is_bound_independently_of_old_batches(tmp_path, kind):
+    from sqlalchemy import event
+    from src.services.portrait_selection import rewound_character_gallery
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind)
+    assert get_game_db().save_game_progress(game, state)
+
+    def list_gallery():
+        statements = []
+
+        def count(*args):
+            statements.append(1)
+
+        with SessionLocal() as db:
+            connection = db.connection()
+            event.listen(connection, "before_cursor_execute", count)
+            try:
+                labels = {row.image_id: row.entity_key for row in rewound_character_gallery(db, game)}
+            finally:
+                event.remove(connection, "before_cursor_execute", count)
+            assert set(labels) == {old, new}
+        return len(statements)
+
+    before = list_gallery()
+    with SessionLocal.begin() as db:
+        for _ in range(20):
+            add_old_portrait_batch(db, game, user)
+    assert list_gallery() == before
