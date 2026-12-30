@@ -304,6 +304,7 @@ class StateRepository:
                 visibility = restore_collection_images(db, confirmed, payload, verified_images)
             self._protect_reused_scene_slot(
                 db, game_id, payload, previous=latest.state_json if latest is not None else None,
+                loaded_player=player_state if restore is None else None,
             )
             state = new_game_state(
                 db, game_id=game_id,
@@ -370,6 +371,7 @@ class StateRepository:
     @staticmethod
     def _protect_reused_scene_slot(
         db: Session, game_id: int, payload: Dict[str, Any], *, previous: Optional[Dict[str, Any]] = None,
+        loaded_player: Optional["PlayerState"] = None,
     ) -> None:
         """Retain legacy illustrations on an unchanged source, including plain re-saves."""
         from src.database.models import SceneImage
@@ -418,10 +420,22 @@ class StateRepository:
 
         from src.services.image.scene_source import saved_scene_state, scene_source
 
+        from src.game.pending_weekly_scene import pending_weekly_scene
+
         saved = saved_scene_state(db, game_id, lock=True)
-        previous = scene_source(saved, week, number)
+        # Day zero is also the original weekly slot. The first ordinary save
+        # must compare the same loaded story that authorized its legacy art.
+        pending = pending_weekly_scene(payload)
+        if (
+            loaded_player is not None and pending and pending.physical == (week, number)
+            and ("week" not in saved or "current_round" not in saved)
+            and saved.get("save_branch") == payload.get("save_branch")
+            and pending.loaded_from(loaded_player, saved)
+        ):
+            saved = {"week": 0, "current_round": 0, **saved}
+        prior_scene = scene_source(saved, week, number)
         candidate = scene_source(payload, week, number)
-        if candidate.key and (previous.key != candidate.key or not previous.allow_legacy):
+        if candidate.key and (prior_scene.key != candidate.key or not prior_scene.allow_legacy):
             payload.setdefault("scene_versions", {})[slot] = candidate.key
 
     @staticmethod

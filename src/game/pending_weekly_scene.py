@@ -18,11 +18,17 @@ _MARKER = "pending_weekly"
 Slot = tuple[int, int]
 
 
+def weekly_scene_slot(week: Any, number: Any) -> Optional[Slot]:
+    """Keep scene identity exact. Calendar date rounding cannot authorize artwork."""
+    if isinstance(week, bool) or isinstance(number, bool):
+        return None
+    return weekly_slot(week, number)
+
+
 def remember_pending_scene(state: dict[str, Any]) -> None:
     """Record only the original slot and the projected event's identity, never its prose."""
-    week, number = state.get("week", 0), state.get("current_round", 0)
-    slot = weekly_slot(week, number)
-    if slot is None or isinstance(week, bool) or isinstance(number, bool):
+    slot = weekly_scene_slot(state.get("week", 0), state.get("current_round", 0))
+    if slot is None:
         return
     week, number = slot
     event, timeline = state["current_event_data"], state["timeline"]

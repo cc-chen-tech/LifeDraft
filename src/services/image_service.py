@@ -22,6 +22,7 @@ from src.database.models import SceneImage
 from src.services.image import ImageContentError as ImageContentError
 from src.services.image import ImageProviderServiceError as ImageProviderServiceError
 from src.services.image import ImageServiceError as ImageServiceError
+from src.game.pending_weekly_scene import weekly_scene_slot
 from src.services.image import scene_references
 from src.services.image.character_service import CharacterImageService
 from src.services.image.collection_keys import LANDMARK_PREFIX, active_named_image
@@ -531,10 +532,8 @@ class ImageService:
             if not isinstance(day, dict) or not isinstance(day.get("day_index"), int):
                 continue
             index = day["day_index"]
-            coords = (day.get("legacy_week"), day.get("legacy_round"))
-            if None in coords:
-                coords = (index // 7, index)
-            if coords == slot:
+            legacy = weekly_scene_slot(day.get("legacy_week"), day.get("legacy_round"))
+            if (legacy or (index // 7, index)) == slot:
                 return day.get("story_date")
         timeline = state.get("timeline")
         if isinstance(timeline, dict) and timeline.get("version") == 2:
