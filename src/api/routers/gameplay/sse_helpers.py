@@ -1193,13 +1193,31 @@ def _daily_choice_snapshot(
     # Never let a queued worker adopt a new branch from an identical saved chapter.
     if saved.get("save_branch") != game_loop.player_state.save_branch:
         raise ValueError("stale_event_revision")
-    day = game_loop.player_state.timeline["day_index"]
+    live = game_loop.player_state
+    source = PlayerState.from_dict(saved)
+    if not is_daily_timeline(saved):
+        from src.api.services.generation_snapshot import _same_chapter
+        from src.game.pending_weekly_scene import pending_weekly_scene
+
+        # First load can show a complete weekly menu on the calendar without
+        # writing it. Rebuild that exact pending chapter from the selected
+        # source ID. Never synthesize a receipt or pre-save the migration.
+        projected = source.to_dict()
+        marker = pending_weekly_scene(projected)
+        if (
+            event is None or saved.get("day_history") or marker is None
+            or not marker.loaded_from(live, saved) or not _same_chapter(live, source)
+        ):
+            raise ValueError("stale_event_revision")
+        saved = projected
+
+    day = live.timeline["day_index"]
     if event is None or not matches_daily_source(saved, event, day):
         # Reconnects and mismatched sources may only replay a durable receipt.
         # The processor checks its revision and option index before returning it.
         if not any(record.get("event_id") == event_id for record in saved.get("day_history") or []):
             raise ValueError("stale_event_revision")
-    return int(latest.state_id), PlayerState.from_dict(saved)
+    return int(latest.state_id), source
 
 
 def _settle_daily_choice(

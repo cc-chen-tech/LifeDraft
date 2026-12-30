@@ -291,6 +291,10 @@ class DailyChoiceProcessor:
         # durable write, this field swap publishes the same candidate in memory.
         for field_name in type(state).model_fields:
             setattr(live, field_name, deepcopy(getattr(staged, field_name)))
+        if persist_callback is not None and getattr(live, "_loaded_weekly_slot", None) is not None:
+            # The calendar is durable now. Keep the historical scene marker,
+            # but retire the loader-only authority for the weekly source.
+            live._loaded_weekly_slot = None
         self._set_current_event(promoted_event)
         if self.result_callback:
             self.result_callback(result, live)
