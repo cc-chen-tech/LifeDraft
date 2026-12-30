@@ -62,7 +62,7 @@ from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, trait_summary
-from src.ai.prose_length import draft_correction
+from src.ai.prose_length import draft_correction, notify_prose_retry
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.round_options import deliver_approved_round
 from src.ai.story_exceptions import (
@@ -2872,12 +2872,6 @@ class StoryGenerator:
                     + "Preserve valid content, fix the listed consistency issues, and return the full story."
                 )
 
-            # Round generation publishes one numbered retry when the next
-            # candidate starts. Independent rewrites own their progress.
-            if status_callback and announce_retry:
-                status_callback("retrying")
-                status_callback("retry")
-
             # ★ 诊断日志：确认 stream_callback 状态
             if stream_callback is None:
                 logger.warning(
@@ -2891,6 +2885,10 @@ class StoryGenerator:
                 f"Consistency retry with temperature=0.7 (conservative), stream_callback={stream_callback is not None}"
             )
 
+            # Round generation publishes one numbered retry when the next
+            # candidate starts. Independent rewrites own their progress.
+            if announce_retry:
+                notify_prose_retry(generation_tracker, status_callback, include_retrying=True)
             retry_story = (story_call or self._call_required_round_story)(
                 language=language,
                 generation_tracker=generation_tracker,

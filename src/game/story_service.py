@@ -15,7 +15,7 @@ from src.ai.budgets import (
 from src.ai.generator import EventGenerator
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
 from src.ai.prompt_sanitizer import sanitize_custom_action, sanitize_user_choice
-from src.ai.prose_length import check_prose_limit, generate_bounded_prose
+from src.ai.prose_length import check_prose_limit, generate_bounded_prose, notify_prose_retry
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS, AuxiliaryBudget, bind_choice_auxiliary
 from src.ai.story_exceptions import StoryContinuationFailure
 from src.ai.system_prompts import get_system_prompt
@@ -243,9 +243,6 @@ class StoryService:
             observe_quick(continuation, "reject")
             raise StoryContinuationFailure("Choice revision failed quick validation")
         observe_quick(continuation, "reject")
-        if status_callback:
-            status_callback("retrying")
-            status_callback("retry")
 
         retry_lines = "\n".join(f"- {issue}" for issue in result.issues)
         if self.language == "zh":
@@ -267,6 +264,7 @@ class StoryService:
 
         # The original has failed a required check. Budget exhaustion must
         # reach the caller before the staged choice is committed.
+        notify_prose_retry(generation_tracker, status_callback, include_retrying=True)
         retry_continuation = self._continuation_draft(
             retry_prompt, sys_prompt, generation_tracker, 0.65, status_callback
         )
@@ -416,12 +414,10 @@ class StoryService:
             return continuation
         stops = SafetyStops()
         stops.record(continuation, validation)
-        if status_callback:
-            status_callback("retrying")
-            status_callback("retry")
 
         # A rejected choice cannot fall back to that rejected text. Check the
         # actual edited output locally before spending the final judgment.
+        notify_prose_retry(generation_tracker, status_callback, include_retrying=True)
         revised = self._continuation_draft(
             original_prompt + validation.fix_instructions,
             sys_prompt, generation_tracker, 0.7, status_callback,

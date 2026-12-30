@@ -762,3 +762,135 @@ def test_scheduled_retry_status_is_for_an_affordable_new_draft(
         assert snapshot.retry_payload["attempt"] == 2
         assert snapshot.retry_payload["quality_level"] == level
         assert snapshot.retry_payload["max_attempts"] == (5 if daily and level == "expert" else 2)
+
+
+@pytest.mark.parametrize("language, reason", [("zh", "person"), ("en", "person"), ("zh", "age")])
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("exhausted", [True, False])
+def test_choice_retry_status_requires_a_new_draft(
+    endpoint: Endpoint, language: str, reason: str, custom: bool, exhausted: bool
+):
+    from src.ai.budgets import GenerationBudgetExceeded
+    from tests.test_generation_prompt_http_contracts import _CHOICES, _PROSE, _state
+
+    gen, _ = setup_story(endpoint, "fast")
+    state = _state(language)
+    valid = _PROSE[language]
+    invalid = ("我打开了书店。" if language == "zh" else "I opened the shop. ") + valid
+    if reason == "age":
+        invalid = "林岚今年三十五岁。" + valid
+    if exhausted:
+        endpoint.replies.append(Reply(503))
+    endpoint.replies.extend([Reply(text=invalid), Reply(text=valid)])
+    chunks = []
+    phases = []
+
+    def generate():
+        return StoryService(gen, language).generate_story_continuation(
+            valid, _CHOICES[language][0], {}, state.character_settings,
+            player_state=state.to_dict(), is_custom=custom,
+            stream_callback=chunks.append, status_callback=phases.append,
+        )
+
+    if exhausted:
+        with pytest.raises(StoryContinuationFailure) as caught:
+            generate()
+        assert isinstance(caught.value.__cause__, GenerationBudgetExceeded)
+        assert not chunks
+    else:
+        assert generate() == valid
+        assert chunks == [valid]
+    assert len(endpoint.requests) == 2
+    assert phases.count("retry") == int(not exhausted)
+    assert phases.count("retrying") == int(not exhausted)
+
+
+@pytest.mark.parametrize("language, reason", [("zh", "person"), ("en", "person"), ("zh", "age")])
+@pytest.mark.parametrize("operation", ["selection", "rewrite", "regenerate"])
+@pytest.mark.parametrize("exhausted", [True, False])
+def test_edit_retry_status_requires_a_new_draft(
+    endpoint: Endpoint, language: str, reason: str, operation: str, exhausted: bool
+):
+    from src.ai.budgets import GenerationBudgetExceeded
+    from src.ai.story_exceptions import StoryRewriteFailure
+    from src.game.world_model import WorldModel
+    from tests.test_generation_prompt_http_contracts import _PROSE, _state
+
+    gen, _ = setup_story(endpoint, "fast")
+    state = _state(language)
+    original = _PROSE[language] + (
+        "她又回头看向钟楼下的拱门，灰色的石阶上还留着一行浅浅的脚印。"
+        if language == "zh" else
+        " She looked down at a row of wet footprints on the stone steps beyond the archway."
+    )
+    first, updated = ("林岚按约", "林岚如约") if language == "zh" else ("Mara arrived", "Mara returned")
+    invalid = ("我打开了书店。" if language == "zh" else "I opened the shop. ") + updated
+    if reason == "age":
+        invalid = "林岚今年三十五岁。" + updated
+
+    def draft(value):
+        if operation == "selection":
+            return f"<replacement>{value}</replacement>"
+        return original.replace(first, value)
+
+    if exhausted:
+        endpoint.replies.append(Reply(503))
+    endpoint.replies.extend([Reply(text=draft(invalid)), Reply(text=draft(updated))])
+    chunks = []
+    phases = []
+
+    def generate():
+        settings = dict(
+            player_state=state.to_dict(), language=language,
+            character_settings=state.character_settings, story_context="",
+            stream_callback=chunks.append, status_callback=phases.append,
+            world_model=WorldModel.from_player_state(state),
+        )
+        if operation == "regenerate":
+            return gen.regenerate_story(last_event_description="The bell rang.", **settings)
+        return gen.rewrite_story_segment(
+            original, first if operation == "selection" else original, "Change the opening.", **settings
+        )
+
+    if exhausted:
+        with pytest.raises(StoryRewriteFailure) as caught:
+            generate()
+        assert isinstance(caught.value.__cause__, GenerationBudgetExceeded)
+        assert not chunks
+    else:
+        assert generate() == original.replace(first, updated)
+        assert chunks == [original.replace(first, updated)]
+    assert len(endpoint.requests) == 2
+    assert phases.count("retry") == int(not exhausted)
+    assert phases.count("retrying") == int(not exhausted and (reason == "age" or operation != "regenerate"))
+
+
+def test_retry_status_rechecks_the_deadline_after_progress_callback(endpoint: Endpoint):
+    from src.ai.budgets import (
+        GenerationCallTracker, GenerationDeadlineExceeded, NarrativeKind, resolve_scene_budget,
+    )
+    from src.ai.provider_attempts import AuxiliaryBudget
+    from tests.test_generation_prompt_http_contracts import _CHOICES, _PROSE, _state
+
+    gen, _ = setup_story(endpoint, "fast")
+    state = _state("zh")
+    now = 0.0
+    budget = resolve_scene_budget(NarrativeKind.CONTINUATION, "fast", "zh")
+    tracker = GenerationCallTracker(budget, clock=lambda: now, deadline=10.0)
+    endpoint.replies.append(Reply(text="我打开了书店。" + _PROSE["zh"]))
+    phases = []
+
+    def progress(phase):
+        nonlocal now
+        phases.append(phase)
+        if phase == "retrying":
+            now = 11.0
+
+    with AuxiliaryBudget(tracker).active(), pytest.raises(StoryContinuationFailure) as caught:
+        StoryService(gen).generate_story_continuation(
+            _PROSE["zh"], _CHOICES["zh"][0], {}, state.character_settings,
+            player_state=state.to_dict(), status_callback=progress,
+        )
+    assert isinstance(caught.value.__cause__, GenerationDeadlineExceeded)
+    assert tracker.prose_calls == len(endpoint.requests) == 1
+    assert phases == ["retrying"]
