@@ -1317,3 +1317,272 @@ async def test_delayed_failure_cannot_claim_unchanged_choices_after_same_version
         reply = "".join([frame async for frame in frames])
         assert "STALE_EVENT_REVISION" in reply and "已保留" not in reply
         assert len(provider[0]) == calls and snapshots(game)[-1]["current_event_data"] == saved
+
+
+@pytest.mark.parametrize(
+    "language,provider", [("zh", GENERATION), ("en", EN_GENERATION)], indirect=["provider"]
+)
+@pytest.mark.parametrize("entry", ["event", "event-sync", "regenerate-stream", "reload", "rewind"])
+async def test_daily_resume_ignores_the_completed_weekly_slot(
+    language, provider, entry, monkeypatch
+):
+    """A settled Sunday maps to history, never Monday's pending story."""
+    from src.game.daily_timeline import migrate_legacy_state
+
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    old = (
+        "于谦走到驿站门前，天色还早。院中几匹驿马蹭着木栏，老驿丞正把铜铃系在马鞍上。"
+        "他把来信交给老驿丞，请他按原路送回去。昨夜雨水沿着瓦片流到地面，湿透了院墙边的草席。"
+        "他捡起一截被踩断的树枝，拨开积水中的落叶，目送那匹马跑出了院门。"
+        if language == "zh" else
+        "Mara found the old inn before sunrise. A messenger was waiting by the gate. "
+        "She handed him the sealed papers and watched him ride out across the fields."
+    )
+    expected = PROSE if language == "zh" else EN_GENERATION[0][0]
+    with game_session(False, current=False, language=language) as (game, user, reload_session):
+        state = session_store.get(game, user).game_loop.player_state
+        state.week, state.current_round = 0, 2
+        state.round_history = [{"week": 0, "round": 2, "event_description": old, "choice": "Wait"}]
+        state.pending_character_introductions = [{}, {}, {}]
+        if entry in ("reload", "regenerate-stream", "rewind"):
+            state = PlayerState.from_dict(migrate_legacy_state(state.to_dict()))
+            state.current_event_data = GameEvent(
+                event_description=ORIGINAL if language == "zh" else EN_ORIGINAL,
+                options=OPTIONS if language == "zh" else EN_OPTIONS,
+                event_id="monday", revision=4, story_date=state.timeline["current_date"],
+            ).model_dump()
+        assert get_game_db().save_game_progress(game, state)
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        loop = reload_session().game_loop
+        assert loop.player_state.timeline["day_index"] == 7
+        if entry == "rewind":
+            point = get_game_db().create_save_point(game, user, state)
+            assert point
+            async with client(user) as api:
+                preview = await api.get(f"/api/games/load-save-point/{point}")
+                assert preview.status_code == 200
+                restored = session_store.get(game, user).game_loop
+                try:
+                    result = await api.post(
+                        f"/api/games/{game}/confirm-save-point",
+                        headers={"If-Match": preview.headers["etag"]},
+                    )
+                    assert result.status_code == 200 and result.json()["success"]
+                    assert snapshots(game)[-1]["current_event_data"] == state.current_event_data
+                    assert preview.json()["current_event"] == state.current_event_data
+                    assert provider[0] == []
+                finally:
+                    restored.shutdown()
+            return
+        if entry == "reload":
+            assert loop.current_event and loop.current_event.event_id == "monday"
+            assert provider[0] == []
+            return
+        async with client(user) as api:
+            url = f"/api/games/{game}/{entry}"
+            response = await api.post(url, json={}) if entry == "event-sync" else await api.get(url)
+        assert response.status_code == 200
+        event = response.json() if entry == "event-sync" else completed(response)
+        assert event["event_description"] == expected
+        assert len(provider[0]) == 3
+        assert event["story_date"] == loop.player_state.timeline["current_date"]
+        assert snapshots(game)[-1]["day_history"][-1]["event_description"] == old
+        assert reload_session().game_loop.current_event.model_dump() == event
+
+
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("settled", [False, True])
+def test_weekly_slot_still_matters_on_initial_load(provider, monkeypatch, project, settled):
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    with game_session(False) as (game, user, reload_session):
+        state = session_store.get(game, user).game_loop.player_state
+        state.week, state.current_round = 0, 2
+        state.round_history = [{
+            "week": 0, "round": 2 if settled else 1,
+            "event_description": ORIGINAL, "choice": "守住城门",
+        }]
+        assert get_game_db().save_game_progress(game, state)
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true" if project else "false")
+        loop = reload_session().game_loop
+        assert bool(loop.player_state.timeline) == project
+        if settled:
+            assert loop.current_event is None and loop.player_state.current_event_data is None
+        else:
+            assert loop.current_event.event_id == "tower" and loop.current_event.revision == 3
+        assert provider[0] == []
+
+
+@pytest.mark.parametrize("missing", [None, "week", "current_round"])
+async def test_settings_save_cannot_make_a_settled_weekly_action_selectable(
+    provider, monkeypatch, missing
+):
+    from sqlalchemy import select
+    from src.database.models import GameState, SessionLocal
+
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    with game_session(False) as (game, user, reload_session):
+        state = session_store.get(game, user).game_loop.player_state
+        state.round_history = [{
+            "week": 0, "round": 0, "event_description": ORIGINAL,
+            "choice": OPTIONS[0]["text"], "choice_option_index": 0,
+        }]
+        assert get_game_db().save_game_progress(game, state)
+        if missing is not None:
+            # Historical JSON omitted fields with their default zero value.
+            with SessionLocal.begin() as db:
+                row = db.scalar(
+                    select(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc())
+                )
+                row.state_json = {k: v for k, v in row.state_json.items() if k != missing}
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        assert reload_session().game_loop.current_event is None
+        async with client(user) as api:
+            result = await api.patch(
+                f"/api/games/{game}/character-settings",
+                json={"character_settings": {"traits": ["镇定"]}},
+            )
+            assert result.status_code == 200
+            loaded = reload_session().game_loop
+            assert loaded.current_event is None
+            refused = await api.post(
+                f"/api/games/{game}/choice-sync",
+                json={"event_id": "tower", "revision": 3, "option_index": 1},
+            )
+            assert refused.status_code in (400, 409)
+        saved = snapshots(game)[-1]
+        assert saved["timeline"]["day_index"] == 1
+        assert saved["current_event_data"] is None
+        assert "pending_weekly" not in saved["scene_versions"]
+        assert [r["choice_option_index"] for r in saved["day_history"]] == [0]
+        assert provider[0] == []
+
+
+async def test_confirmed_weekly_rewind_advances_past_the_settled_sunday(provider, monkeypatch):
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    with game_session(False) as (game, user, reload_session):
+        state = session_store.get(game, user).game_loop.player_state
+        state.current_round = 2
+        state.round_history = [{
+            "week": 0, "round": 2, "event_description": ORIGINAL, "choice": "等待",
+        }]
+        point = get_game_db().create_save_point(game, user, state)
+        assert point
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        async with client(user) as api:
+            preview = await api.get(f"/api/games/load-save-point/{point}")
+            assert preview.status_code == 200 and preview.json()["current_event"] is None
+            restored = session_store.get(game, user).game_loop
+            try:
+                result = await api.post(
+                    f"/api/games/{game}/confirm-save-point",
+                    headers={"If-Match": preview.headers["etag"]},
+                )
+                assert result.status_code == 200 and result.json()["success"]
+                saved = snapshots(game)[-1]
+                assert saved["timeline"]["day_index"] == 7
+                assert "pending_weekly" not in saved["scene_versions"]
+                response = await api.post(f"/api/games/{game}/event-sync", json={})
+                assert response.status_code == 200
+                event = response.json()
+                assert event["story_date"] == saved["timeline"]["current_date"]
+                assert event["event_description"] == PROSE
+                assert reload_session().game_loop.current_event.model_dump() == event
+                assert len(provider[0]) == 3
+            finally:
+                restored.shutdown()
+
+
+def test_persisted_unmarked_projection_cannot_reopen_the_settled_day(provider):
+    with game_session(True) as (game, user, reload_session):
+        state = session_store.get(game, user).game_loop.player_state
+        state.timeline = build_daily_timeline(start_date="1421-04-11", day_index=0)
+        state.round_history = [{
+            "week": 0, "round": 0, "event_description": ORIGINAL, "choice": "守住城门",
+        }]
+        state.day_history = [{
+            "day_index": 0, "story_date": "1421-04-11", "legacy_week": 0, "legacy_round": 0,
+            "event_description": ORIGINAL, "choice": "守住城门",
+        }]
+        assert get_game_db().save_game_progress(game, state)
+        assert reload_session().game_loop.current_event is None
+        assert provider[0] == []
+
+
+def _completed_weekly_state(game, user, week=0):
+    state = session_store.get(game, user).game_loop.player_state
+    state.week, state.current_round = week, 2
+    state.pending_character_introductions = [{}, {}, {}]
+    state.round_history = [{
+        "week": week, "round": 2, "event_description": ORIGINAL,
+        "choice": "请信使返回", "story_continuation": "信使趁着夜色赶回营地。", "summary": "请信使返回了营地",
+    }]
+    return state
+
+
+@pytest.mark.parametrize("entry", ["resume", "summary", "ending"])
+async def test_completed_weekly_mirror_does_not_block_reads(provider, monkeypatch, entry):
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    with game_session(False) as (game, user, reload_session):
+        state = _completed_weekly_state(game, user, week=95 if entry == "ending" else 0)
+        assert get_game_db().save_game_progress(game, state)
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        before = snapshots(game)
+        url = f"/api/games/{game}"
+        async with client(user) as api:
+            if entry == "resume":
+                session_store.remove(game, user)
+                refused = await api.post(
+                    url + "/choice-sync",
+                    json={"event_id": "tower", "revision": 3, "option_index": 1},
+                )
+                resumed = session_store.get(game, user)
+                try:
+                    assert refused.status_code in (400, 409)
+                    for route in (url, url, url + "/state"):
+                        assert (await api.get(route)).status_code == 200
+                    assert provider[0] == [] and snapshots(game) == before
+                finally:
+                    if resumed is not None:
+                        resumed.game_loop.shutdown()
+            else:
+                assert reload_session().game_loop.current_event is None
+                if entry == "summary":
+                    response = await api.post(url + "/summary", json={"weeks": None})
+                else:
+                    response = await api.get(url + "/ending")
+                assert response.status_code == 200
+                assert len(provider[0]) == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_completed_weekly_mirror_appearing_during_generation_blocks_commit(
+    provider, monkeypatch, stream
+):
+    from src.api.services.generation_snapshot import _same_chapter
+
+    monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "false")
+    with game_session(False) as (game, user, reload_session):
+        state = _completed_weekly_state(game, user)
+        mirror = state.model_copy(deep=True)
+        state.current_event_data = None
+        assert get_game_db().save_game_progress(game, state)
+        monkeypatch.setenv("ENABLE_DAILY_TIMELINE_V2", "true")
+        reload_session()
+        calls, entered, release = provider
+        release.clear()
+        async with client(user) as api:
+            url = f"/api/games/{game}/event"
+            task = asyncio.create_task(api.get(url) if stream else api.post(url + "-sync", json={}))
+            try:
+                assert await asyncio.to_thread(entered.wait, 6)
+                head = snapshots(game)[-1]
+                mirror.resume_view = head.get("resume_view")
+                assert get_game_db().save_game_progress(game, mirror)
+                updated = snapshots(game)
+                # The materialized day is identical despite a different physical source.
+                assert _same_chapter(PlayerState.from_dict(head), PlayerState.from_dict(updated[-1]))
+            finally:
+                release.set()
+                response = await asyncio.wait_for(task, 12)
+            stale(response)
+            assert calls and snapshots(game) == updated

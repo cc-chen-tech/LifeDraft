@@ -184,6 +184,14 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
         )
 
     pending = migrated.get("current_event_data")
+    # Some weekly writers saved the selected event alongside its settlement.
+    # Apply the same slot check as the loader before assigning a calendar date
+    # or a pending marker, including when a default zero cursor was omitted.
+    weekly_slot = int(migrated.get("week") or 0), int(migrated.get("current_round") or 0)
+    if isinstance(pending, dict) and any(
+        (row["legacy_week"], row["legacy_round"]) == weekly_slot for row in day_history
+    ):
+        migrated["current_event_data"] = pending = None
     if isinstance(pending, dict):
         current_index = legacy_position_day_index(
             migrated.get("week"), migrated.get("current_round")

@@ -53,7 +53,7 @@ from src.ai.provider_attempts import AuxiliaryBudget
 from src.ai.story_exceptions import CurrentStoryRetained, GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding
 from src.game.daily_generation_intent import is_complete_daily_event, saved_daily_story
-from src.game.daily_timeline import narrative_week
+from src.game.daily_timeline import is_daily_timeline, narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
     build_required_cast_constraints,
@@ -95,7 +95,6 @@ def apply_daily_event_metadata(
     event: GameEvent, player_state: Any, *, language: str = "zh"
 ) -> GameEvent:
     """Stamp every daily event path, including scheduled-event fast paths."""
-    from src.game.daily_timeline import is_daily_timeline
     from src.game.daily_transition import prepare_daily_option_transitions
 
     if is_daily_timeline(player_state):
@@ -235,7 +234,6 @@ class RoundEventGenerator:
     ) -> Optional[GameEvent]:
         """Generate one event, isolating all daily candidate side effects."""
         live_state = self.player_state
-        from src.game.daily_timeline import is_daily_timeline
 
         def discard_candidate_chunk(_chunk: str) -> None:
             """Keep generator output private until the returned event is accepted."""
@@ -438,8 +436,11 @@ class RoundEventGenerator:
         if not self._current_event or not self._current_event.options:
             current_week = player_state.week
             current_round = player_state.current_round
-            round_history = player_state.round_history
-            last_round_full_story = player_state.last_round_full_story
+            # The weekly cursor stops moving after migration. Its last settled
+            # story can never supply missing prose for a new calendar day.
+            daily = is_daily_timeline(player_state)
+            round_history = [] if daily else player_state.round_history
+            last_round_full_story = "" if daily else player_state.last_round_full_story
 
             logger.info(
                 f"[Resume Check] current_week={current_week}, current_round={current_round}, "
@@ -673,8 +674,6 @@ class RoundEventGenerator:
         logger.info(f"Generating round event: {week_display}, round={current_round}")
 
         # ★ 步骤0: 检查是否有预定事件需要触发
-        from src.game.daily_timeline import is_daily_timeline
-
         scheduled_events = (
             player_state.get_pending_scheduled_events()
             if is_daily_timeline(player_state)
@@ -1241,8 +1240,6 @@ class RoundEventGenerator:
         """
         if status_callback:
             status_callback("generating_scheduled_event")
-
-        from src.game.daily_timeline import is_daily_timeline
 
         daily_mode = is_daily_timeline(player_state)
         scheduled_attempt()
