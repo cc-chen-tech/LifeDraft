@@ -102,8 +102,8 @@ describe('useHistoryViewer', () => {
     { entry: null, week: 2, round: 1 },
   ])('keeps the selected history date and original scene coordinates for $entry', async ({ entry, week, round }) => {
     const playerState = entry
-      ? { day_history: [entry], timeline: { day_index: 21, current_date: '2026-01-26' } }
-      : { round_history: [{ week, round }] };
+      ? { day_history: [{ ...entry, event_description: '往事' }], timeline: { day_index: 21, current_date: '2026-01-26' } }
+      : { round_history: [{ week, round, event_description: '往事' }] };
     const store = useGameStore.getState();
     store.setGameSession(1, 'history');
     const originalFetch = global.fetch;
@@ -131,7 +131,7 @@ describe('useHistoryViewer', () => {
     const pending = new Promise<void>(resolve => { finish = resolve; });
     const fetchHistorySceneImage = jest.fn().mockResolvedValue(undefined);
     const mutate = jest.fn(() => pending);
-    const playerState = { round_history: [{ week: 0, round: 0 }, { week: 0, round: 1 }] };
+    const playerState = { round_history: [{ week: 0, round: 0, event_description: '往事' }, { week: 0, round: 1, event_description: '转折' }] };
     const { result } = renderHook(() => useHistoryViewer({
       ...defaultParams, playerState, fetchHistorySceneImage,
       generateHistorySceneImage: mutate, regenerateHistorySceneImage: mutate,

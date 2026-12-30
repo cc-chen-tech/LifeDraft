@@ -25,6 +25,7 @@ export interface SceneImageInfo {
 
 /** 历史轮次数据结构 */
 export interface RoundHistoryItem {
+  unlocated?: boolean;
   week: number;
   round: number;
   summary?: string;
@@ -145,7 +146,7 @@ export function RoundHistoryDrawer({
                     {/* 周标题 */}
                     <div className="flex items-center gap-2 border-b border-[var(--border-default)] py-3 text-sm font-medium text-muted-foreground">
                       <Calendar className="w-4 h-4" />
-                      {rounds[0]?.story_date ? `第 ${week + 1} 周` : `第 ${week + 1} 周`}
+                      {rounds[0]?.unlocated ? "日期未记录" : `第 ${week + 1} 周`}
                       {rounds[0]?.date_info?.date_string && (
                         <span className="text-xs">
                           ({rounds[0].date_info.date_string})
@@ -155,7 +156,9 @@ export function RoundHistoryDrawer({
 
                     {/* 轮次列表 */}
                     {rounds.map((item) => {
-                      const roundName = item.story_date
+                      const roundName = item.unlocated
+                        ? `往期故事 ${item.originalIndex + 1}`
+                        : item.story_date
                         ? `${item.story_date} · 第 ${(item.day_index ?? item.round) + 1} 天`
                         : ROUND_NAMES[item.round] || `第${item.round + 1}轮`;
                       const isSelected = selectedIndex === item.originalIndex;
@@ -164,12 +167,12 @@ export function RoundHistoryDrawer({
 
                       return (
                         <div
-                          key={`${item.week}-${item.round}`}
+                          key={`${item.week}-${item.round}-${item.originalIndex}`}
                           className="space-y-0"
                         >
                           <button
                             data-slot="history-round-row"
-                            aria-label={item.story_date
+                            aria-label={item.unlocated || item.story_date
                               ? `${roundName}：${hasStory ? "阅读正文" : "查看摘要"}`
                               : `第 ${item.week + 1} 周 ${roundName}：${hasStory ? "阅读正文" : "查看摘要"}`}
                             onClick={() => {
