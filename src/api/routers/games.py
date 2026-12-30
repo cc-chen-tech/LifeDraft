@@ -41,7 +41,8 @@ from src.game.state import PlayerState
 from src.game.story_origin import (StoryOriginLocked,
                                    StoryOriginRevisionConflict,
                                    canonical_story_settings,
-                                   rebase_draft_story_origin)
+                                   rebase_draft_story_origin,
+                                   refresh_draft_profile)
 from src.utils.legacy_data import strip_retired_wealth_keys
 from src.utils.language import detect_language_from_state
 
@@ -580,6 +581,7 @@ async def update_character_settings(
             updated_state["player_name"] = req.player_name.strip()
         if req.life_vision is not None:
             updated_state["life_vision"] = req.life_vision
+        profile_refreshed = refresh_draft_profile(state_data, updated_state)
         player_state = PlayerState.from_dict(updated_state)
 
         if not db.save_game_progress(game_id, player_state):
@@ -599,6 +601,8 @@ async def update_character_settings(
         )
         if settings_changed and game_session and game_session.game_loop and game_session.game_loop.player_state:
             game_session.game_loop.player_state.character_settings = merged_settings
+            if profile_refreshed:
+                game_session.game_loop.player_state.continuity_ledger = player_state.continuity_ledger
             if req.player_name is not None and req.player_name.strip():
                 game_session.game_loop.player_state.player_name = req.player_name.strip()
             if req.life_vision is not None:

@@ -312,6 +312,67 @@ def story_origin_is_locked(state: Mapping[str, Any]) -> bool:
     )
 
 
+def _profile_identities(state: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    from src.game.continuity_ledger import ContinuityLedger
+
+    fresh = ContinuityLedger()
+    fresh.seed_authoritative_identities(state)
+    return fresh.immutable_identities
+
+
+def _unplayed_profile(state: Mapping[str, Any], ledger: Mapping[str, Any]) -> bool:
+    # Some weekly imports carry an opaque pre-v2 timeline. A normal settings
+    # save must still work, but an uncertain day must never allow reseeding.
+    timeline = state.get("timeline")
+    if timeline is not None and (
+        not isinstance(timeline, Mapping) or timeline.get("day_index", 0) not in (0, "0")
+    ):
+        return False
+    return not (
+        story_origin_is_locked(state)
+        or state.get("week", 0) not in (0, "0")
+        or state.get("current_round", 0) not in (0, "0")
+        or state.get("last_round_full_story")
+        or ledger.get("timeline") or ledger.get("completed_events")
+    )
+
+
+def refresh_draft_profile(
+    previous: Mapping[str, Any], updated: Dict[str, Any],
+) -> bool:
+    """Refresh only changed draft identities. Never edit a played ledger."""
+    ledger = previous.get("continuity_ledger")
+    if not isinstance(ledger, dict) or not _unplayed_profile(previous, ledger):
+        return False
+    known = ledger.get("immutable_identities")
+    if not isinstance(known, dict) or not known:
+        return False
+    before = _profile_identities(previous)
+    after = _profile_identities(updated)
+    identities = dict(known)
+    for name, identity in known.items():
+        old, new = before.get(name), after.get(name)
+        if not old or old == new or not isinstance(identity, dict):
+            continue
+        if identity.get("source") != old["source"]:
+            continue
+        if not new:
+            del identities[name]
+            continue
+        # Keep aliases, recorded facts and fields unrelated to this edit.
+        changed = {key: value for key, value in new.items() if old.get(key) != value}
+        identities[name] = {**identity, **changed}
+
+    # Do not materialize a hero on a draft that still relies on lazy seeding.
+    hero = updated.get("player_name")
+    if previous.get("player_name") in known and hero in after and hero not in known:
+        identities[hero] = after[hero]
+    if identities == known:
+        return False
+    updated["continuity_ledger"] = {**ledger, "immutable_identities": identities}
+    return True
+
+
 def rebase_draft_story_origin(
     state: Mapping[str, Any],
     candidate: Mapping[str, Any],
@@ -363,12 +424,8 @@ def rebase_draft_story_origin(
     # a new draft may still be waiting for its occupation or player name.
     ledger = updated.get("continuity_ledger")
     if isinstance(ledger, dict) and ledger.get("immutable_identities"):
-        from src.game.continuity_ledger import ContinuityLedger
-
-        fresh = ContinuityLedger()
-        fresh.seed_authoritative_identities(updated)
         ledger["immutable_identities"] = {
-            name: identity for name, identity in fresh.immutable_identities.items()
+            name: identity for name, identity in _profile_identities(updated).items()
             if name in ledger["immutable_identities"]
         }
     return updated
