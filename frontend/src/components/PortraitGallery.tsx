@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
-import { isRewoundSession, useImageStore } from "@/stores/useImageStore";
+import { isRewoundSession, isViewOnlyPortrait, useImageStore } from "@/stores/useImageStore";
 import { collectionSource, useSessionStore } from "@/stores/useSessionStore";
 import { useUIStore } from "@/stores/useUIStore";
 import type { ImageResponse } from "@/lib/types";
@@ -29,7 +29,16 @@ export function PortraitGallery({ portraits, disabled, onSelect }: PortraitGalle
     <section className="space-y-2 border-b border-[var(--border-default)] pb-4">
       <h3 className="text-sm font-medium">{english ? "Previous portraits" : "主角旧形象"}</h3>
       <div className="flex flex-wrap gap-3">
-        {portraits.map((image, index) => (
+        {portraits.map((image, index) => isViewOnlyPortrait(image) ? (
+          <figure key={image.image_id} className="space-y-1 text-center text-xs text-[var(--text-secondary)]">
+            <Image
+              unoptimized width={64} height={96} src={image.image_url}
+              alt={english ? "Previous portrait " + (index + 1) + " (view only)" : "旧形象 " + (index + 1) + "（仅供查看）"}
+              className="h-24 w-16 rounded-[var(--radius-control)] border object-contain"
+            />
+            <figcaption>{english ? "View only" : "仅供查看"}</figcaption>
+          </figure>
+        ) : (
           <button
             key={image.image_id}
             type="button"

@@ -79,3 +79,16 @@ it.each(["older first", "newer first", "delayed choice"])("keeps the last confir
     await stop();
   }
 });
+
+it("never makes a view-only row a default, even through legacy setters", () => {
+  const archive = { ...old, entity_key: "player_gallery_view_only" };
+  const store = useImageStore.getState;
+  store().setPlayerImage(archive);
+  expect(store().playerImage).toBeNull();
+  expect(store().selectedImageId).toBeNull();
+  // Even a conflicting duplicate must not expose a second, selectable copy.
+  store().setPlayerImages([archive, old, current]);
+  expect(store().galleryPortraits).toEqual([archive]);
+  expect(store().playerImages).toEqual([current]);
+  expect(store().playerImage).toEqual(current);
+});

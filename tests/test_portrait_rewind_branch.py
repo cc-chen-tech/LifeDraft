@@ -308,3 +308,44 @@ def test_unknown_rewind_rejects_stale_single_portrait_as_a_redraw_source(tmp_pat
                 "source_image_id": old, "operation": "regenerate",
             })
     assert not slow_models[0].is_set()
+
+
+@pytest.mark.parametrize("mode", ["queued", "completed"])
+@pytest.mark.parametrize("damage", ["clean", "boolean", "context", "bad_branch", "json", "bad_date"])
+def test_initial_retry_never_replaces_an_unverifiable_batch(tmp_path, mode, damage):
+    user, game = _create_owned_fixture(language="zh")
+    if mode == "completed":
+        job_id, batch_id, _ = completed_batch(tmp_path, user, game)
+    else:
+        with SessionLocal() as db:
+            job_id = enqueue_candidate_batch(db, user, game, "initial").job_id
+            batch_id = db.query(PortraitCandidateBatch.batch_id).filter_by(job_id=job_id).scalar()
+    with SessionLocal.begin() as db:
+        job = db.get(PortraitImageGenerationJob, job_id)
+        status = job.status
+        changes = {
+            "boolean": {"origin_revision": False}, "context": {"extra_context": ["old"]},
+            "bad_branch": {"save_branch": ["old"]},
+        }
+        if damage in changes:
+            job.request_json = {**job.request_json, **changes[damage]}
+        elif damage != "clean":
+            field = "request_json" if damage == "json" else "created_at"
+            db.connection().exec_driver_sql(
+                f"UPDATE portrait_image_generation_jobs SET {field}=? WHERE job_id=?", (b"\xff", job_id),
+            )
+    with SessionLocal() as db:
+        if damage == "clean":
+            assert enqueue_candidate_batch(db, user, game, "initial").job_id == job_id
+        else:
+            with pytest.raises(HTTPException) as exc:
+                enqueue_candidate_batch(db, user, game, "initial")
+            assert exc.value.status_code == 409
+            with pytest.raises(HTTPException) as exc:
+                retry_candidate_batch(db, batch_id, user)
+            assert exc.value.status_code == 409
+    with SessionLocal() as db:
+        assert db.query(PortraitImageGenerationJob.status).filter_by(game_id=game).all() == [(status,)]
+        assert db.query(PortraitCandidateBatch.batch_id).filter_by(game_id=game).all() == [(batch_id,)]
+        if mode == "completed":
+            assert enqueue_candidate_batch(db, user, game, "fresh").job_id != job_id

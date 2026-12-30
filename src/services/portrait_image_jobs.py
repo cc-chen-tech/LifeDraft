@@ -1,11 +1,15 @@
 """Durable main-character portrait generation jobs."""
 
+import json
 import logging
 import threading
 from contextlib import ExitStack
+from datetime import datetime
 from collections.abc import Callable
 from typing import Any, Optional
 
+from sqlalchemy import LargeBinary, Text
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import Session
 
 from src.database.collection_snapshot import branch_visibility, record_publication
@@ -116,20 +120,68 @@ def _job_origin_revision(request: dict[str, Any]) -> Optional[int]:
     return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _valid_origin_fields(request: Any) -> bool:
+    if not isinstance(request, dict):
+        return False
+    branch = request.get("save_branch")
+    if branch is not None and (not isinstance(branch, str) or not branch.strip()):
+        return False
+    context = request.get("extra_context")
+    if context is not None and not isinstance(context, dict):
+        return False
+    return all(value is None or type(value) is int for value in (
+        request.get("origin_revision"), (context or {}).get("origin_revision"),
+    ))
+
+
+def _portrait_origin_columns(db: Session) -> tuple[Any, Any]:
+    # SQLite can contain malformed JSON, invalid UTF-8 or a damaged date.
+    # Project just the raw fields so each task can be checked independently.
+    job = PortraitImageGenerationJob
+    if db.get_bind().dialect.name == "sqlite":
+        return sql_cast(job.request_json, LargeBinary), sql_cast(job.created_at, LargeBinary)
+    return sql_cast(job.request_json, Text), job.created_at
+
+
+def _decode_portrait_origin(encoded: Any, stamp: Any) -> Optional[tuple[dict[str, Any], datetime]]:
+    try:
+        request = json.loads(encoded)
+        created = datetime.fromisoformat(stamp.decode()) if isinstance(stamp, bytes) else stamp
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(created, datetime) or created.tzinfo is not None or not _valid_origin_fields(request):
+        return None
+    return request, created
+
+
 def _origin_is_current(
     db: Session, job: Optional[PortraitImageGenerationJob], *, selected_slot: bool = False
 ) -> bool:
-    if job is None:
+    if job is None or not _valid_origin_fields(job.request_json):
         return False
-    game = db.query(Game.user_id, Game.created_at).filter_by(game_id=job.game_id).first()
+    return _origin_matches_game(
+        db, int(job.game_id), int(job.user_id), job.created_at, job.request_json, selected_slot=selected_slot,
+    )
+
+
+def _origin_matches_game(
+    db: Session, game_id: int, user_id: int, created: datetime, request: dict[str, Any],
+    *, selected_slot: bool = False,
+) -> bool:
+    game = db.query(Game.user_id, Game.created_at).filter_by(game_id=game_id).first()
     # Match verify_game_ownership for authenticated jobs on legacy, unassigned saves.
-    if game is None or (game.user_id is not None and game.user_id != job.user_id):
+    if game is None or (game.user_id is not None and game.user_id != user_id):
         return False
-    if game.created_at and job.created_at and game.created_at > job.created_at:
+    if game.created_at and created and game.created_at > created:
         return False
-    request = job.request_json or {}
+    return _matches_portrait_source(request, _portrait_source(db, game_id), selected_slot=selected_slot)
+
+
+def _matches_portrait_source(
+    request: dict[str, Any], source: tuple[Optional[int], Optional[str]], *, selected_slot: bool,
+) -> bool:
     requested = _job_origin_revision(request)
-    revision, branch = _portrait_source(db, int(job.game_id))
+    revision, branch = source
     # A restored portrait may still own a ready slot from an older branch.
     # That permits editing the selected image, never resuming its old job.
     if not selected_slot and request.get("save_branch") != branch:

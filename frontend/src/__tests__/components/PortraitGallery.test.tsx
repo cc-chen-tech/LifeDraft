@@ -8,10 +8,12 @@ import { useSessionStore as session } from "@/stores/useSessionStore";
 import { useCharacterStore } from "@/stores/useCharacterStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { useImageStore as portraits } from "@/stores/useImageStore";
+import { useSceneImageStore as scenes } from "@/stores/useSceneImageStore";
 import type { PlayerState } from "@/lib/types";
 
 const game = 17;
 const old = { image_id: 41, image_url: "/old.png", entity_key: "player_gallery" };
+const archive = { ...old, entity_key: "player_gallery_view_only" };
 const current = { image_id: 52, image_url: "/current.png", entity_key: "player_main" };
 const open = (branch: string) => session.setState({
   gameId: game, playerState: { save_branch: branch } as PlayerState,
@@ -26,19 +28,27 @@ async function serve(batch = false, gallerySlot = false) {
     reject: false,
     latest: null as null | { game_id: number; job_id: number; status: string; image_id: number },
     writes: [] as unknown[],
+    references: [] as Array<[string, number | undefined]>,
     reads: 0,
     collectionReads: 0,
     release: undefined as (() => void) | undefined,
+    holdSelection: false,
+    finishSelection: undefined as (() => void) | undefined,
   };
   const stop = await startLoopback(createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     const path = req.url ?? "";
-    if (req.method === "PUT") {
+    if (req.method === "POST" && path.endsWith("/scene/generate")) {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      state.references.push([path, JSON.parse(body).player_image_id]);
+      res.end(JSON.stringify({ scene_id: 61, round_number: 1, image_url: "/scene.png" }));
+    } else if (req.method === "PUT") {
       let body = "";
       for await (const chunk of req) body += chunk;
       const data = JSON.parse(body);
       state.writes.push([path, data]);
-      await new Promise<void>(resolve => { state.release = resolve; });
+      if (!state.release) await new Promise<void>(resolve => { state.release = resolve; });
       if (state.reject) {
         res.writeHead(409);
         res.end(JSON.stringify({ detail: "图片不可选择" }));
@@ -49,6 +59,7 @@ async function serve(batch = false, gallerySlot = false) {
       state.reads++;
       res.end(JSON.stringify({ images: state.images }));
     } else if (path.includes("/selection")) {
+      if (state.holdSelection) await new Promise<void>(resolve => { state.finishSelection = resolve; });
       res.end(JSON.stringify(state.selected ? { game_id: game, image_id: state.selected } : null));
     } else if (path.includes("/candidates") && batch) {
       res.end(JSON.stringify({
@@ -69,6 +80,7 @@ async function serve(batch = false, gallerySlot = false) {
   }), { drainOnClose: true });
   close = async () => {
     state.release?.();
+    state.finishSelection?.();
     await stop();
   };
   return state;
@@ -78,14 +90,16 @@ afterEach(async () => {
   cleanup();
   await close();
   portraits.getState().clearCache();
+  scenes.setState(scenes.getInitialState());
   session.getState().resetSession();
   useCharacterStore.getState().resetCreation();
   useUIStore.getState().setLanguage("zh");
 });
 
-it.each(["none", "new", "gallery"])("offers old portraits separately on the creation page, batch = %s", async mode => {
+it.each(["none", "new", "gallery", "archive"])("offers old portraits separately on the creation page, batch = %s", async mode => {
   const batch = mode !== "none";
-  const state = await serve(batch, mode === "gallery");
+  const state = await serve(batch, mode === "gallery" || mode === "archive");
+  if (mode === "archive") state.images = [archive, current];
   const user = userEvent.setup();
   open("a".repeat(32));
   useCharacterStore.setState({
@@ -103,6 +117,13 @@ it.each(["none", "new", "gallery"])("offers old portraits separately on the crea
     expect(portraits.getState().isLoadingPlayerImages).toBe(false);
     expect(portraits.getState().galleryPortraits).toHaveLength(1);
   });
+  if (mode === "archive") {
+    expect(screen.getByText("仅供查看")).toBeVisible();
+    expect(screen.getByRole("button", { name: "选择人物形象 1" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /使用旧形象/ })).toBeNull();
+    expect(portraits.getState().selectedImageId).toBe(current.image_id);
+    return;
+  }
   const choose = await screen.findByRole("button", { name: "使用旧形象 1" });
   expect(screen.queryAllByRole("button", { name: /选择人物形象 \d/ })).toHaveLength(batch ? 3 : 0);
   if (!batch) expect(screen.queryByText("正在准备生成...")).toBeNull();
@@ -199,4 +220,90 @@ it("finishes polling a delivered gallery image without installing it as a scene 
   expect(portraits.getState().playerImages).toEqual([]);
   expect(portraits.getState().selectedImageId).toBeNull();
   expect(state.writes).toEqual([]);
+});
+
+it.each(["zh", "en"] as const)("displays a view-only portrait without a selection action in %s", async language => {
+  const state = await serve();
+  state.images = [archive];
+  state.selected = archive.image_id;
+  open("a".repeat(32));
+  useUIStore.getState().setLanguage(language);
+  render(<CollectionPanel gameId={game} />);
+  const caption = language === "en" ? "View only" : "仅供查看";
+  const name = language === "en" ? "Previous portrait 1 (view only)" : "旧形象 1（仅供查看）";
+  const image = await screen.findByRole("img", { name });
+  expect(image).toHaveAttribute("src", archive.image_url);
+  expect(image.closest("button")).toBeNull();
+  expect(screen.getByText(caption)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /使用旧形象|Use previous portrait/ })).toBeNull();
+  await userEvent.setup().click(image);
+  expect(state.writes).toEqual([]);
+  expect(portraits.getState().playerImages).toEqual([]);
+  expect(portraits.getState().selectedImageId).toBeNull();
+});
+
+it("keeps the current portrait and still permits a different eligible old portrait", async () => {
+  const state = await serve(true);
+  const eligible = { ...old, image_id: 42, image_url: "/eligible.png" };
+  state.images = [archive, eligible, current];
+  open("b".repeat(32));
+  render(<CollectionPanel gameId={game} />);
+  expect(await screen.findByText("仅供查看")).toBeVisible();
+  const choose = screen.getByRole("button", { name: /使用旧形象/ });
+  expect(portraits.getState().selectedImageId).toBe(current.image_id);
+  await userEvent.setup().click(choose);
+  await waitFor(() => expect(state.release).toBeDefined());
+  state.release?.();
+  await waitFor(() => expect(portraits.getState().selectedImageId).toBe(eligible.image_id));
+  expect(state.writes).toEqual([["/api/images/character/selection", { game_id: game, image_id: eligible.image_id }]]);
+  expect(screen.getByText("仅供查看")).toBeVisible();
+});
+
+it.each(["player_gallery", "player_main"])("a delayed %s choice cannot promote a view-only image", async key => {
+  const state = await serve();
+  state.images = [{ ...old, entity_key: key }];
+  open("c".repeat(32));
+  await portraits.getState().loadPlayerImages(game);
+  const pending = portraits.getState().selectPlayerImage(old.image_id);
+  await waitFor(() => expect(state.release).toBeDefined());
+  state.images = [archive];
+  state.selected = old.image_id;
+  await portraits.getState().loadPlayerImages(game);
+  state.release?.();
+  await pending;
+  expect(portraits.getState().galleryPortraits).toHaveLength(1);
+  expect(portraits.getState().playerImages).toEqual([]);
+  expect(portraits.getState().playerImage).toBeNull();
+  expect(portraits.getState().selectedImageId).toBeNull();
+  await portraits.getState().selectPlayerImage(old.image_id);
+  expect(state.writes).toHaveLength(1);
+  expect(state.reads).toBe(2);
+  await scenes.getState().generateRoundSceneImage({
+    gameId: game, roundNumber: 1, storyText: "灯亮了。", characterSettings: {},
+    playerName: "林舟", enableSceneImage: true, week: 1,
+  });
+  expect(state.references).toEqual([["/api/images/scene/generate", undefined]]);
+});
+
+it.each(["player_gallery", "player_main"])("revokes an earlier %s as soon as the list arrives", async key => {
+  const state = await serve();
+  state.images = [{ ...old, entity_key: key }, current];
+  if (key === "player_main") state.selected = old.image_id;
+  open("d".repeat(32));
+  await portraits.getState().loadPlayerImages(game);
+  const pending = portraits.getState().selectPlayerImage(old.image_id);
+  await waitFor(() => expect(state.release).toBeDefined());
+  state.images = [archive, current];
+  state.holdSelection = true;
+  state.selected = archive.image_id;
+  const read = portraits.getState().loadPlayerImages(game);
+  await waitFor(() => expect(state.finishSelection).toBeDefined());
+  state.release?.();
+  await pending;
+  expect(portraits.getState().playerImages.map(row => row.image_id)).toEqual([current.image_id]);
+  expect(portraits.getState().selectedImageId).toBe(key === "player_main" ? null : current.image_id);
+  state.finishSelection?.();
+  await read;
+  expect(portraits.getState().selectedImageId).toBe(current.image_id);
+  expect(state.writes).toHaveLength(1);
 });
