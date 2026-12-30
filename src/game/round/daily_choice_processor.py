@@ -112,6 +112,11 @@ class DailyChoiceProcessor:
         if not event_id or revision < 1:
             raise ValueError("missing_event_version")
 
+        from src.game.weekly_choices import weekly_slot_blocked
+
+        if weekly_slot_blocked(live) or (state is not live and weekly_slot_blocked(state)):
+            raise ValueError("stale_event_revision")
+
         duplicate = self._find_duplicate(state, event_id, revision, option_index)
         if duplicate is not None:
             return duplicate

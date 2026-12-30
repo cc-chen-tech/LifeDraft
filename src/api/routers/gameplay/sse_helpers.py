@@ -1195,6 +1195,10 @@ def _daily_choice_snapshot(
         raise ValueError("stale_event_revision")
     live = game_loop.player_state
     source = PlayerState.from_dict(saved)
+    from src.game.weekly_choices import weekly_slot_blocked
+
+    if weekly_slot_blocked(live) or weekly_slot_blocked(source):
+        raise ValueError("stale_event_revision")
     if not is_daily_timeline(saved):
         from src.api.services.generation_snapshot import _same_chapter
         from src.game.pending_weekly_scene import pending_weekly_scene
@@ -1675,6 +1679,10 @@ def _get_or_start_daily_operation(
         pending_daily_choices, read_daily_story, resolve_daily_generation_intent, versioned_daily_story,
     )
 
+    from src.game.weekly_choices import weekly_slot_blocked
+
+    if weekly_slot_blocked(game_loop.player_state):
+        raise EventGenerationConflict(STALE)
     current_event = getattr(game_loop, "current_event", None)
     resolution = resolve_daily_generation_intent(requested_intent, current_event)
     key = _build_daily_operation_key(game_id, game_loop, resolution)

@@ -89,12 +89,12 @@ def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
     elif (
         (state.week, state.current_round) != (other.week, other.current_round)
         or state.last_round_full_story != other.last_round_full_story
-        or weekly_slot_blocked(state) != weekly_slot_blocked(other)
     ):
         return False
     if (
         state.current_event_data != other.current_event_data
         or state.resume_view != other.resume_view
+        or weekly_slot_blocked(state) != weekly_slot_blocked(other)
     ):
         return False
     # Day history is enriched asynchronously. Match the chosen branch without

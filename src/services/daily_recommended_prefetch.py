@@ -516,6 +516,8 @@ def ensure_daily_recommended_prefetch(
     from src.database.models import SessionLocal
     from src.game.daily_timeline import is_daily_timeline
 
+    from src.game.weekly_choices import weekly_slot_blocked
+
     if not get_feature("daily_recommended_prefetch"):
         return None
     cleanup_expired_daily_recommended_prefetch()
@@ -525,6 +527,7 @@ def ensure_daily_recommended_prefetch(
         if (
             getattr(game_loop, "game_id", game_id) != game_id
             or state is None or not is_daily_timeline(state)
+            or weekly_slot_blocked(state)
             or event is None or not event.event_id.strip() or not is_complete_daily_event(event)
         ):
             return None
@@ -549,6 +552,12 @@ def ensure_daily_recommended_prefetch(
 
     db = SessionLocal()
     try:
+        # Check the persisted projection as well as this reader. Another
+        # connection may have settled the same weekly menu in the meantime.
+        if (state.scene_versions or {}).get("pending_weekly") and not _matches_open_source(
+            _latest_source(db, game_id), state, event, int(timeline["day_index"]),
+        ):
+            return None
         voice_id = None
         voice_speed = None
         if user_id is not None and get_feature("daily_recommended_tts_prefetch"):
@@ -722,25 +731,69 @@ def _run_demanded_prefetch_worker(**kwargs: Any) -> None:
     _run_prefetch_task(_run_demanded_prefetch_worker_impl, **kwargs)
 
 
-def _worker_has_source(db: Session, task_id: int, game_id: int, event: GameEvent) -> bool:
-    from src.database.models import DailyRecommendedPrefetch, GameState
-    from src.game.round.daily_choice_processor import matches_daily_source
+def _latest_source(db: Session, game_id: int) -> Optional[dict[str, Any]]:
+    from src.database.models import GameState
 
-    task = db.get(DailyRecommendedPrefetch, task_id)
-    if task is None or task.game_id != game_id:
-        return False
     saved = (
         db.query(GameState.state_json)
         .filter(GameState.game_id == game_id)
         .order_by(GameState.state_id.desc())
         .limit(1).scalar()
     )
-    if not isinstance(saved, dict):
+    return saved if isinstance(saved, dict) else None
+
+
+def _matches_open_source(
+    saved: Optional[dict[str, Any]], state: Any, event: GameEvent, day: int,
+) -> bool:
+    from src.game.round.daily_choice_processor import matches_daily_source
+    from src.game.state import PlayerState
+    from src.game.weekly_choices import weekly_slot_blocked
+
+    if not saved or saved.get("save_branch") != state.save_branch or not matches_daily_source(saved, event, day):
+        return False
+    marker = (saved.get("scene_versions") or {}).get("pending_weekly")
+    return marker == (state.scene_versions or {}).get("pending_weekly") and (
+        not marker or not weekly_slot_blocked(PlayerState.from_dict(saved))
+    )
+
+
+def _worker_has_source(
+    db: Session, task_id: int, game_id: int, state: Any, event: Optional[GameEvent],
+) -> bool:
+    from src.database.models import DailyRecommendedPrefetch, Game
+
+    task = db.get(DailyRecommendedPrefetch, task_id)
+    if task is None or task.game_id != game_id:
+        return False
+    if db.query(Game.game_id).filter(Game.game_id == game_id).first() is None:
+        return False
+    saved = _latest_source(db, game_id)
+    if saved is None or saved.get("save_branch") != state.save_branch:
         return False
     # The choice may have committed while this job was waiting for a worker.
     if saved.get("current_event_data") is None:
         return _matches_committed_source(task, saved.get("day_history"), saved.get("timeline"))
-    return matches_daily_source(saved, event, int(task.day_index))
+    return event is not None and _matches_open_source(saved, state, event, int(task.day_index))
+
+
+def _publish_if_current(
+    task_id: int, token: str, game_id: int, state: Any, event: Optional[GameEvent], candidate: GameEvent,
+) -> bool:
+    """Serialize the final source check with saves. A stale worker cannot invalidate a newer lease."""
+    from src.database.models import DailyRecommendedPrefetch, SessionLocal
+    from src.database.state_repository import StateRepository
+
+    with SessionLocal.begin() as db:
+        StateRepository._lock_game_for_projection_merge(db, game_id)
+        task = db.get(DailyRecommendedPrefetch, task_id, with_for_update=True)
+        if task is None or task.game_id != game_id or task.status != "processing" or task.lease_token != token:
+            return False
+        repo = DailyRecommendedPrefetchRepository(db)
+        if not _worker_has_source(db, task_id, game_id, state, event):
+            repo.invalidate_task(task_id, error_code="source_mismatch")
+            return False
+        return repo.mark_story_ready(task_id, token, candidate.model_dump(mode="json"))
 
 
 def _run_prefetch_worker_impl(
@@ -762,7 +815,7 @@ def _run_prefetch_worker_impl(
     try:
         repository = DailyRecommendedPrefetchRepository(claim_db)
         token = repository.claim(task_id)
-        if token and not _worker_has_source(claim_db, task_id, game_id, snapshot_event):
+        if token and not _worker_has_source(claim_db, task_id, game_id, snapshot_state, snapshot_event):
             repository.invalidate_task(task_id, error_code="source_mismatch")
             token = None
         claim_db.commit()
@@ -793,17 +846,7 @@ def _run_prefetch_worker_impl(
         )
         emit_diagnostic("prefetch_operation", phase=phase, outcome="passed", user_id=user_id)
         phase = "save"
-        ready_db = SessionLocal()
-        try:
-            stored = DailyRecommendedPrefetchRepository(ready_db).mark_story_ready(
-                task_id, token, next_event.model_dump(mode="json")
-            )
-            ready_db.commit()
-        except Exception:
-            ready_db.rollback()
-            raise
-        finally:
-            ready_db.close()
+        stored = _publish_if_current(task_id, token, game_id, snapshot_state, snapshot_event, next_event)
         if not stored:
             emit_diagnostic("prefetch_operation", phase="save", outcome="stale", persisted=False, user_id=user_id)
             return
@@ -858,6 +901,9 @@ def _run_demanded_prefetch_worker_impl(
     try:
         repository = DailyRecommendedPrefetchRepository(claim_db)
         token = repository.claim(task_id)
+        if token and not _worker_has_source(claim_db, task_id, game_id, projected_state, None):
+            repository.invalidate_task(task_id, error_code="source_mismatch")
+            token = None
         task = claim_db.get(DailyRecommendedPrefetch, task_id)
         user_id = (
             int(task.user_id) if task is not None and task.user_id is not None else None
@@ -891,17 +937,7 @@ def _run_demanded_prefetch_worker_impl(
             )
             emit_diagnostic("prefetch_operation", phase=phase, outcome="passed", user_id=user_id)
             phase = "save"
-            ready_db = SessionLocal()
-            try:
-                stored = DailyRecommendedPrefetchRepository(ready_db).mark_story_ready(
-                    task_id, token, next_event.model_dump(mode="json")
-                )
-                ready_db.commit()
-            except Exception:
-                ready_db.rollback()
-                raise
-            finally:
-                ready_db.close()
+            stored = _publish_if_current(task_id, token, game_id, projected_state, None, next_event)
             if not stored:
                 emit_diagnostic("prefetch_operation", phase="save", outcome="stale", persisted=False, user_id=user_id)
                 return

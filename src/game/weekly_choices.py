@@ -46,12 +46,27 @@ def _has_weekly_replacement(state: Any, slot: tuple[int, int], old: dict[str, An
     return bool(body and prefix) and not body.startswith(prefix)
 
 
+def _on_weekly_day(state: Any, slot: tuple[int, int]) -> bool:
+    """Check the original week only on the calendar day projected from that exact slot."""
+    from src.game.daily_timeline import legacy_position_day_index
+    from src.game.pending_weekly_scene import pending_weekly_scene
+
+    if state.timeline.get("day_index") != legacy_position_day_index(*slot):
+        return False
+    if getattr(state, "_loaded_weekly_slot", None) == slot:
+        return True
+    marker = pending_weekly_scene({
+        "timeline": state.timeline, "scene_versions": getattr(state, "scene_versions", None),
+    })
+    return marker is not None and marker.physical == slot
+
+
 def weekly_slot_blocked(state: Any) -> bool:
     """A settled weekly choice is never a draft, even if its menu disappeared."""
-    if state is None or is_daily_timeline(state):
+    if state is None:
         return False
     slot = weekly_slot(getattr(state, "week", None), getattr(state, "current_round", None))
-    if slot is None:
+    if slot is None or (is_daily_timeline(state) and not _on_weekly_day(state, slot)):
         return False
     # The original record and its two mirrors can outlive one another. Plain
     # text alone does not prove a choice. Legacy history omitted default zeros.
