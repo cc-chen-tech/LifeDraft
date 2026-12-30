@@ -21,6 +21,7 @@ from src.ai.budgets import (
     measure_narrative_length,
 )
 from src.ai.narrative_body import narrative_body
+from src.observability.story_delivery import note_unanchored_replay
 
 logger = logging.getLogger(__name__)
 
@@ -228,6 +229,12 @@ def _recovery_suffix(
         if label or any(previous.endswith(rest[:n]) for n in range(2, len(prose_anchor))):
             return None
     prefixes = _english_prefixes(previous, language)
+    if (
+        budget and _tracks_story_length(budget)
+        and not anchor and not prose_anchor and not prefixes and previous.strip()
+    ):
+        # An intentional refrain and a restart can be identical. Never trim on this signal.
+        note_unanchored_replay(part.startswith(previous))
     if budget and _tracks_story_length(budget) and len(prefixes) == 1:
         suffix = _replayed_prose_suffix(previous, part.lstrip(), prefixes[0], whole_words=True)
         if suffix is not None:

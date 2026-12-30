@@ -419,3 +419,22 @@ def test_options_between_files_and_unknown_options_do_not_echo_private_paths(tmp
     assert "private" not in invalid.stdout + invalid.stderr
     data = run(args=(str(files[0]), *prices(tmp_path, RATE), str(files[1])))
     assert data["records"]["accepted"] == 2
+
+
+def test_unanchored_replay_counts_only_observed_continuation_jobs() -> None:
+    continued = BASE | {
+        "calls": 4, "prose_calls": 2, "truncated": True, "continuations": 1, "first_retained": False,
+    }
+    (group,) = run(
+        BASE,
+        continued,  # Older deployments and explicitly requested echoes have no observation.
+        continued | {"unanchored_replay": True},
+        continued | {"unanchored_replay": False, "outcome": "failed"},
+        continued | {"unanchored_replay": "private"},
+        continued | {"unanchored_replay": True, "incomplete": True},
+        continued | {"unanchored_replay": True, "truncated": False},
+        continued | {"unanchored_replay": True, "prose_calls": 1},
+        BASE | {"unanchored_replay": True},  # A normal draft is not a continuation.
+    )["deliveries"]
+    assert group["unanchored_replay"] == {"numerator": 1, "denominator": 2, "rate": 0.5}
+    assert run(BASE, continued)["deliveries"][0]["unanchored_replay"]["rate"] is None
