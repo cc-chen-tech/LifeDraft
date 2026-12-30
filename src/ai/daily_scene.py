@@ -267,7 +267,9 @@ _CHOICE_CUE = re.compile(
 )
 
 
-def _landmarks(days: list[Record], focus: Optional[list[Record]] = None) -> list[Record]:
+def _landmarks(
+    days: list[Record], focus: Optional[list[Record]] = None, *, source_day: Optional[int] = None,
+) -> list[Record]:
     relevant = {item["source_day"] for item in focus or []}
 
     def importance(index: int) -> tuple[int, int, int]:
@@ -297,6 +299,10 @@ def _landmarks(days: list[Record], focus: Optional[list[Record]] = None) -> list
     if len(days) > 4:
         indices.add(0)
         indices.update(sorted(range(1, len(days) - 4), key=importance, reverse=True)[:2])
+    if source_day is not None:
+        # A recap can omit a condition or round off a deadline. Keep the
+        # source excerpt beside the question, even outside the recent window.
+        indices.update(i for i, day in enumerate(days) if _day_number(day, i) == source_day)
     result = []
     for i in sorted(indices):
         day = days[i]
@@ -333,6 +339,10 @@ _BEATS = {
     "initiative": (
         "让配角为自己的目的先行动，主角由此遇到新的阻力或助力。",
         "Let a supporting character pursue their own end, complicating or aiding the protagonist.",
+    ),
+    "response": (
+        "让配角为了自己的打算回应主角，给这次行动带来阻力或助力。",
+        "A supporting character's own aims shape how they respond, complicating or aiding the protagonist's action.",
     ),
     "echo": (
         "若前因仍成立，让旧选择以新的代价或意义回来，避免复演原场景。",
@@ -576,7 +586,7 @@ def _beat(
     if risks and (roll < 85 or _relevance(risks[-1], _context(days)) >= 2):
         return "echo"
     if candidates and roll < 170:
-        return "initiative"
+        return "response" if payoff else "initiative"
     return "quiet" if roll >= 218 else "pressure"
 
 
@@ -631,17 +641,13 @@ def scene_direction(
     actor = next((n for n in candidates if n in affected), None)
     if not actor and candidates:
         actor = candidates[len(days) % len(candidates)]
-    data: dict[str, Any] = {
-        **_anchors(state, settings),
-        "selected_history": _landmarks(days, risks),
-    }
-    if payoff:
-        data["selected_history"] = _dated_history(days, data["selected_history"])
+    data: dict[str, Any] = _anchors(state, settings)
+    if not payoff:
+        data["selected_history"] = _landmarks(days, risks)
+    origin = _original_stakes(days, focus[0]) if payoff and focus else None
     if focus:
-        if payoff:
-            origin = _original_stakes(days, focus[0])
-            if origin:
-                data["original_stakes"] = origin
+        if origin:
+            data["original_stakes"] = origin
         data["thread"] = _text(focus[0].get("description"), 180)
         data["thread_id"] = _text(focus[0].get("storyline_id"), 32)
     if actor:
@@ -679,20 +685,24 @@ def scene_direction(
         "Stay in the established third-person viewpoint. Leave one playable decision open. Suggested rhythm: "
     )
     if payoff:
+        landmarks = _landmarks(days, risks, source_day=origin["day"] if origin else None)
+        data["selected_history"] = _dated_history(days, landmarks)
         rule = (
             "【写作前的场景规划，仅供构思，严禁输出】以已发生事实、角色名单和今天的时间为界。"
             "人物可能判断有误，隐情仅限知情人，打算和风险尚未发生。保持第三人称和既定视角。\n"
-            "先接住昨天选定的行动（包括等待）。今天就写出有关的人如何回应，或什么具体阻力让尝试落空。"
-            "已发生的场面不要重演，直接写它的后果。把新发现用在原先争的事上，若问题已变，以最新事实为准。"
-            "让读者看出谁因此能做或不能再做什么，付出了什么或保住了什么。条件没满足，就写受阻的后果；判断有变，要让读者看到原因。"
-            "旧约从当时起算，days_ago 是距今的天数，提起旧约不会重置期限。选择本身不能证明事情已办成。今日节奏建议："
+            "先核清昨天选了哪几件事（包括等待）。今天就写出各自的回应或受阻的后果。已发生的场面不要重演。"
+            "把新发现用在原先争的事上。让人看到谁因此能做或不能再做什么，别临时加一道手续把原问题推给明天。\n"
+            "original_stakes 和 thread 只提示利害。摘要不能改写正文里的条件、日期和物件归属。"
+            "selected_history 的 ending 是当日片段，choice 只代表意图。按最新正文核对，变化要有过程。"
+            "days_ago 是距今的天数，旧约从当时起算，提起旧约不会重置期限。今日节奏建议："
             if zh
             else "[Private scene direction, never print] Respect established facts, authorized cast and today's boundaries. "
             "Beliefs may be wrong. Keep secrets with their holders. Intentions and risks have not happened. "
-            "Stay in third person. Show today how others respond to yesterday's choice, even waiting, or why the attempt fails. "
-            "Do not replay completed scenes. Use a discovery to change the stakes of the original question, subject to newer facts. "
-            "Let a change cost or save something. If a condition fails, show the consequence. Make the cause of a changed judgment visible. "
-            "Use days_ago to count from the original agreement. A reminder does not reset a deadline. A choice is no proof of success. Suggested rhythm: "
+            "Stay in third person. Show today what happens to each part of yesterday's choice, even waiting. "
+            "Do not replay completed scenes. Apply discoveries to the underlying issue. Avoid a new formality that only buys time. "
+            "Treat original_stakes and thread as hints. Summaries cannot change terms, dates or custody. "
+            "In selected_history, ending is an excerpt and choice is intent. Respect the latest facts and show how they change. "
+            "Use days_ago to count from the original agreement. A reminder does not reset a deadline. Suggested rhythm: "
         )
     return (
         rule

@@ -316,3 +316,35 @@ def test_conflicting_source_identity_cannot_supply_the_writers_action(field):
         else:
             row["world_projection_identity"][field] = "conflict"
         assert not writing_choice_outcome(state)
+
+
+@pytest.mark.parametrize("level", ["fast", "expert", "master"])
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_payoff_keeps_the_actor_and_saves_the_new_decision_for_later(level, lang):
+    from config.prompts.story_prompts import build_daily_story_mode_constraint
+
+    days = _days(1, {})
+    days[0]["choice"] = "我亲自去讨工钱" if lang == "zh" else "I will ask for their wages in person."
+    state = dict(timeline=build_daily_timeline(start_date="2026-01-01", day_index=1), day_history=days)
+    stale = "明天一早跟我走" if lang == "zh" else "Come with me tomorrow morning"
+    agent = "别让旁人替主角办完" if lang == "zh" else "Do not let a bystander do it"
+    result = "因今天的结果才出现" if lang == "zh" else "made possible by today's outcome"
+    with round_settings():
+        set_feature(_FLAG, False)
+        base = _scene(days, lang, quality=level)
+        assert (stale in base) is (level != "fast")
+        assert result not in build_daily_story_mode_constraint(state, {}, lang)
+        set_feature(_FLAG, True)
+        assert stale not in _scene(days, lang, quality=level)
+        tail = build_daily_story_mode_constraint(state, {}, lang)
+        assert agent in tail and days[0]["choice"] in tail and result in tail
+        # Already written continuations must not be played out a second time.
+        days[0]["legacy_story_continuation"] = days[0]["event_description"]
+        migrated = build_daily_story_mode_constraint(state, {}, lang)
+        assert agent not in migrated and result in migrated
+        days[0]["choice"] = ""
+        uncertain = build_daily_story_mode_constraint(state, {}, lang)
+        assert result not in uncertain and agent not in uncertain
+        assert agent not in build_daily_story_mode_constraint(
+            {"timeline": build_daily_timeline(start_date="2026-01-01", day_index=0)}, {}, lang,
+        )

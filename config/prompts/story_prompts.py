@@ -1313,11 +1313,13 @@ def build_daily_story_mode_constraint(
     history = player_state.get("day_history") or []
     prior = history[-1:]
     missing_action = False
-    if day_index > 0 and get_feature("daily_choice_payoff"):
+    follow_through = day_index > 0 and get_feature("daily_choice_payoff")
+    if follow_through:
         settled = daily_records(player_state)
         yesterday = [d for d in settled if d["day_index"] == day_index - 1]
         prior = yesterday if len(yesterday) == 1 else []
-        missing_action = not writing_choice_outcome(player_state, settled)
+        follow_through = writing_choice_outcome(player_state, settled)
+        missing_action = not follow_through
     prior_context = ""
     continued = False
     if day_index == 0:
@@ -1414,6 +1416,17 @@ def build_daily_story_mode_constraint(
 - [SHOULD] 尽早进入今天的具体地点、动作和现场情境，不限定在第几段
 - [SHOULD] 冲突与抉择可以通过行动和处境自然呈现，不必使用“却、但、选择、决定”等固定词语
 """
+        ending = "故事结尾只形成今天唯一的决策点，选项用于决定明天的承接。"
+        if follow_through:
+            if not continued:
+                narration = (
+                    "用第三人称。尽早让主角亲自尝试所选行动的每一部分，别让旁人替主角办完。"
+                    "若选择是委托或等待，写出托付或等待的实际影响。"
+                )
+            ending = (
+                "给结果留出篇幅。若受阻，写清谁因此失去了机会、保住了什么或改变了立场。"
+                "若已办成，就让结果生效。收尾留给玩家一个因今天的结果才出现的取舍，别把旧决定换个问法再交回来。"
+            )
         today = f"{date}（第{day_number}天）" if date else f"第{day_number}天"
         return f"""
 
@@ -1422,7 +1435,7 @@ def build_daily_story_mode_constraint(
 {prior_context}
 人物档案只提供开局背景，计划、伏笔和可能的后果不能作为已发生的往事。亲属称呼以说话人的辈分和父系、母系为准。
 {narration}对白、书信和内心独白原文用成对引号。
-生成今天的完整故事{continuity}。故事结尾只形成今天唯一的决策点，选项用于决定明天的承接。{first_day}"""
+生成今天的完整故事{continuity}。{ending}{first_day}"""
 
     first_day_en = ""
     narration = "Show the consequences in third person." if continued else "Narrate the chosen action in third person."
@@ -1445,6 +1458,18 @@ def build_daily_story_mode_constraint(
 - [SHOULD] Establish today's concrete location, action, and scene early, without a required paragraph position
 - [SHOULD] Conflict and decisions may emerge through actions and circumstances without fixed words such as 'but', 'choice', or 'decide'
 """
+    ending = "End at one decision point whose options determine tomorrow's continuation."
+    if follow_through:
+        if not continued:
+            narration = (
+                "In third person, show the protagonist taking the chosen action early. Do not let a bystander do it "
+                "for them. For delegation or waiting, show what the decision changes."
+            )
+        ending = (
+            "Give the outcome room. If blocked, show whose opportunity, security or allegiance changed. "
+            "If achieved, let it stand. Leave one new decision made possible by today's outcome. "
+            "Do not ask again for a decision already made."
+        )
     today = f"{date} (day {day_number})" if date else f"day {day_number}"
     return f"""
 
@@ -1453,7 +1478,7 @@ Today is {today}. The interface displays the date; do not add date, week, round,
 {prior_context}
 Profiles describe the starting situation. Plans, foreshadowing and possible consequences are not past events. Use kinship terms from the speaker's perspective.
 {narration} Put direct speech, letters and first-person thoughts in paired quotation marks.
-Write today's complete story{continuity}. End at one decision point whose options determine tomorrow's continuation.{first_day_en}"""
+Write today's complete story{continuity}. {ending}{first_day_en}"""
 
 
 def _option_output_example(language: str, daily: bool) -> str:
@@ -2262,7 +2287,8 @@ def get_round_event_prompt(
     )
 
     # ★ 构建公共叙事约束（根据质量级别）
-    common_constraints = _build_common_story_constraints(language, quality_level)
+    follow_through = daily_mode and writing_choice_outcome(player_state)
+    common_constraints = _build_common_story_constraints(language, quality_level, follow_through=follow_through)
     pacing_guard = _build_round_pacing_guard(language)
     direction = ""
     if daily_mode:
@@ -2277,7 +2303,7 @@ def get_round_event_prompt(
         # Inactivity is not a calendar deadline. The direction already
         # carries a live question. Dated events have their own source.
         pending_storylines = []
-    if daily_mode and writing_choice_outcome(player_state):
+    if follow_through:
         pacing_guard = (
             "[MUST] 今天只推进一件主事。相连的场面可以写到行动有了结果，用结果引出一个新抉择。"
             "不替玩家作决定，不提前写到明天。安静的场面也要让读者看出事情和昨天有何不同。"

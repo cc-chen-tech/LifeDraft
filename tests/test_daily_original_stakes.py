@@ -304,3 +304,41 @@ def test_replacement_on_the_same_day_does_not_revive_a_discarded_summary(lang, r
         prompt = get_round_event_prompt(p.to_prompt_context(), lang, 0, "", {}, pending_storylines=p.pending_storylines)
         for text in (prompt, str(_plan(p, lang))):
             assert (unique in text) is (replacement == "actual")
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_intervening_original_terms_and_dates_survive_a_misleading_summary(lang):
+    # An extraction may paraphrase "above" as "at". It cannot create or move a deadline.
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        player = _shop()
+        days = player.day_history
+        issue = "水到刻度就放行" if lang == "zh" else "Passage at the mark"
+        terms = "三天后复核。水过刻度才放行。" if lang == "zh" else "Check in three days. Only pass above the mark."
+        # Neither the first day nor a recent, high-impact landmark.
+        from src.game.narrative_manager import daily_storyline_id
+        sid = daily_storyline_id(1, issue)
+        days[1]["event_description"] = terms
+        days[1]["postprocessing"]["narrative"]["storyline_updates"] = [
+            {"action": "new", "description": issue},
+        ]
+        days[10]["postprocessing"]["narrative"]["storyline_updates"] = [
+            {"action": "continues", "storyline_id": sid, "description": _CLUE},
+        ]
+        player.pending_storylines = [
+            dict(storyline_id=sid, description=_CLUE, importance="high", last_mentioned_day=10)
+        ]
+        plan = _plan(player, lang)
+        assert plan["original_stakes"] == {"day": 2, "question": issue}
+        source = next(row for row in plan["selected_history"] if row["day"] == 2)
+        assert source["ending"] == terms
+        assert source["date"] == "2026-01-30" and source["days_ago"] == 11
+        assert sum(row["day"] == 2 for row in plan["selected_history"]) == 1
+        line = scene_direction(player.to_prompt_context(), {}, "林岚", [], player.pending_storylines, lang)
+        assert ("摘要不能改写" if lang == "zh" else "Summaries cannot change") in line
+        assert line.index(issue) < line.index(terms)
+        # A late, withdrawn source cannot lend authority to a paraphrase.
+        days[1]["postprocessing_status"] = "pending"
+        plan = _plan(player, lang)
+        assert "original_stakes" not in plan
+        assert terms not in json.dumps(plan, ensure_ascii=False)
