@@ -2,12 +2,12 @@
 
 from types import SimpleNamespace
 
-from config.feature_flags import reset_features, set_feature
-from src.game.game_loop import GameLoop
 import pytest
 
-pytestmark = [pytest.mark.unit]
+from config.feature_flags import reset_features, set_feature
+from src.game.game_loop import GameLoop
 
+pytestmark = [pytest.mark.unit]
 
 
 def _loop() -> GameLoop:
@@ -78,8 +78,10 @@ def test_load_game_carries_verified_save_point_marker_into_projection_layer(
     assert state.world_projection_state["rewind_from_state_id"] == 73
 
 
-def test_load_game_clears_stale_current_event_already_in_history() -> None:
+@pytest.mark.parametrize("answer", [None, {"choice": "Continue"}, {"choice_option_index": 0}])
+def test_load_game_clears_only_answered_current_event_in_history(answer: dict | None) -> None:
     loop = _loop()
+    row = {"week": 2, "round": 1, "event_description": "Saved event.", **(answer or {})}
 
     state = loop.load_game(
         {
@@ -89,15 +91,23 @@ def test_load_game_clears_stale_current_event_already_in_history() -> None:
             "current_event_data": _event_data(
                 [{"text": "Continue", "effects": {}}, {"text": "Wait", "effects": {}}]
             ),
-            "round_history": [{"week": 2, "round": 1, "event_description": "Saved event."}],
+            "round_history": [row],
             "decision_history": [],
             "yearly_summaries": [],
         }
     )
 
-    assert state.current_event_data is None
-    assert loop.current_event is None
-    assert loop.last_event_week == 1
+    assert state.round_history == [row]
+    if answer is None:
+        assert state.current_event_data is not None
+        assert loop.current_event is not None
+        assert loop.current_event.event_description == row["event_description"]
+        assert [item.text for item in loop.current_event.options] == ["Continue", "Wait"]
+        assert loop.last_event_week == 2
+    else:
+        assert state.current_event_data is None
+        assert loop.current_event is None
+        assert loop.last_event_week == 1
 
 
 def test_load_game_recovers_partial_event_when_saved_options_are_invalid() -> None:
