@@ -294,7 +294,9 @@ class StateRepository:
                 from src.database.collection_restore import restore_collection_images
 
                 visibility = restore_collection_images(db, confirmed, payload, verified_images)
-            self._protect_reused_scene_slot(db, game_id, payload)
+            self._protect_reused_scene_slot(
+                db, game_id, payload, previous=latest.state_json if latest is not None else None,
+            )
             state = new_game_state(
                 db, game_id=game_id,
                 week=player_state.week,
@@ -358,7 +360,9 @@ class StateRepository:
             db.close()
 
     @staticmethod
-    def _protect_reused_scene_slot(db: Session, game_id: int, payload: Dict[str, Any]) -> None:
+    def _protect_reused_scene_slot(
+        db: Session, game_id: int, payload: Dict[str, Any], *, previous: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Retain legacy illustrations on an unchanged source, including plain re-saves."""
         from src.database.models import SceneImage
         from src.game.daily_timeline import is_daily_timeline
@@ -374,7 +378,29 @@ class StateRepository:
         else:
             week, number = payload.get("week", 0), payload.get("current_round", 0)
         slot = f"{week}:{number}"
-        if slot in (payload.get("scene_versions") or {}):
+        versions = payload.get("scene_versions") or {}
+        if slot in versions:
+            # A short weekly chapter can be rewritten while rebuilding its menu.
+            # Its old edit marker outranks the text during image lookup. Rotate
+            # only an inherited marker when publishing different playable prose.
+            # A rewind supplies its own markers and has no previous snapshot here.
+            if (
+                previous and not is_daily_timeline(payload) and not is_daily_timeline(previous)
+                and (previous.get("scene_versions") or {}).get(slot) == versions[slot]
+            ):
+                from src.game.daily_generation_intent import is_complete_daily_event
+                from src.game.story_scene_version import scene_version_key, story_text
+
+                prior = previous.get("current_event_data") or {}
+                if (
+                    isinstance(prior, dict) and story_text(prior) != story_text(current)
+                    and is_complete_daily_event(current)
+                ):
+                    # A damaged save can lack the prose but still carry the old
+                    # identity. Prove a same-body recovery against the saved key.
+                    restored = dict(prior, event_description=story_text(current))
+                    if scene_version_key(restored, None) != versions[slot]:
+                        versions[slot] = scene_version_key(current, None)
             return
         legacy = db.query(SceneImage.scene_id).filter_by(
             game_id=game_id, week=week, round_number=number, source_key=None
