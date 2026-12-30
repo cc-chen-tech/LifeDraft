@@ -339,7 +339,8 @@ class WorldModel:
             from src.game.continuity_ledger import ContinuityLedger
 
             wm.continuity_ledger = ContinuityLedger.from_player_state(player_state)
-            wm.continuity_ledger.persist(player_state)
+            if not wm.continuity_ledger.project_current_player(player_state):
+                wm.continuity_ledger.persist(player_state)
         except (TypeError, ValueError, KeyError) as exc:
             logger.warning("Skipping invalid continuity ledger: %s", exc)
 

@@ -440,6 +440,58 @@ class ContinuityLedger:
     def from_state(cls, state: Mapping[str, Any]) -> "ContinuityLedger":
         return cls.from_player_state(state)
 
+    def project_current_player(self, player_state: Any) -> bool:
+        """Project only who is the player. Never drop a person or their recorded facts."""
+        from src.game.profile_name import looks_like_generated_session_name
+
+        saved = _value(player_state, "player_name", "")
+        current = saved.strip() if isinstance(saved, str) else ""
+        # A prompt may resolve a display label or a character mentioned in
+        # prose. Neither is evidence that a saved protagonist has changed.
+        source = _value(player_state, "saved_player_name", current)
+        if not current or current != source or looks_like_generated_session_name(current):
+            return False
+        previous = [
+            name for name, row in self.immutable_identities.items()
+            if name != current and isinstance(row, dict)
+            and row.get("canonical_name") == name
+            and isinstance(row.get("relationships"), list)
+            and "主角" in row["relationships"]
+        ]
+        if not previous:
+            return False
+
+        # A cold legacy snapshot may have filled player_name from the
+        # original save. Both the saved field and the prompt must agree.
+        from config.prompts.story_prompts import resolve_protagonist_name
+
+        settings = _value(player_state, "character_settings", None)
+        if not isinstance(settings, dict) or resolve_protagonist_name(
+            {"player_name": current}, settings, None
+        ) != current:
+            return False
+
+        # The stored row can combine two people. Compare only structured
+        # origins and roles, never infer identity from the story text.
+        profile = ContinuityLedger()
+        profile.seed_authoritative_identities(player_state)
+        changed = False
+        for name in previous:
+            row = self.immutable_identities[name]
+            player = row.get("source") == {"kind": "character_settings", "path": "player_state"}
+            declared = profile.immutable_identities.get(name)
+            if declared and "主角" in declared["relationships"]:
+                continue
+            if not player and (not declared or declared["source"] != row.get("source")):
+                continue
+            # Other facts can be shared with a namesake, even a single
+            # occupation. Only the player label and its age belong to this edit.
+            row["relationships"] = [item for item in row["relationships"] if item != "主角"]
+            if player:
+                row["age_baseline"] = None
+            changed = True
+        return changed
+
     def seed_authoritative_identities(self, player_state: Any) -> None:
         settings = _value(player_state, "character_settings", {}) or {}
         if not isinstance(settings, Mapping):

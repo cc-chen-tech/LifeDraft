@@ -3058,6 +3058,7 @@ class StoryGenerator:
                 week=player_state.get("week", 0),
                 current_round=player_state.get("current_round", 0),
                 age=player_state.get("age"),
+                saved_player_name=player_state.get("player_name"),
                 player_name=resolve_protagonist_name(
                     player_state, character_settings, None
                 )
