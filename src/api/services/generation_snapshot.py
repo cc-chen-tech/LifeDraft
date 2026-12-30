@@ -114,9 +114,57 @@ def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
     return True
 
 
+def _valid_published_menu(
+    event: GameEvent, language: str, *, calendar: Optional[PlayerState] = None,
+) -> bool:
+    """Check the original format only after the exact prior publication is found."""
+    from src.ai.option_generator import published_option_key
+
+    keys = {published_option_key(o.text) for o in event.options}
+    if (
+        not keys or not all(keys) or len(keys) != len(event.options)
+        or not all(o.effects for o in event.options)
+    ):
+        return False
+    if calendar is not None:
+        # A weekly menu can lack daily transitions. Only its own projected
+        # slot and original story may retain that format, never a later day.
+        from src.game.pending_weekly_scene import pending_weekly_scene
+        from src.game.story_scene_version import scene_version_key
+
+        timeline = calendar.timeline or {}
+        marker = pending_weekly_scene({"timeline": timeline, "scene_versions": calendar.scene_versions})
+        if not (
+            marker and marker.physical == (calendar.week, calendar.current_round)
+            and marker.day_index == timeline.get("day_index")
+            and marker.story_date == event.story_date
+            and marker.original_key == scene_version_key(event.model_dump(), event.story_date)
+        ):
+            return (
+                len(event.options) == 3 and sum(o.likely_choice for o in event.options) == 1
+                and all(published_option_key(o.transition_text or "") for o in event.options)
+            )
+    return weekly_body_complete(event.event_description, language)
+
+
+def _same_choice_snapshot(left: Any, right: Any) -> bool:
+    """Settlement writes game_over=False, while a cold load omits it."""
+    def without_default(data: Any) -> Any:
+        if not isinstance(data, dict) or not is_daily_timeline(data):
+            return data
+        timeline = data["timeline"]
+        # Remove only a literal False. Keep numeric zero and all other
+        # fields so an unrelated edit cannot supply choices.
+        if timeline.get("game_over") is not False:
+            return data
+        return dict(data, timeline={k: v for k, v in timeline.items() if k != "game_over"})
+
+    return without_default(left) == without_default(right)
+
+
 def _matches_choice_row(raw: Any, state: PlayerState) -> bool:
     snapshot = state.to_dict()
-    if raw == snapshot:
+    if _same_choice_snapshot(raw, snapshot):
         return True
     if isinstance(raw, dict) and state._loaded_weekly_slot is not None:
         from src.game.pending_weekly_scene import pending_weekly_scene
@@ -398,8 +446,6 @@ class GenerationSnapshot:
 
     def restore_weekly_choices(self) -> Optional[GameEvent]:
         """Reuse only an exact prior publication. Never consult the text-only cache."""
-        from src.ai.option_generator import published_option_key
-
         partial = weekly_source(self.source)
         state = self.draft.player_state
         invalid = StoryGenerationFailure(
@@ -421,12 +467,9 @@ class GenerationSnapshot:
                 event = GameEvent.model_validate(raw, strict=True)
             except ValueError:
                 pass
-            labels = {published_option_key(o.text) for o in event.options} if event else set()
             if (
                 event is None or event.model_dump(exclude_unset=True) != raw
-                or not weekly_body_complete(event.event_description, self.draft.language)
-                or not all(labels) or len(labels) != len(event.options)
-                or not all(o.effects for o in event.options)
+                or not _valid_published_menu(event, self.draft.language)
             ):
                 if not projected and not self._copies:
                     raise invalid
@@ -455,8 +498,6 @@ class GenerationSnapshot:
 
     def restore_daily_choices(self) -> GameEvent:
         """Restore the exact published set, never guess from a text-only cache."""
-        from src.ai.option_generator import published_option_key
-
         partial = pending_daily_choices(self.source)
         if partial is None or partial != self.draft.current_event or self.draft.player_state is None:
             raise EventGenerationConflict(STALE)
@@ -467,14 +508,13 @@ class GenerationSnapshot:
             event = GameEvent.model_validate(raw, strict=True)
         except ValueError:
             event = None
-        keys = {published_option_key(o.text) for o in event.options} if event else set()
         if (
             not isinstance(previous, dict) or not isinstance(raw, dict)
             or event is None or event.model_dump() != raw
-            or len(event.options) != 3 or sum(o.likely_choice for o in event.options) != 1
-            or len(keys) != 3 or not all(keys)
-            or not all(o.effects and published_option_key(o.transition_text or "") for o in event.options)
-            or dict(previous, current_event_data=dict(raw, options=[])) != rows[0].state_json
+            or not _valid_published_menu(event, self.draft.language, calendar=self.source)
+            or not _same_choice_snapshot(
+                dict(previous, current_event_data=dict(raw, options=[])), rows[0].state_json,
+            )
             or any(
                 not isinstance(day, dict) or type(day.get("day_index")) is not int
                 or day["day_index"] >= (self.source.timeline or {})["day_index"]
