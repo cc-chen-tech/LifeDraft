@@ -6,7 +6,7 @@
 import { create } from "zustand";
 import type { CharacterCollectionItem, ItemCollectionItem, LandmarkCollectionItem, CollectionResponse, CollectionImageStatus, RecognizedEntity, EntityRecognitionResponse } from "@/lib/types";
 import api from "@/lib/api";
-import { rejectPendingLoad, useSessionStore, type SessionState } from "./useSessionStore";
+import { collectionSource, rejectPendingLoad, useSessionStore } from "./useSessionStore";
 import { createSSEOperationId } from "@/lib/sse";
 
 type DeletingEntity = { type: "character" | "item" | "landmark"; name: string };
@@ -234,10 +234,7 @@ interface CollectionState {
   clearError: () => void;
 }
 
-export function collectionSource({ gameId, playerState }: SessionState) {
-  const revision = playerState?.character_settings?.story_origin?.revision ?? 1;
-  return [gameId, playerState?.save_branch ?? "original", revision].join(":");
-}
+export { collectionSource };
 
 export const useCollectionStore = create<CollectionState>((set, get, store) => {
   let generation = 0;

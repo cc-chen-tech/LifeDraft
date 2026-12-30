@@ -10,7 +10,13 @@
 import { create } from "zustand";
 import type { ImageResponse, OpeningIllustrationResponse, CharacterSettings, EraSetting } from "@/lib/types";
 import api, { type PortraitCandidateState, type PortraitImageGenerationJob } from "@/lib/api";
+import { collectionSource, useSessionStore, type SessionState } from "./useSessionStore";
 
+const portraitSource = () => collectionSource(useSessionStore.getState());
+export function isRewoundSession({ playerState }: SessionState) {
+  const branch = playerState?.save_branch;
+  return Boolean(branch && branch !== "original");
+}
 const PORTRAIT_JOB_POLL_INTERVAL_MS = 3_000;
 let portraitJobPollTimer: ReturnType<typeof setTimeout> | null = null;
 let activePortraitJobGameId: number | null = null;
@@ -54,6 +60,12 @@ export interface RoundSceneImage {
   created_at: string;
 }
 
+// A returned file ends the wait even if it still needs an explicit choice.
+function hasDeliveredPortrait(state: ImageState, id: number | null | undefined) {
+  return state.playerImages.some(image => image.image_id === id) ||
+    (state.loadedPortraitSource === portraitSource() && state.galleryPortraits.some(image => image.image_id === id));
+}
+
 // Legacy consumers use playerImages[0] for portraits and illustration
 // references. A gallery entry may join that list only after server selection.
 function portraitState(
@@ -81,6 +93,7 @@ interface ImageState {
   playerImage: ImageResponse | null;
   playerImages: ImageResponse[];
   galleryPortraits: ImageResponse[];
+  loadedPortraitSource: string | null;
   selectedImageIndex: number;
   selectedImageId: number | null;
   portraitCandidates: PortraitCandidateState | null;
@@ -131,6 +144,7 @@ export const useImageStore = create<ImageState>()(
     playerImage: null,
     playerImages: [],
     galleryPortraits: [],
+    loadedPortraitSource: null,
     selectedImageIndex: 0,
     selectedImageId: null,
     portraitCandidates: null,
@@ -150,18 +164,23 @@ export const useImageStore = create<ImageState>()(
       ...portraitState(image ? [image] : [], image?.image_id ?? null, null),
       imageGenerationError: image ? null : get().imageGenerationError,
     }),
-    setPlayerImages: (images) => set((state) =>
-      portraitState(images, state.selectedImageId, state.playerImage)),
+    setPlayerImages: (images) => set((state) => ({
+      ...portraitState(images, state.selectedImageId, state.playerImage),
+      loadedPortraitSource: portraitSource(),
+    })),
     // Compatibility for consumers that already have a server-confirmed index.
     setSelectedImageIndex: (index) => set((state) => ({ selectedImageIndex: index,
       selectedImageId: state.playerImages[index]?.image_id ?? null, playerImage: state.playerImages[index] || null })),
     selectPlayerImage: async (imageId) => {
+      const source = portraitSource();
       const activeBefore = activePortraitJobGameId;
       const clickBefore = confirmedPortrait;
       const { playerImages, galleryPortraits } = get();
       const image = [...playerImages, ...galleryPortraits].find(row => row.image_id === imageId);
       if (!image?.game_id) throw new Error("图片不属于当前游戏");
+      if (galleryPortraits.includes(image) && get().loadedPortraitSource !== source) return;
       const result = await api.images.selectPortrait(image.game_id, imageId);
+      if (source !== portraitSource()) return;
       if (result.game_id !== image.game_id || result.image_id !== imageId) return;
       if (activePortraitJobGameId !== activeBefore && activePortraitJobGameId !== result.game_id) return;
       const current = get();
@@ -215,7 +234,7 @@ export const useImageStore = create<ImageState>()(
       await get().loadPlayerImages(gameId);
       if (activePortraitJobGameId !== gameId) return;
       const batch = get().portraitCandidates;
-      const awaitingImages = batch?.slots.some(slot => slot.status === 'ready' && !get().playerImages.some(image => image.image_id === slot.image_id));
+      const awaitingImages = batch?.slots.some(slot => slot.status === 'ready' && !hasDeliveredPortrait(get(), slot.image_id));
       if (batch?.status === 'queued' || batch?.status === 'running' || awaitingImages) {
         set({ isGeneratingImage: batch?.status === 'queued' || batch?.status === 'running' });
         portraitJobPollTimer = setTimeout(() => { void get().refreshPortraitCandidates(gameId); }, PORTRAIT_JOB_POLL_INTERVAL_MS);
@@ -362,7 +381,7 @@ export const useImageStore = create<ImageState>()(
           clearPortraitJobPollTimer();
           await get().loadPlayerImages(gameId);
           if (activePortraitJobGameId !== gameId) return;
-          if (!get().playerImages.some((image) => image.image_id === job.image_id)) {
+          if (!hasDeliveredPortrait(get(), job.image_id)) {
             set({ isGeneratingImage: true, imageGenerationError: null });
             portraitJobPollTimer = setTimeout(() => {
               portraitJobPollTimer = null;
@@ -476,10 +495,11 @@ export const useImageStore = create<ImageState>()(
     loadPlayerImages: async (gameId) => {
       if (!gameId) return;
       activePortraitJobGameId = gameId;
+      const source = portraitSource();
       const read = ++portraitRead;
       const clickBefore = confirmedPortrait;
       const selectedBefore = get().selectedImageId;
-      set({ isLoadingPlayerImages: true });
+      set({ isLoadingPlayerImages: true, loadedPortraitSource: null });
       try {
         const result = await api.images.listByGame(gameId, "character");
         // A failed state request must not erase a known batch or a confirmed selection.
@@ -488,6 +508,10 @@ export const useImageStore = create<ImageState>()(
           api.images.getSelectedPortrait(gameId).catch(() => undefined),
         ]);
         if (read !== portraitRead || activePortraitJobGameId !== gameId) return;
+        if (source !== portraitSource()) {
+          set({ isLoadingPlayerImages: false });
+          return;
+        }
         const batch = candidateResult?.batch_id ? candidateResult : candidateResult === null ? null : get().portraitCandidates;
         const images = (result.images ?? []).filter(image =>
           image.entity_key === "player_main" || image.entity_key === "player_gallery" || (!image.entity_key && image.entity_name))
@@ -503,6 +527,7 @@ export const useImageStore = create<ImageState>()(
         const previous = current.playerImage?.game_id === gameId ? current.playerImage : null;
         set({
           ...portraitState(images, selectedId, previous, confirmed),
+          loadedPortraitSource: source,
           portraitCandidates: batch ?? null, isLoadingPlayerImages: false,
           imageGenerationError: batch?.error_message ?? null,
         });
@@ -583,6 +608,7 @@ export const useImageStore = create<ImageState>()(
         playerImage: null,
         playerImages: [],
         galleryPortraits: [],
+        loadedPortraitSource: null,
         selectedImageIndex: 0,
         selectedImageId: null,
         portraitCandidates: null,
@@ -598,3 +624,12 @@ export const useImageStore = create<ImageState>()(
     },
   })
 );
+
+// An explicitly selected old portrait can subsequently come back as player_main.
+// Drop the previous branch's references even if the collection is closed.
+useSessionStore.subscribe((next, previous) => {
+  if (collectionSource(next) !== collectionSource(previous) &&
+      (isRewoundSession(previous) || isRewoundSession(next))) {
+    useImageStore.getState().clearCache();
+  }
+});
