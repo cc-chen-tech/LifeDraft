@@ -358,6 +358,9 @@ class RelationshipMCPService:
             else:
                 continue
 
+            if player.player_name and character.name == player.player_name:
+                continue
+
             # 检查各类事件
             all_triggered.extend(self.check_romance_events(character, player, era_name))
             all_triggered.extend(self.check_friendship_events(character, player, era_name))

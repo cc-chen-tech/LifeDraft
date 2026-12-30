@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 from pydantic import Field, field_validator
 
 from config.settings import settings
-from src.game.relationship_authority import normalize_relationships_settings
+from src.game.relationship_authority import companion_context, normalize_relationships_settings
 
 # 在 TYPE_CHECKING 中声明 BaseModel 的方法
 if TYPE_CHECKING:
@@ -450,6 +450,8 @@ class PlayerDataMixin:
           情绪弧线 / 新颖度等）。持久化与 HTTP 响应仍使用 to_dict()。
         """
         data = self.to_dict()
+        for field in ("characters", "relationships"):
+            data[field] = companion_context(data, field)
         data["round_history"] = (data.get("round_history") or [])[-recent_rounds:]
         data["decision_history"] = (data.get("decision_history") or [])[
             -recent_decisions:
