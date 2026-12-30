@@ -215,3 +215,108 @@ def test_explicit_role_rename_does_not_rewrite_distinct_names_or_shared_input(la
     assert result == expected and settings == before
     assert renamed_profile({}, original, name) == {}
     assert renamed_profile(settings, "", name) == before
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("route", ["state", "story", "weekly", "previous", "menu", "events"])
+@pytest.mark.parametrize("section", ["identity", "basic", "profile", "name"])
+def test_companions_follow_the_prompt_when_an_old_label_survives(language, route, section):
+    label, hero = ("阿雪", "林茵") if language == "zh" else ("Alice", "Bob")
+    settings = {"name": hero} if section == "name" else {section: {"name": hero}}
+    state = PlayerState(
+        player_name=label, character_settings=settings, relationships={label: 73, hero: 65},
+    )
+    for who in (label, hero):
+        state.characters[who] = CharacterState(
+            name=who, gender="female", sexual_orientation="heterosexual",
+            relationship_status="single", affinity=85, trust=85,
+        ).model_dump()
+    full = state.to_dict()
+    original = deepcopy(full)
+    if route == "state":
+        messages = state.to_prompt_context()
+        for field in ("characters", "relationships"):
+            assert messages[field] == {label: full[field][label]}
+    elif route == "events":
+        service = RelationshipMCPService(player_gender="male", player_orientation="heterosexual")
+        triggered = service.get_triggered_events(state, max_events=20)
+        assert {event["character_name"] for event in triggered} == {label}
+    elif route == "menu":
+        for source in (full, state.to_prompt_context()):
+            prompt = get_options_only_prompt(hero + "。", source, settings, language)
+            available = [line.split("、") for line in prompt.splitlines()]
+            assert any(label in row for row in available)
+            assert not any(hero in row for row in available)
+    else:
+        for source in (full, state.to_prompt_context()):
+            if route == "story":
+                prompt = get_story_only_prompt(source, language, character_settings=settings)
+            elif route == "weekly":
+                prompt = get_round_event_prompt(source, language, 1, "", character_settings=settings)
+            else:
+                prompt = get_event_generation_prompt(source, language, character_settings=settings)
+            assert label + "(73)" in prompt and hero + "(65)" not in prompt
+    assert full == state.to_dict() == original
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("explicit", ["Cora", "test-1774", None])
+@pytest.mark.parametrize("round_prompt", [False, True])
+def test_explicit_story_identity_selects_only_its_own_score(language, explicit, round_prompt):
+    data = {"player_name": "Alice", "relationships": {"Alice": 55, "Bob": 62, "Cora": 67}}
+    kwargs = dict(character_settings={"identity": {"name": "Bob"}}, player_name=explicit)
+    if round_prompt:
+        prompt = get_round_event_prompt(data, language, 1, "", **kwargs)
+    else:
+        prompt = get_story_only_prompt(data, language, **kwargs)
+    assert "Alice(55)" in prompt
+    assert ("Cora(67)" in prompt) == (explicit != "Cora")
+    assert ("Bob(62)" in prompt) == (explicit == "Cora")
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("daily", [True, False])
+async def test_loaded_identity_and_manual_label_reach_both_model_requests(language, daily):
+    from config.feature_flags import reset_features, set_feature
+    from src.database.collection_snapshot import new_game_state
+    from src.database.models import SessionLocal
+
+    label, hero = ("阿雪", "林茵") if language == "zh" else ("Alice", "Bob")
+    set_feature("daily_timeline_v2", daily)
+    try:
+        async with _created(language, []) as (api, game, user, _):
+            for who in (label, hero):
+                path = f"/api/collection/{game}/characters/create"
+                assert (await api.post(path, json={"name": who})).status_code == 200
+            db = get_game_db()
+            raw = db.load_saved_game(game, user)
+            raw["player_name"] = label
+            raw["character_settings"].setdefault("identity", {})["name"] = hero
+            with SessionLocal.begin() as conn:
+                conn.add(new_game_state(
+                    conn, game_id=game, week=raw["week"], age=raw["age"], state_json=raw,
+                ))
+            session_store.remove(game, user)
+            paragraph = _PROSE[language].replace(_NAMES[language], hero)
+            scene = (" " if language == "en" else "").join([paragraph] * 20)
+            with loopback(scene, _event(language), quality="fast") as (gen, calls):
+                loop = GameLoop(language=language, ai_generator=gen, quality_level="fast")
+                try:
+                    loop.game_id = game
+                    state = loop.load_game(db.load_saved_game(game, user), resume_workers=False)
+                    state.pending_character_introductions = [{}, {}, {}]
+                    visible = []
+                    event = loop.generate_round_event(stream_callback=visible.append)
+                    assert visible == [scene] and event.event_description == scene
+                    assert db.save_game_progress(game, state)
+                finally:
+                    loop.shutdown()
+            body, menu = ["\n".join(m["content"] for m in req["messages"]) for req in calls]
+            assert hero in body and label + "(50)" in body and hero + "(50)" not in body
+            assert any(label in s.split("、") for s in menu.splitlines())
+            assert all(hero not in s.split("、") for s in menu.splitlines())
+            updated = db.load_saved_game(game, user)
+            for key in ("player_name", "relationships", "characters"):
+                assert updated[key] == raw[key]
+    finally:
+        reset_features()
