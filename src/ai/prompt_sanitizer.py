@@ -124,16 +124,31 @@ def sanitize_life_vision(vision: str) -> str:
     return sanitize_user_input(vision, max_length=MAX_USER_INPUT_LENGTH)
 
 
-def sanitize_persisted_life_vision(vision: str) -> str:
-    """Build a safe, bounded prompt projection without mutating an old save."""
-    sanitized = sanitize_user_input(
-        vision,
-        max_length=MAX_USER_INPUT_LENGTH,
-        enforce_length=False,
-    )
+def _safe_saved_text(text: str) -> str:
+    sanitized = sanitize_user_input(text, enforce_length=False)
     if "[filtered]" in sanitized or _PROMPT_CONTROL_RE.search(sanitized):
         return ""
-    return sanitized[:MAX_USER_INPUT_LENGTH].rstrip()
+    return sanitized
+
+
+def sanitize_persisted_life_vision(vision: str) -> str:
+    """Build a safe, bounded prompt projection without mutating an old save."""
+    return _safe_saved_text(vision)[:MAX_USER_INPUT_LENGTH].rstrip()
+
+
+def saved_story_ending(story: str, limit: int) -> str:
+    """Keep a contiguous suffix of complete paragraphs, never a clipped assertion."""
+    body = story.strip()
+    if len(body) > limit:
+        if limit <= 0:
+            return ""
+        # Start before the entire separator, including CRLF and indented blank lines.
+        start = len(body[:-limit].rstrip())
+        boundary = re.compile(r"\n[ \t\r]*\n").search(body, start)
+        if boundary is None:
+            return ""
+        body = body[boundary.end():].strip()
+    return " ".join(_safe_saved_text(body).split())
 
 
 def sanitize_custom_action(action: str) -> str:

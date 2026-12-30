@@ -386,3 +386,52 @@ def test_prior_agreement_excerpts_do_not_reverse_or_borrow_terms(lang, variant):
         else:
             assert len(rows) == 1 and rows[0]["days_ago"] == 11
             assert denial in str(rows[0])
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_prompt_never_quotes_a_revoked_notice_without_its_following_correction(lang):
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        player = _shop()
+        zh = lang == "zh"
+        order = _ISSUE + ("。准在刻度处放行。" if zh else ". Allow passage at the mark.")
+        reversal = "下午撤销，必须高于水线。" if zh else "Revoked that afternoon. Water must be higher."
+        padding = ("两条船靠了岸。" if zh else "The crew went home. ") * 130
+        source = player.day_history[0]
+        source["event_description"] = "\n\n".join((padding, order, reversal, "天色暗了。"))
+        first = _plan(player, lang)["selected_history"][0]
+        assert order in str(first) and reversal in str(first)
+        # No useful extract fits without cutting away later paragraphs.
+        source["event_description"] = "\n\n".join((padding, order, padding, reversal))
+        assert order not in str(_plan(player, lang)["selected_history"][0])
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_cacheable_prefix_never_turns_a_refusal_into_permission(lang):
+    from src.ai.long_story_context import LongStoryContextBuilder
+
+    with round_settings():
+        player = _shop()
+        allow = "准在刻度处放行。" if lang == "zh" else "allow passage at the mark."
+        prefix = "绝不" if lang == "zh" else "Never "
+        tail = allow + ("人" if lang == "zh" else "x") * (68 - len(allow))
+        player.day_history[1]["event_description"] = ("a" * 500) + prefix + tail
+        builder = LongStoryContextBuilder()
+        set_feature("daily_choice_payoff", False)
+        assert "…" + allow in builder.build(player).history_prefix
+        set_feature("daily_choice_payoff", True)
+        current = builder.build(player).history_prefix
+        assert "…" + allow not in current
+        assert player.day_history[1]["choice"] in current
+
+
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n\r\n", "\n   \n", "\r\n \t\r\n"])
+@pytest.mark.parametrize("limit", [68, 180, 900])
+def test_exactly_fitting_final_paragraph_keeps_its_condition(limit, separator):
+    from src.ai.prompt_sanitizer import saved_story_ending
+
+    refusal = "绝不准放行。" + "甲" * (limit - len("绝不准放行。"))
+    before = "众人已经到齐。"
+    assert saved_story_ending(before + separator + refusal, limit) == refusal
+    assert saved_story_ending(before + separator + refusal, limit - 1) == ""
+    assert saved_story_ending(before + "\n" + refusal, limit) == ""

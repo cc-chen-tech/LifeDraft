@@ -20,7 +20,7 @@ from src.ai.narrative import (
 )
 from src.game.daily_timeline import narrative_week
 from src.game.daily_writing_history import writing_days
-from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
+from src.ai.prompt_sanitizer import sanitize_persisted_life_vision, saved_story_ending
 
 Record = dict[str, Any]
 
@@ -267,34 +267,6 @@ _CHOICE_CUE = re.compile(
 )
 
 
-def _source_passages(story: str, question: str) -> Record:
-    """Quote intact paragraphs or nothing. An excerpt must never start mid-condition."""
-    parts = [p.strip() for p in re.split(r"\n\s*\n", story) if p.strip()]
-    if not parts:
-        return {}
-    limit = 400 if question else 180
-    if len(story.strip()) <= limit:
-        parts = [story.strip()]
-    last = parts[-1]
-    result: Record = {}
-    if len(last) <= limit:
-        ending = _text(last, limit)
-        if ending:
-            result["ending"] = ending
-    if question and len(parts) > 1:
-        # Same retrieval vocabulary as the history assistant. Overlap chooses
-        # what to show, never whether an assertion is true or a draft passes.
-        from src.game.assistant_history import _terms
-
-        terms = _terms(question)
-        best = max(parts, key=lambda p: len(_terms(p) & terms))
-        if best != last and len(best) <= limit and _terms(best) & terms:
-            excerpt = _text(best, limit)
-            if excerpt:
-                result["excerpt"] = excerpt
-    return result
-
-
 def _landmarks(
     days: list[Record], focus: Optional[list[Record]] = None, *,
     dated: bool = False, origin: Optional[Record] = None,
@@ -342,8 +314,12 @@ def _landmarks(
             if len(day.get("choice") or "") > 200:
                 row.pop("choice")
             if isinstance(story, str):
-                question = origin["question"] if origin and number == origin["day"] else ""
-                row.update(_source_passages(story, question))
+                # Include the outcome of that scene with any earlier condition.
+                # A single matching sentence may already have been revoked.
+                limit = 900 if origin and number == origin["day"] else 180
+                ending = saved_story_ending(story, limit)
+                if ending:
+                    row["ending"] = ending
         result.append(row)
     return result
 
@@ -729,7 +705,7 @@ def scene_direction(
             "先核清昨天选了哪几件事（包括等待）。今天就写出各自的回应或受阻的后果。已发生的场面不要重演。"
             "把新发现用在原先争的事上。让人看到谁因此能做或不能再做什么，别临时加一道手续把原问题推给明天。\n"
             "original_stakes 和 thread 只提示利害。摘要不能改写正文里的条件、日期和物件归属。"
-            "selected_history 的 excerpt、ending 是当日正文片段，choice 只代表意图。按最新正文核对，变化要有过程。"
+            "selected_history 的 ending 是当日正文节选，不能据此断言一项约定仍然有效。choice 只代表意图。按最新正文核对，变化要有过程。"
             "days_ago 是距今的天数，旧约从当时起算，提起旧约不会重置期限。今日节奏建议："
             if zh
             else "[Private scene direction, never print] Respect established facts, authorized cast and today's boundaries. "
@@ -737,7 +713,7 @@ def scene_direction(
             "Stay in third person. Show today what happens to each part of yesterday's choice, even waiting. "
             "Do not replay completed scenes. Apply discoveries to the underlying issue. Avoid a new formality that only buys time. "
             "Treat original_stakes and thread as hints. Summaries cannot change terms, dates or custody. "
-            "In selected_history, excerpt and ending quote the story. Choice is intent. Respect the latest facts and show how they change. "
+            "In selected_history, ending is an excerpt, not proof that terms still apply. Choice is intent. Respect the latest facts and show how they change. "
             "Use days_ago to count from the original agreement. A reminder does not reset a deadline. Suggested rhythm: "
         )
     return (
@@ -756,6 +732,13 @@ def daily_prefix_lines(history: Any) -> list[str]:
     for i, day in enumerate(_records(history)):
         story = day.get("event_description")
         if not isinstance(story, str) or not story.strip():
+            continue
+        if get_feature("daily_choice_payoff"):
+            ending = saved_story_ending(story, 68)
+            action = day.get("choice")
+            choice = _text(action, 200) if isinstance(action, str) and len(action) <= 200 else ""
+            if ending or choice:
+                lines.append(f"[D{_day_number(day, i)}] {ending} → {choice}\n")
             continue
         ending = _text(story[-68:], 68)
         choice = _text(day.get("choice"), 60)
