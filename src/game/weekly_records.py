@@ -1,0 +1,182 @@
+"""Weekly history can contain an unanswered draft as well as its settlement."""
+
+from typing import Any
+
+from src.game.daily_timeline import weekly_slot
+from src.services.life_history import weekly_originals
+
+
+_WEEKLY_LISTS = ("round_history", "decision_history", "story_history")
+
+
+def _get(state: Any, key: str, default: Any = None) -> Any:
+    # Read locked snapshots as stored. Rehydrating a v1 snapshot can project
+    # it onto a different calendar, and a private load marker is never saved.
+    return state.get(key, default) if isinstance(state, dict) else getattr(state, key, default)
+
+
+def _has_weekly_replacement(state: Any, slot: tuple[int, int], old: dict[str, Any]) -> bool:
+    """Only a distinct current menu or a later, unwithdrawn draft can resume."""
+    current = _get(state, "current_event_data")
+    if not isinstance(current, dict):
+        history = _get(state, "round_history")
+        current = history[-1] if isinstance(history, list) and history else None
+        # The generator only resumes the last chapter with the exact cursor.
+        if (
+            not isinstance(current, dict) or current.get("status", "committed") != "committed"
+            or (current.get("week"), current.get("round")) != slot
+            or not isinstance(current.get("event_description"), str)
+            or len(current["event_description"].strip()) <= 100
+        ):
+            return False
+    elif not current.get("options"):
+        return False
+    old_id, new_id = old.get("event_id"), current.get("event_id")
+    if isinstance(old_id, str) and old_id.strip() and isinstance(new_id, str) and new_id.strip():
+        return old_id.strip() != new_id.strip() or (
+            type(old.get("revision")) is int and type(current.get("revision")) is int
+            and current["revision"] > old["revision"] > 0
+        )
+    # Some old decisions kept only the first 200 characters plus "...".
+    # Neither an absent ID nor an omitted excerpt establishes a new draft.
+    body = weekly_originals(current)[0].strip()
+    original = weekly_originals(old)[0].strip()
+    if original:
+        return bool(body) and body != original
+    excerpt = old.get("event")
+    if not isinstance(excerpt, str):
+        return False
+    prefix = excerpt.strip().removesuffix("...").strip()
+    return bool(body and prefix) and not body.startswith(prefix)
+
+
+def weekly_action_recorded(row: dict[str, Any]) -> bool:
+    """Neither prose nor a list of choices records the reader's answer."""
+    _, continuation, choice = weekly_originals(row)
+    index, result = row.get("choice_option_index"), row.get("choice_result")
+    return (
+        bool(choice or continuation) or row.get("is_custom") is True
+        or (type(index) is int and index >= 0)
+        or (isinstance(index, str) and index.strip().isdecimal())
+        or (isinstance(result, dict) and bool(result))
+        or (isinstance(row.get("effects_applied"), dict) and bool(row["effects_applied"]))
+        or (
+            isinstance(row.get("effects"), dict) and bool(row["effects"])
+            and isinstance(row.get("effects_requested"), dict) and bool(row["effects_requested"])
+        )
+    )
+
+
+def weekly_history_blocks(state: Any, slot: tuple[int, int]) -> bool:
+    """Consult all three records before restoring a menu next to an incomplete draft."""
+    for key in _WEEKLY_LISTS:
+        rows = _get(state, key)
+        if not isinstance(rows, list):
+            continue
+        for row in reversed(rows):
+            if not isinstance(row, dict) or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot:
+                continue
+            if row.get("status") == "superseded":
+                if not _has_weekly_replacement(state, slot, row):
+                    return True
+            elif weekly_action_recorded(row):
+                return True
+    return False
+
+
+def weekly_draft_scene_key(state: Any, slot: tuple[int, int]) -> str | None:
+    """When a physical position identifies multiple drafts, require a keyed image."""
+    from src.game.story_scene_version import scene_version_key, story_text
+
+    current = _get(state, "current_event_data")
+    body = story_text(current).strip() if isinstance(current, dict) else ""
+    if not body or weekly_history_blocks(state, slot):
+        return None
+    for name in _WEEKLY_LISTS:
+        for row in _get(state, name, []) or []:
+            if not isinstance(row, dict) or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot:
+                continue
+            old = weekly_originals(row)[0].strip()
+            if not old and isinstance(row.get("event"), str):
+                old = row["event"].strip()
+            if old and old != body:
+                version = (_get(state, "scene_versions") or {}).get(f"{slot[0]}:{slot[1]}")
+                if isinstance(version, str) and version == scene_version_key(current, None):
+                    return version
+                # The normal weekly renderer uses the prose key for unedited
+                # events. Persist it here to deny untagged or stale sidecars.
+                return scene_version_key({"event_description": body}, None)
+    return None
+
+
+def archive_weekly_drafts(state: Any, slot: tuple[int, int]) -> None:
+    """Only the accepted version belongs in gameplay, prompts and calendar history."""
+    from src.game.daily_timeline import is_daily_timeline
+
+    if not is_daily_timeline(state):
+        binding = weekly_draft_scene_key(state, slot)
+        if binding:
+            state.scene_versions[f"{slot[0]}:{slot[1]}"] = binding
+
+    def matches(row: Any) -> bool:
+        return isinstance(row, dict) and weekly_slot(row.get("week", 0), row.get("round", 0)) == slot
+
+    for key in _WEEKLY_LISTS:
+        records = getattr(state, key)
+        live = []
+        for position, row in enumerate(records):
+            if matches(row) and (row.get("status") == "superseded" or not weekly_action_recorded(row)):
+                state.replaced_weekly_records.append({
+                    "source": key, "position": position, "record": row,
+                })
+            else:
+                live.append(row)
+        if len(live) != len(records):
+            records[:] = live
+
+
+def visible_weekly_history(state: Any) -> dict[str, list[Any]]:
+    """Only filter the open chapter for readers, summaries and model input.
+
+    Even a damaged menu can have readable prose. Keep the original rows in
+    the live state: they also identify replays and bind writes to a save.
+    """
+    from src.game.daily_timeline import is_daily_timeline
+    from src.game.pending_weekly_scene import pending_weekly_scene
+
+    event = _get(state, "current_event_data")
+    body = event.get("event_description") if isinstance(event, dict) else None
+    if not isinstance(body, str) or not body.strip():
+        return {}
+    slot = weekly_slot(_get(state, "week", 0), _get(state, "current_round", 0))
+    if slot is None:
+        return {}
+    if is_daily_timeline(state):
+        timeline = _get(state, "timeline")
+        marker = pending_weekly_scene({"timeline": timeline, "scene_versions": _get(state, "scene_versions")})
+        if (
+            marker is None or marker.physical != slot
+            or marker.day_index != timeline.get("day_index")
+            or marker.story_date != event.get("story_date")
+        ):
+            return {}
+    visible = {}
+    for key in _WEEKLY_LISTS:
+        rows = _get(state, key)
+        if isinstance(rows, list):
+            others = [
+                row for row in rows if not isinstance(row, dict)
+                or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot
+            ]
+            if len(others) != len(rows):
+                visible[key] = others
+    if visible and weekly_history_blocks(state, slot):
+        return {}
+    return visible
+
+
+def story_view(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow view without changing the caller's source identity."""
+    view = {**snapshot, **visible_weekly_history(snapshot)}
+    view.pop("replaced_weekly_records", None)
+    return view

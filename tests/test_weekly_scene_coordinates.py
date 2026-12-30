@@ -191,3 +191,51 @@ async def test_unkeyed_first_scene_is_only_kept_for_the_same_story(
             else:
                 assert (await pending.lookup(service, game, user, 0))["scene_id"] == row.scene_id
         assert len(picture_server.requests_seen) == 1
+
+
+@pytest.mark.parametrize("slot,day", [((0, 0), 0), ((0, 1), 2), ((2, 1), 16)])
+@pytest.mark.parametrize("binding", ["current", "edited", "retired", "untagged", "wrong_marker"])
+async def test_an_unanswered_draft_cannot_lend_its_art_to_the_reader(
+    slot, day, binding, tmp_path, picture_server, publish_ready, monkeypatch,
+):
+    from src.game.story_scene_version import scene_version_key
+
+    with weekly.weekly(tmp_path, picture_server, edited=False) as (game, user, loop, service):
+        db = get_game_db()
+        loop.player_state.week, loop.player_state.current_round = slot
+        assert db.save_game_progress(game, loop.player_state)
+        if binding == "edited":
+            persist_rewritten_current_event(loop, game, pending.REWRITE)
+        current = loop.current_event.event_description
+        row = pending.draw(service, game, slot, current)
+        raw = snapshots(game)[-1]
+        old = "驿站拴着两匹白马。"
+        raw["round_history"] = [dict(week=str(slot[0]), round=f"{slot[1]}.0", event_description=old)]
+        if binding == "untagged":
+            row.source_key = None
+        elif binding == "retired":
+            row.source_key = scene_version_key({"event_description": old}, None)
+        elif binding == "wrong_marker":
+            stale = dict(raw["current_event_data"], revision=4, event_description=old)
+            row.source_key = scene_version_key(stale, None)
+            raw.setdefault("scene_versions", {})[f"{slot[0]}:{slot[1]}"] = row.source_key
+        service.db.commit()
+        publish_ready(row, "competing-draft.png")
+        store(game, raw)
+        pending.load_calendar(loop, game, user, monkeypatch)
+        observations = []
+        for resave in (False, True):
+            if resave:
+                assert db.save_game_progress(game, loop.player_state)
+                loop.load_game(db.load_saved_game(game, user))
+            service.db.expire_all()
+            try:
+                hit = await pending.lookup(service, game, user, day)
+            except HTTPException as error:
+                assert error.status_code == 404
+                observations.append(None)
+            else:
+                observations.append(hit["scene_id"])
+        expected = row.scene_id if binding in ("current", "edited") else None
+        assert observations == [expected, expected]
+        assert len(picture_server.requests_seen) == 1

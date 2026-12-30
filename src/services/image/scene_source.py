@@ -208,9 +208,15 @@ def scene_source(
         if history is None:
             history = scene_history(state)
         slot = (week, number)
+        active = weekly_scene_slot(state.get("week"), state.get("current_round"))
+        if slot == active and story_text(current):
+            from src.game.weekly_records import weekly_draft_scene_key
+
+            binding = weekly_draft_scene_key(state, slot)
+            if binding:
+                return _weekly_source(current, binding)
         if slot in history:
             return _weekly_source(history[slot], version)
-        active = weekly_scene_slot(state.get("week"), state.get("current_round"))
         if active is None:
             # A partial legacy snapshot may contain prose but no trustworthy
             # round. Keep old images readable without inventing a slot for it.

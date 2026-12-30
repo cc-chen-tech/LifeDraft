@@ -180,11 +180,26 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
         return migrated
 
     start = first_monday_of_year(_extract_legacy_era_year(migrated))
+    from src.game.weekly_records import weekly_history_blocks
+
+    pending = migrated.get("current_event_data")
+    slot = weekly_slot(migrated.get("week", 0), migrated.get("current_round", 0))
+    answered = None
     day_history = []
     latest_completed_index = -1
     for legacy_entry in migrated.get("round_history") or []:
         if not isinstance(legacy_entry, dict):
             continue
+        if (
+            isinstance(pending, dict) and slot is not None
+            and weekly_slot(legacy_entry.get("week", 0), legacy_entry.get("round", 0)) == slot
+        ):
+            if answered is None:
+                answered = weekly_history_blocks(migrated, slot)
+            if not answered:
+                # The menu is still live. Keep the draft in round_history,
+                # without inventing a completed day ahead of the reader.
+                continue
         entry = deepcopy(legacy_entry)
         index = legacy_position_day_index(entry.get("week"), entry.get("round"))
         story_date = (start + timedelta(days=index)).isoformat()
@@ -217,14 +232,7 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
             }
         )
 
-    pending = migrated.get("current_event_data")
-    # Some weekly writers saved the selected event alongside its settlement.
-    # Apply the same slot check as the loader before assigning a calendar date
-    # or a pending marker, including when a default zero cursor was omitted.
-    slot = weekly_slot(migrated.get("week", 0), migrated.get("current_round", 0))
-    if isinstance(pending, dict) and slot is not None and any(
-        weekly_slot(row["legacy_week"], row["legacy_round"]) == slot for row in day_history
-    ):
+    if answered:
         migrated["current_event_data"] = pending = None
     if isinstance(pending, dict):
         current_index = legacy_position_day_index(
