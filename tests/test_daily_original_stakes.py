@@ -342,3 +342,47 @@ def test_intervening_original_terms_and_dates_survive_a_misleading_summary(lang)
         plan = _plan(player, lang)
         assert "original_stakes" not in plan
         assert terms not in json.dumps(plan, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("variant", ["denial", "mirror", "middle", "unchanged"])
+def test_prior_agreement_excerpts_do_not_reverse_or_borrow_terms(lang, variant):
+    from src.game.narrative_manager import daily_storyline_id
+
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        player = _shop()
+        zh = lang == "zh"
+        question = "刻度处放行的约定" if zh else "Passage at the mark"
+        allowed = "准在刻度处放行。" if zh else "allow passage at the mark."
+        denial = ("绝不" if zh else "Never ") + allowed
+        noise = "木桨到了。" if zh else "An oar arrived. "
+        source = player.day_history[1]
+        source["event_description"] = denial
+        source["postprocessing"]["narrative"]["storyline_updates"] = [
+            {"action": "new", "description": question}
+        ]
+        if variant == "denial":
+            suffix = (allowed + noise * 50)[:134] + ("。" if zh else ".")
+            source["event_description"] = noise * 100 + denial[:-len(allowed)] + suffix
+        if variant == "middle":
+            source["event_description"] = "\n\n".join([noise * 40, denial, noise * 40])
+        if variant == "mirror":
+            source.pop("event_id")
+            mirror = dict(source, choice="卸货", event_description="他把船开到了东岸。", postprocessing={})
+            player.day_history.insert(2, mirror)
+        player.pending_storylines = [dict(
+            storyline_id=daily_storyline_id(1, question),
+            description=question if variant == "unchanged" else _CLUE,
+            importance="high", last_mentioned_day=10,
+        )]
+        plan = _plan(player, lang)
+        rows = [r for r in plan["selected_history"] if r["day"] == 2]
+        if variant == "denial":
+            assert all(not r.get("ending", "").startswith(allowed) for r in rows)
+        elif variant == "mirror":
+            assert all("东岸" not in str(r) for r in rows)
+            assert "original_stakes" not in plan or any(denial in str(r) for r in rows)
+        else:
+            assert len(rows) == 1 and rows[0]["days_ago"] == 11
+            assert denial in str(rows[0])

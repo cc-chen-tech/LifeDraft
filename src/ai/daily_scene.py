@@ -267,8 +267,37 @@ _CHOICE_CUE = re.compile(
 )
 
 
+def _source_passages(story: str, question: str) -> Record:
+    """Quote intact paragraphs or nothing. An excerpt must never start mid-condition."""
+    parts = [p.strip() for p in re.split(r"\n\s*\n", story) if p.strip()]
+    if not parts:
+        return {}
+    limit = 400 if question else 180
+    if len(story.strip()) <= limit:
+        parts = [story.strip()]
+    last = parts[-1]
+    result: Record = {}
+    if len(last) <= limit:
+        ending = _text(last, limit)
+        if ending:
+            result["ending"] = ending
+    if question and len(parts) > 1:
+        # Same retrieval vocabulary as the history assistant. Overlap chooses
+        # what to show, never whether an assertion is true or a draft passes.
+        from src.game.assistant_history import _terms
+
+        terms = _terms(question)
+        best = max(parts, key=lambda p: len(_terms(p) & terms))
+        if best != last and len(best) <= limit and _terms(best) & terms:
+            excerpt = _text(best, limit)
+            if excerpt:
+                result["excerpt"] = excerpt
+    return result
+
+
 def _landmarks(
-    days: list[Record], focus: Optional[list[Record]] = None, *, source_day: Optional[int] = None,
+    days: list[Record], focus: Optional[list[Record]] = None, *,
+    dated: bool = False, origin: Optional[Record] = None,
 ) -> list[Record]:
     relevant = {item["source_day"] for item in focus or []}
 
@@ -299,21 +328,23 @@ def _landmarks(
     if len(days) > 4:
         indices.add(0)
         indices.update(sorted(range(1, len(days) - 4), key=importance, reverse=True)[:2])
-    if source_day is not None:
-        # A recap can omit a condition or round off a deadline. Keep the
-        # source excerpt beside the question, even outside the recent window.
-        indices.update(i for i, day in enumerate(days) if _day_number(day, i) == source_day)
+    if origin:
+        indices.update(i for i, day in enumerate(days) if _day_number(day, i) == origin["day"])
     result = []
     for i in sorted(indices):
         day = days[i]
         story = day.get("event_description")
-        result.append(
-            {
-                "day": _day_number(day, i),
-                "choice": _text(day.get("choice"), 200),
-                "ending": _text(story[-135:], 135) if isinstance(story, str) else "",
-            }
-        )
+        number = _day_number(day, i)
+        row: Record = {"day": number, "choice": _text(day.get("choice"), 200)}
+        if not dated:
+            row["ending"] = _text(story[-135:], 135) if isinstance(story, str) else ""
+        else:
+            if len(day.get("choice") or "") > 200:
+                row.pop("choice")
+            if isinstance(story, str):
+                question = origin["question"] if origin and number == origin["day"] else ""
+                row.update(_source_passages(story, question))
+        result.append(row)
     return result
 
 
@@ -499,9 +530,14 @@ def writing_threads(state: Record, threads: Optional[list[Record]]) -> list[Reco
 def _dated_history(days: list[Record], landmarks: list[Record]) -> list[Record]:
     """Time belongs to the original choice. A later mention cannot reset its clock."""
     today = days[-1]["day_index"] + 1
-    by_day = {row["day"]: row for row in landmarks}
+    # Anonymous imports may legitimately have several scenes on one date.
+    # None can speak for the others in a one-record-per-day summary.
+    counts = Counter(day["day_index"] for day in days)
+    by_day = {row["day"]: row for row in landmarks if counts[row["day"] - 1] == 1}
     for day in days:
         index = day["day_index"]
+        if counts[index] != 1:
+            continue
         row = by_day.get(index + 1)
         if row is None and today - index <= 10:
             # Keep one compact action for intervening dates. Do not infer a
@@ -532,7 +568,7 @@ def _original_stakes(days: list[Record], thread: Record) -> Optional[Record]:
                 continue
             if daily_storyline_id(day["day_index"], raw) == sid:
                 original = _text(raw, 180)
-                if original and original != _text(thread.get("description"), 180):
+                if original and sum(d["day_index"] == day["day_index"] for d in days) == 1:
                     return {"day": day["day_index"] + 1, "question": original}
                 return None
     return None
@@ -646,9 +682,9 @@ def scene_direction(
         data["selected_history"] = _landmarks(days, risks)
     origin = _original_stakes(days, focus[0]) if payoff and focus else None
     if focus:
-        if origin:
-            data["original_stakes"] = origin
         data["thread"] = _text(focus[0].get("description"), 180)
+        if origin and origin["question"] != data["thread"]:
+            data["original_stakes"] = origin
         data["thread_id"] = _text(focus[0].get("storyline_id"), 32)
     if actor:
         data["supporting_focus"] = actor
@@ -685,7 +721,7 @@ def scene_direction(
         "Stay in the established third-person viewpoint. Leave one playable decision open. Suggested rhythm: "
     )
     if payoff:
-        landmarks = _landmarks(days, risks, source_day=origin["day"] if origin else None)
+        landmarks = _landmarks(days, risks, dated=True, origin=origin)
         data["selected_history"] = _dated_history(days, landmarks)
         rule = (
             "【写作前的场景规划，仅供构思，严禁输出】以已发生事实、角色名单和今天的时间为界。"
@@ -693,7 +729,7 @@ def scene_direction(
             "先核清昨天选了哪几件事（包括等待）。今天就写出各自的回应或受阻的后果。已发生的场面不要重演。"
             "把新发现用在原先争的事上。让人看到谁因此能做或不能再做什么，别临时加一道手续把原问题推给明天。\n"
             "original_stakes 和 thread 只提示利害。摘要不能改写正文里的条件、日期和物件归属。"
-            "selected_history 的 ending 是当日片段，choice 只代表意图。按最新正文核对，变化要有过程。"
+            "selected_history 的 excerpt、ending 是当日正文片段，choice 只代表意图。按最新正文核对，变化要有过程。"
             "days_ago 是距今的天数，旧约从当时起算，提起旧约不会重置期限。今日节奏建议："
             if zh
             else "[Private scene direction, never print] Respect established facts, authorized cast and today's boundaries. "
@@ -701,7 +737,7 @@ def scene_direction(
             "Stay in third person. Show today what happens to each part of yesterday's choice, even waiting. "
             "Do not replay completed scenes. Apply discoveries to the underlying issue. Avoid a new formality that only buys time. "
             "Treat original_stakes and thread as hints. Summaries cannot change terms, dates or custody. "
-            "In selected_history, ending is an excerpt and choice is intent. Respect the latest facts and show how they change. "
+            "In selected_history, excerpt and ending quote the story. Choice is intent. Respect the latest facts and show how they change. "
             "Use days_ago to count from the original agreement. A reminder does not reset a deadline. Suggested rhythm: "
         )
     return (
