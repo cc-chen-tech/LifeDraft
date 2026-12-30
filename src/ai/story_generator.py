@@ -460,10 +460,15 @@ class StoryGenerator:
         """Collect only persisted story prose, not summaries or pending stream chunks."""
         timeline = player_state.get("timeline")
         if isinstance(timeline, dict) and timeline.get("version") == 2 and get_feature("daily_choice_payoff"):
-            return [
-                item["event"] for item in recent_decisions(player_state)
-                if isinstance(item.get("event"), str) and item["event"]
-            ]
+            if not is_first_daily_day(timeline) or player_state.get("day_history"):
+                return [
+                    item["event"] for item in recent_decisions(player_state)
+                    if isinstance(item.get("event"), str) and item["event"]
+                ]
+            # Keep migrated prose for replay detection only. A restart with
+            # discarded days must not fall through to those decisions.
+            player_state = {"decision_history": player_state.get("decision_history")}
+            last_round_full_story = ""
         stories: list[str] = []
         if last_round_full_story:
             stories.append(last_round_full_story)
@@ -1165,7 +1170,7 @@ class StoryGenerator:
                 ) from error
 
         committed_stories = self._committed_round_stories(
-            player_state,
+            daily_source if daily_mode and get_feature("daily_choice_payoff") else player_state,
             last_round_full_story,
         )
         opening_story = (character_settings or {}).get("opening_story")

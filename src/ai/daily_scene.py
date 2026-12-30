@@ -271,8 +271,7 @@ _CHOICE_CUE = re.compile(
 
 def _landmarks(
     days: list[Record], focus: Optional[list[Record]] = None, *,
-    dated: bool = False, origin: Optional[Record] = None,
-    source_limit: int = 900, history_context: str = "",
+    dated: bool = False, passages: Optional[dict[int, str]] = None,
 ) -> list[Record]:
     relevant = {item["source_day"] for item in focus or []}
 
@@ -303,8 +302,8 @@ def _landmarks(
     if len(days) > 4:
         indices.add(0)
         indices.update(sorted(range(1, len(days) - 4), key=importance, reverse=True)[:2])
-    if origin:
-        indices.update(i for i, day in enumerate(days) if _day_number(day, i) == origin["day"])
+    if passages:
+        indices.update(i for i, day in enumerate(days) if passages.get(_day_number(day, i)))
     result = []
     for i in sorted(indices):
         day = days[i]
@@ -317,13 +316,10 @@ def _landmarks(
             if len(day.get("choice") or "") > 200:
                 row.pop("choice")
             if isinstance(story, str):
-                # Include the outcome of that scene with any earlier condition.
-                # A single matching sentence may already have been revoked.
-                is_origin = bool(origin and number == origin["day"])
-                limit = source_limit if is_origin else 180
-                if is_origin and story.strip() in history_context:
-                    limit = 180
-                ending = saved_story_ending(story, limit)
+                if passages is not None and number in passages:
+                    ending = passages[number]
+                else:
+                    ending = saved_story_ending(story, 180)
                 if ending:
                     row["ending"] = ending
         result.append(row)
@@ -633,10 +629,44 @@ def _focus(
     return target, _text(target.get("storyline_id")) in returning, urgent(target)
 
 
-def _source_limit(language: str) -> int:
-    # At most one earlier chapter, including paragraph breaks. Never splice
-    # non-contiguous fragments of an agreement and its later amendment.
-    return 4096 if language == "zh" else 8192
+def _thread_passages(
+    days: list[Record], target: Record, origin: Record, language: str, shown: str,
+) -> dict[int, str]:
+    """Quote the latest complete records on this thread within one shared allowance."""
+    sid = target["storyline_id"]
+    counts = Counter(day["day_index"] for day in days)
+    remaining = 4096 if language == "zh" else 8192
+    available = " ".join((shown or "").split())
+    result: dict[int, str] = {}
+    for day in reversed(days):
+        index = day["day_index"]
+        number = index + 1
+        if number < origin["day"]:
+            break
+        if number != origin["day"] and not any(
+            update.get("action") == "continues" and update.get("storyline_id") == sid
+            for update in _records(_narrative(day).get("storyline_updates"))
+        ):
+            continue
+        # The most recent reference may just be a reminder. Do not quote an
+        # older order alone if a later change will not fit or cannot be trusted.
+        result[number] = ""
+        source = day.get("event_description")
+        if counts[index] != 1 or not isinstance(source, str) or not source.strip():
+            remaining = 0
+            continue
+        if available and " ".join(source.split()) in available:
+            continue
+        if len(source.strip()) > remaining:
+            remaining = 0
+            continue
+        passage = saved_story_ending(source, remaining)
+        if not passage:
+            remaining = 0
+            continue
+        remaining -= len(passage)
+        result[number] = passage
+    return result
 
 
 def active_thread_source(state: Record, language: str, *, already_shown: str = "") -> str:
@@ -652,22 +682,20 @@ def active_thread_source(state: Record, language: str, *, already_shown: str = "
     origin = _original_stakes(days, target)
     if origin is None:
         return ""
-    day = next(d for d in days if d["day_index"] + 1 == origin["day"])
-    source = day.get("event_description")
-    limit = _source_limit(language)
-    if not isinstance(source, str) or len(source.strip()) > limit:
-        return ""
-    text = saved_story_ending(source, limit)
-    if not text or text in " ".join(already_shown.split()):
+    passages = _thread_passages(days, target, origin, language, already_shown)
+    receipts = [
+        {"day": number, "days_ago": days[-1]["day_index"] + 2 - number, "story": text}
+        for number, text in sorted(passages.items()) if text
+    ]
+    if not receipts:
         return ""
     lead = (
-        "过往正文，仅用来核对原条件。随后发生的事以较新正文为准。勿重演旧场面或据此认定约定到期。"
+        "过往正文，仅用来核对原条件。以最新有效的修订为准，单纯提及不等于改约。勿重演旧场面或据此认定约定到期。"
         if language == "zh" else
-        "Earlier story for checking original terms only. Later events take precedence. "
+        "Earlier story for checking original terms only. Later amendments take precedence. Mentions alone do not change terms. "
         "Do not replay the scene or infer that an agreement is due."
     )
-    receipt = {"day": origin["day"], "days_ago": days[-1]["day_index"] + 2 - origin["day"], "story": text}
-    return lead + "\n" + json.dumps(receipt, ensure_ascii=False) + "\n\n"
+    return lead + "\n" + json.dumps(receipts, ensure_ascii=False) + "\n\n"
 
 
 def scene_direction(
@@ -753,8 +781,8 @@ def scene_direction(
         "Stay in the established third-person viewpoint. Leave one playable decision open. Suggested rhythm: "
     )
     if payoff:
-        landmarks = _landmarks(days, risks, dated=True, origin=origin,
-                               source_limit=_source_limit(language), history_context=history_context)
+        passages = _thread_passages(days, focus, origin, language, history_context) if focus and origin else {}
+        landmarks = _landmarks(days, risks, dated=True, passages=passages)
         data["selected_history"] = _dated_history(days, landmarks)
         rule = (
             "【写作前的场景规划，仅供构思，严禁输出】以已发生事实、角色名单和今天的时间为界。"
@@ -762,7 +790,7 @@ def scene_direction(
             "先核清昨天选了哪几件事（包括等待）。今天就写出各自的回应或受阻的后果。已发生的场面不要重演。"
             "把新发现用在原先争的事上。让人看到谁因此能做或不能再做什么，别临时加一道手续把原问题推给明天。\n"
             "original_stakes 和 thread 只提示利害。摘要不能改写正文里的条件、日期和物件归属。"
-            "selected_history 的 ending 是当日正文节选，不能据此断言一项约定仍然有效。choice 只代表意图。按最新正文核对，变化要有过程。"
+            "selected_history 的 ending 是当日正文节选，不能据此断言一项约定仍然有效。后订条件优先，单纯提及不改约。choice 只代表意图。按最新正文核对，变化要有过程。"
             "days_ago 是距今的天数，旧约从当时起算，提起旧约不会重置期限。今日节奏建议："
             if zh
             else "[Private scene direction, never print] Respect established facts, authorized cast and today's boundaries. "
@@ -770,7 +798,7 @@ def scene_direction(
             "Stay in third person. Show today what happens to each part of yesterday's choice, even waiting. "
             "Do not replay completed scenes. Apply discoveries to the underlying issue. Avoid a new formality that only buys time. "
             "Treat original_stakes and thread as hints. Summaries cannot change terms, dates or custody. "
-            "In selected_history, ending is an excerpt, not proof that terms still apply. Choice is intent. Respect the latest facts and show how they change. "
+            "In selected_history, ending is an excerpt, not proof that terms still apply. Apply later amendments, not mere reminders. Choice is intent. Respect the latest facts and show how they change. "
             "Use days_ago to count from the original agreement. A reminder does not reset a deadline. Suggested rhythm: "
         )
     return (

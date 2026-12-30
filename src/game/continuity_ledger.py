@@ -413,6 +413,7 @@ class ContinuityLedger:
         self.immutable_identities: Dict[str, Dict[str, Any]] = dict(
             raw.get("immutable_identities") or {}
         )
+        self._writing_days_only = False
         self.timeline = [
             entry
             for value in list(raw.get("timeline") or [])
@@ -509,6 +510,8 @@ class ContinuityLedger:
         self, days: list[dict[str, Any]], history: Iterable[Any] = (),
     ) -> set[str]:
         """Bind the validation copy to the accepted branch, including migrated rounds."""
+        from src.ai.prompt_sanitizer import saved_story_ending
+
         committed = {
             _text(row.get("event_id")): row
             for row in self.timeline
@@ -531,7 +534,7 @@ class ContinuityLedger:
                         "story_date": day.get("story_date"),
                         "day_index": day["day_index"],
                     },
-                    summary=_text(day.get("event_description"))[:200],
+                    summary=saved_story_ending(_text(day.get("event_description")), 200),
                     choice=day["choice"],
                 )
             )
@@ -550,6 +553,7 @@ class ContinuityLedger:
             sources.add(key)
         hidden.update(sources - {""} - {_text(day.get("event_id")) for day in days})
         self.timeline = visible
+        self._writing_days_only = True
         # Only erase facts that can be traced to a hidden entry. The ledger
         # can also hold initial facts and entries older than its timeline.
         if hidden:
@@ -699,7 +703,10 @@ class ContinuityLedger:
                     facts.append(f"初始年龄{identity['age_baseline']}岁")
                 lines.append(f"- {name}：{'；'.join(facts) or 'canonical identity'}")
         if self.timeline:
-            lines.append("最近已提交时间线：")
+            lines.append(
+                "历史片段（以其后变更为准，玩家选择不代表已办成）："
+                if self._writing_days_only else "最近已提交时间线："
+            )
             for entry in self.timeline[-8:]:
                 summary = sanitize_authoritative_financial_clauses(
                     _text(entry.get("summary"))
@@ -708,7 +715,9 @@ class ContinuityLedger:
                     _text(entry.get("choice"))
                 )
                 evidence = summary or choice or "已提交事件"
-                if choice and choice != summary:
+                if self._writing_days_only and not summary and choice:
+                    evidence = f"玩家已选择：{choice}"
+                elif choice and choice != summary:
                     evidence += f"；玩家已选择：{choice}"
                 lines.append(
                     f"- [{entry.get('event_id')}] {_date_label(entry.get('date_info') or {})}："

@@ -683,8 +683,9 @@ def test_weekly_continuation_and_daily_duplicate_protection_are_separate(
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("payoff", ["false", "true"])
 def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
-    language: str, monkeypatch: pytest.MonkeyPatch
+    language: str, payoff: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from src.game.daily_timeline import migrate_legacy_state
     from src.game.decisions import process_decision
@@ -694,6 +695,7 @@ def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
     monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    monkeypatch.setenv("ENABLE_DAILY_CHOICE_PAYOFF", payoff)
     state = _state(language)
     state.timeline = state.timeline_version = None
     state.pending_character_introductions = [{}, {}, {}]

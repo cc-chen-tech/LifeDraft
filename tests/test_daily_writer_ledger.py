@@ -295,3 +295,15 @@ def test_withdrawn_source_cannot_assert_a_relationship_or_completed_event(projec
     assert ("当前亲密度 55" in hard + context) is (status == "committed")
     if status in ("new_revision", "new_action"):
         assert "回家再想一想" in hard + context
+
+
+def test_writer_does_not_turn_a_cut_clause_or_choice_into_a_present_fact(projection):
+    state = _settled()
+    state.day_history[0]["event_description"] = (
+        "船夫听见窗响。" * 32 + "准许离港才怪。\n\n船夫收回通行证。"
+    )
+    hard, _, _ = _render(state)
+    assert "船夫听见窗响" not in hard
+    assert "船夫收回通行证" in hard
+    assert "选择不代表已办成" in hard
+    assert hard.count("出门寻找船夫") == 1

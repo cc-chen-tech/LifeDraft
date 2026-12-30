@@ -483,3 +483,47 @@ def test_long_source_terms_survive_applied_projection_and_bad_summary(lang, path
         p.day_history[0]["postprocessing_status"] = "complete"
         p.day_history[0]["status"] = "superseded"
         assert terms not in render()
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("change", ["continues", "later_note", "other", "pending", "length", "already_shown"])
+def test_a_later_amendment_is_not_overruled_by_the_initial_scene(lang, change):
+    from config.prompts.story_prompts import get_options_only_prompt
+    from src.game.scheduled_events import ScheduledEvent
+    from tests.test_scheduled_scene_progress import _render
+
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        set_feature("daily_world_projection_v1", True)
+        p = _shop()
+        zh = lang == "zh"
+        old = "门闩涂绿漆就准开仓。" if zh else "Open the granary when the bar is green."
+        amended = "前令已经作废。只有两人都到场才能开仓。" if zh else "The old rule is void. Both have to attend to open the granary."
+        filler = ("河面起了雾。" if zh else "Mist fell. ") * 74
+        original = old if change != "length" else old + filler * 18
+        p.day_history[0]["event_description"] = original
+        middle = p.day_history[7]
+        amended_text = "\n\n".join((filler, amended, filler))
+        middle["event_description"] = amended_text
+        if change == "pending":
+            middle["postprocessing_status"] = "pending"
+        if change == "other":
+            middle["postprocessing"]["narrative"]["storyline_updates"][0]["storyline_id"] = "another"
+        if change == "later_note":
+            p.day_history[10]["event_description"] = "讨论仓租。" if zh else "They discussed storage fees."
+        p.scheduled_events = [ScheduledEvent(
+            description="复核旧约", scheduled_date=p.timeline["current_date"],
+        ).to_dict()]
+        p.world_projection_state = {"applied_through_day_index": 11}
+        state = p.to_prompt_context()
+        other = amended_text if change == "already_shown" else ""
+        text = get_round_event_prompt(state, lang, 0, other, {}, pending_storylines=p.pending_storylines)
+        menu = get_options_only_prompt("门没开。" if zh else "No one opened the door.", state, {}, lang)
+        expected = change not in ("pending", "other")
+        for output in (text, menu, _render(p, lang)):
+            assert output.count(amended) == int(expected)
+            if change == "length":
+                assert old not in output
+            else:
+                assert old in output
+        assert middle["event_description"] == amended_text
