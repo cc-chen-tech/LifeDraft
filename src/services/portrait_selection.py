@@ -1,11 +1,8 @@
 """Read and initialize a game's persisted protagonist portrait selection."""
 
-import json
-from datetime import datetime
 from typing import Optional, cast
 
-from sqlalchemy import LargeBinary, Text, or_
-from sqlalchemy import cast as sql_cast
+from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Query, Session
 from sqlalchemy.sql.elements import ColumnElement
@@ -221,7 +218,9 @@ def _selectable_ids(
     if not any(image.image_id in occupied for image in portraits):
         return allowed
 
-    from src.services.portrait_image_jobs import _matches_portrait_source, _portrait_source
+    from src.services.portrait_image_jobs import (
+        _decode_portrait_origin, _matches_portrait_source, _portrait_origin_columns, _portrait_source,
+    )
 
     game = db.query(Game.user_id, Game.created_at).filter_by(game_id=game_id).first()
     if game is None:
@@ -229,34 +228,33 @@ def _selectable_ids(
     source = _portrait_source(db, game_id)
     job = PortraitImageGenerationJob
     batch = PortraitCandidateBatch
-    sqlite = db.get_bind().dialect.name == "sqlite"
-    # Decode per job. One malformed SQLite value must not make the gallery
-    # unreadable or cause a previous batch to become the newest by omission.
+    # An exact, already selected slot does not depend on the ranking of
+    # other batches. A sibling on an older branch never gets this exemption.
+    selected_slot = len(portraits) == 1 and current == portraits[0].image_id
     rows = (
-        db.query(
-            batch.batch_id, job.user_id,
-            sql_cast(job.request_json, LargeBinary) if sqlite else sql_cast(job.request_json, Text),
-            sql_cast(job.created_at, LargeBinary) if sqlite else job.created_at,
-        )
-        .outerjoin(job, (job.job_id == batch.job_id) & (job.game_id == batch.game_id))
+        db.query(batch.batch_id, job.user_id, *_portrait_origin_columns(db))
+        .outerjoin(job, (job.job_id == batch.job_id) & (job.game_id == batch.game_id)
+                   & (job.user_id == batch.user_id))
         .filter(batch.game_id == game_id)
         .order_by(batch.batch_id.desc())
     )
+    if selected_slot:
+        rows = rows.filter(batch.batch_id.in_([key for key, values in ready.items() if current in values]))
     newest = True
-    # Only a request for the selection itself may use a restored older branch.
-    selected_slot = len(portraits) == 1 and current == portraits[0].image_id
     for batch_id, owner, encoded, timestamp in rows:
-        try:
-            request = json.loads(encoded)
-            created = datetime.fromisoformat(timestamp.decode()) if sqlite else timestamp
-            if not isinstance(request, dict) or not isinstance(created, datetime):
+        origin = _decode_portrait_origin(encoded, timestamp)
+        if origin is None:
+            # A broken newer task cannot promote an unselected older batch.
+            # Still check the selected batch against its own evidence.
+            newest = False
+            if current is None or current in ready.get(batch_id, set()):
                 break
-            if game.user_id is not None and game.user_id != owner:
-                continue
-            if game.created_at and game.created_at > created:
-                continue
-        except (AttributeError, ValueError, TypeError, RecursionError):
-            break
+            continue
+        request, created = origin
+        if game.user_id is not None and game.user_id != owner:
+            continue
+        if game.created_at and game.created_at > created:
+            continue
         if not _matches_portrait_source(request, source, selected_slot=selected_slot):
             continue
         candidates = ready.get(batch_id, set())

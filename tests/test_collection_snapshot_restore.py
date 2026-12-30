@@ -949,3 +949,66 @@ def test_rewound_gallery_query_count_is_bound_independently_of_old_batches(tmp_p
         for _ in range(20):
             add_old_portrait_batch(db, game, user)
     assert list_gallery() == before
+
+
+@pytest.mark.parametrize("damage", [
+    "branch", "origin", "context", "boolean", "missing", "broken", "date", "shape", "valid", "other_branch",
+])
+async def test_damaged_newest_portrait_job_cannot_promote_an_older_batch(tmp_path, damage):
+    from src.api.routers.images import get_candidates, get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+    from src.database.collection_snapshot import record_publication
+
+    user, game, state, current, _, _ = saved_gallery_portrait(tmp_path, "retired", before_switch=True)
+    with SessionLocal.begin() as db:
+        ids = []
+        for _ in range(2):
+            job = add_old_portrait_batch(db, game, user)
+            job.request_json = {"save_branch": state.save_branch, "origin_revision": None}
+            db.flush()
+            batch = db.query(PortraitCandidateBatch).filter_by(job_id=job.job_id).one()
+            key = picture(db, tmp_path, game, "character", "陆明", "player_main",
+                          metadata_json={"batch_id": batch.batch_id, "slot_index": 0})
+            ids.append(key)
+            record_publication(db.get(Image, key), state.save_branch)
+            db.add(PortraitCandidateSlot(batch_id=batch.batch_id, slot_index=0, image_id=key, status="ready"))
+        changes = {
+            "branch": {"save_branch": []}, "origin": {"origin_revision": ["bad"]},
+            "boolean": {"origin_revision": False}, "context": {"extra_context": {"origin_revision": {}}},
+            "other_branch": {"save_branch": "other"},
+        }
+        if damage in changes:
+            job.request_json = {**job.request_json, **changes[damage]}
+        elif damage == "shape":
+            job.request_json = ["bad"]
+        elif damage == "missing":
+            db.delete(job)
+        elif damage in {"broken", "date"}:
+            column = "request_json" if damage == "broken" else "created_at"
+            db.connection().exec_driver_sql(
+                f"UPDATE portrait_image_generation_jobs SET {column}=? WHERE job_id=?", (b"\xff", job.job_id),
+            )
+
+    with SessionLocal() as db:
+        images = (await get_game_images(game, "character", db, user)).images
+        labels = {row.image_id: row.entity_key for row in images}
+        assert labels[current] == "player_main"
+        assert {key for key in ids if labels[key] == "player_main"} == (
+            {ids[1]} if damage == "valid" else {ids[0]} if damage == "other_branch" else set()
+        )
+        assert (get_candidates(game, db, user) is not None) == (damage == "valid")
+        confirm = SelectPortraitRequest(game_id=game, image_id=current)
+        assert put_portrait_selection(confirm, db, user).image_id == current
+        for key in ids:
+            if labels[key] != "player_main":
+                with pytest.raises(HTTPException) as exc:
+                    put_portrait_selection(SelectPortraitRequest(game_id=game, image_id=key), db, user)
+                assert exc.value.status_code == 422
+        assert selected_portrait(db, game).image_id == current
+
+    from src.services.portrait_image_jobs import PortraitImageJobService
+    with SessionLocal() as db:
+        task, reused = PortraitImageJobService(db).enqueue(user, {
+            "game_id": game, "operation": "regenerate", "source_image_id": current,
+        })
+        assert not reused and task.request_json["source_batch_id"] == db.get(Image, current).metadata_json["batch_id"]
