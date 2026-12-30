@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 from sqlalchemy import LargeBinary, Text
 from sqlalchemy import cast as sql_cast
@@ -224,6 +224,32 @@ def capture_collection_images(
     if markers:
         result["unknown"] = sorted(markers)
     return result
+
+
+def keeps_collection_access(
+    db: Session, game_id: int, before: Optional[CardVisibility], captured: Optional[dict[str, Any]],
+) -> bool:
+    """A menu-only repair cannot withdraw an active gallery grant by saving a different portrait."""
+    if before is None or before.images is None or not captured or captured.get("unknown"):
+        return False
+    refs = read_collection_images(captured)
+    if refs is None:
+        return False
+    removed = {ref.image_id: ref.kind for ref in set(before.images).difference(refs)}
+    if not removed:
+        return True
+
+    from src.services.image.collection_keys import locked_card_rows
+
+    after = CardVisibility(refs, frozenset(), before.branch)
+    rows = db.query(Image).filter(
+        Image.game_id == game_id, Image.is_active.is_(True), Image.image_id.in_(removed.keys()),
+    )
+    for row, image in locked_card_rows(db, rows):
+        kind = removed[cast(int, row.image_id)]
+        if image is None or (before.permits(kind, image) and not after.permits(kind, image)):
+            return False
+    return True
 
 
 def new_game_state(

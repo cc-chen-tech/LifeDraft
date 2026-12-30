@@ -11,7 +11,7 @@ from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from src.database.game_repository import saved_story_settings
-from src.database.collection_snapshot import new_game_state
+from src.database.collection_snapshot import branch_visibility, keeps_collection_access, new_game_state
 from src.database.models import (
     CollectionImageJob,
     DailyWorldProjection,
@@ -163,6 +163,7 @@ class StateRepository:
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
         commit_guard: Optional[ContextManager[None]] = None,
+        preserve_collection_access: bool = False,
         restore: Optional["SavePointSource"] = None,
     ) -> bool:
         """
@@ -258,6 +259,10 @@ class StateRepository:
                     "已恢复存档，旧分支的收集图片任务已取消。",
                 )
             visibility = None
+            if preserve_collection_access:
+                visibility = branch_visibility(db, game_id, player_state.save_branch, for_snapshot=True)
+                if confirmed is not None or visibility is None or not visibility.restrict_display:
+                    raise StaleGameState("stale_collection_access")
             if confirmed is not None:
                 from src.database.collection_restore import restore_collection_images
 
@@ -270,6 +275,8 @@ class StateRepository:
                 state_json=payload,
                 confirmed=visibility,
             )
+            if preserve_collection_access and not keeps_collection_access(db, game_id, visibility, state.collection_images):
+                raise StaleGameState("stale_collection_access")
             db.add(state)
 
             # 更新 Game 表的 updated_at

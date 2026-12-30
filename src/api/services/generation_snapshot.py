@@ -9,10 +9,12 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field as dataclass_field
 from threading import RLock
 from typing import Any, Iterator, Optional
+from uuid import UUID
 
 from sqlalchemy import LargeBinary, Text
 from sqlalchemy.orm import Session
 
+from config.feature_flags import protect_narrative_candidates
 from src.ai.models import GameEvent
 from src.ai.story_exceptions import GenerationFailureCode, StoryGenerationFailure
 from src.api.services.event_generation_operation import EventGenerationConflict
@@ -20,6 +22,7 @@ from src.api.services.regeneration_receipts import (
     publish_receipt, release_unstarted_receipt, require_receipt, supersede_receipt,
 )
 from src.api.session_store import session_store
+from src.database.collection_snapshot import _RESTRICTED, decode_collection_state, encoded_collection_images
 from src.database.models import Game, GameState, SessionLocal
 from src.database.save_point_repository import snapshot_digest
 from src.database.singletons import get_game_db
@@ -245,8 +248,34 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _choice_chain(db: Session, game_id: int, user: int, *, lock: bool = False) -> list[Any]:
-    # Only inspect older rows after Save duplicated an empty menu. Never
+def _matches_rewind(raw: Any, state: PlayerState) -> bool:
+    # Only the storage-owned marker may be absent from the live player state.
+    if not isinstance(raw, dict) or raw.get(_RESTRICTED) is not True or not state.save_branch:
+        return False
+    try:
+        branch = UUID(state.save_branch)
+    except ValueError:
+        return False
+    return (
+        branch.version == 4 and branch.hex == state.save_branch
+        and snapshot_digest(raw) == snapshot_digest({**state.to_dict(), _RESTRICTED: True})
+    )
+
+
+def _inventory_proof(rows: list[Any]) -> Optional[bytes]:
+    media = rows[0][2] if rows else None
+    if media is None or any(row[2] != media for row in rows):
+        return None
+    images, unknown = decode_collection_state(media)
+    if images is None or unknown:
+        return None
+    return hashlib.sha256(media.encode() if isinstance(media, str) else media).digest()
+
+
+def _choice_chain(
+    db: Session, game_id: int, user: int, *, lock: bool = False, rewind: bool = False,
+) -> list[Any]:
+    # Only inspect older rows for a saved copy or a confirmed daily rewind. Never
     # deserialize unrelated old JSON through the ORM, even on a damaged save.
     payload = (
         GameState.state_json.cast(LargeBinary) if db.get_bind().dialect.name == "sqlite"
@@ -258,13 +287,14 @@ def _choice_chain(db: Session, game_id: int, user: int, *, lock: bool = False) -
         .filter(GameState.game_id == game_id, Game.user_id == user)
         .order_by(GameState.state_id.desc()).limit(4)
     )
-    return list((query.with_for_update() if lock else query).all())
+    selected = query.add_columns(encoded_collection_images(db)) if rewind else query
+    return list((selected.with_for_update() if lock else selected).all())
 
 
 def _chain_proof(rows: list[Any]) -> tuple[tuple[int, bytes], ...]:
     return tuple(
         (pk, hashlib.sha256(data.encode() if isinstance(data, str) else data).digest())
-        for pk, data in rows
+        for pk, data, *_ in rows
     )
 
 
@@ -277,6 +307,7 @@ class GenerationSnapshot:
     draft: GameLoop
     regeneration_receipt_id: Optional[int] = None
     _copies: tuple[tuple[int, bytes], ...] = dataclass_field(default=(), init=False, repr=False)
+    _inventory: Optional[bytes] = dataclass_field(default=None, init=False, repr=False)
 
     @classmethod
     def start(cls, loop: GameLoop, game_id: int, session: Any = None) -> GenerationSnapshot:
@@ -310,6 +341,7 @@ class GenerationSnapshot:
 
     def _choice_sources(self) -> list[Any]:
         self._copies = ()
+        self._inventory = None
         with SessionLocal() as db:
             rows = (
                 db.query(GameState.state_id, GameState.state_json)
@@ -317,23 +349,32 @@ class GenerationSnapshot:
                 .filter(GameState.game_id == self.game_id, Game.user_id == self.session.user_id)
                 .order_by(GameState.state_id.desc()).limit(2).all()
             )
-            if not rows or not _matches_choice_row(rows[0].state_json, self.source):
+            if not rows:
                 raise EventGenerationConflict(STALE)
-            if len(rows) == 2 and rows[0].state_json == rows[1].state_json:
-                extended = self._original_menu(db, rows)
+            rewind = not _matches_choice_row(rows[0].state_json, self.source)
+            if rewind and not (
+                len(rows) == 2 and protect_narrative_candidates(self.game_id)
+                and pending_daily_choices(self.source) is not None
+                and _matches_rewind(rows[0].state_json, self.source)
+            ):
+                raise EventGenerationConflict(STALE)
+            if rewind or (len(rows) == 2 and rows[0].state_json == rows[1].state_json):
+                extended = self._original_menu(db, rows, rewind=rewind)
                 if extended is not None:
                     return [rows[0], extended]
+                if rewind:
+                    raise EventGenerationConflict(STALE)
         return list(rows)
 
-    def _original_menu(self, db: Session, rows: list[Any]) -> Optional[_Publication]:
-        chain = _choice_chain(db, self.game_id, self.session.user_id)
+    def _original_menu(self, db: Session, rows: list[Any], *, rewind: bool) -> Optional[_Publication]:
+        chain = _choice_chain(db, self.game_id, self.session.user_id, rewind=rewind)
         if [row[0] for row in chain[:2]] != [row.state_id for row in rows]:
             raise EventGenerationConflict(STALE)
         # Byte-identical copies only. Stop at the very first different row.
-        for i, (pk, payload) in enumerate(chain[1:], 1):
+        for i, (pk, payload, *_) in enumerate(chain[1:], 1):
             if payload == chain[0][1]:
                 continue
-            if i == 1:
+            if i == 1 and not rewind:
                 break
             try:
                 head = json.loads(chain[0][1], object_pairs_hook=_unique_keys)
@@ -347,6 +388,10 @@ class GenerationSnapshot:
                     break
             except (TypeError, ValueError, RecursionError):
                 break
+            if rewind:
+                self._inventory = _inventory_proof(chain[:i + 1])
+                if self._inventory is None:
+                    break
             self._copies = _chain_proof(chain[:i + 1])
             return _Publication(pk, previous)
         return None
@@ -441,6 +486,8 @@ class GenerationSnapshot:
                 for choice in self.source.decision_history
             )
         ):
+            if self._inventory is not None:
+                raise EventGenerationConflict(STALE)
             # No marker or replacement was written. Explicit regeneration remains separate.
             raise StoryGenerationFailure(
                 "Unverified daily choices", failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE
@@ -476,8 +523,12 @@ class GenerationSnapshot:
                     return False
                 if restore_ids[1] is not None:
                     if self._copies:
-                        chain = _choice_chain(db, self.game_id, self.session.user_id, lock=True)
-                        if _chain_proof(chain[:len(self._copies)]) != self._copies:
+                        chain = _choice_chain(
+                            db, self.game_id, self.session.user_id, lock=True, rewind=self._inventory is not None,
+                        )[:len(self._copies)]
+                        if _chain_proof(chain) != self._copies:
+                            return False
+                        if self._inventory is not None and _inventory_proof(chain) != self._inventory:
                             return False
                     # The prior save point can disappear without moving the head.
                     published = (
@@ -485,7 +536,10 @@ class GenerationSnapshot:
                         .filter_by(game_id=self.game_id, state_id=restore_ids[1])
                         .with_for_update().scalar()
                     )
-                    if not _matches_choice_row(published, candidate):
+                    if self._inventory is not None:
+                        if not _matches_rewind(published, candidate):
+                            return False
+                    elif not _matches_choice_row(published, candidate):
                         return False
             # Generation can update the cast and storylines. Preserve disjoint
             # worker changes, and fail closed if both sides changed a field.
@@ -512,10 +566,13 @@ class GenerationSnapshot:
 
         with self.loop._daily_mutation_lock:
             try:
+                checks: dict[str, Any] = {}
+                if restore_ids is not None and self._inventory is not None:
+                    checks["preserve_collection_access"] = True
                 success = get_game_db().save_game_progress(
                     self.game_id, candidate, snapshot_guard=guard,
                     expected_state_id=restore_ids[0] if restore_ids else None,
-                    commit_guard=story_commit_owner(self.loop, self.session, self.game_id),
+                    commit_guard=story_commit_owner(self.loop, self.session, self.game_id), **checks,
                 )
             except StaleGameState as exc:
                 raise EventGenerationConflict(STALE) from exc
