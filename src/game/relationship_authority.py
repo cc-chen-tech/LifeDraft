@@ -17,6 +17,51 @@ def normalize_relationships_settings(relationships: Any) -> Dict[str, Any]:
     return normalized
 
 
+def initial_relationships(
+    settings: Mapping[str, Any],
+) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:
+    """Project the same neutral key-people records on creation and pre-play edits."""
+    affinity: dict[str, int] = {}
+    characters: dict[str, dict[str, Any]] = {}
+    for person in normalize_relationships_settings(settings.get("relationships"))["key_people"]:
+        if not isinstance(person, dict):
+            continue
+        name = person.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        affinity[name] = 50
+        if "role" in person or "personality" in person:
+            characters[name] = {
+                "name": name,
+                "role": person.get("role", ""),
+                "personality": person.get("personality", ""),
+                "background": person.get("background", ""),
+                "appearance": person.get("appearance", ""),
+                "affinity": 50,
+                "mood": 60,
+                "trust": 50,
+                "active": True,
+                "last_interaction_week": 0,
+                "interaction_count": 0,
+                "status_notes": [],
+            }
+    return affinity, characters
+
+
+def draft_cards(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Use the full cold-load projection for people added after creation."""
+    from src.game.player_service import PlayerService
+
+    cards = {}
+    for person in normalize_relationships_settings(settings.get("relationships"))["key_people"]:
+        if not isinstance(person, dict):
+            continue
+        name = person.get("name")
+        if isinstance(name, str) and name.strip():
+            cards[name] = PlayerService.character_from_settings(person).model_dump()
+    return cards
+
+
 def extract_required_key_people(character_settings: Mapping[str, Any]) -> List[Dict[str, str]]:
     """Return canonical preset key people from character settings."""
     key_people = normalize_relationships_settings(character_settings.get("relationships"))["key_people"]

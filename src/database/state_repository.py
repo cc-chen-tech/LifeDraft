@@ -273,6 +273,12 @@ class StateRepository:
             # An alternative first draft after a rewind can reuse the same
             # day without incrementing revision. Do not carry unkeyed art over.
             payload = player_state.to_dict()
+            if expected_profile is not None and game is not None:
+                from src.services.image.collection_keys import retire_removed_cast
+
+                previous = latest.state_json if latest is not None else game.initial_state
+                if isinstance(previous, dict):
+                    retire_removed_cast(db, game_id, with_saved_profile(previous, game.initial_state), payload)
             if restore is not None:
                 payload["save_branch"] = uuid4().hex
                 self._cancel_collection_images(

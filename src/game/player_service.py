@@ -12,6 +12,16 @@ class PlayerService:
     """Handles complex player-related business operations on PlayerState data."""
 
     @staticmethod
+    def character_from_settings(person: Dict[str, Any]) -> CharacterState:
+        """Build the same character card during a cold load and a draft edit."""
+        if "affinity" in person and "personality_traits" in person:
+            try:
+                return CharacterState(**person)
+            except ValueError:
+                logger.warning("Using the basic fields of an invalid character card")
+        return CharacterState.from_simple_dict(person)
+
+    @staticmethod
     def initialize_characters_from_settings(player_state: PlayerState) -> None:
         """
         从 character_settings 中初始化角色系统。
@@ -36,15 +46,7 @@ class PlayerService:
 
             name = person.get("name")
 
-            # 检查是否已经是完整的 CharacterState 格式
-            if "affinity" in person and "personality_traits" in person:
-                try:
-                    character = CharacterState(**person)
-                except Exception as e:
-                    logger.warning(f"Failed to create CharacterState from rich data: {e}")
-                    character = CharacterState.from_simple_dict(person)
-            else:
-                character = CharacterState.from_simple_dict(person)
+            character = PlayerService.character_from_settings(person)
 
             # 如果已有关系值，使用已有值而不是默认值
             if name in existing_relationships:

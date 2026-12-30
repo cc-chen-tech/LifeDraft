@@ -7,7 +7,10 @@ from config.settings import settings
 from config.feature_flags import get_feature
 from src.database.db import GameDatabase
 from src.game.game_loop import GameLoop
-from src.game.relationship_authority import normalize_relationships_settings
+from src.game.relationship_authority import (
+    initial_relationships,
+    normalize_relationships_settings,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +82,6 @@ class GameInitializer:
             "energy": settings.INITIAL_ENERGY,
             "mood": settings.INITIAL_MOOD,
             "knowledge": settings.INITIAL_KNOWLEDGE,
-            "relationships": {},
-            "characters": {},
             "decision_history": [],
             "story_history": [],
             "four_week_summaries": [],
@@ -105,7 +106,11 @@ class GameInitializer:
             initial_state["next_age_day"] = 365
 
         # Initialize relationships from character settings
-        self._initialize_relationships(initial_state, character_settings)
+        initial_state["relationships"], initial_state["characters"] = initial_relationships(
+            character_settings
+        )
+
+        initial_state["draft_cast_members"] = list(initial_state["relationships"])
 
         # Seed the P1-7 continuity authority before the initial state is
         # persisted. This makes the first generation subject to the same
@@ -184,43 +189,3 @@ class GameInitializer:
         if character_settings.get("story_origin_needs_review") or needs_review:
             raise ValueError("story_origin_needs_review")
         return project_story_origin(character_settings, origin)
-
-    def _initialize_relationships(
-        self, initial_state: Dict[str, Any], character_settings: Dict[str, Any]
-    ) -> None:
-        """
-        Initialize relationships and characters from settings.
-
-        Args:
-            initial_state: Initial state dictionary to populate
-            character_settings: Character configuration
-        """
-        relationships = character_settings.get("relationships", {})
-
-        # Initialize key people relationships
-        key_people = relationships.get("key_people", [])
-        for person in key_people:
-            if isinstance(person, dict) and "name" in person:
-                name = person["name"]
-                if name:  # Skip empty names
-                    # Default affinity is neutral (50)
-                    initial_state["relationships"][name] = 50
-
-                    # If detailed character data exists, initialize CharacterState
-                    if "role" in person or "personality" in person:
-                        initial_state["characters"][name] = {
-                            "name": name,
-                            "role": person.get("role", ""),
-                            "personality": person.get("personality", ""),
-                            "background": person.get("background", ""),
-                            "appearance": person.get("appearance", ""),
-                            "affinity": 50,
-                            "mood": 60,
-                            "trust": 50,
-                            "active": True,
-                            "last_interaction_week": 0,
-                            "interaction_count": 0,
-                            "status_notes": [],
-                        }
-
-        logger.debug(f"Initialized {len(initial_state['relationships'])} relationships")

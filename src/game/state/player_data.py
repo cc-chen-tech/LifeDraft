@@ -151,6 +151,8 @@ class PlayerDataMixin:
 
     # NPC角色状态系统: {name: CharacterState.model_dump()}
     characters: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    # None identifies a legacy save. An empty list explicitly owns no cards.
+    draft_cast_members: Optional[list[str]] = None
 
     # 重要物品状态系统: {item_name: ItemState.model_dump()}
     items: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
@@ -419,6 +421,12 @@ class PlayerDataMixin:
         )
         if not data.get("four_week_rejections"):
             data.pop("four_week_rejections", None)
+        if (
+            data.get("draft_cast_members") is None
+            or data.get("current_event_data") or data.get("round_history")
+            or data.get("day_history") or data.get("decision_history")
+        ):
+            data.pop("draft_cast_members", None)
         if not data.get("collection_exclusions"):
             data.pop("collection_exclusions", None)
         if not data.get("save_branch"):
@@ -449,6 +457,7 @@ class PlayerDataMixin:
         for key in (
             "save_branch",
             "collection_exclusions",
+            "draft_cast_members",
             "scene_versions",
             "story_history",
             "four_week_summaries",
