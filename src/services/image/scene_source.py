@@ -41,7 +41,9 @@ def saved_scene_state(db: Session, game_id: int, *, lock: bool = False) -> dict[
         if latest
         else db.query(Game.initial_state).filter(Game.game_id == game_id).scalar()
     )
-    return data if isinstance(data, dict) else {}
+    from src.database.weekly_scene_history import recover_weekly_art
+
+    return recover_weekly_art(db, game_id, data) if isinstance(data, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -201,6 +203,8 @@ def scene_source(
     number: int,
     history: Optional[dict[tuple[int, int], dict[str, Any]]] = None,
 ) -> SceneSource:
+    from src.game.weekly_records import weekly_draft_scene_key
+
     version = (state.get("scene_versions") or {}).get(f"{week}:{number}")
     current = state.get("current_event_data")
     current = current if isinstance(current, dict) else {}
@@ -208,9 +212,13 @@ def scene_source(
         if history is None:
             history = scene_history(state)
         slot = (week, number)
+        active = weekly_scene_slot(state.get("week"), state.get("current_round"))
+        if slot == active and story_text(current):
+            binding = weekly_draft_scene_key(state, slot)
+            if binding:
+                return _weekly_source(current, binding)
         if slot in history:
             return _weekly_source(history[slot], version)
-        active = weekly_scene_slot(state.get("week"), state.get("current_round"))
         if active is None:
             # A partial legacy snapshot may contain prose but no trustworthy
             # round. Keep old images readable without inventing a slot for it.
@@ -256,6 +264,9 @@ def scene_source(
     key = scene_version_key(record, date) if text else None
     if projected and pending is not None:
         if key == pending.original_key and date == pending.story_date == record.get("story_date"):
+            version = weekly_draft_scene_key(
+                state, pending.physical, settled_day=None if record is current else record,
+            ) or version
             return replace(_weekly_source(record, version), day_index=index, story_date=date)
         return SceneSource(key, False, index, date, text)
     return SceneSource(key, version is None and bool(text), index, date, text)

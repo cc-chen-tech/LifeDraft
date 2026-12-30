@@ -67,6 +67,9 @@ async def get_game_state(
 
     player_state = game_loop.player_state.to_dict() if game_loop.player_state else {}
     player_state.pop("four_week_rejections", None)
+    from src.game.weekly_records import story_view
+
+    player_state = story_view(player_state)
 
     # Build progress info
     progress = {

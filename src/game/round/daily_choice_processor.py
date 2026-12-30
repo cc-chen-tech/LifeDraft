@@ -158,6 +158,14 @@ class DailyChoiceProcessor:
         requested = deepcopy(option.effects)
         applied, warnings = self._normalize_effects(state, requested)
         staged = state.model_copy(deep=True)
+        # Only the calendar day projected from a live weekly menu owns its
+        # original draft. Later days may retain the same frozen weekly cursor.
+        from src.game.pending_weekly_scene import pending_weekly_scene
+        from src.game.weekly_records import archive_weekly_drafts
+
+        pending = pending_weekly_scene({"scene_versions": staged.scene_versions, "timeline": timeline})
+        if pending is not None and pending.day_index == timeline["day_index"]:
+            archive_weekly_drafts(staged, pending.physical)
 
         # Wealth was removed from the canonical state on main. Ignore legacy
         # option payloads instead of reviving the retired financial ledger.
