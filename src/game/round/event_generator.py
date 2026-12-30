@@ -511,7 +511,20 @@ class RoundEventGenerator:
                     "[Resume Check] Using last_round_full_story (no round_history match, round 0 with current_event)"
                 )
 
-            if existing_story and len(existing_story) > 100:
+            from src.game.weekly_choices import weekly_body_complete, weekly_source, weekly_choices_pending
+
+            source = None
+            if resume_source == "partial_current_event" and weekly_choices_pending(player_state):
+                source = weekly_source(player_state)
+                if (
+                    source is None or source != self._current_event
+                    or not weekly_body_complete(source.event_description, self.language)
+                ):
+                    raise StoryGenerationFailure(
+                        "Unverified weekly story", failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE,
+                    )
+
+            if existing_story and (source is not None or len(existing_story) > 100):
                 if not self._existing_story_satisfies_quick_constraints(
                     existing_story=existing_story,
                     player_state=self._prompt_context(player_state),
@@ -519,16 +532,30 @@ class RoundEventGenerator:
                     language=self.language,
                     resume_source=resume_source or "unknown",
                 ):
+                    if source is not None:
+                        raise StoryGenerationFailure(
+                            "Saved chapter failed validation",
+                            failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE,
+                        )
                     existing_story = None
                     resume_source = None
 
-            if existing_story and len(existing_story) > 100:
+            if existing_story and (source is not None or len(existing_story) > 100):
                 # ★ Check options cache first
                 cached_options = None
+                cache_source = existing_story
                 if session:
-                    cached_options = session.get_cached_options(
-                        current_week, current_round, existing_story
-                    )
+                    if source is not None:
+                        from src.game.story_edit import story_source_digest
+
+                        cache_source = story_source_digest(source, player_state.save_branch)
+                        if source.delivery_notice:
+                            cache_source += ":notice"
+                    cached_options = session.get_cached_options(current_week, current_round, cache_source)
+                    # The direct legacy loader also reads old, already-presented
+                    # menus. The API never supplies that cache for this repair.
+                    if not cached_options and source is not None and len(existing_story) > 100:
+                        cached_options = session.get_cached_options(current_week, current_round, existing_story)
 
                 if cached_options:
                     # Use cached options - instant response!
@@ -546,6 +573,8 @@ class RoundEventGenerator:
                     if isinstance(cached_options, _LocallyFilledOptions):
                         event.delivery_notice = cached_options.notice.model_copy()
                         note_option_fallback(1)
+                    if source is not None:
+                        event = self._with_weekly_source(event, source)
                     apply_daily_event_metadata(
                         event, player_state, language=self.language
                     )
@@ -580,6 +609,7 @@ class RoundEventGenerator:
                         self._generate_options_only_with_timeout(
                             existing_story=existing_story,
                             player_state=player_state,
+                            require_model=source is not None,
                         )
                     )
                     notice = None
@@ -587,6 +617,8 @@ class RoundEventGenerator:
                         notice = self._fill_unseen_controls(generated_event, player_state)
                         if notice:
                             generated_event.delivery_notice = notice
+                    if source is not None:
+                        generated_event = self._with_weekly_source(generated_event, source)
                     apply_daily_event_metadata(
                         generated_event, player_state, language=self.language
                     )
@@ -596,7 +628,7 @@ class RoundEventGenerator:
                         rows = [opt.model_dump() for opt in generated_event.options]
                         if notice:
                             rows = _LocallyFilledOptions(rows, notice)
-                        session.set_cached_options(current_week, current_round, rows, existing_story)
+                        session.set_cached_options(current_week, current_round, rows, cache_source)
 
                     self._current_event = generated_event
                     player_state.current_event_data = generated_event.model_dump()
@@ -612,8 +644,12 @@ class RoundEventGenerator:
 
                 except Exception as e:
                     logger.error("Options for existing story failed error_type=%s", type(e).__name__, exc_info=True)
-                    # Fall through to normal generation
                     self._clear_generating_flag()
+                    if source is not None:
+                        raise StoryGenerationFailure(
+                            "Weekly choices unavailable",
+                            failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE,
+                        ) from e
 
         # The session-level durable operation owns normal request concurrency.
         # Keep this guard for direct callers, but never infer stale ownership
@@ -887,6 +923,18 @@ class RoundEventGenerator:
             self._clear_generating_flag()
             raise StoryGenerationFailure(f"Round event generation failed: {e}") from e
 
+    @staticmethod
+    def _with_weekly_source(event: GameEvent, source: GameEvent) -> GameEvent:
+        if event.event_description != source.event_description:
+            raise StoryGenerationFailure("Weekly source changed")
+        # A newly assembled menu can bind a different action to the same index.
+        # Only an exact database restore may reuse the prior click revision.
+        return GameEvent(
+            event_id=source.event_id, revision=source.revision + 1, story_date=source.story_date,
+            event_description=source.event_description, options=event.options,
+            delivery_notice=source.delivery_notice or event.delivery_notice,
+        )
+
     def _fill_unseen_controls(
         self, event: GameEvent, state: Any,
     ) -> Optional[StoryDeliveryNotice]:
@@ -928,6 +976,7 @@ class RoundEventGenerator:
         *,
         existing_story: str,
         player_state: Any,
+        require_model: bool = False,
     ) -> GameEvent:
         """Bound resume-only option generation so recovery never strands the player."""
 
@@ -939,6 +988,7 @@ class RoundEventGenerator:
                     player_state=self._prompt_context(player_state),
                     character_settings=player_state.character_settings,
                     language=self.language,
+                    **({"allow_contextual_fallback": False} if require_model else {}),
                 ),
             )
 
@@ -953,6 +1003,8 @@ class RoundEventGenerator:
         except FutureTimeoutError:
             note_existing(options_only=True, timed_out=True)
             future.cancel()
+            if require_model:
+                raise
             logger.warning(
                 "Options-only generation timed out after %.1fs; using contextual fallback options",
                 self._OPTIONS_ONLY_TIMEOUT,

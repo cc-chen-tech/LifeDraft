@@ -302,9 +302,11 @@ class GameLoop(RoundSystemMixin):
                         )
                         try:
                             from src.game.daily_generation_intent import read_daily_story, saved_daily_story
+                            from src.game.weekly_choices import weekly_source
 
                             self.current_event = (
                                 read_daily_story(saved_daily_story(self.player_state))
+                                or weekly_source(self.player_state)
                                 or RecoverableGameEvent(
                                     event_description=event_description, options=saved_options,
                                 )
