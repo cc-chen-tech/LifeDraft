@@ -385,7 +385,7 @@ async def clear_game_cache(
 ):
     """Clear session cache for a game (useful after database restoration)."""
     # Remove from session store to force reload from database
-    removed = session_store.remove(game_id, user_id)
+    removed = await session_store.clear_current(game_id, user_id)
 
     if removed:
         logger.info(f"Cleared session cache for game {game_id}, user {user_id}")
