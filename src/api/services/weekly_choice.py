@@ -14,6 +14,7 @@ from src.api.services.generation_snapshot import STALE, GenerationSnapshot, _att
 from src.api.services.weekly_enrichment import queue_weekly_enrichment
 from src.api.session_store import GameLoopSession
 from src.database.singletons import get_game_db
+from src.game.weekly_choices import weekly_slot_blocked
 from src.game.daily_generation_intent import is_complete_daily_event
 from src.game.effects import normalize_gameplay_effects
 from src.game.game_loop import GameLoop
@@ -132,6 +133,8 @@ def settle_weekly_choice(
             wait.source = "shared" if request.event is not None else "replayed"
         return saved_weekly_result(loop, game_id, session, request)
     tx = GenerationSnapshot.start(loop, game_id, session)
+    if weekly_slot_blocked(tx.source):
+        raise EventGenerationConflict(STALE)
     tx.draft._finalizer.defer_post_week_enrichment = True
     event = tx.draft.current_event
     if not _attached(loop, session) or request.reconnect or event is None or event != request.event:

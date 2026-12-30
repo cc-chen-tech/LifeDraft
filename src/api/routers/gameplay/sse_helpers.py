@@ -1796,6 +1796,10 @@ def get_or_start_regeneration(
             game_loop, game_id, session, last_event_id,
             regeneration_digest=regeneration_digest, source_digest=source_digest,
         )
+    from src.game.weekly_choices import weekly_slot_blocked
+
+    if weekly_slot_blocked(game_loop.player_state):
+        raise EventGenerationConflict(STALE)
     current = game_loop.current_event
     key = EventGenerationKey(
         game_id=game_id, week=int(game_loop.player_state.week),

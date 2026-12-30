@@ -423,6 +423,13 @@ class RoundEventGenerator:
         if not player_state:
             raise ValueError("Game not started.")
 
+        from src.game.weekly_choices import weekly_slot_blocked
+
+        if weekly_slot_blocked(player_state):
+            raise StoryGenerationFailure(
+                "Weekly choice already settled", failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE,
+            )
+
         # ★ CRITICAL: Check if we already have a valid event with options
         if self._current_event and self._current_event.options:
             logger.info(
@@ -431,9 +438,7 @@ class RoundEventGenerator:
             note_existing()
             return self._current_event
 
-        # ★ CRITICAL: Resume from round_history if current_event is empty but story exists
-        # This handles the "save & load" scenario where current_event_data is cleared after choice
-        # but round_history contains the story for current round
+        # Only an unfinished chapter may need a recovered menu.
         if not self._current_event or not self._current_event.options:
             current_week = player_state.week
             current_round = player_state.current_round
@@ -474,11 +479,9 @@ class RoundEventGenerator:
 
                 # Case 1: Current round story exists in round_history
                 if entry_week == current_week and entry_round == current_round:
-                    event_desc = last_entry.get("event_description", "")
-                    story_continuation = last_entry.get("story_continuation", "")
-                    existing_story = event_desc + (
-                        f"\n\n{story_continuation}" if story_continuation else ""
-                    )
+                    # A nonblank continuation already settles this slot.
+                    # Whitespace left by older saves is not part of the draft.
+                    existing_story = last_entry.get("event_description", "")
                     resume_source = "round_history"
                     logger.info(
                         "[Resume Check] Found current round story in round_history"

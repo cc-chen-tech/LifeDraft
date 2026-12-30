@@ -8,6 +8,73 @@ from typing import Any, Optional
 from config.feature_flags import protect_narrative_candidates
 from src.ai.models import GameEvent, RecoverableGameEvent
 from src.game.daily_timeline import is_daily_timeline, weekly_slot
+from src.services.life_history import weekly_originals
+
+
+def _has_weekly_replacement(state: Any, slot: tuple[int, int], old: dict[str, Any]) -> bool:
+    """Only a distinct current menu or a later, unwithdrawn draft can resume."""
+    current = getattr(state, "current_event_data", None)
+    if not isinstance(current, dict):
+        history = getattr(state, "round_history", None)
+        current = history[-1] if isinstance(history, list) and history else None
+        # The generator only resumes the last chapter with the exact cursor.
+        if (
+            not isinstance(current, dict) or current.get("status", "committed") != "committed"
+            or (current.get("week"), current.get("round")) != slot
+            or not isinstance(current.get("event_description"), str)
+            or len(current["event_description"].strip()) <= 100
+        ):
+            return False
+    elif not current.get("options"):
+        return False
+    old_id, new_id = old.get("event_id"), current.get("event_id")
+    if isinstance(old_id, str) and old_id.strip() and isinstance(new_id, str) and new_id.strip():
+        return old_id.strip() != new_id.strip() or (
+            type(old.get("revision")) is int and type(current.get("revision")) is int
+            and current["revision"] > old["revision"] > 0
+        )
+    # Some old decisions kept only the first 200 characters plus "...".
+    # Neither an absent ID nor an omitted excerpt establishes a new draft.
+    body = weekly_originals(current)[0].strip()
+    original = weekly_originals(old)[0].strip()
+    if original:
+        return bool(body) and body != original
+    excerpt = old.get("event")
+    if not isinstance(excerpt, str):
+        return False
+    prefix = excerpt.strip().removesuffix("...").strip()
+    return bool(body and prefix) and not body.startswith(prefix)
+
+
+def weekly_slot_blocked(state: Any) -> bool:
+    """A settled weekly choice is never a draft, even if its menu disappeared."""
+    if state is None or is_daily_timeline(state):
+        return False
+    slot = weekly_slot(getattr(state, "week", None), getattr(state, "current_round", None))
+    if slot is None:
+        return False
+    # The original record and its two mirrors can outlive one another. Plain
+    # text alone does not prove a choice. Legacy history omitted default zeros.
+    for key in ("round_history", "decision_history", "story_history"):
+        rows = getattr(state, key, None)
+        if not isinstance(rows, list):
+            continue
+        for row in reversed(rows):
+            if not isinstance(row, dict) or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot:
+                continue
+            if row.get("status") == "superseded":
+                if not _has_weekly_replacement(state, slot, row):
+                    return True
+                continue
+            _, continuation, choice = weekly_originals(row)
+            index, result = row.get("choice_option_index"), row.get("choice_result")
+            if (
+                choice or continuation or row.get("is_custom") is True
+                or (type(index) is int and index >= 0)
+                or (isinstance(result, dict) and bool(result))
+            ):
+                return True
+    return False
 
 
 def conflicting_weekly_menu(previous: Any, state: Any) -> bool:

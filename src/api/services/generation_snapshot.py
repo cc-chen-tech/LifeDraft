@@ -31,7 +31,7 @@ from src.game.daily_enrichment import settled_record_identity
 from src.game.daily_generation_intent import is_complete_daily_event, pending_daily_choices
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 from src.game.game_loop import GameLoop
-from src.game.weekly_choices import weekly_body_complete, weekly_source
+from src.game.weekly_choices import weekly_body_complete, weekly_slot_blocked, weekly_source
 from src.game.state import PlayerState
 from src.game.story_edit import StoryEditConflict, require_source_event, story_source_digest
 
@@ -89,6 +89,7 @@ def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
     elif (
         (state.week, state.current_round) != (other.week, other.current_round)
         or state.last_round_full_story != other.last_round_full_story
+        or weekly_slot_blocked(state) != weekly_slot_blocked(other)
     ):
         return False
     if (
@@ -235,6 +236,7 @@ def require_current_event(
             loop.player_state is None
             or not _attached(loop, session)
             or loop.current_event != event
+            or weekly_slot_blocked(loop.player_state)
             or not _matches_event(loop)
         ):
             raise EventGenerationConflict(STALE)
@@ -638,6 +640,8 @@ def private_generation(
         release_unstarted_receipt(game_id, regeneration_receipt_id)
         raise EventGenerationConflict(STALE)
     transaction = GenerationSnapshot.start(loop, game_id, session)
+    if weekly_slot_blocked(transaction.source):
+        raise EventGenerationConflict(STALE)
     # Compare with the detached source, never with a live pointer before the
     # snapshot. A replay has already been verified against its committed result.
     if source_digest:
