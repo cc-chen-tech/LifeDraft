@@ -22,7 +22,8 @@ from src.services.image.ownership import StoredImage, snapshot_image_ids
 from src.services.image_service import ImageService
 from src.services.portrait_image_jobs import (
     _attempt_identity, _claim_portrait_job, _job_diagnostic_fields,
-    _origin_is_current, _record_job_failure, _safe_failure,
+    _decode_portrait_origin, _origin_is_current, _origin_matches_game,
+    _portrait_origin_columns, _record_job_failure, _safe_failure,
 )
 from src.services.portrait_selection import selected_portrait, selected_portrait_id, set_default_portrait
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
@@ -133,6 +134,25 @@ def _supersede(db, job, batch):
                     **fields, batch_id=batch_id, error_code="story_origin_superseded", persisted=True)
 
 
+def _batch_job(db, batch):
+    jobs = PortraitImageGenerationJob
+    job = db.query(
+        jobs.job_id, jobs.status, jobs.error_code, jobs.error_message, *_portrait_origin_columns(db),
+    ).filter(jobs.job_id == batch.job_id, jobs.game_id == batch.game_id, jobs.user_id == batch.user_id).first()
+    origin = _decode_portrait_origin(job[-2], job[-1]) if job else None
+    return job, origin
+
+
+def _require_batch_job(db, batch):
+    # Missing evidence is not a change of origin. A duplicate initial POST
+    # must not retire an active job or start a second paid batch.
+    _, origin = _batch_job(db, batch)
+    if origin is None:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="无法确认原候选批次，未发起新的生成")
+    return db.get(PortraitImageGenerationJob, batch.job_id, populate_existing=True)
+
+
 def enqueue_candidate_batch(db: Session, user_id: int, game_id: int, mode: str):
     if mode not in ("initial", "fresh"):
         raise HTTPException(status_code=422, detail="无效的候选批次模式")
@@ -142,7 +162,7 @@ def enqueue_candidate_batch(db: Session, user_id: int, game_id: int, mode: str):
     revision = snapshot["origin_revision"]
     active = _active_batch(db, game_id)
     if active is not None:
-        existing = db.get(PortraitImageGenerationJob, active.job_id)
+        existing = _require_batch_job(db, active)
         if active.origin_revision == revision and _origin_is_current(db, existing):
             db.commit()
             return existing
@@ -153,11 +173,13 @@ def enqueue_candidate_batch(db: Session, user_id: int, game_id: int, mode: str):
         previous = db.query(PortraitCandidateBatch).filter_by(
             game_id=game_id, origin_revision=revision, mode="initial",
         ).order_by(PortraitCandidateBatch.batch_id.desc()).first()
-        if previous is not None and _origin_is_current(db, db.get(PortraitImageGenerationJob, previous.job_id)):
-            # Failed slots are retried explicitly; a lost enqueue response must
-            # never start a second paid batch for the same origin.
-            db.commit()
-            return db.get(PortraitImageGenerationJob, previous.job_id)
+        if previous is not None:
+            existing = _require_batch_job(db, previous)
+            if _origin_is_current(db, existing):
+                # Failed slots are retried explicitly. A lost response must
+                # never start a second batch for the same origin.
+                db.commit()
+                return existing
     key = f"initial:{game_id}:{revision}" if mode == "initial" else f"fresh:{game_id}"
     job = PortraitImageGenerationJob(
         game_id=game_id, user_id=user_id, entity_key="player_main", request_json=snapshot, status="queued"
@@ -181,7 +203,10 @@ def enqueue_candidate_batch(db: Session, user_id: int, game_id: int, mode: str):
         existing = db.query(PortraitCandidateBatch).filter_by(active_key=key).first()
         if existing is None:
             raise
-        return db.get(PortraitImageGenerationJob, existing.job_id)
+        other = _require_batch_job(db, existing)
+        if not _origin_is_current(db, other):
+            raise HTTPException(status_code=409, detail="存档已更新，请刷新后重试")
+        return other
 
 
 def retry_candidate_batch(db, batch_id, user_id):
@@ -191,8 +216,7 @@ def retry_candidate_batch(db, batch_id, user_id):
     _owned_game(db, batch.game_id, user_id)
     _lock_game(db, batch.game_id)
     db.refresh(batch)
-    job = db.get(PortraitImageGenerationJob, batch.job_id)
-    db.refresh(job)
+    job = _require_batch_job(db, batch)
     if not _origin_is_current(db, job):
         db.rollback()
         raise HTTPException(status_code=409, detail="故事起点已更新，请生成新的候选批次")
@@ -223,12 +247,12 @@ def candidate_batch_state(db, game_id, user_id):
 
 
 def _batch_state(db, batch, *, polling=False):
-    job = db.get(PortraitImageGenerationJob, batch.job_id)
+    job, origin = _batch_job(db, batch)
     slots = db.query(PortraitCandidateSlot).filter_by(batch_id=batch.batch_id).order_by(
         PortraitCandidateSlot.slot_index).all()
     selected_id = selected_portrait_id(db, batch.game_id)
     # A rewind can replace the selection while the slots are being read.
-    if not _origin_is_current(db, job):
+    if origin is None or not _origin_matches_game(db, batch.game_id, batch.user_id, origin[1], origin[0]):
         # A previous branch's completed batch cannot acknowledge a new POST.
         if polling:
             return None

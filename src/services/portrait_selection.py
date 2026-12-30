@@ -8,7 +8,7 @@ from sqlalchemy.orm import Query, Session
 from sqlalchemy.sql.elements import ColumnElement
 
 from src.database.collection_snapshot import CardVisibility, branch_visibility
-from src.database.models import (Image, PortraitCandidateBatch, PortraitCandidateSlot,
+from src.database.models import (Game, Image, PortraitCandidateBatch, PortraitCandidateSlot,
                                  PortraitImageGenerationJob, PortraitSelection)
 from src.services.image_storage import ImageStorageError, ImageStorageService
 
@@ -115,7 +115,7 @@ def selected_portrait_id(db: Session, game_id: int) -> Optional[int]:
 
 
 def rewound_character_gallery(db: Session, game_id: int) -> Optional[list[Image]]:
-    """The player UI also accepts a keyless gallery row when selection is null."""
+    """Annotate only detached responses. Display alone never grants selection or reference use."""
     from src.database.state_repository import latest_snapshot_branch
     from src.services.collection_image_jobs import saved_player_name
     from src.services.image.collection_keys import card_identity, card_query
@@ -127,6 +127,8 @@ def rewound_character_gallery(db: Session, game_id: int) -> Optional[list[Image]
     player = saved_player_name(db, game_id)
     rows = db.query(Image).filter_by(game_id=game_id, image_type="character", is_active=True)
     result = []
+    candidates = []
+    display_only = set()
     for row in card_query(db, rows).add_columns(Image.prompt_text):
         image = card_identity(db, row)
         if image is None:
@@ -135,15 +137,28 @@ def rewound_character_gallery(db: Session, game_id: int) -> Optional[list[Image]
             # A legacy NPC stays in the gallery, with its role identified only
             # on this detached response. Never rewrite a stored key.
             setattr(image, "entity_key", f"npc_{image.entity_name}")
-        elif (not image.entity_key or image.entity_key == "player_main") and scope is not None:
-            if not scope.permits("player", image):
+        elif not image.entity_key or image.entity_key == "player_main":
+            if scope is not None and not scope.permits("player", image):
                 if not scope.permits("player", image, for_gallery=True):
                     continue
-                # Legacy clients choose their first player_main or keyless
-                # image by default. Label only this detached gallery response.
-                setattr(image, "entity_key", "player_gallery")
+                display_only.add(image.image_id)
+            if not image.entity_key:
+                # An unkeyed portrait can never satisfy a selection request,
+                # even before the first save on this branch.
+                setattr(image, "entity_key", "player_gallery_view_only")
+            else:
+                candidates.append(image)
         setattr(image, "prompt_text", row.prompt_text)
         result.append(image)
+    if candidates:
+        current = selected_portrait_id(db, game_id)
+        others = [image for image in candidates if image.image_id != current]
+        selectable = _selectable_ids(db, game_id, others, current)
+        for image in others:
+            if image.image_id not in selectable:
+                setattr(image, "entity_key", "player_gallery_view_only")
+            elif image.image_id in display_only:
+                setattr(image, "entity_key", "player_gallery")
     return result
 
 
@@ -176,55 +191,90 @@ def set_default_portrait(db: Session, game_id: int, image_id: int) -> None:
             raise
 
 
-def is_selectable_candidate(db: Session, game_id: int, image_id: int) -> bool:
-    """Accept ready portraits from the selected batch or latest staged batch."""
-    from src.services.portrait_image_jobs import _origin_is_current
+def _selectable_ids(
+    db: Session, game_id: int, portraits: list[Image], current: Optional[int],
+) -> set[int]:
+    """Check visible, active player portraits together. PUT repeats this under lock."""
+    if not portraits:
+        return set()
+    ids = {image.image_id for image in portraits}
+    if current is not None:
+        ids.add(current)
+    occupied = set()
+    ready: dict[int, set[int]] = {}
+    slot = PortraitCandidateSlot
+    for image_id, batch_id, status in db.query(slot.image_id, slot.batch_id, slot.status).filter(
+        slot.image_id.in_(ids),
+    ):
+        occupied.add(image_id)
+        if status == "ready":
+            ready.setdefault(batch_id, set()).add(image_id)
 
+    # A missing or superseded batch must never turn a candidate into a legacy single.
+    allowed = {
+        int(image.image_id) for image in portraits
+        if image.image_id not in occupied and not (image.metadata_json or {}).get("batch_id")
+    }
+    if not any(image.image_id in occupied for image in portraits):
+        return allowed
+
+    from src.services.portrait_image_jobs import (
+        _decode_portrait_origin, _matches_portrait_source, _portrait_origin_columns, _portrait_source,
+    )
+
+    game = db.query(Game.user_id, Game.created_at).filter_by(game_id=game_id).first()
+    if game is None:
+        return allowed
+    source = _portrait_source(db, game_id)
+    job = PortraitImageGenerationJob
+    batch = PortraitCandidateBatch
+    # An exact, already selected slot does not depend on the ranking of
+    # other batches. A sibling on an older branch never gets this exemption.
+    selected_slot = len(portraits) == 1 and current == portraits[0].image_id
+    rows = (
+        db.query(batch.batch_id, job.user_id, *_portrait_origin_columns(db))
+        .outerjoin(job, (job.job_id == batch.job_id) & (job.game_id == batch.game_id)
+                   & (job.user_id == batch.user_id))
+        .filter(batch.game_id == game_id)
+        .order_by(batch.batch_id.desc())
+    )
+    if selected_slot:
+        rows = rows.filter(batch.batch_id.in_([key for key, values in ready.items() if current in values]))
+    newest = True
+    for batch_id, owner, encoded, timestamp in rows:
+        origin = _decode_portrait_origin(encoded, timestamp)
+        if origin is None:
+            # A broken newer task cannot promote an unselected older batch.
+            # Still check the selected batch against its own evidence.
+            newest = False
+            if current is None or current in ready.get(batch_id, set()):
+                break
+            continue
+        request, created = origin
+        if game.user_id is not None and game.user_id != owner:
+            continue
+        if game.created_at and game.created_at > created:
+            continue
+        if not _matches_portrait_source(request, source, selected_slot=selected_slot):
+            continue
+        candidates = ready.get(batch_id, set())
+        if newest:
+            allowed.update(candidates)
+            newest = False
+        if current is None or current in candidates:
+            allowed.update(candidates)
+            break
+    return allowed
+
+
+def is_selectable_candidate(db: Session, game_id: int, image_id: int) -> bool:
     if not _allowed_portrait_id(db, game_id, image_id, for_gallery=True):
         return False
-    batches = (
-        db.query(PortraitCandidateBatch)
-        .filter(PortraitCandidateBatch.game_id == game_id)
-        .order_by(PortraitCandidateBatch.batch_id.desc())
-        .all()
-    )
-    selected = selected_portrait(db, game_id)
-    current_batches = [
-        batch for batch in batches
-        if _origin_is_current(
-            db, db.get(PortraitImageGenerationJob, batch.job_id),
-            selected_slot=bool(selected is not None and selected.image_id == image_id),
-        )
-    ]
-    selected_batch_id = None
-    if selected is not None:
-        for batch in current_batches:
-            selected_slot = db.query(PortraitCandidateSlot).filter_by(
-                batch_id=batch.batch_id, image_id=selected.image_id, status="ready"
-            ).first()
-            if selected_slot is not None:
-                selected_batch_id = batch.batch_id
-                break
-    eligible_batch_ids = {current_batches[0].batch_id} if current_batches else set()
-    if selected_batch_id is not None:
-        eligible_batch_ids.add(selected_batch_id)
-    candidate_slot = (
-        db.query(PortraitCandidateSlot, PortraitCandidateBatch)
-        .join(PortraitCandidateBatch, PortraitCandidateBatch.batch_id == PortraitCandidateSlot.batch_id)
-        .filter(PortraitCandidateBatch.batch_id.in_(eligible_batch_ids),
-                PortraitCandidateSlot.image_id == image_id,
-                PortraitCandidateSlot.status == "ready")
-        .first()
-    )
-    if candidate_slot is not None:
-        return True
     image = db.get(Image, image_id)
-    # Legacy variants have no slot. Candidate images must never fall through
-    # this compatibility path when their batch is superseded.
-    has_slot = db.query(PortraitCandidateSlot).filter_by(image_id=image_id).first() is not None
-    return bool(image and image.game_id == game_id and image.image_type == "character"
-                and image.entity_key == "player_main" and image.is_active
-                and not has_slot and not (image.metadata_json or {}).get("batch_id"))
+    if (image is None or image.game_id != game_id or image.image_type != "character"
+            or image.entity_key != "player_main" or not image.is_active):
+        return False
+    return image_id in _selectable_ids(db, game_id, [image], selected_portrait_id(db, game_id))
 
 
 def select_portrait(db: Session, game_id: int, image_id: int) -> Image:
