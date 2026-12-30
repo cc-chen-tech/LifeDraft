@@ -624,20 +624,26 @@ def test_edit_after_automatic_weekly_load_upgrade_uses_the_same_source(
 
 
 @pytest.mark.parametrize("route", ["choice-sync", "choice"])
-@pytest.mark.parametrize("edited", [True, False])
-def test_weekly_choice_accepts_exact_edit_and_unversioned_first_draft(client, route, edited):
+@pytest.mark.parametrize("edited,week", [(True, 2), (False, 0), (False, 2)])
+def test_weekly_choice_accepts_exact_edit_and_unversioned_first_draft(client, route, edited, week):
     story = "于谦推开城门，望着远处随风起伏的旌旗。河边的马蹄声渐渐远去。"
     judge = '{"issues":[],"should_retry":false}'
     replies = [story, judge, "{}", "{}", "{}", "{}"]
     if edited:
         replies = [UPDATED, OPTIONS_REPLY, *replies]
-    with editing(*replies, daily=False) as (loop, calls, headers):
+    with editing(*replies, daily=False, week=week) as (loop, calls, headers):
         root = f"/api/games/{loop.game_id}"
         source = {}
         if edited:
             result = client.post(f"{root}/rewrite", json=EDIT, headers=headers)
             assert result.status_code == 200
             source = {"event_id": "chapter-1", "revision": 2}
+        elif week:
+            before = snapshots(loop.game_id)
+            bare = client.post(f"{root}/{route}", json={"option_index": 0}, headers=headers)
+            assert sse(bare)[-1][0] == "error" if route == "choice" else bare.status_code == 409
+            assert not calls and snapshots(loop.game_id) == before
+            source = {"event_id": "chapter-1", "revision": 1}
         response = client.post(f"{root}/{route}", json={"option_index": 0, **source}, headers=headers)
         if route == "choice":
             assert sse(response)[-1][0] == "complete"

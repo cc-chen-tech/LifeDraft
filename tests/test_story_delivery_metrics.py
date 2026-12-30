@@ -1201,8 +1201,11 @@ def test_legacy_family_enrichment_does_not_spend_the_weekly_summary_attempts(
         ]
         state.character_settings["family"] = {"family_members": ["父亲"]}
         assert get_game_db().save_game_progress(game_id, state)
+        source = session.game_loop.current_event
+        assert source is not None
         response = client.post(
-            f"/api/games/{game_id}/choice-sync", headers=headers, json={"option_index": 0}
+            f"/api/games/{game_id}/choice-sync", headers=headers,
+            json={"option_index": 0, "event_id": source.event_id, "revision": source.revision},
         )
         session.game_loop._daily_postprocessor.shutdown(wait=True)
         assert response.status_code == 200

@@ -13,6 +13,7 @@ from src.api.services.generation_snapshot import STALE, GenerationSnapshot, _att
 from src.api.services.weekly_enrichment import queue_weekly_enrichment
 from src.api.session_store import GameLoopSession
 from src.database.singletons import get_game_db
+from src.game.daily_generation_intent import is_complete_daily_event
 from src.game.effects import normalize_gameplay_effects
 from src.game.game_loop import GameLoop
 from src.utils.legacy_data import strip_retired_wealth_keys
@@ -33,7 +34,7 @@ class WeeklyChoice:
     def entry(self) -> str:
         return "weekly_custom_choice" if self.custom_text is not None else "weekly_choice"
 
-    def matches(self, event_id: str, revision: int) -> bool:
+    def matches(self, event_id: str, revision: int, *, allow_unversioned: bool = False) -> bool:
         if self.event is not None and (self.event.event_id, self.event.revision) != (
             event_id,
             revision,
@@ -41,7 +42,18 @@ class WeeklyChoice:
             return False
         if self.event_id is not None or self.revision is not None:
             return (self.event_id, self.revision) == (event_id, revision)
-        return revision == 1
+        return allow_unversioned and revision == 1
+
+
+def _initial_menu(state: PlayerState) -> bool:
+    # Every new weekly slot starts at revision one. A bare index or custom
+    # action cannot identify its source after a choice, a rewind or a repair.
+    return (
+        state.week == state.current_round == 0
+        and not (state.save_branch or state.round_history or state.decision_history or state.story_history)
+        and "0:0" not in state.scene_versions
+        and is_complete_daily_event(state.current_event_data)
+    )
 
 
 def saved_weekly_result(
@@ -76,7 +88,10 @@ def saved_weekly_result(
             or not isinstance(event_id, str)
             or not event_id
             or type(revision) is not int
-            or not request.matches(event_id, revision)
+            or not request.matches(
+                event_id, revision,
+                allow_unversioned=record.get("unversioned_choice") is True and not data.get("save_branch"),
+            )
             or bool(record.get("is_custom")) != (request.custom_text is not None)
             or (request.custom_text is not None and record.get("choice") != request.custom_text)
             or record.get("choice_option_index") != request.option_index
@@ -111,7 +126,10 @@ def settle_weekly_choice(
     event = tx.draft.current_event
     if not _attached(loop, session) or request.reconnect or event is None or event != request.event:
         raise EventGenerationConflict(STALE)
-    if not request.matches(event.event_id, event.revision):
+    if not request.matches(
+        event.event_id, event.revision,
+        allow_unversioned=request.event_id is None and _initial_menu(tx.source),
+    ):
         raise ValueError("stale_event_revision")
     if wait is not None:
         wait.source = "generated"
@@ -143,6 +161,10 @@ def settle_weekly_choice(
             choice_option_index=request.option_index,
             choice_result=deepcopy(result),
         )
+        # A bare replay can only recover a choice accepted through that same
+        # compatibility path. Do not infer it from the index in a new receipt.
+        if request.event_id is None:
+            record["unversioned_choice"] = True
         if not tx.save(state):
             raise StoryContinuationFailure("选择结果未保存，请稍后重试。")
         delivery.complete_standalone("delivered")
