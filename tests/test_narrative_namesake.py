@@ -9,6 +9,7 @@ from config.prompts.story_prompts import (
     get_options_only_prompt,
     get_round_event_prompt,
     get_story_only_prompt,
+    resolve_protagonist_name,
 )
 from src.api.session_store import session_store
 from src.database.singletons import get_game_db
@@ -62,6 +63,8 @@ async def test_alias_mask_reaches_the_actual_prose_and_options_without_changing_
                 loop.shutdown()
         prose, menu = ["\n".join(m["content"] for m in c["messages"]) for c in calls]
         assert name in prose and other + "(50)" in prose
+        assert _instruction(language, name) in prose
+        assert _instruction(language, _NAMES[language]) not in prose
         assert name + "(50)" not in prose
         offered = [s.split("、") for s in menu.splitlines() if other in s]
         assert any(other in row for row in offered)
@@ -119,3 +122,96 @@ def test_hidden_self_relation_cannot_trigger_a_companion_event(language):
     events = service.get_triggered_events(player, max_events=20)
     assert {event["character_name"] for event in events} == {other}
     assert player.characters == saved
+
+
+def _instruction(language, name):
+    if language == "zh":
+        return f"主角名称是：{name}。"
+    return f"The protagonist's exact name is: {name}."
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("section", [None, "identity", "profile", "basic"])
+async def test_explicit_rename_updates_the_saved_hero_fields_only(language, section):
+    from src.ai.story_generator import StoryGenerator
+
+    new, _ = _names(language)
+    original = _NAMES[language]
+    alias = {"player_name": original, "name": original, "notes": original}
+    incoming = {section: alias} if section else alias
+    incoming["family"] = {"family_members": [{"name": original, "role": "朋友"}]}
+    async with _created(language, []) as (api, game, user, live):
+        path = f"/api/games/{game}/character-settings"
+        assert (await api.patch(path, json={"character_settings": incoming})).status_code == 200
+        before = deepcopy(live.character_settings)
+        response = await api.patch(path, json={
+            "player_name": new, "character_settings": {"traits": {"role": "装帧师"}},
+        })
+        assert response.status_code == 200
+        saved = get_game_db().load_saved_game(game, user)
+        settings = saved["character_settings"]
+        assert live.player_name == saved["player_name"] == new
+        assert live.character_settings == settings
+        assert settings["name"] == new
+        fields = settings[section] if section else settings
+        assert fields["name"] == fields["player_name"] == new
+        assert fields["notes"] == original
+        assert settings["family"] == before["family"]
+        assert resolve_protagonist_name(saved, settings, None) == new
+        assert StoryGenerator._extract_player_name(saved) == new
+        for prompt in (
+            get_story_only_prompt(saved, language=language, character_settings=settings),
+            get_round_event_prompt(saved, language, 0, "", character_settings=settings),
+        ):
+            assert _instruction(language, new) in prompt
+            assert _instruction(language, original) not in prompt
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("mode", ["empty", "session", "unchanged"])
+async def test_edit_without_a_role_rename_preserves_the_authored_name(language, mode):
+    original = _NAMES[language]
+    async with _created(language, []) as (api, game, user, _):
+        incoming = {"identity": {"name": original}}
+        data = {"character_settings": incoming}
+        if mode != "empty":
+            data["player_name"] = "heartbeat-731" if mode == "session" else original
+        response = await api.patch(f"/api/games/{game}/character-settings", json=data)
+        assert response.status_code == 200
+        saved = get_game_db().load_saved_game(game, user)
+        settings = saved["character_settings"]
+        assert settings["identity"] == incoming["identity"] and settings["name"] == original
+        assert resolve_protagonist_name(saved, settings, None) == original
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_non_story_labels_are_not_a_rename_and_explicit_names_still_win(language):
+    name, other = _names(language)
+    original = _NAMES[language]
+    settings = {"identity": {"name": original}}
+    for source in ({"player_name": "heartbeat-731"}, {"player_name": ""}, {"name": name}, {}):
+        assert resolve_protagonist_name(source, settings, None) == original
+    assert resolve_protagonist_name({"player_name": name}, settings, other) == other
+    assert resolve_protagonist_name({"player_name": name}, {}, None) == name
+    assert resolve_protagonist_name({"name": name}, {}, None) == name
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_explicit_role_rename_does_not_rewrite_distinct_names_or_shared_input(language):
+    from src.game.profile_name import renamed_profile
+
+    name, other = _names(language)
+    original = _NAMES[language]
+    settings = {
+        "identity": {"name": original, "player_name": other, "details": {"name": original}},
+        "basic": {"name": other}, "profile": original, "name": original,
+        "relationships": {"key_people": [{"name": original}]},
+    }
+    before = deepcopy(settings)
+    result = renamed_profile(settings, original, name)
+    expected = deepcopy(settings)
+    expected["name"] = name
+    expected["identity"]["name"] = name
+    assert result == expected and settings == before
+    assert renamed_profile({}, original, name) == {}
+    assert renamed_profile(settings, "", name) == before

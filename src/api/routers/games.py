@@ -37,6 +37,7 @@ from src.database.models import Game, SessionLocal
 from src.database.state_repository import StaleGameState
 from src.game.game_initializer import GameInitializer
 from src.game.game_loop import GameLoop
+from src.game.profile_name import renamed_profile
 from src.game.state import PlayerState
 from src.game.story_origin import (StoryOriginLocked,
                                    StoryOriginRevisionConflict,
@@ -578,9 +579,12 @@ async def update_character_settings(
         merged_settings = strip_retired_wealth_keys(merged_settings)
 
         updated_state = dict(state_data)
-        updated_state["character_settings"] = merged_settings
         if req.player_name is not None and req.player_name.strip():
             updated_state["player_name"] = req.player_name.strip()
+            merged_settings = renamed_profile(
+                merged_settings, state_data.get("player_name"), updated_state["player_name"],
+            )
+        updated_state["character_settings"] = merged_settings
         if req.life_vision is not None:
             updated_state["life_vision"] = req.life_vision
         profile_refreshed = refresh_draft_profile(state_data, updated_state)

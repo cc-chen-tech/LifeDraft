@@ -31,6 +31,7 @@ from src.ai.budgets import (
 )
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
 from src.game.daily_timeline import normalize_daily_timeline
+from src.game.profile_name import looks_like_generated_session_name
 from src.game.relationship_authority import build_required_cast_constraints, companion_context
 from src.game.story_origin import dated_story_era
 
@@ -60,10 +61,6 @@ def _clean_protagonist_name(raw_name: Any) -> str:
     if not raw_name:
         return ""
     return sanitize_persisted_player_name(str(raw_name)).strip()
-
-
-def _looks_like_generated_session_name(name: str) -> bool:
-    return bool(re.search(r"(测试|test|heartbeat|心跳).*\d", name, re.IGNORECASE))
 
 
 def _extract_marked_protagonist_name(value: Any) -> str:
@@ -125,7 +122,7 @@ def resolve_protagonist_name(
     )
 
     if explicit_clean and not (
-        settings_clean and _looks_like_generated_session_name(explicit_clean)
+        settings_clean and looks_like_generated_session_name(explicit_clean)
     ):
         return explicit_clean
     return settings_clean or explicit_clean or player_clean
