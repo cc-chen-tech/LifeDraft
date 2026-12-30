@@ -1955,3 +1955,166 @@ def test_weekly_choices_repair_does_not_rebind_an_old_click(
             assert record["choice"] == current["options"][0]["text"]
         finally:
             session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("slot", [0, 1, 2])
+def test_projected_weekly_choices_restore_exactly_the_shown_publication(
+    game: Any, client: Any, stream: bool, slot: int,
+) -> None:
+    from src.ai.models import GameEvent, StoryDeliveryNotice
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+    from src.game.daily_timeline import is_daily_timeline
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", False)
+    with origin(day=None) as (loop, game_id, user, calls):
+        db = get_game_db()
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        event = GameEvent(
+            event_description=(
+                "于谦亲手把粮仓大门的两把钥匙交给了信使。" if slot == 0
+                else "于谦取出信封，翻看信使附上的旧舆图。他记下粮道的位置，收好那封信。"
+            ),
+            revision=5, options=json.loads(OPTIONS)["options"],
+            delivery_notice=StoryDeliveryNotice(summary="原提示", reason="原来源", attempts_used=2),
+        ).model_dump()
+        state = loop.player_state
+        state.current_round = slot
+        state.current_event_data = event
+        assert db.save_game_progress(game_id, state)
+        loop.load_game(snapshot(game_id, user), resume_workers=False)
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        try:
+            assert client.get(path + "/state", headers=headers).json()["current_event"] == event
+        finally:
+            session_store.remove(game_id, user)
+        loop.player_state.current_event_data = dict(event, options=[])
+        assert db.save_game_progress(game_id, loop.player_state)
+        physical = snapshot(game_id, user)
+        assert not is_daily_timeline(physical)
+        set_feature("daily_timeline_v2", True)
+        loop.load_game(physical, resume_workers=False)
+        session = session_store.put(game_id, loop, user_id=user, language="zh")
+        try:
+            date = loop.player_state.timeline["current_date"]
+            expected = dict(event, story_date=date)
+            session.set_cached_options(state.week, slot, list(reversed(event["options"])), event["event_description"])
+            response = (
+                client.get(path + "/event", headers=headers) if stream
+                else client.post(path + "/event-sync", headers=headers)
+            )
+            assert not calls and response.status_code == 200
+            assert event["event_id"] in response.text and date in response.text
+            saved = snapshot(game_id, user)
+            assert is_daily_timeline(saved) and saved["current_event_data"] == expected
+            assert saved["current_round"] == slot
+            loop.load_game(saved, resume_workers=False)
+            assert client.post(path + "/event-sync", headers=headers).json() == expected
+            assert not calls
+        finally:
+            session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("scenario", ["new", "selected", "stale"])
+def test_projected_weekly_choices_ignore_absent_or_already_settled_events(
+    game: Any, client: Any, stream: bool, scenario: str,
+) -> None:
+    from src.ai.models import RecoverableGameEvent
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", False)
+    replies = [] if scenario == "stale" else [STORY, JUDGE, OPTIONS]
+    with origin(*replies, day=None) as (loop, game_id, user, calls):
+        state = loop.player_state
+        previous = "于谦核对了粮道的位置，随手收起舆图。"
+        if scenario != "new":
+            settled = dict(week=0, round=0, choice="核对粮道")
+            state.round_history = [dict(settled, event_description=previous, summary="核对", effects={"energy": 1})]
+            state.decision_history = [dict(settled, event=previous)]
+            if scenario == "stale":
+                state.current_event_data = RecoverableGameEvent(event_description=previous).model_dump()
+            else:
+                state.current_round = 1
+        assert get_game_db().save_game_progress(game_id, state)
+        physical = snapshot(game_id, user)
+        set_feature("daily_timeline_v2", True)
+        loop.load_game(physical, resume_workers=False)
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        try:
+            response = (
+                client.get(path + "/event", headers=headers) if stream
+                else client.post(path + "/event-sync", headers=headers)
+            )
+            saved = snapshot(game_id, user)
+            assert len(calls) == len(replies)
+            if scenario == "stale":
+                assert saved == physical
+                assert "error" in response.text if stream else response.status_code == 409
+            else:
+                assert response.status_code == 200
+                assert saved["current_event_data"]["event_description"] == STORY
+                assert saved["timeline"]["day_index"] == (1 if scenario == "selected" else 0)
+        finally:
+            session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cursor", [None, 0])
+def test_projected_weekly_choices_without_proof_join_the_same_generation(
+    game: Any, client: Any, stream: bool, cursor: Any,
+) -> None:
+    from src.ai.models import RecoverableGameEvent
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import get_or_start_round_event_generation, shutdown_sse_thread_pool
+    from src.api.services.event_generation_operation import EventGenerationConflict
+    from src.api.session_store import session_store
+    from tests.story_snapshot_fixture import before_provider_reply
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", False)
+    with origin(STORY, JUDGE, OPTIONS, day=None) as (loop, game_id, user, calls):
+        loop.player_state.current_event_data = RecoverableGameEvent(
+            event_description="于谦刚收到一封回信，信使在外面等候。", revision=8,
+        ).model_dump()
+        for _ in range(2):
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+        set_feature("daily_timeline_v2", True)
+        loop.load_game(snapshot(game_id, user), resume_workers=False)
+        session = session_store.put(game_id, loop, user_id=user, language="zh")
+        joined: list[bool] = []
+
+        def subscribe() -> None:
+            active = session.event_generation.current()
+            try:
+                operation, started = get_or_start_round_event_generation(loop, game_id, session, cursor)
+            except EventGenerationConflict:
+                joined.append(False)
+            else:
+                joined.append(not started and operation is active)
+
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        try:
+            with before_provider_reply(loop, subscribe):
+                response = (
+                    client.get(path + "/event", headers=headers) if stream
+                    else client.post(path + "/event-sync", headers=headers)
+                )
+            assert joined == [True]
+            assert response.status_code == 200 and len(calls) == 3
+            assert snapshot(game_id, user)["current_event_data"]["event_description"] == STORY
+        finally:
+            session_store.remove(game_id, user)
