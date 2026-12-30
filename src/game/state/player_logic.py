@@ -191,7 +191,14 @@ class PlayerLogicMixin:
         Returns:
             Formatted string of previous rounds' full stories and choices
         """
-        week_rounds = self.get_current_week_rounds()
+        from src.game.daily_timeline import weekly_slot
+
+        week_rounds = [
+            (row, slot[1]) for row in self.round_history
+            if isinstance(row, dict)
+            and (slot := weekly_slot(row.get("week"), row.get("round", 0))) is not None
+            and slot[0] == self.week and slot[1] >= 0
+        ]
         if not week_rounds:
             return ""
 
@@ -203,8 +210,7 @@ class PlayerLogicMixin:
 
         round_names = ["周一", "周中", "周末"]
         context_parts = []
-        for r in earlier_rounds:
-            round_idx = r.get("round", 0)
+        for r, round_idx in earlier_rounds:
             round_name = (
                 round_names[round_idx] if round_idx < len(round_names) else f"第{round_idx+1}轮"
             )
@@ -227,7 +233,7 @@ class PlayerLogicMixin:
 
         # 在最后一轮的文本后添加场景提示，帮助AI保持场景连贯性
         if earlier_rounds:
-            last_round = earlier_rounds[-1]
+            last_round, _ = earlier_rounds[-1]
             last_story = last_round.get("story_continuation", "") or last_round.get(
                 "event_description", ""
             )

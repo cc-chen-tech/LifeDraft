@@ -1,0 +1,101 @@
+"""Weekly history can contain an unanswered draft as well as its settlement."""
+
+from typing import Any
+
+from src.game.daily_timeline import weekly_slot
+from src.services.life_history import weekly_originals
+
+
+def _get(state: Any, key: str, default: Any = None) -> Any:
+    # Read locked snapshots as stored. Rehydrating a v1 snapshot can project
+    # it onto a different calendar, and a private load marker is never saved.
+    return state.get(key, default) if isinstance(state, dict) else getattr(state, key, default)
+
+
+def _has_weekly_replacement(state: Any, slot: tuple[int, int], old: dict[str, Any]) -> bool:
+    """Only a distinct current menu or a later, unwithdrawn draft can resume."""
+    current = _get(state, "current_event_data")
+    if not isinstance(current, dict):
+        history = _get(state, "round_history")
+        current = history[-1] if isinstance(history, list) and history else None
+        # The generator only resumes the last chapter with the exact cursor.
+        if (
+            not isinstance(current, dict) or current.get("status", "committed") != "committed"
+            or (current.get("week"), current.get("round")) != slot
+            or not isinstance(current.get("event_description"), str)
+            or len(current["event_description"].strip()) <= 100
+        ):
+            return False
+    elif not current.get("options"):
+        return False
+    old_id, new_id = old.get("event_id"), current.get("event_id")
+    if isinstance(old_id, str) and old_id.strip() and isinstance(new_id, str) and new_id.strip():
+        return old_id.strip() != new_id.strip() or (
+            type(old.get("revision")) is int and type(current.get("revision")) is int
+            and current["revision"] > old["revision"] > 0
+        )
+    # Some old decisions kept only the first 200 characters plus "...".
+    # Neither an absent ID nor an omitted excerpt establishes a new draft.
+    body = weekly_originals(current)[0].strip()
+    original = weekly_originals(old)[0].strip()
+    if original:
+        return bool(body) and body != original
+    excerpt = old.get("event")
+    if not isinstance(excerpt, str):
+        return False
+    prefix = excerpt.strip().removesuffix("...").strip()
+    return bool(body and prefix) and not body.startswith(prefix)
+
+
+def weekly_action_recorded(row: dict[str, Any]) -> bool:
+    """Neither prose nor a list of choices records the reader's answer."""
+    _, continuation, choice = weekly_originals(row)
+    index, result = row.get("choice_option_index"), row.get("choice_result")
+    return (
+        bool(choice or continuation) or row.get("is_custom") is True
+        or (type(index) is int and index >= 0)
+        or (isinstance(index, str) and index.strip().isdecimal())
+        or (isinstance(result, dict) and bool(result))
+        or (isinstance(row.get("effects_applied"), dict) and bool(row["effects_applied"]))
+        or (
+            isinstance(row.get("effects"), dict) and bool(row["effects"])
+            and isinstance(row.get("effects_requested"), dict) and bool(row["effects_requested"])
+        )
+    )
+
+
+def weekly_history_blocks(state: Any, slot: tuple[int, int]) -> bool:
+    """Consult all three records before restoring a menu next to an incomplete draft."""
+    for key in ("round_history", "decision_history", "story_history"):
+        rows = _get(state, key)
+        if not isinstance(rows, list):
+            continue
+        for row in reversed(rows):
+            if not isinstance(row, dict) or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot:
+                continue
+            if row.get("status") == "superseded":
+                if not _has_weekly_replacement(state, slot, row):
+                    return True
+            elif weekly_action_recorded(row):
+                return True
+    return False
+
+
+def archive_weekly_drafts(state: Any, slot: tuple[int, int]) -> None:
+    """Only the accepted version belongs in gameplay, prompts and calendar history."""
+    def matches(row: Any) -> bool:
+        return isinstance(row, dict) and weekly_slot(row.get("week", 0), row.get("round", 0)) == slot
+
+    if not any(matches(row) for row in state.round_history):
+        return
+    for key in ("round_history", "story_history", "decision_history"):
+        records = getattr(state, key)
+        live = []
+        for position, row in enumerate(records):
+            if matches(row) and (row.get("status") == "superseded" or not weekly_action_recorded(row)):
+                state.replaced_weekly_records.append({
+                    "source": key, "position": position, "record": row,
+                })
+            else:
+                live.append(row)
+        records[:] = live

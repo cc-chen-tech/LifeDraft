@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Union
 
 from config.feature_flags import get_feature
 from src.ai.daily_scene import daily_prefix_lines
+from src.game.daily_timeline import weekly_slot
 
 logger = logging.getLogger(__name__)
 
@@ -278,8 +279,10 @@ class LongStoryContextBuilder:
             ).strip()
             if not story:
                 continue
-            week = int(item.get("week", 0) or 0)
-            round_number = int(item.get("round", 0) or 0)
+            slot = weekly_slot(item.get("week", 0), item.get("round", 0))
+            if slot is None:
+                continue
+            week, round_number = slot
             candidates.append(
                 {
                     "event_id": f"w{week}-r{round_number}",

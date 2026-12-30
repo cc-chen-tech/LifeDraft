@@ -393,6 +393,9 @@ class RoundChoiceProcessor:
         }
         if is_custom:
             round_record["is_custom"] = True
+        from src.game.weekly_records import archive_weekly_drafts
+
+        archive_weekly_drafts(player_state, (completed_week, completed_round))
         player_state.round_history.append(round_record)
 
         story_entry = {

@@ -3,7 +3,7 @@
 from collections import defaultdict, deque
 from typing import Any, Optional
 
-from src.game.daily_timeline import DAILY_TIMELINE_VERSION, legacy_position_day_index
+from src.game.daily_timeline import DAILY_TIMELINE_VERSION, legacy_position_day_index, weekly_slot
 from src.game.effects import normalize_resource_effects
 
 # A missing occurrence excludes every weekly mirror at a native day's position.
@@ -133,15 +133,25 @@ def _day_view(record: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
+def _weekly_position(row: dict[str, Any]) -> Optional[tuple[int, int]]:
+    # Use the same key when consuming projected records and their weekly
+    # mirrors. Dropping only one occurrence shifts every later choice.
+    week, turn = row.get("week", 0), row.get("round", 0)
+    if isinstance(week, bool) or isinstance(turn, bool):
+        return None
+    slot = weekly_slot(week, turn)
+    return slot if slot is not None and min(slot) >= 0 else None
+
+
 def _day_archive(player: Any) -> tuple[list[dict[str, Any]], ExcludedRounds]:
     days = []
     excluded: ExcludedRounds = set()
     seen: dict[int, int] = defaultdict(int)
     originals: dict[int, deque[dict[str, Any]]] = defaultdict(deque)
     for source in _records(player, "round_history"):
-        week, turn = source.get("week", 0), source.get("round", 0)
-        if _index(week) and _index(turn):
-            originals[legacy_position_day_index(week, turn)].append(source)
+        slot = _weekly_position(source)
+        if slot is not None:
+            originals[legacy_position_day_index(*slot)].append(source)
     for record in _records(player, "day_history"):
         index = record.get("day_index")
         if type(index) is not int or index < 0:
@@ -179,9 +189,10 @@ def _weekly_history(player: Any, for_review: bool, excluded: ExcludedRounds) -> 
     for name in ("round_history", "story_history", "decision_history"):
         seen: dict[tuple[int, int], int] = defaultdict(int)
         for record in _records(player, name):
-            week, turn = record.get("week", 0), record.get("round", 0)
-            if not _index(week) or not _index(turn):
+            slot = _weekly_position(record)
+            if slot is None:
                 continue
+            week, turn = slot
             position = week, turn, seen[week, turn]
             seen[week, turn] += 1
             # Never restore a retracted chapter from another copy. Keep its

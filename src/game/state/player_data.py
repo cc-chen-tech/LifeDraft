@@ -203,6 +203,8 @@ class PlayerDataMixin:
     # Round history - stores each round's compressed summary and decision
     # Structure: [{"week": 0, "round": 0, "summary": "100字总结", "choice": "选项文本", "effects": {...}}]
     round_history: list = Field(default_factory=list)
+    # Retain unaccepted weekly source records only in the saved state.
+    replaced_weekly_records: list = Field(default_factory=list, repr=False, exclude=True)
 
     # Derived, immutable prompt-compression snapshots. The canonical story
     # remains in round_history; these records only bound long-context prompts.
@@ -419,6 +421,8 @@ class PlayerDataMixin:
         data["world_model_data"] = sanitize_world_model_financial_authority(
             data.get("world_model_data")
         )
+        if self.replaced_weekly_records:
+            data["replaced_weekly_records"] = deepcopy(self.replaced_weekly_records)
         if not data.get("four_week_rejections"):
             data.pop("four_week_rejections", None)
         if (
@@ -468,6 +472,7 @@ class PlayerDataMixin:
             "story_history",
             "four_week_summaries",
             "four_week_rejections",
+            "replaced_weekly_records",
             "yearly_summaries",
             "weekly_summaries",
             "emotional_arc_history",
