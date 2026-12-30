@@ -1256,7 +1256,7 @@ def _settle_daily_choice(
         prior = next((row for row in reversed(source.day_history) if row.get("event_id") == event_id), None)
         if prior is not None:
             require_choice_receipt(game_id, prior, source.save_branch, source_digest, daily=True)
-        elif settling:
+        elif settling and event is not None:
             require_choice_source(game_id, event, source.save_branch, source_digest)
         require_owner()
         if settling:
