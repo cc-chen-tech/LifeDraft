@@ -4,7 +4,7 @@ import logging
 import os
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, ContextManager, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Dict, NamedTuple, Optional
 from uuid import uuid4
 
 from sqlalchemy import func, or_, select, text
@@ -77,6 +77,22 @@ def latest_snapshot_branch(db: Session, game_id: int) -> Optional[str]:
         .first()
     )
     return (row[0] or "original") if row is not None else None
+
+
+class ProfileRevision(NamedTuple):
+    """The state used to prepare a profile edit. Kept out of player data."""
+
+    owner: Optional[int]
+    snapshot: Optional[int]
+    created: Optional[datetime]
+    settings: Dict[str, str]
+
+    @classmethod
+    def capture(cls, game: Game, state: Optional[GameState]) -> "ProfileRevision":
+        return cls(
+            game.user_id, state.state_id if state else None, state.created_at if state else None,
+            saved_story_settings(game),
+        )
 
 
 class StateRepository:
@@ -160,6 +176,7 @@ class StateRepository:
         player_state: "PlayerState",
         *,
         expected_event: Optional["GameEvent"] = None,
+        expected_profile: Optional[ProfileRevision] = None,
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
         commit_guard: Optional[ContextManager[None]] = None,
@@ -228,6 +245,10 @@ class StateRepository:
             ):
                 raise StaleGameState("stale_restore_source")
             latest = self.require_save_branch(db, game_id, player_state) if restore is None else None
+            if expected_profile is not None and (
+                game is None or ProfileRevision.capture(game, latest) != expected_profile
+            ):
+                raise StaleGameState("stale_character_settings")
             if expected_event is not None:
                 if game is None:
                     raise StoryEditConflict("stale_story_edit")
@@ -669,15 +690,14 @@ class StateRepository:
         user_id: int,
         player_state: "PlayerState",
         expected_revision: Optional[int] = None,
+        expected_profile: Optional[ProfileRevision] = None,
     ) -> None:
         """Commit an origin snapshot and invalidate all old-origin assets together."""
-        game = (
-            db.query(Game)
-            .filter(Game.game_id == game_id, Game.user_id == user_id)
-            .with_for_update()
-            .one_or_none()
-        )
-        if game is None:
+        # Use the same writer lock as collection changes, including on SQLite.
+        game = StateRepository._lock_game_for_projection_merge(db, game_id)
+        if game is None or game.user_id != user_id:
+            if expected_profile is not None:
+                raise StoryOriginRevisionConflict("story_origin_revision_conflict")
             raise ValueError("game_not_found")
 
         latest = (
@@ -689,10 +709,12 @@ class StateRepository:
         current_state = latest.state_json if latest is not None else game.initial_state
         if not isinstance(current_state, dict):
             current_state = {}
-        if current_state.get("save_branch") != player_state.save_branch:
-            raise StaleGameState("stale_save_branch")
         if story_origin_is_locked(current_state):
             raise StoryOriginLocked("story_origin_locked")
+        if expected_profile is not None and ProfileRevision.capture(game, latest) != expected_profile:
+            raise StoryOriginRevisionConflict("story_origin_revision_conflict")
+        if current_state.get("save_branch") != player_state.save_branch:
+            raise StaleGameState("stale_save_branch")
 
         from config.prompts._helpers import scene_era_label
         from src.game.story_origin import normalize_legacy_story_origin
@@ -768,6 +790,7 @@ class StateRepository:
         user_id: int,
         player_state: "PlayerState",
         expected_revision: Optional[int] = None,
+        expected_profile: Optional[ProfileRevision] = None,
     ) -> bool:
         db = SessionLocal()
         try:
@@ -777,6 +800,7 @@ class StateRepository:
                 user_id,
                 player_state,
                 expected_revision=expected_revision,
+                expected_profile=expected_profile,
             )
             return True
         except (StoryOriginLocked, StoryOriginRevisionConflict):
@@ -792,16 +816,13 @@ class StateRepository:
             db.close()
 
     def load_saved_game(self, game_id: int, user_id: int) -> Optional[Dict[str, Any]]:
-        """
-        加载已保存的游戏（验证用户权限）。
+        saved = self.load_profile_source(game_id, user_id)
+        return saved[0] if saved is not None else None
 
-        Args:
-            game_id: 游戏ID
-            user_id: 用户ID（用于验证权限）
-
-        Returns:
-            游戏状态字典，包含 game_id
-        """
+    def load_profile_source(
+        self, game_id: int, user_id: int,
+    ) -> Optional[tuple[Dict[str, Any], ProfileRevision]]:
+        """Read data and its version together, including for a game without a snapshot."""
         db = SessionLocal()
         try:
             # 验证游戏属于该用户
@@ -825,12 +846,15 @@ class StateRepository:
             state_data = latest_state.state_json if latest_state else game.initial_state
             initial_data: dict = game.initial_state or {}  # type: ignore[assignment]
 
+            if state_data is None:
+                return None
+            version = ProfileRevision.capture(game, latest_state)
             if state_data:
                 state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
-                state_data.update(saved_story_settings(game))
+                state_data.update(version.settings)
 
                 state_data = with_saved_profile(state_data, initial_data)
 
-            return state_data  # type: ignore[return-value]
+            return state_data, version  # type: ignore[return-value]
         finally:
             db.close()
