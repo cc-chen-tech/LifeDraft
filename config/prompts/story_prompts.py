@@ -23,7 +23,9 @@ from config.prompts._helpers import (
     _format_people_names,
     build_realistic_modern_world_boundary,
 )
-from src.ai.daily_scene import option_direction, recent_decisions, scene_direction
+from src.ai.daily_scene import (
+    daily_records, option_direction, recent_decisions, scene_direction, writing_choice_outcome,
+)
 from src.ai.budgets import (
     NarrativeKind,
     resolve_option_length_requirement,
@@ -1310,7 +1312,12 @@ def build_daily_story_mode_constraint(
     day_number = timeline.get("day_number") or day_index + 1
     history = player_state.get("day_history") or []
     prior = history[-1:]
+    if day_index > 0 and get_feature("daily_choice_payoff"):
+        settled = daily_records(player_state)
+        yesterday = [d for d in settled if d["day_index"] == day_index - 1]
+        prior = yesterday if len(yesterday) == 1 else []
     prior_context = ""
+    continued = False
     if day_index == 0:
         # A choice-only input can seed an action without a completed day.
         # Never carry a saved event, its choice or its effects into day zero.
@@ -1327,6 +1334,11 @@ def build_daily_story_mode_constraint(
     elif prior and isinstance(prior[0], dict):
         story = str(prior[0].get("event_description") or "").strip()
         choice = prior[0].get("choice") or prior[0].get("choice_text") or ""
+        legacy = prior[0].get("legacy_story_continuation")
+        continued = bool(
+            get_feature("daily_choice_payoff") and isinstance(legacy, str) and legacy.strip()
+            and story.endswith(legacy.strip())
+        )
         # Only point to an accepted day if the complete text made it through
         # context trimming. A summary, a matching excerpt or another day won't do.
         if story and history_context and prior[0].get("day_index") == day_index - 1:
@@ -1349,8 +1361,10 @@ def build_daily_story_mode_constraint(
                 f"昨日完整故事：{story}\n"
                 f"昨日选择：{choice}\n"
                 f"昨日实际结算：{prior[0].get('effects_applied', {})}\n"
-                "昨日对话、见面和承诺只能引用昨日正文已发生的事。昨日选择是今天要写出的行动，"
-                "不要假设已经执行或已经得到答复。昨日若只写到一方提问，就从今天的回应写起。"
+                "昨日对话、见面和承诺只能引用昨日正文已发生的事。"
+                + ("昨日已包含选择后的正文。从已发生的结果往下写，尚未得到的答复仍可争取。"
+                   if continued else
+                   "昨日选择是今天要写出的行动，不要假设已经执行或已经得到答复。昨日若只写到一方提问，就从今天的回应写起。")
             )
         else:
             prior_context = (
@@ -1358,7 +1372,9 @@ def build_daily_story_mode_constraint(
                 f"Previous choice: {choice}\n"
                 f"Applied effects: {prior[0].get('effects_applied', {})}\n"
                 "Ground yesterday's conversations, meetings and promises in the previous story. "
-                "Show the chosen action today. If the scene ended with a question, show today's response."
+                + ("Continue from the outcome already shown after the choice. Leave any unanswered question open to a response."
+                   if continued else
+                   "Show the chosen action today. If the scene ended with a question, show today's response.")
             )
 
     protagonist = resolve_protagonist_name(player_state, character_settings, None)
@@ -1374,7 +1390,7 @@ def build_daily_story_mode_constraint(
 
     if language == "zh":
         first_day = ""
-        narration = "用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。"
+        narration = "用第三人称写出选择带来的影响。" if continued else "用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。"
         continuity = "，必须承接昨日选择和实际结算"
         if day_index == 0:
             narration = (
@@ -1402,7 +1418,7 @@ def build_daily_story_mode_constraint(
 生成今天的完整故事{continuity}。故事结尾只形成今天唯一的决策点，选项用于决定明天的承接。{first_day}"""
 
     first_day_en = ""
-    narration = "Narrate the chosen action in third person."
+    narration = "Show the consequences in third person." if continued else "Narrate the chosen action in third person."
     continuity = ", carrying forward the previous choice and applied effects"
     if day_index == 0:
         narration = (
@@ -2243,6 +2259,21 @@ def get_round_event_prompt(
         direction = scene_direction(
             player_state, character_settings or {}, protagonist_name or "",
             available_people, pending_storylines, language,
+        )
+    if daily_mode and writing_choice_outcome(player_state):
+        # The scene direction already carries one live question. Do not add a
+        # second checklist of every high-priority mention. Keep real obligations.
+        pending_storylines = [
+            sl for sl in (pending_storylines or []) if isinstance(sl, dict)
+            and sl.get("status", "active") in ("active", "pending")
+            and sl.get("importance") == "high" and sl.get("overdue")
+        ]
+        pacing_guard = (
+            "[MUST] 今天只推进一件主事。相连的场面可以写到行动有了结果，用结果引出一个新抉择。"
+            "不替玩家作决定，不提前写到明天。安静的场面也要让读者看出事情和昨天有何不同。"
+            if language == "zh" else
+            "[MUST] Follow one event through its consequences in connected scenes today, even in a quiet chapter. "
+            "Leave one new decision to the player. Do not write tomorrow's events."
         )
     variation_zh = "让同一矛盾产生新变化。" if daily_mode else "结构和冲突类型必须变化"
     variation_en = "Develop existing tensions in fresh ways." if daily_mode else "Vary structure and conflict types"

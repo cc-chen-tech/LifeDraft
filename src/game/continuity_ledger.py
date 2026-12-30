@@ -505,6 +505,36 @@ class ContinuityLedger:
                     source_path="character_settings.family.family_members",
                 )
 
+    def project_writing_days(self, days: list[dict[str, Any]]) -> None:
+        """Bind the validation copy to the accepted branch, including migrated rounds."""
+        committed = {
+            _text(row.get("event_id")): row
+            for row in self.timeline
+            if row.get("status", "committed") == "committed" and row.get("event_id")
+        }
+        visible = []
+        for day in days:
+            event_id = _text(day.get("event_id"))
+            if "legacy_week" in day and "legacy_round" in day:
+                event_id = f"w{day['legacy_week']}-r{day['legacy_round']}"
+            entry = committed.get(event_id)
+            if not entry:
+                continue
+            # A ledger entry predates subsequent text edits and cleared answers.
+            # Keep its provenance, never its stale prose or decision.
+            visible.append(
+                dict(
+                    entry,
+                    date_info={
+                        "story_date": day.get("story_date"),
+                        "day_index": day["day_index"],
+                    },
+                    summary=_text(day.get("event_description"))[:200],
+                    choice=day["choice"],
+                )
+            )
+        self.timeline = visible
+
     def rebuild_timeline_from_round_history(self, player_state: Any) -> None:
         """Seed legacy saves from durable completed-round records once.
 

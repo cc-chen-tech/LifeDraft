@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Union, cast
 
 from pydantic import ValidationError
 
-from config.feature_flags import protect_narrative_candidates
+from config.feature_flags import get_feature, protect_narrative_candidates
 from config.prompts import get_round_event_prompt, get_story_only_prompt
 from config.prompts._helpers import (
     _build_style_constraints_text,
@@ -56,7 +56,7 @@ from src.ai.long_story_context import (
     prepend_history_prefix,
 )
 from src.ai.generation_budget import get_daily_generation_budget, get_generation_budget
-from src.ai.daily_scene import aftershock, daily_records, recent_decisions
+from src.ai.daily_scene import aftershock, daily_records, recent_decisions, writing_choice_outcome
 from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
@@ -457,6 +457,12 @@ class StoryGenerator:
         last_round_full_story: str,
     ) -> list[str]:
         """Collect only persisted story prose, not summaries or pending stream chunks."""
+        timeline = player_state.get("timeline")
+        if isinstance(timeline, dict) and timeline.get("version") == 2 and get_feature("daily_choice_payoff"):
+            return [
+                item["event"] for item in recent_decisions(player_state)
+                if isinstance(item.get("event"), str) and item["event"]
+            ]
         stories: list[str] = []
         if last_round_full_story:
             stories.append(last_round_full_story)
@@ -892,6 +898,10 @@ class StoryGenerator:
 
         # ★ 动态提取历史故事中的高频重复短语，生成禁用列表
         decision_history = recent_decisions(player_state)
+        if daily_mode and get_feature("daily_choice_payoff"):
+            # Fallback menus share the action history used by the primary writer.
+            player_state = {**player_state, "decision_history": decision_history}
+            last_event_concluded, last_round_full_story = True, ""
         overused_phrases = extract_overused_phrases(decision_history, language=language)
         if overused_phrases:
             logger.info(
@@ -2613,8 +2623,9 @@ class StoryGenerator:
         language: str = "zh",
     ) -> Dict[str, Any]:
         """Choose a scene structure without predicting the player's response."""
+        # The daily planner already knows which threads are due. Do not append a second rhythm.
         days = daily_records(player_state)
-        if not days:
+        if not days or writing_choice_outcome(player_state, days):
             return {}
         zh = language == "zh"
         if aftershock(days[-1]):

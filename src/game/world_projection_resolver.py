@@ -11,7 +11,7 @@ from typing import Any, Mapping, Optional, Sequence
 from config.feature_flags import get_feature
 from src.ai.long_story_context import DynamicContextParts, LongStoryContextBuilder
 from src.game.daily_timeline import narrative_week
-from src.game.world_constraint_freshness import WorldConstraintFreshness
+from src.game.world_constraint_freshness import WorldConstraintFreshness, daily_writer_days
 from src.game.world_model import WorldModel
 
 
@@ -423,13 +423,17 @@ def _record_identity(record: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _canonical_tail(
-    player_state: Any, applied_through: int
+    player_state: Any,
+    applied_through: int,
+    *,
+    visible: Optional[list[dict[str, Any]]],
 ) -> tuple[str, Optional[int]]:
     records = [
         record
         for record in _sequence(getattr(player_state, "day_history", None))
         if isinstance(record, Mapping) and record.get("status", "committed") == "committed"
     ]
+    current_record = None
     current = getattr(player_state, "current_event_data", None)
     if isinstance(current, Mapping):
         current_record = dict(current)
@@ -453,6 +457,14 @@ def _canonical_tail(
             else -1
         )
     )
+    # Hidden history can still signal unapplied changes. Compute lag from
+    # the full source before narrowing the prompt or deduplicating mirrors.
+    first_eligible_day = _valid_day_index(eligible[0].get("day_index")) if eligible else None
+    if visible is not None:
+        current_rows = [record for record in eligible if record is current_record]
+        eligible = [day for day in visible if day["day_index"] > applied_through]
+        eligible.extend(current_rows)
+
     # Legacy mirrors can repeat a story, omit its decision, or preserve a
     # different action on the same date. Keep each actual choice exactly once.
     distinct: dict[tuple[Any, ...], Mapping[str, Any]] = {}
@@ -465,13 +477,11 @@ def _canonical_tail(
         distinct.setdefault(identity, record)
 
     blocks: list[str] = []
-    block_days: list[Optional[int]] = []
     for identity, record in distinct.items():
         if identity in settled:
             continue
         block = _tail_record(record)
         blocks.append(block)
-        block_days.append(_valid_day_index(record.get("day_index")))
 
     admitted = LongStoryContextBuilder().fit_dynamic_context(
         DynamicContextParts(current_request="", recent_events=list(reversed(blocks)))
@@ -486,7 +496,6 @@ def _canonical_tail(
         for index, block in enumerate(blocks)
         if index in selected
     ).strip()
-    first_eligible_day = next((day for day in block_days if day is not None), None)
     return rendered, first_eligible_day
 
 
@@ -510,7 +519,10 @@ def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
     applied = layer.get("applied_through_day_index", -1)
     if isinstance(applied, bool) or not isinstance(applied, int) or applied < -1:
         applied = -1
-    canonical_tail, first_tail_day = _canonical_tail(player_state, applied)
+    visible = daily_writer_days(player_state)
+    canonical_tail, first_tail_day = _canonical_tail(
+        player_state, applied, visible=visible
+    )
     pending_from = _valid_day_index(layer.get("pending_from_day_index"))
     if pending_from is not None and pending_from <= applied:
         pending_from = None
@@ -523,8 +535,11 @@ def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
         layer,
         mutable_is_hard=stale_from is None,
     )
+    hard = _hard_world_model(player_state, projection)
+    if visible is not None and hard.continuity_ledger is not None:
+        hard.continuity_ledger.project_writing_days(visible)
     return ResolvedWorldContext(
-        hard_world_model=_hard_world_model(player_state, projection),
+        hard_world_model=hard,
         soft_context=_soft_context(player_state, projection.soft_world),
         canonical_tail=canonical_tail,
         freshness=freshness,

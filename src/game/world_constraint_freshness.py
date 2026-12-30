@@ -1,6 +1,7 @@
 """Build a safe hard-validation view when legacy world projection is stale."""
 
 import json
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -99,6 +100,25 @@ def _record_payload(value: Any) -> Any:
     return str(value)
 
 
+def daily_writer_days(player_state: Any) -> Optional[list[dict[str, Any]]]:
+    """None preserves the legacy view. An empty list hides all historical days."""
+    from config.feature_flags import get_feature
+    from src.game.daily_timeline import is_daily_timeline
+
+    if not get_feature("daily_choice_payoff") or not is_daily_timeline(player_state):
+        return None
+    from src.game.daily_writing_history import writing_days
+
+    days = writing_days(
+        getattr(player_state, "timeline", None) or {},
+        getattr(player_state, "day_history", None) or [],
+    )
+    for day in days:
+        # The selected text is final. A cleared answer cannot fall back to a menu index.
+        day.pop("choice_option_index", None)
+    return days
+
+
 def _canonical_history_context(day_history: Sequence[Any], limit: int = 8) -> str:
     lines = []
     for record in day_history[-limit:]:
@@ -118,14 +138,22 @@ def build_legacy_validation_world_model(player_state: Any) -> ValidationWorldMod
 
     from src.game.world_model import WorldModel
 
-    world_model = WorldModel.from_player_state(player_state)
+    visible = daily_writer_days(player_state)
+    # WorldModel seeds and persists missing ledger entries. Isolate this read
+    # while keeping the real state available for later validation diagnostics.
+    source = copy(player_state) if visible is not None else player_state
+    world_model = WorldModel.from_player_state(source)
+    world_model.continuity_source_state = player_state
+    if visible is not None and world_model.continuity_ledger is not None:
+        world_model.continuity_ledger.project_writing_days(visible)
     day_history = getattr(player_state, "day_history", None) or []
     tracked_state = getattr(player_state, "world_model_data", None) or {}
     freshness = derive_legacy_freshness(day_history, tracked_state)
     established_facts = getattr(player_state, "established_facts", None) or []
     hard_established_facts = list(established_facts)
     soft_sections = []
-    canonical_context = _canonical_history_context(day_history)
+    history = day_history if visible is None else visible
+    canonical_context = _canonical_history_context(history)
     if canonical_context:
         soft_sections.append("【已接受故事与选择（事实依据）】\n" + canonical_context)
 

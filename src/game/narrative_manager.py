@@ -21,6 +21,11 @@ def _storyline_id(source: str, text: str) -> str:
     return hashlib.sha256(f"{source}:{text}".encode()).hexdigest()[:12]
 
 
+def daily_storyline_id(day_index: int, description: str) -> str:
+    """Identity used at creation, even when later summaries change the wording."""
+    return _storyline_id(str(day_index), description.strip())
+
+
 def _related_names(update: dict[str, Any]) -> list[str]:
     names = update.get("related_characters")
     return [n for n in names if isinstance(n, str) and n.strip()] if isinstance(names, list) else []
@@ -97,8 +102,8 @@ class NarrativeManager:
                     "related_characters": _related_names(update),
                     "last_mentioned_week": source_week,
                 }
-                if daily:
-                    new_id = _storyline_id(str(day_index), description)
+                if daily and day_index is not None:
+                    new_id = daily_storyline_id(day_index, description)
                     if sid or any(sl.get("storyline_id") == new_id or sl.get("description") == description for sl in threads):
                         continue
                     new_storyline.update(storyline_id=new_id, last_mentioned_day=day_index)
