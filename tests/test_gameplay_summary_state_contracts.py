@@ -17,7 +17,6 @@ from src.game.state import PlayerState
 pytestmark = [pytest.mark.unit]
 
 
-
 class _UnavailableCompletion:
     def generate_completion(self, **kwargs):
         _ = kwargs
@@ -37,9 +36,8 @@ def _loop(*, week: int, current_round: int, round_history: list[dict] | None = N
 
 
 @pytest.mark.asyncio
-async def test_game_state_preserves_active_event_progress_and_narrative_style() -> None:
-    game_id = 781_001
-    user_id = 761_001
+async def test_game_state_preserves_active_event_progress_and_narrative_style(story_edit_db) -> None:
+    user_id, game_id = _create_owned_fixture(language="zh", constraint_level="master")
     game_loop = _loop(week=7, current_round=2)
     game_loop.narrative_style_id = "chinese_classic_saga"
     game_loop.current_event = GameEvent(
@@ -49,6 +47,7 @@ async def test_game_state_preserves_active_event_progress_and_narrative_style() 
             EventOption(text="先核对目录", effects={}),
         ],
     )
+    assert get_game_db().save_game_progress(game_id, game_loop.player_state)
     session_service.put(game_id, game_loop, user_id=user_id, language="zh")
 
     try:

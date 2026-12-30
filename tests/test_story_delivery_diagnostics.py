@@ -74,8 +74,7 @@ def test_failure_resume_save_exception_still_terminates_and_is_logged(monkeypatc
 @pytest.fixture
 def file_story_database(tmp_path, monkeypatch, endpoint):
     from sqlalchemy import create_engine
-    from sqlalchemy.orm import sessionmaker
-    from src.database import models, state_repository, game_repository, session_repository
+    from src.database import models
     from src.database.db import GameDatabase
     from src.api.session_store import session_store
     from config.settings import settings
@@ -88,26 +87,27 @@ def file_story_database(tmp_path, monkeypatch, endpoint):
     monkeypatch.setattr(session_store, '_sessions', {})
     engine = create_engine(f"sqlite:///{tmp_path / 'story-durability.sqlite'}")
     models.Base.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine)
-    monkeypatch.setattr(models, 'SessionLocal', factory)
-    monkeypatch.setattr(state_repository, 'SessionLocal', factory)
-    monkeypatch.setattr(game_repository, 'SessionLocal', factory)
-    monkeypatch.setattr(session_repository, 'SessionLocal', factory)
+    # Recovery and ownership checks import this factory in different modules.
+    # Rebind the shared factory so every reader sees the same file and owner.
+    previous = models.SessionLocal.kw["bind"]
     monkeypatch.setenv('ENABLE_SOFT_NARRATIVE_LENGTHS', 'true')
     monkeypatch.setenv('ENABLE_CONSTRAINT_HARNESS', 'true')
     monkeypatch.setenv('ENABLE_UNIFIED_NARRATIVE_BUDGETS', 'false')
-    database = GameDatabase()
+    models.SessionLocal.configure(bind=engine)
     try:
-        yield database
+        yield GameDatabase()
     finally:
-        for session in list(session_store._sessions.values()):
-            session.game_loop.shutdown()
-            # Production shutdown is deliberately non-blocking. Tests must
-            # drain writes before the next fixture rebinds SessionLocal and
-            # reuses game_id=1 in a different temporary database.
-            session.game_loop._daily_postprocessor.shutdown(wait=True, cancel_futures=True)
-        session_store._sessions.clear()
-        engine.dispose()
+        try:
+            for session in list(session_store._sessions.values()):
+                session.game_loop.shutdown()
+                # Production shutdown is deliberately non-blocking. Tests must
+                # drain writes before the next fixture rebinds SessionLocal and
+                # reuses game_id=1 in a different temporary database.
+                session.game_loop._daily_postprocessor.shutdown(wait=True, cancel_futures=True)
+            session_store._sessions.clear()
+        finally:
+            models.SessionLocal.configure(bind=previous)
+            engine.dispose()
 
 
 def test_safe_first_day_reloads_from_file_database_and_owned_api(file_story_database, monkeypatch):

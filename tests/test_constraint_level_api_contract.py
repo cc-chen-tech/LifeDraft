@@ -1,6 +1,6 @@
 """契约测试：约束级别持久化前后端字段一致性。"""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +12,7 @@ from tests.story_commit_fixture import isolated_story_settings  # noqa: F401
 from tests.story_commit_fixture import saved_story
 from tests.story_snapshot_fixture import client as story_client
 from tests.story_snapshot_fixture import db_engine  # noqa: F401
+from tests.story_snapshot_fixture import signed_quality_reader  # noqa: F401
 
 pytestmark = [pytest.mark.api]
 
@@ -50,29 +51,27 @@ def test_patch_settings_route_exists(client: TestClient):
     ), f"Expected 401 or 404, got {response.status_code}"
 
 
-def test_game_state_response_includes_constraint_level(client: TestClient):
+def test_game_state_response_includes_constraint_level(client: TestClient, quality_reader):
     """创建游戏后，GET /api/games/{id} 返回 constraint_level。"""
-    headers = {"Authorization": "Bearer test_token"}
-    with patch("src.api.deps.decode_token", return_value=1):
-        create_resp = client.post(
-            "/api/games",
-            headers=headers,
-            json={
-                "player_name": "契约测试",
-                "life_vision": "测试",
-                "character_settings": {"era": {"name": "现代"}},
-                "language": "zh",
-                "constraint_level": "master",
-            },
-        )
+    _, headers = quality_reader
+    create_resp = client.post(
+        "/api/games",
+        headers=headers,
+        json={
+            "player_name": "契约测试",
+            "life_vision": "测试",
+            "character_settings": {"era": {"name": "现代"}},
+            "language": "zh",
+            "constraint_level": "master",
+        },
+    )
     assert create_resp.status_code == 201
     data = create_resp.json()
     assert "constraint_level" in data
     assert data["constraint_level"] == "master"
 
     game_id = data["game_id"]
-    with patch("src.api.deps.decode_token", return_value=1):
-        load_resp = client.get(f"/api/games/{game_id}", headers=headers)
+    load_resp = client.get(f"/api/games/{game_id}", headers=headers)
     assert load_resp.status_code == 200
     loaded = load_resp.json()
     assert loaded.get("constraint_level") == "master"
