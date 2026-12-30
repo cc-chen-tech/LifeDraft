@@ -185,10 +185,13 @@ def _review_fields(record: dict[str, Any], item: dict[str, Any]) -> None:
 def _weekly_history(player: Any, for_review: bool, excluded: ExcludedRounds) -> list[dict[str, Any]]:
     # The same round can be represented in all three lists. Match by occurrence
     # as well as position for early saves without an explicit round number.
+    from src.game.weekly_records import visible_weekly_history
+
+    view = visible_weekly_history(player)
     rounds: dict[tuple[int, int, int], dict[str, Any]] = {}
     for name in ("round_history", "story_history", "decision_history"):
         seen: dict[tuple[int, int], int] = defaultdict(int)
-        for record in _records(player, name):
+        for record in _records(view if name in view else player, name):
             slot = _weekly_position(record)
             if slot is None:
                 continue

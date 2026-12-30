@@ -455,7 +455,9 @@ class PlayerDataMixin:
         """
         from config.prompts.story_prompts import resolve_protagonist_name
 
-        data = self.to_dict()
+        from src.game.weekly_records import story_view
+
+        data = story_view(self.to_dict())
         # Old saves can retain a session label that differs from the authored hero.
         hero = resolve_protagonist_name(data, data.get("character_settings"), None)
         for field in ("characters", "relationships"):
@@ -472,7 +474,6 @@ class PlayerDataMixin:
             "story_history",
             "four_week_summaries",
             "four_week_rejections",
-            "replaced_weekly_records",
             "yearly_summaries",
             "weekly_summaries",
             "emotional_arc_history",

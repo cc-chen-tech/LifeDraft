@@ -6,6 +6,9 @@ from src.game.daily_timeline import weekly_slot
 from src.services.life_history import weekly_originals
 
 
+_WEEKLY_LISTS = ("round_history", "decision_history", "story_history")
+
+
 def _get(state: Any, key: str, default: Any = None) -> Any:
     # Read locked snapshots as stored. Rehydrating a v1 snapshot can project
     # it onto a different calendar, and a private load marker is never saved.
@@ -66,7 +69,7 @@ def weekly_action_recorded(row: dict[str, Any]) -> bool:
 
 def weekly_history_blocks(state: Any, slot: tuple[int, int]) -> bool:
     """Consult all three records before restoring a menu next to an incomplete draft."""
-    for key in ("round_history", "decision_history", "story_history"):
+    for key in _WEEKLY_LISTS:
         rows = _get(state, key)
         if not isinstance(rows, list):
             continue
@@ -86,9 +89,7 @@ def archive_weekly_drafts(state: Any, slot: tuple[int, int]) -> None:
     def matches(row: Any) -> bool:
         return isinstance(row, dict) and weekly_slot(row.get("week", 0), row.get("round", 0)) == slot
 
-    if not any(matches(row) for row in state.round_history):
-        return
-    for key in ("round_history", "story_history", "decision_history"):
+    for key in _WEEKLY_LISTS:
         records = getattr(state, key)
         live = []
         for position, row in enumerate(records):
@@ -98,4 +99,52 @@ def archive_weekly_drafts(state: Any, slot: tuple[int, int]) -> None:
                 })
             else:
                 live.append(row)
-        records[:] = live
+        if len(live) != len(records):
+            records[:] = live
+
+
+def visible_weekly_history(state: Any) -> dict[str, list[Any]]:
+    """Only filter the open chapter for readers, summaries and model input.
+
+    Even a damaged menu can have readable prose. Keep the original rows in
+    the live state: they also identify replays and bind writes to a save.
+    """
+    from src.game.daily_timeline import is_daily_timeline
+    from src.game.pending_weekly_scene import pending_weekly_scene
+
+    event = _get(state, "current_event_data")
+    body = event.get("event_description") if isinstance(event, dict) else None
+    if not isinstance(body, str) or not body.strip():
+        return {}
+    slot = weekly_slot(_get(state, "week", 0), _get(state, "current_round", 0))
+    if slot is None:
+        return {}
+    if is_daily_timeline(state):
+        timeline = _get(state, "timeline")
+        marker = pending_weekly_scene({"timeline": timeline, "scene_versions": _get(state, "scene_versions")})
+        if (
+            marker is None or marker.physical != slot
+            or marker.day_index != timeline.get("day_index")
+            or marker.story_date != event.get("story_date")
+        ):
+            return {}
+    visible = {}
+    for key in _WEEKLY_LISTS:
+        rows = _get(state, key)
+        if isinstance(rows, list):
+            others = [
+                row for row in rows if not isinstance(row, dict)
+                or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot
+            ]
+            if len(others) != len(rows):
+                visible[key] = others
+    if visible and weekly_history_blocks(state, slot):
+        return {}
+    return visible
+
+
+def story_view(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow view without changing the caller's source identity."""
+    view = {**snapshot, **visible_weekly_history(snapshot)}
+    view.pop("replaced_weekly_records", None)
+    return view
