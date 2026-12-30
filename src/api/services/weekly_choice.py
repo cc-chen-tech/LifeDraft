@@ -8,6 +8,7 @@ from typing import Any, Callable, Optional
 
 from src.ai.models import GameEvent
 from src.ai.story_exceptions import StoryContinuationFailure
+from src.api.services.choice_source import require_choice_receipt, require_choice_source
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE, GenerationSnapshot, _attached, _same_chapter
 from src.api.services.weekly_enrichment import queue_weekly_enrichment
@@ -29,6 +30,7 @@ class WeeklyChoice:
     event_id: Optional[str] = None
     revision: Optional[int] = None
     reconnect: bool = False
+    source_digest: Optional[str] = None
 
     @property
     def entry(self) -> str:
@@ -100,6 +102,14 @@ def saved_weekly_result(
             or result.get("summary") != record.get("summary")
         ):
             raise EventGenerationConflict(STALE)
+        try:
+            require_choice_receipt(
+                game_id, record, data.get("save_branch"), request.source_digest, bare=request.event_id is None,
+            )
+        except ValueError:
+            # The menu can change between the continuation and the final
+            # receipt check. Use the same public conflict as other mismatches.
+            raise EventGenerationConflict(STALE) from None
         response = dict(strip_retired_wealth_keys(result))
         for field in ("effects_applied", "effects_requested"):
             response[field] = normalize_gameplay_effects(response.get(field) or {})
@@ -131,6 +141,9 @@ def settle_weekly_choice(
         allow_unversioned=request.event_id is None and _initial_menu(tx.source),
     ):
         raise ValueError("stale_event_revision")
+    require_choice_source(
+        game_id, event, tx.source.save_branch, request.source_digest, bare=request.event_id is None,
+    )
     if wait is not None:
         wait.source = "generated"
     with (
@@ -161,6 +174,8 @@ def settle_weekly_choice(
             choice_option_index=request.option_index,
             choice_result=deepcopy(result),
         )
+        if request.source_digest is not None:
+            record["choice_source_digest"] = request.source_digest
         # A bare replay can only recover a choice accepted through that same
         # compatibility path. Do not infer it from the index in a new receipt.
         if request.event_id is None:

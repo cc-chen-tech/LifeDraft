@@ -30,11 +30,9 @@ import type {
 } from './types';
 import type { components } from '@/types/api-generated';
 import { resolveApiBase } from './apiBase';
-import { storyBranchHeaders, storySourceDigest } from './storySource';
+import { type ChoiceSource, choiceSourceDigest, storyBranchHeaders, storySourceDigest } from './storySource';
 import { createSSEOperationId } from './sse';
 import { reportDiagnostic } from './remote-log';
-
-type ChoiceSource = Pick<GameEvent, "event_id" | "revision" | "save_branch">;
 
 const API_BASE = resolveApiBase();
 export const LIFE_SUMMARY_REQUEST_TIMEOUT_MS = 30_000;
@@ -653,7 +651,7 @@ export const api = {
     getEnding,
     generateSummary,
     // Synchronous choice methods (non-streaming)
-    makeChoiceSync: (gameId: number, { save_branch, ...data }: ChoiceSource & { option_index: number }, signal?: AbortSignal) =>
+    makeChoiceSync: (gameId: number, data: ChoiceSource & { option_index: number }, signal?: AbortSignal) =>
       fetchJson<{
         story_continuation: string;
         summary: string;
@@ -667,11 +665,11 @@ export const api = {
         transition_text?: string;
       }>(`/games/${gameId}/choice-sync`, {
         method: 'POST',
-        headers: storyBranchHeaders(save_branch),
-        body: JSON.stringify(data),
+        headers: storyBranchHeaders(data.save_branch, choiceSourceDigest(data)),
+        body: JSON.stringify({ option_index: data.option_index, event_id: data.event_id, revision: data.revision }),
         signal,
       }),
-    makeCustomChoiceSync: (gameId: number, { save_branch, ...data }: ChoiceSource & { custom_text: string }, signal?: AbortSignal) =>
+    makeCustomChoiceSync: (gameId: number, data: ChoiceSource & { custom_text: string }, signal?: AbortSignal) =>
       fetchJson<{
         story_continuation: string;
         summary: string;
@@ -683,8 +681,8 @@ export const api = {
         game_over?: boolean;
       }>(`/games/${gameId}/custom-choice-sync`, {
         method: 'POST',
-        headers: storyBranchHeaders(save_branch),
-        body: JSON.stringify(data),
+        headers: storyBranchHeaders(data.save_branch, choiceSourceDigest(data)),
+        body: JSON.stringify({ custom_text: data.custom_text, event_id: data.event_id, revision: data.revision }),
         signal,
       }),
   },

@@ -3,7 +3,6 @@
 import asyncio
 import logging
 import os
-import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -14,6 +13,7 @@ from src.api.deps import (
     branch_replay_only,
     get_current_user_optional,
     require_session as _require_session,
+    requested_story_source,
     story_action_loop,
 )  # noqa: N813
 from src.api.routers.gameplay.sse_helpers import (
@@ -50,15 +50,6 @@ def _is_api_contract_probe(request: Request) -> bool:
     if os.getenv("E2E_CONTRACT_PROBE_FAST") != "1":
         return False
     return request.headers.get("x-e2e-contract-probe") == "1"
-
-
-def _story_source(request: Request) -> Optional[str]:
-    values = request.headers.getlist("X-Story-Source-SHA256")
-    if not values:
-        return None
-    if len(values) != 1 or not re.fullmatch(r"[0-9a-fA-F]{64}", values[0].strip()):
-        raise HTTPException(status_code=400, detail="Invalid X-Story-Source-SHA256")
-    return values[0].strip().lower()
 
 
 def _regeneration_digest(request: Request, game_id: int, user_id: Optional[int]) -> Optional[str]:
@@ -125,7 +116,7 @@ async def regenerate_story(
             detail="API contract probe should not trigger story regeneration",
         )
 
-    source_digest = _story_source(request)
+    source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, regeneration_source=source_digest or "")
     game_loop = session.game_loop
     branch = getattr(game_loop.player_state, "save_branch", None) or "original"
@@ -218,7 +209,7 @@ async def regenerate_story_stream(
             detail="API contract probe should not trigger story regeneration",
         )
 
-    source_digest = _story_source(request)
+    source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, regeneration_source=source_digest or "")
     game_loop = session.game_loop
 

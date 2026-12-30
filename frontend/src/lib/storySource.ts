@@ -11,8 +11,24 @@ export function hasReadableOptions(options: unknown): options is EventOption[] {
 
 // Omission is reserved for legacy clients. An original save and a confirmed
 // rewind may have the exact same event and revision.
-export function storyBranchHeaders(saveBranch?: string) {
-  return { "X-Story-Source-Branch": saveBranch ?? "original" };
+export function storyBranchHeaders(saveBranch?: string, sourceDigest?: string) {
+  return {
+    "X-Story-Source-Branch": saveBranch ?? "original",
+    ...(sourceDigest ? { "X-Story-Source-SHA256": sourceDigest } : {}),
+  };
+}
+
+// A synchronous fallback may only have the receipt captured before streaming.
+export type ChoiceSource = GameEvent | (Pick<GameEvent, "event_id" | "revision" | "save_branch"> & {
+  sourceDigest?: string;
+});
+
+export function choiceSourceDigest(event: ChoiceSource | null): string | undefined {
+  if (typeof event?.event_id !== "string" || !event.event_id.trim() ||
+      typeof event.revision !== "number" || !Number.isSafeInteger(event.revision) || event.revision < 1) return;
+  if (!("story" in event)) return event.sourceDigest;
+  if (typeof event.story !== "string" || !event.story.trim() || !hasReadableOptions(event.options)) return;
+  return storySourceDigest(event);
 }
 
 // Match story_source_digest on the server. Preserve the original line breaks

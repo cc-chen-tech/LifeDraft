@@ -2,7 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { useGameStore, useSessionStore } from "@/stores/useGameStore";
-import { storySourceDigest } from "@/lib/storySource";
+import { choiceSourceDigest, storySourceDigest } from "@/lib/storySource";
 import { streamChoice, streamCustomChoice } from "@/lib/sse";
 import type { StreamActivityKind } from "@/lib/sse";
 import type { EventOption, GameEvent, DailyTimeline } from "@/lib/types";
@@ -87,6 +87,7 @@ function bindChoiceSource(event: GameEvent | null) {
 }
 
 interface ChoiceRecoveryTarget {
+  ownsRun: () => boolean;
   ownsSource: () => boolean;
   operation: ChoiceOperation;
   baseStory: string;
@@ -95,6 +96,7 @@ interface ChoiceRecoveryTarget {
   revision?: number;
   storyDate?: string;
   saveBranch?: string;
+  sourceDigest?: string;
   dayIndex?: number;
   optionTexts?: string[];
   sessionExpired?: boolean;
@@ -128,11 +130,13 @@ export function useChoiceHandler({
   setStoryText,
 }: UseChoiceHandlerParams) {
   const watchdogCleanupRef = useRef<(() => void) | null>(null);
-  const recoveryTargetRef = useRef<ChoiceRecoveryTarget | null>(null);
+  // Undefined permits an initial cursor replay. Null means this run was retired.
+  const recoveryTargetRef = useRef<ChoiceRecoveryTarget | null | undefined>(undefined);
 
   useEffect(() => {
-    recoveryTargetRef.current = null;
+    recoveryTargetRef.current = undefined;
     return () => {
+      recoveryTargetRef.current = null;
       watchdogCleanupRef.current?.();
       invalidateGameplayRun(runTokenRef, abortRef);
     };
@@ -189,7 +193,7 @@ export function useChoiceHandler({
 
     const commitRecoveredSnapshot = (
       snapshot: Awaited<ReturnType<typeof fetchGameplayStateSnapshot>>,
-    ): "complete" | "failed" | "pending" => {
+    ): "complete" | "failed" | "pending" | "conflict" => {
       if (!isLive()) return "pending";
       if (snapshot.playerState?.save_branch !== target.saveBranch) {
         onStoryConflict?.();
@@ -220,6 +224,7 @@ export function useChoiceHandler({
           (target.storyDate && day.story_date !== target.storyDate) ||
           !target.choiceText || day.choice !== target.choiceText
         ) return "failed";
+        if (day.choice_source_digest !== undefined && day.choice_source_digest !== target.sourceDigest) return "conflict";
 
         commitSessionFields(snapshot, isLive);
         if (!isLive()) return "pending";
@@ -346,7 +351,13 @@ export function useChoiceHandler({
         if (!isLive() || lostSource(target)) return;
         const result = commitRecoveredSnapshot(snapshot);
         if (result === "complete") return;
-        if (result === "failed") {
+        if (result === "failed" || result === "conflict") {
+          if (result === "conflict") {
+            // Unconfirmed stream text must not outlive a different source's settlement.
+            recoveryTargetRef.current = null;
+            setStoryText(target.baseStory);
+            onStoryConflict?.();
+          }
           finishFailed();
           return;
         }
@@ -382,13 +393,25 @@ export function useChoiceHandler({
   ): Promise<void> => {
     if (!gameId) return;
 
+    // Only the same pending choice can reuse its source and replay cursor.
+    const replay = operation.kind === "normal" && operation.isRetry;
+    const pending = replay ? recoveryTargetRef.current : undefined;
+    if (pending === null || (replay && useGameStore.getState().gameId !== gameId)) return;
+    if (replay && pending) {
+      if (!pending.ownsRun() || pending.operation.kind !== "normal" ||
+          pending.operation.optionIndex !== operation.optionIndex) return;
+      if (visibleEvent !== undefined && !bindChoiceSource(visibleEvent)()) return;
+      if (lostSource(pending)) return;
+    }
+
     setLoadingOperation("choice");
     watchdogCleanupRef.current?.();
     const run = beginGameplayRun(runTokenRef, abortRef);
     const { controller, isCurrent, isLive } = run;
     const { playerState, storyText, currentEvent: storedEvent } = useGameStore.getState();
     const currentEvent = visibleEvent === undefined ? storedEvent : visibleEvent;
-    const recoveryTarget: ChoiceRecoveryTarget = {
+    const recoveryTarget: ChoiceRecoveryTarget = pending ? { ...pending, ownsRun: isLive } : {
+      ownsRun: isLive,
       ownsSource: bindChoiceSource(currentEvent),
       operation,
       baseStory: storyText ?? "",
@@ -399,10 +422,11 @@ export function useChoiceHandler({
       revision: currentEvent?.revision,
       storyDate: currentEvent?.story_date,
       saveBranch: currentEvent?.save_branch,
+      sourceDigest: choiceSourceDigest(currentEvent),
       dayIndex: playerState?.timeline?.day_index,
       optionTexts: currentEvent?.options?.map(option => option.text),
     };
-    const { baseStory, choiceText, eventId, revision, saveBranch } = recoveryTarget;
+    const { baseStory, choiceText, eventId, revision, saveBranch, sourceDigest } = recoveryTarget;
     recoveryTargetRef.current = recoveryTarget;
     const logPrefix = operation.kind === "normal" ? "handleChoice" : "handleCustomChoice";
 
@@ -496,7 +520,7 @@ export function useChoiceHandler({
           isRetry: operation.kind === "normal" ? operation.isRetry : false,
           sseSucceeded,
           baseStoryText: baseStory,
-          source: { event_id: eventId, revision, save_branch: saveBranch },
+          source: { event_id: eventId, revision, save_branch: saveBranch, sourceDigest },
           signal: controller.signal,
           allowSyncFallback: false,
         },
@@ -658,9 +682,8 @@ export function useChoiceHandler({
     armWatchdog();
     try {
       // A retry may have lost even the first frame after a successful commit.
-      const replay = operation.kind === "normal" && operation.isRetry;
       const options = {
-        signal: controller.signal, eventId, revision, saveBranch,
+        signal: controller.signal, eventId, revision, saveBranch, sourceDigest,
         ...(replay ? { lastEventId: -1 } : {}),
       };
       if (operation.kind === "normal") {

@@ -344,6 +344,7 @@ async function fetchSSEWithRetry(
 
 interface ChoiceStreamOptions {
   signal?: AbortSignal;
+  sourceDigest?: string;
   eventId?: string;
   revision?: number;
   saveBranch?: string;
@@ -353,7 +354,7 @@ interface ChoiceStreamOptions {
 function choiceHeaders(options?: ChoiceStreamOptions) {
   return {
     'Content-Type': 'application/json',
-    ...storyBranchHeaders(options?.saveBranch),
+    ...storyBranchHeaders(options?.saveBranch, options?.sourceDigest),
     ...(options?.lastEventId === undefined ? {} : { 'Last-Event-ID': String(options.lastEventId) }),
   };
 }

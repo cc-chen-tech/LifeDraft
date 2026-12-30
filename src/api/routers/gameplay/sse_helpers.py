@@ -1205,8 +1205,10 @@ def _daily_choice_snapshot(
 def _settle_daily_choice(
     game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
     option_index: int, session: Any = None, reconnect: bool = False,
+    source_digest: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Use the same choice commit boundary for synchronous and SSE requests."""
+    from src.api.services.choice_source import require_choice_receipt, require_choice_source
     from config.feature_flags import get_feature
     from src.database.state_repository import StaleGameState
     from src.services.daily_recommended_prefetch import (
@@ -1233,6 +1235,8 @@ def _settle_daily_choice(
         nonlocal persisted
         if not settling:
             raise ValueError("stale_event_revision")
+        if source_digest is not None:
+            candidate.day_history[-1]["choice_source_digest"] = source_digest
         persisted = get_db().save_game_progress(
             game_id, candidate, expected_state_id=source_id, snapshot_guard=guard,
             commit_guard=story_commit_owner(game_loop, session, game_id),
@@ -1249,6 +1253,11 @@ def _settle_daily_choice(
             not reconnect and event is not None and (event.event_id, event.revision) == (event_id, revision)
         )
         source_id, source = _daily_choice_snapshot(game_loop, game_id, event if settling else None, event_id)
+        prior = next((row for row in reversed(source.day_history) if row.get("event_id") == event_id), None)
+        if prior is not None:
+            require_choice_receipt(game_id, prior, source.save_branch, source_digest)
+        elif settling:
+            require_choice_source(game_id, event, source.save_branch, source_digest)
         require_owner()
         if settling:
             game_loop._daily_postprocess_persist_callback = lambda: _persist_choice_state(game_loop, game_id)
@@ -1284,6 +1293,7 @@ async def stream_choice(
     event_id: Optional[str] = None,
     revision: Optional[int] = None,
     weekly_request: Optional[WeeklyChoice] = None,
+    source_digest: Optional[str] = None,
     source_branch: Optional[str] = None,
 ):
     """Stream progress while the worker runs, then deliver only a verified saved choice."""
@@ -1300,6 +1310,7 @@ async def stream_choice(
             option_index=None if is_custom else option_index,
             custom_text=custom_text if is_custom else None,
             event_id=event_id, revision=revision, reconnect=last_event_id is not None,
+            source_digest=source_digest,
         )
     wait = SubscriberWait(game_loop, "sse", weekly_request.entry) if weekly_request else None
     closed = [False]
@@ -1326,7 +1337,7 @@ async def stream_choice(
             else:
                 result_holder[0] = _settle_daily_choice(
                     game_loop, game_id, event_id=event_id, revision=revision, option_index=option_index,
-                    session=session, reconnect=last_event_id is not None,
+                    session=session, reconnect=last_event_id is not None, source_digest=source_digest,
                 )
         except (ValueError, TypeError, KeyError, EventGenerationConflict) as e:
             if source_branch is None:

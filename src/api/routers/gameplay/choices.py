@@ -19,6 +19,7 @@ from src.api.deps import (
     get_current_user_optional,
     get_db,
     require_session as _require_session,
+    requested_story_source,
     story_action_loop,
 )  # noqa: N813
 from src.api.routers.gameplay.events import _parse_last_event_id
@@ -132,7 +133,7 @@ def _restore_current_event_if_needed(
 def _weekly_request(
     game_loop: Any, game_id: int, user_id: Optional[int],
     req: Union[MakeChoiceRequest, CustomChoiceRequest], cursor: Optional[int] = None,
-    *, bound_owner: Optional[GameLoopSession], sync: bool = False,
+    *, bound_owner: Optional[GameLoopSession], source_digest: Optional[str], sync: bool = False,
 ) -> WeeklyChoice:
     try:
         _restore_current_event_if_needed(game_loop, game_id, user_id, bound_owner=bound_owner)
@@ -151,7 +152,7 @@ def _weekly_request(
         custom_text=req.custom_text if isinstance(req, CustomChoiceRequest) else None,
         event_id=req.event_id,
         revision=req.revision,
-        reconnect=cursor is not None,
+        reconnect=cursor is not None, source_digest=source_digest,
     )
 
 
@@ -166,12 +167,13 @@ async def make_choice(
 
     Supports reconnection via Last-Event-ID header for mobile network resilience.
     """
+    source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, story_request=request)
     game_loop, source_branch = story_action_loop(session, request)
     daily_mode = is_daily_timeline(game_loop.player_state)
     last_event_id = _parse_last_event_id(request)
     weekly = None if daily_mode else _weekly_request(
-        game_loop, game_id, user_id, req, last_event_id, bound_owner=session,
+        game_loop, game_id, user_id, req, last_event_id, bound_owner=session, source_digest=source_digest,
     )
 
     if (game_loop.current_event is not None
@@ -192,7 +194,7 @@ async def make_choice(
             last_event_id,
             event_id=req.event_id,
             revision=req.revision,
-            weekly_request=weekly,
+            weekly_request=weekly, source_digest=source_digest,
             source_branch=source_branch,
         ),
         media_type="text/event-stream",
@@ -215,13 +217,14 @@ async def make_custom_choice(
 
     Supports reconnection via Last-Event-ID header for mobile network resilience.
     """
+    source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, story_request=request)
     game_loop, source_branch = story_action_loop(session, request)
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
     last_event_id = _parse_last_event_id(request)
     weekly = _weekly_request(
-        game_loop, game_id, user_id, req, last_event_id, bound_owner=session,
+        game_loop, game_id, user_id, req, last_event_id, bound_owner=session, source_digest=source_digest,
     )
 
     return StreamingResponse(
@@ -233,7 +236,7 @@ async def make_custom_choice(
             last_event_id,
             is_custom=True,
             custom_text=req.custom_text,
-            weekly_request=weekly,
+            weekly_request=weekly, source_digest=source_digest,
             source_branch=source_branch,
         ),
         media_type="text/event-stream",
@@ -278,11 +281,12 @@ async def make_choice_sync(
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Process a player choice (non-streaming fallback for mobile)."""
+    source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, story_request=request)
     game_loop, source_branch = story_action_loop(session, request)
     daily_mode = is_daily_timeline(game_loop.player_state)
     weekly = None if daily_mode else _weekly_request(
-        game_loop, game_id, user_id, req, bound_owner=session, sync=True,
+        game_loop, game_id, user_id, req, bound_owner=session, source_digest=source_digest, sync=True,
     )
 
     if (game_loop.current_event is not None
@@ -297,7 +301,7 @@ async def make_choice_sync(
         with _get_game_state_lock(game_id):
             return _settle_daily_choice(
                 game_loop, game_id, event_id=req.event_id, revision=req.revision,
-                option_index=req.option_index, session=session,
+                option_index=req.option_index, session=session, source_digest=source_digest,
             )
 
     try:
@@ -317,12 +321,13 @@ async def make_custom_choice_sync(
     user_id: Optional[int] = Depends(get_current_user_optional),
 ):
     """Process a custom player choice (non-streaming fallback for mobile)."""
+    source_digest = requested_story_source(request)
     session = _require_session(game_id, user_id, story_request=request)
     game_loop, source_branch = story_action_loop(session, request)
 
     if is_daily_timeline(game_loop.player_state):
         raise HTTPException(status_code=409, detail="custom_choice_disabled")
     weekly = _weekly_request(
-        game_loop, game_id, user_id, req, bound_owner=session, sync=True,
+        game_loop, game_id, user_id, req, bound_owner=session, source_digest=source_digest, sync=True,
     )
     return await _weekly_choice_sync(game_loop, game_id, session, weekly, source_branch)

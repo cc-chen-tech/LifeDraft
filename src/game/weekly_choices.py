@@ -15,6 +15,14 @@ from src.game.daily_timeline import is_daily_timeline
 _WEEKLY_SLOT = TypeAdapter(tuple[int, int])
 
 
+def weekly_slot(week: Any, current_round: Any) -> Optional[tuple[int, int]]:
+    """Use the same integer conversion as PlayerState for legacy weekly coordinates."""
+    try:
+        return _WEEKLY_SLOT.validate_python((week, current_round))
+    except ValueError:
+        return None
+
+
 def conflicting_weekly_menu(previous: Any, state: Any) -> bool:
     """A version can identify only one set of playable actions in a chapter."""
     if not isinstance(previous, dict) or is_daily_timeline(previous) or is_daily_timeline(state):
@@ -25,7 +33,7 @@ def conflicting_weekly_menu(previous: Any, state: Any) -> bool:
     try:
         # Match PlayerState's integer coercion for string coordinates. A
         # timeline_version marker alone does not make a saved game daily.
-        slot = _WEEKLY_SLOT.validate_python((previous.get("week", 0), previous.get("current_round", 0)))
+        slot = weekly_slot(previous.get("week", 0), previous.get("current_round", 0))
         if slot != (state.week, state.current_round):
             return False
         old = GameEvent.model_validate(before)

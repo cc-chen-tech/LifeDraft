@@ -21,6 +21,15 @@ logger = logging.getLogger(__name__)
 _STORY_BRANCH = "X-Story-Source-Branch"
 
 
+def requested_story_source(request: Request) -> Optional[str]:
+    values = request.headers.getlist("X-Story-Source-SHA256")
+    if not values:
+        return None
+    if len(values) != 1 or not re.fullmatch(r"[0-9a-fA-F]{64}", values[0].strip()):
+        raise HTTPException(status_code=400, detail="Invalid X-Story-Source-SHA256")
+    return values[0].strip().lower()
+
+
 def requested_story_branch(request: Request) -> Optional[str]:
     """An event ID, its prose and its options can survive a rewind unchanged."""
     values = request.headers.getlist(_STORY_BRANCH)

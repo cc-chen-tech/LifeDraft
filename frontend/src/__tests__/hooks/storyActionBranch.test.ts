@@ -3,9 +3,14 @@ import { createElement } from "react";
 import PlayPage from "@/app/play/page";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { startLoopback } from "@/__tests__/helpers/loopback";
+import { beginGameplayRun } from "@/hooks/game/gameplayRun";
+import { handleFallbackChoice } from "@/hooks/game/choiceUtils";
+import { prepareGameSnapshot } from "@/stores/useSessionStore";
+import type { GameEvent, GameStateResponse } from "@/lib/types";
 import { useChoiceHandler } from "@/hooks/game/useChoiceHandler";
 import type { Phase } from "@/hooks/game/usePhaseManager";
 import api from "@/lib/api";
+import { storySourceDigest } from "@/lib/storySource";
 import { useGameStore, useSessionStore } from "@/stores/useGameStore";
 
 const old = "a".repeat(32);
@@ -15,12 +20,17 @@ const choice = "查看粮道";
 const story = "于谦登上城楼。";
 const options = [{ text: choice }, { text: "回家" }];
 const event = { ...version, story, options };
-const calls: Array<{ path: string; branch?: string | string[]; cursor?: string | string[]; body: string }> = [];
+// Server SHA-256 fixtures, including the original option order and branch.
+const weeklyDigest = "182a3cbbdb124f3b8fe0ea9f682d0182bcf0a3fb17fd404e2d0f4817c1bf51c3";
+const calls: Array<{
+  path: string; branch?: string | string[]; cursor?: string | string[]; digest?: string | string[]; body: string;
+}> = [];
 const nextTimeline = { version: 2, day_index: 2, current_date: "1449-10-12" };
 let mode: "assistant-edit" | "weekly-stale" | "expired-one" | "expired-blank" | "daily-edit-refresh" | "weekly-edit-refresh" | "weekly-ending" | "daily-rewind" | "daily-rewind-pending" | "daily-rewind-ending" | "expired-unavailable" | "daily-complete" | "weekly-complete" | "expired" | "expired-receipt" | "expired-ending" | "expired-invalid" |
   "expired-defaults" | "expired-absent" | "expired-effects" | "expired-incomplete" | "expired-missing" | "expired-options" | "expired-story" | "empty" | "conflict" | "sync";
 let savedBranch: string;
 let readError: number | undefined;
+let settled: { source: GameEvent; digest?: string } | undefined;
 const revised = {
   ...version, event_description: "于谦走下城楼。", revision: 4, options: [options[0], { text: "去驿站" }],
 };
@@ -41,7 +51,10 @@ const server = createServer(async (req, res) => {
   }
   let body = "";
   for await (const chunk of req) body += chunk;
-  calls.push({ path, body, branch: req.headers["x-story-source-branch"], cursor: req.headers["last-event-id"] });
+  calls.push({
+    path, body, branch: req.headers["x-story-source-branch"], cursor: req.headers["last-event-id"],
+    digest: req.headers["x-story-source-sha256"],
+  });
   if (pendingRead?.choiceStream !== undefined && (path === "/choice" || path === "/custom-choice")) {
     const read = pendingRead;
     pendingRead = undefined;
@@ -105,6 +118,19 @@ const server = createServer(async (req, res) => {
         player_state: { save_branch: savedBranch, player_name: "于谦", character_settings: {}, day_history: [], timeline },
       }));
     }
+    if (settled?.source.story_date) {
+      return void res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
+        game_id: 17, current_event: null,
+        player_state: {
+          save_branch: savedBranch, timeline: nextTimeline,
+          day_history: [{
+            ...version, day_index: 1, story_date: settled.source.story_date,
+            event_description: settled.source.story, options: settled.source.options,
+            choice, choice_option_index: 0, choice_source_digest: settled.digest,
+          }],
+        },
+      }));
+    }
     const continuation = "他展开舆图。";
     const result = { story_continuation: continuation, summary: "巡查粮道" };
     const custom = calls[0].path === "/custom-choice";
@@ -113,7 +139,8 @@ const server = createServer(async (req, res) => {
       "expired-one", "expired-blank", "expired-absent", "expired-effects", "expired-defaults",
     ].includes(mode);
     const record = {
-      ...version, ...result, event_description: story, choice: mode === "expired-invalid" ? "别的选择" : choice,
+      ...version, ...result, event_description: settled?.source.story ?? story,
+      choice: mode === "expired-invalid" ? "别的选择" : choice, choice_source_digest: settled?.digest,
       is_custom: custom, choice_option_index: custom ? null : 0,
       choice_result: result, week: 1, round: 2,
     };
@@ -133,7 +160,7 @@ const server = createServer(async (req, res) => {
         ...(mode === "daily-complete" ? { timeline: nextTimeline } : {}),
         round_history: mode === "expired-missing" || pending ? [] : [record],
         resume_view: mode === "expired-missing" || pending ? null : {
-          phase: mode === "expired-ending" ? "ending" : "result", completed_week: 1, completed_round: 2, story_text: story + "\n\n" + continuation,
+          phase: mode === "expired-ending" ? "ending" : "result", completed_week: 1, completed_round: 2, story_text: record.event_description + "\n\n" + continuation,
         },
       },
     }));
@@ -148,7 +175,8 @@ const server = createServer(async (req, res) => {
       .end("event: complete\ndata: " + JSON.stringify(result) + "\n\n");
   }
   if (mode === "sync") return void res.writeHead(200, { "Content-Type": "application/json" }).end("{}");
-  if (mode === "empty") return void res.writeHead(200, { "Content-Type": "text/event-stream" }).end();
+  if (mode === "empty") return void res.writeHead(200, { "Content-Type": "text/event-stream" })
+    .end(settled && !settled.source.story_date ? 'event: story\ndata: "尚未确认的片段"\n\n' : "");
   res.writeHead(mode.startsWith("expired") && calls.length === 1 ? 404 : 409).end();
 });
 
@@ -157,6 +185,7 @@ beforeAll(async () => { stop = await startLoopback(server, { drainOnClose: true 
 afterAll(async () => { await stop(); });
 beforeEach(() => {
   calls.length = 0;
+  settled = undefined;
   readError = undefined;
   pendingRead = undefined;
   savedBranch = restored;
@@ -168,19 +197,169 @@ beforeEach(() => {
 
 function reader() {
   const store = useGameStore.getState();
-  const ui: { phase: Phase } = { phase: "options" };
+  const ui: { phase: Phase; conflict: boolean } = { phase: "options", conflict: false };
   const params: Parameters<typeof useChoiceHandler>[0] = {
     gameId: 17, visibleEvent: store.currentEvent, runTokenRef: { current: 0 }, abortRef: { current: null }, generatingRef: { current: false },
     setPhase: next => { ui.phase = typeof next === "function" ? next(ui.phase) : next; },
+    onStoryConflict: () => { ui.conflict = true; },
     setStoryText: store.setStoryText, appendStoryText: store.appendStoryText,
     setCurrentEvent: store.setCurrentEvent, setGameOver: store.setGameOver,
     setConnectionStatus: () => {}, setReconnectAttempt: () => {}, setTransport: () => {},
     setLoadingOperation: () => {}, setLoadingIdentity: () => {}, setSummaryText: () => {},
     setOptions: () => {}, setProcessing: () => {}, setRoundSummary: () => {},
   };
-  const { result } = renderHook(() => useChoiceHandler(params));
-  return { result, ui };
+  const { result, rerender } = renderHook((props: typeof params) => useChoiceHandler(props), { initialProps: params });
+  return { result, ui, params, rerender };
 }
+
+it.each(["normal", "custom", "replay"])("binds %s to the displayed daily save, including option metadata", async kind => {
+  mode = "conflict";
+  const snapshot = prepareGameSnapshot({
+    game_id: 17, player_state: { save_branch: old },
+    current_event: {
+      ...version, story_date: "1449-10-11", event_description: story,
+      options: [
+        { text: choice, likely_choice: true, effects: { mood: 2, energy: -1 }, transition_text: "先看看" },
+        { text: "回家", transition_text: "" },
+      ],
+    },
+  } as GameStateResponse);
+  useGameStore.setState({ currentEvent: snapshot.event });
+  const { result } = reader();
+  const visible = result.current;
+  act(() => useGameStore.setState({ currentEvent: { ...event, story: "已改写。", save_branch: restored } }));
+  await act(() => kind === "custom" ? visible.handleCustomChoice(choice) : visible.handleChoice(0, kind === "replay"));
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    path: kind === "custom" ? "/custom-choice" : "/choice", branch: old,
+    cursor: kind === "replay" ? "-1" : undefined,
+    digest: "30584a8231dd99d32cfb9781b1fcfa4b029d15d8858ebb3ccb5c2ae69139a6f0",
+  });
+  expect(JSON.parse(calls[0].body)).toEqual({
+    ...version, ...(kind === "custom" ? { custom_text: choice } : { option_index: 0 }),
+  });
+});
+
+it("keeps a pending request and cursor together when the same event is reloaded", async () => {
+  mode = "conflict";
+  const { result, params, rerender } = reader();
+  await act(() => result.current.handleChoice(0));
+  const reloaded = { ...event, save_branch: old };
+  act(() => useGameStore.setState({ currentEvent: reloaded }));
+  rerender({ ...params, visibleEvent: reloaded });
+  await act(() => result.current.handleChoice(0, true));
+  expect(calls.map(x => [x.branch, x.digest, x.cursor])).toEqual([
+    [old, weeklyDigest, undefined], [old, weeklyDigest, "-1"],
+  ]);
+  expect(calls[1].body).toBe(calls[0].body);
+});
+
+it.each([
+  [{ ...event, save_branch: restored }, "a90a4bd7cda6c8f9d78799708135df19602bb2c52492fe80ff0d47fcada3a90d"],
+  [{ ...event, save_branch: old, story: "于谦走下城楼。" }, "c3053ec4ec1a5b0d0b2fb97e12e1df9839fc26f7fb07b85355a7158545102de3"],
+] as const)("does not replay a pending choice on a different source (%j)", async (newer, digest) => {
+  mode = "conflict";
+  const { result, params, rerender } = reader();
+  await act(() => result.current.handleChoice(0));
+  act(() => useGameStore.setState({ currentEvent: newer }));
+  rerender({ ...params, visibleEvent: newer });
+  await act(() => result.current.handleChoice(0, true));
+  expect(calls).toHaveLength(1);
+  await act(() => result.current.handleChoice(0, true));
+  expect(calls).toHaveLength(1);
+  await act(() => result.current.handleChoice(0));
+  expect(calls.map(x => [x.branch, x.digest, x.cursor])).toEqual([
+    [old, weeklyDigest, undefined], [newer.save_branch, digest, undefined],
+  ]);
+});
+
+it("ignores a replay from a retired request without interrupting the next run", async () => {
+  mode = "conflict";
+  const { result, params } = reader();
+  await act(() => result.current.handleChoice(0));
+  const next = beginGameplayRun(params.runTokenRef, params.abortRef);
+  await act(() => result.current.handleChoice(0, true));
+  expect(next.isLive()).toBe(true);
+  expect(calls).toHaveLength(1);
+});
+
+it("drops a late retry callback after switching to another game", async () => {
+  mode = "conflict";
+  const { result, params, rerender } = reader();
+  const first = result.current.handleChoice;
+  await act(() => first(0));
+  act(() => useGameStore.setState({ gameId: 18 }));
+  rerender({ ...params, gameId: 18 });
+  const next = beginGameplayRun(params.runTokenRef, params.abortRef);
+  await act(() => first(0, true));
+  expect(next.isLive()).toBe(true);
+  expect(calls).toHaveLength(1);
+});
+
+it("a detached callback cannot replay a newer click with the same option index", async () => {
+  mode = "conflict";
+  const { result, params, rerender } = reader();
+  const first = result.current.handleChoice;
+  await act(() => first(0));
+  const next = { ...event, save_branch: restored };
+  act(() => useGameStore.setState({ currentEvent: next }));
+  rerender({ ...params, visibleEvent: next });
+  await act(() => result.current.handleChoice(0));
+  await act(() => first(0, true));
+  expect(calls.map(x => [x.branch, x.cursor])).toEqual([[old, undefined], [restored, undefined]]);
+});
+
+it.each([false, true])("uses the captured sync fallback source (custom=%s)", async custom => {
+  mode = "conflict";
+  const { params } = reader();
+  const source = { ...version, save_branch: old, sourceDigest: weeklyDigest };
+  act(() => useGameStore.setState({ currentEvent: { ...event, revision: 4, save_branch: restored } }));
+  await handleFallbackChoice(17, {
+    source, sseSucceeded: false, isRetry: false, ...(custom ? { customText: choice } : { optionIndex: 0 }),
+  }, { ...params, gameId: 17 }, "choice");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({
+    path: custom ? "/custom-choice-sync" : "/choice-sync", branch: old, digest: weeklyDigest,
+  });
+  expect(JSON.parse(calls[0].body)).toEqual({
+    ...version, ...(custom ? { custom_text: choice } : { option_index: 0 }),
+  });
+});
+
+it("binds direct synchronous choices to their event without sending the story or menu", async () => {
+  mode = "sync";
+  const source = { ...event, save_branch: old };
+  await api.gameplay.makeChoiceSync(17, { ...source, option_index: 1 });
+  await api.gameplay.makeCustomChoiceSync(17, { ...source, custom_text: choice });
+  expect(calls.map(x => JSON.parse(x.body))).toEqual([
+    { ...version, option_index: 1 }, { ...version, custom_text: choice },
+  ]);
+  expect(calls.map(x => [x.branch, x.digest])).toEqual([[old, weeklyDigest], [old, weeklyDigest]]);
+});
+
+it("never adopts a newer page version for an unversioned sync fallback", async () => {
+  mode = "conflict";
+  const { params } = reader();
+  await handleFallbackChoice(17, {
+    optionIndex: 0, sseSucceeded: false, isRetry: false,
+  }, { ...params, gameId: 17 }, "choice");
+  expect(calls).toHaveLength(1);
+  expect(JSON.parse(calls[0].body)).toEqual({ option_index: 0 });
+  expect(calls[0].digest).toBeUndefined();
+});
+
+it.each<[Partial<GameEvent>, string | undefined]>([
+  [{ options: options.slice(0, 1) }, "dbb52cedd19ada303f9ebab5a93d43199d8fa16ebddefc2f4c78d8fe4160ca8d"],
+  [{ revision: undefined }, undefined], [{ revision: 0 }, undefined], [{ event_id: " " }, undefined],
+  [{ story: " " }, undefined], [{ options: [options[0], { text: " " }] }, undefined],
+])("only fingerprints readable versioned choices (%j)", async (patch, expected) => {
+  mode = "conflict";
+  useGameStore.setState({ currentEvent: { ...event, save_branch: old, ...patch } });
+  const { result } = reader();
+  await act(() => result.current.handleChoice(0));
+  expect(calls).toHaveLength(1);
+  expect(calls[0].digest).toBe(expected);
+});
 
 it("never borrows a new branch for an older rendered choice callback", async () => {
   mode = "conflict";
@@ -190,6 +369,7 @@ it("never borrows a new branch for an older rendered choice callback", async () 
   act(() => useGameStore.setState({ currentEvent: { ...event, save_branch: restored } }));
   await act(() => choose(0));
   expect(calls.map(x => [x.path, x.branch])).toEqual([["/choice", "original"]]);
+  expect(calls[0].digest).toBe("258c8bfdf59a95932f075913f15ccfa0128bec37c6f41717fcce718066b2119e");
 });
 
 it.each([false, true])("binds the visible choice even after player state refresh (custom=%s)", async custom => {
@@ -221,6 +401,7 @@ it.each([false, true])("restores options on a matching 404 and only submits on a
   expect(calls.map(x => x.path)).toEqual([path, "", path]);
   expect(calls.filter(x => x.path).map(x => [x.branch, x.cursor])).toEqual([[old, undefined], [old, undefined]]);
   expect(calls[0].body).toEqual(calls[2].body);
+  expect(calls.map(x => x.digest)).toEqual([weeklyDigest, undefined, weeklyDigest]);
 });
 
 it.each([401, 403, 404, 409])("stops disconnected choice recovery on GET %s", async status => {
@@ -282,6 +463,53 @@ it.each([
   expect(ui.phase).toBe(expected);
   expect(useGameStore.getState().storyText).toBe(story + "\n\n他展开舆图。");
   expect(useGameStore.getState().currentEvent).toBeNull();
+});
+
+describe.each(["expired-receipt", "empty"] as const)("read-only choice receipts after %s", response => {
+  describe.each(["daily", "weekly", "custom"])("%s", route => {
+    it.each(["body", "effects", "matching", "legacy"])("checks the submitted source against %s", async variant => {
+      mode = response;
+      savedBranch = old;
+      const daily = route === "daily";
+      const displayed = { ...event, save_branch: old, story_date: daily ? "1449-10-11" : undefined };
+      const source = {
+        ...displayed,
+        story: variant === "body" ? story + "天色转暗。" : story,
+        options: variant === "effects" ? [{ ...options[0], effects: { mood: -3 } }, options[1]] : options,
+      };
+      settled = { source, digest: variant === "legacy" ? undefined : storySourceDigest(source) };
+      useSessionStore.setState({
+        gameId: 17, playerState: { ...useGameStore.getState().playerState!, save_branch: old },
+      });
+      useGameStore.getState().setCurrentEvent(displayed);
+      const before = useGameStore.getState().playerState;
+      const { result, ui } = reader();
+      let nextDay = 0;
+      const advance = () => { nextDay++; };
+      window.addEventListener("story2:generate-next-day", advance);
+      try {
+        await act(() => route === "custom" ? result.current.handleCustomChoice(choice) : result.current.handleChoice(0));
+      } finally {
+        window.removeEventListener("story2:generate-next-day", advance);
+      }
+      expect(calls.map(x => x.path)).toEqual([route === "custom" ? "/custom-choice" : "/choice", ""]);
+      expect(calls[0].digest).toBe(storySourceDigest(displayed));
+      const conflict = variant === "body" || variant === "effects";
+      expect(ui.phase).toBe(conflict ? "error" : daily ? "loading" : "result");
+      expect(ui.conflict).toBe(conflict);
+      expect(nextDay).toBe(daily && !conflict ? 1 : 0);
+      if (conflict) {
+        expect(useGameStore.getState().playerState).toBe(before);
+        expect(useGameStore.getState().currentEvent).toEqual(displayed);
+        expect(useGameStore.getState().storyText).toBe(story);
+        await act(() => result.current.handleChoice(0, true));
+        expect(calls).toHaveLength(2);
+      } else {
+        expect(useGameStore.getState().currentEvent).toBeNull();
+        expect(useGameStore.getState().storyText).toBe(daily ? "" : story + "\n\n他展开舆图。");
+      }
+    });
+  });
 });
 
 it("recovers a same-branch receipt by GET when the connection closes before frame zero", async () => {
@@ -368,6 +596,7 @@ it("sends the source on sync choices and edits without putting a branch in the p
   await api.story.rewrite(17, { ...source, full_story: story, user_instruction: "写得更具体", language: "zh" });
   await api.gameplay.makeChoiceSync(17, { ...version, option_index: 0 });
   expect(calls.map(x => x.branch)).toEqual([old, old, old, "original"]);
+  expect(calls.map(x => x.digest)).toEqual([undefined, undefined, undefined, undefined]);
   for (const call of calls) expect(JSON.parse(call.body)).not.toHaveProperty("save_branch");
 });
 

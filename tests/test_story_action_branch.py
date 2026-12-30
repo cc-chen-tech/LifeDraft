@@ -1696,6 +1696,25 @@ async def test_bound_delivery_keeps_the_replacement_owner_during_the_last_branch
 async def test_busy_branch_read_keeps_receipt_and_reports_retryable_stream_error(
     request, daily, route, provider, legacy,
 ):
+    await _busy_choice_or_branch_read(request, daily, route, provider, legacy)
+
+
+@pytest.mark.parametrize("daily,route,provider", [
+    (True, "choice", REGULAR),
+    (True, "choice-sync", REGULAR),
+    (False, "choice", REGULAR),
+    (False, "choice-sync", REGULAR),
+    (False, "custom-choice", CUSTOM_REPLY),
+    (False, "custom-choice-sync", CUSTOM_REPLY),
+], indirect=["provider"])
+@pytest.mark.parametrize("history", ["game_states", "games"])
+async def test_busy_legacy_menu_lookup_preserves_committed_receipt(
+    request, daily, route, provider, history,
+):
+    await _busy_choice_or_branch_read(request, daily, route, provider, True, history=history)
+
+
+async def _busy_choice_or_branch_read(request, daily, route, provider, legacy, *, history=None):
     sink = request.getfixturevalue("delivered") if "choice" not in route else None
     engine = request.getfixturevalue("db_engine")
     with game_session(daily) as (game, user, _):
@@ -1706,7 +1725,7 @@ async def test_busy_branch_read_keeps_receipt_and_reports_retryable_stream_error
             operation = str(uuid4())
             digest = None if legacy else story_source_digest(owner.game_loop.current_event)
             # Sync regeneration checks the branch once more when reserving the ID.
-            delivery_read = 3 if route == "regenerate" else 2
+            delivery_read = 1 if history else (3 if route == "regenerate" else 2)
 
             async def submit(*, replay=False):
                 if route.startswith("regenerate"):
@@ -1723,9 +1742,16 @@ async def test_busy_branch_read_keeps_receipt_and_reports_retryable_stream_error
             lock = engine.raw_connection()
             reads = 0
 
-            def block_delivery(connection, cursor, statement, *args):
+            def block_delivery(connection, cursor, statement, parameters, *args):
                 nonlocal reads
-                if "FROM game_states" in statement and "JSON_EXTRACT" in statement:
+                # The history scan also extracts save_branch. Lock exactly
+                # the requested read, keeping the branch check independent.
+                table = history or "game_states"
+                menu_read = "current_event_data" in str(parameters)
+                if (
+                    f"FROM {table}" in statement and "JSON_EXTRACT" in statement
+                    and menu_read == bool(history)
+                ):
                     reads += 1
                     if reads == delivery_read:
                         connection.connection.driver_connection.execute("PRAGMA busy_timeout=10")

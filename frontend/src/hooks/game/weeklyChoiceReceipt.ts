@@ -1,6 +1,7 @@
 interface WeeklyTarget {
   eventId?: string;
   revision?: number;
+  sourceDigest?: string;
   choiceText: string;
   operation: { kind: "normal"; optionIndex: number } | { kind: "custom" };
 }
@@ -13,7 +14,7 @@ export function checkWeeklyReceipt(
   current: { event_id?: string; revision?: number } | null,
   last: SavedRecord | undefined,
   resume: SavedRecord | null,
-): "complete" | "pending" | "failed" {
+): "complete" | "pending" | "failed" | "conflict" {
   if (current) {
     return current.event_id === target.eventId && current.revision === target.revision
       ? "pending"
@@ -22,6 +23,7 @@ export function checkWeeklyReceipt(
   const visible = resume?.phase === "result" || resume?.phase === "summary" || resume?.phase === "ending";
   if (!last) return visible ? "failed" : "pending";
   if (last.choice !== target.choiceText) return "failed";
+  if (last.choice_source_digest !== undefined && last.choice_source_digest !== target.sourceDigest) return "conflict";
 
   // Old saves without versioned events can only be matched to their last round.
   if (target.eventId == null && target.revision == null && last.event_id == null && last.revision == null) {
