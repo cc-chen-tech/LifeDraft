@@ -42,7 +42,8 @@ from src.game.story_origin import (StoryOriginLocked,
                                    StoryOriginRevisionConflict,
                                    canonical_story_settings,
                                    rebase_draft_story_origin,
-                                   refresh_draft_profile)
+                                   refresh_draft_profile,
+                                   refresh_draft_relationships)
 from src.utils.legacy_data import strip_retired_wealth_keys
 from src.utils.language import detect_language_from_state
 
@@ -583,6 +584,7 @@ async def update_character_settings(
         if req.life_vision is not None:
             updated_state["life_vision"] = req.life_vision
         profile_refreshed = refresh_draft_profile(state_data, updated_state)
+        roster_refreshed = refresh_draft_relationships(state_data, updated_state)
         player_state = PlayerState.from_dict(updated_state)
 
         try:
@@ -606,6 +608,10 @@ async def update_character_settings(
         )
         if settings_changed and game_session and game_session.game_loop and game_session.game_loop.player_state:
             game_session.game_loop.player_state.character_settings = merged_settings
+            if roster_refreshed:
+                game_session.game_loop.player_state.relationships = player_state.relationships
+                game_session.game_loop.player_state.characters = player_state.characters
+                game_session.game_loop.player_state.draft_cast_members = player_state.draft_cast_members
             if profile_refreshed:
                 game_session.game_loop.player_state.continuity_ledger = player_state.continuity_ledger
             if req.player_name is not None and req.player_name.strip():
