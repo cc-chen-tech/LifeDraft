@@ -66,11 +66,22 @@ def _format_utc_timestamp(value: Optional[datetime]) -> Optional[str]:
 
 def _deep_merge_dicts(existing: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     """Merge nested character settings without dropping unrelated existing fields."""
+    current, patch = existing.get("traits"), updates.get("traits")
+    if "traits" in existing and not isinstance(current, dict) and isinstance(patch, dict):
+        # Older saves keep personality directly in traits. Promote that field
+        # before merging interests, including an explicit clear. Missing traits
+        # must still allow a legacy personality card to supply its description.
+        previous = current if isinstance(current, (str, list)) else None
+        existing = {**existing, "traits": {"personality": previous}}
+    return _merge_nested_fields(existing, updates)
+
+
+def _merge_nested_fields(existing: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(existing)
     for key, value in updates.items():
         current_value = merged.get(key)
         if isinstance(current_value, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge_dicts(current_value, value)
+            merged[key] = _merge_nested_fields(current_value, value)
         else:
             merged[key] = value
     return merged

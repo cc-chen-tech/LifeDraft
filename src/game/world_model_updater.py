@@ -469,6 +469,7 @@ class WorldModelUpdater:
 
         try:
             from src.ai.profile_synthesizer import ProfileSynthesizer
+            from src.ai.prompt_sanitizer import companion_personalities, protagonist_personality
 
             current_week = player_state.week
             wm_data = player_state.world_model_data
@@ -491,6 +492,8 @@ class WorldModelUpdater:
             char_evidence: Dict[str, List[str]] = {}
             protagonist_name = player_state.player_name or "主角"
 
+            cs = player_state.character_settings or {}
+            companions = companion_personalities(cs)
             for r in week_rounds:
                 story = r.get("event_description", "")
                 continuation = r.get("story_continuation", "")
@@ -500,11 +503,8 @@ class WorldModelUpdater:
                 all_chars = set()
                 all_chars.add(protagonist_name)
 
-                cs = player_state.character_settings or {}
-                key_people = cs.get("relationships", {}).get("key_people", [])
-                for person in key_people:
-                    p_name = person.get("name", "")
-                    if p_name and p_name in full_text:
+                for p_name, _ in companions:
+                    if p_name in full_text:
                         all_chars.add(p_name)
 
                 for char_name in player_state.characters.keys():
@@ -538,28 +538,15 @@ class WorldModelUpdater:
             sorted_chars = sorted(eligible.items(), key=lambda x: -len(x[1]))[:3]
 
             # 4. Synthesize profiles for eligible characters in parallel
-            cs = player_state.character_settings or {}
             synthesizer = ProfileSynthesizer(ai_client)
 
             def _synthesize_one(char_name: str, evidence_list: list) -> tuple:
                 """Synthesize profile for a single character. Returns (name, profile) or (name, None)."""
                 try:
-                    traits: list = []
-                    if char_name == protagonist_name:
-                        personality = cs.get("personality", {})
-                        raw_traits = personality.get("traits", [])
-                        if isinstance(raw_traits, list):
-                            traits = raw_traits
-                        elif isinstance(raw_traits, str):
-                            traits = [raw_traits]
-                    else:
-                        for person in cs.get("relationships", {}).get("key_people", []):
-                            if person.get("name") == char_name:
-                                p = person.get("personality", "")
-                                if p:
-                                    traits = [p]
-                                break
-
+                    traits = (
+                        protagonist_personality(cs) if char_name == protagonist_name
+                        else next((items for name, items in companions if name == char_name), [])
+                    )
                     existing = profiles.get(char_name)
                     existing_dict = existing if isinstance(existing, dict) else None
 
