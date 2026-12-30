@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
-from src.game.daily_timeline import weekly_slot
+from src.game.daily_timeline import legacy_position_day_index, weekly_slot
 from src.services.life_history import weekly_originals
 
 
@@ -142,6 +142,49 @@ def weekly_draft_scene_key(
     return None
 
 
+def _mirrors_original(day: dict[str, Any], row: dict[str, Any]) -> bool:
+    # Some calendars omitted a draft or retained an independently answered copy.
+    for field in ("event_description", "story_continuation"):
+        key = "legacy_" + field
+        if key in day and day[key] != str(row.get(field) or "").strip():
+            return False
+    # Migration copied only the canonical choice, never its choice_text alias.
+    # Preserve any answer evidence that was not copied from this original.
+    if day.get("choice", "") != row.get("choice", ""):
+        return False
+    if day.get("choice_option_index") not in (None, row.get("choice_option_index")):
+        return False
+    if day.get("effects_applied") and day["effects_applied"] != row.get("effects"):
+        return False
+    return not weekly_action_recorded(dict(day, choice="", choice_option_index=None, effects_applied={}))
+
+
+def _archive_replaced_days(state: Any, slot: tuple[int, int], moved: list[dict[str, Any]]) -> None:
+    """An orphaned calendar copy would consume the next same-date round's answer."""
+    days = getattr(state, "day_history", None)
+    if not days:
+        return
+    index = legacy_position_day_index(*slot)
+    live = []
+    for position, day in enumerate(days):
+        if (
+            isinstance(day, dict) and "legacy_week" in day
+            and type(day.get("day_index")) is int and day["day_index"] == index
+            and weekly_slot(day.get("legacy_week") or 0, day.get("legacy_round") or 0) == slot
+        ):
+            match = next((i for i, row in enumerate(moved) if _mirrors_original(day, row)), None)
+            if match is not None:
+                moved.pop(match)
+                state.replaced_weekly_records.append({
+                    "source": "day_history", "position": position,
+                    "record": dict(day, status="superseded"),
+                })
+                continue
+        live.append(day)
+    if len(live) != len(days):
+        days[:] = live
+
+
 def archive_weekly_drafts(state: Any, slot: tuple[int, int]) -> None:
     """Only the accepted version belongs in gameplay, prompts and calendar history."""
     # Old calendar saves may predate the binding set during migration.
@@ -152,15 +195,18 @@ def archive_weekly_drafts(state: Any, slot: tuple[int, int]) -> None:
 
     for key in _WEEKLY_LISTS:
         records = getattr(state, key)
-        live = []
+        live, moved = [], []
         for position, row in enumerate(records):
             if _in_slot(row, slot) and (row.get("status") == "superseded" or not weekly_action_recorded(row)):
+                moved.append(row)
                 state.replaced_weekly_records.append({
                     "source": key, "position": position, "record": row,
                 })
             else:
                 live.append(row)
-        if len(live) != len(records):
+        if moved:
+            if key == "round_history":
+                _archive_replaced_days(state, slot, moved)
             records[:] = live
 
 

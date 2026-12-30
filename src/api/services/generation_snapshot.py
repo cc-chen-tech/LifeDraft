@@ -31,7 +31,8 @@ from src.game.daily_enrichment import settled_record_identity
 from src.game.daily_generation_intent import is_complete_daily_event, pending_daily_choices
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
 from src.game.game_loop import GameLoop
-from src.game.weekly_choices import weekly_body_complete, weekly_slot_blocked, weekly_source
+from src.game.weekly_choices import valid_published_menu as _valid_published_menu
+from src.game.weekly_choices import weekly_slot_blocked, weekly_source
 from src.game.state import PlayerState
 from src.game.story_edit import StoryEditConflict, require_source_event, story_source_digest
 
@@ -113,39 +114,6 @@ def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
             if settled_record_identity(a) != settled_record_identity(b):
                 return False
     return True
-
-
-def _valid_published_menu(
-    event: GameEvent, language: str, *, calendar: Optional[PlayerState] = None,
-) -> bool:
-    """Check the original format only after the exact prior publication is found."""
-    from src.ai.option_generator import published_option_key
-
-    keys = {published_option_key(o.text) for o in event.options}
-    if (
-        not keys or not all(keys) or len(keys) != len(event.options)
-        or not all(o.effects for o in event.options)
-    ):
-        return False
-    if calendar is not None:
-        # A weekly menu can lack daily transitions. Only its own projected
-        # slot and original story may retain that format, never a later day.
-        from src.game.pending_weekly_scene import pending_weekly_scene
-        from src.game.story_scene_version import scene_version_key
-
-        timeline = calendar.timeline or {}
-        marker = pending_weekly_scene({"timeline": timeline, "scene_versions": calendar.scene_versions})
-        if not (
-            marker and marker.physical == (calendar.week, calendar.current_round)
-            and marker.day_index == timeline.get("day_index")
-            and marker.story_date == event.story_date
-            and marker.original_key == scene_version_key(event.model_dump(), event.story_date)
-        ):
-            return (
-                len(event.options) == 3 and sum(o.likely_choice for o in event.options) == 1
-                and all(published_option_key(o.transition_text or "") for o in event.options)
-            )
-    return weekly_body_complete(event.event_description, language)
 
 
 def _same_choice_snapshot(left: Any, right: Any) -> bool:
