@@ -1,6 +1,7 @@
 "use client";
 
 import { useLayoutEffect, useRef, useState } from "react";
+import { CollectionPortraitGallery } from "@/components/PortraitGallery";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { FeedbackNotice } from "@/components/story101";
@@ -488,14 +489,17 @@ function CollectionContent({ gameId }: CollectionPanelProps) {
           className="min-w-0 p-4"
         >
           {activeTab === "characters" && (
-            <CharacterList
-              pendingImages={pendingNames("character")}
-              characters={characters}
-              isLoading={isLoading}
-              onCharacterClick={handleCharacterClick}
-              onOpenDeleteConfirm={handleOpenDeleteConfirm}
-              deletingEntity={deletingEntity}
-            />
+            <>
+              <CollectionPortraitGallery gameId={gameId} refresh={() => fetchCollection(gameId, true)} />
+              <CharacterList
+                pendingImages={pendingNames("character")}
+                characters={characters}
+                isLoading={isLoading}
+                onCharacterClick={handleCharacterClick}
+                onOpenDeleteConfirm={handleOpenDeleteConfirm}
+                deletingEntity={deletingEntity}
+              />
+            </>
           )}
 
           {activeTab === "items" && (
