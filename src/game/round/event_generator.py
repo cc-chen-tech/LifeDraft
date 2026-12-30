@@ -1341,6 +1341,10 @@ class RoundEventGenerator:
                         "choices for options. No bare prose or Markdown."
                     )
                 if attempt and status_callback:
+                    # A transport recovery can spend the last prose call
+                    # without starting a new draft. Check before resetting
+                    # subscribers, but don't charge a failed callback.
+                    generation_tracker.assert_available("prose")
                     status_callback(
                         {
                             "phase": "retry",

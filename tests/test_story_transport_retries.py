@@ -707,3 +707,58 @@ def test_numeric_facts_are_part_of_the_story(endpoint: Endpoint, action, english
     else:
         event = run_story(gen, state, surface, chunks.append)
         assert [event.event_description] == chunks == [ledger]
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("daily", [True, False])
+@pytest.mark.parametrize("case", ["recovered", "repair", "exhausted", "remaining"])
+def test_scheduled_retry_status_is_for_an_affordable_new_draft(
+    endpoint: Endpoint, language: str, daily: bool, case: str
+):
+    from src.api.services.event_generation_operation import (
+        EventGenerationKey,
+        EventGenerationOperation,
+    )
+    from tests.test_generation_prompt_http_contracts import _CHOICES, _NAMES, _PROSE, _event, _state
+
+    level = "expert" if case == "remaining" else "fast"
+    generator, _ = setup_story(endpoint, level, daily=daily)
+    state = _state(language)
+    if not daily:
+        state.timeline_version = state.timeline = None
+    assert is_daily_timeline(state) is daily
+    if case != "repair":
+        endpoint.replies.append(Reply(503))
+    if case != "recovered":
+        endpoint.replies.append(Reply(text="invalid JSON"))
+    endpoint.replies.append(Reply(text=_event(language)))
+    operation = EventGenerationOperation(EventGenerationKey(1, 52, 0))
+    engine = RoundEventGenerator(lambda: state, generator, lambda: language, None, None, None)
+
+    def generate():
+        return engine._generate_scheduled_event(
+            [{"description": _CHOICES[language][0], "parties": [_NAMES[language]]}],
+            state,
+            stream_callback=operation.publish_story,
+            status_callback=operation.publish_phase,
+        )
+
+    if daily and case == "exhausted":
+        with pytest.raises(StoryGenerationFailure):
+            generate()
+    else:
+        event = generate()
+        assert event is not None and len(event.options) == 3
+        if case == "exhausted":
+            assert event.event_description and event.event_description != _PROSE[language]
+        else:
+            assert event.event_description == _PROSE[language]
+
+    snapshot = operation.snapshot_after(-1)
+    assert len(endpoint.requests) == (3 if case == "remaining" else 2)
+    assert [s for _, s in snapshot.chunks] == ([] if case == "exhausted" else [_PROSE[language]])
+    assert snapshot.retry_version == int(case in ("repair", "remaining"))
+    if snapshot.retry_version:
+        assert snapshot.retry_payload["attempt"] == 2
+        assert snapshot.retry_payload["quality_level"] == level
+        assert snapshot.retry_payload["max_attempts"] == (5 if daily and level == "expert" else 2)
