@@ -226,6 +226,11 @@ export interface SessionState {
   setConstraintLevel: (level: "fast" | "expert" | "master") => void;
 }
 
+export function collectionSource({ gameId, playerState }: SessionState) {
+  const revision = playerState?.character_settings?.story_origin?.revision ?? 1;
+  return [gameId, playerState?.save_branch ?? "original", revision].join(":");
+}
+
 export const useSessionStore = create<SessionState>()(
   (set, get) => ({
     // Initial State — 同步从 localStorage 恢复（仅 gameId；playerState 走服务端恢复）

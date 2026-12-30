@@ -634,7 +634,9 @@ def _get_english_prompt(
     energy = player_state.get("energy", 70)
     mood = player_state.get("mood", 60)
     knowledge = player_state.get("knowledge", 50)
-    relationships = companion_context(player_state, "relationships")
+    relationships = companion_context(
+        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    )
 
     rel_str = ", ".join(
         [f"{name}({affinity})" for name, affinity in relationships.items()]
@@ -844,7 +846,9 @@ def _get_chinese_prompt(
     rounds_per_week = player_state.get("rounds_per_week", 3)
     # ★ 计算总章节号（从1开始），强制LLM使用正确的章节号
     total_chapter = week * rounds_per_week + current_round + 1
-    relationships = companion_context(player_state, "relationships")
+    relationships = companion_context(
+        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    )
 
     rel_str = "，".join(
         [f"{name}({affinity})" for name, affinity in relationships.items()]
@@ -1473,7 +1477,9 @@ def get_options_only_prompt(
     Returns:
         Formatted prompt string
     """
-    relationships = companion_context(player_state, "relationships")
+    relationships = companion_context(
+        player_state, "relationships", resolve_protagonist_name(player_state, character_settings, None)
+    )
     collected = _collect_available_people(character_settings)
     available_people = [p.get("name", "") for p in collected if p.get("name")]
 
@@ -1700,10 +1706,10 @@ def get_story_only_prompt(
             character_settings,
         )
     )
-    relationships = companion_context(player_state, "relationships")
     protagonist_name = _resolve_protagonist_name(
         player_state, character_settings, player_name
     )
+    relationships = companion_context(player_state, "relationships", protagonist_name)
     protagonist_gender = _extract_gender_text(character_settings)
 
     rel_str = (
@@ -2124,10 +2130,10 @@ def get_round_event_prompt(
             character_settings,
         )
     )
-    relationships = companion_context(player_state, "relationships")
     protagonist_name = _resolve_protagonist_name(
         player_state, character_settings, player_name
     )
+    relationships = companion_context(player_state, "relationships", protagonist_name)
     protagonist_gender = _extract_gender_text(character_settings)
 
     rel_str = (

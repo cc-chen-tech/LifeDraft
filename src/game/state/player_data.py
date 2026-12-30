@@ -449,9 +449,13 @@ class PlayerDataMixin:
         - 排除与 prompt 无关的无界历史（story_history / 各类 summary /
           情绪弧线 / 新颖度等）。持久化与 HTTP 响应仍使用 to_dict()。
         """
+        from config.prompts.story_prompts import resolve_protagonist_name
+
         data = self.to_dict()
+        # Old saves can retain a session label that differs from the authored hero.
+        hero = resolve_protagonist_name(data, data.get("character_settings"), None)
         for field in ("characters", "relationships"):
-            data[field] = companion_context(data, field)
+            data[field] = companion_context(data, field, hero)
         data["round_history"] = (data.get("round_history") or [])[-recent_rounds:]
         data["decision_history"] = (data.get("decision_history") or [])[
             -recent_decisions:

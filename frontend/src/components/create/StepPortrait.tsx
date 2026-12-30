@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState, useCallback, useId } from "react";
+import { PortraitGallery, useGalleryPortraits } from "@/components/PortraitGallery";
+import { useUIStore } from "@/stores/useUIStore";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { FormField } from "@/components/story101";
@@ -80,6 +82,8 @@ export function StepPortrait({
   onRecover,
   showToast,
 }: StepPortraitProps) {
+  const gallery = useGalleryPortraits(gameId);
+  const english = useUIStore(state => state.language === "en");
   const slotId = useId();
   const hasSlotFailures = portraitCandidates?.slots.some(slot => slot.status === "failed");
   const batchFailure = hasSlotFailures && imageGenerationError === portraitCandidates?.error_message;
@@ -128,6 +132,7 @@ export function StepPortrait({
 
   return (
     <div className="space-y-4">
+      <PortraitGallery portraits={gallery} disabled={isSelecting} onSelect={selectImage} />
       {/* 图片展示区 */}
       <div className="w-full">
         {isGeneratingImage && playerImages.length === 0 ? (
@@ -232,10 +237,14 @@ export function StepPortrait({
             )}
           </div>
         ) : (
-          <div className="mx-auto flex aspect-[9/17] w-full max-w-sm items-center justify-center overflow-hidden rounded-[var(--radius-surface)] border border-[var(--border-default)] bg-[var(--surface-subtle)]">
+          <div className={gallery.length ? "text-center" : "mx-auto flex aspect-[9/17] w-full max-w-sm items-center justify-center overflow-hidden rounded-[var(--radius-surface)] border border-[var(--border-default)] bg-[var(--surface-subtle)]"}>
             <div className="p-4 text-center text-[var(--text-secondary)]">
-              <Loader2 className="w-6 h-6 mx-auto mb-2 animate-spin" />
-              <p className="text-sm">正在准备生成...</p>
+              {!gallery.length && (
+                <>
+                  <Loader2 className="w-6 h-6 mx-auto mb-2 animate-spin" />
+                  <p className="text-sm">正在准备生成...</p>
+                </>
+              )}
               {!portraitCandidates && gameId && onRetryGeneration && <Button variant="narrative" size="touch" onClick={async () => {
                 try { await onRetryGeneration(); }
                 catch (error) { showToast("error", error instanceof Error ? error.message : "人物形象生成失败"); }
@@ -253,11 +262,12 @@ export function StepPortrait({
               const slot = portraitCandidates.slots.find(slot => slot.slot_index === index);
               const image = playerImages.find(image => image.image_id === slot?.image_id);
               const ready = slot?.status === "ready" && image;
+              const inGallery = slot?.status === "ready" && gallery.some(row => row.image_id === slot.image_id);
               const failure = slot?.status === "failed" ? portraitFailureMessage(slot.error_code) : null;
               const statusId = `${slotId}-status-${index}`;
               return (
                 <button key={index} type="button" aria-label={`选择人物形象 ${index + 1}`}
-                  aria-describedby={failure ? statusId : undefined}
+                  aria-describedby={failure || inGallery ? statusId : undefined}
                   aria-pressed={!!ready && image.image_id === selectedId}
                   disabled={!ready || isSelecting}
                   onClick={() => { if (ready) void selectImage(image.image_id); }}
@@ -265,7 +275,8 @@ export function StepPortrait({
                     ready && image.image_id === selectedId ? "border-[var(--border-interactive)]" : "border-[var(--border-default)]")}>
                   {ready ? <img src={image.image_url} alt={`${playerName} - ${index + 1}`} className="h-full w-full object-contain" /> :
                     <span id={statusId} className={cn("block px-2 leading-relaxed", failure && "text-destructive")}>
-                      {failure ?? (slot?.status === "running" ? "正在生成" : slot?.status === "ready" ? "正在加载" : "等待生成")}
+                      {inGallery ? (english ? "See previous portraits" : "见上方旧形象") :
+                        failure ?? (slot?.status === "running" ? "正在生成" : slot?.status === "ready" ? "正在加载" : "等待生成")}
                     </span>}
                 </button>
               );
