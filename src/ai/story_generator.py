@@ -56,7 +56,7 @@ from src.ai.long_story_context import (
     prepend_history_prefix,
 )
 from src.ai.generation_budget import get_daily_generation_budget, get_generation_budget
-from src.ai.daily_scene import aftershock, daily_records, recent_decisions, writing_choice_outcome
+from src.ai.daily_scene import aftershock, daily_records, recent_decisions, writing_choice_outcome, writing_threads
 from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
@@ -902,6 +902,7 @@ class StoryGenerator:
             # Fallback menus share the action history used by the primary writer.
             player_state = {**player_state, "decision_history": decision_history}
             last_event_concluded, last_round_full_story = True, ""
+            pending_storylines = writing_threads(player_state, pending_storylines)
         overused_phrases = extract_overused_phrases(decision_history, language=language)
         if overused_phrases:
             logger.info(

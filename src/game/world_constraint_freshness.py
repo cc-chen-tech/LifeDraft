@@ -145,7 +145,7 @@ def build_legacy_validation_world_model(player_state: Any) -> ValidationWorldMod
     world_model = WorldModel.from_player_state(source)
     world_model.continuity_source_state = player_state
     if visible is not None and world_model.continuity_ledger is not None:
-        world_model.continuity_ledger.project_writing_days(visible)
+        world_model.continuity_ledger.project_writing_days(visible, getattr(player_state, "day_history", None) or [])
     day_history = getattr(player_state, "day_history", None) or []
     tracked_state = getattr(player_state, "world_model_data", None) or {}
     freshness = derive_legacy_freshness(day_history, tracked_state)

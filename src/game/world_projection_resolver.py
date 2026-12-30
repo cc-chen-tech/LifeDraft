@@ -319,6 +319,7 @@ def _hard_world_model(
 def _soft_context(
     player_state: Any,
     projection_soft_world: Mapping[str, Any],
+    hidden: set[str],
 ) -> str:
     legacy_facts = [
         dict(record)
@@ -340,6 +341,13 @@ def _soft_context(
     legacy_occupation = _mapping(character_settings.get("occupation"))
     legacy_ledger = _mapping(getattr(player_state, "continuity_ledger", None))
     legacy_mutable_states = _mapping(legacy_ledger.get("mutable_states"))
+    if hidden:
+        legacy_mutable_states = {
+            category: {
+                k: v for k, v in _mapping(states).items()
+                if str(_mapping(v).get("source_event_id") or "").strip() not in hidden
+            } for category, states in legacy_mutable_states.items()
+        }
     payload = {
         "world_model_data": derived_world,
         "established_facts": legacy_facts,
@@ -536,11 +544,12 @@ def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
         mutable_is_hard=stale_from is None,
     )
     hard = _hard_world_model(player_state, projection)
+    hidden: set[str] = set()
     if visible is not None and hard.continuity_ledger is not None:
-        hard.continuity_ledger.project_writing_days(visible)
+        hidden = hard.continuity_ledger.project_writing_days(visible, getattr(player_state, "day_history", None) or [])
     return ResolvedWorldContext(
         hard_world_model=hard,
-        soft_context=_soft_context(player_state, projection.soft_world),
+        soft_context=_soft_context(player_state, projection.soft_world, hidden),
         canonical_tail=canonical_tail,
         freshness=freshness,
     )

@@ -250,3 +250,48 @@ def test_valid_day_survives_a_withdrawn_sibling_and_cleared_mirrors(projection):
     for text in (hard, context):
         assert "出门寻找船夫" in text
         assert not any(word in text for word in ("薄荷糖罐", "抄近路", "另一版正文", "旧的片段"))
+
+
+@pytest.mark.parametrize("status", ["committed", "retracted", "identity", "new_revision", "new_action"])
+def test_withdrawn_source_cannot_assert_a_relationship_or_completed_event(projection, status):
+    state = PlayerState(
+        player_name="张沅", timeline_version=2,
+        timeline=build_daily_timeline(start_date="2026-01-01", day_index=0),
+        relationships={"章师傅": 50},
+    )
+    event = GameEvent(
+        event_id="workshop", story_date="2026-01-01", event_description="她想请师父最后带她一次。",
+        options=[
+            EventOption(text="把钥匙付给章师傅", effects={"relationships": {"章师傅": 5}}, likely_choice=True),
+            EventOption(text="回家再想一想", effects={"mood": 2}),
+        ],
+    )
+    state.current_event_data = event.model_dump()
+    settled = project_daily_choice(state, event, option_index=0, language="zh").state
+    ledger = settled.continuity_ledger
+    ledger["completed_events"]["workshop"] = {
+        "fact": "转让手续已办理", "subject": "作坊", "source_event_id": "workshop",
+    }
+    ledger["completed_events"]["initial"] = {
+        "fact": "铺面原有契约已签字", "subject": "铺面", "source_event_id": "initial",
+    }
+    if status in ("new_revision", "new_action"):
+        replacement = event.model_copy(deep=True)
+        replacement.revision = 2
+        if status == "new_revision":
+            replacement.event_description = "师父从铺面收走了钥匙。"
+        state.current_event_data = replacement.model_dump()
+        other = project_daily_choice(state, replacement, option_index=1, language="zh").state
+        settled.day_history[0]["status"] = "retracted"
+        settled.day_history.append(other.day_history[0])
+        settled.relationships = other.relationships
+    elif status == "identity":
+        settled.day_history[0]["world_projection_identity"] = {"revision": 11}
+    else:
+        settled.day_history[0]["status"] = status
+    hard, context, _ = _render(settled)
+    assert "铺面原有契约已签字" in hard
+    assert ("转让手续已办理" in hard) is (status == "committed")
+    assert ("当前亲密度 55" in hard + context) is (status == "committed")
+    if status in ("new_revision", "new_action"):
+        assert "回家再想一想" in hard + context

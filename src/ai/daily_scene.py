@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from typing import Any, Mapping, Optional
 
 from config.feature_flags import get_feature
@@ -446,6 +447,45 @@ def writing_choice_outcome(state: Record, days: Optional[list[Record]] = None) -
     )
 
 
+def writing_threads(state: Record, threads: Optional[list[Record]]) -> list[Record]:
+    """Only a settled source on this branch may move the focus of a story."""
+    active = _records(threads)
+    if not get_feature("daily_choice_payoff") or _mapping(state.get("timeline")).get("version") != 2:
+        return active
+    days = daily_records(state)
+    completed = {d["day_index"]: d for d in days if d.get("postprocessing_status") == "complete"}
+    counts = Counter(
+        d["day_index"] for d in _records(state.get("day_history")) if type(d.get("day_index")) is int
+    )
+
+    def supported(thread: Record) -> bool:
+        if thread.get("status", "active") not in ("active", "pending"):
+            return False
+        if "last_mentioned_day" not in thread:
+            return True
+        index = thread["last_mentioned_day"]
+        if type(index) is not int or index not in completed:
+            return False
+        if counts[index] == 1:
+            return True
+        # Two branches share this date. Only the accepted update can establish
+        # that the mutable description belongs to the surviving story.
+        from src.game.narrative_manager import daily_storyline_id
+
+        sid = thread.get("storyline_id")
+        for item in _records(_narrative(completed[index]).get("storyline_updates")):
+            text = item.get("description")
+            if not isinstance(text, str) or text.strip() != thread.get("description"):
+                continue
+            if sid and item.get("action") == "continues" and item.get("storyline_id") == sid:
+                return True
+            if item.get("action") == "new" and not item.get("storyline_id") and daily_storyline_id(index, text) == sid:
+                return True
+        return False
+
+    return [t for t in active if supported(t)]
+
+
 def _dated_history(days: list[Record], landmarks: list[Record]) -> list[Record]:
     """Time belongs to the original choice. A later mention cannot reset its clock."""
     today = days[-1]["day_index"] + 1
@@ -558,11 +598,8 @@ def scene_direction(
     def urgent(thread: Record) -> bool:
         return bool(thread.get("overdue")) and (not payoff or thread.get("importance") == "high")
 
-    active = _records(threads)
-    if payoff:
-        active = [t for t in active if t.get("status", "active") in ("active", "pending")]
     focus = sorted(
-        active,
+        writing_threads(state, threads),
         key=lambda t: (
             not urgent(t),
             t.get("importance") != "high",
@@ -586,10 +623,9 @@ def scene_direction(
         initiated = [n for n in initiated if n in candidates and not (addressed or affected_here)]
     risks = _risks(consequences, _day_number(latest, len(days) - 1), _context(days))
     revisit = bool(focus and _text(focus[0].get("storyline_id")) in returning)
-    if revisit and not urgent(focus[0]):
-        beat = "payoff"
-    else:
-        beat = _beat(days, bool(focus and urgent(focus[0])), risks, candidates, payoff=payoff)
+    # Which question needs an answer is independent of the pace of the scene.
+    beat = _beat(days, bool(focus and urgent(focus[0])), risks, candidates, payoff=payoff)
+    answer = _BEATS["payoff"][int(language != "zh")] if revisit and beat != "reckoning" else ""
     # Prefer a person with live stakes. Rotate through older open consequences
     # so a constant stream of recent events cannot hide an early decision.
     actor = next((n for n in candidates if n in affected), None)
@@ -648,19 +684,20 @@ def scene_direction(
             "人物可能判断有误，隐情仅限知情人，打算和风险尚未发生。保持第三人称和既定视角。\n"
             "先接住昨天选定的行动（包括等待）。今天就写出有关的人如何回应，或什么具体阻力让尝试落空。"
             "已发生的场面不要重演，直接写它的后果。把新发现用在原先争的事上，若问题已变，以最新事实为准。"
-            "让读者看出谁因此能做或不能再做什么，付出了什么或保住了什么。下一步留给玩家。"
+            "让读者看出谁因此能做或不能再做什么，付出了什么或保住了什么。条件没满足，就写受阻的后果；判断有变，要让读者看到原因。"
             "旧约从当时起算，days_ago 是距今的天数，提起旧约不会重置期限。选择本身不能证明事情已办成。今日节奏建议："
             if zh
             else "[Private scene direction, never print] Respect established facts, authorized cast and today's boundaries. "
             "Beliefs may be wrong. Keep secrets with their holders. Intentions and risks have not happened. "
             "Stay in third person. Show today how others respond to yesterday's choice, even waiting, or why the attempt fails. "
             "Do not replay completed scenes. Use a discovery to change the stakes of the original question, subject to newer facts. "
-            "Show who gains or loses a real alternative, what it costs or saves. Leave the next decision open. "
+            "Let a change cost or save something. If a condition fails, show the consequence. Make the cause of a changed judgment visible. "
             "Use days_ago to count from the original agreement. A reminder does not reset a deadline. A choice is no proof of success. Suggested rhythm: "
         )
     return (
         rule
         + _BEATS[beat][0 if zh else 1]
+        + (" " + answer if answer else "")
         + pressure
         + "\n"
         + json.dumps(data, ensure_ascii=False, separators=(",", ":"))

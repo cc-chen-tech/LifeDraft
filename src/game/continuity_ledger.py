@@ -505,7 +505,9 @@ class ContinuityLedger:
                     source_path="character_settings.family.family_members",
                 )
 
-    def project_writing_days(self, days: list[dict[str, Any]]) -> None:
+    def project_writing_days(
+        self, days: list[dict[str, Any]], history: Iterable[Any] = (),
+    ) -> set[str]:
         """Bind the validation copy to the accepted branch, including migrated rounds."""
         committed = {
             _text(row.get("event_id")): row
@@ -533,7 +535,29 @@ class ContinuityLedger:
                     choice=day["choice"],
                 )
             )
+        hidden = {
+            _text(row.get("event_id")) for row in self.timeline if _text(row.get("event_id"))
+        } - {_text(row.get("event_id")) for row in visible}
+        # Facts in this ledger have no revision number. Even when a fresh
+        # timeline entry reuses the old event ID, its old effects are not proof.
+        sources = set()
+        for record in history:
+            if not isinstance(record, Mapping):
+                continue
+            key = _text(record.get("event_id"))
+            if key and key in sources:
+                hidden.add(key)
+            sources.add(key)
+        hidden.update(sources - {""} - {_text(day.get("event_id")) for day in days})
         self.timeline = visible
+        # Only erase facts that can be traced to a hidden entry. The ledger
+        # can also hold initial facts and entries older than its timeline.
+        if hidden:
+            for records in (self.completed_events, *self.mutable_states.values()):
+                for key, record in list(records.items()):
+                    if _text(record.get("source_event_id")) in hidden:
+                        del records[key]
+        return hidden
 
     def rebuild_timeline_from_round_history(self, player_state: Any) -> None:
         """Seed legacy saves from durable completed-round records once.

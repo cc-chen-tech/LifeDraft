@@ -185,3 +185,122 @@ def test_old_weekly_prose_does_not_veto_a_new_daily_scene():
             assert StoryGenerator._repeats_committed_story(kept, stories)
             assert StoryGenerator._repeats_committed_story(dismissed, stories) is (not flag)
         assert state == before
+
+
+@pytest.mark.parametrize("missing", ["withdrawn", "different_revision", "empty", "conflicting"])
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_a_missing_decision_does_not_create_a_command_to_carry_it_out(missing, lang):
+    from config.prompts.story_prompts import build_daily_story_mode_constraint
+
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        p = _shop()
+        last = p.day_history[-1]
+        last["event_description"] = "学徒交来一只红漆匣子。"
+        if missing == "withdrawn":
+            last["status"] = "retracted"
+        elif missing == "different_revision":
+            last["world_projection_identity"] = {"revision": 2}
+        elif missing == "empty":
+            last["choice"] = ""
+        else:
+            p.day_history.append(dict(last, revision=4))
+        prompt = build_daily_story_mode_constraint(p.to_prompt_context(), {}, lang)
+        assert "必须承接昨日选择" not in prompt and "carrying forward the previous choice" not in prompt
+        assert "今天要写出的行动" not in prompt and "Show the chosen action today" not in prompt
+        assert ("红漆匣子" in prompt) is (missing == "empty")
+        assert ("未确认的选择" if lang == "zh" else "unconfirmed choice") in prompt
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("status", ["retracted", "failed", "future", "ambiguous"])
+def test_a_withdrawn_progress_report_cannot_take_over_the_scene(status, lang):
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        p = _shop()
+        new = "海边的候车室独有的作废消息"
+        t = p.pending_storylines[0]
+        update = {"storyline_id": t["storyline_id"], "action": "continues", "description": new}
+        NarrativeManager.process_storyline_updates(p, [update], day_index=10)
+        t.update(overdue=True)
+        day = p.day_history[10]
+        day["postprocessing"]["narrative"]["storyline_updates"] = [update]
+        if status == "retracted":
+            day["status"] = "retracted"
+        elif status == "future":
+            t["last_mentioned_day"] = 13
+        elif status == "ambiguous":
+            p.day_history.append(dict(day, event_id="other"))
+        else:
+            day["postprocessing_status"] = "failed"
+        before = deepcopy(p.to_dict())
+        prompt = get_round_event_prompt(p.to_prompt_context(), lang, 0, "", {}, pending_storylines=p.pending_storylines)
+        assert new not in str(_plan(p, lang)) and new not in prompt
+        assert p.to_dict() == before
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+def test_long_silence_does_not_force_a_future_appointment_to_happen_today(lang):
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        p = _shop()
+        p.pending_storylines[0].update(overdue=True, description="约好明年才把铺子交给学徒")
+        prompt = get_round_event_prompt(p.to_prompt_context(), lang, 0, "", {}, pending_storylines=p.pending_storylines)
+        assert "约好明年才把铺子交给学徒" in prompt
+        assert "必须让事件发生" not in prompt and "Overdue storylines:" not in prompt
+        assert ("不代表约期已到" if lang == "zh" else "does not mean it is due") in prompt
+
+
+def test_recurring_question_allows_contrasting_scenes_and_a_pause_after_a_turn():
+    from src.ai.daily_scene import _BEATS
+
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        p = _shop()
+        thread = p.pending_storylines[0]
+        rhythms = set()
+        for count in range(3, 24):
+            days = []
+            for i in range(count):
+                n = {"storyline_updates": [{"action": "continues", "storyline_id": "missing"}]}
+                if i in (5, 11, 17):
+                    n.update(narrative_memory={"characters": [{"name": "林岚", "change": "setback"}]})
+                n["storyline_updates"][0]["storyline_id"] = thread["storyline_id"]
+                days.append(dict(day_index=i, choice=f"交还第{i + 1}件寄修品",
+                                 postprocessing_status="complete", postprocessing={"narrative": n}))
+            thread["last_mentioned_day"] = count - 1
+            p.timeline = build_daily_timeline(start_date="2026-01-01", day_index=count)
+            p.day_history = days
+            text = scene_direction(p.to_prompt_context(), {}, "林岚", [], [thread], "zh")
+            if count in (6, 12, 18):
+                assert _BEATS["quiet"][0] in text
+            rhythms.update(k for k, (zh, _) in _BEATS.items() if zh in text and k != "payoff")
+        assert len(rhythms) >= 2
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("replacement", ["missing", "other_id", "other_text", "actual"])
+def test_replacement_on_the_same_day_does_not_revive_a_discarded_summary(lang, replacement):
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        p = _shop()
+        old = p.day_history[10]
+        thread = p.pending_storylines[0]
+        unique = "锡盒里的花布被人染成了青色"
+        update = dict(action="continues", storyline_id=thread["storyline_id"], description=unique)
+        NarrativeManager.process_storyline_updates(p, [update], day_index=10)
+        old["postprocessing"]["narrative"]["storyline_updates"] = [update]
+        old["status"] = "retracted"
+        latest = deepcopy(old)
+        latest.update(event_id="another", status="committed")
+        changes = latest["postprocessing"]["narrative"]["storyline_updates"]
+        if replacement == "missing":
+            changes.clear()
+        elif replacement == "other_id":
+            changes[0]["storyline_id"] = "sibling"
+        elif replacement == "other_text":
+            changes[0]["description"] = "钟表铺换了一道门"
+        p.day_history.insert(11, latest)
+        prompt = get_round_event_prompt(p.to_prompt_context(), lang, 0, "", {}, pending_storylines=p.pending_storylines)
+        for text in (prompt, str(_plan(p, lang))):
+            assert (unique in text) is (replacement == "actual")

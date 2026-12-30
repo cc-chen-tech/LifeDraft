@@ -1312,10 +1312,12 @@ def build_daily_story_mode_constraint(
     day_number = timeline.get("day_number") or day_index + 1
     history = player_state.get("day_history") or []
     prior = history[-1:]
+    missing_action = False
     if day_index > 0 and get_feature("daily_choice_payoff"):
         settled = daily_records(player_state)
         yesterday = [d for d in settled if d["day_index"] == day_index - 1]
         prior = yesterday if len(yesterday) == 1 else []
+        missing_action = not writing_choice_outcome(player_state, settled)
     prior_context = ""
     continued = False
     if day_index == 0:
@@ -1356,7 +1358,9 @@ def build_daily_story_mode_constraint(
                     if language == "zh" else
                     f"See the full accepted story for day {day_index}."
                 )
-        if language == "zh":
+        if missing_action:
+            prior_context = f"昨日完整故事：{story}" if language == "zh" else f"Previous full story: {story}"
+        elif language == "zh":
             prior_context = (
                 f"昨日完整故事：{story}\n"
                 f"昨日选择：{choice}\n"
@@ -1392,6 +1396,9 @@ def build_daily_story_mode_constraint(
         first_day = ""
         narration = "用第三人称写出选择带来的影响。" if continued else "用第三人称写出选择带来的行动，勿将选项里的“我”照搬进旁白。"
         continuity = "，必须承接昨日选择和实际结算"
+        if missing_action:
+            narration = "用第三人称承接已知事实，不要替主角虚构未确认的选择或结果。"
+            continuity = ""
         if day_index == 0:
             narration = (
                 "旁白用第三人称，从主角今天的处境写起，呈现眼前的行动和对话。"
@@ -1420,6 +1427,9 @@ def build_daily_story_mode_constraint(
     first_day_en = ""
     narration = "Show the consequences in third person." if continued else "Narrate the chosen action in third person."
     continuity = ", carrying forward the previous choice and applied effects"
+    if missing_action:
+        narration = "Continue in third person from known facts. Do not invent an unconfirmed choice or its outcome."
+        continuity = ""
     if day_index == 0:
         narration = (
             "Use third-person narration. Open with the protagonist's actions and dialogue in today's scene. "
@@ -2260,14 +2270,14 @@ def get_round_event_prompt(
             player_state, character_settings or {}, protagonist_name or "",
             available_people, pending_storylines, language,
         )
+    daily_direction = daily_mode and get_feature("daily_choice_payoff") and bool(
+        (player_state.get("timeline") or {}).get("day_index")
+    )
+    if daily_direction:
+        # Inactivity is not a calendar deadline. The direction already
+        # carries a live question. Dated events have their own source.
+        pending_storylines = []
     if daily_mode and writing_choice_outcome(player_state):
-        # The scene direction already carries one live question. Do not add a
-        # second checklist of every high-priority mention. Keep real obligations.
-        pending_storylines = [
-            sl for sl in (pending_storylines or []) if isinstance(sl, dict)
-            and sl.get("status", "active") in ("active", "pending")
-            and sl.get("importance") == "high" and sl.get("overdue")
-        ]
         pacing_guard = (
             "[MUST] 今天只推进一件主事。相连的场面可以写到行动有了结果，用结果引出一个新抉择。"
             "不替玩家作决定，不提前写到明天。安静的场面也要让读者看出事情和昨天有何不同。"
@@ -2275,6 +2285,14 @@ def get_round_event_prompt(
             "[MUST] Follow one event through its consequences in connected scenes today, even in a quiet chapter. "
             "Leave one new decision to the player. Do not write tomorrow's events."
         )
+    timing_zh = (
+        "久未推进不代表约期已到。未到期只写今天的影响，不提前履约。"
+        if daily_direction else "过期剧情线：必须推进至少一条 overdue 剧情线（如有）"
+    )
+    timing_en = (
+        "A long silence does not mean it is due. Respect the original date. Do not fulfil future commitments early."
+        if daily_direction else "Overdue storylines: Must advance at least one overdue storyline (if any)"
+    )
     variation_zh = "让同一矛盾产生新变化。" if daily_mode else "结构和冲突类型必须变化"
     variation_en = "Develop existing tensions in fresh ways." if daily_mode else "Vary structure and conflict types"
 
@@ -2411,7 +2429,7 @@ def get_round_event_prompt(
 [MUST] 写作前红线检查（违反即重新生成）：
 1. 人物位置：检查世界模型约束中角色位置，禁止无故跳跃。场景转换必须交代移动过程
 2. 承诺约束：检查未兑现的承诺，不得遗忘或违反
-3. 过期剧情线：必须推进至少一条 overdue 剧情线（如有）
+3. {timing_zh}
 
 [SHOULD] 建议约束：{foreshadowing_context}{habits_context}
 {round_enhancements_zh}
@@ -2567,7 +2585,7 @@ Relationships: {rel_str}{context_section}{rel_events_context}{memory_context}
 [MUST] Pre-writing red line checks (violation = regeneration):
 1. Character location: Check world model constraints for each character's position. No unexplained teleportation. Scene changes must describe travel
 2. Commitment constraint: Check unfulfilled commitments. Must not forget or contradict them
-3. Overdue storylines: Must advance at least one overdue storyline (if any)
+3. {timing_en}
 
 [SHOULD] Advisory constraints:{foreshadowing_context_en}{habits_context_en}
 {round_enhancements_en}
