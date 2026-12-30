@@ -7,7 +7,7 @@ from typing import Any, Optional
 from src.ai.models import GameEvent, RecoverableGameEvent
 from src.database.models import Game, GameState, SessionLocal
 from src.game.story_edit import story_source_digest
-from src.game.weekly_choices import weekly_slot
+from src.game.daily_timeline import weekly_slot
 
 
 def require_choice_source(

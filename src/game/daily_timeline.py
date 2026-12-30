@@ -5,12 +5,28 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import date, timedelta
 import re
-from typing import Any, Dict, MutableMapping
+from typing import Any, Dict, MutableMapping, Optional
+
+from pydantic import TypeAdapter
 
 
 DAILY_TIMELINE_VERSION = 2
 DAILY_TIMELINE_TOTAL_DAYS = 96 * 7
 _LEGACY_ROUND_DAY_OFFSETS = (0, 2, 6)
+
+
+_WEEKLY_COORDINATE = TypeAdapter(int)
+
+
+def weekly_slot(week: Any, current_round: Any) -> Optional[tuple[int, int]]:
+    """Use the same integer conversion as PlayerState for legacy weekly coordinates."""
+    try:
+        return (
+            _WEEKLY_COORDINATE.validate_python(week),
+            _WEEKLY_COORDINATE.validate_python(current_round),
+        )
+    except ValueError:
+        return None
 
 
 def is_daily_timeline(value: Any) -> bool:
@@ -111,10 +127,19 @@ def first_monday_of_year(year: int) -> date:
     return first + timedelta(days=(7 - first.isoweekday() + 1) % 7)
 
 
+def _legacy_date_part(value: Any) -> int:
+    # Only date projection historically truncated fractional numbers.
+    # Settlement and edit authority always compare unrounded weekly slots.
+    try:
+        return max(0, int(value or 0))
+    except ValueError:
+        return max(0, _WEEKLY_COORDINATE.validate_python(value))
+
+
 def legacy_position_day_index(week: Any, round_number: Any) -> int:
     """Map a v1 three-round position to its observed daily offset."""
-    safe_week = max(0, int(week or 0))
-    safe_round = max(0, int(round_number or 0))
+    safe_week = _legacy_date_part(week)
+    safe_round = _legacy_date_part(round_number)
     offset = (
         _LEGACY_ROUND_DAY_OFFSETS[safe_round]
         if safe_round < len(_LEGACY_ROUND_DAY_OFFSETS)
@@ -196,9 +221,9 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
     # Some weekly writers saved the selected event alongside its settlement.
     # Apply the same slot check as the loader before assigning a calendar date
     # or a pending marker, including when a default zero cursor was omitted.
-    weekly_slot = int(migrated.get("week") or 0), int(migrated.get("current_round") or 0)
-    if isinstance(pending, dict) and any(
-        (row["legacy_week"], row["legacy_round"]) == weekly_slot for row in day_history
+    slot = weekly_slot(migrated.get("week", 0), migrated.get("current_round", 0))
+    if isinstance(pending, dict) and slot is not None and any(
+        weekly_slot(row["legacy_week"], row["legacy_round"]) == slot for row in day_history
     ):
         migrated["current_event_data"] = pending = None
     if isinstance(pending, dict):

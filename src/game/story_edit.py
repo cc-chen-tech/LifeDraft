@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from src.ai.models import EventOption, GameEvent
-from src.game.daily_timeline import is_daily_timeline, migrate_legacy_state
+from src.game.daily_timeline import is_daily_timeline, migrate_legacy_state, weekly_slot
 
 
 class StoryEditConflict(ValueError):
@@ -76,7 +76,7 @@ def require_source_snapshot(event: GameEvent, snapshot: Any, source: Any) -> Non
     if is_daily_timeline(snapshot) != is_daily_timeline(source):
         # A first load upgrades the loop without writing a snapshot. Rebuild
         # exactly that projection both before inference and under the write lock.
-        slot = (snapshot.get("week", 0), snapshot.get("current_round", 0))
+        slot = weekly_slot(snapshot.get("week", 0), snapshot.get("current_round", 0))
         if (
             not is_daily_timeline(source)
             or getattr(source, "_loaded_weekly_slot", None) != slot
@@ -96,7 +96,7 @@ def require_source_snapshot(event: GameEvent, snapshot: Any, source: Any) -> Non
             )
         ):
             raise StoryEditConflict("stale_story_edit")
-    elif snapshot.get("week", 0) != source.week or snapshot.get("current_round", 0) != source.current_round:
+    elif weekly_slot(snapshot.get("week", 0), snapshot.get("current_round", 0)) != (source.week, source.current_round):
         raise StoryEditConflict("stale_story_edit")
 
 

@@ -5,22 +5,9 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from pydantic import TypeAdapter
-
 from config.feature_flags import protect_narrative_candidates
 from src.ai.models import GameEvent, RecoverableGameEvent
-from src.game.daily_timeline import is_daily_timeline
-
-
-_WEEKLY_SLOT = TypeAdapter(tuple[int, int])
-
-
-def weekly_slot(week: Any, current_round: Any) -> Optional[tuple[int, int]]:
-    """Use the same integer conversion as PlayerState for legacy weekly coordinates."""
-    try:
-        return _WEEKLY_SLOT.validate_python((week, current_round))
-    except ValueError:
-        return None
+from src.game.daily_timeline import is_daily_timeline, weekly_slot
 
 
 def conflicting_weekly_menu(previous: Any, state: Any) -> bool:
@@ -99,7 +86,7 @@ def weekly_source(state: Any, *, loaded: Optional[dict[str, Any]] = None) -> Opt
         not event.event_id.strip() or not event.event_description.strip()
         or any(
             not isinstance(row, dict) or row.get("event_id") == event.event_id
-            or (row.get("week"), row.get("round")) == (state.week, state.current_round)
+            or weekly_slot(row.get("week"), row.get("round")) == (state.week, state.current_round)
             for row in (*state.round_history, *state.decision_history, *state.story_history)
         )
     ):

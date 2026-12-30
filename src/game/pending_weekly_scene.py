@@ -10,6 +10,7 @@ from src.game.daily_timeline import (
     is_daily_timeline,
     legacy_position_day_index,
     migrate_legacy_state,
+    weekly_slot,
 )
 from src.game.story_scene_version import scene_version_key, story_text
 
@@ -19,12 +20,14 @@ Slot = tuple[int, int]
 
 def remember_pending_scene(state: dict[str, Any]) -> None:
     """Record only the original slot and the projected event's identity, never its prose."""
-    week, number = state.get("week"), state.get("current_round")
+    week, number = state.get("week", 0), state.get("current_round", 0)
+    slot = weekly_slot(week, number)
+    if slot is None or isinstance(week, bool) or isinstance(number, bool):
+        return
+    week, number = slot
     event, timeline = state["current_event_data"], state["timeline"]
     if (
-        type(week) is not int
-        or week < 0
-        or type(number) is not int
+        week < 0
         or number not in range(3)
         or not story_text(event)
         or event.get("story_date") != timeline["current_date"]
@@ -56,7 +59,7 @@ class PendingWeeklyScene:
             return False
         # Reconstruct only the inputs to the projection, not the entire save history.
         fields = ("week", "current_round", "current_event_data", "character_settings")
-        projected = migrate_legacy_state({name: saved.get(name) for name in fields})
+        projected = migrate_legacy_state({name: saved[name] for name in fields if name in saved})
         return pending_weekly_scene(projected) == self
 
 
