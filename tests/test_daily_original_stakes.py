@@ -401,9 +401,10 @@ def test_prompt_never_quotes_a_revoked_notice_without_its_following_correction(l
         source["event_description"] = "\n\n".join((padding, order, reversal, "天色暗了。"))
         first = _plan(player, lang)["selected_history"][0]
         assert order in str(first) and reversal in str(first)
-        # No useful extract fits without cutting away later paragraphs.
+        # The order must never be quoted alone, even when the source grows.
         source["event_description"] = "\n\n".join((padding, order, padding, reversal))
-        assert order not in str(_plan(player, lang)["selected_history"][0])
+        rendered = str(_plan(player, lang)["selected_history"][0])
+        assert order not in rendered or reversal in rendered
 
 
 @pytest.mark.parametrize("lang", ["zh", "en"])
@@ -435,3 +436,50 @@ def test_exactly_fitting_final_paragraph_keeps_its_condition(limit, separator):
     assert saved_story_ending(before + separator + refusal, limit) == refusal
     assert saved_story_ending(before + separator + refusal, limit - 1) == ""
     assert saved_story_ending(before + "\n" + refusal, limit) == ""
+
+
+@pytest.mark.parametrize("lang", ["zh", "en"])
+@pytest.mark.parametrize("path", ["ordinary", "scheduled", "options"])
+def test_long_source_terms_survive_applied_projection_and_bad_summary(lang, path):
+    from config.prompts.story_prompts import get_options_only_prompt
+    from src.game.scheduled_events import ScheduledEvent
+    from src.game.world_projection_state import initialize_legacy_projection_baseline
+    from tests.test_scheduled_scene_progress import _render
+
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        set_feature("daily_world_projection_v1", True)
+        p = _shop()
+        zh = lang == "zh"
+        terms = "三日后才把钥匙给学徒，今天只交账本。" if zh else "Give him the keys in three days. Only the bills change hands today."
+        later = "午后改约，要等七日。" if zh else "In the afternoon they agreed to wait seven days instead."
+        padding = ("雨声渐渐止住了。" if zh else "Gradually the rain stopped. ") * 137
+        story = "\n\n".join([terms, padding, later])
+        p.day_history[0]["event_description"] = story
+        p.scheduled_events = [ScheduledEvent(
+            description="核对账本", scheduled_date=p.timeline["current_date"], event_hint="NEVER_EXECUTED",
+        ).to_dict()]
+        for record in p.day_history:
+            record.update(revision=1, choice_option_index=0, options=[
+                {"text": label} for label in (record["choice"], "绕道", "先回家")
+            ])
+        assert initialize_legacy_projection_baseline(p)
+        assert p.world_projection_state["applied_through_day_index"] == 11
+        p = PlayerState.from_dict(p.to_dict())
+
+        def render():
+            state = p.to_prompt_context()
+            if path == "scheduled":
+                return _render(p, lang)
+            if path == "options":
+                return get_options_only_prompt("门没开。" if zh else "The door was shut.", state, {}, lang)
+            return get_round_event_prompt(state, lang, 0, "", {}, pending_storylines=p.pending_storylines)
+
+        text = render()
+        assert text.count(terms) == 1 and text.count(later) == 1
+        assert "NEVER_EXECUTED" not in text
+        p.day_history[0]["postprocessing_status"] = "failed"
+        assert terms not in render()
+        p.day_history[0]["postprocessing_status"] = "complete"
+        p.day_history[0]["status"] = "superseded"
+        assert terms not in render()

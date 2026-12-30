@@ -586,3 +586,429 @@ def test_rewind_skips_an_unreadable_image_type_before_decoding(tmp_path):
     assert "木盒" in confirm(game, user, key).items
     assert active(game) == {kept}
     assert [r["image_id"] for r in latest(game)["images"]] == [kept]
+
+
+def _switched_branch_portrait(tmp_path):
+    from src.database.collection_snapshot import record_publication
+    from src.services.portrait_selection import select_portrait
+
+    user, game = _create_owned_fixture(language="zh")
+    player = PlayerState(player_name="陆明")
+    with SessionLocal.begin() as db:
+        old = picture(db, tmp_path, game, "character", "陆明", "player_main", is_primary=True)
+        db.add(PortraitSelection(game_id=game, image_id=old, is_user_selected=True))
+    point = SavePointRepository().create_save_point(game, user, player)
+    state = confirm(game, user, point)
+    with SessionLocal() as db:
+        new = picture(db, tmp_path, game, "character", "陆明", "player_main")
+        record_publication(db.get(Image, new), state.save_branch)
+        db.commit()
+        assert select_portrait(db, game, new).image_id == new
+    return user, game, state, old, new, point
+
+
+def _branch_gallery(game):
+    from src.services.portrait_selection import rewound_character_gallery
+
+    with SessionLocal() as db:
+        return {image.image_id for image in rewound_character_gallery(db, game)}, selected_portrait(db, game).image_id
+
+
+@pytest.mark.parametrize("write", ["progress", "manual", "automatic"])
+def test_branch_gallery_keeps_the_old_choice_without_adding_it_to_the_rewind(write, tmp_path):
+    from src.database.collection_snapshot import decode_collection_images, encoded_collection_images
+    from src.services.portrait_selection import select_portrait
+
+    user, game, state, old, new, origin = _switched_branch_portrait(tmp_path)
+    expected = ({old, new}, new)
+    assert _branch_gallery(game) == expected
+    points = SavePointRepository()
+    first = points.select_save_point(origin, user)[0]
+    for _ in range(2):
+        if write == "manual":
+            assert points.create_save_point(game, user, state)
+        elif write == "automatic":
+            get_game_db().save_state(game, state)
+        else:
+            assert get_game_db().save_game_progress(game, state)
+        assert _branch_gallery(game) == expected
+        state = PlayerState.from_dict(get_game_db().load_saved_game(game, user))
+        with SessionLocal() as db:
+            raw = db.query(encoded_collection_images(db)).filter(
+                GameState.game_id == game,
+            ).order_by(GameState.state_id.desc()).first()[0]
+            # Cleanup and legacy readers still see a single bound image.
+            assert [ref.image_id for ref in decode_collection_images(raw)] == [new]
+            assert not db.get(Image, old).metadata_json
+    assert points.select_save_point(origin, user)[0].digest == first.digest
+    point = points.create_save_point(game, user, state)
+    assert [ref.image_id for ref in points.select_save_point(point, user)[0].images] == [new]
+    with SessionLocal() as db:
+        assert select_portrait(db, game, old).image_id == old
+    assert _branch_gallery(game) == ({old, new}, old)
+    assert get_game_db().save_game_progress(game, state)
+    assert _branch_gallery(game) == ({old, new}, old)
+    second = confirm(game, user, point)
+    assert second.save_branch != state.save_branch
+    assert _branch_gallery(game) == ({new}, new) and active(game) == {new}
+
+
+@pytest.mark.parametrize("change", ["retire", "replace", "metadata"])
+def test_branch_gallery_never_carries_a_revoked_or_replaced_identity(change, tmp_path):
+    from sqlalchemy import text
+
+    user, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    assert _branch_gallery(game) == ({old, new}, new)
+    with SessionLocal.begin() as db:
+        image = db.get(Image, old)
+        if change == "retire":
+            image.is_active = False
+        elif change == "replace":
+            image.version += 1
+        else:
+            db.execute(text("UPDATE images SET metadata_json='{' WHERE image_id=:pk"), {"pk": old})
+    assert _branch_gallery(game) == ({new}, new)
+    assert get_game_db().save_game_progress(game, state)
+    # A later row resembling the original cannot recover a discarded permission.
+    with SessionLocal.begin() as db:
+        db.execute(text("UPDATE images SET metadata_json=NULL, version=1, is_active=1 WHERE image_id=:pk"), {"pk": old})
+    assert _branch_gallery(game) == ({new}, new)
+
+
+def test_branch_gallery_rolls_back_with_the_story_and_never_pins_a_retired_file(tmp_path):
+    from src.services.image.ownership import snapshot_image_ids
+    from src.services.image_storage import ImageStorageService
+
+    user, game, state, old, new, point = _switched_branch_portrait(tmp_path)
+    repo = StateRepository()
+    repo.AUTO_SNAPSHOT_KEEP_COUNT = 1
+    before = latest(game)
+
+    @contextmanager
+    def reject():
+        raise RuntimeError("cancelled after flush")
+        yield
+
+    assert not repo.save_game_progress(game, state, commit_guard=reject())
+    assert latest(game) == before
+    assert _branch_gallery(game) == ({old, new}, new)
+    assert repo.save_game_progress(game, state)
+    assert SavePointRepository().delete_save_point(point, user)
+    assert _branch_gallery(game) == ({old, new}, new)
+
+    storage = ImageStorageService("local", tmp_path)
+    with SessionLocal.begin() as db:
+        row = db.get(Image, old)
+        old_ref, new_ref = StoredImage.capture(row), StoredImage.capture(db.get(Image, new))
+        assert snapshot_image_ids(db, game, [old_ref, new_ref]) == {new}
+        assert not old_ref.can_remove_file(db, storage)
+        row.is_active = False
+        db.flush()
+        assert old_ref.can_remove_file(db, storage)
+    assert _branch_gallery(game) == ({new}, new)
+
+
+@pytest.mark.parametrize(
+    "damage", ["branch", "selection", "identity", "name", "proof", "invalid_branch", "text_marker", "integer_marker"],
+)
+def test_branch_gallery_permission_cannot_be_reused_for_a_different_source(damage, tmp_path):
+    from copy import deepcopy
+
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from src.database.collection_snapshot import branch_visibility
+
+    _, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    assert _branch_gallery(game) == ({old, new}, new)
+    with SessionLocal.begin() as db:
+        head = db.query(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc()).first()
+        manifest = deepcopy(head.collection_images)
+        if damage in ("branch", "invalid_branch"):
+            head.state_json = {**head.state_json, "save_branch": uuid4().hex if damage == "branch" else 42}
+        elif damage in ("text_marker", "integer_marker"):
+            head.state_json = {**head.state_json, "_collection_rewind": "false" if damage == "text_marker" else 1}
+        elif damage == "selection":
+            manifest["images"][0]["fingerprint"] = "0" * 64
+        elif damage == "identity":
+            manifest["images"][0]["image_id"] = new + 1
+        elif damage == "name":
+            db.get(Image, old).entity_name = manifest["images"][0]["name"] = "另一人"
+        else:
+            manifest["portrait_gallery"]["proof"] = None
+        head.collection_images = manifest
+        flag_modified(head, "state_json")  # JSON true and 1 compare equal in Python.
+    with SessionLocal() as db:
+        assert not branch_visibility(db, game).permits("player", db.get(Image, old), for_gallery=True)
+
+
+def test_branch_gallery_does_not_select_the_old_primary_when_the_current_image_is_deleted(tmp_path):
+    from src.services.image.collection_keys import visible_card_images
+    from src.services.portrait_selection import is_selectable_candidate, scene_portrait, selected_portrait_id
+
+    user, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal.begin() as db:
+        db.get(Image, new).is_active = False
+    with SessionLocal() as db:
+        assert db.get(PortraitSelection, game).image_id == new
+        assert is_selectable_candidate(db, game, old)
+        assert selected_portrait_id(db, game) is None and selected_portrait(db, game) is None
+        assert scene_portrait(db, game, old) is None
+        assert not list(visible_card_images(db, game, player_name="陆明", branch=state.save_branch))
+    point = SavePointRepository().create_save_point(game, user, state)
+    assert latest(game)["images"] == []
+    with SessionLocal() as db:
+        assert is_selectable_candidate(db, game, old)
+    confirm(game, user, point)
+    with SessionLocal() as db:
+        assert not is_selectable_candidate(db, game, old)
+        assert selected_portrait_id(db, game) is None
+
+
+def test_branch_gallery_label_is_read_only_and_disappears_after_explicit_selection(tmp_path):
+    from src.services.portrait_selection import rewound_character_gallery, select_portrait
+
+    _, game, state, old, new, _ = _switched_branch_portrait(tmp_path)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal() as db:
+        gallery = {row.image_id: row.entity_key for row in rewound_character_gallery(db, game)}
+        assert gallery == {old: "player_gallery", new: "player_main"}
+        assert db.get(Image, old).entity_key == "player_main"
+        assert select_portrait(db, game, old).image_id == old
+        gallery = {row.image_id: row.entity_key for row in rewound_character_gallery(db, game)}
+        assert gallery[old] == "player_main"
+
+
+def saved_gallery_portrait(tmp_path, kind, *, before_switch=False):
+    from src.database.collection_snapshot import record_publication
+    from src.services.portrait_selection import select_portrait
+
+    user, game = _create_owned_fixture(language="zh")
+    with SessionLocal.begin() as db:
+        old = picture(db, tmp_path, game, "character", "陆明",
+                      None if kind == "keyless" else "player_main", is_primary=True)
+        if kind == "retired":
+            job = PortraitImageGenerationJob(
+                game_id=game, user_id=user, image_id=old, status="succeeded",
+                request_json={"operation": "candidate_batch", "origin_revision": None},
+            )
+            db.add(job)
+            db.flush()
+            batch = PortraitCandidateBatch(game_id=game, user_id=user, job_id=job.job_id, mode="initial")
+            db.add(batch)
+            db.flush()
+            db.get(Image, old).metadata_json = {"batch_id": batch.batch_id, "slot_index": 0}
+            db.add(PortraitCandidateSlot(batch_id=batch.batch_id, slot_index=0, image_id=old, status="ready"))
+    if kind != "keyless":
+        with SessionLocal() as db:
+            assert select_portrait(db, game, old).image_id == old
+    point = SavePointRepository().create_save_point(game, user, PlayerState(player_name="陆明"))
+    state = confirm(game, user, point)
+    if before_switch:
+        return user, game, state, old, None, point
+    with SessionLocal.begin() as db:
+        new = picture(db, tmp_path, game, "character", "陆明", "player_main")
+        record_publication(db.get(Image, new), state.save_branch)
+    with SessionLocal() as db:
+        assert select_portrait(db, game, new).image_id == new
+    return user, game, state, old, new, point
+
+
+@pytest.mark.parametrize("kind", ["keyless", "retired", "single"])
+async def test_rewound_gallery_distinguishes_view_only_and_selectable_portraits(tmp_path, kind):
+    from src.api.routers.images import get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+    from src.services.portrait_selection import scene_portrait
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal() as db:
+        entries = (await get_game_images(game, "character", db, user)).images
+        gallery = {row.image_id: row.entity_key for row in entries}
+        assert gallery == {
+            old: "player_gallery" if kind == "single" else "player_gallery_view_only", new: "player_main",
+        }
+        assert not db.dirty
+        assert scene_portrait(db, game, old).image_id == new
+        request = SelectPortraitRequest(game_id=game, image_id=old)
+        if kind == "single":
+            assert put_portrait_selection(request, db, user).image_id == old
+        else:
+            with pytest.raises(HTTPException) as exc:
+                put_portrait_selection(request, db, user)
+            assert exc.value.status_code == 422
+    with SessionLocal() as db:
+        assert db.get(Image, old).entity_key == (None if kind == "keyless" else "player_main")
+        assert selected_portrait(db, game).image_id == (old if kind == "single" else new)
+
+
+@pytest.mark.parametrize("kind", ["keyless", "retired", "single"])
+@pytest.mark.parametrize("before_switch", [True, False])
+async def test_restored_portrait_prerequisites_apply_even_before_next_save(tmp_path, kind, before_switch):
+    from src.api.routers.images import get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+    from src.services.portrait_selection import scene_portrait
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind, before_switch=before_switch)
+    before = latest(game)
+    readonly = kind == "keyless" or (kind == "retired" and not before_switch)
+    with SessionLocal() as db:
+        entries = (await get_game_images(game, "character", db, user)).images
+        by_id = {row.image_id: row.entity_key for row in entries}
+        assert by_id[old] == ("player_gallery_view_only" if readonly else "player_main")
+        current = scene_portrait(db, game, old)
+        if kind == "keyless" and before_switch:
+            assert current is None
+        else:
+            assert current.image_id == (old if before_switch else new)
+        if readonly:
+            with pytest.raises(HTTPException) as exc:
+                put_portrait_selection(SelectPortraitRequest(game_id=game, image_id=old), db, user)
+            assert exc.value.status_code == 422
+        else:
+            assert put_portrait_selection(SelectPortraitRequest(game_id=game, image_id=old), db, user).image_id == old
+    assert latest(game) == before
+
+
+def add_old_portrait_batch(db, game, user):
+    job = PortraitImageGenerationJob(
+        game_id=game, user_id=user, status="succeeded", request_json={"operation": "candidate_batch"},
+    )
+    db.add(job)
+    db.flush()
+    db.add(PortraitCandidateBatch(game_id=game, user_id=user, job_id=job.job_id, mode="initial"))
+    return job
+
+
+@pytest.mark.parametrize("kind", ["single", "retired"])
+@pytest.mark.parametrize("damage", ["date", "json", "text", "list", "invalid_bytes"])
+async def test_corrupt_historical_batch_cannot_hide_unrelated_art(tmp_path, kind, damage):
+    from src.api.routers.images import get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind)
+    assert get_game_db().save_game_progress(game, state)
+    with SessionLocal.begin() as db:
+        job = (
+            db.query(PortraitImageGenerationJob).filter_by(game_id=game).one()
+            if kind == "retired" else add_old_portrait_batch(db, game, user)
+        )
+        if damage == "date":
+            db.connection().exec_driver_sql(
+                "UPDATE portrait_image_generation_jobs SET created_at=? WHERE job_id=?", ("?", job.job_id),
+            )
+        elif damage in ("json", "invalid_bytes"):
+            db.connection().exec_driver_sql(
+                "UPDATE portrait_image_generation_jobs SET request_json=? WHERE job_id=?",
+                ("{" if damage == "json" else b"\xff", job.job_id),
+            )
+        else:
+            job.request_json = ["old"] if damage == "list" else "old"
+    with SessionLocal() as db:
+        entries = (await get_game_images(game, "character", db, user)).images
+        by_id = {row.image_id: row.entity_key for row in entries}
+        assert by_id[new] == "player_main"
+        assert by_id[old] == ("player_gallery" if kind == "single" else "player_gallery_view_only")
+        request = SelectPortraitRequest(game_id=game, image_id=old)
+        if kind == "single":
+            assert put_portrait_selection(request, db, user).image_id == old
+        else:
+            with pytest.raises(HTTPException) as exc:
+                put_portrait_selection(request, db, user)
+            assert exc.value.status_code == 422
+
+
+@pytest.mark.parametrize("kind", ["single", "retired"])
+def test_rewound_gallery_query_count_is_bound_independently_of_old_batches(tmp_path, kind):
+    from sqlalchemy import event
+    from src.services.portrait_selection import rewound_character_gallery
+
+    user, game, state, old, new, _ = saved_gallery_portrait(tmp_path, kind)
+    assert get_game_db().save_game_progress(game, state)
+
+    def list_gallery():
+        statements = []
+
+        def count(*args):
+            statements.append(1)
+
+        with SessionLocal() as db:
+            connection = db.connection()
+            event.listen(connection, "before_cursor_execute", count)
+            try:
+                labels = {row.image_id: row.entity_key for row in rewound_character_gallery(db, game)}
+            finally:
+                event.remove(connection, "before_cursor_execute", count)
+            assert set(labels) == {old, new}
+        return len(statements)
+
+    before = list_gallery()
+    with SessionLocal.begin() as db:
+        for _ in range(20):
+            add_old_portrait_batch(db, game, user)
+    assert list_gallery() == before
+
+
+@pytest.mark.parametrize("damage", [
+    "branch", "origin", "context", "boolean", "missing", "broken", "date", "shape", "valid", "other_branch",
+])
+async def test_damaged_newest_portrait_job_cannot_promote_an_older_batch(tmp_path, damage):
+    from src.api.routers.images import get_candidates, get_game_images, put_portrait_selection
+    from src.api.schemas import SelectPortraitRequest
+    from src.database.collection_snapshot import record_publication
+
+    user, game, state, current, _, _ = saved_gallery_portrait(tmp_path, "retired", before_switch=True)
+    with SessionLocal.begin() as db:
+        ids = []
+        for _ in range(2):
+            job = add_old_portrait_batch(db, game, user)
+            job.request_json = {"save_branch": state.save_branch, "origin_revision": None}
+            db.flush()
+            batch = db.query(PortraitCandidateBatch).filter_by(job_id=job.job_id).one()
+            key = picture(db, tmp_path, game, "character", "陆明", "player_main",
+                          metadata_json={"batch_id": batch.batch_id, "slot_index": 0})
+            ids.append(key)
+            record_publication(db.get(Image, key), state.save_branch)
+            db.add(PortraitCandidateSlot(batch_id=batch.batch_id, slot_index=0, image_id=key, status="ready"))
+        changes = {
+            "branch": {"save_branch": []}, "origin": {"origin_revision": ["bad"]},
+            "boolean": {"origin_revision": False}, "context": {"extra_context": {"origin_revision": {}}},
+            "other_branch": {"save_branch": "other"},
+        }
+        if damage in changes:
+            job.request_json = {**job.request_json, **changes[damage]}
+        elif damage == "shape":
+            job.request_json = ["bad"]
+        elif damage == "missing":
+            db.delete(job)
+        elif damage in {"broken", "date"}:
+            column = "request_json" if damage == "broken" else "created_at"
+            db.connection().exec_driver_sql(
+                f"UPDATE portrait_image_generation_jobs SET {column}=? WHERE job_id=?", (b"\xff", job.job_id),
+            )
+
+    with SessionLocal() as db:
+        images = (await get_game_images(game, "character", db, user)).images
+        labels = {row.image_id: row.entity_key for row in images}
+        assert labels[current] == "player_main"
+        assert {key for key in ids if labels[key] == "player_main"} == (
+            {ids[1]} if damage == "valid" else {ids[0]} if damage == "other_branch" else set()
+        )
+        assert (get_candidates(game, db, user) is not None) == (damage == "valid")
+        confirm = SelectPortraitRequest(game_id=game, image_id=current)
+        assert put_portrait_selection(confirm, db, user).image_id == current
+        for key in ids:
+            if labels[key] != "player_main":
+                with pytest.raises(HTTPException) as exc:
+                    put_portrait_selection(SelectPortraitRequest(game_id=game, image_id=key), db, user)
+                assert exc.value.status_code == 422
+        assert selected_portrait(db, game).image_id == current
+
+    from src.services.portrait_image_jobs import PortraitImageJobService
+    with SessionLocal() as db:
+        task, reused = PortraitImageJobService(db).enqueue(user, {
+            "game_id": game, "operation": "regenerate", "source_image_id": current,
+        })
+        assert not reused and task.request_json["source_batch_id"] == db.get(Image, current).metadata_json["batch_id"]

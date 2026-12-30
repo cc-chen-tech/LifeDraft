@@ -116,6 +116,7 @@ class _Delivery:
         self.candidate_prose_start = 0
         self.scheduled_rewrite_pending = False
         self.first_continued: Optional[bool] = None
+        self.unanchored_replay: Optional[bool] = None
         self.completed_prose = False
         # Never serialized with player delivery metrics. Only the synthetic
         # release check opts in and retains numeric measurements of returned drafts.
@@ -150,6 +151,7 @@ class _Delivery:
                 **self.group,
                 "outcome": outcome,
                 **asdict(self.counts),
+                **({"unanchored_replay": self.unanchored_replay} if self.unanchored_replay is not None else {}),
             },
         )
 
@@ -246,6 +248,14 @@ def scheduled_result(*, overlength: bool = False, template: bool = False) -> Non
         counts.first_retained = not (template or counts.rewrites or counts.continuations)
         counts.option_fallback = bool(template or counts.option_fallback)
         counts.option_repaired = bool(counts.option_repaired)
+
+
+def note_unanchored_replay(replayed: bool) -> None:
+    """An exact restart on any unanchored prose continuation is an observation only."""
+    current = _current()
+    if current is not None and current.claimed and type(replayed) is bool:
+        with current.model_lock:
+            current.unanchored_replay = replayed or current.unanchored_replay is True
 
 
 def note_overlength() -> None:

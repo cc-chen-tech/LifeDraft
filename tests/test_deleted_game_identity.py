@@ -296,3 +296,181 @@ def test_old_voice_metadata_cannot_block_seeding(games, allow_json1):
             connection.set_authorizer(authorizer)
 
     assert games.create_game(user_id=2) == 42
+
+
+def test_active_game_target_must_still_be_owned(games):
+    from src.database.session_repository import SessionRepository
+
+    sessions = SessionRepository()
+    live = games.create_game(user_id=1)
+    removed = games.create_game(user_id=1)
+    other = games.create_game(user_id=2)
+    assert sessions.set_active_game(1, live)
+    assert games.delete_saved_game(removed, 1)
+    assert not sessions.set_active_game(1, removed)
+    assert not sessions.set_active_game(1, other)
+    assert sessions.get_active_game(1) == live
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "deletion"),
+    [(route, at) for route in ("state", "load", "active") for at in ("hot", "projection")]
+    + [("load", "activation"), ("state", "preview"), ("active", "rewind")],
+)
+async def test_read_does_not_reattach_a_game_deleted_on_another_worker(games, route, deletion):
+    from httpx import ASGITransport, AsyncClient
+
+    from src.api.deps import create_token
+    from src.api.main import app
+    from src.api.session_store import session_store
+    from src.database.singletons import get_game_db
+    from src.game.state import PlayerState
+
+    engine = SessionLocal.kw["bind"]
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+    db = get_game_db()
+    game = games.create_game(user_id=1)
+    sibling = games.create_game(user_id=1)
+    state = PlayerState(player_name="test-owner", age=25, life_vision="keep a journal")
+    assert db.save_game_progress(game, state)
+    active = game if route == "active" else sibling
+    assert db.set_active_game(1, active)
+    path = f"/api/games/{game}"
+    url = {"load": path, "state": path + "/state", "active": "/api/games/active"}[route]
+    removed = False
+    projections = 0
+
+    def delete_from_other_connection(conn, cursor, statement, *args):
+        nonlocal removed, projections
+        if "JSON_EXTRACT" in statement:
+            projections += 1
+        if not removed and (
+            (deletion == "projection" and projections == 1)
+            or (deletion == "rewind" and projections == 2)
+            or (deletion == "preview" and "FROM game_states" in statement)
+            or (deletion == "activation" and statement.startswith("UPDATE users"))
+        ):
+            removed = True
+            assert games.delete_saved_game(game, 1)
+
+    headers = {"Authorization": f"Bearer {create_token(1)}"}
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test", headers=headers) as api:
+            if deletion in ("hot", "rewind", "preview"):
+                assert (await api.get(path + "/state")).status_code == 200
+            if deletion == "hot":
+                removed = games.delete_saved_game(game, 1)
+            if deletion in ("rewind", "preview"):
+                from src.api.services.save_point_preview import open_preview
+                from src.database.save_point_repository import SavePointRepository
+
+                point = db.create_save_point(game, 1, state)
+                if deletion == "preview":
+                    open_preview(point, 1)
+                else:
+                    source, _ = SavePointRepository().select_save_point(point, 1)
+                    assert db.save_game_progress(game, state, restore=source)
+            hook = "before_cursor_execute" if deletion == "activation" else "after_cursor_execute"
+            event.listen(engine, hook, delete_from_other_connection)
+            try:
+                result = await api.get(url)
+            finally:
+                event.remove(engine, hook, delete_from_other_connection)
+            assert removed and result.status_code == 404 and state.player_name not in result.text
+            assert (await api.get(path + "/state")).status_code == 404
+            assert session_store.get(game, 1) is None
+            with SessionLocal() as check:
+                assert check.get(User, 1).last_active_game_id == (None if active == game else sibling)
+    finally:
+        session_store.remove(game, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reading", ["users", "games"])
+async def test_deleted_active_game_does_not_clear_a_concurrent_selection(games, reading):
+    from fastapi import HTTPException, Request
+
+    from src.api.routers.games import get_active_game
+    from src.database.singletons import get_game_db
+
+    engine = SessionLocal.kw["bind"]
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+    db = get_game_db()
+    gone = games.create_game(user_id=1)
+    sibling = games.create_game(user_id=1)
+    assert db.set_active_game(1, gone)
+    switched = False
+
+    def select_sibling(conn, cursor, statement, *args):
+        nonlocal switched
+        if not switched and f"FROM {reading}" in statement:
+            switched = True
+            assert games.delete_saved_game(gone, 1)
+            assert db.set_active_game(1, sibling)
+
+    event.listen(engine, "after_cursor_execute", select_sibling)
+    try:
+        with pytest.raises(HTTPException) as err:
+            await get_active_game(Request({"type": "http", "headers": []}), 1)
+    finally:
+        event.remove(engine, "after_cursor_execute", select_sibling)
+    assert switched and err.value.status_code == 404
+    assert db.get_active_game(1) == sibling
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", ["before_cursor_execute", "after_cursor_execute", "after_commit"])
+@pytest.mark.parametrize("handover", ["preview", "clear"])
+async def test_load_response_and_activation_agree_across_handover(games, hook, handover):
+    from fastapi import HTTPException
+
+    from src.api.routers.games import load_game
+    from src.api.services.save_point_preview import open_preview
+    from src.api.session_store import session_store
+    from src.database.singletons import get_game_db
+    from src.game.state import PlayerState
+
+    engine = SessionLocal.kw["bind"]
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() == "wal"
+    db = get_game_db()
+    game, sibling = (games.create_game(user_id=1) for _ in range(2))
+    point = db.create_save_point(game, 1, PlayerState(player_name="test", age=23))
+    assert point and db.set_active_game(1, sibling)
+    changed = False
+
+    committed = hook == "after_commit"
+
+    def supersede(*args):
+        nonlocal changed
+        if changed or (not committed and not args[2].startswith("UPDATE users")):
+            return
+        changed = True
+        if handover == "preview":
+            open_preview(point, 1)
+        else:
+            assert session_store.remove(game, 1)
+
+    target = SessionLocal if committed else engine
+    event.listen(target, hook, supersede)
+    try:
+        if committed:
+            loaded = await load_game(game, 1)
+            assert loaded.game_id == game and loaded.player_state["age"] == 23
+            assert db.get_active_game(1) == game
+        else:
+            with pytest.raises(HTTPException) as error:
+                await load_game(game, 1)
+            assert error.value.status_code == 409 and db.get_active_game(1) == sibling
+        assert changed
+        current = session_store.get(game, 1)
+        if handover == "clear":
+            assert current is None
+        else:
+            assert current is not None and current.preview is not None
+    finally:
+        event.remove(target, hook, supersede)
+        session_store.remove(game, 1)

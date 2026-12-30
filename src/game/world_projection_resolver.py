@@ -507,7 +507,9 @@ def _canonical_tail(
     return rendered, first_eligible_day
 
 
-def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
+def resolve_world_context(
+    player_state: Any, *, render_history: bool = True
+) -> ResolvedWorldContext:
     """Resolve hard projection facts, soft legacy hints, and the ledger tail."""
 
     if not get_feature("daily_world_projection_v1"):
@@ -515,7 +517,7 @@ def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
             build_legacy_validation_world_model,
         )
 
-        legacy = build_legacy_validation_world_model(player_state)
+        legacy = build_legacy_validation_world_model(player_state, render_history=render_history)
         return ResolvedWorldContext(
             hard_world_model=legacy.world_model,
             soft_context=legacy.soft_context,
@@ -529,7 +531,7 @@ def resolve_world_context(player_state: Any) -> ResolvedWorldContext:
         applied = -1
     visible = daily_writer_days(player_state)
     canonical_tail, first_tail_day = _canonical_tail(
-        player_state, applied, visible=visible
+        player_state, applied, visible=visible if render_history else []
     )
     pending_from = _valid_day_index(layer.get("pending_from_day_index"))
     if pending_from is not None and pending_from <= applied:

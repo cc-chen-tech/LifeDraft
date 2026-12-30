@@ -45,6 +45,7 @@ from src.ai.budgets import (
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
+from src.ai.daily_scene import active_thread_source, recent_decisions
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
@@ -53,7 +54,7 @@ from src.ai.provider_attempts import AuxiliaryBudget
 from src.ai.story_exceptions import CurrentStoryRetained, GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding
 from src.game.daily_generation_intent import is_complete_daily_event, saved_daily_story
-from src.game.daily_timeline import is_daily_timeline, narrative_week
+from src.game.daily_timeline import is_daily_timeline, is_first_daily_day, narrative_week
 from src.game.narrative_manager import NarrativeManager
 from src.game.relationship_authority import (
     build_required_cast_constraints,
@@ -704,16 +705,20 @@ class RoundEventGenerator:
                 self._clear_generating_flag()
                 raise
 
-        # The weekly mirror may still contain a discarded branch. Accepted
-        # daily context is assembled below for both live and speculative calls.
-        use_daily_history = is_daily_timeline(player_state) and get_feature("daily_choice_payoff")
-        round_context = "" if use_daily_history else player_state.get_round_context()
+        # Projected weekly fields stay frozen after migration. Daily prompts
+        # already carry the accepted calendar history and yesterday's action.
+        daily_mode = is_daily_timeline(player_state)
+        round_context = "" if daily_mode else player_state.get_round_context()
+        opening_day = (
+            is_first_daily_day(player_state.timeline) if daily_mode
+            else current_week == 0 and current_round == 0
+        )
+        use_daily_history = daily_mode and get_feature("daily_choice_payoff")
         opening_story = (getattr(player_state, "character_settings", {}) or {}).get(
             "opening_story"
         )
         if (
-            current_week == 0
-            and current_round == 0
+            opening_day
             and isinstance(opening_story, str)
             and opening_story.strip()
         ):
@@ -1402,7 +1407,7 @@ class RoundEventGenerator:
                             options,
                             story_description=event_desc,
                             language=self.language,
-                            decision_history=state_dict.get("decision_history", []),
+                            decision_history=recent_decisions(state_dict),
                         )
                         from src.game.daily_transition import (
                             prepare_daily_option_transitions,
@@ -1625,6 +1630,10 @@ class RoundEventGenerator:
         daily_constraint = build_daily_story_mode_constraint(
             player_state, character_settings, language, history_context=resolved_writing_context
         )
+        if progress:
+            daily_constraint = active_thread_source(
+                player_state, language, already_shown=resolved_writing_context + daily_constraint,
+            ) + daily_constraint
         raw_quality = getattr(self.ai_generator, "quality_level", None) or "expert"
         quality_level = str(getattr(raw_quality, "value", raw_quality))
         length_requirement = resolve_prompt_length_requirement(

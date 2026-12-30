@@ -21,6 +21,7 @@ from src.ai.budgets import (
     measure_narrative_length,
 )
 from src.ai.narrative_body import narrative_body
+from src.observability.story_delivery import note_unanchored_replay
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +187,12 @@ def _replayed_prose_suffix(
     previous: str, part: str, anchor: str, *, whole_words: bool = False
 ) -> Optional[str]:
     """Accept a replay from an earlier sentence only if it matches through the cut."""
-    for size in range(min(500, len(part), len(previous)), len(anchor) - 1, -1):
+    # The prompt supplies up to one prose excerpt followed by the echo.
+    # Try only positions where the requested echo actually ends, longest first.
+    limit = min(PROSE_EXCERPT_CHARS + len(anchor), len(part), len(previous))
+    while (start := part.rfind(anchor, 0, limit)) >= 0:
+        size = start + len(anchor)
+        limit = size - 1
         if whole_words and size < len(previous) and not previous[-size - 1].isspace():
             continue
         if previous.endswith(part[:size]):
@@ -223,6 +229,12 @@ def _recovery_suffix(
         if label or any(previous.endswith(rest[:n]) for n in range(2, len(prose_anchor))):
             return None
     prefixes = _english_prefixes(previous, language)
+    if (
+        budget and _tracks_story_length(budget)
+        and not anchor and not prose_anchor and not prefixes and previous.strip()
+    ):
+        # An intentional refrain and a restart can be identical. Never trim on this signal.
+        note_unanchored_replay(part.startswith(previous))
     if budget and _tracks_story_length(budget) and len(prefixes) == 1:
         suffix = _replayed_prose_suffix(previous, part.lstrip(), prefixes[0], whole_words=True)
         if suffix is not None:

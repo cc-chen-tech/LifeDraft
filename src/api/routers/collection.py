@@ -6,6 +6,8 @@ from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, Iterator, List, Optional, Union
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from sqlalchemy.exc import TimeoutError as PoolTimeout
+
 from src.api.deps import get_current_user_optional, require_session, story_action_loop
 from src.api.routers.image_failures import image_failure_http_exception
 from src.api.schemas import (AddEntitiesRequest, CollectionImageStatus, CollectionResponse,
@@ -15,7 +17,7 @@ from src.api.schemas import (AddEntitiesRequest, CollectionImageStatus, Collecti
                              RegenerateItemImageRequest)
 from src.api.services.collection_edits import collection_edit, entry_still_deleted
 from src.api.services.generation_snapshot import STALE
-from src.api.services.session_service import session_service
+from src.api.services.session_service import SessionPoolTimeout, session_service
 from src.database.models import SessionLocal
 from src.game.state import PlayerState
 from src.observability.request_context import resolve_operation_id
@@ -265,6 +267,14 @@ def get_image_job(
     response.headers["Cache-Control"] = "no-store"
     try:
         return _read_image_receipt(game_id, user_id, job_id, story_request)
+    except (PoolTimeout, SessionPoolTimeout) as exc:
+        # The job may have committed. A later GET must repeat ownership
+        # and source checks without submitting another render.
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "image_receipt_busy"},
+            headers={"Retry-After": "1", "Cache-Control": "no-store"},
+        ) from exc
     except ImageWriteConflict as e:
         raise HTTPException(status_code=409, detail=str(e))
     except EntityNotFoundError as e:

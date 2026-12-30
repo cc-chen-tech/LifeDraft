@@ -5,6 +5,7 @@ from copy import copy
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
+from src.game.daily_timeline import is_first_daily_day
 from src.game.world_projection_coverage import detect_world_change_signals
 
 
@@ -133,7 +134,9 @@ def _canonical_history_context(day_history: Sequence[Any], limit: int = 8) -> st
     return "\n".join(lines)
 
 
-def build_legacy_validation_world_model(player_state: Any) -> ValidationWorldModelView:
+def build_legacy_validation_world_model(
+    player_state: Any, *, render_history: bool = True
+) -> ValidationWorldModelView:
     """Return PR 1's schema-independent legacy freshness view."""
 
     from src.game.world_model import WorldModel
@@ -153,7 +156,7 @@ def build_legacy_validation_world_model(player_state: Any) -> ValidationWorldMod
     hard_established_facts = list(established_facts)
     soft_sections = []
     history = day_history if visible is None else visible
-    canonical_context = _canonical_history_context(history)
+    canonical_context = _canonical_history_context(history) if render_history else ""
     if canonical_context:
         soft_sections.append("【已接受故事与选择（事实依据）】\n" + canonical_context)
 
@@ -212,12 +215,15 @@ def build_validation_world_model(player_state: Any) -> ValidationWorldModelView:
 
     from config.feature_flags import get_feature
 
+    # A restart has no yesterday to quote. Retain the source and its lag
+    # evidence for validation, including any conflicts written during repair.
+    render_history = not is_first_daily_day(getattr(player_state, "timeline", None))
     if not get_feature("daily_world_projection_v1"):
-        return build_legacy_validation_world_model(player_state)
+        return build_legacy_validation_world_model(player_state, render_history=render_history)
 
     from src.game.world_projection_resolver import resolve_world_context
 
-    resolved = resolve_world_context(player_state)
+    resolved = resolve_world_context(player_state, render_history=render_history)
     model = resolved.hard_world_model
     model.soft_context = resolved.soft_context
     model.canonical_tail = resolved.canonical_tail

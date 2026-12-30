@@ -20,6 +20,15 @@ def is_daily_timeline(value: Any) -> bool:
     return isinstance(timeline, dict) and timeline.get("version") == 2
 
 
+def is_first_daily_day(timeline: Any) -> bool:
+    """Match the date authority used by opening prompts, including legacy string zero."""
+    return (
+        isinstance(timeline, dict)
+        and timeline.get("version") == DAILY_TIMELINE_VERSION
+        and int(timeline.get("day_index") or 0) == 0
+    )
+
+
 def narrative_week(state: Any) -> int:
     """Zero-based story week, independent of legacy round counters and UI labels."""
     timeline = state.get("timeline") if isinstance(state, dict) else getattr(state, "timeline", None)

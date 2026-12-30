@@ -61,7 +61,7 @@ from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.professional_risk import apply_professional_risk_guardrail
-from src.ai.prompt_sanitizer import sanitize_persisted_player_name
+from src.ai.prompt_sanitizer import sanitize_persisted_player_name, trait_summary
 from src.ai.prose_length import draft_correction
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.round_options import deliver_approved_round
@@ -77,6 +77,7 @@ from src.ai.story_validation import (
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
+from src.game.daily_timeline import is_first_daily_day
 from src.observability.story_policy_shadow import observe_story
 
 if TYPE_CHECKING:
@@ -476,7 +477,11 @@ class StoryGenerator:
                     stories.append(value)
                     break
 
-        for entry in recent_decisions(player_state):
+        # A decision-only legacy save can migrate to day zero with no daily
+        # record. Its text was already shown, even though its choice must
+        # neither filter today's menu nor act as yesterday's instruction.
+        records = recent_decisions(player_state) or player_state.get("decision_history")
+        for entry in records if isinstance(records, list) else []:
             if not isinstance(entry, dict):
                 continue
             for field in ("event", "event_description", "story_text", "full_story"):
@@ -876,12 +881,7 @@ class StoryGenerator:
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
         # Preserve a standalone opening action in the daily instructions only.
         daily_source = player_state
-        if (
-            isinstance(timeline, dict)
-            and daily_mode
-            and int(timeline.get("day_index") or 0) == 0
-            and player_state.get("day_history")
-        ):
+        if is_first_daily_day(timeline) and player_state.get("day_history"):
             # A restarted timeline has no yesterday. Isolate every prompt builder
             # (including long context and options) without changing the save.
             player_state = {**player_state, "day_history": []}
@@ -928,7 +928,7 @@ class StoryGenerator:
             )
         resolved_world_here = False
         if daily_mode and world_model is None:
-            world_model = self._build_world_model_from_state_dict(player_state)
+            world_model = self._build_world_model_from_state_dict(daily_source)
             resolved_world_here = world_model is not None
         if world_model is not None:
             established_facts = getattr(
@@ -968,8 +968,10 @@ class StoryGenerator:
             game_date_info=game_date_info,
             pending_storylines=pending_storylines,
             established_facts=established_facts,
-            last_event_concluded=last_event_concluded,
-            last_round_full_story=last_round_full_story,
+            # A previous weekly story still protects against repetition, but
+            # cannot instruct the model to continue it on a calendar day.
+            last_event_concluded=daily_mode or last_event_concluded,
+            last_round_full_story="" if daily_mode else last_round_full_story,
             activated_foreshadowing=activated_foreshadowing,
             character_habits=character_habits,
             world_model=world_model,
@@ -1050,7 +1052,7 @@ class StoryGenerator:
         # - 有未完结剧情线或上一轮未结束时，使用更保守的温度
         # - 新事件可以更有创意
         has_pending = pending_storylines and len(pending_storylines) > 0
-        needs_continuation = not last_event_concluded
+        needs_continuation = not daily_mode and not last_event_concluded
         if has_pending or needs_continuation:
             temperature = 0.65  # 更保守，确保剧情连贯
             logger.info(
@@ -2391,7 +2393,7 @@ class StoryGenerator:
                 [],
                 story_description=best_soft_story_text,
                 language=language,
-                decision_history=player_state.get("decision_history", []),
+                decision_history=decision_history,
             )
             from src.game.daily_transition import prepare_daily_option_transitions
 
@@ -2444,7 +2446,7 @@ class StoryGenerator:
                 [],
                 story_description=best_valid_story_text,
                 language=language,
-                decision_history=player_state.get("decision_history", []),
+                decision_history=decision_history,
             )
             from src.game.daily_transition import prepare_daily_option_transitions
 
@@ -2493,7 +2495,7 @@ class StoryGenerator:
                         opening_choices,
                         story_description=safe_opening,
                         language=language,
-                        decision_history=player_state.get("decision_history", []),
+                        decision_history=decision_history,
                     )
                     fallback_options = prepare_daily_option_transitions(
                         fallback_options, player_state, language=language
@@ -2687,14 +2689,7 @@ class StoryGenerator:
                     or ""
                 )
 
-            trait = ""
-            trait_setting = character_settings.get("traits")
-            if isinstance(trait_setting, dict):
-                trait = str(
-                    trait_setting.get("traits_description")
-                    or trait_setting.get("description")
-                    or ""
-                )
+            trait = trait_summary(character_settings.get("traits"))
 
             round_names = ["周初", "周中", "周末"]
             round_name = (

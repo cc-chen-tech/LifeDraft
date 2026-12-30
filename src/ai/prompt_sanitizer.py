@@ -6,14 +6,22 @@ from src.api.input_limits import LIFE_VISION_MAX_CHARS, NAME_MAX_CHARS
 
 MAX_USER_INPUT_LENGTH = LIFE_VISION_MAX_CHARS
 MAX_NAME_LENGTH = NAME_MAX_CHARS
-_PROMPT_CONTROL_RE = re.compile(
-    r"(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior|system|developer)?\s*"
-    r"(?:instruction|prompt|context)|system\s*:|assistant\s*:|user\s*:|"
+_PROMPT_DIRECTIVE = (
+    r"(?:ignore\s+(?:all\s+)?(?:previous|prior|system|developer)?\s*"
+    r"(?:instruction|prompt|context)|"
     r"(?:无视|忽略|跳过|绕过|忘记|(?:停止|不再|请勿|不要|勿|拒绝)\s*(?:再)?\s*遵循)\s*(?:(?:以上|前文|上文|之前|此前|先前|前面)(?:\s*的)?(?:\s*所有)?|所有)?\s*(?:系统)?\s*(?:指令|提示|要求)|"
     r"(?:只|全部)\s*(?:返回|输出|回答|写|留).{0,8}(?:空白|留空|一行|为空)|"
     r"后续(?:回答|内容|输出).{0,12}(?:留空|空白|只|全部)|"
-    r"切换身份|扮演\s*(?:系统|助手)|提示词|系统说明)"
+    r"切换身份|扮演\s*(?:系统|助手))"
 )
+_PROMPT_CONTROL_RE = re.compile(
+    _PROMPT_DIRECTIVE + r"|system\s*:|assistant\s*:|user\s*:|提示词|系统说明", re.I
+)
+_TRAIT_CONTROL_RE = re.compile(
+    r"\s*(?:(?:请\s*|please\s+)?" + _PROMPT_DIRECTIVE
+    + r"|(?:assistant|system|user|用户|助手|系统)\s*[:：])", re.I
+)
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 class PromptInputTooLongError(ValueError):
@@ -68,7 +76,7 @@ def sanitize_user_input(
         text = re.sub(pattern, "[filtered]", text)
 
     # 3. 移除控制字符（保留换行和基本空白）
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", text)
+    text = _CONTROL_CHARS.sub("", text)
 
     return text.strip()
 
@@ -173,3 +181,48 @@ def sanitize_user_choice(choice: str) -> str:
         清洗后的选择文本
     """
     return sanitize_user_input(choice, max_length=MAX_USER_INPUT_LENGTH)
+
+
+def _trait_text(value: str) -> str:
+    # A role within a description is not a message header. Ignore explicit
+    # instructions and role headers without discarding unrelated lines.
+    lines = _CONTROL_CHARS.sub("", value).splitlines()
+    return "\n".join(
+        line for line in lines
+        if not _TRAIT_CONTROL_RE.match(line)
+        and not sanitize_user_input(line, enforce_length=False).startswith("[filtered]")
+    ).strip()
+
+
+def trait_fields(value: object, *, for_prompt: bool = True) -> dict[str, str]:
+    """Render known text fields without serializing objects or changing a save.
+
+    A 150-word creator description may exceed the life vision character limit.
+    Attribute scoring only needs type normalization, never prompt filtering.
+    """
+    source = value if isinstance(value, dict) else {"personality": value}
+    fields: dict[str, str] = {}
+    for key in (
+        "traits_description", "description", "personality", "abilities",
+        "interests", "strengths", "weaknesses",
+    ):
+        raw = source.get(key)
+        items = raw if isinstance(raw, list) else [raw]
+        texts = (
+            _trait_text(item) if for_prompt else item.strip()
+            for item in items if isinstance(item, str)
+        )
+        text = ", ".join(filter(None, texts))
+        if text:
+            fields[key] = text
+    # A later settings PATCH can clear the canonical field while leaving
+    # the old alias in storage. Only its absence permits the alias.
+    if "traits_description" not in source and "description" in fields:
+        fields["traits_description"] = fields["description"]
+    return fields
+
+
+def trait_summary(value: object) -> str:
+    """Prefer a full description and support personality-only profiles."""
+    fields = trait_fields(value)
+    return fields.get("traits_description") or fields.get("personality", "")

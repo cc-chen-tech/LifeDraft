@@ -18,7 +18,7 @@ from src.ai.narrative import (
     ConflictTower,
     WorldBreathingEngine,
 )
-from src.game.daily_timeline import narrative_week
+from src.game.daily_timeline import is_first_daily_day, narrative_week
 from src.game.daily_writing_history import writing_days
 from src.ai.prompt_sanitizer import sanitize_persisted_life_vision, saved_story_ending
 
@@ -48,6 +48,8 @@ def daily_records(state: Mapping[str, Any]) -> list[Record]:
 
 
 def recent_decisions(state: Mapping[str, Any]) -> list[Record]:
+    if is_first_daily_day(state.get("timeline")):
+        return []
     days = daily_records(state)
     if not days:
         if get_feature("daily_choice_payoff") and _mapping(state.get("timeline")).get("version") == 2:
@@ -270,6 +272,7 @@ _CHOICE_CUE = re.compile(
 def _landmarks(
     days: list[Record], focus: Optional[list[Record]] = None, *,
     dated: bool = False, origin: Optional[Record] = None,
+    source_limit: int = 900, history_context: str = "",
 ) -> list[Record]:
     relevant = {item["source_day"] for item in focus or []}
 
@@ -316,7 +319,10 @@ def _landmarks(
             if isinstance(story, str):
                 # Include the outcome of that scene with any earlier condition.
                 # A single matching sentence may already have been revoked.
-                limit = 900 if origin and number == origin["day"] else 180
+                is_origin = bool(origin and number == origin["day"])
+                limit = source_limit if is_origin else 180
+                if is_origin and story.strip() in history_context:
+                    limit = 180
                 ending = saved_story_ending(story, limit)
                 if ending:
                     row["ending"] = ending
@@ -602,6 +608,68 @@ def _beat(
     return "quiet" if roll >= 218 else "pressure"
 
 
+def _focus(
+    state: Record,
+    threads: Optional[list[Record]],
+    days: list[Record],
+    payoff: bool,
+) -> tuple[Optional[Record], bool, bool]:
+    returning = _returning_threads(days) if payoff else set()
+
+    def urgent(thread: Record) -> bool:
+        return bool(thread.get("overdue")) and (not payoff or thread.get("importance") == "high")
+
+    target = min(
+        writing_threads(state, threads),
+        key=lambda t: (
+            not urgent(t),
+            t.get("importance") != "high",
+            _text(t.get("storyline_id")) not in returning,
+        ),
+        default=None,
+    )
+    if not target:
+        return None, False, False
+    return target, _text(target.get("storyline_id")) in returning, urgent(target)
+
+
+def _source_limit(language: str) -> int:
+    # At most one earlier chapter, including paragraph breaks. Never splice
+    # non-contiguous fragments of an agreement and its later amendment.
+    return 4096 if language == "zh" else 8192
+
+
+def active_thread_source(state: Record, language: str, *, already_shown: str = "") -> str:
+    """The same accepted evidence for a due scene and its menu, never a predicted outcome."""
+    if not get_feature("daily_choice_payoff"):
+        return ""
+    days = daily_records(state)
+    if not writing_choice_outcome(state, days):
+        return ""
+    target, recurring, _ = _focus(state, state.get("pending_storylines"), days, True)
+    if not target or (not recurring and target.get("importance") != "high"):
+        return ""
+    origin = _original_stakes(days, target)
+    if origin is None:
+        return ""
+    day = next(d for d in days if d["day_index"] + 1 == origin["day"])
+    source = day.get("event_description")
+    limit = _source_limit(language)
+    if not isinstance(source, str) or len(source.strip()) > limit:
+        return ""
+    text = saved_story_ending(source, limit)
+    if not text or text in " ".join(already_shown.split()):
+        return ""
+    lead = (
+        "过往正文，仅用来核对原条件。随后发生的事以较新正文为准。勿重演旧场面或据此认定约定到期。"
+        if language == "zh" else
+        "Earlier story for checking original terms only. Later events take precedence. "
+        "Do not replay the scene or infer that an agreement is due."
+    )
+    receipt = {"day": origin["day"], "days_ago": days[-1]["day_index"] + 2 - origin["day"], "story": text}
+    return lead + "\n" + json.dumps(receipt, ensure_ascii=False) + "\n\n"
+
+
 def scene_direction(
     state: Record,
     settings: Record,
@@ -609,25 +677,14 @@ def scene_direction(
     cast: list[Record],
     threads: Optional[list[Record]],
     language: str,
+    *, history_context: str = "",
 ) -> str:
     days = daily_records(state)
     names = [_text(p.get("name"), 50) for p in cast]
     names = [n for n in names if n and n != protagonist]
     people, consequences = _memory(days, set(names + [protagonist]))
     payoff = writing_choice_outcome(state, days)
-    returning = _returning_threads(days) if payoff else set()
-
-    def urgent(thread: Record) -> bool:
-        return bool(thread.get("overdue")) and (not payoff or thread.get("importance") == "high")
-
-    focus = sorted(
-        writing_threads(state, threads),
-        key=lambda t: (
-            not urgent(t),
-            t.get("importance") != "high",
-            _text(t.get("storyline_id")) not in returning,
-        ),
-    )
+    focus, revisit, urgent = _focus(state, threads, days, payoff)
     latest = days[-1] if days else {}
     effects = _mapping(latest.get("effects_applied"))
     affected = _mapping(effects.get("relationships"))
@@ -644,9 +701,8 @@ def scene_direction(
         candidates = addressed or affected_here or [n for n in names if n in affected or n in story]
         initiated = [n for n in initiated if n in candidates and not (addressed or affected_here)]
     risks = _risks(consequences, _day_number(latest, len(days) - 1), _context(days))
-    revisit = bool(focus and _text(focus[0].get("storyline_id")) in returning)
     # Which question needs an answer is independent of the pace of the scene.
-    beat = _beat(days, bool(focus and urgent(focus[0])), risks, candidates, payoff=payoff)
+    beat = _beat(days, urgent, risks, candidates, payoff=payoff)
     answer = _BEATS["payoff"][int(language != "zh")] if revisit and beat != "reckoning" else ""
     # Prefer a person with live stakes. Rotate through older open consequences
     # so a constant stream of recent events cannot hide an early decision.
@@ -656,12 +712,12 @@ def scene_direction(
     data: dict[str, Any] = _anchors(state, settings)
     if not payoff:
         data["selected_history"] = _landmarks(days, risks)
-    origin = _original_stakes(days, focus[0]) if payoff and focus else None
+    origin = _original_stakes(days, focus) if payoff and focus else None
     if focus:
-        data["thread"] = _text(focus[0].get("description"), 180)
+        data["thread"] = _text(focus.get("description"), 180)
         if origin and origin["question"] != data["thread"]:
             data["original_stakes"] = origin
-        data["thread_id"] = _text(focus[0].get("storyline_id"), 32)
+        data["thread_id"] = _text(focus.get("storyline_id"), 32)
     if actor:
         data["supporting_focus"] = actor
     if people:
@@ -697,7 +753,8 @@ def scene_direction(
         "Stay in the established third-person viewpoint. Leave one playable decision open. Suggested rhythm: "
     )
     if payoff:
-        landmarks = _landmarks(days, risks, dated=True, origin=origin)
+        landmarks = _landmarks(days, risks, dated=True, origin=origin,
+                               source_limit=_source_limit(language), history_context=history_context)
         data["selected_history"] = _dated_history(days, landmarks)
         rule = (
             "【写作前的场景规划，仅供构思，严禁输出】以已发生事实、角色名单和今天的时间为界。"

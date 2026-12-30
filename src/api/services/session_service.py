@@ -17,12 +17,13 @@ from typing import Any, AsyncIterator, Dict, Optional
 
 from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
 from src.api.services.daily_worker_save import bind_daily_worker, recover_interrupted_generation
 from src.api.services.event_generation_operation import EventGenerationConflict
 from src.api.services.generation_snapshot import STALE
 from src.api.session_store import GameLoopSession, session_store
-from src.database.models import SessionLocal
+from src.database.models import Game, SessionLocal
 from src.database.singletons import get_game_db
 from src.database.state_repository import latest_snapshot_branch
 from src.game.daily_timeline import is_daily_timeline
@@ -34,10 +35,36 @@ from src.utils.language import detect_language_from_state
 logger = logging.getLogger(__name__)
 
 
+class SessionPoolTimeout(HTTPException):
+    """Restore could not obtain a connection. A read-only caller may retry."""
+
+
 def require_confirmed_session(session: Optional[GameLoopSession]) -> None:
     """A settings change may target a dormant game, never a temporary preview."""
     if getattr(session, "preview", None) is not None:
         raise HTTPException(status_code=409, detail="save_point_confirmation_required")
+
+
+def require_owned_game(
+    game_id: int, user_id: Optional[int], owner: Optional[GameLoopSession] = None,
+) -> None:
+    """A remote delete cannot evict this worker. Check after reading the snapshot."""
+    loop = owner.game_loop if owner is not None else None
+    with SessionLocal() as db:
+        live = db.query(Game.game_id).filter_by(game_id=game_id, user_id=user_id).first()
+    if live is None:
+        if owner is not None and loop is not None:
+            session_store.remove_if_current(owner, loop)
+        raise HTTPException(status_code=404, detail="Game not found")
+
+
+def current_read_session(game_id: int, user_id: Optional[int]) -> GameLoopSession:
+    """A second load may have won during I/O. Never hand out a retired loop or preview."""
+    current = session_store.get(game_id, user_id)
+    require_confirmed_session(current)
+    if current is None:
+        raise HTTPException(status_code=409, detail=STALE)
+    return current
 
 
 def _require_saved_branch(source_branch: str, saved: Optional[Dict[str, Any]]) -> None:
@@ -132,6 +159,11 @@ def bind_cold_session(
         current = session_store.get(game_id, user_id)
         if current is None:
             _require_current_branch(game_id, state_data.get("save_branch") or "original")
+        if not story_action:
+            require_owned_game(game_id, user_id, current)
+            if current is not None:
+                current = current_read_session(game_id, user_id)
+        if current is None:
             # A cold story request can be a receipt lookup, including one
             # superseded before delivery. Only a game load owns recovery of
             # older days. A new settlement queues its own work after commit.
@@ -305,7 +337,8 @@ class SessionService:
             # P0-可观测性修复：DB 故障 / 状态解析失败是服务端问题，不能伪装成"游戏不存在"。
             # 只有上面的显式 HTTPException（state_data is None）才映射 404。
             logger.error(f"Failed to auto-restore session for game_id={game_id}: {e}", exc_info=True)
-            raise HTTPException(
+            error = SessionPoolTimeout if isinstance(e, PoolTimeout) else HTTPException
+            raise error(
                 status_code=500,
                 detail=f"Failed to restore game session for game_id={game_id}. Please try again later.",
             )

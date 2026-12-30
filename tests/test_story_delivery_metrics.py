@@ -1891,7 +1891,7 @@ def test_weekly_choices_after_an_actual_rewind_keep_the_branch(game: Any, client
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("scenario", ["exact", "repeated", "changed"])
+@pytest.mark.parametrize("scenario", ["exact", "repeated", "changed", "beyond_limit"])
 @pytest.mark.parametrize("revision", [1, 8])
 def test_weekly_choices_repair_does_not_rebind_an_old_click(
     game: Any, client: Any, stream: bool, scenario: str, revision: int,
@@ -1904,7 +1904,8 @@ def test_weekly_choices_repair_does_not_rebind_an_old_click(
     shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
     set_feature("protect_narrative_candidates", True)
     set_feature("daily_timeline_v2", False)
-    replies = [] if scenario == "exact" else [OPTIONS]
+    restored = scenario in ("exact", "repeated")
+    replies = [] if restored else [OPTIONS]
     with origin(*replies, STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY, day=None) as (
         loop, game_id, user, calls,
     ):
@@ -1931,12 +1932,15 @@ def test_weekly_choices_repair_does_not_rebind_an_old_click(
             reload()
             if scenario == "repeated":
                 reload()
+            elif scenario == "beyond_limit":
+                for _ in range(3):
+                    reload()
             assert client.post(path + "/event-sync", headers=headers).status_code == 200
             after = snapshot(game_id, user)
             current = after["current_event_data"]
             route = path + ("/choice" if stream else "/choice-sync")
-            if scenario == "exact":
-                assert current == visible
+            if restored:
+                assert current == visible and not calls
             else:
                 for payload in (
                     {"option_index": 0, "event_id": visible["event_id"], "revision": visible["revision"]},
@@ -2118,3 +2122,418 @@ def test_projected_weekly_choices_without_proof_join_the_same_generation(
             assert snapshot(game_id, user)["current_event_data"]["event_description"] == STORY
         finally:
             session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("mode", ["daily", "weekly", "migration"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("actions", [("save",), ("save-point", "save")])
+def test_empty_choice_copies_restore_only_the_original_menu(
+    game: Any, client: Any, mode: str, stream: bool, actions: tuple[str, ...],
+) -> None:
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("protect_narrative_candidates", True)
+    set_feature("daily_timeline_v2", mode == "daily")
+    with origin(STORY, JUDGE, OPTIONS, day=1 if mode == "daily" else None) as (loop, game_id, user, calls):
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        try:
+            random.seed(0)
+            original = client.post(path + "/event-sync", headers=headers).json()
+            assert len(calls) == 3 and original == snapshot(game_id, user)["current_event_data"]
+            # An old incomplete snapshot already exists before the player presses Save.
+            loop.player_state.current_event_data = dict(original, options=[])
+            assert get_game_db().save_game_progress(game_id, loop.player_state)
+            loop.load_game(snapshot(game_id, user), resume_workers=False)
+            for action in actions:
+                assert client.post(path + "/" + action, headers=headers).status_code == 200
+            session_store.remove(game_id, user)
+            if mode == "migration":
+                set_feature("daily_timeline_v2", True)
+            loop.load_game(snapshot(game_id, user), resume_workers=False)
+            session_store.put(game_id, loop, user_id=user, language="zh")
+            response = (
+                client.get(path + "/event", headers=headers) if stream
+                else client.post(path + "/event-sync", headers=headers)
+            )
+            if mode == "migration":
+                original = dict(original, story_date=loop.player_state.timeline["current_date"])
+            assert len(calls) == 3 and response.status_code == 200
+            assert original["event_id"] in response.text
+            assert snapshot(game_id, user)["current_event_data"] == original
+            assert client.post(path + "/event-sync", headers=headers).json() == original
+            assert len(calls) == 3
+        finally:
+            session_store.remove(game_id, user)
+
+
+@pytest.mark.parametrize("change", ["delete", "modify"])
+def test_empty_choice_copies_recheck_each_intermediate_row_at_commit(game: Any, change: str) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from src.ai.models import RecoverableGameEvent
+    from src.api.services.event_generation_operation import EventGenerationConflict
+    from src.api.services.generation_snapshot import GenerationSnapshot
+    from src.database.models import GameState
+
+    with origin(STORY, JUDGE, OPTIONS) as (loop, game_id, user, calls):
+        random.seed(0)
+        assert generate(loop, game_id, user).status == "completed"
+        db = get_game_db()
+        state = loop.player_state
+        state.current_event_data = dict(state.current_event_data, options=[])
+        loop.current_event = RecoverableGameEvent(**state.current_event_data)
+        intermediate = db.create_save_point(game_id, user, state)
+        assert intermediate and db.save_game_progress(game_id, state)
+        source = snapshot(game_id, user)
+        tx = GenerationSnapshot.start(loop, game_id, GameLoopSession(loop, game_id, user))
+        observed = []
+
+        def alter_copy(_session, _transaction):
+            if change == "delete":
+                observed.append(db.delete_save_point(intermediate, user))
+            else:
+                with SessionLocal() as writer:
+                    row = writer.get(GameState, intermediate)
+                    assert row is not None
+                    row.state_json = dict(row.state_json, life_vision="另一个愿望")
+                    writer.commit()
+                    observed.append(True)
+
+        event.listen(Session, "after_transaction_end", alter_copy, once=True)
+        try:
+            with pytest.raises(EventGenerationConflict):
+                tx.restore_daily_choices()
+        finally:
+            event.remove(Session, "after_transaction_end", alter_copy)
+        assert observed == [True] and not loop.current_event.options
+        assert len(calls) == 3 and snapshot(game_id, user) == source
+
+
+@pytest.mark.parametrize("barrier", ["limit", "vision", "partial", "branch", "typed", "damaged"])
+def test_empty_choice_copies_stop_at_the_first_unproven_row(game: Any, barrier: str) -> None:
+    from sqlalchemy import text
+
+    from src.ai.models import RecoverableGameEvent
+    from src.ai.story_exceptions import StoryGenerationFailure
+    from src.api.services.event_generation_operation import EventGenerationConflict
+    from src.api.services.generation_snapshot import GenerationSnapshot
+    from src.database.models import GameState
+
+    with origin(STORY, JUDGE, OPTIONS) as (loop, game_id, user, calls):
+        random.seed(0)
+        assert generate(loop, game_id, user).status == "completed"
+        db = get_game_db()
+        state = loop.player_state
+        full = state.current_event_data
+        state.current_event_data = dict(full, options=[])
+        loop.current_event = RecoverableGameEvent(**state.current_event_data)
+        middle = db.create_save_point(game_id, user, state)
+        assert middle
+        if barrier == "limit":
+            assert db.save_game_progress(game_id, state)
+        elif barrier == "branch":
+            from src.database.save_point_repository import SavePointRepository
+
+            source, _ = SavePointRepository().select_save_point(middle, user)
+            assert source and db.save_game_progress(game_id, state, restore=source)
+            assert state.save_branch
+        for _ in range(2):
+            assert db.save_game_progress(game_id, state)
+        if barrier not in {"limit", "branch"}:
+            with SessionLocal() as writer:
+                row = writer.get(GameState, middle)
+                assert row is not None
+                if barrier == "damaged":
+                    writer.execute(
+                        text("UPDATE game_states SET state_json = :data WHERE state_id = :pk"),
+                        {"data": "{", "pk": middle},
+                    )
+                elif barrier == "typed":
+                    from sqlalchemy.orm.attributes import flag_modified
+
+                    row.state_json = dict(row.state_json, age=float(state.age))
+                    flag_modified(row, "state_json")
+                elif barrier == "vision":
+                    row.state_json = dict(row.state_json, life_vision="新愿望")
+                else:
+                    other = dict(full, options=full["options"][:1])
+                    row.state_json = dict(row.state_json, current_event_data=other)
+                writer.commit()
+        before = snapshot(game_id, user)
+        tx = GenerationSnapshot.start(loop, game_id, GameLoopSession(loop, game_id, user))
+        # A real rewind also fences the daily source with a fresh branch.
+        with pytest.raises(EventGenerationConflict if barrier == "branch" else StoryGenerationFailure):
+            tx.restore_daily_choices()
+        assert snapshot(game_id, user) == before
+        assert not loop.current_event.options and len(calls) == 3
+
+
+@contextmanager
+def _confirmed_partial_day(client: Any, *, old_branch: bool = False) -> Iterator[Any]:
+    from src.api.deps import create_token
+    from src.api.routers.gameplay.sse_helpers import shutdown_sse_thread_pool
+    from src.api.session_store import session_store
+    from src.database.models import GameState
+
+    shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
+    set_feature("daily_timeline_v2", True)
+    set_feature("save_point_confirmation", True)
+    with origin(STORY, JUDGE, OPTIONS) as (loop, game_id, user, calls):
+        path = f"/api/games/{game_id}"
+        headers = {"Authorization": f"Bearer {create_token(user)}"}
+        session_store.put(game_id, loop, user_id=user, language="zh")
+        active = None
+        try:
+            random.seed(0)
+            shown = client.post(path + "/event-sync", headers=headers).json()
+            assert len(calls) == 3 and shown == snapshot(game_id, user)["current_event_data"]
+            if old_branch:
+                loop.player_state.current_event_data = dict(shown, options=[])
+            database = get_game_db()
+            point = database.create_save_point(game_id, user, loop.player_state)
+            view = client.get(f"/api/games/load-save-point/{point}", headers=headers)
+            assert view.status_code == 200
+            result = client.post(path + "/confirm-save-point", headers={**headers, "If-Match": view.headers["etag"]})
+            assert result.status_code == 200 and result.json()["success"]
+            active = session_store.get(game_id, user).game_loop
+            if not old_branch:
+                assert client.post(path + "/event-sync", headers=headers).json() == shown
+                # Simulate an already incomplete historical save on this same branch.
+                active.player_state.current_event_data = dict(shown, options=[])
+                assert database.save_game_progress(game_id, active.player_state)
+                active.load_game(snapshot(game_id, user), resume_workers=False)
+
+            def latest() -> Any:
+                with SessionLocal() as db:
+                    return db.query(GameState.state_id, GameState.state_json, GameState.collection_images).filter_by(
+                        game_id=game_id,
+                    ).order_by(GameState.state_id.desc()).first()
+
+            head = latest()
+            assert head.state_json["_collection_rewind"] is True and head.state_json["save_branch"]
+            assert head.state_json["current_event_data"] == dict(shown, options=[])
+            yield active, game_id, user, path, headers, shown, calls, latest
+        finally:
+            session_store.remove(game_id, user)
+            if active is not None:
+                active.shutdown()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["same", "copies", "off", "old", "private", "marker", "changed", "media"])
+def test_confirmed_daily_menu_requires_the_exact_publication(game: Any, client: Any, stream: bool, case: str) -> None:
+    from src.database.models import GameState
+
+    set_feature("protect_narrative_candidates", case != "off")
+    with _confirmed_partial_day(client, old_branch=case == "old") as data:
+        active, game_id, user, path, headers, shown, calls, latest = data
+        if case == "copies":
+            for action in ("save-point", "save"):
+                assert client.post(path + "/" + action, headers=headers).status_code == 200
+        if case in ("private", "marker", "changed", "media"):
+            with SessionLocal() as db:
+                head, prior = db.query(GameState).filter_by(game_id=game_id).order_by(GameState.state_id.desc()).limit(2)
+                if case == "private":
+                    for row in (head, prior):
+                        row.state_json = dict(row.state_json, _unknown=True)
+                elif case == "marker":
+                    for row in (head, prior):
+                        row.state_json = dict(row.state_json, _collection_rewind="yes")
+                elif case == "changed":
+                    prior.state_json = dict(prior.state_json, life_vision="另一个愿望")
+                else:
+                    prior.collection_images = {"version": 1, "images": [], "unknown": ["item"]}
+                db.commit()
+        before = latest()
+        reply = (
+            client.get(path + "/event", headers=headers) if stream
+            else client.post(path + "/event-sync", headers=headers)
+        )
+        after = latest()
+        assert len(calls) == 3
+        if case in ("same", "copies"):
+            assert reply.status_code == 200 and shown["event_id"] in reply.text
+            assert after.state_id == before.state_id + 1
+            assert after.state_json == dict(before.state_json, current_event_data=shown)
+            assert after.collection_images == before.collection_images
+            assert active.current_event.model_dump() == shown
+        else:
+            assert "STALE_EVENT_REVISION" in reply.text if stream else reply.status_code == 409
+            assert after.state_id == before.state_id and after.state_json == before.state_json
+            assert not active.current_event.options
+
+
+@pytest.mark.parametrize("change", ["marker", "media"])
+def test_confirmed_daily_menu_rechecks_its_private_source_before_commit(game: Any, client: Any, change: str) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from src.api.services.event_generation_operation import EventGenerationConflict
+    from src.api.services.generation_snapshot import GenerationSnapshot
+    from src.api.session_store import session_store
+    from src.database.models import GameState
+
+    set_feature("protect_narrative_candidates", True)
+    with _confirmed_partial_day(client) as data:
+        active, game_id, user, _, _, _, calls, latest = data
+        before = latest()
+        tx = GenerationSnapshot.start(active, game_id, session_store.get(game_id, user))
+
+        def switch(_session, _transaction):
+            with SessionLocal() as writer:
+                head = writer.get(GameState, before.state_id)
+                if change == "marker":
+                    head.state_json = dict(head.state_json, _collection_rewind=False)
+                else:
+                    head.collection_images = {"version": 1, "images": [], "unknown": ["item"]}
+                writer.commit()
+
+        event.listen(Session, "after_transaction_end", switch, once=True)
+        try:
+            with pytest.raises(EventGenerationConflict):
+                tx.restore_daily_choices()
+        finally:
+            event.remove(Session, "after_transaction_end", switch)
+        after = latest()
+        assert after.state_id == before.state_id and not active.current_event.options and len(calls) == 3
+        assert (after.state_json != before.state_json) if change == "marker" else (after.collection_images != before.collection_images)
+
+
+@pytest.mark.parametrize("prior", ["pinned", "retired", "published"])
+def test_confirmed_daily_menu_preserves_the_previous_portrait_grant(
+    game: Any, client: Any, prior: str,
+) -> None:
+    from dataclasses import asdict
+
+    from src.database.collection_snapshot import CollectionImageRef, branch_visibility, record_publication
+    from src.database.models import GameState, Image, PortraitSelection
+    from src.services.image.ownership import StoredImage
+    from src.services.portrait_selection import selected_portrait_id
+
+    set_feature("protect_narrative_candidates", True)
+    with _confirmed_partial_day(client) as data:
+        active, game_id, user, path, headers, shown, calls, latest = data
+        branch = active.player_state.save_branch
+        name = active.player_state.player_name
+        with SessionLocal.begin() as db:
+            # Both snapshots describe the original choice. A new selection can
+            # become active independently, without changing either story row.
+            old, new = [
+                Image(
+                    game_id=game_id, image_type="character", entity_key="player_main", entity_name=name,
+                    prompt_text="fixture", storage_type="local", storage_path=f"{game_id}/character/{key}.png",
+                    is_primary=key == "first", is_active=True,
+                ) for key in ("first", "second")
+            ]
+            db.add_all([old, new])
+            db.flush()
+            old_id, new_id = old.image_id, new.image_id
+            ref = CollectionImageRef("player", name, old_id, StoredImage.capture(old).fingerprint())
+            for row in db.query(GameState).filter_by(game_id=game_id).order_by(GameState.state_id.desc()).limit(2):
+                row.collection_images = {"version": 1, "images": [asdict(ref)]}
+            if prior == "retired":
+                old.is_active = False
+            elif prior == "published":
+                record_publication(old, branch)
+            record_publication(new, branch)
+            db.add(PortraitSelection(game_id=game_id, image_id=new_id, is_user_selected=True))
+
+        def permitted() -> set[int]:
+            with SessionLocal() as db:
+                assert selected_portrait_id(db, game_id) == new_id
+                scope = branch_visibility(db, game_id, branch)
+                assert scope and scope.restrict_display
+                return {
+                    image.image_id for image in db.query(Image).filter_by(game_id=game_id, is_active=True)
+                    if scope.permits("player", image)
+                }
+
+        before, visible = latest(), permitted()
+        assert visible == ({new_id} if prior == "retired" else {old_id, new_id})
+        result = client.post(path + "/event-sync", headers=headers)
+        assert len(calls) == 3 and permitted() == visible
+        if prior == "pinned":
+            assert result.status_code == 409 and latest().state_id == before.state_id
+            assert not active.current_event.options
+        else:
+            assert result.status_code == 200 and result.json() == shown
+            assert [image["image_id"] for image in latest().collection_images["images"]] == [new_id]
+
+
+def _enable_loopback_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "false")
+    monkeypatch.setenv("ENABLE_TRUNCATION_RECOVERY", "true")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+
+
+@pytest.mark.parametrize(
+    "language, first, extra, tail, expected",
+    [
+        ("zh", "“有人在吗？”", "“有人在吗？”", "他又问了一次。", True),
+        ("zh", "“有人在吗？”", "", "他轻声问道。", False),
+        ("en", "One, two, ", "One, two, ", "the four beats rang through the room.", True),
+        ("en", "Mara took the old ", "old ", "letter.", False),
+        ("zh", "她把书放在窗台", "把书放在窗台", "，推开窗。", None),
+        ("en", "She held the lamp", "She held the lamp", " and turned around.", None),
+    ],
+)
+def test_an_unrequested_replay_is_a_private_metric_not_a_decision(
+    delivered: io.StringIO, monkeypatch: pytest.MonkeyPatch, language: str, first: str,
+    extra: str, tail: str, expected: bool | None,
+) -> None:
+    from src.observability.story_delivery import delivery_scope
+    from tests.test_narrative_envelopes import DAILY, loopback
+
+    _enable_loopback_recovery(monkeypatch)
+    chunks: list[str] = []
+    with loopback((first, "length"), extra + tail, OPTIONS, quality="fast") as (gen, calls):
+        with delivery_scope(gen, "daily", language=language) as delivery:
+            event = gen.generate_round_event(
+                player_state=DAILY, language=language, round_number=0, round_context="",
+                character_settings={}, stream_callback=chunks.append,
+            )
+            delivery.finish("delivered")
+    body = first + (extra if expected is not None else "") + tail
+    assert event.event_description == "".join(chunks) == body
+    observed = row(delivered)
+    assert observed["calls"] == len(calls) == 3
+    assert observed["continuations"] == 1 and not observed["rewrites"]
+    assert observed.get("unanchored_replay") is expected
+    decoded = json.dumps(observed, ensure_ascii=False)
+    assert first not in decoded and tail not in decoded
+
+
+def test_unanchored_replay_accumulates_in_one_delivery_only(
+    delivered: io.StringIO, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.observability.story_delivery import delivery_scope
+    from tests.test_narrative_envelopes import DAILY, loopback
+
+    _enable_loopback_recovery(monkeypatch)
+    first = "“有人在吗？”"
+    again = first + "他又问道。“有谁听得见？”"
+    tail = "回应的只有屋檐上的雨声。"
+    parts: list[str | tuple[str, str]] = [(first, "length"), (again, "length"), tail, JUDGE, OPTIONS]
+    with loopback(*parts, (first, "length"), tail, JUDGE, OPTIONS) as (gen, calls):
+        for expected, count, repeated in [(first + again + tail, 2, True), (first + tail, 1, False)]:
+            with delivery_scope(gen, "daily", language="zh") as delivery:
+                event = gen.generate_round_event(
+                    player_state=DAILY, language="zh", round_number=0,
+                    round_context="", character_settings={},
+                )
+                delivery.finish("delivered")
+            assert event.event_description == expected
+            observed = row(delivered)
+            assert observed["continuations"] == count
+            assert observed["unanchored_replay"] is repeated
+            delivered.seek(0)
+            delivered.truncate()
+        assert len(calls) == 9

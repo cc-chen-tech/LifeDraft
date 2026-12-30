@@ -1586,3 +1586,40 @@ async def test_completed_weekly_mirror_appearing_during_generation_blocks_commit
                 response = await asyncio.wait_for(task, 12)
             stale(response)
             assert calls and snapshots(game) == updated
+
+
+@pytest.mark.parametrize(
+    "language,provider", [("zh", GENERATION), ("en", EN_GENERATION)], indirect=["provider"]
+)
+@pytest.mark.parametrize("shape", ["list", "string", "structured", "missing"])
+async def test_legacy_traits_survive_settings_save_and_cold_daily_generation(
+    provider, language, shape
+):
+    value = "镇定" if language == "zh" else "Steady"
+    traits = {
+        "list": [value],
+        "string": value,
+        "structured": {"personality": [value]},
+        "missing": None,
+    }[shape]
+    expected = PROSE if language == "zh" else EN_GENERATION[0][0]
+    with game_session(True, current=False, language=language) as (game, user, reload_session):
+        state = session_store.get(game, user).game_loop.player_state
+        state.pending_character_introductions = [{}, {}, {}]
+        assert get_game_db().save_game_progress(game, state)
+        async with client(user) as api:
+            url = f"/api/games/{game}"
+            result = await api.patch(
+                url + "/character-settings", json={"character_settings": {"traits": traits}}
+            )
+            assert result.status_code == 200
+            loaded = reload_session().game_loop
+            assert loaded.player_state.character_settings["traits"] == traits
+            response = await api.post(url + "/event-sync", json={})
+            assert response.status_code == 200
+            event = response.json()
+            assert event["event_description"] == expected
+            assert len(event["options"]) == 3 and len(provider[0]) == 3
+            restored = reload_session().game_loop
+            assert restored.current_event.model_dump() == event
+            assert restored.player_state.character_settings["traits"] == traits

@@ -123,13 +123,15 @@ class GameDatabase:
         expected_state_id: Optional[int] = None,
         snapshot_guard: Optional[Callable[[Session], bool]] = None,
         commit_guard: Optional[ContextManager[None]] = None,
+        preserve_collection_access: bool = False,
         restore: Optional[SavePointSource] = None,
     ) -> bool:
         """保存游戏进度（更新最新状态）。"""
+        checks: Dict[str, Any] = {"preserve_collection_access": True} if preserve_collection_access else {}
         return self._state_repo.save_game_progress(
             game_id, player_state, expected_event=expected_event,
             expected_state_id=expected_state_id, snapshot_guard=snapshot_guard,
-            commit_guard=commit_guard, restore=restore,
+            commit_guard=commit_guard, restore=restore, **checks,
         )
 
     def save_story_origin_progress(
@@ -213,17 +215,19 @@ class GameDatabase:
 
     # ==================== Session Management ====================
 
-    def set_active_game(self, user_id: int, game_id: int) -> bool:
+    def set_active_game(
+        self, user_id: int, game_id: int, *, commit_guard: Optional[ContextManager[None]] = None,
+    ) -> bool:
         """设置用户当前活跃的游戏ID。"""
-        return self._session_repo.set_active_game(user_id, game_id)  # type: ignore[no-any-return]
+        return self._session_repo.set_active_game(user_id, game_id, commit_guard=commit_guard)  # type: ignore[no-any-return]
 
     def get_active_game(self, user_id: int) -> Optional[int]:
         """获取用户当前活跃的游戏ID。"""
         return self._session_repo.get_active_game(user_id)  # type: ignore[no-any-return]
 
-    def clear_active_game(self, user_id: int) -> bool:
+    def clear_active_game(self, user_id: int, *, expected_game_id: Optional[int] = None) -> bool:
         """清除用户的活跃游戏ID。"""
-        return self._session_repo.clear_active_game(user_id)  # type: ignore[no-any-return]
+        return self._session_repo.clear_active_game(user_id, expected_game_id=expected_game_id)  # type: ignore[no-any-return]
 
     # ==================== Save Points (Time Rewind) ====================
 

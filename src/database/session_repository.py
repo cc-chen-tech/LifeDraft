@@ -1,17 +1,17 @@
 """Session repository for active game session management."""
 
-import logging
-from typing import Optional
+from contextlib import nullcontext
+from typing import ContextManager, Optional
 
 from src.database.models import Game, SessionLocal, User
-
-logger = logging.getLogger(__name__)
 
 
 class SessionRepository:
     """Repository for active game session management."""
 
-    def set_active_game(self, user_id: int, game_id: int) -> bool:
+    def set_active_game(
+        self, user_id: int, game_id: int, *, commit_guard: Optional[ContextManager[None]] = None,
+    ) -> bool:
         """
         ★ 设置用户当前活跃的游戏ID。
 
@@ -26,13 +26,23 @@ class SessionRepository:
         """
         db = SessionLocal()
         try:
-            user = db.query(User).filter(User.user_id == user_id).first()
-            if user:
-                user.last_active_game_id = game_id  # type: ignore[assignment]
-                db.commit()
-                logger.info(f"Set active game for user {user_id}: game_id={game_id}")
-                return True
-            return False
+            owned = db.query(Game.game_id).filter_by(game_id=game_id, user_id=user_id)
+            users = db.query(User).filter(User.user_id == user_id)
+            active = users.filter(User.last_active_game_id == game_id, owned.exists()).first()
+            if active is None:
+                # SQLite serializes writers and must check ownership inside
+                # the UPDATE. On row-locking databases also fence deletion.
+                changed = users.filter(owned.with_for_update().exists()).update(
+                    {User.last_active_game_id: game_id}, synchronize_session=False
+                )
+                if changed != 1:
+                    return False
+            # Verify even a read-only activation. A lost owner aborts a pending
+            # write without restoring an obsolete pointer.
+            with commit_guard if commit_guard is not None else nullcontext():
+                if active is None:
+                    db.commit()
+            return True
         finally:
             db.close()
 
@@ -65,13 +75,15 @@ class SessionRepository:
                     return int(user.last_active_game_id)  # type: ignore[arg-type, return-value]
                 else:
                     # 游戏已被删除，清除引用
-                    user.last_active_game_id = None  # type: ignore[assignment]
+                    db.query(User).filter(
+                        User.user_id == user_id, User.last_active_game_id == user.last_active_game_id
+                    ).update({User.last_active_game_id: None}, synchronize_session=False)
                     db.commit()
             return None
         finally:
             db.close()
 
-    def clear_active_game(self, user_id: int) -> bool:
+    def clear_active_game(self, user_id: int, *, expected_game_id: Optional[int] = None) -> bool:
         """
         ★ 清除用户的活跃游戏ID。
 
@@ -85,11 +97,11 @@ class SessionRepository:
         """
         db = SessionLocal()
         try:
-            user = db.query(User).filter(User.user_id == user_id).first()
-            if user:
-                user.last_active_game_id = None  # type: ignore[assignment]
-                db.commit()
-                return True
-            return False
+            target = db.query(User).filter(User.user_id == user_id)
+            if expected_game_id is not None:
+                target = target.filter(User.last_active_game_id == expected_game_id)
+            cleared = target.update({User.last_active_game_id: None}, synchronize_session=False)
+            db.commit()
+            return cleared == 1
         finally:
             db.close()

@@ -24,14 +24,14 @@ from config.prompts._helpers import (
     build_realistic_modern_world_boundary,
 )
 from src.ai.daily_scene import (
-    daily_records, option_direction, recent_decisions, scene_direction, writing_choice_outcome,
+    active_thread_source, daily_records, option_direction, recent_decisions, scene_direction, writing_choice_outcome,
 )
 from src.ai.budgets import (
     NarrativeKind,
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
-from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice
+from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
 from src.game.daily_timeline import normalize_daily_timeline
 from src.game.relationship_authority import build_required_cast_constraints
 from src.game.story_origin import dated_story_era
@@ -1325,10 +1325,15 @@ def build_daily_story_mode_constraint(
     if day_index == 0:
         # A choice-only input can seed an action without a completed day.
         # Never carry a saved event, its choice or its effects into day zero.
-        if len(history) == 1 and isinstance(history[0], dict) and set(history[0]) == {"choice"}:
+        if (
+            len(history) == 1
+            and isinstance(history[0], dict)
+            and set(history[0]) == {"choice"}
+            and isinstance(history[0]["choice"], str)
+        ):
             from src.ai.prompt_sanitizer import sanitize_user_choice
 
-            action = sanitize_user_choice(str(history[0]["choice"] or ""))
+            action = sanitize_user_choice(history[0]["choice"])
             if action:
                 prior_context = (
                     f"今天要写出的行动：{action}。用第三人称写出过程，结果尚未确定。"
@@ -1544,6 +1549,7 @@ def get_options_only_prompt(
     timeline = player_state.get("timeline")
     daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
     direction = option_direction(player_state, character_settings or {}, language) if daily_mode else ""
+    earlier = active_thread_source(player_state, language, already_shown=story_description) if daily_mode else ""
     # Never echo persisted transition prose into a model prompt. The local
     # post-parser enforces the 12-entry exact-duplicate window deterministically.
     recent_transition_texts: list[str] = []
@@ -1562,8 +1568,7 @@ def get_options_only_prompt(
                     else f"Era: {era_year}, {era_desc}"
                 )
         if "traits" in character_settings:
-            traits = character_settings["traits"]
-            traits_desc = traits.get("traits_description", "")
+            traits_desc = trait_summary(character_settings["traits"])
             if traits_desc:
                 char_context_parts.append(
                     f"性格：{traits_desc}"
@@ -1610,7 +1615,7 @@ def get_options_only_prompt(
         option_length_requirement = resolve_option_length_requirement("zh")
         return f"""你是一个人生模拟游戏的选项生成器。基于以下故事描述，生成恰好3个用户可以选择的选项。
 
-【故事描述】
+{earlier}【故事描述】
 {story_description}
 
 【可用人物列表】
@@ -1657,7 +1662,7 @@ def get_options_only_prompt(
         option_length_requirement = resolve_option_length_requirement("en")
         return f"""You are an options generator for a life simulation game. Based on the following story description, generate exactly 3 options for the user to choose from.
 
-[Story Description]
+{earlier}[Story Description]
 {story_description}
 
 [Available People]
@@ -1794,9 +1799,8 @@ def get_story_only_prompt(
             people_str = _format_people_names(available_people, "zh")
             char_parts.append(f"""关键人物：{people_str}""")
 
-        if "traits" in character_settings:
-            traits = character_settings["traits"]
-            char_parts.append(f"""个人特点：{traits.get('traits_description', '')}""")
+        if traits_desc := trait_summary(character_settings.get("traits")):
+            char_parts.append(f"个人特点：{traits_desc}")
 
         character_context = "\n".join(char_parts)
 
@@ -2222,9 +2226,8 @@ def get_round_event_prompt(
             family = character_settings["family"]
             char_parts.append(f"""家庭背景：{family.get('family_description', '')}""")
 
-        if "traits" in character_settings:
-            traits = character_settings["traits"]
-            char_parts.append(f"""个人特质：{traits.get('traits_description', '')}""")
+        if traits_desc := trait_summary(character_settings.get("traits")):
+            char_parts.append(f"个人特质：{traits_desc}")
 
         # 生成可用人物列表字符串（包含所有人物）
         # 如果有新人物，特别标注其首次登场
@@ -2294,7 +2297,7 @@ def get_round_event_prompt(
     if daily_mode:
         direction = scene_direction(
             player_state, character_settings or {}, protagonist_name or "",
-            available_people, pending_storylines, language,
+            available_people, pending_storylines, language, history_context=round_context,
         )
     daily_direction = daily_mode and get_feature("daily_choice_payoff") and bool(
         (player_state.get("timeline") or {}).get("day_index")
