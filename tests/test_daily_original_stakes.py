@@ -527,3 +527,38 @@ def test_a_later_amendment_is_not_overruled_by_the_initial_scene(lang, change):
             else:
                 assert old in output
         assert middle["event_description"] == amended_text
+
+
+@pytest.mark.parametrize("n", [5, 6, 12])
+def test_old_permission_does_not_return_via_a_separate_history_budget(n):
+    from src.ai.long_story_context import LongStoryContextBuilder
+    from src.game.continuity_ledger import ContinuityLedger
+    from src.game.daily_writing_history import writing_days
+    from config.prompts.story_prompts import get_options_only_prompt
+
+    with round_settings():
+        set_feature("daily_choice_payoff", True)
+        p = _shop()
+        p.day_history = p.day_history[:n]
+        p.timeline = build_daily_timeline(start_date="2026-01-29", day_index=n)
+        old = "只要点头就可以交钥匙了。"
+        changed = "口头答应不算，钥匙还由老人保管。"
+        sid = p.pending_storylines[0]["storyline_id"]
+        for i, day in enumerate(p.day_history):
+            part = f"院子里有第{i}棵树。" * 57
+            body = part + ("\n\n" + changed if i == 1 else "") + "\n\n" + part
+            day["event_description"] = body + "\n\n" + (old if i == 0 else f"第{i}位客人告辞。")
+            if i:
+                day["postprocessing_status"] = "complete"
+                day["postprocessing"]["narrative"]["storyline_updates"] = [
+                    {"action": "continues", "storyline_id": sid}
+                ]
+        ledger = ContinuityLedger({"timeline": [{"event_id": day["event_id"]} for day in p.day_history]})
+        ledger.project_writing_days(writing_days(p.timeline, p.day_history), p.day_history)
+        hard = ledger.build_constraints_text("zh")
+        prefix = LongStoryContextBuilder().build(p).history_prefix
+        menu = get_options_only_prompt("老人走出院子。", p.to_prompt_context(), {}, "zh")
+        for context in (hard, prefix, menu):
+            assert old not in context or changed in context
+        assert p.day_history[-2]["choice"] in hard and p.day_history[0]["choice"] in prefix
+        assert f"第{n - 1}位客人告辞。" in hard

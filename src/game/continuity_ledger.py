@@ -534,7 +534,12 @@ class ContinuityLedger:
                         "story_date": day.get("story_date"),
                         "day_index": day["day_index"],
                     },
-                    summary=saved_story_ending(_text(day.get("event_description")), 200),
+                    # Historical terms belong to the ordered thread passages.
+                    # A second, independent excerpt can undo a later amendment.
+                    summary=(
+                        saved_story_ending(_text(day.get("event_description")), 200)
+                        if day is days[-1] else ""
+                    ),
                     choice=day["choice"],
                 )
             )

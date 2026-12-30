@@ -960,13 +960,21 @@ class StoryGenerator:
                     f"{round_context}\n\n{resolved_prompt_context}"
                 ).strip()
 
-        # Get round story prompt
+        # The closing instructions already contain yesterday's full text.
+        # Count it once so earlier amendments still fit in the evidence budget.
+        daily_instructions = (
+            build_daily_story_mode_constraint(
+                daily_source, character_settings, language, history_context=round_context
+            )
+            if daily_mode else ""
+        )
         prompt = get_round_event_prompt(
             player_state,
             language,
             round_number,
             round_context,
             character_settings,
+            daily_instructions=daily_instructions,
             relationship_events=relationship_events,
             historical_weekly_summary=None,
             historical_yearly_summary=None,
@@ -1016,10 +1024,7 @@ class StoryGenerator:
             if narrative_budget is not None
             else generation_budget.allow_ai_consistency
         )
-        if daily_mode:
-            prompt += build_daily_story_mode_constraint(
-                daily_source, character_settings, language, history_context=round_context
-            )
+        prompt += daily_instructions
 
         resume_view = player_state.get("resume_view")
         previous_failure = None

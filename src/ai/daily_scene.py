@@ -819,11 +819,12 @@ def daily_prefix_lines(history: Any) -> list[str]:
         if not isinstance(story, str) or not story.strip():
             continue
         if get_feature("daily_choice_payoff"):
-            ending = saved_story_ending(story, 68)
+            # Keep the prefix stable when a later chapter changes an agreement.
+            # The dynamic request already carries the accepted prose in order.
             action = day.get("choice")
             choice = _text(action, 200) if isinstance(action, str) and len(action) <= 200 else ""
-            if ending or choice:
-                lines.append(f"[D{_day_number(day, i)}] {ending} → {choice}\n")
+            if choice:
+                lines.append(f"[D{_day_number(day, i)} choice] {choice}\n")
             continue
         ending = _text(story[-68:], 68)
         choice = _text(day.get("choice"), 60)

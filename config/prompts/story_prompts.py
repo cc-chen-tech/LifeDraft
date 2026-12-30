@@ -2136,6 +2136,7 @@ def get_round_event_prompt(
     pacing_intervention: str = "",  # ★ 节奏干预指令
     quality_level: str = "expert",  # ★ 叙事质量级别
     player_name: Optional[str] = None,  # ★ 主角名称
+    daily_instructions: str = "",
 ) -> str:
     """
     Generate prompt for a single round's story within a week.
@@ -2297,7 +2298,8 @@ def get_round_event_prompt(
     if daily_mode:
         direction = scene_direction(
             player_state, character_settings or {}, protagonist_name or "",
-            available_people, pending_storylines, language, history_context=round_context,
+            available_people, pending_storylines, language,
+            history_context=(round_context or "") + "\n" + daily_instructions,
         )
     daily_direction = daily_mode and get_feature("daily_choice_payoff") and bool(
         (player_state.get("timeline") or {}).get("day_index")
