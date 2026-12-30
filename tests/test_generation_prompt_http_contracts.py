@@ -588,3 +588,169 @@ def test_hidden_history_does_not_shadow_the_current_opening() -> None:
     assert view.freshness.stale_from_day_index == 0
     assert "CurrentGate" in view.world_model.canonical_tail
     assert "OldGate" not in view.world_model.canonical_tail
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("day_index", [0, 4])
+@pytest.mark.parametrize("concluded", [False, True])
+def test_daily_prompts_do_not_replay_frozen_weekly_fields(
+    language: str, day_index: int, concluded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.game.game_loop import GameLoop
+    from tests.test_narrative_envelopes import loopback
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    state = _state(language)
+    state.timeline = build_daily_timeline(start_date="2026-09-10", day_index=day_index)
+    state.character_settings["opening_story"] = "OpeningHarbor."
+    state.week, state.current_round = 0, 2
+    state.pending_character_introductions = [{}, {}, {}]
+    state.round_history = [
+        {"week": 0, "round": 0, "event_description": "WeeklyDock.", "choice": "ReturnSeal"},
+        {"week": 0, "round": 1, "event_description": "WeeklyRoad.", "choice": "RideWest"},
+    ]
+    state.last_event_concluded = concluded
+    state.last_round_full_story = "WeeklyPressure."
+    state.decision_history = [{"event": "ExpiredOrder.", "choice": _CHOICES[language][0]}]
+    if day_index:
+        state.day_history = [
+            {"day_index": 0, "event_description": "CalendarDock.", "choice": "WaitOnBeach"},
+            {"day_index": 3, "event_description": "YesterdayTower.", "choice": "RingBell"},
+        ]
+    scene = (" " if language == "en" else "").join([_PROSE[language]] * 11)
+    options = json.loads(_event(language))
+    options["options"][0]["likely_choice"] = True
+    with loopback(scene, json.dumps(options), json.dumps(options), quality="fast") as (gen, calls):
+        loop = GameLoop(language=language, ai_generator=gen, quality_level="fast")
+        try:
+            loaded = loop.load_game(state.to_dict(), resume_workers=False)
+            event = loop.generate_round_event()
+            assert event is not None and event.event_description == scene
+            assert loaded.round_history == state.round_history
+            assert loaded.decision_history == state.decision_history
+            assert loaded.last_round_full_story == state.last_round_full_story
+        finally:
+            loop.shutdown()
+    prompts = [json.dumps(call["messages"], ensure_ascii=False) for call in calls]
+    assert ("OpeningHarbor" in prompts[0]) == (day_index == 0)
+    assert ("YesterdayTower" in prompts[0]) == (day_index > 0)
+    assert ("RingBell" in prompts[0]) == (day_index > 0)
+    assert ("CalendarDock" in prompts[0]) == (day_index > 0)
+    assert not {marker for marker in ("WeeklyDock", "WeeklyRoad", "WeeklyPressure", "ExpiredOrder")
+                if any(marker in prompt for prompt in prompts)}
+    assert [option.text for option in event.options] == _CHOICES[language]
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("day_index", [None, 0, 3])
+def test_weekly_continuation_and_daily_duplicate_protection_are_separate(
+    language: str, day_index: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_narrative_envelopes import loopback
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    state = _state(language)
+    if day_index is None:
+        state.timeline = state.timeline_version = None
+    else:
+        state.timeline = build_daily_timeline(start_date="2026-09-10", day_index=day_index)
+    old = (
+        "林岚放下木箱，收起船票，沿着台阶回到旅店。她把纸条递给掌柜，听见身后有脚步声。"
+        if language == "zh"
+        else "Mara returned to the inn. She heard footsteps behind the stairs. "
+    )
+    previous = "WeeklyLantern. " + (old * 12).strip()
+    scene = (" " if language == "en" else "").join([_PROSE[language]] * 11)
+    chunks: list[str] = []
+    replies = [scene, _event(language)]
+    if day_index is not None:
+        replies.insert(0, previous)
+    with loopback(*replies, quality="fast") as (gen, calls):
+        event = gen.generate_round_event(
+            state.to_dict(), language, 1, "", state.character_settings,
+            last_round_full_story=previous, last_event_concluded=False,
+            stream_callback=chunks.append,
+        )
+    assert event.event_description == scene and chunks == [scene]
+    assert len(calls) == len(replies)
+    first = json.dumps(calls[0]["messages"], ensure_ascii=False)
+    assert ("WeeklyLantern" in first) == (day_index is None)
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
+    language: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.game.decisions import process_decision
+    from src.game.game_loop import GameLoop
+    from tests.test_narrative_envelopes import loopback
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    state = _state(language)
+    state.timeline = state.timeline_version = None
+    state.pending_character_introductions = [{}, {}, {}]
+    old = (
+        "林岚放下木箱，收起船票，沿着台阶回到旅店。她把纸条递给掌柜，听见身后有脚步声。"
+        if language == "zh"
+        else "Mara returned to the inn. She heard footsteps behind the stairs. "
+    )
+    previous = (old * 12).strip()
+    process_decision(
+        state, previous, 0, [{"text": _CHOICES[language][0], "effects": {"mood": 1}}],
+        language=language, generate_result_text=False,
+    )
+    data = migrate_legacy_state(state.to_dict())
+    assert data["timeline"]["day_index"] == 0 and not data["day_history"]
+    scene = (" " if language == "en" else "").join([_PROSE[language]] * 11)
+    chunks: list[str] = []
+    with loopback(previous, scene, _event(language), quality="fast") as (gen, calls):
+        loop = GameLoop(language=language, ai_generator=gen, quality_level="fast")
+        try:
+            loaded = loop.load_game(data, resume_workers=False)
+            event = loop.generate_round_event(stream_callback=chunks.append)
+            assert event is not None and event.event_description == scene
+            assert chunks == [scene] and len(calls) == 3
+            assert [o.text for o in event.options] == _CHOICES[language]
+            assert loaded.current_event_data["event_description"] == scene
+            assert loaded.decision_history == state.decision_history
+        finally:
+            loop.shutdown()
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("day_index", [None, 0, 1])
+def test_scheduled_menu_uses_actions_on_the_active_calendar(
+    language: str, day_index: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_narrative_envelopes import loopback
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    state = _state(language)
+    choices = _CHOICES[language]
+    if day_index is None:
+        state.timeline = state.timeline_version = None
+    else:
+        state.timeline = build_daily_timeline(start_date="2026-09-10", day_index=day_index)
+    if day_index == 1:
+        state.day_history = [{"day_index": 0, "event_description": "OldDock.", "choice": choices[0]}]
+    else:
+        state.decision_history = [{"event": "OldDock.", "choice": choices[0]}]
+    chunks: list[str] = []
+    with loopback(_event(language), quality="fast") as (gen, calls):
+        engine = RoundEventGenerator(lambda: state, gen, lambda: language, None, None, None)
+        event = engine._generate_scheduled_event(
+            [{"description": choices[2], "parties": [_NAMES[language]]}],
+            state, stream_callback=chunks.append,
+        )
+        assert event is not None and chunks == [_PROSE[language]] and len(calls) == 1
+        shown = [o.text for o in event.options]
+        assert (choices[0] in shown) == (day_index == 0)
+        assert len(shown) == 3 and all(choice in shown for choice in choices[1:])
