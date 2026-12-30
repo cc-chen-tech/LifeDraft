@@ -359,7 +359,9 @@ def origin_image_scope(previous: Optional[dict[str, Any]]) -> ColumnElement[bool
     primary = and_(Image.image_type == "character", Image.entity_key == "player_main")
     if previous is None:
         return primary
-    cards = collection_cards(previous)
+    # An era change also retires the old art of a real companion who
+    # temporarily shares the player's name. A rename alone does not.
+    cards = collection_cards(previous, include_shadowed=True)
     return or_(
         primary,
         and_(image_role("character"), Image.entity_name.in_(cards["character"])),
