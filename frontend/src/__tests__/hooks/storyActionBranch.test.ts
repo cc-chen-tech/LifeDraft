@@ -142,7 +142,8 @@ const server = createServer(async (req, res) => {
       ...(settled ? { event_id: settled.source.event_id, revision: settled.source.revision } : version),
       ...result, event_description: settled?.source.story ?? story,
       choice: mode === "expired-invalid" ? "别的选择" : choice,
-      options: settled?.menu, choice_source_digest: settled ? settled.digest : weeklyDigest,
+      options: settled ? settled.menu : options.map(option => ({ ...option, effects: {} })),
+      choice_source_digest: settled ? settled.digest : weeklyDigest,
       is_custom: custom, choice_option_index: custom ? null : 0,
       choice_result: result, week: 1, round: 2,
     };
@@ -473,10 +474,11 @@ describe.each(["expired-receipt", "empty"] as const)("read-only choice receipts 
       ["body", "recorded", true], ["effects", "recorded", true],
       ["matching", "recorded", false], ["matching", "legacy", false],
       ["body", "legacy", true], ["effects", "legacy", true], ["absent", "legacy", true],
-      ["body", "captured", true], ["effects", "captured", true], ["absent", "captured", route === "daily"],
+      ["body", "captured", true], ["effects", "captured", true], ["absent", "captured", true],
       ["unselected", "legacy", true], ["unselected", "captured", true],
       ["invalid", "captured", true], ["empty", "captured", true], ["defaults", "legacy", false],
       ["array", "captured", true], ["numeric", "legacy", false],
+      ["missing-map", "captured", true], ["missing-map", "legacy", true],
     ] as const)("checks the submitted source against %s with %s digest", async (variant, evidence, conflict) => {
       mode = response;
       savedBranch = old;
@@ -490,13 +492,15 @@ describe.each(["expired-receipt", "empty"] as const)("read-only choice receipts 
         options: variant === "effects" ? [{ ...options[0], effects: { mood: -3 } }, options[1]]
           : variant === "unselected" ? [options[0], { ...options[1], effects: { energy: 1 } }] : original,
       };
-      // A normal weekly acknowledgement retains the digest and prose, not the entire menu.
-      const menu = variant === "absent" || (!daily && variant === "body" && evidence === "captured") ? undefined
+      // A matching digest cannot replace the menu that was saved with it.
+      const rawMenu = variant === "absent" || (!daily && variant === "body" && evidence === "captured") ? undefined
         : variant === "invalid" ? [options[0], { ...options[1], effects: [] }]
         : variant === "array" ? [options[0], { ...options[1], effects: { relationships: [1] } }]
         : variant === "empty" ? []
         : variant === "defaults" ? options.map(option => ({ ...option, likely_choice: false, effects: {} }))
         : source.options;
+      const menu = rawMenu?.map((option, index) =>
+        variant === "missing-map" && index === 1 ? option : { effects: {}, ...option });
       const digest = evidence === "legacy" ? undefined : storySourceDigest(evidence === "captured" ? displayed : source);
       settled = { source, menu, digest };
       useSessionStore.setState({

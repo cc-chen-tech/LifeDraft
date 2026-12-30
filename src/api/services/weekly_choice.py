@@ -175,7 +175,16 @@ def settle_weekly_choice(
             choice_result=deepcopy(result),
         )
         if request.source_digest is not None:
-            record["choice_source_digest"] = request.source_digest
+            # Keep the exact menu for verification even after the original
+            # snapshot is compacted. The round already contains the story.
+            record.update(
+                choice_source_digest=request.source_digest,
+                options=[option.model_dump() for option in event.options],
+                story_date=event.story_date,
+            )
+            # Verify the same representation the stream will reread before
+            # committing. A first response and its replay must agree.
+            require_choice_receipt(game_id, record, tx.source.save_branch, request.source_digest)
         # A bare replay can only recover a choice accepted through that same
         # compatibility path. Do not infer it from the index in a new receipt.
         if request.event_id is None:

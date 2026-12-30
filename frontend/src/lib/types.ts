@@ -336,6 +336,8 @@ export interface DayHistoryEntry {
  */
 export interface RoundHistoryEntry {
   choice_source_digest?: string;
+  options?: EventOption[];
+  story_date?: string;
   week: number;
   round: number;
   summary?: string;

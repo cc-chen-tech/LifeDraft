@@ -14,7 +14,7 @@ def require_choice_source(
     game_id: int, event: GameEvent, branch: Optional[str], digest: Optional[str], *, bare: bool = False,
 ) -> None:
     if digest is not None:
-        if story_source_digest(event, branch) != digest:
+        if not event.options or not event.event_description.strip() or story_source_digest(event, branch) != digest:
             raise ValueError("stale_event_revision")
         return
     _require_unambiguous_menu(game_id, event.event_id, event.revision, branch, bare, event=event)
@@ -25,30 +25,38 @@ def require_choice_receipt(
     bare: bool = False, daily: bool = False,
 ) -> None:
     """Check the saved source as well as the receipt's copy of the request digest."""
-    if record.get("choice_source_digest") != digest:
+    stored = record.get("choice_source_digest")
+    if "choice_source_digest" in record and (not isinstance(stored, str) or stored != digest):
         raise ValueError("stale_event_revision")
     event = None
-    if daily:
-        # Unlike weekly receipts, daily receipts retain the whole menu.
-        # Never infer the mode from a possibly damaged options field.
+    if daily or digest is not None or "options" in record:
+        # New bound settlements and daily receipts retain the whole menu.
+        # Legacy weekly records may have only the text and chosen action.
+        # A readable legacy weekly save may expose a single remaining
+        # option. Keep the original daily contract and require a real menu.
+        schema = GameEvent if daily else RecoverableGameEvent
         try:
-            event = GameEvent.model_validate(record, strict=True)
+            event = schema.model_validate(record, strict=True)
         except ValueError:
             raise ValueError("stale_event_revision") from None
-        # Model generation can normalize malformed effects to an empty map.
-        # A saved menu must actually contain the maps being compared.
-        for option in record["options"]:
-            effects = option["effects"]
-            if not isinstance(effects, dict) or not isinstance(effects.get("relationships", {}), dict):
-                raise ValueError("stale_event_revision")
-        index = record.get("choice_option_index")
+        # The generation parser can discard invalid deltas. Replay only a
+        # menu whose stored effects already match the validated values.
         if (
-            type(index) is not int or not 0 <= index < len(event.options)
-            or event.options[index].text != record.get("choice")
-            or not event.event_description.strip()
+            not event.options or not event.event_description.strip()
+            or any(
+                raw["effects"] != parsed.effects
+                for raw, parsed in zip(record["options"], event.options, strict=True)
+            )
             or (digest is not None and story_source_digest(event, branch) != digest)
         ):
             raise ValueError("stale_event_revision")
+        if daily or not record.get("is_custom"):
+            index = record.get("choice_option_index")
+            if (
+                type(index) is not int or not 0 <= index < len(event.options)
+                or event.options[index].text != record.get("choice")
+            ):
+                raise ValueError("stale_event_revision")
     if digest is None:
         _require_unambiguous_menu(
             game_id, record.get("event_id"), record.get("revision"), branch, bare,

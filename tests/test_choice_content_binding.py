@@ -91,6 +91,8 @@ async def test_identical_number_does_not_identify_another_choice(
             assert record["choice"] == payload.get("custom_text", current.options[0].text)
             assert record["event_description"] == current.event_description
             assert record["choice_source_digest"] == exact
+            assert record["options"] == [option.model_dump() for option in current.options]
+            assert record["story_date"] == current.story_date
             session_store.remove(game, user)
             other = f"/api/games/{game}/{route}" + ("-sync" if stream else "")
             for digest in (original, None, exact):
@@ -386,3 +388,102 @@ async def test_wrong_source_sends_recoverable_conflict_code(daily, route, provid
             assert '"code": "STALE_EVENT_REVISION"' in error.text
             assert '"status": 409' in error.text
             assert not provider[0] and snapshots(game) == before
+
+
+@pytest.mark.parametrize("daily,route,provider", MODES, indirect=["provider"])
+@pytest.mark.parametrize("damage", [
+    "source", "bad_resource", "bad_relationship", "missing_effects", "missing_menu", "legacy", "null_digest",
+])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_replay_checks_the_persisted_menu_before_normalization(
+    daily, route, provider, damage, stream,
+):
+    from copy import deepcopy
+    from src.database.models import GameState
+
+    with game_session(daily) as (game, user, reload_session):
+        loop = session_store.get(game, user).game_loop
+        changed = loop.player_state.model_copy(deep=True)
+        changed.current_event_data["options"][1]["effects"] = {}
+        _legacy_copy(game, changed)
+        event = reload_session().game_loop.current_event
+        digest = story_source_digest(event)
+        body = action(route)
+        path = f"/api/games/{game}/{route}"
+        async with client(user) as api:
+            initial = await api.post(path + "-sync", json=body, headers={SOURCE: digest})
+            assert initial.status_code == 200
+            session_store.get(game, user).game_loop._daily_postprocessor.shutdown(wait=True)
+            with SessionLocal.begin() as db:
+                row = db.query(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc()).first()
+                data = deepcopy(row.state_json)
+                entry = data["day_history" if daily else "round_history"][-1]
+                if damage == "source":
+                    entry["event_description"] = "木窗被风推开。"
+                elif damage == "missing_menu":
+                    entry.pop("options")
+                elif damage == "legacy":
+                    entry.pop("choice_source_digest")
+                elif damage == "null_digest":
+                    entry["choice_source_digest"] = None
+                else:
+                    # An empty map, a missing map and an invalid delta can
+                    # all become {} under the permissive generation parser.
+                    menu = entry["options"]
+                    assert menu[1]["effects"] == {}
+                    if damage == "missing_effects":
+                        menu[1].pop("effects")
+                    elif damage == "bad_resource":
+                        menu[1]["effects"] = {"energy": "-7"}
+                    else:
+                        menu[1]["effects"] = {"relationships": {"甲": True}}
+                row.state_json = data
+            reload_session()
+            saved, count = snapshots(game), len(provider[0])
+            replay = await api.post(path if stream else path + "-sync", json=body, headers={SOURCE: digest})
+            if damage == "legacy":
+                # Lost acknowledgements can span a rollout. A complete,
+                # matching source can still prove this exact choice.
+                assert replay.status_code == 200 and (not stream or "event: complete" in replay.text)
+                rejected = await api.post(path if stream else path + "-sync", json=body, headers={SOURCE: "0" * 64})
+                _rejected(rejected, stream)
+            else:
+                _rejected(replay, stream)
+            assert len(provider[0]) == count and snapshots(game) == saved
+
+
+@pytest.mark.parametrize("route,provider", [("choice", REGULAR), ("custom-choice", CUSTOM_REPLY)], indirect=["provider"])
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("versioned", [True, False])
+async def test_legacy_single_weekly_action_commits_and_replays_once(route, provider, stream, versioned):
+    from copy import deepcopy
+    from src.database.models import GameState
+
+    with game_session(False, revision=1) as (game, user, reload_session):
+        with SessionLocal.begin() as db:
+            row = db.query(GameState).filter_by(game_id=game).order_by(GameState.state_id.desc()).first()
+            saved = deepcopy(row.state_json)
+            source = saved["current_event_data"]
+            source["options"] = source["options"][:1]
+            if not versioned:
+                for key in ("event_id", "revision", "story_date"):
+                    source.pop(key, None)
+            row.state_json = saved
+
+        event = reload_session().game_loop.current_event
+        async with client(user) as api:
+            root = f"/api/games/{game}"
+            visible = (await api.get(root)).json()["current_event"]
+            assert visible["event_id"] == event.event_id and len(visible["options"]) == 1
+            body = dict(action(route), event_id=visible["event_id"], revision=visible["revision"])
+            headers = {SOURCE: story_source_digest(event)}
+            path = root + "/" + route
+            first = await api.post(path if stream else path + "-sync", json=body, headers=headers)
+            session_store.get(game, user).game_loop._daily_postprocessor.shutdown(wait=True)
+            committed, calls = snapshots(game), len(provider[0])
+            assert len(committed[-1]["round_history"]) == 1 and calls
+            assert first.status_code == 200 and (not stream or "event: complete" in first.text)
+            reload_session()
+            retry = await api.post(path + "-sync" if stream else path, json=body, headers=headers)
+            assert retry.status_code == 200 and (stream or "event: complete" in retry.text)
+            assert snapshots(game) == committed and len(provider[0]) == calls

@@ -46,14 +46,15 @@ export function matchesChoiceReceiptSource(
   if (!target.sourceDigest) return true;
   if (typeof story !== "string" || story !== target.sourceStory) return false;
 
-  // Weekly settlements normally save the digest and prose without options.
-  if (mode === "weekly" && options === undefined) return digest === target.sourceDigest;
+  // An old weekly save may have one playable option. A current daily
+  // receipt must still include at least two. Never trust a digest alone.
   if (typeof event_id !== "string" || typeof revision !== "number" ||
-      (story_date !== undefined && typeof story_date !== "string") || !hasReadableOptions(options)) return false;
+      (story_date !== undefined && typeof story_date !== "string") || !hasReadableOptions(options) ||
+      options.length > 4 || (mode === "daily" && options.length < 2)) return false;
   // pairs() would treat arrays as maps with numeric names, including an empty map.
   if (options.some(({ effects, likely_choice }) =>
-    (effects !== undefined && (!effects || typeof effects !== "object" ||
-      Array.isArray(effects) || Object.values(effects).some(Array.isArray))) ||
+    !effects || typeof effects !== "object" ||
+    Array.isArray(effects) || Object.values(effects).some(Array.isArray) ||
     (likely_choice !== undefined && typeof likely_choice !== "boolean"))) return false;
 
   return storySourceDigest({ event_id, revision, story_date, story, options, save_branch: target.saveBranch })

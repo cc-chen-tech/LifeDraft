@@ -80,7 +80,7 @@ describe("useChoiceHandler run isolation", () => {
     const choice = "去菜场找顾师傅";
     const day = {
       ...version, day_index: 0, choice_option_index: 1, choice, transition_text: "日历翻到明天。",
-      event_description: "开场", options: [{ text: "看房" }, { text: choice }],
+      event_description: "开场", options: [{ text: "看房", effects: {} }, { text: choice, effects: {} }],
     };
     const next = { version: 2, day_index: 1, current_date: "2026-08-14" };
     const settlement = jest.fn();
