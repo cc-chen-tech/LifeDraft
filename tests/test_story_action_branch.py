@@ -1139,10 +1139,7 @@ async def test_resumed_preview_cannot_revive_retired_owner_during_receipt_delive
     ("custom-choice", False, CUSTOM_REPLY),
 ], indirect=["provider"])
 async def test_only_the_bound_page_can_read_a_rewound_choice(provider, route, daily):
-    with game_session(daily) as (game, user, _):
-        loop = session_store.get(game, user).game_loop
-        loop.current_event.revision = 1
-        loop.player_state.current_event_data = loop.current_event.model_dump()
+    with game_session(daily, revision=1) as (game, user, _):
         async with client(user) as api, rewind(api, game, user) as branch:
             url = f"/api/games/{game}/{route}"
             payload = dict(action(route), revision=1)

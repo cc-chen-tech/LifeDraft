@@ -399,6 +399,19 @@ async def test_different_first_draft_in_same_slot_cannot_inherit_an_unkeyed_imag
             db.get(SceneImage, scene_id).story_date = None
             db.commit()
         assert (await images.get_all_round_scene_images(request(), game_id, db=db, user=user_id))["total"] == 1
+        if not daily:
+            # Establish an actual rewind. A generic writer must no longer
+            # silently replace a visible first menu at revision one.
+            from src.database.save_point_repository import SavePointRepository
+
+            game = get_game_db()
+            point = game.create_save_point(game_id, user_id, state)
+            source, _ = SavePointRepository().select_save_point(point, user_id)
+            assert game.save_game_progress(game_id, state, restore=source)
+            assert state.save_branch and state.current_event_data["revision"] == 1
+            assert (await images.get_all_round_scene_images(
+                request(), game_id, db=db, user=user_id
+            ))["total"] == 1
         state.current_event_data.update(event_id="another-branch", event_description=REWRITE)
         assert not state.scene_versions
         assert get_game_db().save_game_progress(game_id, state)

@@ -119,6 +119,14 @@ class StateRepository:
         branch = data.get("save_branch") if isinstance(data, dict) else None
         if branch != player_state.save_branch:
             raise StaleGameState("stale_save_branch")
+        if player_state.current_event_data:
+            from src.game.weekly_choices import conflicting_weekly_menu
+
+            if latest is None:
+                game = db.get(Game, game_id)
+                data = game.initial_state if game is not None else None
+            if conflicting_weekly_menu(data, player_state):
+                raise StaleGameState("stale_event_revision")
         return latest
 
     def save_state(self, game_id: int, player_state: "PlayerState") -> None:

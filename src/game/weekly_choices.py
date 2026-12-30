@@ -5,9 +5,46 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
+from pydantic import TypeAdapter
+
 from config.feature_flags import protect_narrative_candidates
 from src.ai.models import GameEvent, RecoverableGameEvent
 from src.game.daily_timeline import is_daily_timeline
+
+
+_WEEKLY_SLOT = TypeAdapter(tuple[int, int])
+
+
+def conflicting_weekly_menu(previous: Any, state: Any) -> bool:
+    """A version can identify only one set of playable actions in a chapter."""
+    if not isinstance(previous, dict) or is_daily_timeline(previous) or is_daily_timeline(state):
+        return False
+    before, after = previous.get("current_event_data"), state.current_event_data
+    if not isinstance(before, dict) or not isinstance(after, dict) or before == after:
+        return False
+    try:
+        # Match PlayerState's integer coercion for string coordinates. A
+        # timeline_version marker alone does not make a saved game daily.
+        slot = _WEEKLY_SLOT.validate_python((previous.get("week", 0), previous.get("current_round", 0)))
+        if slot != (state.week, state.current_round):
+            return False
+        old = GameEvent.model_validate(before)
+        new = GameEvent.model_validate(after)
+    except ValueError:
+        # Missing menus have a separate recovery path. Do not label them as
+        # competing publications or block restoration of a verified original.
+        return False
+
+    if new.event_id == old.event_id:
+        if new.revision != old.revision:
+            return new.revision < old.revision
+    elif new.revision != 1 or state.week or state.current_round or state.save_branch:
+        return False
+    # A new ID alone cannot invalidate a bare first-round index.
+    return (
+        old.options != new.options
+        or old.event_description.strip() != new.event_description.strip()
+    )
 
 
 def weekly_choices_pending(state: Any) -> bool:
