@@ -1,6 +1,6 @@
 """Weekly history can contain an unanswered draft as well as its settlement."""
 
-from typing import Any
+from typing import Any, Optional
 
 from src.game.daily_timeline import weekly_slot
 from src.services.life_history import weekly_originals
@@ -85,8 +85,8 @@ def weekly_history_blocks(state: Any, slot: tuple[int, int]) -> bool:
 
 
 def weekly_draft_scene_key(
-    state: Any, slot: tuple[int, int], *, settled_day: dict[str, Any] | None = None,
-) -> str | None:
+    state: Any, slot: tuple[int, int], *, settled_day: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
     """Require a keyed image when more than one story occupies a weekly slot."""
     from src.game.daily_timeline import is_daily_timeline
     from src.game.pending_weekly_scene import pending_weekly_scene
@@ -120,9 +120,9 @@ def weekly_draft_scene_key(
         if matches_weekly_art(current, version, versions):
             return version
         if current.get("event_id") and type(current.get("revision")) is int:
-            # Do not associate an unrelated edit with a versioned chapter,
-            # even if no copy of the alternative survived in a history table.
-            return scene_version_key({"event_description": body}, None)
+            # An unrelated edit can have identical prose. Keep the event
+            # identity even when the other draft is missing from history.
+            return scene_version_key(current, None)
     for name in _WEEKLY_LISTS:
         for row in _get(state, name, []) or []:
             if not isinstance(row, dict) or weekly_slot(row.get("week", 0), row.get("round", 0)) != slot:
