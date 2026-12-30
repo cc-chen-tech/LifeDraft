@@ -1314,10 +1314,15 @@ def build_daily_story_mode_constraint(
     if day_index == 0:
         # A choice-only input can seed an action without a completed day.
         # Never carry a saved event, its choice or its effects into day zero.
-        if len(history) == 1 and isinstance(history[0], dict) and set(history[0]) == {"choice"}:
+        if (
+            len(history) == 1
+            and isinstance(history[0], dict)
+            and set(history[0]) == {"choice"}
+            and isinstance(history[0]["choice"], str)
+        ):
             from src.ai.prompt_sanitizer import sanitize_user_choice
 
-            action = sanitize_user_choice(str(history[0]["choice"] or ""))
+            action = sanitize_user_choice(history[0]["choice"])
             if action:
                 prior_context = (
                     f"今天要写出的行动：{action}。用第三人称写出过程，结果尚未确定。"

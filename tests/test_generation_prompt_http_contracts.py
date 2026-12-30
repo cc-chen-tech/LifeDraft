@@ -460,3 +460,131 @@ def test_legacy_daily_projection_uses_only_available_calendar_fields(language: s
     timeline.update(current_date="2027-04-29", day_number=4)
     assert build_current_story_facts(state, language).count("2027-04-29") == 1
     assert build_daily_story_mode_constraint(state, {}, language).count("2027-04-29") == 1
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("projection", [False, True])
+@pytest.mark.parametrize("entry", ["daily", "scheduled", "direct"])
+@pytest.mark.parametrize("case", ["restart", "action", "nested", "tomorrow"])
+def test_daily_requests_separate_opening_actions_from_saved_days(
+    language: str, projection: bool, entry: str, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from copy import deepcopy
+
+    from src.game.game_loop import GameLoop
+    from tests.test_narrative_envelopes import loopback
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    set_feature("daily_world_projection_v1", projection)
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    set_feature("soft_narrative_lengths", True)
+    state = _state(language)
+    state.timeline = build_daily_timeline(start_date="2026-09-10", day_index=int(case == "tomorrow"))
+    state.pending_character_introductions = [{}, {}, {}]  # no random cast generation
+    old = {"day_index": 0, "status": "committed", "event_description": "OldGate.", "choice": "OldKey"}
+    history = {
+        "restart": [old],
+        "action": [{"choice": "OpenBox"}],
+        "nested": [{"choice": old}],
+        "tomorrow": [old],
+    }[case]
+    state.day_history = deepcopy(history)
+    scene = (" " if language == "en" else "").join([_PROSE[language]] * 20)
+    chunks: list[str] = []
+    first = _event(language) if entry == "scheduled" else scene
+    with loopback(first, _event(language), quality="fast") as (gen, calls):
+        if entry == "daily":
+            loop = GameLoop(language=language, ai_generator=gen, quality_level="fast")
+            try:
+                loaded = loop.load_game(state.to_dict(), resume_workers=False)
+                event = loop.generate_round_event(stream_callback=chunks.append)
+                assert event is not None and event.event_description == scene
+                assert chunks == [scene] and loaded.day_history == history
+            finally:
+                loop.shutdown()
+        elif entry == "scheduled":
+            assert _scheduled(gen, state, language, chunks) == _PROSE[language]
+        else:
+            direct = gen.generate_round_event(
+                state.to_dict(), language, 0, "", state.character_settings
+            )
+            assert direct.event_description == scene
+    assert state.day_history == history
+    prompts = [json.dumps(call["messages"], ensure_ascii=False) for call in calls]
+    assert _NAMES[language] in prompts[0]
+    assert prompts[0].count("OpenBox") == int(case == "action")
+    assert all("OpenBox" not in prompt for prompt in prompts[1:])
+    for value in ("OldGate", "OldKey"):
+        assert (value in prompts[0]) == (case == "tomorrow")
+        if case != "tomorrow":
+            assert all(value not in prompt for prompt in prompts[1:])
+
+
+@pytest.mark.parametrize("projection", [False, True])
+@pytest.mark.parametrize("correct_age", [False, True])
+def test_opening_history_filter_keeps_validation_evidence(
+    projection: bool, correct_age: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.game.game_loop import GameLoop
+    from tests.test_narrative_envelopes import REVIEW, loopback
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    set_feature("daily_world_projection_v1", projection)
+    monkeypatch.setenv("ENABLE_CONSTRAINT_HARNESS", "true")
+    monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
+    monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    set_feature("constraint_harness", True)
+    set_feature("soft_narrative_lengths", True)
+    state = _state("zh")
+    state.timeline = build_daily_timeline(start_date="2026-09-10", day_index=0)
+    state.age = 28
+    state.pending_character_introductions = [{}, {}, {}]
+    if correct_age:
+        state.day_history = [{"choice": "OpenBox"}]
+    else:
+        state.day_history = [{
+            "day_index": 0, "event_description": "OldGate.", "postprocessing_status": "pending",
+        }]
+        name = _NAMES["zh"]
+        state.world_model_data = {"character_locations": {name: {"location": "OldTown"}}}
+        state.world_projection_state["world"]["location_updates"] = [
+            {"character": name, "location": "OldTown"}
+        ]
+    scene = _PROSE["zh"] * 8
+    options = json.loads(_event("zh"))
+    options["options"][0]["likely_choice"] = True
+    replies = [scene, REVIEW, json.dumps(options)]
+    if correct_age:
+        replies.insert(0, "林岚今年三十五岁。" + scene)
+    with loopback(*replies, quality="expert") as (gen, calls):
+        loop = GameLoop(language="zh", ai_generator=gen, quality_level="expert")
+        try:
+            loaded = loop.load_game(state.to_dict(), resume_workers=False)
+            chunks: list[str] = []
+            event = loop.generate_round_event(stream_callback=chunks.append)
+            assert "".join(chunks) == scene
+            assert event is not None and event.event_description == scene
+            assert len(calls) == len(replies)
+            if correct_age:
+                assert len(loaded.continuity_ledger["conflicts"]) == 1
+            else:
+                assert "OldTown" not in json.dumps(calls[-2]["messages"])
+                assert "OldGate" not in json.dumps(calls)
+        finally:
+            loop.shutdown()
+
+
+def test_hidden_history_does_not_shadow_the_current_opening() -> None:
+    from src.game.world_constraint_freshness import build_validation_world_model
+
+    set_feature("daily_world_projection_v1", True)
+    state = _state("zh")
+    state.timeline = build_daily_timeline(start_date="2026-09-10", day_index=0)
+    old = {"day_index": 0, "event_id": "same", "revision": 1, "event_description": "OldGate."}
+    state.day_history = [old]
+    state.current_event_data = {**old, "event_description": "CurrentGate."}
+    view = build_validation_world_model(state)
+    assert view.freshness.stale_from_day_index == 0
+    assert "CurrentGate" in view.world_model.canonical_tail
+    assert "OldGate" not in view.world_model.canonical_tail
