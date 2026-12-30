@@ -1891,7 +1891,10 @@ def test_weekly_choices_after_an_actual_rewind_keep_the_branch(game: Any, client
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("scenario", ["exact", "repeated", "changed", "beyond_limit"])
+@pytest.mark.parametrize("scenario", [
+    "exact", "repeated", "changed", "beyond_limit", "legacy", "legacy_short", "legacy_cache",
+    "legacy_mirror", "legacy_missing",
+])
 @pytest.mark.parametrize("revision", [1, 8])
 def test_weekly_choices_repair_does_not_rebind_an_old_click(
     game: Any, client: Any, stream: bool, scenario: str, revision: int,
@@ -1902,16 +1905,20 @@ def test_weekly_choices_repair_does_not_rebind_an_old_click(
     from src.api.session_store import session_store
 
     shutdown_sse_thread_pool(wait=True, prevent_new_background_jobs=True)
-    set_feature("protect_narrative_candidates", True)
+    protected = not scenario.startswith("legacy")
+    set_feature("protect_narrative_candidates", protected)
     set_feature("daily_timeline_v2", False)
     restored = scenario in ("exact", "repeated")
-    replies = [] if restored else [OPTIONS]
+    replies = [] if restored or scenario == "legacy_cache" else [OPTIONS]
+    if scenario in ("legacy_short", "legacy_missing"):
+        replies = [STORY, JUDGE, OPTIONS]
     with origin(*replies, STORY, JUDGE, _WEEKLY_SUMMARY, _WEEKLY_SUMMARY, day=None) as (
         loop, game_id, user, calls,
     ):
         prior = json.loads(OPTIONS)["options"]
         prior[0]["text"] = "保持城门关闭"
-        chapter = GameEvent(event_description=STORY, revision=revision, options=prior).model_dump()
+        text = STORY if scenario != "legacy_short" else "于谦展开舆图，吩咐守军关闭城门。"
+        chapter = GameEvent(event_description=text, revision=revision, options=prior).model_dump()
         path = f"/api/games/{game_id}"
         headers = {"Authorization": f"Bearer {create_token(user)}"}
 
@@ -1919,7 +1926,12 @@ def test_weekly_choices_repair_does_not_rebind_an_old_click(
             assert get_game_db().save_game_progress(game_id, loop.player_state)
             session_store.remove(game_id, user)
             loop.load_game(snapshot(game_id, user), resume_workers=False)
-            session_store.put(game_id, loop, user_id=user, language="zh")
+            session = session_store.put(game_id, loop, user_id=user, language="zh")
+            if scenario == "legacy_cache" and loop.current_event and not loop.current_event.options:
+                session.set_cached_options(
+                    loop.player_state.week, loop.player_state.current_round,
+                    json.loads(OPTIONS)["options"], text,
+                )
 
         try:
             loop.player_state.current_event_data = chapter
@@ -1927,6 +1939,11 @@ def test_weekly_choices_repair_does_not_rebind_an_old_click(
             visible = client.post(path + "/event-sync", headers=headers).json()
             assert visible == chapter
             loop.player_state.current_event_data = dict(chapter, options=[])
+            if scenario == "legacy_mirror":
+                loop.player_state.current_event_data["event_description"] = ""
+                loop.player_state.last_round_full_story = text
+            elif scenario == "legacy_missing":
+                del loop.player_state.current_event_data["event_description"]
             if scenario == "changed":
                 loop.player_state.life_vision = "核查粮道和关防"
             reload()
@@ -1935,28 +1952,53 @@ def test_weekly_choices_repair_does_not_rebind_an_old_click(
             elif scenario == "beyond_limit":
                 for _ in range(3):
                     reload()
-            assert client.post(path + "/event-sync", headers=headers).status_code == 200
+            if stream and not protected:
+                received = client.get(path + "/event", headers=headers)
+                assert received.status_code == 200 and "event: complete" in received.text
+            else:
+                received = client.post(path + "/event-sync", headers=headers)
+                assert received.status_code == 200
             after = snapshot(game_id, user)
             current = after["current_event_data"]
             route = path + ("/choice" if stream else "/choice-sync")
             if restored:
                 assert current == visible and not calls
             else:
+                assert current["options"][0]["text"] != visible["options"][0]["text"]
+                assert len(calls) == len(replies)
                 for payload in (
                     {"option_index": 0, "event_id": visible["event_id"], "revision": visible["revision"]},
                     {"option_index": 0},
                 ):
                     stale = client.post(route, headers=headers, json=payload)
                     assert "error" in stale.text if stream else stale.status_code == 409
-                    assert len(calls) == 1 and snapshot(game_id, user) == after
-                assert current["event_id"] == visible["event_id"] and current["revision"] == revision + 1
-                assert current["options"][0]["text"] != visible["options"][0]["text"]
-            response = client.post(route, headers=headers, json={
-                "option_index": 0, "event_id": current["event_id"], "revision": current["revision"],
-            })
+                    assert len(calls) == len(replies) and snapshot(game_id, user) == after
+                if protected:
+                    assert current["event_id"] == visible["event_id"] and current["revision"] == revision + 1
+                else:
+                    assert current["revision"] > 1 and current["event_id"] != visible["event_id"]
+                    assert current["event_id"] in received.text
+                    bare = client.post(
+                        path + ("/custom-choice" if stream else "/custom-choice-sync"),
+                        headers=headers, json={"custom_text": "让守卫继续关闭城门。"},
+                    )
+                    assert "error" in bare.text if stream else bare.status_code == 409
+                    assert snapshot(game_id, user) == after and len(calls) == len(replies)
+                    session_store.remove(game_id, user)
+                    loop.load_game(after, resume_workers=False)
+                    session_store.put(game_id, loop, user_id=user, language="zh")
+                    assert client.post(path + "/event-sync", headers=headers).json() == current
+            action = {"option_index": 0, "event_id": current["event_id"], "revision": current["revision"]}
+            response = client.post(route, headers=headers, json=action)
             assert response.status_code == 200 and len(calls) == len(replies) + 4
-            record = snapshot(game_id, user)["decision_history"][-1]
-            assert record["choice"] == current["options"][0]["text"]
+            committed = snapshot(game_id, user)
+            assert committed["decision_history"][-1]["choice"] == current["options"][0]["text"]
+            if not restored:
+                unbound = client.post(route, headers=headers, json={"option_index": 0})
+                assert "error" in unbound.text if stream else unbound.status_code == 409
+                replay = client.post(route, headers=headers, json=action)
+                assert "event: complete" in replay.text if stream else replay.json() == response.json()
+                assert len(calls) == len(replies) + 4 and snapshot(game_id, user) == committed
         finally:
             session_store.remove(game_id, user)
 

@@ -577,9 +577,7 @@ class RoundEventGenerator:
                         note_option_fallback(1)
                     if source is not None:
                         event = self._with_weekly_source(event, source)
-                    apply_daily_event_metadata(
-                        event, player_state, language=self.language
-                    )
+                    event = self._prepare_new_menu(event, player_state)
 
                     self._current_event = event
                     player_state.current_event_data = event.model_dump()
@@ -621,9 +619,7 @@ class RoundEventGenerator:
                             generated_event.delivery_notice = notice
                     if source is not None:
                         generated_event = self._with_weekly_source(generated_event, source)
-                    apply_daily_event_metadata(
-                        generated_event, player_state, language=self.language
-                    )
+                    generated_event = self._prepare_new_menu(generated_event, player_state)
 
                     # ★ Cache the generated options
                     if session and generated_event.options:
@@ -687,9 +683,7 @@ class RoundEventGenerator:
                     scheduled_events, player_state, stream_callback, status_callback
                 )
                 if scheduled_event:
-                    apply_daily_event_metadata(
-                        scheduled_event, player_state, language=self.language
-                    )
+                    scheduled_event = self._prepare_new_menu(scheduled_event, player_state)
                     self._current_event = scheduled_event
                     player_state.current_event_data = scheduled_event.model_dump()
                     # 标记预定事件已触发
@@ -904,7 +898,7 @@ class RoundEventGenerator:
             if not ai_event:
                 raise StoryGenerationFailure("AI generator returned no round event")
 
-            apply_daily_event_metadata(ai_event, player_state, language=self.language)
+            ai_event = self._prepare_new_menu(ai_event, player_state)
 
             self._current_event = ai_event
 
@@ -927,6 +921,22 @@ class RoundEventGenerator:
             logger.error("Round generation failed error_type=%s", type(e).__name__, exc_info=True)
             self._clear_generating_flag()
             raise StoryGenerationFailure(f"Round event generation failed: {e}") from e
+
+    def _prepare_new_menu(self, event: GameEvent, state: Any) -> GameEvent:
+        if is_daily_timeline(state):
+            return apply_daily_event_metadata(event, state, language=self.language)
+
+        # Only revision 1 accepts a weekly click without a source. A previous
+        # menu may already have been shown even if its options are now missing.
+        # Exact restores bypass generation. Verified repairs already carry a
+        # bumped revision. Give other replacements a fresh, versioned identity.
+        # Loading a damaged body can drop the hot event while leaving its
+        # identity in the current slot. A genuine first menu has neither.
+        saved = state.current_event_data
+        replacing = self._current_event is not None or (isinstance(saved, dict) and bool(saved))
+        if replacing and event.revision == 1:
+            return event.model_copy(update={"event_id": f"evt_{uuid.uuid4().hex}", "revision": 2})
+        return event
 
     @staticmethod
     def _with_weekly_source(event: GameEvent, source: GameEvent) -> GameEvent:
