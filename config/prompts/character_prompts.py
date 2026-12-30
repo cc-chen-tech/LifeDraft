@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from config.prompts._helpers import build_realistic_modern_world_boundary
 from src.ai.budgets import NarrativeKind, resolve_prompt_length_requirement
-from src.ai.prompt_sanitizer import sanitize_life_vision, sanitize_player_name
+from src.ai.prompt_sanitizer import sanitize_life_vision, sanitize_player_name, trait_fields
 from src.game.daily_timeline import build_daily_timeline
 from src.game.story_origin import canonical_story_settings
 
@@ -686,7 +686,7 @@ def get_initial_attributes_prompt(
     language: str = "zh",
 ) -> str:
     """Generate prompt for creating initial character attributes."""
-    traits = character_settings.get("traits", {})
+    traits = trait_fields(character_settings.get("traits"))
     personality = traits.get("personality", "")
     abilities = traits.get("abilities", "")
     strengths = traits.get("strengths", "")
@@ -822,7 +822,7 @@ def get_opening_story_prompt(
     world = character_settings.get("world", {})
     family = character_settings.get("family", {})
     relationships = character_settings.get("relationships", {})
-    traits = character_settings.get("traits", {})
+    traits = trait_fields(character_settings.get("traits"))
     key_people = relationships.get("key_people", []) if isinstance(relationships, dict) else []
     key_people_lines: List[str] = []
     if isinstance(key_people, list):

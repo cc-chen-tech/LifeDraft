@@ -26,6 +26,7 @@ from src.ai.budgets import (
     resolve_scene_budget,
 )
 from src.ai.professional_risk import hold_for_professional_context
+from src.ai.prompt_sanitizer import trait_fields
 from src.ai.prose_length import generate_bounded_prose
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.generator import EventGenerator
@@ -1001,22 +1002,18 @@ class CharacterCreator:
             logger.exception(f"AI生成初始属性失败 (unexpected): {e}")
 
         # Fallback: use rule-based generation
-        traits = character_settings.get("traits", {})
-        logger.debug(
-            f"Fallback到规则生成, traits类型: {type(traits)}, keys: {list(traits.keys()) if isinstance(traits, dict) else 'N/A'}"
-        )
-        return self._generate_attributes_from_traits_rules(traits, character_settings)
+        return self._generate_attributes_from_traits_rules(character_settings.get("traits"), character_settings)
 
     def _generate_attributes_from_traits_rules(
         self,
-        traits: Dict[str, Any],
+        traits: object,
         character_settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, int]:
         """
         Generate attributes using rule-based approach as fallback.
 
         Args:
-            traits: Character traits dictionary
+            traits: Structured or legacy character traits
             character_settings: Complete character settings (optional)
 
         Returns:
@@ -1028,22 +1025,11 @@ class CharacterCreator:
         mood = 60
         knowledge = 50
 
-        # 辅助函数：将 traits 值转换为小写字符串
-        def to_lower_str(value) -> str:
-            if isinstance(value, list):
-                return " ".join(str(v).lower() for v in value)
-            elif isinstance(value, str):
-                return value.lower()
-            else:
-                return str(value).lower() if value else ""
-
-        personality = to_lower_str(traits.get("personality", ""))
-        abilities = to_lower_str(traits.get("abilities", ""))
-        strengths = to_lower_str(traits.get("strengths", ""))
-        weaknesses = to_lower_str(traits.get("weaknesses", ""))
-        logger.debug(
-            f"规则生成参数: personality={personality[:50]}..., abilities={abilities[:50]}..."
-        )
+        fields = trait_fields(traits, for_prompt=False)
+        personality = fields.get("personality", "").lower()
+        abilities = fields.get("abilities", "").lower()
+        strengths = fields.get("strengths", "").lower()
+        weaknesses = fields.get("weaknesses", "").lower()
 
         # Rule-based adjustments
         # Energy: based on age and physical traits

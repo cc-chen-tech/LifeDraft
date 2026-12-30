@@ -29,7 +29,7 @@ from src.ai.budgets import (
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
-from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice
+from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
 from src.game.daily_timeline import normalize_daily_timeline
 from src.game.relationship_authority import build_required_cast_constraints
 from src.game.story_origin import dated_story_era
@@ -1516,8 +1516,7 @@ def get_options_only_prompt(
                     else f"Era: {era_year}, {era_desc}"
                 )
         if "traits" in character_settings:
-            traits = character_settings["traits"]
-            traits_desc = traits.get("traits_description", "")
+            traits_desc = trait_summary(character_settings["traits"])
             if traits_desc:
                 char_context_parts.append(
                     f"性格：{traits_desc}"
@@ -1748,9 +1747,8 @@ def get_story_only_prompt(
             people_str = _format_people_names(available_people, "zh")
             char_parts.append(f"""关键人物：{people_str}""")
 
-        if "traits" in character_settings:
-            traits = character_settings["traits"]
-            char_parts.append(f"""个人特点：{traits.get('traits_description', '')}""")
+        if traits_desc := trait_summary(character_settings.get("traits")):
+            char_parts.append(f"个人特点：{traits_desc}")
 
         character_context = "\n".join(char_parts)
 
@@ -2176,9 +2174,8 @@ def get_round_event_prompt(
             family = character_settings["family"]
             char_parts.append(f"""家庭背景：{family.get('family_description', '')}""")
 
-        if "traits" in character_settings:
-            traits = character_settings["traits"]
-            char_parts.append(f"""个人特质：{traits.get('traits_description', '')}""")
+        if traits_desc := trait_summary(character_settings.get("traits")):
+            char_parts.append(f"个人特质：{traits_desc}")
 
         # 生成可用人物列表字符串（包含所有人物）
         # 如果有新人物，特别标注其首次登场

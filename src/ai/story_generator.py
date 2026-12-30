@@ -61,7 +61,7 @@ from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.professional_risk import apply_professional_risk_guardrail
-from src.ai.prompt_sanitizer import sanitize_persisted_player_name
+from src.ai.prompt_sanitizer import sanitize_persisted_player_name, trait_summary
 from src.ai.prose_length import draft_correction
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.round_options import deliver_approved_round
@@ -2677,14 +2677,7 @@ class StoryGenerator:
                     or ""
                 )
 
-            trait = ""
-            trait_setting = character_settings.get("traits")
-            if isinstance(trait_setting, dict):
-                trait = str(
-                    trait_setting.get("traits_description")
-                    or trait_setting.get("description")
-                    or ""
-                )
+            trait = trait_summary(character_settings.get("traits"))
 
             round_names = ["周初", "周中", "周末"]
             round_name = (
