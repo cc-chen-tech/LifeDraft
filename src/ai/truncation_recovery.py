@@ -186,7 +186,12 @@ def _replayed_prose_suffix(
     previous: str, part: str, anchor: str, *, whole_words: bool = False
 ) -> Optional[str]:
     """Accept a replay from an earlier sentence only if it matches through the cut."""
-    for size in range(min(500, len(part), len(previous)), len(anchor) - 1, -1):
+    # The prompt supplies up to one prose excerpt followed by the echo.
+    # Try only positions where the requested echo actually ends, longest first.
+    limit = min(PROSE_EXCERPT_CHARS + len(anchor), len(part), len(previous))
+    while (start := part.rfind(anchor, 0, limit)) >= 0:
+        size = start + len(anchor)
+        limit = size - 1
         if whole_words and size < len(previous) and not previous[-size - 1].isspace():
             continue
         if previous.endswith(part[:size]):

@@ -873,3 +873,107 @@ def test_unsafe_late_revision_never_becomes_a_success_placeholder(state, quality
                 stream_callback=chunks.append,
             )
     assert len(calls) == 3 and not chunks
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("size", [500, 501, 880])
+@pytest.mark.parametrize("restart", ["draft", "paragraph"])
+def test_long_prose_replay_recovers_once_in_the_reader(
+    language: str, size: int, restart: str,
+) -> None:
+    zh = language == "zh"
+    intro = "院里落了雨。\n\n" if zh else "It was raining.\n\n"
+    lead = "她翻开信封，" if zh else "She opened the letter. "
+    trail = "她把笔放到窗台" if zh else "She put down the pen"
+    middle = ("纸上写着旧日的见闻。" if zh else "The years went by. ") * 100
+    end = "，抬眼看他。" if zh else " and looked up."
+    body = middle[:size - len(lead) - len(trail) - 2]
+    paragraph = lead + body.rstrip().ljust(len(body), ".") + "\n\n" + trail
+    assert len(paragraph) == size
+    first = paragraph if restart == "draft" else intro + paragraph
+    chunks: list[str] = []
+    with loopback((first, "length"), paragraph + end, OPTIONS, quality="master") as (gen, calls):
+        event = gen.generate_round_event(
+            player_state=DAILY, language=language, round_number=0, round_context="",
+            character_settings={}, stream_callback=chunks.append,
+        )
+    assert event.event_description == "".join(chunks) == first + end
+    assert len(calls) == 3
+    assert calls[-1]["messages"][-1]["content"].count(lead) == 1
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+def test_echo_at_the_full_prompt_window_cannot_finish_a_cut_on_its_own(
+    language: str, finish: str,
+) -> None:
+    from src.ai.budgets import GenerationCallTracker, resolve_narrative_budget
+    from src.ai.truncation_recovery import PROSE_EXCERPT_CHARS
+
+    zh = language == "zh"
+    hidden = "旧页另存。\n\n" if zh else "The earlier page.\n\n"
+    lead = "灯火微明。" if zh else "The room was quiet. "
+    echo = "他提起那盏灯" if zh else "She held the lamp"
+    ending = "走出屋子。" if zh else " and went outside."
+    history = ("无人应答。" if zh else "No answer. ") * (PROSE_EXCERPT_CHARS // 4)
+    separator = "。\n\n" if zh else ".\n\n"
+    excerpt = lead + history[:PROSE_EXCERPT_CHARS - len(lead) - len(separator)] + separator
+    first = hidden + excerpt + echo
+    tracker = GenerationCallTracker(resolve_narrative_budget("round", "generate", "expert", language))
+    with loopback((first, "length"), (excerpt + echo, finish), echo + ending) as (gen, calls):
+        result = gen.story_gen._call_required_round_story(
+            language=language, system_prompt="Writer", user_prompt="Story", generation_tracker=tracker,
+        )
+    assert len(calls) == tracker.prose_calls == 3
+    prompt = calls[1]["messages"][-1]["content"]
+    assert hidden not in prompt and excerpt in prompt and prompt.endswith(echo)
+    assert result == first + ending
+
+
+@pytest.mark.parametrize(
+    "first, more, language",
+    [
+        ("No. ", "No. That could not be true.", "en"),
+        ("雨。", "雨。四野都是雨。", "zh"),
+        ("He set the letters on the old ", "old desk and sat down.", "en"),
+        ("她写了又写，写到第17", "17号信箱的地址。", "zh"),
+    ],
+)
+def test_continuation_keeps_intentional_short_repetitions(
+    first: str, more: str, language: str,
+) -> None:
+    with loopback((first, "length"), more, OPTIONS) as (gen, calls):
+        event = gen.generate_round_event(
+            player_state=DAILY, language=language, round_number=0, round_context="",
+            character_settings={},
+        )
+    assert event.event_description == first + more
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "language, dialogue, ending",
+    [
+        ("zh", "一，二，", "孩子跟着这四拍，慢慢走过了桥。"),
+        ("en", "One, two, ", "the four steady beats echoed through the room."),
+        ("zh", "走！快走！", "他把这句口令喊了两遍。"),
+        ("en", "Run! Run! ", "she yelled four times before they left."),
+        ("zh", "走过桥，走过街。\n", "他们唱了两遍。"),
+        ("en", "Rain on the roof, rain on the stone.\n", "The choir repeated the verse."),
+        ("zh", "“有人在吗？”", "他连问两遍，屋内仍然一片寂静。"),
+        ("zh", "“还记得那天吗？你说呢？”", "两封信的开头竟然一模一样。"),
+        ("en", "“Can you still hear me?” ", "She asked twice."),
+        ("en", "Where have the old men gone?\n\n", "The chorus repeated the line."),
+    ],
+)
+def test_a_repeated_line_is_not_an_echo_when_none_was_requested(
+    language: str, dialogue: str, ending: str,
+) -> None:
+    chunks: list[str] = []
+    with loopback((dialogue, "length"), dialogue + ending, OPTIONS) as (gen, calls):
+        event = gen.generate_round_event(
+            player_state=DAILY, language=language, round_number=0, round_context="",
+            character_settings={}, stream_callback=chunks.append,
+        )
+    assert event.event_description == "".join(chunks) == dialogue + dialogue + ending
+    assert len(calls) == 3
