@@ -1,6 +1,6 @@
 """Recognize the prior weekly publisher's new-id, revision-one menu repairs."""
 
-from typing import Any
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -29,7 +29,7 @@ def recover_weekly_art(db: Session, game_id: int, data: dict[str, Any]) -> dict[
         return data
     current = data.get("current_event_data")
     pending = pending_weekly_scene(data)
-    slot: tuple[int, int] | None
+    slot: Optional[tuple[int, int]]
     if is_daily_timeline(data):
         if not pending:
             return data
