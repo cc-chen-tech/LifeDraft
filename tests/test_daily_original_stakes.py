@@ -562,3 +562,20 @@ def test_old_permission_does_not_return_via_a_separate_history_budget(n):
             assert old not in context or changed in context
         assert p.day_history[-2]["choice"] in hard and p.day_history[0]["choice"] in prefix
         assert f"第{n - 1}位客人告辞。" in hard
+
+        # Losing an old chapter must not restore it by way of its summary.
+        from src.game.narrative_manager import daily_storyline_id
+
+        question = old + "若临时反悔，谁赔客人？"
+        new_id = daily_storyline_id(0, question)
+        first = p.day_history[0]["postprocessing"]["narrative"]["storyline_updates"][0]
+        first["description"] = question
+        p.pending_storylines[0].update(storyline_id=new_id, last_mentioned_day=n - 1)
+        for day in p.day_history[1:]:
+            day["postprocessing"]["narrative"]["storyline_updates"][0]["storyline_id"] = new_id
+        for description in (_CLUE, question):
+            p.pending_storylines[0]["description"] = description
+            plan = _plan(p)
+            assert old not in str(plan) or changed in str(plan)
+            assert "original_stakes" not in plan or changed in str(plan)
+            assert plan["thread_started_day"] == 1

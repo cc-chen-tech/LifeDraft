@@ -5,6 +5,9 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from config.feature_flags import get_feature
+from src.game.daily_writing_history import writing_days
+
 _CALLBACK = re.compile(
     r"(?:^|[“「『\"\s，,。！？；：:你我他她])(?:昨天|昨日|昨晚|昨儿)(?:早上|上午|下午|晚上)?(?:你|我|他|她)?"
     r"(?:明明|还|才|就)?(?:跟我|对我|跟你|对你)?(?:说(?!话|书|明|不|什么|([\u4e00-\u9fff]{1,3})就\1)|提过|答应|承诺|约好|告诉我)"
@@ -32,6 +35,12 @@ def unsupported_yesterday_dialogue(story: str, state: dict[str, Any]) -> bool:
     communication was possible, leave paraphrase and attribution to the writer.
     """
     history = state.get("day_history")
+    if get_feature("daily_choice_payoff") and isinstance(history, list):
+        history = writing_days(state["timeline"], history)
+        if len(history) > 1 and history[-1]["day_index"] == history[-2]["day_index"]:
+            # Anonymous imports can have multiple scenes. Silence in one
+            # of them cannot disprove an exchange elsewhere on the same day.
+            return False
     if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
         return False
     prior = history[-1]

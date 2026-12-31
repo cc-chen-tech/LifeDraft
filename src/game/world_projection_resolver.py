@@ -80,6 +80,43 @@ class _ProjectionContextData:
     soft_world: dict[str, list[dict[str, Any]]]
 
 
+def _accepted_projection(
+    layer: Mapping[str, Any], history: Any, days: list[dict[str, Any]]
+) -> Mapping[str, Any]:
+    """Exclude invalidated sources before dividing the view into hard and soft facts."""
+    known = {
+        _valid_day_index(_mapping(row).get("day_index")) for row in _sequence(history)
+    }
+    known_events = {_text(_mapping(row).get("event_id")) for row in _sequence(history)}
+    valid: dict[int, list[dict[str, Any]]] = {}
+    for day in days:
+        valid.setdefault(day["day_index"], []).append(day)
+
+    def visible(raw: Any) -> bool:
+        source = _mapping(_mapping(raw).get("source"))
+        index = _valid_day_index(source.get("day_index"))
+        # Materialized legacy baselines may have no matching historical row.
+        # Missing provenance alone is not evidence of a withdrawn decision.
+        event = _text(source.get("event_id"))
+        if index is None or (index not in known and (not event or event not in known_events)):
+            return True
+        return any(
+            all(
+                key not in source
+                or (type(day.get(key)) is type(source[key]) and day.get(key) == source[key])
+                for key in ("event_id", "revision")
+            )
+            for day in valid.get(index, [])
+        )
+
+    world = _mapping(layer.get("world"))
+    selected = {
+        key: [item for item in _sequence(entries) if visible(item)]
+        for key, entries in world.items()
+    }
+    return {**layer, "world": selected}
+
+
 def _projection_context_data(
     layer: Mapping[str, Any], *, mutable_is_hard: bool
 ) -> _ProjectionContextData:
@@ -541,14 +578,15 @@ def resolve_world_context(
         stale_from_day_index=stale_from,
         reason="world_projection_watermark_lag" if stale_from is not None else None,
     )
+    history = getattr(player_state, "day_history", None) or []
     projection = _projection_context_data(
-        layer,
+        _accepted_projection(layer, history, visible) if visible is not None else layer,
         mutable_is_hard=stale_from is None,
     )
     hard = _hard_world_model(player_state, projection)
     hidden: set[str] = set()
     if visible is not None and hard.continuity_ledger is not None:
-        hidden = hard.continuity_ledger.project_writing_days(visible, getattr(player_state, "day_history", None) or [])
+        hidden = hard.continuity_ledger.project_writing_days(visible, history)
     return ResolvedWorldContext(
         hard_world_model=hard,
         soft_context=_soft_context(player_state, projection.soft_world, hidden),

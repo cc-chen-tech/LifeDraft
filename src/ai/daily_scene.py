@@ -315,13 +315,10 @@ def _landmarks(
         else:
             if len(day.get("choice") or "") > 200:
                 row.pop("choice")
-            if isinstance(story, str):
-                if passages is not None and number in passages:
-                    ending = passages[number]
-                else:
-                    ending = saved_story_ending(story, 180)
-                if ending:
-                    row["ending"] = ending
+            # A recap of another thread can surface an order even when the
+            # amendment was not selected. Quote only the verified sequence.
+            if passages and passages.get(number):
+                row["ending"] = passages[number]
         result.append(row)
     return result
 
@@ -466,12 +463,15 @@ def writing_choice_outcome(state: Record, days: Optional[list[Record]] = None) -
     )
 
 
-def writing_threads(state: Record, threads: Optional[list[Record]]) -> list[Record]:
+def writing_threads(
+    state: Record, threads: Optional[list[Record]], *, days: Optional[list[Record]] = None
+) -> list[Record]:
     """Only a settled source on this branch may move the focus of a story."""
     active = _records(threads)
     if not get_feature("daily_choice_payoff") or _mapping(state.get("timeline")).get("version") != 2:
         return active
-    days = daily_records(state)
+    if days is None:
+        days = _bound_days(daily_records(state))
     completed = {d["day_index"]: d for d in days if d.get("postprocessing_status") == "complete"}
     counts = Counter(
         d["day_index"] for d in _records(state.get("day_history")) if type(d.get("day_index")) is int
@@ -528,6 +528,31 @@ def _dated_history(days: list[Record], landmarks: list[Record]) -> list[Record]:
             if day.get("story_date"):
                 row["date"] = day["story_date"]
     return [by_day[key] for key in sorted(by_day)]
+
+
+def _bound_days(days: list[Record]) -> list[Record]:
+    """Recover missing IDs against the names in use then, not today's summaries."""
+    from src.game.narrative_manager import NarrativeManager
+
+    batches = [_records(_narrative(day).get("storyline_updates")) for day in days]
+    if not any(
+        not item.get("storyline_id") and item.get("action") in ("continues", "resolved")
+        for batch in batches for item in batch
+    ):
+        return days
+    live: list[Record] = []
+    result = list(days)
+    for i, (day, updates) in enumerate(zip(days, batches)):
+        index = day["day_index"]
+        live, bindings = NarrativeManager.advance_threads(
+            live, updates, daily=True, day_index=index, current_week=(index + 1) // 7
+        )
+        if bindings:
+            for pos, (sid, label) in bindings.items():
+                updates[pos] = dict(updates[pos], storyline_id=sid, description=label)
+            narrative = dict(_narrative(day), storyline_updates=updates)
+            result[i] = dict(day, postprocessing=dict(day["postprocessing"], narrative=narrative))
+    return result
 
 
 def _original_stakes(days: list[Record], thread: Record) -> Optional[Record]:
@@ -616,7 +641,7 @@ def _focus(
         return bool(thread.get("overdue")) and (not payoff or thread.get("importance") == "high")
 
     target = min(
-        writing_threads(state, threads),
+        writing_threads(state, threads, days=days if payoff else None),
         key=lambda t: (
             not urgent(t),
             t.get("importance") != "high",
@@ -631,13 +656,14 @@ def _focus(
 
 def _thread_passages(
     days: list[Record], target: Record, origin: Record, language: str, shown: str,
-) -> dict[int, str]:
-    """Quote the latest complete records on this thread within one shared allowance."""
+) -> tuple[dict[int, str], bool]:
+    """Return ordered evidence and whether the original terms can safely be quoted."""
     sid = target["storyline_id"]
     counts = Counter(day["day_index"] for day in days)
     remaining = 4096 if language == "zh" else 8192
     available = " ".join((shown or "").split())
     result: dict[int, str] = {}
+    complete = True
     for day in reversed(days):
         index = day["day_index"]
         number = index + 1
@@ -653,20 +679,20 @@ def _thread_passages(
         result[number] = ""
         source = day.get("event_description")
         if counts[index] != 1 or not isinstance(source, str) or not source.strip():
-            remaining = 0
+            complete = False
             continue
         if available and " ".join(source.split()) in available:
             continue
-        if len(source.strip()) > remaining:
-            remaining = 0
+        if not complete or len(source.strip()) > remaining:
+            complete = False
             continue
         passage = saved_story_ending(source, remaining)
         if not passage:
-            remaining = 0
+            complete = False
             continue
         remaining -= len(passage)
         result[number] = passage
-    return result
+    return result, complete
 
 
 def active_thread_source(state: Record, language: str, *, already_shown: str = "") -> str:
@@ -676,13 +702,14 @@ def active_thread_source(state: Record, language: str, *, already_shown: str = "
     days = daily_records(state)
     if not writing_choice_outcome(state, days):
         return ""
-    target, recurring, _ = _focus(state, state.get("pending_storylines"), days, True)
-    if not target or (not recurring and target.get("importance") != "high"):
+    days = _bound_days(days)
+    target, _, _ = _focus(state, state.get("pending_storylines"), days, True)
+    if not target:
         return ""
     origin = _original_stakes(days, target)
     if origin is None:
         return ""
-    passages = _thread_passages(days, target, origin, language, already_shown)
+    passages, _ = _thread_passages(days, target, origin, language, already_shown)
     receipts = [
         {"day": number, "days_ago": days[-1]["day_index"] + 2 - number, "story": text}
         for number, text in sorted(passages.items()) if text
@@ -712,6 +739,8 @@ def scene_direction(
     names = [n for n in names if n and n != protagonist]
     people, consequences = _memory(days, set(names + [protagonist]))
     payoff = writing_choice_outcome(state, days)
+    if payoff:
+        days = _bound_days(days)
     focus, revisit, urgent = _focus(state, threads, days, payoff)
     latest = days[-1] if days else {}
     effects = _mapping(latest.get("effects_applied"))
@@ -739,12 +768,21 @@ def scene_direction(
         actor = candidates[len(days) % len(candidates)]
     data: dict[str, Any] = _anchors(state, settings)
     if not payoff:
-        data["selected_history"] = _landmarks(days, risks)
+        data["selected_history"] = _landmarks(days, risks, dated=get_feature("daily_choice_payoff"))
     origin = _original_stakes(days, focus) if payoff and focus else None
+    passages: dict[int, str] = {}
     if focus:
-        data["thread"] = _text(focus.get("description"), 180)
-        if origin and origin["question"] != data["thread"]:
-            data["original_stakes"] = origin
+        covered = True
+        if origin:
+            passages, covered = _thread_passages(days, focus, origin, language, history_context)
+        if covered:
+            data["thread"] = _text(focus.get("description"), 180)
+            if origin and origin["question"] != data["thread"]:
+                data["original_stakes"] = origin
+        elif origin:
+            # A summary can itself repeat a revoked order. Keep the date,
+            # never a second route around the evidence limit.
+            data["thread_started_day"] = origin["day"]
         data["thread_id"] = _text(focus.get("storyline_id"), 32)
     if actor:
         data["supporting_focus"] = actor
@@ -781,7 +819,6 @@ def scene_direction(
         "Stay in the established third-person viewpoint. Leave one playable decision open. Suggested rhythm: "
     )
     if payoff:
-        passages = _thread_passages(days, focus, origin, language, history_context) if focus and origin else {}
         landmarks = _landmarks(days, risks, dated=True, passages=passages)
         data["selected_history"] = _dated_history(days, landmarks)
         rule = (
