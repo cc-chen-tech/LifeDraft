@@ -11,7 +11,7 @@ from typing import Any, Mapping, Optional, Sequence
 from config.feature_flags import get_feature
 from src.ai.long_story_context import DynamicContextParts, LongStoryContextBuilder
 from src.game.daily_timeline import narrative_week
-from src.game.world_constraint_freshness import WorldConstraintFreshness
+from src.game.world_constraint_freshness import WorldConstraintFreshness, daily_writer_days
 from src.game.world_model import WorldModel
 
 
@@ -78,6 +78,43 @@ class _ProjectionContextData:
     habits: list[dict[str, Any]]
     foreshadowing_seeds: list[dict[str, Any]]
     soft_world: dict[str, list[dict[str, Any]]]
+
+
+def _accepted_projection(
+    layer: Mapping[str, Any], history: Any, days: list[dict[str, Any]]
+) -> Mapping[str, Any]:
+    """Exclude invalidated sources before dividing the view into hard and soft facts."""
+    known = {
+        _valid_day_index(_mapping(row).get("day_index")) for row in _sequence(history)
+    }
+    known_events = {_text(_mapping(row).get("event_id")) for row in _sequence(history)}
+    valid: dict[int, list[dict[str, Any]]] = {}
+    for day in days:
+        valid.setdefault(day["day_index"], []).append(day)
+
+    def visible(raw: Any) -> bool:
+        source = _mapping(_mapping(raw).get("source"))
+        index = _valid_day_index(source.get("day_index"))
+        # Materialized legacy baselines may have no matching historical row.
+        # Missing provenance alone is not evidence of a withdrawn decision.
+        event = _text(source.get("event_id"))
+        if index is None or (index not in known and (not event or event not in known_events)):
+            return True
+        return any(
+            all(
+                key not in source
+                or (type(day.get(key)) is type(source[key]) and day.get(key) == source[key])
+                for key in ("event_id", "revision")
+            )
+            for day in valid.get(index, [])
+        )
+
+    world = _mapping(layer.get("world"))
+    selected = {
+        key: [item for item in _sequence(entries) if visible(item)]
+        for key, entries in world.items()
+    }
+    return {**layer, "world": selected}
 
 
 def _projection_context_data(
@@ -320,6 +357,7 @@ def _hard_world_model(
 def _soft_context(
     player_state: Any,
     projection_soft_world: Mapping[str, Any],
+    hidden: set[str],
 ) -> str:
     legacy_facts = [
         dict(record)
@@ -341,6 +379,13 @@ def _soft_context(
     legacy_occupation = _mapping(character_settings.get("occupation"))
     legacy_ledger = _mapping(getattr(player_state, "continuity_ledger", None))
     legacy_mutable_states = _mapping(legacy_ledger.get("mutable_states"))
+    if hidden:
+        legacy_mutable_states = {
+            category: {
+                k: v for k, v in _mapping(states).items()
+                if str(_mapping(v).get("source_event_id") or "").strip() not in hidden
+            } for category, states in legacy_mutable_states.items()
+        }
     payload = {
         "world_model_data": derived_world,
         "established_facts": legacy_facts,
@@ -424,7 +469,10 @@ def _record_identity(record: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def _canonical_tail(
-    player_state: Any, applied_through: int, *, render_history: bool
+    player_state: Any,
+    applied_through: int,
+    *,
+    visible: Optional[list[dict[str, Any]]],
 ) -> tuple[str, Optional[int]]:
     records = [
         record
@@ -455,11 +503,13 @@ def _canonical_tail(
             else -1
         )
     )
-    # Unapplied days keep mutable facts soft even when a restart hides
-    # them. Filter before deduplication so a mirror cannot mask today's text.
+    # Hidden history can still signal unapplied changes. Compute lag from
+    # the full source before narrowing the prompt or deduplicating mirrors.
     first_eligible_day = _valid_day_index(eligible[0].get("day_index")) if eligible else None
-    if not render_history:
-        eligible = [record for record in eligible if record is current_record]
+    if visible is not None:
+        current_rows = [record for record in eligible if record is current_record]
+        eligible = [day for day in visible if day["day_index"] > applied_through]
+        eligible.extend(current_rows)
 
     # Legacy mirrors can repeat a story, omit its decision, or preserve a
     # different action on the same date. Keep each actual choice exactly once.
@@ -517,8 +567,9 @@ def resolve_world_context(
     applied = layer.get("applied_through_day_index", -1)
     if isinstance(applied, bool) or not isinstance(applied, int) or applied < -1:
         applied = -1
+    visible = daily_writer_days(player_state)
     canonical_tail, first_tail_day = _canonical_tail(
-        player_state, applied, render_history=render_history
+        player_state, applied, visible=visible if render_history else []
     )
     pending_from = _valid_day_index(layer.get("pending_from_day_index"))
     if pending_from is not None and pending_from <= applied:
@@ -528,13 +579,18 @@ def resolve_world_context(
         stale_from_day_index=stale_from,
         reason="world_projection_watermark_lag" if stale_from is not None else None,
     )
+    history = getattr(player_state, "day_history", None) or []
     projection = _projection_context_data(
-        layer,
+        _accepted_projection(layer, history, visible) if visible is not None else layer,
         mutable_is_hard=stale_from is None,
     )
+    hard = _hard_world_model(player_state, projection)
+    hidden: set[str] = set()
+    if visible is not None and hard.continuity_ledger is not None:
+        hidden = hard.continuity_ledger.project_writing_days(visible, history)
     return ResolvedWorldContext(
-        hard_world_model=_hard_world_model(player_state, projection),
-        soft_context=_soft_context(player_state, projection.soft_world),
+        hard_world_model=hard,
+        soft_context=_soft_context(player_state, projection.soft_world, hidden),
         canonical_tail=canonical_tail,
         freshness=freshness,
     )

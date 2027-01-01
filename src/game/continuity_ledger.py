@@ -413,6 +413,7 @@ class ContinuityLedger:
         self.immutable_identities: Dict[str, Dict[str, Any]] = dict(
             raw.get("immutable_identities") or {}
         )
+        self._writing_days_only = False
         self.timeline = [
             entry
             for value in list(raw.get("timeline") or [])
@@ -557,6 +558,84 @@ class ContinuityLedger:
                     source_path="character_settings.family.family_members",
                 )
 
+    def project_writing_days(
+        self, days: list[dict[str, Any]], history: Iterable[Any] = (),
+    ) -> set[str]:
+        """Bind the validation copy to the accepted branch, including migrated rounds."""
+        from src.ai.prompt_sanitizer import saved_story_ending
+        from src.game.daily_timeline import weekly_slot
+
+        def weekly_id(record: Mapping[str, Any]) -> str:
+            week, turn = record.get("legacy_week"), record.get("legacy_round")
+            if week is None or turn is None or isinstance(week, bool) or isinstance(turn, bool):
+                return ""
+            slot = weekly_slot(week, turn)
+            return f"w{slot[0]}-r{slot[1]}" if slot is not None and min(slot) >= 0 else ""
+
+        # Facts have no revision. A withdrawn sibling or a reused weekly
+        # position still makes the source ambiguous after the timeline rolls off.
+        sources: set[str] = set()
+        hidden: set[str] = set()
+        for record in history or days:
+            if not isinstance(record, Mapping):
+                continue
+            for key in {_text(record.get("event_id")), weekly_id(record)} - {""}:
+                if key in sources:
+                    hidden.add(key)
+                sources.add(key)
+
+        committed = {
+            _text(row.get("event_id")): row
+            for row in self.timeline
+            if row.get("status", "committed") == "committed" and row.get("event_id")
+        }
+        visible = []
+        accepted = {_text(day.get("event_id")) for day in days}
+        for day in days:
+            event_id = _text(day.get("event_id"))
+            if "legacy_week" in day and "legacy_round" in day:
+                event_id = weekly_id(day)
+                if event_id and day.get("_weekly_slot_reused"):
+                    hidden.add(event_id)
+                if not event_id or event_id in hidden:
+                    continue
+                accepted.add(event_id)
+            entry = committed.get(event_id)
+            if not entry:
+                continue
+            # A ledger entry predates subsequent text edits and cleared answers.
+            # Keep its provenance, never its stale prose or decision.
+            visible.append(
+                dict(
+                    entry,
+                    date_info={
+                        "story_date": day.get("story_date"),
+                        "day_index": day["day_index"],
+                    },
+                    # Historical terms belong to the ordered thread passages.
+                    # A second, independent excerpt can undo a later amendment.
+                    summary=(
+                        saved_story_ending(_text(day.get("event_description")), 200)
+                        if day is days[-1] else ""
+                    ),
+                    choice=day["choice"],
+                )
+            )
+        hidden.update({
+            _text(row.get("event_id")) for row in self.timeline if _text(row.get("event_id"))
+        } - {_text(row.get("event_id")) for row in visible})
+        hidden.update(sources - accepted)
+        self.timeline = visible
+        self._writing_days_only = True
+        # Only erase facts that can be traced to a hidden entry. The ledger
+        # can also hold initial facts and entries older than its timeline.
+        if hidden:
+            for records in (self.completed_events, *self.mutable_states.values()):
+                for key, record in list(records.items()):
+                    if _text(record.get("source_event_id")) in hidden:
+                        del records[key]
+        return hidden
+
     def rebuild_timeline_from_round_history(self, player_state: Any) -> None:
         """Seed legacy saves from durable completed-round records once.
 
@@ -697,7 +776,10 @@ class ContinuityLedger:
                     facts.append(f"初始年龄{identity['age_baseline']}岁")
                 lines.append(f"- {name}：{'；'.join(facts) or 'canonical identity'}")
         if self.timeline:
-            lines.append("最近已提交时间线：")
+            lines.append(
+                "历史片段（以其后变更为准，玩家选择不代表已办成）："
+                if self._writing_days_only else "最近已提交时间线："
+            )
             for entry in self.timeline[-8:]:
                 summary = sanitize_authoritative_financial_clauses(
                     _text(entry.get("summary"))
@@ -706,7 +788,9 @@ class ContinuityLedger:
                     _text(entry.get("choice"))
                 )
                 evidence = summary or choice or "已提交事件"
-                if choice and choice != summary:
+                if self._writing_days_only and not summary and choice:
+                    evidence = f"玩家已选择：{choice}"
+                elif choice and choice != summary:
                     evidence += f"；玩家已选择：{choice}"
                 lines.append(
                     f"- [{entry.get('event_id')}] {_date_label(entry.get('date_info') or {})}："

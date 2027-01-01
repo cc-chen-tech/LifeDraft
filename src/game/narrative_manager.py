@@ -21,6 +21,11 @@ def _storyline_id(source: str, text: str) -> str:
     return hashlib.sha256(f"{source}:{text}".encode()).hexdigest()[:12]
 
 
+def daily_storyline_id(day_index: int, description: str) -> str:
+    """Identity used at creation, even when later summaries change the wording."""
+    return _storyline_id(str(day_index), description.strip())
+
+
 def _related_names(update: dict[str, Any]) -> list[str]:
     names = update.get("related_characters")
     return [n for n in names if isinstance(n, str) and n.strip()] if isinstance(names, list) else []
@@ -61,25 +66,14 @@ class NarrativeManager:
         return result
 
     @staticmethod
-    def process_storyline_updates(
-        player_state: Any, storyline_updates: list[Any], *, day_index: Optional[int] = None
-    ) -> None:
-        """Apply daily updates by identity and source day, with legacy text fallback."""
-        if not player_state:
-            return
-        daily = is_daily_timeline(player_state)
-        if not daily and not storyline_updates:
-            return
-        current_week = narrative_week(player_state)
-        if daily:
-            if day_index is None:
-                day_index = int(player_state.timeline["day_index"])
-            if any(not isinstance(sl, dict) or not sl.get("storyline_id") for sl in player_state.pending_storylines):
-                player_state.pending_storylines = NarrativeManager.daily_storyline_snapshot(player_state)
+    def advance_threads(
+        threads: list[dict[str, Any]], storyline_updates: list[Any], *,
+        daily: bool, day_index: Optional[int], current_week: int,
+    ) -> tuple[list[dict[str, Any]], dict[int, tuple[str, str]]]:
+        """Use the same identity, renaming and retirement rules during settlement and replay."""
         source_week = day_index // 7 if day_index is not None else current_week
-        threads = player_state.pending_storylines
-
-        for update in storyline_updates if isinstance(storyline_updates, list) else []:
+        bindings: dict[int, tuple[str, str]] = {}
+        for pos, update in enumerate(storyline_updates if isinstance(storyline_updates, list) else []):
             if not isinstance(update, dict):
                 continue
             action = update.get("action")
@@ -97,8 +91,8 @@ class NarrativeManager:
                     "related_characters": _related_names(update),
                     "last_mentioned_week": source_week,
                 }
-                if daily:
-                    new_id = _storyline_id(str(day_index), description)
+                if daily and day_index is not None:
+                    new_id = daily_storyline_id(day_index, description)
                     if sid or any(sl.get("storyline_id") == new_id or sl.get("description") == description for sl in threads):
                         continue
                     new_storyline.update(storyline_id=new_id, last_mentioned_day=day_index)
@@ -133,32 +127,41 @@ class NarrativeManager:
                         thread["description"] = description
                     if _related_names(update):
                         thread["related_characters"] = _related_names(update)
+            if not sid and action in ("continues", "resolved") and thread.get("storyline_id"):
+                bindings[pos] = thread["storyline_id"], thread["description"]
 
-        # Clean up stale storylines with graduated approach
+        # A later thread may reuse the name once an older one has retired.
         updated_storylines = []
-        for sl in player_state.pending_storylines:
-            weeks_since_mention = current_week - sl.get("last_mentioned_week", 0)
+        for sl in threads:
+            weeks = current_week - sl.get("last_mentioned_week", 0)
             importance = sl.get("importance", "medium")
-
-            if weeks_since_mention > 20:
-                logger.info(
-                    f"Removing expired storyline ({weeks_since_mention} weeks dormant): {sl.get('description', '')[:50]}..."
-                )
+            if weeks > 20 or (importance == "medium" and weeks > 12):
                 continue
-            if importance == "medium" and weeks_since_mention > 12:
-                logger.info(
-                    f"Removing stale medium storyline ({weeks_since_mention} weeks dormant): {sl.get('description', '')[:50]}..."
-                )
-                continue
-            if importance == "high" and weeks_since_mention > 8:
+            if importance == "high" and weeks > 8:
                 sl["importance"] = "medium"
-                logger.info(
-                    f"Demoted high->medium storyline ({weeks_since_mention} weeks dormant): {sl.get('description', '')[:50]}..."
-                )
-
             updated_storylines.append(sl)
+        return updated_storylines, bindings
 
-        player_state.pending_storylines = updated_storylines
+    @staticmethod
+    def process_storyline_updates(
+        player_state: Any, storyline_updates: list[Any], *, day_index: Optional[int] = None
+    ) -> None:
+        """Apply daily updates by identity and source day, with legacy text fallback."""
+        if not player_state:
+            return
+        daily = is_daily_timeline(player_state)
+        if not daily and not storyline_updates:
+            return
+        current_week = narrative_week(player_state)
+        if daily:
+            if day_index is None:
+                day_index = int(player_state.timeline["day_index"])
+            if any(not isinstance(sl, dict) or not sl.get("storyline_id") for sl in player_state.pending_storylines):
+                player_state.pending_storylines = NarrativeManager.daily_storyline_snapshot(player_state)
+        player_state.pending_storylines, _ = NarrativeManager.advance_threads(
+            player_state.pending_storylines, storyline_updates, daily=daily,
+            day_index=day_index, current_week=current_week,
+        )
         if daily:
             NarrativeManager.escalate_overdue_storylines(player_state)
 

@@ -682,10 +682,138 @@ def test_weekly_continuation_and_daily_duplicate_protection_are_separate(
     assert ("WeeklyLantern" in first) == (day_index is None)
 
 
+@pytest.mark.parametrize("source", ["decision", "omitted", "original", "withdrawn", "unconfirmed"])
+def test_migrated_original_is_not_forgotten_after_a_native_choice(source):
+    from src.ai.daily_scene import recent_decisions
+    from src.ai.models import GameEvent
+    from src.ai.story_generator import StoryGenerator
+    from src.game.daily_timeline import migrate_legacy_state
+    from src.game.decisions import process_decision
+    from src.game.round.daily_choice_processor import project_daily_choice
+    from src.services.life_history import life_history
+
+    state = _state("zh")
+    state.timeline = state.timeline_version = None
+    story = "林岚在码头买下最后一张船票，再晚一步，天亮就出不了城。" * 12
+    process_decision(
+        state, story, 0, [{"text": "把票给阿娘", "effects": {"mood": 1}}],
+        language="zh", generate_result_text=False,
+    )
+    old = state.decision_history[-1]
+    if source == "omitted":
+        old.pop("week", None)
+    if source == "original":
+        old.update(event="摘要不等于曾经读过的原文", event_description=story)
+    if source == "withdrawn":
+        old["status"] = "retracted"
+    if source == "unconfirmed":
+        state.decision_history[-1] = {"week": 0, "event": story}
+    state.current_round = 1
+    set_feature("daily_choice_payoff", True)
+    try:
+        migrated = PlayerState.from_dict(migrate_legacy_state(state.to_dict()))
+        assert not migrated.day_history and migrated.timeline["day_index"] == 2
+        expected = [story] if source not in {"withdrawn", "unconfirmed"} else []
+        opening = migrated.to_prompt_context()
+        assert not recent_decisions(opening)
+        assert StoryGenerator._committed_round_stories(opening, "") == expected
+        event = GameEvent(
+            **{**json.loads(_event("zh")), "event_description": _PROSE["zh"] * 13},
+            event_id="clock", story_date=migrated.timeline["current_date"],
+        )
+        migrated.current_event_data = event.model_dump()
+        chosen = project_daily_choice(migrated, event, option_index=0, language="zh").state
+        loaded = PlayerState.from_dict(chosen.to_dict())
+        assert loaded.timeline["day_index"] == 3
+        context = loaded.to_prompt_context()
+        assert [row["event"] for row in recent_decisions(context)] == [event.event_description]
+        if expected:
+            assert [entry["story_text"] for entry in life_history(loaded)] == [story, event.event_description]
+        assert StoryGenerator._committed_round_stories(context, "") == [*expected, event.event_description]
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("settled", [True, False])
+def test_story_only_migration_cannot_add_a_choice_to_the_model(settled):
+    from src.ai.daily_scene import recent_decisions
+    from src.ai.story_generator import StoryGenerator
+    from src.game.daily_timeline import migrate_legacy_state
+
+    state = _state("zh")
+    state.timeline = state.timeline_version = None
+    state.current_round = 1
+    body = "船行过桥，云倒映在水里。" * 24
+    ending = "她把钥匙交给了母亲。" if settled else ""
+    state.story_history = [{"story": body, "continuation": ending, "week": 0}]
+    loaded = PlayerState.from_dict(migrate_legacy_state(state.to_dict()))
+    set_feature("daily_choice_payoff", True)
+    try:
+        expected = [body, body + "\n" + ending] if settled else []
+        for data in (loaded.to_dict(), loaded.to_prompt_context()):
+            assert not recent_decisions(data)
+            assert StoryGenerator._committed_round_stories(data, "") == expected
+        assert "story_history" not in loaded.to_prompt_context()
+        assert "_weekly_replay_sources" not in loaded.to_dict()
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("withdrawn", ["draft", "superseded", "retracted"])
+@pytest.mark.parametrize("tail", ["她签了字。", ""])
+def test_a_copied_ending_cannot_restore_a_withdrawn_choice(withdrawn, tail):
+    from src.ai.daily_scene import recent_decisions
+    from src.ai.story_generator import StoryGenerator
+    from src.game.daily_timeline import migrate_legacy_state
+
+    data = migrate_legacy_state({"week": 1, "round_history": [
+        {"week": 0, "round": 0, "choice": "读信", "status": withdrawn,
+         "event_description": "她拿出信。", "story_continuation": "她签了字。"}
+    ]})
+    data["day_history"][0]["story_continuation"] = tail
+    set_feature("daily_choice_payoff", True)
+    try:
+        assert recent_decisions(data) == []
+        assert StoryGenerator._committed_round_stories(data, "") == []
+    finally:
+        reset_features()
+
+
+@pytest.mark.parametrize("cursor", [0, 2])
+def test_only_settled_weekly_decisions_can_protect_a_migrated_story_from_replay(cursor):
+    from src.ai.story_generator import StoryGenerator
+
+    set_feature("daily_choice_payoff", True)
+    try:
+        state = {
+            "timeline": build_daily_timeline(start_date="2026-09-10", day_index=cursor),
+            "day_history": [],
+            "week": 0, "current_round": int(cursor > 0),
+            "decision_history": [
+                {"week": 0, "event": "已展示的旧正文。", "choice": "推开门"},
+                {"week": 0, "event": "撤回的草稿。", "choice": "敲门", "status": "superseded"},
+                {"week": 0, "event": "未发布的草稿。", "choice": "回去", "status": "draft"},
+                {"week": 1, "event": "以后的正文。", "choice": "回信"},
+                {"week": 0, "round": 1, "event": "同日还没做的事。", "choice": "关门"},
+            ],
+        }
+        assert StoryGenerator._committed_round_stories(state, "已过期的上回全文。") == ["已展示的旧正文。"]
+        if cursor:
+            # A native day without any corresponding weekly position cannot
+            # borrow unrelated weekly prose merely because it has no archive.
+            state["current_round"] = 0
+            assert StoryGenerator._committed_round_stories(state, "") == []
+        state["day_history"] = [{"day_index": 0, "event_description": "旧稿。", "status": "superseded"}]
+        assert StoryGenerator._committed_round_stories(state, "") == []
+    finally:
+        reset_features()
+
+
 @pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("payoff", ["false", "true"])
 @pytest.mark.parametrize("origin", ["settled", "old_calendar", "next_round"])
 def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
-    language: str, origin: str, monkeypatch: pytest.MonkeyPatch
+    language: str, payoff: str, origin: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from src.game.daily_timeline import migrate_legacy_state
     from src.game.decisions import process_decision
@@ -695,6 +823,7 @@ def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("ENABLE_SOFT_NARRATIVE_LENGTHS", "true")
     monkeypatch.setenv("ENABLE_UNIFIED_NARRATIVE_BUDGETS", "false")
+    monkeypatch.setenv("ENABLE_DAILY_CHOICE_PAYOFF", payoff)
     state = _state(language)
     state.timeline = state.timeline_version = None
     state.pending_character_introductions = [{}, {}, {}]

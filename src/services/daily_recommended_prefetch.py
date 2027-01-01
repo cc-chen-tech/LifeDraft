@@ -17,6 +17,8 @@ from typing import Any, Callable, Optional, cast
 
 from sqlalchemy.orm import Session
 
+from config.feature_flags import get_feature
+
 from src.ai.budgets import NarrativeBudget, NarrativeKind, measure_narrative_length, resolve_scene_budget
 from src.ai.models import GameEvent
 from src.ai.narrative_body import is_plain_narrative
@@ -62,6 +64,13 @@ class DemandedPrefetchProbe:
     event: Optional[GameEvent]
 
 
+def _prefetch_source(story: str, options: list[Any]) -> str:
+    digest = compute_projection_source_hash(story, options)
+    if get_feature("daily_choice_payoff"):
+        return hashlib.sha256(("choice-payoff-v1:" + digest).encode()).hexdigest()
+    return digest
+
+
 def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
     """Hash source state and event for provenance and drift diagnostics."""
 
@@ -77,6 +86,9 @@ def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
         "state": state_data,
         "event": event.model_dump(mode="json"),
     }
+    if get_feature("daily_choice_payoff"):
+        # Also separate legacy ready rows, which carry only the whole-state digest.
+        payload["writer"] = "choice-payoff-v1"
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -86,7 +98,7 @@ def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
     # The existing 128-character column holds two SHA-256 digests. Only the
     # first must survive background updates. The second retains the legacy
     # whole-state digest for drift diagnostics and exact legacy ready hits.
-    source = compute_projection_source_hash(event.event_description, event.options)
+    source = _prefetch_source(event.event_description, event.options)
     return source + hashlib.sha256(encoded).hexdigest()
 
 
@@ -1006,6 +1018,14 @@ def _matches_committed_source(task: Any, history: Any, timeline: Any) -> bool:
     latest = history[-1]
     options = latest.get("options")
     index = task.option_index
+    if get_feature("daily_choice_payoff") and (
+        latest.get("status", "committed") != "committed"
+        or not all(type(number) is int for number in (
+            index, task.day_index, task.revision, timeline.get("day_index"),
+            latest.get("choice_option_index"), latest.get("day_index"), latest.get("revision"),
+        ))
+    ):
+        return False
     if (
         latest.get("event_id") != task.event_id
         or latest.get("revision") != task.revision
@@ -1024,7 +1044,7 @@ def _matches_committed_source(task: Any, history: Any, timeline: Any) -> bool:
     return (
         latest.get("story_date") == source["current_date"]
         and prefetch_source_hash(str(task.state_fingerprint))
-        == compute_projection_source_hash(str(latest.get("event_description") or ""), options)
+        == _prefetch_source(str(latest.get("event_description") or ""), options)
     )
 
 

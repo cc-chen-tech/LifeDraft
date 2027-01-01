@@ -9,15 +9,18 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from typing import Any, Mapping, Optional
 
+from config.feature_flags import get_feature
 from src.ai.narrative import (
     CharacterArcEngine,
     ConflictTower,
     WorldBreathingEngine,
 )
 from src.game.daily_timeline import is_first_daily_day, narrative_week
-from src.ai.prompt_sanitizer import sanitize_persisted_life_vision
+from src.game.daily_writing_history import writing_days
+from src.ai.prompt_sanitizer import sanitize_persisted_life_vision, saved_story_ending
 
 Record = dict[str, Any]
 
@@ -40,7 +43,10 @@ def daily_records(state: Mapping[str, Any]) -> list[Record]:
     timeline = _mapping(state.get("timeline"))
     if timeline.get("version") != 2:
         return []
-    return _records(state.get("day_history"))
+    history = _records(state.get("day_history"))
+    if get_feature("daily_choice_payoff"):
+        return writing_days(timeline, history, state)
+    return history
 
 
 def recent_decisions(state: Mapping[str, Any]) -> list[Record]:
@@ -48,6 +54,8 @@ def recent_decisions(state: Mapping[str, Any]) -> list[Record]:
         return []
     days = daily_records(state)
     if not days:
+        if get_feature("daily_choice_payoff") and _mapping(state.get("timeline")).get("version") == 2:
+            return []
         return _records(state.get("decision_history"))
     return [
         {"event": d.get("event_description") or "", "choice": _text(d.get("choice"), 200)}
@@ -80,6 +88,14 @@ def option_direction(state: Record, settings: Record, language: str) -> str:
         else "Offer three different actions at this decision, each protecting or risking something distinct. "
         "Respect what the protagonist knows and has chosen. Do not reveal secrets or dictate outcomes."
     )
+    if writing_choice_outcome(state):
+        guidance = (
+            "针对今天已经改变的处境，给出三种会走向不同下一步的行动。各自要保住什么，又要冒什么风险？"
+            "只用主角已知的事实，不泄露隐情，不预定结果，也别让玩家重选昨天已做的决定。"
+            if language == "zh"
+            else "Offer three actions in the changed situation, each protecting or risking something distinct. "
+            "Use only what the protagonist knows. Do not reveal secrets, dictate results or ask for yesterday's decision again."
+        )
     return "\n" + guidance + "\n" + json.dumps(_anchors(state, settings), ensure_ascii=False)
 
 
@@ -255,7 +271,10 @@ _CHOICE_CUE = re.compile(
 )
 
 
-def _landmarks(days: list[Record], focus: Optional[list[Record]] = None) -> list[Record]:
+def _landmarks(
+    days: list[Record], focus: Optional[list[Record]] = None, *,
+    dated: bool = False, passages: Optional[dict[int, str]] = None,
+) -> list[Record]:
     relevant = {item["source_day"] for item in focus or []}
 
     def importance(index: int) -> tuple[int, int, int]:
@@ -285,17 +304,24 @@ def _landmarks(days: list[Record], focus: Optional[list[Record]] = None) -> list
     if len(days) > 4:
         indices.add(0)
         indices.update(sorted(range(1, len(days) - 4), key=importance, reverse=True)[:2])
+    if passages:
+        indices.update(i for i, day in enumerate(days) if passages.get(_day_number(day, i)))
     result = []
     for i in sorted(indices):
         day = days[i]
         story = day.get("event_description")
-        result.append(
-            {
-                "day": _day_number(day, i),
-                "choice": _text(day.get("choice"), 200),
-                "ending": _text(story[-135:], 135) if isinstance(story, str) else "",
-            }
-        )
+        number = _day_number(day, i)
+        row: Record = {"day": number, "choice": _text(day.get("choice"), 200)}
+        if not dated:
+            row["ending"] = _text(story[-135:], 135) if isinstance(story, str) else ""
+        else:
+            if len(day.get("choice") or "") > 200:
+                row.pop("choice")
+            # A recap of another thread can surface an order even when the
+            # amendment was not selected. Quote only the verified sequence.
+            if passages and passages.get(number):
+                row["ending"] = passages[number]
+        result.append(row)
     return result
 
 
@@ -303,6 +329,12 @@ _BEATS = {
     "opening": (
         "从人物主动做的一件事切入，让代价初露。",
         "Open on a purposeful act with a first hint of its cost.",
+    ),
+    "payoff": (
+        "沿着反复出现的旧问题，给出一个能检验的阶段性答案。已有答案就写它的影响，别再用另一条线索代替。"
+        "尊重尚未到的约期和玩家的决定，无需仓促收场。",
+        "Give a partial answer to the recurring question that the reader can verify. If answered, show the impact. "
+        "Avoid substituting another hint. Respect future dates and player choices. No need to close the entire arc.",
     ),
     "reckoning": (
         "推进最迫切的旧矛盾，让结果改变下一步能做的事。",
@@ -315,6 +347,10 @@ _BEATS = {
     "initiative": (
         "让配角为自己的目的先行动，主角由此遇到新的阻力或助力。",
         "Let a supporting character pursue their own end, complicating or aiding the protagonist.",
+    ),
+    "response": (
+        "让配角为了自己的打算回应主角，给这次行动带来阻力或助力。",
+        "A supporting character's own aims shape how they respond, complicating or aiding the protagonist's action.",
     ),
     "echo": (
         "若前因仍成立，让旧选择以新的代价或意义回来，避免复演原场景。",
@@ -411,18 +447,178 @@ def aftershock(day: Record) -> bool:
     return any(isinstance(v, int) and abs(v) >= 10 for v in values)
 
 
-def _beat(days: list[Record], overdue: bool, risks: list[Record], candidates: list[str]) -> str:
+def writing_choice_outcome(state: Record, days: Optional[list[Record]] = None) -> bool:
+    """Only a settled choice on the previous day can seed a consequence."""
+    if not get_feature("daily_choice_payoff"):
+        return False
+    if days is None:
+        days = daily_records(state)
+    index = _mapping(state.get("timeline")).get("day_index")
+    if not days or type(index) is not int or index <= 0:
+        return False
+    latest = days[-1]
+    return (
+        type(latest.get("day_index")) is int
+        and latest["day_index"] == index - 1
+        and (len(days) < 2 or days[-2].get("day_index") != index - 1)
+        and bool(_text(latest.get("choice")))
+    )
+
+
+def writing_threads(
+    state: Record, threads: Optional[list[Record]], *, days: Optional[list[Record]] = None
+) -> list[Record]:
+    """Only a settled source on this branch may move the focus of a story."""
+    active = _records(threads)
+    if not get_feature("daily_choice_payoff") or _mapping(state.get("timeline")).get("version") != 2:
+        return active
+    if days is None:
+        days = _bound_days(daily_records(state))
+    completed = {d["day_index"]: d for d in days if d.get("postprocessing_status") == "complete"}
+    counts = Counter(
+        d["day_index"] for d in _records(state.get("day_history")) if type(d.get("day_index")) is int
+    )
+
+    def supported(thread: Record) -> bool:
+        if thread.get("status", "active") not in ("active", "pending"):
+            return False
+        if "last_mentioned_day" not in thread:
+            return True
+        index = thread["last_mentioned_day"]
+        if type(index) is not int or index not in completed:
+            return False
+        if counts[index] == 1:
+            return True
+        # Two branches share this date. Only the accepted update can establish
+        # that the mutable description belongs to the surviving story.
+        from src.game.narrative_manager import daily_storyline_id
+
+        sid = thread.get("storyline_id")
+        for item in _records(_narrative(completed[index]).get("storyline_updates")):
+            text = item.get("description")
+            if not isinstance(text, str) or text.strip() != thread.get("description"):
+                continue
+            if sid and item.get("action") == "continues" and item.get("storyline_id") == sid:
+                return True
+            if item.get("action") == "new" and not item.get("storyline_id") and daily_storyline_id(index, text) == sid:
+                return True
+        return False
+
+    return [t for t in active if supported(t)]
+
+
+def _dated_history(days: list[Record], landmarks: list[Record]) -> list[Record]:
+    """Time belongs to the original choice. A later mention cannot reset its clock."""
+    today = days[-1]["day_index"] + 1
+    # Anonymous imports may legitimately have several scenes on one date.
+    # None can speak for the others in a one-record-per-day summary.
+    counts = Counter(day["day_index"] for day in days)
+    by_day = {row["day"]: row for row in landmarks if counts[row["day"] - 1] == 1}
+    for day in days:
+        index = day["day_index"]
+        if counts[index] != 1:
+            continue
+        row = by_day.get(index + 1)
+        if row is None and today - index <= 10:
+            # Keep one compact action for intervening dates. Do not infer a
+            # deadline, a promise or its fulfilment from the wording of a choice.
+            choice = _text(day.get("choice"), 200)
+            if choice and len(day["choice"]) <= 200:
+                row = by_day[index + 1] = {"day": index + 1, "choice": choice}
+        if row is not None:
+            row["days_ago"] = today - index
+            if day.get("story_date"):
+                row["date"] = day["story_date"]
+    return [by_day[key] for key in sorted(by_day)]
+
+
+def _bound_days(days: list[Record]) -> list[Record]:
+    """Recover missing IDs against the names in use then, not today's summaries."""
+    from src.game.narrative_manager import NarrativeManager
+
+    batches = [_records(_narrative(day).get("storyline_updates")) for day in days]
+    if not any(
+        not item.get("storyline_id") and item.get("action") in ("continues", "resolved")
+        for batch in batches for item in batch
+    ):
+        return days
+    live: list[Record] = []
+    result = list(days)
+    for i, (day, updates) in enumerate(zip(days, batches)):
+        index = day["day_index"]
+        live, bindings = NarrativeManager.advance_threads(
+            live, updates, daily=True, day_index=index, current_week=(index + 1) // 7
+        )
+        if bindings:
+            for pos, (sid, label) in bindings.items():
+                updates[pos] = dict(updates[pos], storyline_id=sid, description=label)
+            narrative = dict(_narrative(day), storyline_updates=updates)
+            result[i] = dict(day, postprocessing=dict(day["postprocessing"], narrative=narrative))
+    return result
+
+
+def _original_stakes(days: list[Record], thread: Record) -> Optional[Record]:
+    """Recover an earlier formulation only from this open thread's accepted source."""
+    from src.game.narrative_manager import daily_storyline_id
+
+    sid = thread.get("storyline_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    for day in reversed(days):
+        for item in _records(_narrative(day).get("storyline_updates")):
+            if item.get("action") == "resolved" and item.get("storyline_id") == sid:
+                return None
+            raw = item.get("description")
+            if item.get("action") != "new" or item.get("storyline_id") or not isinstance(raw, str):
+                continue
+            if daily_storyline_id(day["day_index"], raw) == sid:
+                original = _text(raw, 180)
+                if original and sum(d["day_index"] == day["day_index"] for d in days) == 1:
+                    return {"day": day["day_index"] + 1, "question": original}
+                return None
+    return None
+
+
+def _returning_threads(days: list[Record]) -> set[str]:
+    """Repeated references are a reason to revisit a question, never evidence of its answer."""
+    dates: dict[str, set[int]] = {}
+    # A slow or failed extraction is not a pause in the story. Look at the
+    # latest three observed days, without reaching back past a week.
+    observed: set[int] = set()
+    for day in reversed(days):
+        if days[-1]["day_index"] - day["day_index"] >= 7:
+            break
+        if day.get("postprocessing_status") != "complete":
+            continue
+        observed.add(day["day_index"])
+        if len(observed) > 3:
+            break
+        for item in _records(_narrative(day).get("storyline_updates")):
+            sid = _text(item.get("storyline_id"))
+            if item.get("action") == "continues" and sid:
+                dates.setdefault(sid, set()).add(day["day_index"])
+    return {sid for sid, indexes in dates.items() if len(indexes) >= 2}
+
+
+def _turning_point(day: Record) -> bool:
+    memory = _mapping(_narrative(day).get("narrative_memory"))
+    return any(item.get("status") == "resolved" for item in _records(memory.get("consequences"))) or any(
+        person.get("change") == "setback" for person in _records(memory.get("characters"))
+    )
+
+
+def _beat(
+    days: list[Record], overdue: bool, risks: list[Record], candidates: list[str], *, payoff: bool = False
+) -> str:
     if not days:
         return "opening"
     if overdue:
         return "reckoning"
     latest = days[-1]
-    memory = _mapping(_narrative(latest).get("narrative_memory"))
-    if (
-        aftershock(latest)
-        or any(item.get("status") == "resolved" for item in _records(memory.get("consequences")))
-        or any(p.get("change") == "setback" for p in _records(memory.get("characters")))
-    ):
+    if payoff:
+        if _turning_point(latest) and not any(_turning_point(d) for d in days[-3:-1]):
+            return "quiet"
+    elif aftershock(latest) or _turning_point(latest):
         return "quiet"
     # Stable for retries and previews. Avoid a fixed five-day cadence.
     choices = [_text(day.get("choice"), 120) for day in days[-3:]]
@@ -431,8 +627,104 @@ def _beat(days: list[Record], overdue: bool, risks: list[Record], candidates: li
     if risks and (roll < 85 or _relevance(risks[-1], _context(days)) >= 2):
         return "echo"
     if candidates and roll < 170:
-        return "initiative"
+        return "response" if payoff else "initiative"
     return "quiet" if roll >= 218 else "pressure"
+
+
+def _focus(
+    state: Record,
+    threads: Optional[list[Record]],
+    days: list[Record],
+    payoff: bool,
+) -> tuple[Optional[Record], bool, bool]:
+    returning = _returning_threads(days) if payoff else set()
+
+    def urgent(thread: Record) -> bool:
+        return bool(thread.get("overdue")) and (not payoff or thread.get("importance") == "high")
+
+    target = min(
+        writing_threads(state, threads, days=days if payoff else None),
+        key=lambda t: (
+            not urgent(t),
+            t.get("importance") != "high",
+            _text(t.get("storyline_id")) not in returning,
+        ),
+        default=None,
+    )
+    if not target:
+        return None, False, False
+    return target, _text(target.get("storyline_id")) in returning, urgent(target)
+
+
+def _thread_passages(
+    days: list[Record], target: Record, origin: Record, language: str, shown: str,
+) -> tuple[dict[int, str], bool]:
+    """Return ordered evidence and whether the original terms can safely be quoted."""
+    sid = target["storyline_id"]
+    counts = Counter(day["day_index"] for day in days)
+    remaining = 4096 if language == "zh" else 8192
+    available = " ".join((shown or "").split())
+    result: dict[int, str] = {}
+    complete = True
+    for day in reversed(days):
+        index = day["day_index"]
+        number = index + 1
+        if number < origin["day"]:
+            break
+        if number != origin["day"] and not any(
+            update.get("action") == "continues" and update.get("storyline_id") == sid
+            for update in _records(_narrative(day).get("storyline_updates"))
+        ):
+            continue
+        # The most recent reference may just be a reminder. Do not quote an
+        # older order alone if a later change will not fit or cannot be trusted.
+        result[number] = ""
+        source = day.get("event_description")
+        if counts[index] != 1 or not isinstance(source, str) or not source.strip():
+            complete = False
+            continue
+        if available and " ".join(source.split()) in available:
+            continue
+        if not complete or len(source.strip()) > remaining:
+            complete = False
+            continue
+        passage = saved_story_ending(source, remaining)
+        if not passage:
+            complete = False
+            continue
+        remaining -= len(passage)
+        result[number] = passage
+    return result, complete
+
+
+def active_thread_source(state: Record, language: str, *, already_shown: str = "") -> str:
+    """The same accepted evidence for a due scene and its menu, never a predicted outcome."""
+    if not get_feature("daily_choice_payoff"):
+        return ""
+    days = daily_records(state)
+    if not writing_choice_outcome(state, days):
+        return ""
+    days = _bound_days(days)
+    target, _, _ = _focus(state, state.get("pending_storylines"), days, True)
+    if not target:
+        return ""
+    origin = _original_stakes(days, target)
+    if origin is None:
+        return ""
+    passages, _ = _thread_passages(days, target, origin, language, already_shown)
+    receipts = [
+        {"day": number, "days_ago": days[-1]["day_index"] + 2 - number, "story": text}
+        for number, text in sorted(passages.items()) if text
+    ]
+    if not receipts:
+        return ""
+    lead = (
+        "过往正文，仅用来核对原条件。以最新有效的修订为准，单纯提及不等于改约。勿重演旧场面或据此认定约定到期。"
+        if language == "zh" else
+        "Earlier story for checking original terms only. Later amendments take precedence. Mentions alone do not change terms. "
+        "Do not replay the scene or infer that an agreement is due."
+    )
+    return lead + "\n" + json.dumps(receipts, ensure_ascii=False) + "\n\n"
 
 
 def scene_direction(
@@ -442,33 +734,58 @@ def scene_direction(
     cast: list[Record],
     threads: Optional[list[Record]],
     language: str,
+    *, history_context: str = "",
 ) -> str:
     days = daily_records(state)
     names = [_text(p.get("name"), 50) for p in cast]
     names = [n for n in names if n and n != protagonist]
     people, consequences = _memory(days, set(names + [protagonist]))
-    focus = sorted(
-        _records(threads), key=lambda t: (not t.get("overdue"), t.get("importance") != "high")
-    )
+    payoff = writing_choice_outcome(state, days)
+    if payoff:
+        days = _bound_days(days)
+    focus, revisit, urgent = _focus(state, threads, days, payoff)
     latest = days[-1] if days else {}
     effects = _mapping(latest.get("effects_applied"))
     affected = _mapping(effects.get("relationships"))
     initiated = _offstage(people, names, narrative_week(state))
     candidates = initiated or [n for n in names if n in affected or n in people]
+    if payoff:
+        # A background intention is not a reason to leave the person who
+        # owes a response. A name is a writing hint, never proof of presence.
+        choice = _text(latest.get("choice"), 200)
+        previous = latest.get("event_description")
+        story = _text(previous[-350:], 350) if isinstance(previous, str) else ""
+        addressed = [n for n in names if n in choice]
+        affected_here = [n for n in names if n in affected and n in story]
+        candidates = addressed or affected_here or [n for n in names if n in affected or n in story]
+        initiated = [n for n in initiated if n in candidates and not (addressed or affected_here)]
     risks = _risks(consequences, _day_number(latest, len(days) - 1), _context(days))
-    beat = _beat(days, bool(focus and focus[0].get("overdue")), risks, candidates)
+    # Which question needs an answer is independent of the pace of the scene.
+    beat = _beat(days, urgent, risks, candidates, payoff=payoff)
+    answer = _BEATS["payoff"][int(language != "zh")] if revisit and beat != "reckoning" else ""
     # Prefer a person with live stakes. Rotate through older open consequences
     # so a constant stream of recent events cannot hide an early decision.
     actor = next((n for n in candidates if n in affected), None)
     if not actor and candidates:
         actor = candidates[len(days) % len(candidates)]
-    data: dict[str, Any] = {
-        **_anchors(state, settings),
-        "selected_history": _landmarks(days, risks),
-    }
+    data: dict[str, Any] = _anchors(state, settings)
+    if not payoff:
+        data["selected_history"] = _landmarks(days, risks, dated=get_feature("daily_choice_payoff"))
+    origin = _original_stakes(days, focus) if payoff and focus else None
+    passages: dict[int, str] = {}
     if focus:
-        data["thread"] = _text(focus[0].get("description"), 180)
-        data["thread_id"] = _text(focus[0].get("storyline_id"), 32)
+        covered = True
+        if origin:
+            passages, covered = _thread_passages(days, focus, origin, language, history_context)
+        if covered:
+            data["thread"] = _text(focus.get("description"), 180)
+            if origin and origin["question"] != data["thread"]:
+                data["original_stakes"] = origin
+        elif origin:
+            # A summary can itself repeat a revoked order. Keep the date,
+            # never a second route around the evidence limit.
+            data["thread_started_day"] = origin["day"]
+        data["thread_id"] = _text(focus.get("storyline_id"), 32)
     if actor:
         data["supporting_focus"] = actor
     if people:
@@ -503,9 +820,30 @@ def scene_direction(
         "Show a shift in judgment, relationship or available action through behavior and subtext, without exposition or forced twists. "
         "Stay in the established third-person viewpoint. Leave one playable decision open. Suggested rhythm: "
     )
+    if payoff:
+        landmarks = _landmarks(days, risks, dated=True, passages=passages)
+        data["selected_history"] = _dated_history(days, landmarks)
+        rule = (
+            "【写作前的场景规划，仅供构思，严禁输出】以已发生事实、角色名单和今天的时间为界。"
+            "人物可能判断有误，隐情仅限知情人，打算和风险尚未发生。保持第三人称和既定视角。\n"
+            "先核清昨天选了哪几件事（包括等待）。今天就写出各自的回应或受阻的后果。已发生的场面不要重演。"
+            "把新发现用在原先争的事上。让人看到谁因此能做或不能再做什么，别临时加一道手续把原问题推给明天。\n"
+            "original_stakes 和 thread 只提示利害。摘要不能改写正文里的条件、日期和物件归属。"
+            "selected_history 的 ending 是当日正文节选，不能据此断言一项约定仍然有效。后订条件优先，单纯提及不改约。choice 只代表意图。按最新正文核对，变化要有过程。"
+            "days_ago 是距今的天数，旧约从当时起算，提起旧约不会重置期限。今日节奏建议："
+            if zh
+            else "[Private scene direction, never print] Respect established facts, authorized cast and today's boundaries. "
+            "Beliefs may be wrong. Keep secrets with their holders. Intentions and risks have not happened. "
+            "Stay in third person. Show today what happens to each part of yesterday's choice, even waiting. "
+            "Do not replay completed scenes. Apply discoveries to the underlying issue. Avoid a new formality that only buys time. "
+            "Treat original_stakes and thread as hints. Summaries cannot change terms, dates or custody. "
+            "In selected_history, ending is an excerpt, not proof that terms still apply. Apply later amendments, not mere reminders. Choice is intent. Respect the latest facts and show how they change. "
+            "Use days_ago to count from the original agreement. A reminder does not reset a deadline. Suggested rhythm: "
+        )
     return (
         rule
         + _BEATS[beat][0 if zh else 1]
+        + (" " + answer if answer else "")
         + pressure
         + "\n"
         + json.dumps(data, ensure_ascii=False, separators=(",", ":"))
@@ -518,6 +856,14 @@ def daily_prefix_lines(history: Any) -> list[str]:
     for i, day in enumerate(_records(history)):
         story = day.get("event_description")
         if not isinstance(story, str) or not story.strip():
+            continue
+        if get_feature("daily_choice_payoff"):
+            # Keep the prefix stable when a later chapter changes an agreement.
+            # The dynamic request already carries the accepted prose in order.
+            action = day.get("choice")
+            choice = _text(action, 200) if isinstance(action, str) and len(action) <= 200 else ""
+            if choice:
+                lines.append(f"[D{_day_number(day, i)} choice] {choice}\n")
             continue
         ending = _text(story[-68:], 68)
         choice = _text(day.get("choice"), 60)

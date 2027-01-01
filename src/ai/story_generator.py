@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Union, cast
 
 from pydantic import ValidationError
 
-from config.feature_flags import protect_narrative_candidates
+from config.feature_flags import get_feature, protect_narrative_candidates
 from config.prompts import get_round_event_prompt, get_story_only_prompt
 from config.prompts._helpers import (
     _build_style_constraints_text,
@@ -56,7 +56,7 @@ from src.ai.long_story_context import (
     prepend_history_prefix,
 )
 from src.ai.generation_budget import get_daily_generation_budget, get_generation_budget
-from src.ai.daily_scene import aftershock, daily_records, recent_decisions
+from src.ai.daily_scene import aftershock, daily_records, recent_decisions, writing_choice_outcome, writing_threads
 from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
@@ -77,7 +77,7 @@ from src.ai.story_validation import (
 )
 from src.ai.system_prompts import get_system_prompt
 from src.ai.text_quality import normalize_generated_story, validate_narrative_quality
-from src.game.daily_timeline import is_first_daily_day
+from src.game.daily_timeline import is_first_daily_day, legacy_position_day_index, weekly_slot
 from src.observability.story_policy_shadow import observe_story
 
 if TYPE_CHECKING:
@@ -245,6 +245,58 @@ def _daily_retry_guidance(failure: Dict[str, Any], language: str) -> str:
         hints.append("依据当天日期安排时间和天气，不根据游戏周数推断季节。" if zh else
                      "Base the weather on the story date, never the elapsed game week.")
     return "\n" + "\n".join(hints)
+
+
+def _legacy_replay_prose(
+    state: Dict[str, Any], timeline: Dict[str, Any], days: list[Dict[str, Any]],
+) -> list[str]:
+    """Retain settled decision-only originals without reviving a stale branch."""
+    from src.game.weekly_records import weekly_action_recorded
+    from src.services.life_history import weekly_originals
+
+    records = state.get("decision_history")
+    if not records and not state.get("round_history"):
+        # Some old saves only retained the story and its chosen continuation.
+        records = state.get("_weekly_replay_sources") or state.get("story_history")
+    if not isinstance(records, list) or not records:
+        return []
+    history = state.get("day_history") or []
+    if history and not days:
+        return []
+    before = 1
+    if not is_first_daily_day(timeline):
+        cursor = weekly_slot(state.get("week"), state.get("current_round"))
+        if cursor is None or min(cursor) < 0:
+            return []
+        before = legacy_position_day_index(*cursor)
+        # Weekly coordinates freeze at migration. On the next reload the
+        # earliest accepted native chapter still identifies that boundary.
+        boundary = next(
+            (d["day_index"] for d in days if "legacy_week" not in d), timeline.get("day_index"),
+        )
+        if type(boundary) is not int or boundary != before:
+            return []
+    # The calendar wins even if its corresponding draft was later withdrawn.
+    occupied = {d["day_index"] for d in history if isinstance(d, dict) and type(d.get("day_index")) is int}
+    prior = []
+    for row in records:
+        if not isinstance(row, dict) or row.get("status", "committed") != "committed":
+            continue
+        week, turn = row.get("week", 0), row.get("round", 0)
+        if isinstance(week, bool) or isinstance(turn, bool):
+            continue
+        slot = weekly_slot(week, turn)
+        if slot is None or min(slot) < 0 or not weekly_action_recorded(row):
+            continue
+        index = legacy_position_day_index(*slot)
+        if index < before and index not in occupied:
+            body, ending, _ = weekly_originals(row)
+            text = body or row.get("full_story") or row.get("event")
+            if isinstance(text, str) and text.strip():
+                prior.append(text)
+                if ending and body:
+                    prior.append(text + "\n" + ending)
+    return prior
 
 
 class _EmptyStoryProviderOutput(ValueError):
@@ -458,6 +510,15 @@ class StoryGenerator:
         last_round_full_story: str,
     ) -> list[str]:
         """Collect only persisted story prose, not summaries or pending stream chunks."""
+        timeline = player_state.get("timeline")
+        if isinstance(timeline, dict) and timeline.get("version") == 2 and get_feature("daily_choice_payoff"):
+            days = daily_records(player_state)
+            accepted = _legacy_replay_prose(player_state, timeline, days)
+            accepted.extend(
+                day["event_description"] for day in days[-30:]
+                if isinstance(day.get("event_description"), str) and day["event_description"]
+            )
+            return accepted[-30:]
         stories: list[str] = []
         if last_round_full_story:
             stories.append(last_round_full_story)
@@ -892,6 +953,18 @@ class StoryGenerator:
 
         # ★ 动态提取历史故事中的高频重复短语，生成禁用列表
         decision_history = recent_decisions(player_state)
+        if daily_mode and get_feature("daily_choice_payoff"):
+            from src.game.daily_writing_history import project_weekly_days
+
+            # Recover mirrored weekly choices before replacing the action log
+            # used by the writer and fallback menus. Keep the stored day intact.
+            player_state = {
+                **player_state,
+                "day_history": project_weekly_days(player_state.get("day_history") or [], player_state),
+                "decision_history": decision_history,
+            }
+            last_event_concluded, last_round_full_story = True, ""
+            pending_storylines = writing_threads(player_state, pending_storylines)
         overused_phrases = extract_overused_phrases(decision_history, language=language)
         if overused_phrases:
             logger.info(
@@ -944,13 +1017,21 @@ class StoryGenerator:
                     f"{round_context}\n\n{resolved_prompt_context}"
                 ).strip()
 
-        # Get round story prompt
+        # The closing instructions already contain yesterday's full text.
+        # Count it once so earlier amendments still fit in the evidence budget.
+        daily_instructions = (
+            build_daily_story_mode_constraint(
+                daily_source, character_settings, language, history_context=round_context
+            )
+            if daily_mode else ""
+        )
         prompt = get_round_event_prompt(
             player_state,
             language,
             round_number,
             round_context,
             character_settings,
+            daily_instructions=daily_instructions,
             relationship_events=relationship_events,
             historical_weekly_summary=None,
             historical_yearly_summary=None,
@@ -1000,10 +1081,7 @@ class StoryGenerator:
             if narrative_budget is not None
             else generation_budget.allow_ai_consistency
         )
-        if daily_mode:
-            prompt += build_daily_story_mode_constraint(
-                daily_source, character_settings, language, history_context=round_context
-            )
+        prompt += daily_instructions
 
         resume_view = player_state.get("resume_view")
         previous_failure = None
@@ -1154,7 +1232,7 @@ class StoryGenerator:
                 ) from error
 
         committed_stories = self._committed_round_stories(
-            player_state,
+            daily_source if daily_mode and get_feature("daily_choice_payoff") else player_state,
             last_round_full_story,
         )
         opening_story = (character_settings or {}).get("opening_story")
@@ -2611,8 +2689,9 @@ class StoryGenerator:
         language: str = "zh",
     ) -> Dict[str, Any]:
         """Choose a scene structure without predicting the player's response."""
+        # The daily planner already knows which threads are due. Do not append a second rhythm.
         days = daily_records(player_state)
-        if not days:
+        if not days or writing_choice_outcome(player_state, days):
             return {}
         zh = language == "zh"
         if aftershock(days[-1]):
@@ -3066,6 +3145,10 @@ class StoryGenerator:
             )
             timeline = player_state.get("timeline")
             if isinstance(timeline, dict) and timeline.get("version") == 2:
+                if get_feature("daily_choice_payoff"):
+                    state_obj.round_history = player_state.get("round_history", [])
+                    state_obj.story_history = player_state.get("story_history", [])
+                    state_obj.decision_history = player_state.get("decision_history", [])
                 from src.game.world_constraint_freshness import (
                     build_validation_world_model,
                 )

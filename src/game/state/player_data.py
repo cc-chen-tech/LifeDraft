@@ -471,11 +471,20 @@ class PlayerDataMixin:
         - 排除与 prompt 无关的无界历史（story_history / 各类 summary /
           情绪弧线 / 新颖度等）。持久化与 HTTP 响应仍使用 to_dict()。
         """
+        from config.feature_flags import get_feature
         from config.prompts.story_prompts import resolve_protagonist_name
-
+        from src.game.daily_timeline import is_daily_timeline
+        from src.game.daily_writing_history import project_weekly_days
         from src.game.weekly_records import story_view
 
         data = story_view(self.to_dict())
+        # The short prompt history can no longer identify every withdrawn round.
+        if get_feature("daily_choice_payoff") and is_daily_timeline(data):
+            data["day_history"] = project_weekly_days(data["day_history"], self)
+            if data.get("story_history") and not data.get("round_history") and not data.get("decision_history"):
+                # Bound the old story-only archive. Neither the writer nor
+                # the options may treat these rows as yesterday's decision.
+                data["_weekly_replay_sources"] = data["story_history"][-recent_decisions:]
         # Old saves can retain a session label that differs from the authored hero.
         hero = resolve_protagonist_name(data, data.get("character_settings"), None)
         for field in ("characters", "relationships"):

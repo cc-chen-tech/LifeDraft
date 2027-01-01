@@ -45,7 +45,7 @@ from src.ai.budgets import (
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
-from src.ai.daily_scene import recent_decisions
+from src.ai.daily_scene import active_thread_source, recent_decisions
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
@@ -710,6 +710,7 @@ class RoundEventGenerator:
             is_first_daily_day(player_state.timeline) if daily_mode
             else current_week == 0 and current_round == 0
         )
+        use_daily_history = daily_mode and get_feature("daily_choice_payoff")
         opening_story = (getattr(player_state, "character_settings", {}) or {}).get(
             "opening_story"
         )
@@ -866,8 +867,8 @@ class RoundEventGenerator:
                         "hard_established_facts",
                         player_state.established_facts,
                     ),
-                    last_event_concluded=player_state.last_event_concluded,
-                    last_round_full_story=player_state.last_round_full_story,
+                    last_event_concluded=True if use_daily_history else player_state.last_event_concluded,
+                    last_round_full_story="" if use_daily_history else player_state.last_round_full_story,
                     activated_foreshadowing=NarrativeManager.select_foreshadowing_seed(
                         foreshadowing_state
                     ),
@@ -1538,20 +1539,30 @@ class RoundEventGenerator:
     ) -> str:
         """构建预定事件的提示词。"""
 
-        # 合并预定事件信息
+        timeline = player_state.get("timeline")
+        daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
+        progress = daily_mode and get_feature("daily_choice_payoff")
+        zh = language == "zh"
+
+        # Keep each party tied to their commitment. An event hint can predict an unconfirmed outcome.
         descriptions = []
         all_parties: set[str] = set()
         event_hints = []
 
         for se in scheduled_events:
-            descriptions.append(se.get("description", ""))
+            description = se.get("description", "")
             parties = se.get("parties")
             if isinstance(parties, list):
-                all_parties.update(item for item in parties if isinstance(item, str))
-            if se.get("event_hint"):
+                names = [item for item in parties if isinstance(item, str)]
+                if progress and names:
+                    description += f"（{'、'.join(names)}）" if zh else f" ({', '.join(names)})"
+                else:
+                    all_parties.update(names)
+            descriptions.append(description)
+            if not progress and se.get("event_hint"):
                 event_hints.append(str(se.get("event_hint")))
 
-        combined_description = "；".join(descriptions)
+        combined_description = ("\n" if progress else "；").join(descriptions)
         combined_hint = "；".join(event_hints) if event_hints else ""
         parties_str = "、".join(all_parties) if all_parties else ""
 
@@ -1581,8 +1592,6 @@ class RoundEventGenerator:
         era_constraints = _build_era_anachronism_constraints(
             character_settings, language
         )
-        timeline = player_state.get("timeline")
-        daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
         week = int(player_state.get("week", 0) or 0)
         current_round = int(player_state.get("current_round", 0) or 0)
         rounds_per_week = player_state.get("rounds_per_week", 3) or 3
@@ -1646,20 +1655,26 @@ class RoundEventGenerator:
         daily_constraint = build_daily_story_mode_constraint(
             player_state, character_settings, language, history_context=resolved_writing_context
         )
+        if progress:
+            daily_constraint = active_thread_source(
+                player_state, language, already_shown=resolved_writing_context + daily_constraint,
+            ) + daily_constraint
         raw_quality = getattr(self.ai_generator, "quality_level", None) or "expert"
         quality_level = str(getattr(raw_quality, "value", raw_quality))
         length_requirement = resolve_prompt_length_requirement(
             NarrativeKind.ROUND, quality_level, language, daily=daily_mode
         )
         option_length_requirement = resolve_option_length_requirement(language)
-        zh = language == "zh"
         example_options: list[dict[str, Any]] = []
         for index, effect in enumerate(("energy", "mood", "knowledge"), 1):
             option: dict[str, Any] = {
                 "text": f"回应承诺的具体行动{index}" if zh else f"Specific action {index}",
                 "effects": {effect: -3 if index == 1 else 2},
             }
-            if daily_mode:
+            if progress:
+                # The daily parser discards generated transitions and assigns them locally.
+                option["likely_choice"] = index == 1
+            elif daily_mode:
                 option["transition_text"] = (
                     "承接这一行动的次日转场句" if zh else "A transition to the next day."
                 )
@@ -1676,17 +1691,31 @@ class RoundEventGenerator:
             current_time = (
                 "" if daily_mode else f"当前时间：{_zh_timeline_title(week, current_round)}"
             )
-            transition_requirement = (
-                "\n7. 每个选项必须包含 transition_text：一句12-28个汉字的含蓄次日转场，"
-                "不得复述选项、显示数值、预言结果或引入新事实"
-                if daily_mode
-                else ""
-            )
-            return f"""【强制事件】角色之前做出的承诺必须在本轮兑现。
+            if progress:
+                premise = f"【今日到期】\n{combined_description}"
+                scene_rules = (
+                    "1. 写清每项约定今日的进展和已有选择的后果。受阻或改期要有缘由和代价，"
+                    "别只留线索，不提前兑现尚未到期的事。\n"
+                    "2. 逐名提及当事人。名单外姓名仅见于原约定，不让其出场或代答。"
+                )
+                choice_rules = (
+                    "6. 把下一项决定留给玩家。按主角所知给出代价各异的下一步，不重选或预言结果。\n"
+                    "7. 仅最符合主角一贯取舍的一项 likely_choice 为 true。"
+                )
+            else:
+                premise = f"""【强制事件】角色之前做出的承诺必须在本轮兑现。
 
 承诺内容：{combined_description}
 涉及人物：{parties_str}
-事件提示：{combined_hint}
+事件提示：{combined_hint}"""
+                scene_rules = "1. 事件必须围绕兑现上述承诺展开\n2. 必须涉及上述人物"
+                choice_rules = "6. 选项应呈现真实的权衡取舍"
+                if daily_mode:
+                    choice_rules += (
+                        "\n7. 每个选项必须包含 transition_text：一句12-28个汉字的含蓄次日转场，"
+                        "不得复述选项、显示数值、预言结果或引入新事实"
+                    )
+            return f"""{premise}
 
 {current_time}
 玩家姓名：{player_name}
@@ -1703,12 +1732,11 @@ class RoundEventGenerator:
 {resolved_writing_context}
 
 【要求】
-1. 事件必须围绕兑现上述承诺展开
-2. 必须涉及上述人物
+{scene_rules}
 3. 用第三人称旁白自然衔接之前的承诺，允许对白和书信使用人物自己的口吻
 4. 仅正文计入篇幅。{length_requirement}
 5. 提供恰好3个选项，每个选项{option_length_requirement}、过长必须重写，且都要与承诺相关
-6. 选项应呈现真实的权衡取舍{transition_requirement}
+{choice_rules}
 
 【输出格式】
 按以下结构填写故事、选项及实际属性变化，不照抄示例值。
@@ -1719,17 +1747,36 @@ class RoundEventGenerator:
             current_time = (
                 "" if daily_mode else f"Current time: Week {week + 1}, {_round_name(current_round, 'en')}"
             )
-            transition_requirement = (
-                "\n7. Every option must include transition_text: one subtle 5-18 word sentence of at most 80 characters "
-                "carrying the choice toward tomorrow without stats, predictions, or new facts"
-                if daily_mode
-                else ""
-            )
-            return f"""[MANDATORY EVENT] The character must fulfill their previous commitment this round.
+            if progress:
+                premise = f"[Due today]\n{combined_description}"
+                scene_rules = (
+                    "1. Show concrete progress on each due commitment and the effects of any chosen action. "
+                    "If blocked or postponed, show why and at what cost. "
+                    "No mere hints or early fulfillment of future commitments.\n"
+                    "2. Name each party. Names outside the cast belong only in the agreement. Give them no actions or dialogue."
+                )
+                choice_rules = (
+                    "6. Leave the next decision to the player. Use what the protagonist knows. "
+                    "Offer distinct next steps and costs without repeats or predictions.\n"
+                    "7. Set likely_choice to true only for the most in-character option."
+                )
+            else:
+                premise = f"""[MANDATORY EVENT] The character must fulfill their previous commitment this round.
 
 Commitment: {combined_description}
 Characters involved: {parties_str}
-Event hints: {combined_hint}
+Event hints: {combined_hint}"""
+                scene_rules = (
+                    "1. The event must center on fulfilling the above commitment\n"
+                    "2. Must involve the listed characters"
+                )
+                choice_rules = "6. Options should present real trade-offs"
+                if daily_mode:
+                    choice_rules += (
+                        "\n7. Every option must include transition_text: one subtle 5-18 word sentence of at most 80 characters "
+                        "carrying the choice toward tomorrow without stats, predictions, or new facts"
+                    )
+            return f"""{premise}
 
 {current_time}
 Player name: {player_name}
@@ -1745,12 +1792,11 @@ Player name: {player_name}
 {resolved_writing_context}
 
 [Requirements]
-1. The event must center on fulfilling the above commitment
-2. Must involve the listed characters
+{scene_rules}
 3. Refer naturally to the promise in third-person narration. Quoted dialogue and letters may use the speaker's own voice.
 4. Count only the story prose. {length_requirement}
 5. Provide exactly 3 options, each targeting {option_length_requirement}; rewrite any option over 16 words, and keep each related to the commitment
-6. Options should present real trade-offs{transition_requirement}
+{choice_rules}
 
 [Output Format]
 Use this structure with your own prose, choices and effects. Replace the sample values.

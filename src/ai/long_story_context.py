@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Union, cast
 
 from config.feature_flags import get_feature
-from src.ai.daily_scene import daily_prefix_lines
+from src.ai.daily_scene import daily_prefix_lines, daily_records
 from src.game.daily_timeline import weekly_slot
 
 logger = logging.getLogger(__name__)
@@ -128,7 +128,14 @@ class LongStoryContextBuilder:
         """Render committed rounds, updating derived snapshots in-place if needed."""
         timeline = self._value(player_state, "timeline", None)
         if isinstance(timeline, Mapping) and timeline.get("version") == 2:
-            lines = daily_prefix_lines(self._value(player_state, "day_history", []))
+            days = daily_records({
+                "timeline": timeline,
+                "day_history": self._value(player_state, "day_history", []),
+                "round_history": self._value(player_state, "round_history", []),
+                "story_history": self._value(player_state, "story_history", []),
+                "decision_history": self._value(player_state, "decision_history", []),
+            })
+            lines = daily_prefix_lines(days)
             prefix = EVENT_LOG_HEADER + "".join(lines)
             count = self._counter.count(prefix)
             budget = self._settings.history_token_budget

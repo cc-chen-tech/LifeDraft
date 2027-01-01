@@ -38,6 +38,7 @@ class FeatureFlags(TypedDict, total=False):
     daily_timeline_v2: bool
     daily_recommended_prefetch: bool
     daily_recommended_tts_prefetch: bool
+    daily_choice_payoff: bool
     compact_daily_opening_prompt: bool
     daily_world_projection_v1: bool
     four_week_retry_limit: bool
@@ -65,6 +66,7 @@ _ENV_VAR_MAP: Dict[str, str] = {
     "daily_timeline_v2": "ENABLE_DAILY_TIMELINE_V2",
     "daily_recommended_prefetch": "ENABLE_DAILY_RECOMMENDED_PREFETCH",
     "daily_recommended_tts_prefetch": "ENABLE_DAILY_RECOMMENDED_TTS_PREFETCH",
+    "daily_choice_payoff": "ENABLE_DAILY_CHOICE_PAYOFF",
     "compact_daily_opening_prompt": "ENABLE_COMPACT_DAILY_OPENING_PROMPT",
     "daily_world_projection_v1": "ENABLE_DAILY_WORLD_PROJECTION_V1",
     "four_week_retry_limit": "ENABLE_FOUR_WEEK_RETRY_LIMIT",
@@ -91,6 +93,7 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "daily_timeline_v2": False,
     "daily_recommended_prefetch": False,
     "daily_recommended_tts_prefetch": False,
+    "daily_choice_payoff": False,
     "compact_daily_opening_prompt": False,
     "daily_world_projection_v1": False,
     "four_week_retry_limit": False,
