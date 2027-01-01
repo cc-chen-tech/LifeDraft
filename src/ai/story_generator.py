@@ -674,14 +674,9 @@ class StoryGenerator:
                 "hard_character_habits",
                 character_habits,
             )
-            resolved_prompt_context = "\n\n".join(
-                value
-                for value in (
-                    getattr(world_model, "canonical_tail", ""),
-                    getattr(world_model, "soft_context", ""),
-                )
-                if value
-            )
+            from src.game.world_constraint_freshness import author_context
+
+            resolved_prompt_context = author_context(world_model)
             if resolved_prompt_context:
                 last_event_description = "\n\n".join(
                     value
@@ -1007,14 +1002,9 @@ class StoryGenerator:
                 character_habits,
             )
         if resolved_world_here:
-            resolved_prompt_context = "\n\n".join(
-                value
-                for value in (
-                    getattr(world_model, "canonical_tail", ""),
-                    getattr(world_model, "soft_context", ""),
-                )
-                if value
-            )
+            from src.game.world_constraint_freshness import author_context
+
+            resolved_prompt_context = author_context(world_model)
             if resolved_prompt_context:
                 round_context = (
                     f"{round_context}\n\n{resolved_prompt_context}"

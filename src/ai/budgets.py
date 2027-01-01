@@ -544,16 +544,10 @@ def resolve_prompt_length_requirement(
         )
         if budget.listening and budget.operation != GenerationOperation.REWRITE:
             band = budget.length
-            aim = (band.target_min + band.target_max) // 2
-            # Leave room for punctuation in dialogue. The actual product limit
-            # always counts punctuation and ignores whitespace.
             return (
                 f"这是约十分钟的完整一章，目标{band.target_min}-{band.target_max}字，含标点、忽略空白。"
-                f"按约{aim}字构思同一件事。写足行动、回应和后果，每部分约{aim * 3 // 10}字，用余量衔接，按情节调配。"
-                "尽早写出主角的行动和对方的反应。让双方各自的打算改变事情走向，给一件悬着的事情一个可信的结果。"
-                "用余下篇幅写这个结果眼下给谁带来了什么。留一件因它才值得犹豫的事。"
-                "收笔前核对日期、约定、物件去向和人物称谓。"
-                "不要反复核对、另起支线或替玩家作下一次决定。不输出提纲、小标题或字数。"
+                "让主角的行动得到回应，写足影响，转场有交代，等待和赶路一笔带过。"
+                "不另开支线，不输出提纲、小标题或字数。"
                 f"按语意自然分段，段落间留空行。全文最多{band.target_max}字。"
             )
         if (

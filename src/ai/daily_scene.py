@@ -80,6 +80,17 @@ def _anchors(state: Record, settings: Record) -> Record:
     }
 
 
+def next_day_actions(language: str) -> str:
+    """A daily choice advances the calendar, including after a scheduled event."""
+    return (
+        "给出明天仍能做的具体行动，今天可决定，隔夜仍有用。别把一瞬间的手势拆成一天。"
+        "各项要改变同一件要紧事的走向，别把照办、再准备、再核对当成三条路。"
+        if language == "zh" else
+        "Give concrete actions still possible tomorrow. Decide now, with consequences beyond this moment. "
+        "Offer different courses on one consequential issue. Do not spend a day on a gesture or offer three preparations."
+    )
+
+
 def option_direction(state: Record, settings: Record, language: str) -> str:
     guidance = (
         "同一局面中给出三种有不同代价的行动，让每项保护或冒险失去不同的东西。"

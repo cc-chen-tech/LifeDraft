@@ -46,7 +46,7 @@ from src.ai.budgets import (
     resolve_prompt_length_requirement,
 )
 from src.ai.daily_replay import repeats_daily_story
-from src.ai.daily_scene import active_thread_source, recent_decisions
+from src.ai.daily_scene import active_thread_source, next_day_actions, recent_decisions
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
@@ -792,19 +792,12 @@ class RoundEventGenerator:
             try:
                 if is_daily_timeline(player_state):
                     from src.game.world_constraint_freshness import (
-                        build_validation_world_model,
+                        author_context, build_validation_world_model,
                     )
 
                     validation_view = build_validation_world_model(player_state)
                     world_model = validation_view.world_model
-                    resolved_prompt_context = "\n\n".join(
-                        value
-                        for value in (
-                            getattr(world_model, "canonical_tail", ""),
-                            validation_view.soft_context,
-                        )
-                        if value
-                    )
+                    resolved_prompt_context = author_context(world_model, hints=validation_view.soft_context)
                     if resolved_prompt_context:
                         round_context = (
                             f"{round_context}\n\n{resolved_prompt_context}"
@@ -1658,20 +1651,16 @@ class RoundEventGenerator:
                 resolved_hard_context = "\n".join(
                     section for section in hard_sections if section
                 )
-                writing_sections = [
-                    getattr(resolved_world, "canonical_tail", ""),
-                    getattr(resolved_world, "soft_context", ""),
-                ]
-                writing_sections = [section for section in writing_sections if section]
-                if writing_sections:
+                from src.game.world_constraint_freshness import author_context
+
+                writing_context = author_context(resolved_world)
+                if writing_context:
                     label = (
                         "【连续性写作上下文（软记录不得作为拒稿依据）】"
                         if language == "zh"
                         else "[Continuity Writing Context (soft records are not rejection grounds)]"
                     )
-                    resolved_writing_context = (
-                        label + "\n" + "\n\n".join(writing_sections)
-                    )
+                    resolved_writing_context = label + "\n" + writing_context
         daily_constraint = build_daily_story_mode_constraint(
             player_state, character_settings, language, history_context=resolved_writing_context
         )
@@ -1721,6 +1710,7 @@ class RoundEventGenerator:
                 choice_rules = (
                     "6. 把下一项决定留给玩家。按主角所知给出代价各异的下一步，不重选或预言结果。\n"
                     "7. 仅最符合主角一贯取舍的一项 likely_choice 为 true。"
+                    + next_day_actions(language)
                 )
             else:
                 premise = f"""【强制事件】角色之前做出的承诺必须在本轮兑现。
@@ -1778,7 +1768,8 @@ class RoundEventGenerator:
                 choice_rules = (
                     "6. Leave the next decision to the player. Use what the protagonist knows. "
                     "Offer distinct next steps and costs without repeats or predictions.\n"
-                    "7. Set likely_choice to true only for the most in-character option."
+                    "7. Set likely_choice to true only for the most in-character option. "
+                    + next_day_actions(language)
                 )
             else:
                 premise = f"""[MANDATORY EVENT] The character must fulfill their previous commitment this round.
