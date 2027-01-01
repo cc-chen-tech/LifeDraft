@@ -9,7 +9,6 @@ import pytest
 pytestmark = [pytest.mark.unit]
 
 
-
 class TestEventGenerator:
     """Test EventGenerator class."""
 
@@ -50,7 +49,7 @@ class TestEventGenerator:
         """Test event generation with mocked API."""
         # Mock API response
         mock_response = Mock(usage=None)
-        mock_response.choices = [Mock(finish_reason="stop")]
+        mock_response.choices = [Mock(finish_reason="stop", message=Mock(refusal=None))]
         mock_response.choices[0].message.content = """{
             "event_description": "A test event",
             "options": [
