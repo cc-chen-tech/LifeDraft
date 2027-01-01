@@ -192,9 +192,8 @@ def test_prefetch_selects_the_latest_entry_on_the_active_branch(loop, db_session
     loop.player_state = projected
     expected = (None, "source_mismatch") if case == "foreign" else (candidate, None)
     assert _candidate_after_choice(task, loop) == expected
-    assert _worker_has_source(db_session, task.prefetch_id, task.game_id, state, event) == (
-        case != "foreign"
-    )
+    game = db_session.get(Game, task.game_id)
+    assert _worker_has_source(db_session, task, game, state, event, length="standard") == (case != "foreign")
 
 
 @pytest.mark.parametrize("revision", [0, -1, True, "1"])

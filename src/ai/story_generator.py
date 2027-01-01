@@ -366,11 +366,12 @@ class StoryGenerator:
         daily: bool,
         budget: Optional[NarrativeBudget],
         tracker: Optional[GenerationCallTracker],
+        state: Optional[dict[str, Any]] = None,
     ) -> tuple[Optional[NarrativeBudget], GenerationCallTracker]:
         """Legacy prompt and length settings do not disable provider accounting."""
         if tracker is None:
             resolved = budget or resolve_narrative_budget(
-                NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level.value, language
+                NarrativeKind.ROUND, GenerationOperation.GENERATE, self.quality_level.value, language, daily_state=state
             )
             tracker = GenerationCallTracker(
                 resolved if budget is not None else round_provider_budget(resolved, daily=daily)
@@ -630,7 +631,7 @@ class StoryGenerator:
         timeline = player_state.get("timeline")
         daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
         narrative_budget, generation_tracker = self._round_execution(
-            language, daily_mode, narrative_budget, generation_tracker
+            language, daily_mode, narrative_budget, generation_tracker, player_state
         )
         if narrative_budget is not None:
             retry_count = min(retry_count, narrative_budget.prose_call_limit)
@@ -943,7 +944,7 @@ class StoryGenerator:
             # (including long context and options) without changing the save.
             player_state = {**player_state, "day_history": []}
         narrative_budget, generation_tracker = self._round_execution(
-            language, daily_mode, narrative_budget, generation_tracker
+            language, daily_mode, narrative_budget, generation_tracker, player_state
         )
 
         logger.info(
@@ -1113,7 +1114,8 @@ class StoryGenerator:
                 prompt += _daily_retry_guidance(previous_failure, language)
 
         # Step 1: Generate story text (with optional streaming)
-        sys_prompt = get_system_prompt("story_novelist", language)
+        novelist = "story_chapter" if narrative_budget is not None and narrative_budget.listening else "story_novelist"
+        sys_prompt = get_system_prompt(novelist, language)
         history_prefix = self._long_history_prefix(player_state, sys_prompt + prompt)
         prompt = prepend_history_prefix(history_prefix, prompt)
 
@@ -1523,6 +1525,11 @@ class StoryGenerator:
             if "story_too_long" in hard_shape_issues and narrative_budget is not None:
                 if draft is None:
                     # A fresh request has no source text to shorten or ending to preserve.
+                    if narrative_budget.listening:
+                        return (
+                            f"以约{narrative_budget.length.revision_target}字写完整正文，"
+                            "重点写前一次行动的后果及新的取舍。段落间留空行。"
+                        )
                     goal = narrative_budget.length.revision_target // 4
                     if language == "zh":
                         return (
@@ -1540,6 +1547,11 @@ class StoryGenerator:
                 return (
                     "\n\n[Length and Paragraph Fix] " + correction
                     + " Return only the complete shorter story."
+                )
+            if narrative_budget is not None and narrative_budget.listening:
+                return (
+                    f"\n正文目标{target_min}-{target_max}字，删去重复，保留主要行动、后果和原定结尾。"
+                    "合并过碎的短句，段落间留空行。"
                 )
             if language == "zh":
                 issue_text = "；".join(

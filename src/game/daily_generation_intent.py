@@ -100,7 +100,7 @@ def pending_daily_choices(state: Any) -> Optional[RecoverableGameEvent]:
     raw = getattr(state, "current_event_data", None)
     if (
         not isinstance(raw, dict) or raw.get("options") != []
-        or raw.keys() != GameEvent.model_fields.keys()
+        or raw.keys() | {'published_chapter_length'} != GameEvent.model_fields.keys()
         or getattr(state, "resume_view", None) is not None
     ):
         return None

@@ -3,10 +3,8 @@
  */
 
 import type {
-  PlayerState,
-  GameProgress,
+  DailyChapterLength,
   GameListItem,
-  RoundInfo,
   CurrentEventData,
   GameEvent,
   CharacterSettings,
@@ -535,31 +533,21 @@ export const api = {
         body: JSON.stringify(data),
       }),
     load: (gameId: number) =>
-      fetchJson<{
-        game_id: number;
-        player_state: PlayerState;
-        progress: GameProgress;
-        round_info: RoundInfo;
-        current_event: CurrentEventData | null;
-        constraint_level: "fast" | "expert" | "master";
-      }>(`/games/${gameId}`),
+      fetchJson<GameStateResponse>(`/games/${gameId}`),
     save: (gameId: number) =>
       fetchJson<{ success: boolean }>(`/games/${gameId}/save`, { method: 'POST' }),
     delete: (gameId: number) =>
       fetchJson<{ success: boolean }>(`/games/${gameId}`, { method: 'DELETE' }),
     getActive: (signal?: AbortSignal) =>
-      fetchJson<{
-        game_id: number;
-        player_state: PlayerState;
-        progress: GameProgress;
-        round_info: RoundInfo;
-        current_event: CurrentEventData | null;
-        constraint_level: "fast" | "expert" | "master";
-      }>('/games/active', { signal }),
-    updateSettings: (gameId: number, data: { constraint_level?: string }) =>
+      fetchJson<GameStateResponse>('/games/active', { signal }),
+    updateSettings: (gameId: number, data: {
+      constraint_level?: string;
+      daily_chapter_length?: DailyChapterLength;
+    }) =>
       fetchJson<{ success: boolean; message: string }>(`/games/${gameId}/settings`, {
         method: 'PATCH',
         body: JSON.stringify(data),
+        timeout: data.daily_chapter_length ? 10_000 : undefined,
       }),
     patchCharacterSettings: (
       gameId: number,
@@ -619,15 +607,7 @@ export const api = {
   // Gameplay
   gameplay: {
     getState: (gameId: number, signal?: AbortSignal) =>
-      fetchJson<{
-        player_state: PlayerState;
-        progress: GameProgress;
-        round_info: RoundInfo;
-        current_event: CurrentEventData | null;
-        constraint_level: "fast" | "expert" | "master";
-        narrative_style_id?: string | null;
-        narrative_style_name?: string | null;
-      }>(`/games/${gameId}`, { signal }),
+      fetchJson<Omit<GameStateResponse, "game_id">>(`/games/${gameId}`, { signal }),
     generateEvent: (gameId: number, data?: { custom_choices?: string[] }) =>
       fetchJson<{
         story: string;

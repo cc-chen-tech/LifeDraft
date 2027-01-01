@@ -178,7 +178,7 @@ def rewrite_daily_event_atomically(
             loop.ai_generator,
             language,
             daily=True,
-            original_story=original.event_description,
+            original_story=original.event_description, state=state,
         )
         rewritten = loop.ai_generator.rewrite_story_segment(
             generation_tracker=tracker,
@@ -199,6 +199,7 @@ def rewrite_daily_event_atomically(
         )
         candidate = GameEvent(
             event_description=rewritten,
+            published_chapter_length=original.published_chapter_length,
             options=[option.model_copy(deep=True) for option in options_event.options],
         )
         return _commit_candidate(loop, original, candidate, edit, persist_callback=persist_callback)

@@ -33,6 +33,7 @@ from src.api.services.life_summary_source import LifeSummarySource, discard_stal
 from src.api.services.save_point_preview import resume_committed_session
 from src.api.services.session_service import discard_rewound_session
 from src.api.session_store import GameLoopSession, session_store
+from src.game.daily_chapter_length import daily_chapter_length
 from src.game.endings import EndingEvaluator
 from src.game.game_loop import GameLoop
 from src.services.life_summary import LifeSummaryJob, fingerprint
@@ -129,6 +130,7 @@ async def get_game_state(
         current_event=current_event,
         timeline=player_state.get("timeline"),
         constraint_level=constraint_level,
+        daily_chapter_length=daily_chapter_length(player_state, game_loop.language),
         narrative_style_id=narrative_style_id,
         narrative_style_name=narrative_style_name,
     )

@@ -4,7 +4,7 @@ import json
 import uuid
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, ValidationError, field_validator, model_serializer
 
 from src.game.effects import normalize_gameplay_effects
 
@@ -49,6 +49,16 @@ class GameEvent(BaseModel):
     )  # Removed max_length limit to support long stories
     options: List[EventOption] = Field(..., min_length=2, max_length=4)
     delivery_notice: Optional[StoryDeliveryNotice] = None
+
+    # Absence represents an ordinary chapter, including pre-feature saves.
+    published_chapter_length: Optional[Literal["listen"]] = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_event(self, handler: SerializerFunctionWrapHandler) -> Dict[str, Any]:
+        data: Dict[str, Any] = handler(self)
+        if self.published_chapter_length is None:
+            data.pop("published_chapter_length", None)
+        return data
 
     @classmethod
     def from_json(cls, json_str: str) -> "GameEvent":

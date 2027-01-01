@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Callable, Iterator, Literal, Optional, Union
+from typing import Any, Callable, Iterator, Literal, Optional, Union
 
 ABSOLUTE_MAX_NARRATIVE_CHARS = 32_000
 RELATIONSHIP_PERSON_ATTEMPTS = 3
@@ -66,6 +66,7 @@ class NarrativeBudget:
     option_call_limit: int
     total_deadline_seconds: Optional[int]
     option_reply_limit: Optional[int] = None
+    listening: bool = False
 
     @property
     def total_call_limit(self) -> int:
@@ -342,6 +343,8 @@ def resolve_narrative_budget(
     language: str,
     *,
     original_length: Optional[int] = None,
+    original_story: Optional[str] = None,
+    daily_state: Any = None,
 ) -> NarrativeBudget:
     """Resolve one immutable request budget from orthogonal product inputs."""
     resolved_kind = NarrativeKind(kind)
@@ -350,7 +353,18 @@ def resolve_narrative_budget(
     localized_language = _normalized_language(language)
     unit: LengthUnit = "characters" if localized_language == "zh" else "words"
 
-    if resolved_kind == NarrativeKind.ROUND:
+    listening = False
+    if resolved_kind == NarrativeKind.ROUND and daily_state is not None:
+        from src.game.daily_chapter_length import daily_chapter_length
+
+        published = original_story if resolved_operation == GenerationOperation.REWRITE else None
+        listening = daily_chapter_length(daily_state, language, published_story=published) == "listen"
+    if listening:
+        # At the measured normal-speed rate this is about ten minutes.
+        # Allow output headroom for tokenization, not another provider call.
+        target_min, target_max, compression_threshold = 2800, 3200, 3200
+        max_output_tokens = 6144
+    elif resolved_kind == NarrativeKind.ROUND:
         target_min, target_max, compression_threshold = (
             _ZH_ROUND_BANDS[quality]
             if localized_language == "zh"
@@ -371,6 +385,8 @@ def resolve_narrative_budget(
     )
 
     if resolved_operation == GenerationOperation.REWRITE:
+        if original_story is not None:
+            original_length = measure_narrative_length(original_story, language)
         if original_length is None or original_length < 1:
             raise ValueError("original_length must be positive for rewrite budgets")
         rewrite_min = min(math.floor(original_length * 0.8), compression_threshold)
@@ -393,6 +409,13 @@ def resolve_narrative_budget(
         validation_call_limit=validation_calls,
         option_call_limit=option_calls,
         total_deadline_seconds=_DEADLINES[quality],
+        listening=listening,
+    )
+
+
+def resolve_daily_round_budget(state: Any, quality_level: str, language: str) -> NarrativeBudget:
+    return resolve_narrative_budget(
+        NarrativeKind.ROUND, GenerationOperation.GENERATE, quality_level, language, daily_state=state
     )
 
 
@@ -503,6 +526,7 @@ def resolve_prompt_length_requirement(
     original_length: Optional[int] = None,
     daily: bool = False,
     first_day: bool = False,
+    daily_state: Any = None,
 ) -> str:
     """Resolve prompt wording without duplicating product ranges in templates."""
     from config.feature_flags import get_feature
@@ -516,7 +540,22 @@ def resolve_prompt_length_requirement(
             quality_level,
             localized_language,
             original_length=original_length,
+            daily_state=daily_state if daily else None,
         )
+        if budget.listening and budget.operation != GenerationOperation.REWRITE:
+            band = budget.length
+            aim = (band.target_min + band.target_max) // 2
+            # Leave room for punctuation in dialogue. The actual product limit
+            # always counts punctuation and ignores whitespace.
+            return (
+                f"这是约十分钟的完整一章，目标{band.target_min}-{band.target_max}字，含标点、忽略空白。"
+                f"按约{aim}字构思同一件事。写足行动、回应和后果，每部分约{aim * 3 // 10}字，用余量衔接，按情节调配。"
+                "尽早写出主角的行动和对方的反应。让双方各自的打算改变事情走向，给一件悬着的事情一个可信的结果。"
+                "用余下篇幅写这个结果眼下给谁带来了什么。留一件因它才值得犹豫的事。"
+                "收笔前核对日期、约定、物件去向和人物称谓。"
+                "不要反复核对、另起支线或替玩家作下一次决定。不输出提纲、小标题或字数。"
+                f"按语意自然分段，段落间留空行。全文最多{band.target_max}字。"
+            )
         if (
             daily and first_day
             and budget.kind == NarrativeKind.ROUND

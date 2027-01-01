@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from datetime import datetime, timedelta
-from typing import Any, Optional, cast
+from typing import Any, Callable, Optional, cast
 from uuid import uuid4
 
 from sqlalchemy import case, or_
@@ -18,6 +18,7 @@ from src.database.models import DailyRecommendedPrefetch, Game
 LEASE_DURATION = timedelta(minutes=5)
 TERMINAL_STATUSES = {"failed", "invalidated", "consumed"}
 _enqueue_lock = threading.Lock()
+_SourceGuard = Callable[[Optional[Game]], bool]
 
 
 def prefetch_source_hash(fingerprint: str) -> Optional[str]:
@@ -54,6 +55,7 @@ class DailyRecommendedPrefetchRepository:
         state_fingerprint: str,
         voice_id: Optional[str] = None,
         voice_speed: Optional[float] = None,
+        source_guard: Optional[_SourceGuard] = None,
     ) -> DailyRecommendedPrefetch:
         # The schema intentionally keeps its legacy fingerprint unique index.
         # Serialize the identity lookup and insert in-process so two callers
@@ -69,7 +71,17 @@ class DailyRecommendedPrefetchRepository:
                 state_fingerprint=state_fingerprint,
                 voice_id=voice_id,
                 voice_speed=voice_speed,
+                source_guard=source_guard,
             )
+
+    def _lock_enqueue_source(self, game_id: int, source_guard: Optional[_SourceGuard]) -> None:
+        from src.database.state_repository import StateRepository, StaleGameState
+
+        # A queued reader can predate the latest settings PATCH or story save.
+        # SQLite ignores FOR UPDATE, so take the same writer lock as those paths.
+        game = StateRepository._lock_game_for_projection_merge(self.db, game_id)
+        if source_guard is not None and not source_guard(game):
+            raise StaleGameState("stale_prefetch_source")
 
     def _enqueue_unlocked(
         self,
@@ -83,12 +95,9 @@ class DailyRecommendedPrefetchRepository:
         state_fingerprint: str,
         voice_id: Optional[str],
         voice_speed: Optional[float],
+        source_guard: Optional[_SourceGuard],
     ) -> DailyRecommendedPrefetch:
-        # On transactional databases this row lock spans the caller's later
-        # commit, closing the window where two drifted fingerprints could both
-        # pass the identity lookup. SQLite ignores FOR UPDATE and still uses
-        # the process-local lock above for the single-process runtime.
-        self.db.query(Game).filter(Game.game_id == game_id).with_for_update().first()
+        self._lock_enqueue_source(game_id, source_guard)
         existing = self.find_active_by_identity(
             game_id=game_id,
             event_id=event_id,
@@ -131,6 +140,8 @@ class DailyRecommendedPrefetchRepository:
             self.db.flush()
         except IntegrityError:
             self.db.rollback()
+            # The rollback released the game lock before this retry.
+            self._lock_enqueue_source(game_id, source_guard)
             existing = self.find_active_by_identity(
                 game_id=game_id,
                 event_id=event_id,

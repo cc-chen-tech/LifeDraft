@@ -363,7 +363,7 @@ export interface paths {
         head?: never;
         /**
          * Update Game Settings
-         * @description ★ 更新游戏设置（如 constraint_level）。
+         * @description Persist game-scoped settings without creating a story revision.
          */
         patch: operations["update_game_settings_api_games__game_id__settings_patch"];
         trace?: never;
@@ -2459,6 +2459,8 @@ export interface components {
              * @default expert
              */
             constraint_level: string;
+            /** Daily Chapter Length */
+            daily_chapter_length?: ("standard" | "listen") | null;
             /** Narrative Style Id */
             narrative_style_id?: string | null;
             /** Narrative Style Name */
@@ -3780,6 +3782,8 @@ export interface components {
         UpdateGameSettingsRequest: {
             /** Constraint Level */
             constraint_level?: string | null;
+            /** Daily Chapter Length */
+            daily_chapter_length?: ("standard" | "listen") | null;
         };
         /** UpdateNarrativeStyleRequest */
         UpdateNarrativeStyleRequest: {

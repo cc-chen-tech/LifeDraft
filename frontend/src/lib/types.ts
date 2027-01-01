@@ -500,7 +500,10 @@ export interface EventOption {
   likely_choice?: boolean;
 }
 
+export type DailyChapterLength = "standard" | "listen";
+
 export interface GameStateResponse {
+  daily_chapter_length?: DailyChapterLength | null;
   game_id: number;
   player_state: PlayerState;
   progress: GameProgress;

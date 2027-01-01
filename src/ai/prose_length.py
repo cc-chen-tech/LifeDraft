@@ -30,6 +30,11 @@ def draft_correction(story: str, budget: NarrativeBudget) -> str:
     correction = length_correction(story, budget)
     if not correction or budget.operation == GenerationOperation.REWRITE:
         return correction
+    if budget.listening:
+        return (
+            correction + "\n保留今天的核心行动、回应、后果和原定结尾。"
+            "删去复述或重复查问，按语意自然分段，段落间留空行。"
+        )
     # A per-paragraph goal discourages copying the entire draft a line at a time.
     per_paragraph = budget.length.revision_target // 4
     if budget.language == "zh":
@@ -106,6 +111,10 @@ def _revision_instructions(
             if budget.operation == GenerationOperation.REWRITE else "Return only the complete revised story."
         )
         edit = f"\n\n[Draft to shorten]\n{story}\n[End draft]\n{correction} {output}"
+    if budget.listening and correction:
+        if budget.operation != GenerationOperation.REWRITE:
+            edit += "\n删并重复的对白、回忆和旁支，保持当前场面的因果、已展示的开头和结尾。段落间留空行。"
+        return edit
     if edit_index and correction:
         # Repeat requests can otherwise copy the same long dialogue
         # into fewer paragraphs without reducing the measured length.

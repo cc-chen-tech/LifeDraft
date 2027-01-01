@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { useRouter } from "next/navigation";
+import { savedChapterLength } from "@/stores/useSessionStore";
 import { useGameStore, useSessionStore, CREATION_STEPS, MANUAL_STEPS, AUTO_ADVANCE_STEPS } from "@/stores/useGameStore";
 import { useUIStore } from "@/stores/useUIStore";
 import { useImageStore } from "@/stores/useImageStore";
@@ -750,6 +751,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
           if (!isMountedRef.current) return;
           portraitGameId = result.game_id;
           setGameSession(result.game_id, result.game_id.toString());
+          useSessionStore.setState({ dailyChapterLength: savedChapterLength(result.daily_chapter_length) });
         } else if (portraitOriginNeedsEnqueue.current) {
           const saved = await api.games.patchCharacterSettings(gameId, settings, {
             player_name: playerName.trim(), life_vision: lifeVision,
@@ -1008,8 +1010,9 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
 
       if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
       if (gameId) {
-        await api.games.load(gameId);
+        const saved = await api.games.load(gameId);
         if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
+        useSessionStore.setState({ dailyChapterLength: savedChapterLength(saved.daily_chapter_length) });
         console.log("[create] Navigating to first story day...");
         router.push("/play");
         return;
@@ -1025,6 +1028,7 @@ export function useCharacterCreation(): UseCharacterCreationReturn {
       if (!isMountedRef.current || useGameStore.getState().gameId !== gameId) return;
       console.log("[create] Game created:", result.game_id);
       useGameStore.getState().setGameSession(result.game_id, result.game_id.toString());
+      useSessionStore.setState({ dailyChapterLength: savedChapterLength(result.daily_chapter_length) });
       
       console.log("[create] Navigating to first story day...");
       router.push("/play");

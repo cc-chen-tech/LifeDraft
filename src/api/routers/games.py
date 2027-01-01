@@ -5,11 +5,19 @@ Includes narrative-style endpoints for style browsing and per-game style updates
 
 import asyncio
 import logging
+import sqlite3
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, Optional
+from threading import BoundedSemaphore
+from time import monotonic
+from typing import Annotated, Any, Dict, Iterator, List, Optional, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel
+from sqlalchemy import Connection, Engine, text
+from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
+from sqlalchemy.orm import Session
 
 from config.feature_flags import get_feature
 from src.ai.narrative.style_manifest import get_default_loader, get_style
@@ -33,8 +41,10 @@ from src.api.services.session_service import (
     bind_cold_session, require_confirmed_session, session_service,
 )
 from src.api.session_store import GameLoopSession, session_store
-from src.database.models import Game, SessionLocal
-from src.database.state_repository import StaleGameState
+from src.database.models import Game, GameState, SessionLocal
+from src.database.state_repository import StaleGameState, StateRepository
+from src.database.game_repository import game_chapter_length
+from src.game.daily_chapter_length import DailyChapterLength, daily_chapter_length
 from src.game.game_initializer import GameInitializer
 from src.game.game_loop import GameLoop
 from src.game.profile_name import renamed_profile
@@ -50,6 +60,7 @@ from src.utils.language import detect_language_from_state
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+_chapter_length_slots = BoundedSemaphore(2)
 
 
 def _format_utc_timestamp(value: Optional[datetime]) -> Optional[str]:
@@ -186,6 +197,7 @@ async def create_game(
         progress=game_loop.get_progress(),
         round_info=game_loop.get_round_info(),
         current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
+        daily_chapter_length=daily_chapter_length(state, game_loop.language),
         timeline=_timeline_from_state(state),
         constraint_level=req.constraint_level,
     )
@@ -200,6 +212,7 @@ def _response_from_live_session(game_id: int, game_loop) -> GameStateResponse:
         progress=game_loop.get_progress(),
         round_info=game_loop.get_round_info(),
         current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
+        daily_chapter_length=daily_chapter_length(state, game_loop.language),
         timeline=_timeline_from_state(state),
         constraint_level=quality_level if isinstance(quality_level, str) else "expert",
     )
@@ -300,6 +313,7 @@ async def get_active_game(
         progress=game_loop.get_progress(),
         round_info=game_loop.get_round_info(),
         current_event=(game_loop.current_event.model_dump() if game_loop.current_event else None),
+        daily_chapter_length=daily_chapter_length(state, game_loop.language),
         timeline=_timeline_from_state(game_loop.player_state),
         constraint_level=constraint_level,
     )
@@ -722,80 +736,203 @@ async def replace_story_origin(
         )
 
 
+def _set_chapter_length(game: Game, state: Optional[PlayerState], length: DailyChapterLength) -> bool:
+    if daily_chapter_length(state, game.language) is None:
+        raise HTTPException(status_code=422, detail="daily_chapter_length_unavailable")
+    if game_chapter_length(game) == length:
+        return False
+    if game.initial_state is not None and not isinstance(game.initial_state, dict):
+        raise HTTPException(status_code=409, detail="invalid_initial_state")
+    # Replace only this top-level preference. Never rewrite the delivered chapter.
+    initial = dict(game.initial_state or {})
+    if length == "listen":
+        initial["daily_chapter_length"] = "listen"
+    else:
+        initial.pop("daily_chapter_length", None)
+    setattr(game, "initial_state", initial)
+    return True
+
+
+def _settings_busy() -> HTTPException:
+    return HTTPException(status_code=409, detail={"code": "game_settings_busy", "retryable": True})
+
+
+@contextmanager
+def _settings_transaction(db: Session, deadline: Optional[float]) -> Iterator[None]:
+    """Keep the shorter lock wait local to a chapter-length PATCH, including COMMIT."""
+    if deadline is None:
+        with db.begin():
+            yield
+        return
+    try:
+        with ExitStack() as scope:
+            bind = db.get_bind()
+            if bind.dialect.name == "sqlite":
+                conn = cast(Connection, bind)
+                driver = cast(sqlite3.Connection, conn.connection.driver_connection)
+                previous = int(driver.execute("PRAGMA busy_timeout").fetchone()[0])
+                if previous > 200:
+                    driver.execute("PRAGMA busy_timeout=200")
+                    scope.callback(driver.execute, f"PRAGMA busy_timeout={previous}")
+            with db.begin():
+                if bind.dialect.name == "postgresql":
+                    db.execute(text("SET LOCAL lock_timeout = '200ms'"))
+                yield
+                # A queued worker can outlive the client's ten-second PATCH.
+                if monotonic() >= deadline:
+                    raise _settings_busy()
+    except OperationalError as exc:
+        from src.services.story_voice_repository import is_sqlite_contention
+
+        sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+        if is_sqlite_contention(exc) or sqlstate == "55P03":
+            raise _settings_busy() from exc
+        raise
+
+
+def _persist_settings(
+    game_id: int, user_id: int, req: UpdateGameSettingsRequest, loop: Optional[GameLoop],
+    db: Session, deadline: Optional[float],
+) -> None:
+    previous_quality = loop.quality_level if loop else None
+    previous_generator = loop.ai_generator if loop else None
+    live_changed = False
+    saved: Dict[str, Any] = {}
+    try:
+        with _settings_transaction(db, deadline):
+            game = StateRepository._lock_game_for_projection_merge(db, game_id)
+            if deadline is not None and monotonic() >= deadline:
+                raise _settings_busy()
+            if game is None or game.user_id != user_id:
+                raise HTTPException(status_code=404, detail="Game not found or not owned by user")
+            if loop is None:
+                latest = (
+                    db.query(GameState.state_json).filter_by(game_id=game_id)
+                    .order_by(GameState.state_id.desc()).first()
+                )
+                raw = latest[0] if latest else game.initial_state
+                if not isinstance(raw, dict):
+                    raise HTTPException(status_code=409, detail="invalid_game_state")
+                saved = raw
+
+            changed = False
+            if req.daily_chapter_length is not None:
+                # Match the v2 migration performed when resuming an older save.
+                state = loop.player_state if loop else PlayerState.from_dict(saved)
+                changed = _set_chapter_length(game, state, req.daily_chapter_length)
+            if req.constraint_level is not None:
+                changed = changed or bool(game.constraint_level != req.constraint_level)
+                if loop:
+                    live_changed = True
+                    loop.set_quality_level(req.constraint_level)
+                setattr(game, "constraint_level", req.constraint_level)
+            if changed and req.daily_chapter_length is not None and get_feature("daily_recommended_prefetch"):
+                from src.services.daily_recommended_prefetch_repository import DailyRecommendedPrefetchRepository
+
+                # No worker may observe the new budget alongside an old active lease.
+                DailyRecommendedPrefetchRepository(db).invalidate_game(game_id)
+    except Exception:
+        if loop and live_changed and previous_quality is not None:
+            loop.set_quality_level(previous_quality, ai_generator=previous_generator)
+        raise
+
+    if req.daily_chapter_length is not None:
+        if loop and loop.player_state:
+            loop.player_state.daily_chapter_length = req.daily_chapter_length
+            event = loop.current_event
+            if (
+                changed and get_feature("daily_recommended_prefetch") and event
+                and sum(option.likely_choice for option in event.options) == 1
+            ):
+                from src.api.routers.gameplay.sse_helpers import submit_background_job
+                from src.services.daily_recommended_prefetch import ensure_daily_recommended_prefetch
+
+                # Rebuilding speculation can wait on its own database connection.
+                def rebuild() -> None:
+                    ensure_daily_recommended_prefetch(game_id=game_id, user_id=user_id, game_loop=loop)
+
+                submit_background_job("daily-prefetch-settings", rebuild)
+        return
+    if changed and loop:
+        from src.services.daily_recommended_prefetch import (
+            refresh_daily_recommended_prefetch_for_current_event,
+        )
+
+        refresh_daily_recommended_prefetch_for_current_event(
+            game_id=game_id, user_id=user_id, game_loop=loop,
+        )
+    elif changed:
+        _invalidate_daily_prefetch_for_saved_state(game_id=game_id, state_data=saved)
+
+
 @router.patch("/{game_id}/settings", response_model=MessageResponse)
 async def update_game_settings(
     game_id: int,
     req: UpdateGameSettingsRequest,
     user_id: int = Depends(get_current_user),
-):
-    """
-    ★ 更新游戏设置（如 constraint_level）。
-    """
-    db = get_db()
-    state_data = db.load_saved_game(game_id, user_id)
-    if state_data is None:
-        raise HTTPException(status_code=404, detail="Game not found or not owned by user")
+) -> MessageResponse:
+    """Persist game-scoped settings without creating a story revision."""
+    from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
 
-    if req.constraint_level is not None:
-        from starlette.concurrency import run_in_threadpool
+    deadline = monotonic() + 5 if req.daily_chapter_length is not None else None
+    admission = Future[None]() if deadline is not None else None
 
-        from src.api.routers.gameplay.sse_helpers import _get_game_state_lock
-
-        def persist_and_rebind_quality() -> None:
-            # DB and live service ordering share the generation lock. This makes
-            # concurrent A/B PATCH requests observe the same serial order in
-            # persistence and in the active session.
-            with _get_game_state_lock(game_id):
-                game_session = session_store.get(game_id, user_id=user_id)
-                require_confirmed_session(game_session)
-                db_session = SessionLocal()
-                game_loop = game_session.game_loop if game_session else None
-                previous_live_quality = (
-                    getattr(game_loop, "quality_level", None) if game_loop else None
-                )
-                live_changed = False
+    def persist_and_rebind() -> None:
+        with ExitStack() as held:
+            if admission is not None:
+                # A cancelled HTTP request can leave this worker blocked in
+                # connect(). Keep capacity reserved until its checkout is returned.
+                if not _chapter_length_slots.acquire(blocking=False):
+                    raise _settings_busy()
+                held.callback(_chapter_length_slots.release)
+            db = held.enter_context(SessionLocal())
+            if admission is not None:
+                # Do not hold gameplay locks while queued for a pooled connection.
+                bind = db.get_bind()
                 try:
-                    game = (
-                        db_session.query(Game)
-                        .filter(Game.game_id == game_id, Game.user_id == user_id)
-                        .first()
-                    )
-                    if game_loop:
-                        game_loop.set_quality_level(req.constraint_level)
-                        live_changed = True
-                    setting_changed = bool(
-                        game is not None
-                        and getattr(game, "constraint_level", None)
-                        != req.constraint_level
-                    )
-                    if game:
-                        setattr(game, "constraint_level", req.constraint_level)
-                        db_session.commit()
-                    if setting_changed and game_loop:
-                        from src.services.daily_recommended_prefetch import (
-                            refresh_daily_recommended_prefetch_for_current_event,
-                        )
+                    if isinstance(bind, Engine):
+                        db.bind = held.enter_context(bind.connect())
+                except PoolTimeout as exc:
+                    raise _settings_busy() from exc
+                if admission.cancelled():
+                    return
 
-                        refresh_daily_recommended_prefetch_for_current_event(
-                            game_id=game_id,
-                            user_id=user_id,
-                            game_loop=game_loop,
-                        )
-                    elif setting_changed:
-                        _invalidate_daily_prefetch_for_saved_state(
-                            game_id=game_id,
-                            state_data=state_data,
-                        )
-                except Exception:
-                    db_session.rollback()
-                    if live_changed and previous_live_quality is not None:
-                        game_loop.set_quality_level(previous_live_quality)
-                    raise
-                finally:
-                    db_session.close()
+            def acquire(lock: Any) -> None:
+                if not lock.acquire(blocking=deadline is None):
+                    raise _settings_busy()
+                held.callback(lock.release)
 
-        await run_in_threadpool(persist_and_rebind_quality)
+            acquire(_get_game_state_lock(game_id))
+            try:
+                game_session = session_store.get(game_id, user_id=user_id, blocking=deadline is None)
+            except BlockingIOError as exc:
+                raise _settings_busy() from exc
+            require_confirmed_session(game_session)
+            loop = game_session.game_loop if game_session else None
+            if loop is not None and loop.game_id != game_id:
+                raise HTTPException(status_code=409, detail="stale_game_session")
+            if loop:
+                acquire(loop._daily_mutation_lock)
+            if admission is not None and not admission.set_running_or_notify_cancel():
+                return
+            _persist_settings(game_id, user_id, req, loop, db, deadline)
 
+    if admission is None:
+        await asyncio.to_thread(persist_and_rebind)
+    else:
+        work = asyncio.create_task(asyncio.to_thread(persist_and_rebind))
+        try:
+            _, pending = await asyncio.wait({work}, timeout=0.75)
+            # Cancelling to_thread alone leaves its worker free to write later.
+            # The worker claims the transaction only after acquiring all locks.
+            if pending and admission.cancel():
+                work.cancel()
+                raise _settings_busy()
+            await work
+        except asyncio.CancelledError:
+            admission.cancel()
+            work.cancel()
+            raise
     return MessageResponse(success=True, message="Settings updated")
 
 

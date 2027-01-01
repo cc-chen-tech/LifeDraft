@@ -44,6 +44,7 @@ from src.api.services.event_generation_operation import (
 )
 from src.api.services.generation_snapshot import (
     STALE,
+    ChapterLengthChanged,
     GenerationSnapshot,
     private_generation,
     story_commit_owner,
@@ -56,6 +57,7 @@ from src.api.services.session_service import (
     StoryDeliveryUnavailable, discard_rewound_session, regeneration_replay_only, story_delivery,
 )
 from src.api.services.weekly_choice import WeeklyChoice, saved_weekly_result, settle_weekly_choice
+from src.game.daily_chapter_length import daily_chapter_length
 from src.game.daily_timeline import is_daily_timeline
 from src.game.story_scene_version import mark_scene_replacement
 from src.services.image.scene_source import SceneVersionConflict, saved_scene_state, scene_source
@@ -644,6 +646,7 @@ def _set_generation_resume_view(
     error: str = "",
     failure: Optional[dict[str, Any]] = None,
     transaction: Optional[GenerationSnapshot] = None,
+    operation_id: Optional[str] = None,
 ) -> bool:
     """A delayed progress marker cannot replace a newer saved event."""
     standalone = transaction is None
@@ -676,6 +679,12 @@ def _set_generation_resume_view(
             "completed_week": int(player_state.week),
             "completed_round": int(player_state.current_round),
         }
+        if (
+            phase == "generating" and operation_id
+            and daily_chapter_length(player_state, game_loop.language) is not None
+        ):
+            # A different worker can start another attempt in the same empty slot.
+            player_state.resume_view["operation_id"] = operation_id
         if failure:
             player_state.resume_view["failure"] = failure
         elif phase == "generating" and previous_failure:
@@ -888,7 +897,8 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                         return
                 if transaction:
                     if not _set_generation_resume_view(
-                        draft, game_id, "generating", transaction=transaction
+                        draft, game_id, "generating", transaction=transaction,
+                        operation_id=operation.operation_id,
                     ):
                         raise StoryGenerationFailure(
                             "Generation marker could not be persisted",
@@ -934,7 +944,20 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                         game_loop.player_state = prior_state
                     game_loop.current_event = prior_event
                 failure = _generation_failure(exc, game_loop, operation)
-                if marker_saved and not committed and not isinstance(exc, EventGenerationConflict):
+                length_changed = (
+                    isinstance(exc, ChapterLengthChanged) and transaction is not None
+                    and (transaction.source.resume_view or {}).get("phase") == "generating"
+                    and (transaction.source.resume_view or {}).get("operation_id") == operation.operation_id
+                )
+                if length_changed:
+                    # The failure write rechecks the original marker under the game lock.
+                    failure.update(
+                        code=GenerationFailureCode.PERSISTENCE_FAILED.value, retryable=True,
+                        summary="生成期间章节篇幅已更改", detail="本章尚未保存，请按当前篇幅重新生成。",
+                    )
+                if marker_saved and not committed and (
+                    length_changed or not isinstance(exc, EventGenerationConflict)
+                ):
                     try:
                         if transaction:
                             transaction.reset_draft()
@@ -1227,6 +1250,10 @@ def _daily_choice_snapshot(
     return int(latest.state_id), source
 
 
+class _PrefetchLengthChanged(StaleGameState):
+    """The locked game now asks for a different length than the staged next day."""
+
+
 def _settle_daily_choice(
     game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
     option_index: int, session: Any = None, reconnect: bool = False,
@@ -1234,8 +1261,9 @@ def _settle_daily_choice(
 ) -> Dict[str, Any]:
     """Use the same choice commit boundary for synchronous and SSE requests."""
     from src.api.services.choice_source import require_choice_receipt, require_choice_source
+    from src.api.services.generation_snapshot import _matches_event, _same_chapter, _saved_state
     from config.feature_flags import get_feature
-    from src.database.state_repository import StaleGameState
+    from src.database.game_repository import current_chapter_length
     from src.services.daily_recommended_prefetch import (
         consume_ready_prefetch,
         finalize_choice_prefetch,
@@ -1243,17 +1271,30 @@ def _settle_daily_choice(
     )
 
     persisted = False
+    retrying = False
 
     def require_owner() -> None:
         if session is not None and (
             session.retired or session.preview or session.game_id != game_id or session.game_loop is not game_loop
         ):
             raise StaleGameState("stale_event_revision")
+        if retrying and (
+            game_loop.game_id != game_id or game_loop.player_state is not live
+            or game_loop.current_event is not event or not _same_chapter(source, live)
+            or not _matches_event(game_loop)
+        ):
+            raise StaleGameState("stale_event_revision")
 
     def guard(db: Any) -> bool:
         require_owner()
+        if retrying and not _same_chapter(source, _saved_state(db, game_id)):
+            raise StaleGameState("stale_event_revision")
         if resolution is not None and resolution.next_event is not None:
-            return consume_ready_prefetch(db, resolution)
+            if consume_ready_prefetch(db, resolution):
+                return True
+            if resolution.listen != (current_chapter_length(db, game_id) == "listen"):
+                raise _PrefetchLengthChanged("stale_event_prefetch")
+            return False
         return True
 
     def persist(candidate: Any) -> bool:
@@ -1268,11 +1309,20 @@ def _settle_daily_choice(
         )
         return persisted
 
+    def settle() -> Dict[str, Any]:
+        result: Dict[str, Any] = game_loop.make_round_choice(
+            option_index=option_index, event_id=event_id, revision=revision,
+            persist_callback=persist, prefetched_event=resolution.next_event if resolution else None,
+            settlement_source=source,
+        )
+        return result
+
     # Rewrites and late workers also use the loop's re-entrant settlement lock.
     # Keep the candidate tied to the exact version validated by make_round_choice.
     with getattr(game_loop, "_daily_mutation_lock", None) or RLock():
         require_owner()
         resolution = None
+        live = game_loop.player_state
         event = getattr(game_loop, "current_event", None)
         settling = (
             not reconnect and event is not None and (event.event_id, event.revision) == (event_id, revision)
@@ -1293,11 +1343,17 @@ def _settle_daily_choice(
                 )
             except Exception:
                 logger.exception("Recommended prefetch unavailable during daily choice")
-        result: Dict[str, Any] = game_loop.make_round_choice(
-            option_index=option_index, event_id=event_id, revision=revision,
-            persist_callback=persist, prefetched_event=resolution.next_event if resolution else None,
-            settlement_source=source,
-        )
+        try:
+            result = settle()
+        except _PrefetchLengthChanged:
+            # The guard rejected the staged copy before any write or publication.
+            # Retry once without prose, pinned to the original source and owner.
+            if persisted or resolution is None:
+                raise
+            retrying = True
+            require_owner()
+            resolution = replace(resolution, next_event=None, invalid_reason="source_mismatch")
+            result = settle()
         # A duplicate returns the historical result without calling persist.
         if persisted and resolution is not None and resolution.next_event is None:
             try:

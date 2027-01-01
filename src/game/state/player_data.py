@@ -9,7 +9,10 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 
 from pydantic import Field, field_validator
 
+from config.feature_flags import get_feature
 from config.settings import settings
+from src.game.daily_chapter_length import DailyChapterLength
+from src.game.daily_timeline import is_daily_timeline
 from src.game.relationship_authority import companion_context, normalize_relationships_settings
 
 # 在 TYPE_CHECKING 中声明 BaseModel 的方法
@@ -173,6 +176,7 @@ class PlayerDataMixin:
     timeline_version: Optional[int] = Field(default=None)
     projected_weekly_slot: Optional[tuple[int, int]] = Field(default=None, repr=False, exclude=True)
     projected_weekly_event_id: Optional[str] = Field(default=None, repr=False, exclude=True)
+    daily_chapter_length: DailyChapterLength = Field(default="standard", exclude=True)
     day_history: list = Field(default_factory=list)
     next_age_day: int = Field(default=365, ge=1)
 
@@ -441,6 +445,12 @@ class PlayerDataMixin:
             data["projected_weekly_slot"] = list(self.projected_weekly_slot)
             if self.projected_weekly_event_id:
                 data["projected_weekly_event_id"] = self.projected_weekly_event_id
+        # Keep legacy state and prompt fingerprints unchanged for the default.
+        if (
+            self.daily_chapter_length == "listen"
+            and get_feature("daily_listening_length") and is_daily_timeline(self)
+        ):
+            data["daily_chapter_length"] = "listen"
         if not data.get("four_week_rejections"):
             data.pop("four_week_rejections", None)
         if (

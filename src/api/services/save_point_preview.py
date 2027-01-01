@@ -25,6 +25,7 @@ from src.api.services.session_service import (
 )
 from src.api.session_store import GameLoopSession, session_store
 from src.database.db import GameDatabase
+from src.database.game_repository import current_chapter_length
 from src.database.models import Game, SceneImage, SessionLocal, User
 from src.database.save_point_repository import (
     SavePointRepository,
@@ -33,6 +34,7 @@ from src.database.save_point_repository import (
 )
 from src.database.singletons import get_game_db
 from src.database.state_repository import StaleGameState, latest_snapshot_branch
+from src.game.daily_chapter_length import daily_chapter_length
 from src.game.game_loop import GameLoop
 from src.game.state import PlayerState
 from src.services.daily_recommended_prefetch_repository import (
@@ -100,6 +102,9 @@ def _read_current_session(
     if current is not session or current.game_loop is not loop:
         return current
     state = loop.player_state
+    if state is not None and daily_chapter_length(state, loop.language) is not None:
+        with loop._daily_mutation_lock, SessionLocal() as db:
+            state.daily_chapter_length = current_chapter_length(db, game_id)
     if branch is None or state is None:
         return current
     if branch == (state.save_branch or "original") and explicit_load and loop.has_deferred_workers:
