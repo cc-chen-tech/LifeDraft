@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { useGameStore, useSessionStore } from "@/stores/useGameStore";
+import { chapterLengthUpdate, type SessionState } from "@/stores/useSessionStore";
 import { choiceSourceDigest, matchesChoiceReceiptSource, storySourceDigest } from "@/lib/storySource";
 import { streamChoice, streamCustomChoice } from "@/lib/sse";
 import type { StreamActivityKind } from "@/lib/sse";
@@ -19,9 +20,10 @@ import {
   parseSSEError,
   type ChoiceHandlers,
 } from "./choiceUtils";
-import { fetchGameplayStateSnapshot } from "./eventRecovery";
+import { fetchGameplayStateSnapshot, type GameplayStateSnapshot } from "./eventRecovery";
 import { checkWeeklyReceipt } from "./weeklyChoiceReceipt";
 import { isCompleteClientEvent } from "./dailyGenerationCommand";
+import { originalMenuStillOpen, rejectedChoiceSource } from "./dailyChoiceRejection";
 import {
   abortableSleep,
   beginGameplayRun,
@@ -101,6 +103,7 @@ interface ChoiceRecoveryTarget {
   dayIndex?: number;
   optionTexts?: string[];
   sessionExpired?: boolean;
+  rejectedSource?: string;
 }
 
 /**
@@ -143,11 +146,22 @@ export function useChoiceHandler({
     };
   }, [abortRef, gameId, runTokenRef]);
 
+  const commitChapterLength = (snapshot: GameplayStateSnapshot, start: SessionState) => {
+    const current = useSessionStore.getState();
+    if (snapshot.dailyChapterLength === undefined ||
+      start.gameId !== gameId || current.gameId !== gameId ||
+      start.sessionId !== current.sessionId || start.completedLoad !== current.completedLoad) return;
+    const update = chapterLengthUpdate(start, current, snapshot.dailyChapterLength);
+    if (update.dailyChapterLength !== undefined) useSessionStore.setState(update);
+  };
+
   const commitSessionFields = (
-    snapshot: Awaited<ReturnType<typeof fetchGameplayStateSnapshot>>,
+    snapshot: GameplayStateSnapshot,
     isLive: () => boolean,
+    start: SessionState,
   ) => {
     if (!isLive()) return;
+    commitChapterLength(snapshot, start);
     if (snapshot.playerState) {
       useSessionStore.setState({ playerState: snapshot.playerState });
       useGameStore.setState({ playerState: snapshot.playerState });
@@ -162,9 +176,10 @@ export function useChoiceHandler({
     }
   };
 
-  const finishFailed = () => {
+  const finishFailed = (notCommitted = false) => {
     generatingRef.current = false;
-    setProcessing(false);
+    if (notCommitted) setProcessing(false, "choice_not_committed");
+    else setProcessing(false);
     setConnectionStatus("error");
     setReconnectAttempt(null);
     setTransport("failed");
@@ -172,7 +187,13 @@ export function useChoiceHandler({
   };
 
   const lostSource = (target: ChoiceRecoveryTarget) => {
-    if (target.ownsSource()) return false;
+    if (target.ownsSource()) {
+      if (!target.rejectedSource) return false;
+      const { currentEvent, playerState } = useGameStore.getState();
+      if (target.dayIndex != null &&
+        originalMenuStillOpen(currentEvent, playerState, target.dayIndex, target.rejectedSource)
+      ) return false;
+    }
     recoveryTargetRef.current = null;
     onStoryConflict?.();
     finishFailed();
@@ -193,7 +214,8 @@ export function useChoiceHandler({
     const deadline = Date.now() + (isDaily ? DAILY_CHOICE_RECOVERY_TIMEOUT_MS : CHOICE_RECOVERY_TIMEOUT_MS);
 
     const commitRecoveredSnapshot = (
-      snapshot: Awaited<ReturnType<typeof fetchGameplayStateSnapshot>>,
+      snapshot: GameplayStateSnapshot,
+      start: SessionState,
     ): "complete" | "failed" | "pending" | "conflict" => {
       if (!isLive()) return "pending";
       if (snapshot.playerState?.save_branch !== target.saveBranch) {
@@ -215,6 +237,29 @@ export function useChoiceHandler({
       if (timeline?.version === 2 || isDaily) {
         if (timeline?.version !== 2) return "pending";
         if (target.operation.kind !== "normal" || !target.eventId || !target.revision) return "failed";
+        if (target.rejectedSource && target.dayIndex != null && timeline.day_index === target.dayIndex) {
+          const event = snapshot.event;
+          if (!event || snapshot.gameOver ||
+            !originalMenuStillOpen(event, snapshot.playerState, target.dayIndex, target.rejectedSource)
+          ) {
+            onStoryConflict?.();
+            return "failed";
+          }
+          // Reopening an unchanged menu must preserve the live player and progress.
+          commitChapterLength(snapshot, start);
+          if (!isLive()) return "pending";
+          recoveryTargetRef.current = null;
+          generatingRef.current = false;
+          setProcessing(false);
+          setConnectionStatus(null);
+          setReconnectAttempt(null);
+          setRoundSummary(null);
+          setStoryText(event.story);
+          setOptions(event.options);
+          setTransport("active");
+          setPhase("options");
+          return "complete";
+        }
         const day = snapshot.playerState?.day_history?.at(-1);
         if (target.dayIndex != null && timeline.day_index <= target.dayIndex) return "pending";
         if (!day || day.day_index + 1 !== timeline.day_index) return "pending";
@@ -224,10 +269,11 @@ export function useChoiceHandler({
           (target.dayIndex != null && day.day_index !== target.dayIndex) ||
           (target.storyDate && day.story_date !== target.storyDate) ||
           !target.choiceText || day.choice !== target.choiceText
-        ) return "failed";
+        ) return target.rejectedSource ? "conflict" : "failed";
+        if (target.rejectedSource && target.rejectedSource !== target.sourceDigest) return "conflict";
         if (!matchesChoiceReceiptSource(target, day, "daily")) return "conflict";
 
-        commitSessionFields(snapshot, isLive);
+        commitSessionFields(snapshot, isLive, start);
         if (!isLive()) return "pending";
         recoveryTargetRef.current = null;
         setProcessing(false);
@@ -274,7 +320,7 @@ export function useChoiceHandler({
           !event.options.every((option, i) =>
             typeof option?.text === "string" && option.text.trim() && option.text === target.optionTexts?.[i])
         ) return "failed";
-        commitSessionFields(snapshot, isLive);
+        commitSessionFields(snapshot, isLive, start);
         if (!isLive()) return "pending";
         recoveryTargetRef.current = null;
         generatingRef.current = false;
@@ -306,7 +352,7 @@ export function useChoiceHandler({
           ? `${target.baseStory}\n\n--- 主角选择了：${target.choiceText} ---\n\n${continuation}`
           : target.baseStory
       );
-      commitSessionFields(snapshot, isLive);
+      commitSessionFields(snapshot, isLive, start);
       if (!isLive()) return "pending";
       if (recoveredStory.trim()) setStoryText(recoveredStory);
       setOptions([]);
@@ -344,13 +390,12 @@ export function useChoiceHandler({
       const remainingRequestTime = deadline - Date.now();
       if (remainingRequestTime <= 0) break;
       try {
-        const snapshot = await fetchGameplayStateSnapshot(
-          gameId,
-          controller.signal,
-          remainingRequestTime,
-        );
+        const start = useSessionStore.getState();
+        const snapshot = target.rejectedSource
+          ? await fetchGameplayStateSnapshot(gameId, controller.signal, remainingRequestTime, "saved-choice")
+          : await fetchGameplayStateSnapshot(gameId, controller.signal, remainingRequestTime);
         if (!isLive() || lostSource(target)) return;
-        const result = commitRecoveredSnapshot(snapshot);
+        const result = commitRecoveredSnapshot(snapshot, start);
         if (result === "complete") return;
         if (result === "failed" || result === "conflict") {
           if (result === "conflict") {
@@ -488,6 +533,17 @@ export function useChoiceHandler({
       if (!isLive() || isAbortError(error) || lostSource(recoveryTarget)) return;
       clearWatchdog();
 
+      if (operation.kind === "normal" && !operation.isRetry && recoveryTarget.dayIndex != null) {
+        const source = rejectedChoiceSource(error, currentEvent, operation.optionIndex);
+        if (source) {
+          recoveryTarget.rejectedSource = source;
+          if (lostSource(recoveryTarget)) return;
+          if (storyChunkReceived) setStoryText(baseStory);
+          finishFailed(true);
+          return;
+        }
+      }
+
       if ((error as { code?: unknown } | null)?.code === "STALE_EVENT_REVISION") {
         // Chunks preceding a rejected settlement were never committed.
         recoveryTargetRef.current = null;
@@ -598,11 +654,12 @@ export function useChoiceHandler({
         return false;
       };
       try {
+        const start = useSessionStore.getState();
         const snapshot = await fetchGameplayStateSnapshot(gameId, controller.signal, COMPLETED_SESSION_TIMEOUT_MS);
         if (!isLive() || lostSource(recoveryTarget)) return false;
         if (snapshot.playerState?.save_branch !== saveBranch) return conflict();
         if (!nextTimeline || snapshot.playerState?.timeline?.day_index === nextTimeline.day_index) {
-          commitSessionFields(snapshot, isLive);
+          commitSessionFields(snapshot, isLive, start);
         }
       } catch (error) {
         if (!isLive() || isAbortError(error) || lostSource(recoveryTarget)) return false;

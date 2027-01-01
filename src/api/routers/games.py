@@ -336,6 +336,25 @@ async def _activate_loaded_game(game_id: int, user_id: int, owner: GameLoopSessi
     return response
 
 
+@router.get("/{game_id}/choice-snapshot", response_model=GameStateResponse)
+async def read_saved_choice(
+    game_id: int,
+    user_id: int = Depends(get_current_user),
+) -> GameStateResponse:
+    """Read a durable choice receipt without replacing a live or preview session."""
+    saved = await asyncio.to_thread(get_db().load_saved_game, game_id, user_id)
+    if not saved:
+        raise HTTPException(status_code=404, detail="Game not found or not owned by user")
+    loop = GameLoop(
+        language=detect_language_from_state(saved), quality_level=saved.get("constraint_level", "expert"),
+    )
+    try:
+        loop.load_game(saved, resume_workers=False)
+        return _response_from_live_session(game_id, loop)
+    finally:
+        loop.shutdown()
+
+
 @router.get("/{game_id}", response_model=GameStateResponse)
 async def load_game(
     game_id: int,

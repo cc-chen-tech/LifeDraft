@@ -269,6 +269,54 @@
         ]
       }
     },
+    "/api/games/{game_id}/choice-snapshot": {
+      "get": {
+        "tags": [
+          "Games"
+        ],
+        "summary": "Read Saved Choice",
+        "description": "Read a durable choice receipt without replacing a live or preview session.",
+        "operationId": "read_saved_choice_api_games__game_id__choice_snapshot_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "game_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Game Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GameStateResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/games/{game_id}": {
       "get": {
         "tags": [

@@ -199,7 +199,7 @@ export function savedChapterLength(value: unknown): ChapterPreference | null {
 }
 
 // A state read started before or during a write must not undo the newer choice.
-function chapterLengthUpdate(start: SessionState, current: SessionState, value: unknown) {
+export function chapterLengthUpdate(start: SessionState, current: SessionState, value: unknown) {
   const previous = start.dailyChapterLength;
   if (previous !== current.dailyChapterLength || previous?.status === "saving") return {};
   const saved = savedChapterLength(value);
