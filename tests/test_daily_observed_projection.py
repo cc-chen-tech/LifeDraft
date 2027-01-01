@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
-from datetime import timedelta
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy.orm import sessionmaker
@@ -11,13 +12,15 @@ from sqlalchemy.orm import sessionmaker
 from config.feature_flags import reset_features, set_feature
 from src.ai.models import GameEvent
 from src.ai.summary_generator import SummaryGenerator
-from src.database.models import DailyWorldProjection, DailyWorldProjectionAttempt, Game, GameState
+from src.database.models import DailyWorldProjection, DailyWorldProjectionAttempt, Game, GameState, SessionLocal
 from src.database.state_repository import StateRepository
 from src.game.daily_timeline import build_daily_timeline
 from src.game.round.daily_choice_processor import DailyChoiceProcessor
 from src.game.state import PlayerState
+from src.game.state.player_data import default_world_projection_state
 from src.game.world_projection_resolver import resolve_world_context
 from src.game.world_projection_schema import compute_projection_source_hash
+from src.game.world_projection_state import apply_world_projection_patch, projection_row_snapshot
 from src.services.daily_world_projection import DailyWorldProjectionService
 from tests import test_projection_retry_capacity as contract
 from tests.test_daily_world_projection_rebuild import _latest_state, _seed_ready_projection
@@ -120,7 +123,7 @@ def test_retry_preserves_the_story_boundary(projection_store, endpoint, problem)
         assert db.query(DailyWorldProjectionAttempt).count() == 2
 
 
-def _choose(worker, state, event):
+def _choose(worker, state, event, persist_callback=None):
     shown = [event]
     processor = DailyChoiceProcessor(
         player_state_getter=lambda: state, current_event_getter=lambda: shown[0],
@@ -128,8 +131,8 @@ def _choose(worker, state, event):
         game_id_getter=lambda: 1, projection_lookup=worker.lookup_choice_projection,
     )
     args = dict(event_id=event.event_id, revision=event.revision, option_index=0)
-    result = processor.make_choice(**args)
-    assert processor.make_choice(**args) == result
+    result = processor.make_choice(**args, persist_callback=persist_callback)
+    assert processor.make_choice(**args, persist_callback=persist_callback) == result
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -151,29 +154,137 @@ def test_first_application_of_old_ready_row_keeps_the_actual_choice(projection_s
         assert db.query(DailyWorldProjection).one().option_patches_json["0"] == GUESSED
 
 
-@pytest.mark.parametrize("mode", ["ordinary", "rebuild", "applied"])
+@pytest.mark.parametrize("mode", ["ordinary", "rebuild", "applied", "observed_rebuild"])
 def test_serial_application_preserves_approved_rebuild_and_replay(db_engine, tmp_path, mode):
     sessions = sessionmaker(bind=db_engine)
+    audited = mode in {"rebuild", "observed_rebuild"}
+    observed = mode in {"ordinary", "observed_rebuild"}
     with sessions() as db:
-        game_id, history = _seed_ready_projection(db, with_audit=mode == "rebuild", backup_root=tmp_path)
+        game_id, history = _seed_ready_projection(db, with_audit=audited, backup_root=tmp_path)
         row = db.query(DailyWorldProjection).one()
         row.story_patch_json = OBSERVED
         row.option_patches_json = {"0": GUESSED, "1": {}}
-        row.status = "applied" if mode == "applied" else "ready"
+        row.status = "applied" if mode in {"applied", "observed_rebuild"} else "ready"
+        if mode == "observed_rebuild":
+            row.coverage_json = {"observed_only": False, "applied_observed_only": True}
         db.commit()
     worker = DailyWorldProjectionService(session_factory=sessions, extraction_workers=1)
     worker.apply_ready_for_game(game_id)
     with sessions() as db:
         state = _latest_state(db, game_id)
     world = state["world_projection_state"]["world"]
-    assert world["location_updates"][0]["location"] == ("柜台" if mode == "ordinary" else "西街")
-    assert bool(world["commitment_updates"]) == (mode != "ordinary")
-    if mode == "rebuild":
+    assert world["location_updates"][0]["location"] == ("柜台" if observed else "西街")
+    assert bool(world["commitment_updates"]) is not observed
+    if audited:
         assert state["day_history"] == history
     set_feature(FLAG, False)
     assert worker.apply_ready_for_game(game_id) == 0
     with sessions() as db:
         assert _latest_state(db, game_id) == state
+
+
+def test_legacy_applied_snapshot_without_coverage_retains_the_chosen_patch():
+    row = SimpleNamespace(
+        projection_id=1, game_id=1, event_id="order", revision=1, day_index=0,
+        story_date="1934-09-23", source_hash="old", status="applied", created_at=None,
+        story_patch_json=OBSERVED, option_patches_json={"0": GUESSED},
+    )
+    state = PlayerState()
+    assert apply_world_projection_patch(state, projection_row_snapshot(row), 0)
+    assert state.world_projection_state["world"]["commitment_updates"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("stage", ["applied", "before_mark", "retry_mark", "rollback"])
+def test_rebuild_uses_the_first_materialization_policy(db_engine, enabled, stage):
+    sessions = sessionmaker(bind=db_engine)
+    with sessions() as db:
+        game_id, _ = _seed_ready_projection(db, with_audit=False)
+        row = db.query(DailyWorldProjection).one()
+        row.status = "ready"
+        row.story_patch_json = OBSERVED
+        row.option_patches_json = {"0": GUESSED, "1": {}}
+        row.coverage_json = {"observed_only": False, "option_count": 2}
+        db.commit()
+    worker = DailyWorldProjectionService(session_factory=sessions, extraction_workers=1)
+    if stage == "rollback":
+        set_feature(FLAG, not enabled)
+        with sessions() as db:
+            assert worker._apply_and_save_contiguous(db, game_id)[0] == 1
+            db.rollback()
+        with sessions() as db:
+            assert db.query(GameState).count() == 1
+            assert "applied_observed_only" not in db.query(DailyWorldProjection).one().coverage_json
+    set_feature(FLAG, enabled)
+    if stage in {"applied", "rollback"}:
+        assert worker.apply_ready_for_game(game_id) == 1
+    else:
+        # A crash can leave the projection ready after the state commit.
+        with sessions.begin() as db:
+            assert worker._apply_and_save_contiguous(db, game_id)[0] == 1
+    set_feature(FLAG, not enabled)
+    if stage == "retry_mark":
+        assert worker.apply_ready_for_game(game_id) == 0
+    with sessions.begin() as db:
+        row = db.query(DailyWorldProjection).one()
+        assert row.status == ("ready" if stage == "before_mark" else "applied")
+        saved = _latest_state(db, game_id)
+        first = saved["world_projection_state"]
+        assert bool(first["world"]["commitment_updates"]) is not enabled
+        assert len(first["applied_sources"]) == 1
+        saved["world_projection_state"] = default_world_projection_state()
+        db.add(GameState(game_id=game_id, week=0, age=25, state_json=saved))
+    assert worker.apply_ready_for_game(game_id) == 1
+    with sessions() as db:
+        assert _latest_state(db, game_id)["world_projection_state"] == first
+        row = db.query(DailyWorldProjection).one()
+        assert row.status == "applied" and row.option_patches_json["0"] == GUESSED
+        assert row.coverage_json["observed_only"] is False
+        assert row.coverage_json["option_count"] == 2
+        assert row.coverage_json["applied_observed_only"] is enabled
+
+
+@pytest.mark.parametrize("path", ["save", "receipt"])
+def test_choice_policy_survives_rebase_and_late_marking(db_engine, path):
+    sessions = sessionmaker(bind=db_engine)
+    with sessions() as db:
+        game_id, _ = _seed_ready_projection(db, with_audit=False)
+        db.query(DailyWorldProjection).one().event_id = "order"
+        db.commit()
+    worker, state, event = _setup((sessions, datetime.utcnow()), ready=True)
+    if path == "save":
+        previous = SessionLocal.kw["bind"]
+        SessionLocal.configure(bind=db_engine)
+        try:
+            _choose(worker, state, event, lambda picked: StateRepository().save_game_progress(game_id, picked))
+        finally:
+            SessionLocal.configure(bind=previous)
+    else:
+        # The worker can also find a durable receipt from a direct settlement.
+        _choose(worker, state, event)
+        with sessions.begin() as db:
+            db.add(GameState(game_id=game_id, week=0, age=25, state_json=state.to_dict()))
+
+    set_feature(FLAG, False)
+    with sessions() as db:
+        row = db.query(DailyWorldProjection).one()
+        assert row.status == "ready"
+        if path == "save":
+            assert row.coverage_json["applied_observed_only"] is True
+        first = _latest_state(db, game_id)["world_projection_state"]
+        assert first["applied_sources"][0]["applied_observed_only"] is True
+    assert worker.apply_ready_for_game(game_id) == 0
+    assert worker.apply_ready_for_game(game_id) == 0
+    projection = worker.lookup_choice_projection(
+        game_id=game_id, **state.day_history[0]["world_projection_identity"]
+    )
+    assert projection.status == "applied"
+    rebuilt = PlayerState()
+    assert apply_world_projection_patch(rebuilt, projection, 0, rebuilding=True)
+    assert rebuilt.world_projection_state == first
+    assert not rebuilt.world_projection_state["world"]["commitment_updates"]
+    with sessions() as db:
+        assert db.query(GameState).count() == 2
 
 
 @pytest.mark.parametrize("rewound", [False, True])

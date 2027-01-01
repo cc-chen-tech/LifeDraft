@@ -509,6 +509,7 @@ class StateRepository:
         from src.services.daily_world_projection_repair import (
             repair_projection_only_identities,
         )
+        from src.services.daily_world_projection_repository import DailyWorldProjectionRepository
 
         layer = player_state.world_projection_state
         rewind_state_id = layer.pop("rewind_from_state_id", None)
@@ -626,6 +627,7 @@ class StateRepository:
             player_state,
             rows,
             projection_only_identities=projection_only_identities,
+            record_policy=DailyWorldProjectionRepository(db).record_application_policy,
         )
 
     @staticmethod

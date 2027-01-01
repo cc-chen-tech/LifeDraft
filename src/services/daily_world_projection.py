@@ -429,7 +429,8 @@ class DailyWorldProjectionService:
         ]
         projection_only_identities = repair_projection_only_identities(session, game_id)
         batch = apply_contiguous_world_projections(
-            state, rows, projection_only_identities
+            state, rows, projection_only_identities,
+            record_policy=DailyWorldProjectionRepository(session).record_application_policy,
         )
         state_output = state.to_dict()
         marked = set(batch.rows_to_mark)

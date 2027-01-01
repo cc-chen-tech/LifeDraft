@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Sequence
 
 from config.feature_flags import get_feature
 from src.game.narrative_manager import NarrativeManager
@@ -278,6 +278,14 @@ def _apply_patch(adapter: _ProjectionStateAdapter, patch: WorldPatch) -> None:
     WorldModelUpdater.process_causal_updates(adapter, patch.causal_updates)
 
 
+def _applied_observed_only(projection: Any) -> bool | None:
+    # Extraction coverage describes the provider request, which may predate
+    # the player's choice and its application policy.
+    coverage = _field(projection, "coverage_json")
+    policy = coverage.get("applied_observed_only") if isinstance(coverage, Mapping) else None
+    return policy if isinstance(policy, bool) else None
+
+
 def apply_world_projection_patch(
     state: Any, projection: Any, option_index: int, *, rebuilding: bool = False
 ) -> bool:
@@ -329,9 +337,13 @@ def apply_world_projection_patch(
     # A delayed projection belongs to its source day, not the day it was applied.
     adapter = _ProjectionStateAdapter(previous, source["day_index"] // 7)
     _apply_patch(adapter, story_patch)
-    # A previously applied row or an audited rebuild retains its historical
-    # contract. An old ready row has not yet established any option outcome.
-    if status == "applied" or rebuilding or not get_feature("daily_projection_observed_only"):
+    observed_only = _applied_observed_only(projection)
+    if observed_only is None:
+        # Unmarked historical applications and repairs used the full patch.
+        observed_only = (
+            status != "applied" and not rebuilding and get_feature("daily_projection_observed_only")
+        )
+    if not observed_only:
         _apply_patch(adapter, option_patch)
     candidate_world = _sanitize_materialized_world(adapter.materialized_world())
     layer["world"] = {
@@ -347,6 +359,8 @@ def apply_world_projection_patch(
             **source,
             "source_hash": source_hash,
             "option_index": option_index,
+            # Leave full-patch receipts byte-compatible with legacy saves.
+            **({"applied_observed_only": True} if observed_only else {}),
         }
     )
     layer["applied_through_day_index"] = source["day_index"]
@@ -479,6 +493,7 @@ def recompute_projection_watermarks(
 def projection_row_snapshot(row: Any) -> Any:
     """Detach the fields needed after a short SQLAlchemy read transaction."""
 
+    coverage = _field(row, "coverage_json")
     return SimpleNamespace(
         projection_id=int(row.projection_id),
         game_id=int(row.game_id),
@@ -488,6 +503,7 @@ def projection_row_snapshot(row: Any) -> Any:
         story_date=row.story_date,
         source_hash=str(row.source_hash),
         status=str(row.status),
+        coverage_json=dict(coverage) if isinstance(coverage, Mapping) else {},
         story_patch_json=(
             dict(row.story_patch_json)
             if isinstance(row.story_patch_json, Mapping)
@@ -564,6 +580,8 @@ def apply_contiguous_world_projections(
     state: Any,
     rows: Sequence[Any],
     projection_only_identities: Collection[ProjectionOnlyIdentity] = (),
+    *,
+    record_policy: Callable[[Any, bool], None] | None = None,
 ) -> ProjectionApplyBatch:
     """Apply the unique settled/ready prefix without crossing any identity gap."""
 
@@ -573,6 +591,14 @@ def apply_contiguous_world_projections(
 
     applied_count = 0
     rows_to_mark: list[tuple[int, str]] = []
+
+    def queue_mark(row: Any, source: Mapping[str, Any]) -> None:
+        # The state commit and the later status update can be separated by a
+        # restart. Keep the first decision even when only the receipt survived.
+        if record_policy is not None and _applied_observed_only(row) is None:
+            record_policy(row, source.get("applied_observed_only") is True)
+        rows_to_mark.append((row.projection_id, row.source_hash))
+
     state_changed = False
     layer = state.world_projection_state
     applied_ledger = layer.get("applied_sources") or []
@@ -587,16 +613,17 @@ def apply_contiguous_world_projections(
         if record is None:
             continue
         selected = record.get("choice_option_index")
-        if any(
-            isinstance(source, Mapping)
-            and source.get("event_id") == row.event_id
-            and source.get("revision") == row.revision
-            and source.get("day_index") == row.day_index
-            and source.get("source_hash") == row.source_hash
-            and source.get("option_index") == selected
-            for source in applied_ledger
-        ):
-            rows_to_mark.append((row.projection_id, row.source_hash))
+        for source in applied_ledger:
+            if (
+                isinstance(source, Mapping)
+                and source.get("event_id") == row.event_id
+                and source.get("revision") == row.revision
+                and source.get("day_index") == row.day_index
+                and source.get("source_hash") == row.source_hash
+                and source.get("option_index") == selected
+            ):
+                queue_mark(row, source)
+                break
 
     while True:
         day_index = int(layer.get("applied_through_day_index", -1)) + 1
@@ -647,10 +674,8 @@ def apply_contiguous_world_projections(
         if changed:
             applied_count += 1
             state_changed = True
-        if row.status in {"ready", "ready_no_change"}:
-            marker = (row.projection_id, row.source_hash)
-            if marker not in rows_to_mark:
-                rows_to_mark.append(marker)
+            if row.status in {"ready", "ready_no_change"}:
+                queue_mark(row, layer["applied_sources"][-1])
 
     before_watermarks = deepcopy(layer)
     recompute_projection_watermarks(state, rows, projection_only_identities)
