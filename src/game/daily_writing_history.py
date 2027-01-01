@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 from itertools import groupby
 from operator import itemgetter
@@ -42,17 +43,21 @@ def _matches_source(day: Record, start: Optional[date]) -> bool:
     return True
 
 
+def _selected_option_text(day: Record) -> str:
+    index, options = day.get("choice_option_index"), day.get("options")
+    if type(index) is not int or not isinstance(options, list) or not 0 <= index < len(options):
+        return ""
+    option = options[index]
+    text = option.get("text") if isinstance(option, dict) else option
+    return text.strip() if isinstance(text, str) else ""
+
+
 def _selected_text(day: Record) -> str:
     choice = day.get("choice")
     if isinstance(choice, str):
         return choice.strip()
     if "choice_option_index" in day:
-        index, options = day["choice_option_index"], day.get("options")
-        if type(index) is not int or not isinstance(options, list) or not 0 <= index < len(options):
-            return ""
-        option = options[index]
-        text = option.get("text") if isinstance(option, dict) else option
-        return text.strip() if isinstance(text, str) else ""
+        return _selected_option_text(day)
     alias = day.get("choice_text") if "choice" not in day else ""
     return alias.strip() if isinstance(alias, str) else ""
 
@@ -205,6 +210,44 @@ def project_weekly_days(history: list[Record], state: Any) -> list[Record]:
     return result
 
 
+def history_with_pending_story(
+    history: list[Record], state: Any, index: int, story: str,
+) -> list[Record]:
+    """Include the pending story in the replay window without inventing a choice."""
+    result = []
+    for day in project_weekly_days(history, state):
+        if not isinstance(day, dict):
+            continue
+        if day.get("day_index") != index:
+            result.append(day)
+        elif _migrated_position(day, index) is not None:
+            # The synthetic day:N belongs to the calendar slot. Remove it only
+            # after matching the original, so both occurrences can be read.
+            result.append({key: value for key, value in day.items() if key != "event_id"})
+    result.append({"day_index": index, "event_description": story})
+    return result
+
+
+def _identical_receipts(copies: list[Record]) -> bool:
+    """Only coalesce complete, identical native rows. Never pick a winner."""
+    first = copies[0]
+    option = _selected_option_text(first)
+    choice = first.get("choice", option)
+    if not (
+        first.get("event_id") and type(first.get("revision")) is int
+        and first.get("story_date") and first.get("event_description")
+        and option and isinstance(choice, str) and choice.strip() == option
+    ):
+        return False
+    # JSON keeps booleans distinct from option numbers. Compare every field,
+    # including unselected options and the source of derived information.
+    try:
+        reference = json.dumps(first, sort_keys=True, allow_nan=False)
+        return all(json.dumps(r, sort_keys=True, allow_nan=False) == reference for r in copies[1:])
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
 def _has_daily_receipt(day: Record) -> bool:
     """A migrated weekly menu can settle beside a different legacy round."""
     identity = day.get("world_projection_identity")
@@ -238,6 +281,9 @@ def writing_days(timeline: Record, history: list[Record], state: Any = None) -> 
         # Anonymous mirrors may hold several actions. A named native day
         # has one choice, so a conflict cannot identify an accepted version.
         shared = len(rows) > 1 and any(row.get("event_id") for row in rows)
+        if shared and _identical_receipts(rows):
+            rows = rows[:1]
+            shared = False
         if shared:
             migrated, native = [], []
             for row in rows:

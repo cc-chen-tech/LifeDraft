@@ -494,13 +494,12 @@ class StoryGenerator:
                 return True
             if min(len(canonical_candidate), len(canonical_committed)) < 240:
                 continue
-            similarity = SequenceMatcher(
-                None,
-                canonical_candidate,
-                canonical_committed,
-                autojunk=False,
-            ).ratio()
-            if similarity >= 0.92:
+            # Choice promotion can hold a database lock. Avoid a full comparison
+            # when even an upper bound cannot reach the same replay threshold.
+            matcher = SequenceMatcher(None, canonical_candidate, canonical_committed, autojunk=False)
+            if matcher.real_quick_ratio() < 0.92 or matcher.quick_ratio() < 0.92:
+                continue
+            if matcher.ratio() >= 0.92:
                 return True
         return False
 

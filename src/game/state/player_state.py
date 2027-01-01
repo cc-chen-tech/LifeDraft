@@ -81,6 +81,14 @@ class PlayerState(
         if cleaned_data.get("last_round_full_story") is None:
             cleaned_data["last_round_full_story"] = ""
         player = cls(**cleaned_data)
+        layer = cleaned_data.get("world_projection_state")
+        if (
+            get_feature("daily_enrichment_history") and is_daily_timeline(player)
+            and isinstance(layer, dict)
+        ):
+            from src.game.daily_enrichment import preserve_receipt_conflicts
+
+            preserve_receipt_conflicts(player, layer)
         if weekly_source and is_daily_timeline(player):
             player._loaded_weekly_slot = (player.week, player.current_round)
         return player

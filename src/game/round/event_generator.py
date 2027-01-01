@@ -45,6 +45,7 @@ from src.ai.budgets import (
     resolve_option_length_requirement,
     resolve_prompt_length_requirement,
 )
+from src.ai.daily_replay import repeats_daily_story
 from src.ai.daily_scene import active_thread_source, recent_decisions
 from src.ai.generation_budget import get_generation_budget
 from src.ai.models import EventOption, GameEvent, StoryDeliveryNotice
@@ -52,7 +53,7 @@ from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.provider_attempts import AuxiliaryBudget
 from src.ai.story_exceptions import CurrentStoryRetained, GenerationFailureCode, StoryGenerationFailure
-from src.ai.story_validation import ValidationFinding
+from src.ai.story_validation import ValidationFinding, findings_from_legacy
 from src.game.daily_generation_intent import is_complete_daily_event, saved_daily_story
 from src.game.daily_timeline import is_daily_timeline, is_first_daily_day, narrative_week
 from src.game.narrative_manager import NarrativeManager
@@ -1421,6 +1422,18 @@ class RoundEventGenerator:
                             last_rejected_story = event_desc
                             last_validation_findings = []
                             continue
+
+                    if event_desc and repeats_daily_story(event_desc, state_dict):
+                        last_validation_error = (
+                            "正文与已保存的故事重复，请从当前日期推进新事件。"
+                            if self.language == "zh"
+                            else "The story duplicates a saved scene. Advance today's events."
+                        )
+                        last_validation_findings = findings_from_legacy(
+                            issues=[last_validation_error], warnings=[], source="repetition"
+                        )
+                        last_rejected_story = event_desc
+                        continue
 
                     options_data = data.get("options", [])
                     options = OptionGenerator._parse_candidate_options(
