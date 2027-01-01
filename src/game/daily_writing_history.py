@@ -287,6 +287,10 @@ def writing_days(timeline: Record, history: list[Record], state: Any = None) -> 
     today = timeline.get("day_index")
     if timeline.get("version") != 2 or type(today) is not int or today <= 0:
         return []
+    # A malformed start date must not disable the source date check while
+    # another consumer interprets the very same value as a calendar date.
+    if timeline.get("start_date") is not None and not isinstance(timeline["start_date"], str):
+        return []
     start = _start_date(timeline, today)
     days = [
         day for day in project_weekly_days(history, state)

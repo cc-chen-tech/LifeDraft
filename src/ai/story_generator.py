@@ -60,7 +60,7 @@ from src.ai.long_story_context import (
     prepend_history_prefix,
 )
 from src.ai.generation_budget import get_daily_generation_budget, get_generation_budget
-from src.ai.daily_scene import aftershock, daily_records, recent_decisions, writing_choice_outcome, writing_threads
+from src.ai.daily_scene import aftershock, daily_records, daily_review_context, recent_decisions, writing_choice_outcome, writing_threads
 from src.ai.models import GameEvent, StoryDeliveryNotice
 from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
@@ -2176,6 +2176,7 @@ class StoryGenerator:
                         character_settings=character_settings or {},
                         language=language,
                         original_prompt=review_prompt,
+                        daily_context=daily_review_context(player_state, language) if daily_mode else "",
                         revision_source=revision_source,
                         require_edit_confirmation=local_edit,
                         sys_prompt=sys_prompt,
@@ -2931,6 +2932,7 @@ class StoryGenerator:
         announce_retry: bool = True,
         revision_source: str = "",
         require_edit_confirmation: bool = True,
+        daily_context: str = "",
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2975,6 +2977,7 @@ class StoryGenerator:
             validation = validator.validate_story(
                 story_text=story_text,
                 revision_source=revision_source,
+                daily_context=daily_context,
                 require_edit_confirmation=require_edit_confirmation,
                 world_model=world_model,
                 player_state_dict=player_state,
@@ -3120,6 +3123,7 @@ class StoryGenerator:
                 repaired_validation = validator.validate_story(
                     story_text=retry_story,
                     revision_source=revision_source,
+                    daily_context=daily_context,
                     require_edit_confirmation=repeated_edit,
                     world_model=world_model,
                     player_state_dict=player_state,
