@@ -118,6 +118,59 @@ const github = {rest: {actions: {
     assert (result.returncode == 0) is allowed, result.stderr
 
 
+def test_backend_check_allows_full_suite_with_setup_and_report():
+    workflow = _release_workflow("backend-tests.yml")
+    job = workflow["jobs"]["test"]
+    assert int(job["timeout-minutes"]) >= 40
+    assert any("./test.sh full-backend" in step.get("run", "") for step in job["steps"])
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "unfinished"])
+def test_automatic_smoke_waits_for_slow_backend_and_never_ignores_it(outcome):
+    """Core E2E can finish more than 15 minutes before backend discovery."""
+    workflow = _release_workflow("deploy-production.yml")
+    gate = workflow["jobs"]["verify-ci"]["steps"][1]["with"]["script"]
+    gate = gate.replace("${{ github.event_name }}", "workflow_run")
+    gate = gate.replace("${{ steps.resolve.outputs.deploy_sha }}", "candidate")
+    budget = int(_release_workflow("backend-tests.yml")["jobs"]["test"]["timeout-minutes"])
+    # Execute the release step with a controlled clock and two GitHub pages
+    # in time: all other checks are green, backend is still testing.
+    harness = """
+const context = {repo: {}, payload: {workflow_run: {name: 'E2E Tests'}}};
+const core = {warning() {}, info() {}};
+const names = ['Backend Tests', 'Python Code Quality', 'Frontend Build', 'Frontend Code Quality',
+               'Frontend Tests', 'Coverage Report', 'CI', 'Wiki Check', 'E2E Tests'];
+let clock = 0;
+Date.now = () => clock;
+const setTimeout = (wake, ms) => { clock += ms; wake(); };
+const github = {rest: {actions: {listWorkflowRunsForRepo: async ({head_sha}) => {
+  if (head_sha !== 'candidate' || clock > (BUDGET + 5) * 60000) throw Error('invalid poll');
+  const runs = names.map(name => ({name, status: 'completed', event: 'push', conclusion: 'success'}));
+  if (clock < (BUDGET - 10) * 60000 || OUTCOME === 'unfinished') {
+    Object.assign(runs[0], {status: 'in_progress', conclusion: null});
+  } else {
+    runs[0].conclusion = OUTCOME;
+  }
+  return {data: {workflow_runs: runs}};
+}}}};
+(async () => { SCRIPT })().then(() => console.log('ready', clock))
+                          .catch(e => console.log(e.message, clock));
+"""
+    harness = harness.replace("BUDGET", str(budget)).replace("OUTCOME", json.dumps(outcome))
+    result = subprocess.run(
+        ["node", "-e", harness.replace("SCRIPT", gate)],
+        capture_output=True, text=True, check=True, timeout=10,
+    ).stdout.strip()
+    message, elapsed = result.rsplit(" ", 1)
+    assert (budget - 10) * 60_000 <= int(elapsed) <= (budget + 5) * 60_000
+    if outcome == "success":
+        assert message == "ready"
+    elif outcome == "failure":
+        assert "Required workflow(s) failed" in message and "Backend Tests" in message
+    else:
+        assert "Timed out" in message and "Backend Tests" in message
+
+
 def _release_workflow(name):
     # BaseLoader keeps YAML's "on" key, which safe_load interprets as True.
     return yaml.load(

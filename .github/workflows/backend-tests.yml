@@ -13,7 +13,8 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Full discovery can reach the old 30-minute limit before the last tests.
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
