@@ -110,8 +110,8 @@ def without_attributed_speech(
     return _ATTRIBUTED_SPEECH.sub(mask_speech, narrative)
 
 
-# Share the existing density check's action evidence. A second, independent
-# first-person action is not explained by a single inline excerpt.
+# Action cues are for the density check only. The excerpt's scope must not
+# depend on whether a later verb happens to be in this list.
 ZH_FIRST_PERSON_ACTION = re.compile(
     r"我(?:想|觉得|认为|决定|走|看|说|听|感到|发现|知道|明白|记得|需要|必须|应该|可以|能|会|要|把|被|在|从|向|对|给|跟|和)"
 )
@@ -120,6 +120,9 @@ _ZH_FIRST_PERSON = re.compile(
     r"""(?:^|[\s。，！？；：…,.;:!?“”‘’「」『』"'()（）【】\[\]《》<>{}])我"""
 )
 _ZH_SENTENCE = re.compile(r"[。！？\r\n]")
+# An immediately adjacent caption can identify the subject of a picture
+# (…，是我…的…). It must stay on the same line, without a new subject.
+_ZH_INLINE_COMPLEMENT = re.compile(r"[^我。！？\r\n]*[。！？][^我。！？\r\n]*[，,]是我[^我，,。！？\r\n]+的")
 
 
 def chinese_first_person_evidence(
@@ -132,12 +135,11 @@ def chinese_first_person_evidence(
     if not match:
         return "none"
     before = narrative[:match.end() - 1].rstrip(" \t\u3000")
+    complement = _ZH_INLINE_COMPLEMENT.match(narrative, match.end())
+    end = complement.end() if complement else match.end()
     if (
         not _ZH_WRITTEN_LEAD.search(before)
-        or _ZH_FIRST_PERSON.search(narrative, match.end())
-        or re.search(r"[—–]我", narrative)
-        or ZH_FIRST_PERSON_ACTION.search(before)
-        or ZH_FIRST_PERSON_ACTION.search(narrative, match.end())
+        or "我" in before or "我" in narrative[end:]
         or re.search(r"""[“”‘’「」『』"']""", narrative)
     ):
         return "direct"
@@ -151,7 +153,7 @@ def chinese_first_person_evidence(
         name for name in people if isinstance(name, str) and 2 <= len(name) <= 8 and "我" not in name
     )
     preceding = _ZH_SENTENCE.split(before)[:-1]
-    following = _ZH_SENTENCE.split(narrative[match.end():])[1:]
+    following = _ZH_SENTENCE.split(narrative[end:])[1:]
 
     def anchored(part: list[str]) -> bool:
         return any(

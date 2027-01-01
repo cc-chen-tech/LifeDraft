@@ -119,6 +119,9 @@ def test_independent_narration_can_begin_in_a_subordinate_clause():
     "旁白：我在这里住过三年。",
     "她低头看，上面写着：我想出去。\n——我走出门口。",
     "她低头看，上面写着：我想出去。随后我走出门口。",
+    "她低头看，上面写着：我想出去。她把相册收起。门口，是我遗失的行李。",
+    "她低头看，上面写着：我想出去。\n门口，是我遗失的行李。",
+    "她低头看，上面写着：我想出去。照片里，是我小时候的样子。随后我推开房门。",
     "她低头看，上面写着：我想出去'。",
     "她低头看，上面写着：我想出去。她没能拦住我，过了一会我走出大门。",
     "“那就这样。”：我推开门。",
@@ -155,3 +158,22 @@ def test_caption_does_not_veto_an_expert_chapter_or_consume_another_attempt():
     assert [option.text for option in event.options] == ["把底片交给船厂", "联系当年的船长", "把照片挂在橱窗里"]
     assert tracker.prose_calls == tracker.option_calls == 1
     assert len(calls) == tracker.total_calls == 3
+
+
+@pytest.mark.parametrize("other", [
+    "随后我推开房门。", "于是我跑回家。", "接着我抬起头。", "转眼间我摘下帽子。",
+])
+@pytest.mark.parametrize("position", ["before", "next", "after", "paragraph"])
+def test_caption_does_not_explain_an_independent_narrator(other, position):
+    lead = "她翻开一张旧照片。窗外雨还在下。"
+    caption = "她低头看，上面写着：我想出去。"
+    close = "她把照片收了起来。"
+    story = {
+        "before": other + lead + caption + close,
+        "next": lead + caption + other + close,
+        "after": lead + caption + close + other,
+        "paragraph": lead + caption + "\n" + other + close,
+    }[position]
+    result = QuickValidator().validate(story)
+    assert not result.passed
+    assert any(item.code == "FIRST_PERSON_NARRATION" for item in result.findings)
