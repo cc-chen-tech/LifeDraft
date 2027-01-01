@@ -485,9 +485,10 @@ def format_length_guard(budget: NarrativeBudget, *, measured: Optional[int] = No
             "删去次要细节和重复，保留设定允许的人物、关键行动和结尾。"
             if measured is not None else ""
         )
+        scope = "保留必要转场，完整收束。" if budget.listening else "聚焦一个场景，完整收束。"
         return (
             f"{correction}正文以约{aim}字为目标，含标点、忽略空白，"
-            f"绝不超过{band.target_max}字。聚焦一个场景，完整收束。"
+            f"绝不超过{band.target_max}字。{scope}"
         )
     correction = (
         f"The draft contains {measured} words. Cut at least {measured - band.target_max} words. "

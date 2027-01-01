@@ -33,7 +33,10 @@ def draft_correction(story: str, budget: NarrativeBudget) -> str:
     if budget.listening:
         return (
             correction + "\n保留今天的核心行动、回应、后果和原定结尾。"
-            "删去复述或重复查问，按语意自然分段，段落间留空行。"
+            "先合并多次问答中相同的意思，把准备、赶路和反复摆弄物件的动作一笔带过。"
+            "在冲突发生处保留有决定作用的原话，余下的转述。"
+            "核对谁亲手做了什么、先决条件、时间与物品去向。不要把提议改成事实。"
+            "按语意自然分段，段落间留空行。"
         )
     # A per-paragraph goal discourages copying the entire draft a line at a time.
     per_paragraph = budget.length.revision_target // 4
