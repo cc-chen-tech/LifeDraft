@@ -52,9 +52,13 @@ def _check_quoted_boundary(decoder: json.JSONDecoder, text: str, start: int, end
     raise ValueError("Overlapping prose and consistency object")
 
 
+def _invalid_json_number(value: str) -> None:
+    raise ValueError("Invalid JSON number in consistency response")
+
+
 def _review_object(response: str) -> Dict[str, Any]:
     """Accept commentary around one decision, never unwrap or select among competing reviews."""
-    decoder = json.JSONDecoder(object_pairs_hook=_review_fields)
+    decoder = json.JSONDecoder(object_pairs_hook=_review_fields, parse_constant=_invalid_json_number)
     data = None
     offset = 0
     while True:
@@ -153,7 +157,7 @@ class ConsistencyValidator:
     temporal, commitment, causal, and fabrication.
     """
 
-    def __init__(self, client):
+    def __init__(self, client: Any) -> None:
         """
         Initialize the validator.
 

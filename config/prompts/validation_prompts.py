@@ -279,6 +279,8 @@ def get_consistency_validation_prompt(
 2. **career（职业一致性）**：提到的职位、工作内容、职级是否与记录一致？
 3. **personality（性格一致性）**：人物行为是否严重偏离已知性格设定？若性格有所变化，故事中是否有合理的草蛇灰线铺垫？
 4. **temporal（时间一致性）**：时间、季节、日期描述是否自洽？
+   - 先区分约定时间、实际发生时间和不可违反的时间限制。约定不等于实况。赴约者提前到场或彼此提前碰面，不代表改约。履约期限也不要求卡点完成。
+   - 先核对是否为同一件事、同一时间基准。只有确有互斥的事实或违反明确硬限制，才把时间冲突判为 CRITICAL。区分已有交代的失约或改期。证据不足不要求重写。
 5. **commitment（承诺一致性）**：是否遗忘了到期的承诺/约定？若承诺被违背，是否有合理的解释？
    - ★重要：如果承诺标记为"关键承诺，待兑现"（critical），表示这是重要剧情承诺，故事应该有所体现或处理
    - 如果故事确实处理了承诺（兑现、违背、或协商变更），不应报告为问题
@@ -355,6 +357,8 @@ def get_consistency_validation_prompt(
 2. **career**: Are mentioned positions, job duties, and ranks consistent with records?
 3. **personality**: Do character behaviors severely deviate from known personality settings? If personality changes, is there reasonable foreshadowing?
 4. **temporal**: Are time, season, and date descriptions self-consistent?
+   - Distinguish a scheduled time, the actual event and a binding time restriction. Arriving or meeting early does not by itself change an appointment. A deadline allows earlier completion.
+   - Compare the same event on the same clock. A CRITICAL temporal conflict requires mutually exclusive facts or a clear hard boundary violation. Account for explained delays and changes of plan. Do not request a rewrite on uncertain evidence.
 5. **commitment**: Are due commitments/agreements forgotten? If broken, is there reasonable explanation?
 6. **causal**: Are expected causal consequences ignored? Do previous actions have reasonable follow-up effects?
 7. **fabrication**: Does the story mention past events that **directly contradict** explicitly established facts in context/constraints?
