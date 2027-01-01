@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 from sqlalchemy import func
 from sqlalchemy.orm import Session, aliased
 
-from src.database.game_repository import saved_story_settings
+from src.database.game_repository import game_chapter_length, saved_story_settings
 from src.database.collection_snapshot import (
     CollectionImageRef,
     CardVisibility,
@@ -118,6 +118,7 @@ class SavePointRepository:
                 raise StaleGameState("stale_save_point")
 
             # 创建存档点
+            player_state.daily_chapter_length = game_chapter_length(game)
             save_point = new_game_state(
                 db, game_id=game_id,
                 week=player_state.week,
@@ -229,7 +230,9 @@ class SavePointRepository:
                 _source_digest(point.state_json, images),
                 snapshot_digest(settings), *decode_collection_state(images),
             )
-            data = {**point.state_json, "_game_id": source.game_id, **settings}
+            data = {**point.state_json, "_game_id": source.game_id}
+            data.pop("daily_chapter_length", None)
+            data.update(settings)
             data.pop("collection_images", None)  # Only the separate server-owned column is authoritative.
             if point.is_save_point is True:
                 data["_loaded_save_point_state_id"] = state_id

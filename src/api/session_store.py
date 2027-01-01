@@ -226,21 +226,29 @@ class SessionStore:
             return current is not None and not current.is_expired and current.preview is not None
 
     def get(
-        self, game_id: int, user_id: Optional[int] = None
+        self, game_id: int, user_id: Optional[int] = None, *, blocking: bool = True,
     ) -> Optional[GameLoopSession]:
-        """Get a session if it exists and is not expired."""
-        self._maybe_cleanup()
+        """Get an unexpired session. Nonblocking reads skip unrelated cleanup."""
+        if blocking:
+            self._maybe_cleanup()
         key = self.make_key(game_id, user_id)
-        with self._lock:
+        if not self._lock.acquire(blocking=blocking):
+            raise BlockingIOError("session_registry_busy")
+        try:
             session = self._sessions.get(key)
             if session is None:
                 return None
             if session.is_expired:
-                self._retire_locked(key)
+                if blocking:
+                    self._retire_locked(key)
+                elif not self._try_retire_locked(key, session):
+                    raise BlockingIOError("session_retirement_busy")
                 logger.info(f"Session expired: {key}")
                 return None
             session.touch()
             return session
+        finally:
+            self._lock.release()
 
     def put(
         self,
@@ -327,17 +335,10 @@ class SessionStore:
 
         retry_delay = 0.002
         while True:
-            with self._lock, ExitStack() as held:
+            with self._lock:
                 if self._sessions.get(key) is not owner or owner.event_generation is not attachment:
                     return False
-                # Same order as _retire_locked. Never wait while holding the registry.
-                for lock in (owner.commit_lock, getattr(owner.game_loop, "_period_commit_lock", None)):
-                    if lock is not None:
-                        if not lock.acquire(blocking=False):
-                            break
-                        held.callback(lock.release)
-                else:
-                    self._retire_locked(key)
+                if self._try_retire_locked(key, owner):
                     return True
             # Cancelling to_thread cannot stop a worker blocked on a commit lock.
             # Back off outside all locks and recheck the attachment on every wake.
@@ -407,6 +408,17 @@ class SessionStore:
             return sum(1 for s in self._sessions.values() if not s.is_expired)
 
     # ---- internal ----
+
+    def _try_retire_locked(self, key: str, owner: GameLoopSession) -> bool:
+        # Same order as _retire_locked. Never wait while holding the registry.
+        with ExitStack() as held:
+            for lock in (owner.commit_lock, getattr(owner.game_loop, "_period_commit_lock", None)):
+                if lock is not None:
+                    if not lock.acquire(blocking=False):
+                        return False
+                    held.callback(lock.release)
+            self._retire_locked(key)
+            return True
 
     def _retire_locked(self, key: str) -> None:
         # A worker can hold the old wrapper after logout, restore or eviction.

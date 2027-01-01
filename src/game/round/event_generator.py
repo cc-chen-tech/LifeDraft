@@ -54,6 +54,7 @@ from src.ai.option_generator import OptionGenerator
 from src.ai.provider_attempts import AuxiliaryBudget
 from src.ai.story_exceptions import CurrentStoryRetained, GenerationFailureCode, StoryGenerationFailure
 from src.ai.story_validation import ValidationFinding, findings_from_legacy
+from src.game.daily_chapter_length import daily_chapter_length
 from src.game.daily_generation_intent import is_complete_daily_event, saved_daily_story
 from src.game.daily_timeline import is_daily_timeline, is_first_daily_day, narrative_week
 from src.game.narrative_manager import NarrativeManager
@@ -94,13 +95,17 @@ def _parse_scheduled_response(text: str) -> Optional[dict[str, Any]]:
 
 
 def apply_daily_event_metadata(
-    event: GameEvent, player_state: Any, *, language: str = "zh"
+    event: GameEvent, player_state: Any, *, language: str = "zh", resume: bool = False
 ) -> GameEvent:
     """Stamp every daily event path, including scheduled-event fast paths."""
     from src.game.daily_transition import prepare_daily_option_transitions
 
     if is_daily_timeline(player_state):
         timeline = player_state.timeline
+        length = daily_chapter_length(
+            player_state, language, published_story=event.event_description if resume else None
+        )
+        event.published_chapter_length = "listen" if length == "listen" else None
         event.options = prepare_daily_option_transitions(
             event.options, player_state, language=language
         )
@@ -394,11 +399,11 @@ class RoundEventGenerator:
         settings = getattr(player_state, "character_settings", {}) or {}
         return {person["name"] for person in extract_required_key_people(settings)}
 
-    def _round_tracker(self, *, daily: bool = False) -> GenerationCallTracker:
+    def _round_tracker(self, *, daily: bool = False, state: Any = None) -> GenerationCallTracker:
         quality = getattr(self.ai_generator, "quality_level", None) or "expert"
         budget = resolve_narrative_budget(
             NarrativeKind.ROUND, GenerationOperation.GENERATE,
-            str(getattr(quality, "value", quality)), self.language,
+            str(getattr(quality, "value", quality)), self.language, daily_state=state,
         )
         return GenerationCallTracker(round_provider_budget(budget, daily=daily))
 
@@ -581,7 +586,7 @@ class RoundEventGenerator:
                         note_option_fallback(1)
                     if source is not None:
                         event = self._with_weekly_source(event, source)
-                    event = self._prepare_new_menu(event, player_state)
+                    event = self._prepare_new_menu(event, player_state, resume=True)
 
                     self._current_event = event
                     player_state.current_event_data = event.model_dump()
@@ -623,7 +628,7 @@ class RoundEventGenerator:
                             generated_event.delivery_notice = notice
                     if source is not None:
                         generated_event = self._with_weekly_source(generated_event, source)
-                    generated_event = self._prepare_new_menu(generated_event, player_state)
+                    generated_event = self._prepare_new_menu(generated_event, player_state, resume=True)
 
                     # ★ Cache the generated options
                     if session and generated_event.options:
@@ -734,7 +739,9 @@ class RoundEventGenerator:
             # 步骤1: 尝试生成新人物（存入待引入队列，不立即引入）
             # Share the round deadline. HTTP retries use the person's existing
             # correction allowance without consuming prose or validation calls.
-            generation_tracker = self._round_tracker(daily=is_daily_timeline(player_state))
+            generation_tracker = self._round_tracker(
+                daily=is_daily_timeline(player_state), state=player_state
+            )
             with AuxiliaryBudget.optional(generation_tracker, RELATIONSHIP_PERSON_ATTEMPTS).active():
                 self.character_introduction_service.maybe_generate_new_character(
                     probability=0.08
@@ -927,9 +934,9 @@ class RoundEventGenerator:
             self._clear_generating_flag()
             raise StoryGenerationFailure(f"Round event generation failed: {e}") from e
 
-    def _prepare_new_menu(self, event: GameEvent, state: Any) -> GameEvent:
+    def _prepare_new_menu(self, event: GameEvent, state: Any, *, resume: bool = False) -> GameEvent:
         if is_daily_timeline(state):
-            return apply_daily_event_metadata(event, state, language=self.language)
+            return apply_daily_event_metadata(event, state, language=self.language, resume=resume)
 
         # Only revision 1 accepts a weekly click without a source. A previous
         # menu may already have been shown even if its options are now missing.
@@ -1324,7 +1331,7 @@ class RoundEventGenerator:
             last_rejected_story = ""
             format_retry = False
             last_validation_findings: list[ValidationFinding] = []
-            generation_tracker = self._round_tracker()
+            generation_tracker = self._round_tracker(state=player_state)
             execution_budget = generation_tracker.budget
             quality_level = execution_budget.quality_level
             narrative_budget = (
@@ -1675,7 +1682,7 @@ class RoundEventGenerator:
         raw_quality = getattr(self.ai_generator, "quality_level", None) or "expert"
         quality_level = str(getattr(raw_quality, "value", raw_quality))
         length_requirement = resolve_prompt_length_requirement(
-            NarrativeKind.ROUND, quality_level, language, daily=daily_mode
+            NarrativeKind.ROUND, quality_level, language, daily=daily_mode, daily_state=player_state
         )
         option_length_requirement = resolve_option_length_requirement(language)
         example_options: list[dict[str, Any]] = []

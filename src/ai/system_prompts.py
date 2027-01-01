@@ -76,6 +76,11 @@ STORY_NOVELIST_ZH = (
     + "请根据用户的要求写一段生动的故事，只返回故事文本，不要任何JSON格式。\n"
     + _NOVELIST_PROSE_ZH
 )
+STORY_CHAPTER_ZH = (
+    _NOVELIST_RULES_ZH
+    + "请为中文有声连载写完整一章，篇幅以本章要求为准。只返回故事正文，不要任何JSON格式。\n"
+    + _NOVELIST_PROSE_ZH
+)
 STORY_NOVELIST_EN = (
     _NOVELIST_RULES_EN
     + "Write a vivid story based on user requirements. Return only the story text, no JSON format. "
@@ -261,6 +266,7 @@ NARRATIVE_SUMMARY_EN = "You are a narrative writer. Return only the summary text
 
 _PROMPT_REGISTRY = {
     "story_novelist": (STORY_NOVELIST_ZH, STORY_NOVELIST_EN),
+    "story_chapter": (STORY_CHAPTER_ZH, STORY_NOVELIST_EN),
     "scheduled_event": (SCHEDULED_EVENT_ZH, SCHEDULED_EVENT_EN),
     "option_generator": (OPTION_GENERATOR_ZH, OPTION_GENERATOR_EN),
     "story_compressor": (STORY_COMPRESSOR_ZH, STORY_COMPRESSOR_EN),
@@ -294,6 +300,7 @@ _PROFESSIONAL_RISK_GUARDRAIL_EN = (
 )
 _PROFESSIONAL_RISK_PROMPTS = {
     "story_novelist",
+    "story_chapter",
     "scheduled_event",
     "story_continuation",
     "story_rewriter",

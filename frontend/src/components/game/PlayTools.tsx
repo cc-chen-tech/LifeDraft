@@ -7,6 +7,7 @@ import {
   Check,
   ChevronDown,
   FileText,
+  Headphones,
   History,
   ImageIcon,
   Loader2,
@@ -23,6 +24,9 @@ import { BinarySettingRow } from "@/components/game/BinarySettingRow";
 import { MobileActionDock } from "@/components/story101/MobileActionDock";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import api from "@/lib/api";
+import { useSessionStore } from "@/stores/useSessionStore";
+import { useUIStore } from "@/stores/useUIStore";
 import {
   Sheet,
   SheetContent,
@@ -89,6 +93,50 @@ const QUALITY_OPTIONS: readonly {
 
 const toolRowClassName =
   "w-full justify-start px-1 font-normal";
+
+function DailyChapterLengthSetting() {
+  const preference = useSessionStore((state) => state.dailyChapterLength);
+  const begin = useSessionStore((state) => state.beginDailyChapterLengthChange);
+  const english = useUIStore((state) => state.language === "en");
+  if (!preference) return null;
+
+  const checked = preference.value === "listen";
+  const saving = preference.status === "saving";
+
+  async function save(enabled: boolean) {
+    const value = enabled ? "listen" : "standard";
+    const write = begin(value);
+    if (!write) return;
+    try {
+      const result = await api.games.updateSettings(write.gameId, { daily_chapter_length: value });
+      write.finish(result.success);
+    } catch {
+      write.finish(false);
+    }
+  }
+
+  return (
+    <>
+      <BinarySettingRow
+        className="mt-5"
+        label={english ? "Long chapters · About 10 min" : "长篇 · 约 10 分钟"}
+        description={english
+          ? "Estimated at 1× speed. Applies from the next newly generated chapter. Generation may take longer and cost more."
+          : "按 1 倍速估算。下次生成新章节时生效，生成时间和消耗可能增加。"}
+        checked={checked}
+        disabled={saving}
+        stateLabel={saving ? (english ? "Saving…" : "保存中…") : english ? (checked ? "On" : "Off") : undefined}
+        icon={<Headphones className="h-4 w-4 shrink-0 text-[var(--text-primary)]" aria-hidden="true" />}
+        onChange={(event) => void save(event.currentTarget.checked)}
+      />
+      {preference.status === "error" && (
+        <p role="alert" className="text-xs leading-5 text-[var(--danger-foreground)]">
+          {english ? "Couldn’t save the chapter length. Try again." : "篇幅设置保存失败，请重试。"}
+        </p>
+      )}
+    </>
+  );
+}
 
 export function PlayTools({
   isSaving,
@@ -370,6 +418,8 @@ export function PlayTools({
                     })}
                   </div>
                 </fieldset>
+
+                {isDailyTimeline && <DailyChapterLengthSetting />}
 
                 <fieldset className="mt-5">
                   <legend className="sr-only">叙事风格</legend>

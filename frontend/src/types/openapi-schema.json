@@ -865,7 +865,7 @@
           "Games"
         ],
         "summary": "Update Game Settings",
-        "description": "★ 更新游戏设置（如 constraint_level）。",
+        "description": "Persist game-scoped settings without creating a story revision.",
         "operationId": "update_game_settings_api_games__game_id__settings_patch",
         "security": [
           {
@@ -6918,6 +6918,21 @@
             "title": "Constraint Level",
             "default": "expert"
           },
+          "daily_chapter_length": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "standard",
+                  "listen"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Chapter Length"
+          },
           "narrative_style_id": {
             "anyOf": [
               {
@@ -10059,6 +10074,21 @@
               }
             ],
             "title": "Constraint Level"
+          },
+          "daily_chapter_length": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "standard",
+                  "listen"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Chapter Length"
           }
         },
         "type": "object",

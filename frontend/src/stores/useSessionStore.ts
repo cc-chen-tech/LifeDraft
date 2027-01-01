@@ -13,6 +13,7 @@
 import { create } from "zustand";
 import type {
   GameStateResponse,
+  DailyChapterLength,
   GameEvent,
   PlayerState,
   GameProgress,
@@ -188,6 +189,23 @@ export function rejectPendingLoad(gameId: number): number {
   return sessionLoadRequest;
 }
 
+interface ChapterPreference {
+  value: DailyChapterLength;
+  status: "idle" | "saving" | "error";
+}
+
+export function savedChapterLength(value: unknown): ChapterPreference | null {
+  return value === "standard" || value === "listen" ? { value, status: "idle" } : null;
+}
+
+// A state read started before or during a write must not undo the newer choice.
+function chapterLengthUpdate(start: SessionState, current: SessionState, value: unknown) {
+  const previous = start.dailyChapterLength;
+  if (previous !== current.dailyChapterLength || previous?.status === "saving") return {};
+  const saved = savedChapterLength(value);
+  return saved?.value === previous?.value ? {} : { dailyChapterLength: saved };
+}
+
 export interface SessionState {
   completedLoad?: number;
   // Game session
@@ -200,6 +218,11 @@ export interface SessionState {
 
   // ★ 游戏设置
   enableSceneImage: boolean;
+  dailyChapterLength: ChapterPreference | null;
+  beginDailyChapterLengthChange: (value: DailyChapterLength) => {
+    gameId: number;
+    finish: (success: boolean) => void;
+  } | undefined;
   constraintLevel: "fast" | "expert" | "master";
 
   // Actions
@@ -241,16 +264,41 @@ export const useSessionStore = create<SessionState>()(
     roundInfo: null,
     isGameOver: false,
     enableSceneImage: true,
+    dailyChapterLength: null,
     constraintLevel: "expert",
 
     // Actions
-    setGameId: (gameId) => set({ gameId }),
-    setGameSession: (gameId, sessionId) => set({ gameId, sessionId }),
+    setGameId: (gameId) => set((state) => ({
+      gameId,
+      dailyChapterLength: state.gameId === gameId ? state.dailyChapterLength : null,
+    })),
+    setGameSession: (gameId, sessionId) => set((state) => ({
+      gameId, sessionId,
+      dailyChapterLength: state.gameId === gameId ? state.dailyChapterLength : null,
+    })),
+
+    beginDailyChapterLengthChange: (value) => {
+      const { gameId, dailyChapterLength: saved } = get();
+      if (!gameId || !saved || saved.status === "saving" || saved.value === value) return;
+      const pending: ChapterPreference = { value: saved.value, status: "saving" };
+      set({ dailyChapterLength: pending });
+      return {
+        gameId,
+        finish(success) {
+          if (get().gameId !== gameId || get().dailyChapterLength !== pending) return;
+          set({ dailyChapterLength: success
+            ? { value, status: "idle" }
+            : { value: saved.value, status: "error" },
+          });
+        },
+      };
+    },
 
     loadGameState: async (gameId, canCommit) => {
       console.log(`[loadGameState] Loading game ${gameId}...`);
       const load = { gameId, request: ++sessionLoadRequest };
       pendingLoad = load;
+      const start = get();
       const state: GameStateResponse = await api.games.load(gameId);
       if (pendingLoad !== load || (canCommit && !canCommit())) {
         return { event: null, storyText: "", superseded: true };
@@ -267,6 +315,9 @@ export const useSessionStore = create<SessionState>()(
 
       set({
         gameId: state.game_id,
+        ...(start.gameId === state.game_id && get().gameId === state.game_id
+          ? chapterLengthUpdate(start, get(), state.daily_chapter_length)
+          : { dailyChapterLength: savedChapterLength(state.daily_chapter_length) }),
         completedLoad: load.request,
         playerState,
         progress: state.progress,
@@ -287,7 +338,8 @@ export const useSessionStore = create<SessionState>()(
     },
 
     syncState: async (options) => {
-      const gameId = options?.gameId ?? get().gameId;
+      const start = get();
+      const gameId = options?.gameId ?? start.gameId;
       const isCurrentRequest = () =>
         !options?.signal?.aborted && get().gameId === gameId;
       const canCommit = () => isCurrentRequest() && (options?.canCommit?.() ?? true);
@@ -328,6 +380,7 @@ export const useSessionStore = create<SessionState>()(
               console.warn("[syncState] Game no longer exists in database, clearing local state...");
               set({
                 gameId: null,
+                dailyChapterLength: null,
                 playerState: null,
                 progress: null,
                 roundInfo: null,
@@ -344,7 +397,7 @@ export const useSessionStore = create<SessionState>()(
       const event = recoverCurrentEvent(rawEvent, state.player_state?.save_branch);
 
       const currentState = get();
-      const updates: Partial<SessionState> = {};
+      const updates: Partial<SessionState> = chapterLengthUpdate(start, currentState, state.daily_chapter_length);
 
       const playerState = stripRetiredWealthKeys(state.player_state) as PlayerState;
       if (
@@ -417,7 +470,7 @@ export const useSessionStore = create<SessionState>()(
       }
 
       const currentState = get();
-      const updates: Partial<SessionState> = {};
+      const updates: Partial<SessionState> = chapterLengthUpdate(start, currentState, state.daily_chapter_length);
 
       const playerState = stripRetiredWealthKeys(state.player_state) as PlayerState;
       if (
@@ -455,6 +508,7 @@ export const useSessionStore = create<SessionState>()(
     resetSession: () =>
       set({
         gameId: null,
+        dailyChapterLength: null,
         sessionId: null,
         playerState: null,
         progress: null,

@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, Field
 
+from src.game.daily_chapter_length import DailyChapterLength
 from src.services.narration_controls import SpeechControls
 from src.api.input_limits import (
     CUSTOM_ACTION_MAX_CHARS,
@@ -80,6 +81,7 @@ class GameStateResponse(BaseModel):
     current_event: Optional[Dict[str, Any]] = None
     timeline: Optional[Dict[str, Any]] = None
     constraint_level: str = "expert"
+    daily_chapter_length: Optional[DailyChapterLength] = None
     narrative_style_id: Optional[str] = None
     narrative_style_name: Optional[str] = None
 
@@ -194,6 +196,7 @@ class GenerateAttributesRequest(BaseModel):
 
 class UpdateGameSettingsRequest(BaseModel):
     constraint_level: Optional[str] = None
+    daily_chapter_length: Optional[DailyChapterLength] = None
 
 
 class UpdateCharacterSettingsRequest(BaseModel):

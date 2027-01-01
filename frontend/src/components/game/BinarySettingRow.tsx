@@ -1,4 +1,4 @@
-import type { ChangeEventHandler, ReactNode } from "react";
+import { useId, type ChangeEventHandler, type ReactNode } from "react";
 
 import { cn } from "@/lib/utils";
 
@@ -6,6 +6,8 @@ interface BinarySettingRowProps {
   label: string;
   description: string;
   checked: boolean;
+  disabled?: boolean;
+  stateLabel?: string;
   onChange: ChangeEventHandler<HTMLInputElement>;
   icon?: ReactNode;
   className?: string;
@@ -15,10 +17,13 @@ export function BinarySettingRow({
   label,
   description,
   checked,
+  disabled = false,
+  stateLabel = checked ? "已开启" : "已关闭",
   onChange,
   icon,
   className,
 }: BinarySettingRowProps) {
+  const descriptionId = useId();
   return (
     <label
       data-state={checked ? "on" : "off"}
@@ -26,12 +31,15 @@ export function BinarySettingRow({
         "flex min-h-[4.5rem] cursor-pointer items-center justify-between gap-4 px-0 py-2 text-sm",
         "transition-colors hover:bg-[var(--surface-subtle)]",
         "has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--ring)]",
+        disabled && "cursor-wait",
         className,
       )}
     >
       <input
         type="checkbox"
         aria-label={label}
+        aria-describedby={descriptionId}
+        disabled={disabled}
         checked={checked}
         onChange={onChange}
         className="sr-only"
@@ -43,8 +51,8 @@ export function BinarySettingRow({
           <span className="block font-medium text-[var(--text-primary)]">
             {label}
           </span>
-          <span className="mt-0.5 block text-xs leading-5 text-[var(--text-secondary)]">
-            {checked ? "已开启" : "已关闭"} · {description}
+          <span id={descriptionId} className="mt-0.5 block text-xs leading-5 text-[var(--text-secondary)]">
+            {stateLabel} · {description}
           </span>
         </span>
       </span>

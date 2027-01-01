@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { useSceneImageStore } from "@/stores/useSceneImageStore";
 import { useGameStore } from "@/stores/useGameStore";
 import { useEventStore } from "@/stores/useEventStore";
-import { prepareGameSnapshot, useSessionStore } from "@/stores/useSessionStore";
+import { prepareGameSnapshot, savedChapterLength, useSessionStore } from "@/stores/useSessionStore";
 import { useHydration } from "@/hooks/useHydration";
 import { games } from "@/lib/api";
 import type { EventOption } from "@/lib/types";
@@ -365,6 +365,7 @@ export function usePlayGame() {
               progress: state.progress,
               roundInfo: state.round_info,
               constraintLevel: state.constraint_level || "expert",
+              dailyChapterLength: savedChapterLength(state.daily_chapter_length),
             });
             useEventStore.setState({
               currentEvent: event

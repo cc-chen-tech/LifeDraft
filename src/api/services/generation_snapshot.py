@@ -27,6 +27,7 @@ from src.database.models import Game, GameState, SessionLocal
 from src.database.save_point_repository import snapshot_digest
 from src.database.singletons import get_game_db
 from src.database.state_repository import StaleGameState, gameplay_snapshot
+from src.game.daily_chapter_length import daily_chapter_length
 from src.game.daily_enrichment import settled_record_identity
 from src.game.daily_generation_intent import is_complete_daily_event, pending_daily_choices
 from src.game.daily_timeline import is_daily_timeline, normalize_daily_timeline
@@ -37,6 +38,10 @@ from src.game.state import PlayerState
 from src.game.story_edit import StoryEditConflict, require_source_event, story_source_digest
 
 STALE = "故事版本已更新，请重新读取已保存的章节。"
+
+
+class ChapterLengthChanged(EventGenerationConflict):
+    """Only the draft budget changed while its source was still current."""
 
 
 def _attached(loop: GameLoop, session: Any) -> bool:
@@ -92,8 +97,10 @@ def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
         or state.last_round_full_story != other.last_round_full_story
     ):
         return False
+    # A source can be changed in place after menu lookup, even if the row id
+    # stays the same. Python equality treats True, 1 and 1.0 as one revision.
     if (
-        state.current_event_data != other.current_event_data
+        snapshot_digest({"event": state.current_event_data}) != snapshot_digest({"event": other.current_event_data})
         or state.resume_view != other.resume_view
         or weekly_slot_blocked(state) != weekly_slot_blocked(other)
     ):
@@ -117,18 +124,24 @@ def _same_chapter(state: PlayerState, other: PlayerState) -> bool:
 
 
 def _same_choice_snapshot(left: Any, right: Any) -> bool:
-    """Settlement writes game_over=False, while a cold load omits it."""
-    def without_default(data: Any) -> Any:
-        if not isinstance(data, dict) or not is_daily_timeline(data):
-            return data
-        timeline = data["timeline"]
-        # Remove only a literal False. Keep numeric zero and all other
-        # fields so an unrelated edit cannot supply choices.
-        if timeline.get("game_over") is not False:
-            return data
-        return dict(data, timeline={k: v for k, v in timeline.items() if k != "game_over"})
+    """Keep the published chapter exact across a cold reload or settings change."""
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
 
-    return without_default(left) == without_default(right)
+    def publication(data: dict[str, Any]) -> dict[str, Any]:
+        if not is_daily_timeline(data):
+            return data
+        # Only the top-level preference affects future chapters. The published
+        # length inside current_event_data remains part of the proof.
+        data = data.copy()
+        data.pop("daily_chapter_length", None)
+        timeline = data["timeline"]
+        # Settlement writes a literal False which a cold load omits.
+        if timeline.get("game_over") is False:
+            data["timeline"] = {k: v for k, v in timeline.items() if k != "game_over"}
+        return data
+
+    return snapshot_digest(publication(left)) == snapshot_digest(publication(right))
 
 
 def _matches_choice_row(raw: Any, state: PlayerState) -> bool:
@@ -141,7 +154,7 @@ def _matches_choice_row(raw: Any, state: PlayerState) -> bool:
         marker = pending_weekly_scene(snapshot)
         return bool(
             marker and marker.loaded_from(state, raw)
-            and PlayerState.from_dict(raw).to_dict() == snapshot
+            and _same_choice_snapshot(PlayerState.from_dict(raw).to_dict(), snapshot)
         )
     # A confirmed weekly rewind may carry private image ownership metadata
     # outside PlayerState. Never project away the event or the branch identity.
@@ -149,7 +162,7 @@ def _matches_choice_row(raw: Any, state: PlayerState) -> bool:
         state.save_branch and not is_daily_timeline(state) and isinstance(raw, dict)
         and raw.get("save_branch") == state.save_branch
         and raw.get("current_event_data") == state.current_event_data
-        and PlayerState.from_dict(raw).to_dict() == snapshot
+        and _same_choice_snapshot(PlayerState.from_dict(raw).to_dict(), snapshot)
     )
 
 
@@ -276,7 +289,7 @@ def _matches_rewind(raw: Any, state: PlayerState) -> bool:
         return False
     return (
         branch.version == 4 and branch.hex == state.save_branch
-        and snapshot_digest(raw) == snapshot_digest({**state.to_dict(), _RESTRICTED: True})
+        and _same_choice_snapshot(raw, {**state.to_dict(), _RESTRICTED: True})
     )
 
 
@@ -343,6 +356,9 @@ class GenerationSnapshot:
             saved = _generation_source(data) if data is not None else None
             if saved is None or not _same_chapter(source, saved):
                 raise EventGenerationConflict(STALE)
+            # A different worker can change the preference without changing the chapter.
+            source.daily_chapter_length = saved.daily_chapter_length
+            loop.player_state.daily_chapter_length = saved.daily_chapter_length
             draft = copy.copy(loop)
             draft.player_state = source.model_copy(deep=True)
             draft._current_event = copy.deepcopy(loop.current_event)
@@ -376,7 +392,7 @@ class GenerationSnapshot:
                 and _matches_rewind(rows[0].state_json, self.source)
             ):
                 raise EventGenerationConflict(STALE)
-            if rewind or (len(rows) == 2 and rows[0].state_json == rows[1].state_json):
+            if rewind or (len(rows) == 2 and _same_choice_snapshot(rows[0].state_json, rows[1].state_json)):
                 extended = self._original_menu(db, rows, rewind=rewind)
                 if extended is not None:
                     return [rows[0], extended]
@@ -388,21 +404,26 @@ class GenerationSnapshot:
         chain = _choice_chain(db, self.game_id, self.session.user_id, rewind=rewind)
         if [row[0] for row in chain[:2]] != [row.state_id for row in rows]:
             raise EventGenerationConflict(STALE)
-        # Byte-identical copies only. Stop at the very first different row.
+        # Retain the byte proof for every copy. Only the default settlement
+        # flag and next chapter preference can change between manual saves.
         for i, (pk, payload, *_) in enumerate(chain[1:], 1):
             if payload == chain[0][1]:
                 continue
-            if i == 1 and not rewind:
-                break
             try:
                 head = json.loads(chain[0][1], object_pairs_hook=_unique_keys)
                 previous = json.loads(payload, object_pairs_hook=_unique_keys)
-                raw = previous.get("current_event_data") if isinstance(previous, dict) else None
+                digest = snapshot_digest(head)
+                if not isinstance(previous, dict) or digest != snapshot_digest(rows[0].state_json):
+                    break
+                if snapshot_digest(previous) != digest and _same_choice_snapshot(previous, head):
+                    continue
+                if i == 1 and not rewind:
+                    break
+                raw = previous.get("current_event_data")
                 if not isinstance(raw, dict) or not raw.get("options"):
                     break
                 empty = dict(previous, current_event_data=dict(raw, options=[]))
-                digest = snapshot_digest(head)
-                if snapshot_digest(empty) != digest or digest != snapshot_digest(rows[0].state_json):
+                if not _same_choice_snapshot(empty, head):
                     break
             except (TypeError, ValueError, RecursionError):
                 break
@@ -431,7 +452,9 @@ class GenerationSnapshot:
         event = None
         if (
             isinstance(previous, dict) and isinstance(raw, dict) and raw.get("options") != []
-            and dict(previous, current_event_data=dict(raw, options=[])) == rows[0].state_json
+            and _same_choice_snapshot(
+                dict(previous, current_event_data=dict(raw, options=[])), rows[0].state_json,
+            )
         ):
             try:
                 event = GameEvent.model_validate(raw, strict=True)
@@ -525,11 +548,23 @@ class GenerationSnapshot:
                 or not _same_chapter(self.source, latest)
             ):
                 return False
+            publishes_chapter = (
+                restore_ids is None
+                and candidate.resume_view is None
+                and candidate.current_event_data != self.source.current_event_data
+                and is_complete_daily_event(candidate.current_event_data)
+            )
+            # A different worker can change the next chapter's budget during inference.
+            # Published prose and its original choices retain their own length.
+            if publishes_chapter and is_daily_timeline(self.source):
+                length = daily_chapter_length(latest, self.draft.language) or "standard"
+                if self.source.daily_chapter_length != length:
+                    raise StaleGameState("daily_chapter_length_changed")
             if restore_ids is not None:
                 if (
                     weekly_slot_blocked(candidate) or weekly_slot_blocked(latest, checking_publication=True)
                     or self.loop.current_event != (pending_daily_choices(live) or weekly_source(live))
-                    or self.source.to_dict() != live.to_dict()
+                    or not _same_choice_snapshot(self.source.to_dict(), live.to_dict())
                 ):
                     return False
                 if restore_ids[1] is not None:
@@ -565,12 +600,7 @@ class GenerationSnapshot:
                 if not is_complete_daily_event(candidate.current_event_data):
                     return False
                 publish_receipt(db, self.game_id, self.regeneration_receipt_id, candidate)
-            elif (
-                restore_ids is None
-                and candidate.resume_view is None
-                and candidate.current_event_data != self.source.current_event_data
-                and is_complete_daily_event(candidate.current_event_data)
-            ):
+            elif publishes_chapter:
                 # Older clients can replace the chapter without claiming an operation ID.
                 supersede_receipt(db, self.game_id)
             return True
@@ -586,6 +616,8 @@ class GenerationSnapshot:
                     commit_guard=story_commit_owner(self.loop, self.session, self.game_id), **checks,
                 )
             except StaleGameState as exc:
+                if exc.args == ("daily_chapter_length_changed",):
+                    raise ChapterLengthChanged(STALE) from exc
                 raise EventGenerationConflict(STALE) from exc
             if not success:
                 return False

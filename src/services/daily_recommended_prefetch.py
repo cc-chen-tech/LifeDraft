@@ -13,19 +13,21 @@ from pathlib import Path
 from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 
 from sqlalchemy.orm import Session
 
 from config.feature_flags import get_feature
 
-from src.ai.budgets import NarrativeBudget, NarrativeKind, measure_narrative_length, resolve_scene_budget
+from src.ai.budgets import NarrativeBudget, length_correction, resolve_daily_round_budget
 from src.ai.daily_replay import repeats_daily_story
 from src.ai.models import GameEvent
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_cache import contains_interface_instruction
+from src.database.game_repository import current_chapter_length, game_chapter_length
 from src.database.query_types import as_sql_condition
+from src.game.daily_chapter_length import DailyChapterLength, daily_chapter_length
 from src.game.daily_generation_intent import is_complete_daily_event
 from src.game.daily_timeline import build_daily_timeline, is_daily_timeline, normalize_daily_timeline
 from src.game.daily_writing_history import branch_history, writing_days
@@ -40,6 +42,9 @@ from src.observability.request_context import bind_current_context
 from src.observability.story_policy_shadow import observe_story, shadow_source
 from src.observability.story_delivery import delivery_scope
 from src.observability.diagnostics import diagnostic_context, emit_diagnostic
+
+if TYPE_CHECKING:
+    from src.database.models import DailyRecommendedPrefetch, Game
 
 logger = logging.getLogger(__name__)
 _executor: Optional[ThreadPoolExecutor] = None
@@ -56,6 +61,7 @@ class ChoicePrefetchResolution:
     event_id: str = ""
     revision: int = 0
     invalid_reason: Optional[str] = None
+    listen: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,14 +72,31 @@ class DemandedPrefetchProbe:
     event: Optional[GameEvent]
 
 
-def _prefetch_source(story: str, options: list[Any]) -> str:
+def _with_current_length(db: Session, game_id: int, state: Any, language: str) -> Any:
+    """A settings change can be newer than both the live loop and the last saved chapter."""
+    length = daily_chapter_length(state, language)
+    if length is None:
+        return state
+    current = current_chapter_length(db, game_id)
+    if length == current:
+        return state
+    if isinstance(state, dict):
+        return dict(state, daily_chapter_length=current)
+    return state.model_copy(update={"daily_chapter_length": current})
+
+
+def _prefetch_source(story: str, options: list[Any], *, listen: bool = False) -> str:
     digest = compute_projection_source_hash(story, options)
     if get_feature("daily_choice_payoff"):
-        return hashlib.sha256(("choice-payoff-v1:" + digest).encode()).hexdigest()
+        digest = hashlib.sha256(("choice-payoff-v1:" + digest).encode()).hexdigest()
+    if listen:
+        digest = hashlib.sha256(("daily-listen-v1:" + digest).encode()).hexdigest()
     return digest
 
 
-def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
+def canonical_prefetch_fingerprint(
+    state: Any, event: GameEvent, *, language: str = "zh",
+) -> str:
     """Hash source state and event for provenance and drift diagnostics."""
 
     if hasattr(state, "model_dump"):
@@ -84,6 +107,10 @@ def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
         raise TypeError("unsupported_player_state")
     state_data.pop("resume_view", None)
     state_data.pop("scene_versions", None)
+    # PlayerState excludes this game-level setting from model_dump. Normalize
+    # serialized inputs the same way and keep the original standard digest.
+    state_data.pop("daily_chapter_length", None)
+    listen = daily_chapter_length(state, language) == "listen"
     payload = {
         "state": state_data,
         "event": event.model_dump(mode="json"),
@@ -91,6 +118,8 @@ def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
     if get_feature("daily_choice_payoff"):
         # Also separate legacy ready rows, which carry only the whole-state digest.
         payload["writer"] = "choice-payoff-v1"
+    if listen:
+        payload["chapter_length"] = "daily-listen-v1"
     encoded = json.dumps(
         payload,
         ensure_ascii=False,
@@ -100,7 +129,7 @@ def canonical_prefetch_fingerprint(state: Any, event: GameEvent) -> str:
     # The existing 128-character column holds two SHA-256 digests. Only the
     # first must survive background updates. The second retains the legacy
     # whole-state digest for drift diagnostics and exact legacy ready hits.
-    source = _prefetch_source(event.event_description, event.options)
+    source = _prefetch_source(event.event_description, event.options, listen=listen)
     return source + hashlib.sha256(encoded).hexdigest()
 
 
@@ -164,9 +193,8 @@ def _read_cached_event(
         return None, "stale_story_date"
     story = event.event_description
     grade = getattr(quality_level, "value", quality_level)
-    budget = resolve_scene_budget(NarrativeKind.ROUND, grade, language)
-    band = budget.length
-    if len(story) > band.absolute_max_chars or measure_narrative_length(story, language) > band.target_max:
+    budget = resolve_daily_round_budget(state, grade, language)
+    if length_correction(story, budget):
         observe_body("reject", budget)
         return None, "story_too_long"
     fields = [story, *(option.text for option in event.options)]
@@ -197,7 +225,8 @@ def resolve_choice_prefetch(
     quality_level: str = "expert",
 ) -> ChoicePrefetchResolution:
     """Read a speculative candidate without acting on an uncommitted choice."""
-    fingerprint = canonical_prefetch_fingerprint(state, event)
+    state = _with_current_length(repository.db, game_id, state, language)
+    fingerprint = canonical_prefetch_fingerprint(state, event, language=language)
     timeline = normalize_daily_timeline(state["timeline"] if isinstance(state, dict) else state.timeline)
     recommended = [i for i, option in enumerate(event.options) if option.likely_choice]
     if recommended != [option_index]:
@@ -252,6 +281,7 @@ def resolve_choice_prefetch(
         event_id=event.event_id,
         revision=event.revision,
         invalid_reason=invalid_reason,
+        listen=daily_chapter_length(state, language) == "listen",
     )
 
 
@@ -284,6 +314,10 @@ def consume_ready_prefetch(
     from src.database.models import DailyRecommendedPrefetch
 
     if resolution.task_id is None or resolution.next_event is None:
+        return False
+    # The canonical save holds the Game lock here. Recheck after the earlier
+    # read transaction, even when a settings change created no GameState row.
+    if resolution.listen != (current_chapter_length(db, resolution.game_id) == "listen"):
         return False
     row = db.get(DailyRecommendedPrefetch, resolution.task_id, with_for_update=True)
     if (
@@ -319,8 +353,8 @@ def finalize_choice_prefetch(resolution: ChoicePrefetchResolution) -> None:
                 or task.status not in {"queued", "processing", "story_ready", "ready"}):
             return
         repository = DailyRecommendedPrefetchRepository(db)
-        if resolution.invalid_reason:
-            repository.invalidate_task(resolution.task_id, error_code=resolution.invalid_reason)
+        if resolution.invalid_reason or resolution.listen != (current_chapter_length(db, resolution.game_id) == "listen"):
+            repository.invalidate_task(resolution.task_id, error_code=resolution.invalid_reason or "source_mismatch")
         elif resolution.next_event is not None:
             repository.consume_task(resolution.task_id)
         else:
@@ -531,6 +565,7 @@ def ensure_daily_recommended_prefetch(
 
     from config.feature_flags import get_feature
     from src.database.models import SessionLocal
+    from src.database.state_repository import StaleGameState
     from src.game.weekly_choices import weekly_slot_blocked
 
     if not get_feature("daily_recommended_prefetch"):
@@ -563,19 +598,28 @@ def ensure_daily_recommended_prefetch(
             event.event_id,
         )
         return None
-    fingerprint = canonical_prefetch_fingerprint(state, event)
-
     db = SessionLocal()
     try:
-        # Check the persisted projection as well as this reader. Another
-        # connection may have settled the same weekly menu in the meantime.
-        if (
-            state._loaded_weekly_slot is not None or state.projected_weekly_slot is not None
-            or (state.scene_versions or {}).get("pending_weekly")
-        ) and not _matches_open_source(
-            _latest_source(db, game_id), state, event, int(timeline["day_index"]),
-        ):
-            return None
+        state = _with_current_length(db, game_id, state, language)
+        fingerprint = canonical_prefetch_fingerprint(state, event, language=language)
+
+        def current_source(game: Optional[Game]) -> bool:
+            # Only an unbound in-memory menu can lack a persisted game.
+            if game is None:
+                return (
+                    getattr(game_loop, "game_id", None) is None and state.current_event_data is None
+                    and state._loaded_weekly_slot is None and state.projected_weekly_slot is None
+                    and not (state.scene_versions or {}).get("pending_weekly")
+                )
+            # Rebuild the source half under the game lock. It includes the
+            # current chapter length and the choice-payoff writer version.
+            source = _prefetch_source(
+                event.event_description, event.options, listen=game_chapter_length(game) == "listen",
+            )
+            return source == prefetch_source_hash(fingerprint) and _matches_open_source(
+                _latest_source(db, game_id), state, event, int(timeline["day_index"]),
+            )
+
         voice_id = None
         voice_speed = None
         if user_id is not None and get_feature("daily_recommended_tts_prefetch"):
@@ -613,6 +657,7 @@ def ensure_daily_recommended_prefetch(
             state_fingerprint=fingerprint,
             voice_id=voice_id,
             voice_speed=voice_speed,
+            source_guard=current_source,
         )
         task_id = int(task.prefetch_id)
         saved_voice_id = str(task.voice_id) if task.voice_id is not None else None
@@ -621,6 +666,9 @@ def ensure_daily_recommended_prefetch(
         )
         saved_status = str(task.status)
         db.commit()
+    except StaleGameState:
+        db.rollback()
+        return None
     except Exception:
         db.rollback()
         logger.exception("Failed to enqueue daily recommended prefetch")
@@ -699,11 +747,22 @@ def _validate_prefetch_event_date(
             "recommended_prefetch_story_date_mismatch: "
             f"expected {expected_story_date}, got {event.story_date}"
         )
+    language = language or getattr(owner, "language", "zh")
+    budget = None
+    if daily_chapter_length(state, language) is not None:
+        quality = getattr(owner, "quality_level", "expert")
+        budget = resolve_daily_round_budget(state, getattr(quality, "value", quality), language)
+        if length_correction(event.event_description, budget):
+            observe_story(
+                event.event_description, entry="prefetch", phase="cache_write", language=language,
+                owner=owner, old_action="reject", prefetch_state=state, budget=budget,
+            )
+            raise RuntimeError("recommended_prefetch_story_too_long")
     if repeats_daily_story(event.event_description, state):
         raise RuntimeError("recommended_prefetch_repeated_content")
     observe_story(
         event.event_description, entry="prefetch", phase="cache_write", language=language,
-        owner=owner, old_action="accept", prefetch_state=state,
+        owner=owner, old_action="accept", prefetch_state=state, budget=budget,
         state={"timeline": {"version": 2, "current_date": expected_story_date}},
     )
 
@@ -801,40 +860,66 @@ def _matches_open_source(
 
 
 def _worker_has_source(
-    db: Session, task_id: int, game_id: int, state: Any, event: Optional[GameEvent],
+    db: Session, task: DailyRecommendedPrefetch, game: Optional[Game],
+    state: Any, event: Optional[GameEvent], *, length: Optional[DailyChapterLength],
 ) -> bool:
-    from src.database.models import DailyRecommendedPrefetch, Game
-
-    task = db.get(DailyRecommendedPrefetch, task_id)
-    if task is None or task.game_id != game_id:
+    # The preference can change without creating a new chapter snapshot.
+    if game is None or game_chapter_length(game) != (length or "standard"):
         return False
-    if db.query(Game.game_id).filter(Game.game_id == game_id).first() is None:
-        return False
-    saved = _latest_source(db, game_id)
+    listen = length == "listen"
+    saved = _latest_source(db, int(task.game_id))
     if saved is None or saved.get("save_branch") != state.save_branch:
         return False
     # The choice may have committed while this job was waiting for a worker.
     if saved.get("current_event_data") is None:
         return _matches_committed_source(
-            task, saved.get("day_history"), saved.get("timeline"), saved
+            task, saved.get("day_history"), saved.get("timeline"), saved, listen=listen
         )
-    return event is not None and _matches_open_source(saved, state, event, int(task.day_index))
+    if event is None:
+        return False
+    source = prefetch_source_hash(str(task.state_fingerprint))
+    if (source is not None or listen) and source != _prefetch_source(
+        event.event_description, event.options, listen=listen,
+    ):
+        return False
+    return _matches_open_source(saved, state, event, int(task.day_index))
+
+
+def _claim_if_current(
+    db: Session, task_id: int, game_id: int, state: Any, event: Optional[GameEvent],
+    *, length: Optional[DailyChapterLength],
+) -> tuple[Optional[str], Optional[DailyRecommendedPrefetch]]:
+    from src.database.models import DailyRecommendedPrefetch, Game
+
+    repo = DailyRecommendedPrefetchRepository(db)
+    token = repo.claim(task_id)
+    if token is None:
+        return None, None
+    task = db.get(DailyRecommendedPrefetch, task_id)
+    if task is None or task.game_id != game_id or task.lease_token != token:
+        # Roll back the claim without cancelling a different owner's job.
+        raise ValueError("prefetch_claim_mismatch")
+    if not _worker_has_source(db, task, db.get(Game, game_id), state, event, length=length):
+        repo.invalidate_task(task_id, error_code="source_mismatch")
+        return None, None
+    return token, task
 
 
 def _publish_if_current(
     task_id: int, token: str, game_id: int, state: Any, event: Optional[GameEvent], candidate: GameEvent,
+    *, length: Optional[DailyChapterLength],
 ) -> bool:
     """Serialize the final source check with saves. A stale worker cannot invalidate a newer lease."""
     from src.database.models import DailyRecommendedPrefetch, SessionLocal
     from src.database.state_repository import StateRepository
 
     with SessionLocal.begin() as db:
-        StateRepository._lock_game_for_projection_merge(db, game_id)
+        game = StateRepository._lock_game_for_projection_merge(db, game_id)
         task = db.get(DailyRecommendedPrefetch, task_id, with_for_update=True)
         if task is None or task.game_id != game_id or task.status != "processing" or task.lease_token != token:
             return False
         repo = DailyRecommendedPrefetchRepository(db)
-        if not _worker_has_source(db, task_id, game_id, state, event):
+        if not _worker_has_source(db, task, game, state, event, length=length):
             repo.invalidate_task(task_id, error_code="source_mismatch")
             return False
         return repo.mark_story_ready(task_id, token, candidate.model_dump(mode="json"))
@@ -857,11 +942,10 @@ def _run_prefetch_worker_impl(
 
     claim_db = SessionLocal()
     try:
-        repository = DailyRecommendedPrefetchRepository(claim_db)
-        token = repository.claim(task_id)
-        if token and not _worker_has_source(claim_db, task_id, game_id, snapshot_state, snapshot_event):
-            repository.invalidate_task(task_id, error_code="source_mismatch")
-            token = None
+        length = daily_chapter_length(snapshot_state, language)
+        token, _ = _claim_if_current(
+            claim_db, task_id, game_id, snapshot_state, snapshot_event, length=length,
+        )
         claim_db.commit()
     except Exception as error:
         emit_diagnostic("prefetch_operation", phase="claim", outcome="failed", error=error)
@@ -890,7 +974,9 @@ def _run_prefetch_worker_impl(
         )
         emit_diagnostic("prefetch_operation", phase=phase, outcome="passed", user_id=user_id)
         phase = "save"
-        stored = _publish_if_current(task_id, token, game_id, snapshot_state, snapshot_event, next_event)
+        stored = _publish_if_current(
+            task_id, token, game_id, snapshot_state, snapshot_event, next_event, length=length,
+        )
         if not stored:
             emit_diagnostic("prefetch_operation", phase="save", outcome="stale", persisted=False, user_id=user_id)
             return
@@ -939,16 +1025,15 @@ def _run_demanded_prefetch_worker_impl(
 ) -> None:
     """Recover a queued or expired demanded job from committed next-day state."""
 
-    from src.database.models import DailyRecommendedPrefetch, SessionLocal
+    from src.database.models import SessionLocal
 
     claim_db = SessionLocal()
     try:
-        repository = DailyRecommendedPrefetchRepository(claim_db)
-        token = repository.claim(task_id)
-        if token and not _worker_has_source(claim_db, task_id, game_id, projected_state, None):
-            repository.invalidate_task(task_id, error_code="source_mismatch")
-            token = None
-        task = claim_db.get(DailyRecommendedPrefetch, task_id)
+        language = str(getattr(source_loop, "language", "zh") or "zh")
+        length = daily_chapter_length(projected_state, language)
+        token, task = _claim_if_current(
+            claim_db, task_id, game_id, projected_state, None, length=length,
+        )
         user_id = (
             int(task.user_id) if task is not None and task.user_id is not None else None
         )
@@ -977,11 +1062,11 @@ def _run_demanded_prefetch_worker_impl(
             next_event = _generate_with_isolated_game_loop(source_loop, projected_state)
             phase = "validation"
             _validate_prefetch_event_date(
-                projected_state, next_event, owner=source_loop,
+                projected_state, next_event, language=language, owner=source_loop,
             )
             emit_diagnostic("prefetch_operation", phase=phase, outcome="passed", user_id=user_id)
             phase = "save"
-            stored = _publish_if_current(task_id, token, game_id, projected_state, None, next_event)
+            stored = _publish_if_current(task_id, token, game_id, projected_state, None, next_event, length=length)
             if not stored:
                 emit_diagnostic("prefetch_operation", phase="save", outcome="stale", persisted=False, user_id=user_id)
                 return
@@ -1020,7 +1105,9 @@ def _run_demanded_prefetch_worker_impl(
                 _persist_prefetch_failure(task_id, token, error, phase)
 
 
-def _matches_committed_source(task: Any, history: Any, timeline: Any, state: Any = None) -> bool:
+def _matches_committed_source(
+    task: Any, history: Any, timeline: Any, state: Any = None, *, listen: bool = False,
+) -> bool:
     """Check the settled branch, including the body behind the selected index."""
     guarded = get_feature("daily_choice_payoff")
     if guarded:
@@ -1062,15 +1149,17 @@ def _matches_committed_source(task: Any, history: Any, timeline: Any, state: Any
     return (
         latest.get("story_date") == source["current_date"]
         and prefetch_source_hash(str(task.state_fingerprint))
-        == _prefetch_source(str(latest.get("event_description") or ""), options)
+        == _prefetch_source(str(latest.get("event_description") or ""), options, listen=listen)
     )
 
 
 def _candidate_after_choice(
-    task: Any, game_loop: Any,
+    task: Any, game_loop: Any, *, state: Any = None,
 ) -> tuple[Optional[GameEvent], Optional[str]]:
-    state = game_loop.player_state
-    if not _matches_committed_source(task, state.day_history, state.timeline, state):
+    if state is None:
+        state = game_loop.player_state
+    listen = daily_chapter_length(state, getattr(game_loop, "language", "zh")) == "listen"
+    if not _matches_committed_source(task, state.day_history, state.timeline, state, listen=listen):
         return None, "source_mismatch"
     if task.status not in {"story_ready", "ready"}:
         return None, None
@@ -1131,7 +1220,8 @@ def probe_demanded_prefetch(
             )
         task_id = int(task.prefetch_id)
         status = str(task.status)
-        candidate, reason = _candidate_after_choice(task, game_loop)
+        state = _with_current_length(db, game_id, state, getattr(game_loop, "language", "zh"))
+        candidate, reason = _candidate_after_choice(task, game_loop, state=state)
         if reason:
             try:
                 DailyRecommendedPrefetchRepository(db).invalidate_task(task_id, error_code=reason)
@@ -1322,7 +1412,10 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
                 or state.current_event_data is not None
             ):
                 return False
-            next_event, reason = _candidate_after_choice(task, game_loop)
+            language = getattr(game_loop, "language", "zh")
+            current = _with_current_length(db, game_id, state, language)
+            listen = daily_chapter_length(current, language) == "listen"
+            next_event, reason = _candidate_after_choice(task, game_loop, state=current)
             if next_event is None:
                 DailyRecommendedPrefetchRepository(db).invalidate_task(task_id, error_code=reason)
                 db.commit()
@@ -1347,7 +1440,7 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
                     and saved.get("save_branch") != getattr(state, "save_branch", None)
                 )
                 or not _matches_committed_source(
-                    task, saved.get("day_history"), saved.get("timeline"), saved
+                    task, saved.get("day_history"), saved.get("timeline"), saved, listen=listen
                 )
             ):
                 return False
@@ -1355,7 +1448,7 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
             staged = PlayerState.from_dict(saved)
             resolution = ChoicePrefetchResolution(
                 task_id, str(task.state_fingerprint), True, next_event, game_id,
-                str(task.event_id), int(task.revision),
+                str(task.event_id), int(task.revision), listen=listen,
             )
             # Release the read transaction before taking the write lock.
             db.rollback()

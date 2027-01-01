@@ -80,6 +80,11 @@ class PlayerState(
             cleaned_data = migrate_legacy_state(cleaned_data)
         if cleaned_data.get("last_round_full_story") is None:
             cleaned_data["last_round_full_story"] = ""
+        if (
+            cleaned_data.get("language", "zh") != "zh"
+            or cleaned_data.get("daily_chapter_length") != "listen"
+        ):
+            cleaned_data.pop("daily_chapter_length", None)
         player = cls(**cleaned_data)
         layer = cleaned_data.get("world_projection_state")
         if (

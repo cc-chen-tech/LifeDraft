@@ -15,7 +15,7 @@ from config.prompts.story_prompts import _build_zh_chapter_constraint, build_cur
 from src.ai.budgets import (GenerationCallTracker,
                             GenerationOperation, NarrativeBudget,
                             NarrativeKind, format_length_requirement,
-                            measure_narrative_length, resolve_narrative_budget,
+                            resolve_narrative_budget,
                             round_provider_budget)
 from src.ai.client import AIClient
 from src.ai.narrative_body import MissingNarrativeBody, require_narrative
@@ -86,7 +86,7 @@ class RevisionTracker(GenerationCallTracker):
 
     @classmethod
     def for_edit(
-        cls, generator: Any, language: str, *, daily: bool, original_story: str
+        cls, generator: Any, language: str, *, daily: bool, original_story: str, state: Any = None
     ) -> "RevisionTracker":
         # A session may supply its own rewriter with a tighter quality tier.
         rewriter = getattr(generator, "rewriter", generator)
@@ -94,7 +94,7 @@ class RevisionTracker(GenerationCallTracker):
             getattr(rewriter, "quality_level", "expert"),
             language,
             daily=daily,
-            original_story=original_story,
+            original_story=original_story, state=state,
         )
 
     def __init__(
@@ -105,20 +105,16 @@ class RevisionTracker(GenerationCallTracker):
         daily: bool,
         original_story: Optional[str] = None,
         operation: GenerationOperation = GenerationOperation.REWRITE,
+        state: Any = None,
     ) -> None:
-        original_length = (
-            measure_narrative_length(original_story, language)
-            if original_story is not None
-            else None
-        )
         budget = resolve_narrative_budget(
             NarrativeKind.ROUND,
             operation,
             quality_level,
             language,
-            original_length=original_length,
+            original_story=original_story, daily_state=state if daily else None,
         )
-        if daily and operation == GenerationOperation.REWRITE:
+        if daily and operation == GenerationOperation.REWRITE and not budget.listening:
             # The usual 20% rewrite margin cannot enlarge a daily chapter past
             # its publication limit. The original save is never trimmed in place.
             chapter = resolve_narrative_budget(
@@ -322,7 +318,7 @@ class StoryRewriter:
         generation_tracker = generation_tracker or RevisionTracker(
             self.quality_level,
             language,
-            daily=is_daily_timeline(player_state),
+            daily=is_daily_timeline(player_state), state=player_state,
             original_story=full_story,
         )
         narrative_budget = generation_tracker.narrative_budget
@@ -622,7 +618,7 @@ Use third-person narration. Keep the original voice of dialogue, diaries and let
         generation_tracker = RevisionTracker(
             self.quality_level,
             language,
-            daily=is_daily_timeline(player_state),
+            daily=is_daily_timeline(player_state), state=player_state,
             operation=GenerationOperation.REGENERATE,
         )
         narrative_budget = generation_tracker.narrative_budget

@@ -316,6 +316,38 @@ def test_shared_production_pipe_cannot_block_delivery(monkeypatch, tmp_path):
                 log.setLevel(level)
 
 
+@pytest.mark.parametrize("explicit,projected,language,expected", [
+    ("listen", "standard", "zh", "accept"),
+    ("standard", "listen", "zh", "block"),
+    (None, "listen", "zh", "accept"),
+    (None, "standard", "zh", "block"),
+    (None, "listen", "en", "block"),
+])
+def test_prefetch_shadow_uses_the_supplied_or_projected_length(
+    records, monkeypatch, explicit, projected, language, expected,
+):
+    from src.ai.budgets import resolve_daily_round_budget
+    from src.game.daily_timeline import build_daily_timeline
+    from src.observability.story_policy_shadow import observe_story
+
+    monkeypatch.setenv("ENABLE_DAILY_LISTENING_LENGTH", "true")
+    timeline = build_daily_timeline(start_date="2001-06-08", day_index=1)
+    state = {"timeline": timeline, "daily_chapter_length": projected}
+    budget = resolve_daily_round_budget(
+        dict(state, daily_chapter_length=explicit), "expert", language,
+    ) if explicit else None
+    body = "林青坐在窗前读信。" * 330 if language == "zh" else "She sat and read the letter. " * 165
+    observe_story(
+        body, entry="prefetch", phase="cache_write", old_action="accept", language=language,
+        quality="expert", budget=budget, prefetch_state=state,
+        state={"timeline": {"version": 2, "current_date": timeline["current_date"]}},
+    )
+    report = records.get(timeout=3)
+    assert report["new_action"] == expected
+    if expected == "block":
+        assert report["reason"] == "over_limit"
+
+
 @pytest.mark.parametrize("before_choice", [False, True])
 @pytest.mark.parametrize(
     "start,year,want", [("1421-04-10", 2024, "local_edit"), ("1988-01-31", 1417, "accept")]

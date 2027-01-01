@@ -434,6 +434,7 @@ class EventGenerator:
                 GenerationOperation.GENERATE,
                 self.quality_level,
                 language,
+                daily_state=player_state,
             )
             generation_tracker = GenerationCallTracker(round_provider_budget(budget))
         retry_count = min(retry_count, generation_tracker.budget.option_call_limit)

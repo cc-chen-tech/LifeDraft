@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
+from config.feature_flags import get_feature
 from src.database.models import (
     DailyRecommendedPrefetch,
     DailyWorldProjection,
@@ -16,13 +17,39 @@ from src.database.models import (
     User,
     get_db,
 )
+from src.game.daily_chapter_length import DailyChapterLength
 
 logger = logging.getLogger(__name__)
+
+
+def game_chapter_length(game: Game) -> DailyChapterLength:
+    """The preference belongs to the game, never to a rewound chapter."""
+    initial: Dict[str, Any] = game.initial_state if isinstance(game.initial_state, dict) else {}
+    if (
+        get_feature("daily_listening_length") and game.language == "zh"
+        and initial.get("daily_chapter_length") == "listen"
+    ):
+        return "listen"
+    return "standard"
+
+
+def current_chapter_length(db: Session, game_id: int) -> DailyChapterLength:
+    """Read just the preference when a hot session or worker holds an older snapshot."""
+    if get_feature("daily_listening_length"):
+        value = (
+            db.query(Game.initial_state["daily_chapter_length"].as_string())
+            .filter(Game.game_id == game_id, Game.language == "zh").scalar()
+        )
+        if value == "listen":
+            return "listen"
+    return "standard"
 
 
 def saved_story_settings(game: Game) -> Dict[str, str]:
     """Apply the same authoritative overrides to a resume and a historical preview."""
     fields = {"constraint_level": str(game.constraint_level or "expert")}
+    if game_chapter_length(game) == "listen":
+        fields["daily_chapter_length"] = "listen"
     if game.language in ("en", "zh"):
         fields["language"] = str(game.language)
     initial: Dict[str, Any] = game.initial_state if isinstance(game.initial_state, dict) else {}

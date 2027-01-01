@@ -350,12 +350,14 @@ def observe_story(
             quality = budget.quality_level
         quality = getattr(quality, "value", quality)
         if (
-            entry == "prefetch" and phase == "cache_write" and old_action == "accept"
+            budget is None and entry == "prefetch" and phase == "cache_write" and old_action == "accept"
             and language in {"zh", "en"} and quality in {"fast", "expert", "master"}
         ):
-            from src.ai.budgets import NarrativeKind, resolve_scene_budget
+            from src.ai.budgets import resolve_daily_round_budget
 
-            budget = resolve_scene_budget(NarrativeKind.ROUND, quality, language)
+            # The reduced evidence above omits generation settings.
+            projected_state = prefetch_state if prefetch_state is not None else state
+            budget = resolve_daily_round_budget(projected_state, quality, language)
         name = player or state.get("player_name") or ""
         age = state.get("age")
         current_date = _current_date(timeline)

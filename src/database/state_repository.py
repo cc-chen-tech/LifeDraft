@@ -10,7 +10,9 @@ from uuid import uuid4
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
-from src.database.game_repository import saved_story_settings
+from src.database.game_repository import (
+    current_chapter_length, game_chapter_length, saved_story_settings,
+)
 from src.database.collection_snapshot import branch_visibility, keeps_collection_access, new_game_state
 from src.database.models import (
     CollectionImageJob,
@@ -56,10 +58,23 @@ def with_saved_profile(data: Dict[str, Any], initial: Any) -> Dict[str, Any]:
     return {**data, **missing} if missing else data
 
 
+def _snapshot_chapter_length(
+    db: Session, game_id: int, data: Dict[str, Any]
+) -> Dict[str, Any]:
+    """A settings PATCH can be newer than the most recent story snapshot."""
+    if current_chapter_length(db, game_id) == "listen":
+        return {**data, "daily_chapter_length": "listen"}
+    if "daily_chapter_length" in data:
+        data = dict(data)
+        data.pop("daily_chapter_length")
+    return data
+
+
 def snapshot_profile(
     db: Session, game_id: int, data: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Resolve legacy fields inside the transaction that selected the snapshot."""
+    data = _snapshot_chapter_length(db, game_id, data)
     if data.get("player_name") and data.get("life_vision"):
         return data
     initial = db.query(Game.initial_state).filter_by(game_id=game_id).scalar()
@@ -145,8 +160,10 @@ class StateRepository:
             player_state: Current player state
         """
         with get_db() as db:
-            self._lock_game_for_projection_merge(db, game_id)
+            game = self._lock_game_for_projection_merge(db, game_id)
             self.require_save_branch(db, game_id, player_state)
+            if game is not None:
+                player_state.daily_chapter_length = game_chapter_length(game)
             state = new_game_state(
                 db, game_id=game_id,
                 week=player_state.week,
@@ -175,13 +192,15 @@ class StateRepository:
                 .first()
             )
 
-            if state:
-                return state.state_json  # type: ignore[no-any-return]
+            if state is not None:
+                if not isinstance(state.state_json, dict):
+                    return None
+                return _snapshot_chapter_length(db, game_id, state.state_json)
 
             # If no snapshots found, fallback to the initial state in the Game record
             game = db.query(Game).filter(Game.game_id == game_id).first()
-            if game:
-                return game.initial_state  # type: ignore[no-any-return]
+            if game and isinstance(game.initial_state, dict):
+                return _snapshot_chapter_length(db, game_id, game.initial_state)
 
             return None
 
@@ -287,6 +306,8 @@ class StateRepository:
                 )
             # An alternative first draft after a rewind can reuse the same
             # day without incrementing revision. Do not carry unkeyed art over.
+            if game is not None:
+                player_state.daily_chapter_length = game_chapter_length(game)
             payload = player_state.to_dict()
             if expected_profile is not None and game is not None:
                 from src.services.image.collection_keys import retire_removed_cast
@@ -809,6 +830,7 @@ class StateRepository:
             db, game_id, user_id, "story_origin_superseded",
             "故事起点已更新，已取消旧的收集图片任务。",
         )
+        player_state.daily_chapter_length = game_chapter_length(game)
         db.add(
             new_game_state(
                 db, game_id=game_id,
@@ -897,21 +919,19 @@ class StateRepository:
                 .first()
             )
 
-            state_data = latest_state.state_json if latest_state else game.initial_state
-            initial_data: dict = game.initial_state or {}  # type: ignore[assignment]
-
-            if state_data is None:
+            raw = latest_state.state_json if latest_state else game.initial_state
+            if not isinstance(raw, dict):
                 return None
             version = ProfileRevision.capture(game, latest_state)
-            if state_data:
-                from src.database.weekly_scene_history import recover_weekly_art
+            if not raw:
+                return {}, version
+            from src.database.weekly_scene_history import recover_weekly_art
 
-                state_data = recover_weekly_art(db, game_id, state_data)
-                state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
-                state_data.update(version.settings)
-
-                state_data = with_saved_profile(state_data, initial_data)
-
-            return state_data, version  # type: ignore[return-value]
+            state_data = recover_weekly_art(db, game_id, dict(raw))
+            state_data["_game_id"] = game_id
+            # A preference change can be newer than the last saved chapter.
+            state_data.pop("daily_chapter_length", None)
+            state_data.update(version.settings)
+            return with_saved_profile(state_data, game.initial_state), version
         finally:
             db.close()

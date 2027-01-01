@@ -32,6 +32,7 @@ from src.ai.budgets import (
     resolve_prompt_length_requirement,
 )
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, sanitize_user_choice, trait_summary
+from src.game.daily_chapter_length import daily_chapter_length
 from src.game.daily_timeline import normalize_daily_timeline
 from src.game.profile_name import looks_like_generated_session_name
 from src.game.relationship_authority import build_required_cast_constraints, companion_context
@@ -1949,7 +1950,7 @@ def get_story_only_prompt(
     # ★ 构建公共叙事约束（根据质量级别）
     common_constraints = _build_common_story_constraints(language, quality_level)
     length_requirement = resolve_prompt_length_requirement(
-        NarrativeKind.ROUND, quality_level, language, daily=daily_mode
+        NarrativeKind.ROUND, quality_level, language, daily=daily_mode, daily_state=player_state
     )
     pacing_guard = _build_round_pacing_guard(language)
 
@@ -2171,7 +2172,7 @@ def get_round_event_prompt(
     daily_mode = isinstance(timeline, dict) and timeline.get("version") == 2
     length_requirement = resolve_prompt_length_requirement(
         NarrativeKind.ROUND, quality_level, language, daily=daily_mode,
-        first_day=daily_mode and timeline.get("day_index") == 0,
+        first_day=daily_mode and timeline.get("day_index") == 0, daily_state=player_state,
     )
     chapter_constraint = (
         ""
@@ -2267,6 +2268,8 @@ def get_round_event_prompt(
         if daily_mode
         else f"你是一位才华横溢的小说家。请为第{week}周的{round_name}写一段生动的故事。"
     )
+    if daily_mode and daily_chapter_length(player_state, language) == "listen":
+        prompt_intro_zh = "请为当前日期写出适合朗读的完整一章。"
     state_time_zh = (
         "日期由界面统一展示，正文不使用周数、轮次或章节标题"
         if daily_mode

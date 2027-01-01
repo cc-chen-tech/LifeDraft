@@ -58,6 +58,7 @@ def require_source_event(event: GameEvent, saved: Any) -> None:
         or saved.get("event_id", event.event_id) != event.event_id
         or saved.get("revision", event.revision) != event.revision
         or saved.get("story_date", event.story_date) != event.story_date
+        or saved.get("published_chapter_length") != event.published_chapter_length
     ):
         raise StoryEditConflict("stale_story_edit")
     if "options" in saved or event.story_date:
