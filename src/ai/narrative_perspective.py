@@ -120,9 +120,12 @@ _ZH_FIRST_PERSON = re.compile(
     r"""(?:^|[\s。，！？；：…,.;:!?“”‘’「」『』"'()（）【】\[\]《》<>{}])我"""
 )
 _ZH_SENTENCE = re.compile(r"[。！？\r\n]")
-# An immediately adjacent caption can identify the subject of a picture
-# (…，是我…的…). It must stay on the same line, without a new subject.
-_ZH_INLINE_COMPLEMENT = re.compile(r"[^我。！？\r\n]*[。！？][^我。！？\r\n]*[，,]是我[^我，,。！？\r\n]+的")
+# A second caption sentence must point at an object independently named
+# in the frame. A new subject like 她并不知道 cannot extend the quotation.
+_ZH_INLINE_COMPLEMENT = re.compile(
+    r"[^我。！？\r\n]*[。！？][这那][张幅帧页](?P<object>[\u3400-\u9fff]{2,5})[里中上][，,]是我"
+    r"[^我，,；;。！？\r\n]{1,64}的[\u3400-\u9fff]{1,10}(?=[。！？])"
+)
 
 
 def chinese_first_person_evidence(
@@ -136,7 +139,11 @@ def chinese_first_person_evidence(
         return "none"
     before = narrative[:match.end() - 1].rstrip(" \t\u3000")
     complement = _ZH_INLINE_COMPLEMENT.match(narrative, match.end())
-    end = complement.end() if complement else match.end()
+    end = match.end()
+    if complement:
+        label = complement.group("object")
+        if "我" not in label and (label in before or label in narrative[complement.end():]):
+            end = complement.end()
     if (
         not _ZH_WRITTEN_LEAD.search(before)
         or "我" in before or "我" in narrative[end:]
