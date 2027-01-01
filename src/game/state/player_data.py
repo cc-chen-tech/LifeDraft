@@ -171,6 +171,8 @@ class PlayerDataMixin:
     # the only authorities; all other public fields are derived on load.
     timeline: Optional[Dict[str, Any]] = Field(default=None)
     timeline_version: Optional[int] = Field(default=None)
+    projected_weekly_slot: Optional[tuple[int, int]] = Field(default=None, repr=False, exclude=True)
+    projected_weekly_event_id: Optional[str] = Field(default=None, repr=False, exclude=True)
     day_history: list = Field(default_factory=list)
     next_age_day: int = Field(default=365, ge=1)
 
@@ -404,6 +406,18 @@ class PlayerDataMixin:
         """Make partial pre-projection saves readable without rewriting them."""
         return _sanitize_world_projection_state(value)
 
+    @field_validator("projected_weekly_slot", mode="before")
+    @classmethod
+    def validate_projected_weekly_slot(cls, value: Any) -> Optional[tuple[int, int]]:
+        if isinstance(value, (list, tuple)) and len(value) == 2 and all(type(n) is int and n >= 0 for n in value):
+            return value[0], value[1]
+        return None
+
+    @field_validator("projected_weekly_event_id", mode="before")
+    @classmethod
+    def validate_projected_weekly_event_id(cls, value: Any) -> Optional[str]:
+        return value if isinstance(value, str) else None
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert state to a persistence-safe dictionary."""
         from src.game.continuity_ledger import ContinuityLedger
@@ -423,6 +437,10 @@ class PlayerDataMixin:
         )
         if self.replaced_weekly_records:
             data["replaced_weekly_records"] = deepcopy(self.replaced_weekly_records)
+        if self.projected_weekly_slot is not None:
+            data["projected_weekly_slot"] = list(self.projected_weekly_slot)
+            if self.projected_weekly_event_id:
+                data["projected_weekly_event_id"] = self.projected_weekly_event_id
         if not data.get("four_week_rejections"):
             data.pop("four_week_rejections", None)
         if (

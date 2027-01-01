@@ -21,7 +21,7 @@ def _on_weekly_day(state: Any, slot: tuple[int, int]) -> bool:
 
     if state.timeline.get("day_index") != legacy_position_day_index(*slot):
         return False
-    if getattr(state, "_loaded_weekly_slot", None) == slot:
+    if slot in (getattr(state, "_loaded_weekly_slot", None), getattr(state, "projected_weekly_slot", None)):
         return True
     marker = pending_weekly_scene({
         "timeline": state.timeline, "scene_versions": getattr(state, "scene_versions", None),
@@ -29,14 +29,14 @@ def _on_weekly_day(state: Any, slot: tuple[int, int]) -> bool:
     return marker is not None and marker.physical == slot
 
 
-def weekly_slot_blocked(state: Any) -> bool:
+def weekly_slot_blocked(state: Any, *, checking_publication: bool = False) -> bool:
     """A settled weekly choice is never a draft, even if its menu disappeared."""
     if state is None:
         return False
     slot = weekly_slot(getattr(state, "week", None), getattr(state, "current_round", None))
     if slot is None or (is_daily_timeline(state) and not _on_weekly_day(state, slot)):
         return False
-    return weekly_history_blocks(state, slot)
+    return weekly_history_blocks(state, slot, checking_publication=checking_publication)
 
 
 def conflicting_weekly_menu(previous: Any, state: Any) -> bool:

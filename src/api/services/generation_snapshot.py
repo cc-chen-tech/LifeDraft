@@ -527,7 +527,8 @@ class GenerationSnapshot:
                 return False
             if restore_ids is not None:
                 if (
-                    self.loop.current_event != (pending_daily_choices(live) or weekly_source(live))
+                    weekly_slot_blocked(candidate) or weekly_slot_blocked(latest, checking_publication=True)
+                    or self.loop.current_event != (pending_daily_choices(live) or weekly_source(live))
                     or self.source.to_dict() != live.to_dict()
                 ):
                     return False
@@ -597,7 +598,7 @@ class GenerationSnapshot:
 
 def private_generation(
     loop: Any, game_id: int, session: Any, *, regeneration_receipt_id: Optional[int] = None,
-    source_digest: Optional[str] = None,
+    source_digest: Optional[str] = None, checking_publication: bool = False,
 ) -> tuple[Any, Optional[GenerationSnapshot]]:
     """Bound game sessions publish through a detached generation candidate."""
     if not isinstance(loop, GameLoop):
@@ -608,7 +609,7 @@ def private_generation(
         release_unstarted_receipt(game_id, regeneration_receipt_id)
         raise EventGenerationConflict(STALE)
     transaction = GenerationSnapshot.start(loop, game_id, session)
-    if weekly_slot_blocked(transaction.source):
+    if weekly_slot_blocked(transaction.source, checking_publication=checking_publication):
         raise EventGenerationConflict(STALE)
     # Compare with the detached source, never with a live pointer before the
     # snapshot. A replay has already been verified against its committed result.

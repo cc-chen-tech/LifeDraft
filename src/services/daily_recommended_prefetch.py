@@ -24,7 +24,7 @@ from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_cache import contains_interface_instruction
 from src.database.query_types import as_sql_condition
 from src.game.daily_generation_intent import is_complete_daily_event
-from src.game.daily_timeline import build_daily_timeline, normalize_daily_timeline
+from src.game.daily_timeline import build_daily_timeline, is_daily_timeline, normalize_daily_timeline
 from src.game.round.daily_choice_processor import project_daily_choice
 from src.game.world_projection_schema import compute_projection_source_hash
 from src.services.daily_recommended_prefetch_repository import (
@@ -514,8 +514,6 @@ def ensure_daily_recommended_prefetch(
 
     from config.feature_flags import get_feature
     from src.database.models import SessionLocal
-    from src.game.daily_timeline import is_daily_timeline
-
     from src.game.weekly_choices import weekly_slot_blocked
 
     if not get_feature("daily_recommended_prefetch"):
@@ -554,7 +552,10 @@ def ensure_daily_recommended_prefetch(
     try:
         # Check the persisted projection as well as this reader. Another
         # connection may have settled the same weekly menu in the meantime.
-        if (state.scene_versions or {}).get("pending_weekly") and not _matches_open_source(
+        if (
+            state._loaded_weekly_slot is not None or state.projected_weekly_slot is not None
+            or (state.scene_versions or {}).get("pending_weekly")
+        ) and not _matches_open_source(
             _latest_source(db, game_id), state, event, int(timeline["day_index"]),
         ):
             return None
@@ -750,11 +751,33 @@ def _matches_open_source(
     from src.game.state import PlayerState
     from src.game.weekly_choices import weekly_slot_blocked
 
-    if not saved or saved.get("save_branch") != state.save_branch or not matches_daily_source(saved, event, day):
+    if not saved or saved.get("save_branch") != state.save_branch:
+        return False
+    if not is_daily_timeline(saved):
+        from src.game.pending_weekly_scene import pending_weekly_scene
+
+        # First load has no saved calendar yet. Rebuild the original projection
+        # at enqueue, claim and publication, including any newly recorded answer.
+        marker = pending_weekly_scene({"timeline": state.timeline, "scene_versions": state.scene_versions})
+        raw = saved.get("current_event_data")
+        if (
+            marker is None or marker.day_index != day or saved.get("day_history")
+            or not isinstance(raw, dict) or raw.get("event_id") != event.event_id
+            or type(raw.get("revision")) is not int or not marker.loaded_from(state, saved)
+        ):
+            return False
+        source = PlayerState.from_dict(saved)
+        return (
+            source._loaded_weekly_slot == marker.physical and not weekly_slot_blocked(source)
+            and source.current_event_data == state.current_event_data and source.resume_view == state.resume_view
+            and source.day_history == state.day_history and source.round_history == state.round_history
+            and matches_daily_source(source.to_dict(), event, day)
+        )
+    if not matches_daily_source(saved, event, day):
         return False
     marker = (saved.get("scene_versions") or {}).get("pending_weekly")
     return marker == (state.scene_versions or {}).get("pending_weekly") and (
-        not marker or not weekly_slot_blocked(PlayerState.from_dict(saved))
+        not (marker or saved.get("projected_weekly_slot")) or not weekly_slot_blocked(PlayerState.from_dict(saved))
     )
 
 

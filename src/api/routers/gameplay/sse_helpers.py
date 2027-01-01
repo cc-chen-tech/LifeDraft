@@ -865,6 +865,9 @@ def _run_event_generation_operation(operation, game_loop, game_id: int, session)
                 draft, transaction = private_generation(
                     game_loop, game_id, session, regeneration_receipt_id=operation.regeneration_receipt_id,
                     source_digest=operation.key.source_digest,
+                    checking_publication=(
+                        isinstance(operation.key, EventGenerationKey) and operation.key.restoring_daily_choices
+                    ),
                 )
                 if isinstance(operation.key, EventGenerationKey) and (
                     operation.key.restoring_daily_choices or operation.key.resolved_mode == "weekly_choices"
@@ -1681,7 +1684,7 @@ def _get_or_start_daily_operation(
 
     from src.game.weekly_choices import weekly_slot_blocked
 
-    if weekly_slot_blocked(game_loop.player_state):
+    if weekly_slot_blocked(game_loop.player_state, checking_publication=requested_intent == "ensure_current"):
         raise EventGenerationConflict(STALE)
     current_event = getattr(game_loop, "current_event", None)
     resolution = resolve_daily_generation_intent(requested_intent, current_event)

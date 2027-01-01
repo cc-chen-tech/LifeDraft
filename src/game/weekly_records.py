@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
-from src.game.daily_timeline import legacy_position_day_index, weekly_slot
+from src.game.daily_timeline import is_daily_timeline, legacy_position_day_index, weekly_slot
 from src.services.life_history import weekly_originals
 
 
@@ -16,9 +16,12 @@ def _get(state: Any, key: str, default: Any = None) -> Any:
     return state.get(key, default) if isinstance(state, dict) else getattr(state, key, default)
 
 
-def _has_weekly_replacement(state: Any, slot: tuple[int, int], old: dict[str, Any]) -> bool:
+def _has_weekly_replacement(
+    state: Any, slot: tuple[int, int], old: dict[str, Any], *, checking_publication: bool,
+) -> bool:
     """Only a distinct current menu or a later, unwithdrawn draft can resume."""
     current = _get(state, "current_event_data")
+    empty_menu = isinstance(current, dict) and not current.get("options")
     if not isinstance(current, dict):
         history = _get(state, "round_history")
         current = history[-1] if isinstance(history, list) and history else None
@@ -30,9 +33,28 @@ def _has_weekly_replacement(state: Any, slot: tuple[int, int], old: dict[str, An
             or len(current["event_description"].strip()) <= 100
         ):
             return False
-    elif not current.get("options"):
-        return False
     old_id, new_id = old.get("event_id"), current.get("event_id")
+    if (
+        is_daily_timeline(state) and new_id == f"day:{legacy_position_day_index(*slot)}"
+        and not (
+            _get(state, "projected_weekly_slot") in (slot, list(slot))
+            and _get(state, "projected_weekly_event_id") == new_id
+        )
+    ):
+        # A revision without the original ID cannot supersede a withdrawal.
+        if isinstance(old_id, str) and old_id.strip() == new_id:
+            return False
+        new_id = None
+    if empty_menu:
+        # Only the exact-publication reader may investigate an empty menu.
+        # This does not authorize generation, settlement or speculation.
+        from src.game.daily_generation_intent import pending_daily_choices
+
+        return bool(
+            checking_publication and isinstance(old_id, str) and old_id.strip()
+            and isinstance(new_id, str) and new_id.strip() != old_id.strip()
+            and pending_daily_choices(state) is not None
+        )
     if isinstance(old_id, str) and old_id.strip() and isinstance(new_id, str) and new_id.strip():
         return old_id.strip() != new_id.strip() or (
             type(old.get("revision")) is int and type(current.get("revision")) is int
@@ -72,7 +94,7 @@ def _in_slot(row: Any, slot: tuple[int, int]) -> bool:
     return isinstance(row, dict) and weekly_slot(row.get("week", 0), row.get("round", 0)) == slot
 
 
-def weekly_history_blocks(state: Any, slot: tuple[int, int]) -> bool:
+def weekly_history_blocks(state: Any, slot: tuple[int, int], *, checking_publication: bool = False) -> bool:
     """Consult all three records before restoring a menu next to an incomplete draft."""
     for key in _WEEKLY_LISTS:
         rows = _get(state, key)
@@ -82,7 +104,7 @@ def weekly_history_blocks(state: Any, slot: tuple[int, int]) -> bool:
             if not _in_slot(row, slot):
                 continue
             if row.get("status") == "superseded":
-                if not _has_weekly_replacement(state, slot, row):
+                if not _has_weekly_replacement(state, slot, row, checking_publication=checking_publication):
                     return True
             elif weekly_action_recorded(row):
                 return True
@@ -93,7 +115,6 @@ def weekly_draft_scene_key(
     state: Any, slot: tuple[int, int], *, settled_day: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
     """Require a keyed image when more than one story occupies a weekly slot."""
-    from src.game.daily_timeline import is_daily_timeline
     from src.game.pending_weekly_scene import pending_weekly_scene
     from src.game.story_scene_version import matches_weekly_art, scene_version_key, story_text
 
@@ -216,7 +237,6 @@ def visible_weekly_history(state: Any) -> dict[str, list[Any]]:
     Even a damaged menu can have readable prose. Keep the original rows in
     the live state: they also identify replays and bind writes to a save.
     """
-    from src.game.daily_timeline import is_daily_timeline
     from src.game.pending_weekly_scene import pending_weekly_scene
 
     event = _get(state, "current_event_data")
@@ -251,6 +271,8 @@ def story_view(snapshot: dict[str, Any]) -> dict[str, Any]:
     """Return a shallow view without changing the caller's source identity."""
     view = {**snapshot, **visible_weekly_history(snapshot)}
     view.pop("replaced_weekly_records", None)
+    view.pop("projected_weekly_slot", None)
+    view.pop("projected_weekly_event_id", None)
     return view
 
 

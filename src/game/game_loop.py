@@ -283,7 +283,9 @@ class GameLoop(RoundSystemMixin):
                 for entry in round_history
             )
 
-            if already_processed and weekly_history_blocks(self.player_state, (current_week, current_round)):
+            if already_processed and weekly_history_blocks(
+                self.player_state, (current_week, current_round), checking_publication=True,
+            ):
                 logger.info(
                     f"[LoadGame] current_event_data is stale "
                     f"(round {current_week}-{current_round} already in history), clearing"

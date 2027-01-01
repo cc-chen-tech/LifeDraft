@@ -257,6 +257,15 @@ def migrate_legacy_state(value: MutableMapping[str, Any]) -> Dict[str, Any]:
     )
     migrated["timeline_version"] = DAILY_TIMELINE_VERSION
     migrated["day_history"] = day_history
+    # An answered slot may have only a decision or story mirror, with no
+    # chapter from which to derive a scene. Preserve its origin across saves.
+    migrated.pop("projected_weekly_event_id", None)
+    if slot is not None and current_index == legacy_position_day_index(*slot):
+        migrated["projected_weekly_slot"] = list(slot)
+        # Only the weekly source can distinguish a real day:N ID from the
+        # identical fallback assigned above, even if a revision survived.
+        if isinstance(pending, dict) and pending.get("event_id") == f"day:{current_index}":
+            migrated["projected_weekly_event_id"] = pending["event_id"]
     if isinstance(pending, dict):
         from src.game.pending_weekly_scene import remember_pending_scene
 

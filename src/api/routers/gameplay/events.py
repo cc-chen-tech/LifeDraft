@@ -38,7 +38,7 @@ def _require_resume_view_acknowledged(game_loop) -> None:
                 "message": "A saved result is still awaiting explicit continuation.",
             },
         )
-    if weekly_slot_blocked(game_loop.player_state):
+    if weekly_slot_blocked(game_loop.player_state, checking_publication=True):
         raise HTTPException(
             status_code=409, detail={"error": "weekly_slot_conflict", "message": STALE},
         )
