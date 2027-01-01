@@ -210,6 +210,7 @@ def prepare_daily_option_transitions(
     player_state: Any,
     *,
     language: str = "zh",
+    preferred_slots: Optional[Sequence[int]] = None,
 ) -> List[EventOption]:
     """Keep valid model prose and deterministically repair every daily option."""
     timeline = _state_value(player_state, "timeline", {})
@@ -230,7 +231,7 @@ def prepare_daily_option_transitions(
         excluded.add(normalize_daily_transition(str(candidate)))
     from src.game.daily_recommendation import prepare_daily_option_recommendation
 
-    return prepare_daily_option_recommendation(prepared, player_state)
+    return prepare_daily_option_recommendation(prepared, player_state, preferred_slots=preferred_slots)
 
 
 def resolve_daily_transition(

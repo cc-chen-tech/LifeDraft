@@ -256,7 +256,7 @@ class EventGenerator:
         return {}
 
     def _get_preset_milestone_event(
-        self, week: int, language: str
+        self, week: int, language: str, player_state: Optional[Dict[str, Any]] = None,
     ) -> Optional[GameEvent]:
         """Get preset milestone event if available."""
         if not self.preset_events:
@@ -273,6 +273,7 @@ class EventGenerator:
                             event.options,
                             story_description=event.event_description,
                             language=language,
+                            player_state=player_state,
                         )
                         return event.model_copy(update={"options": options})
                     except Exception as e:
@@ -306,7 +307,7 @@ class EventGenerator:
         """Generate a game event based on player state."""
         # Check for preset milestone events first
         if week is not None:
-            preset_event = self._get_preset_milestone_event(week, language)
+            preset_event = self._get_preset_milestone_event(week, language, player_state)
             if preset_event:
                 observe_story(
                     preset_event.event_description, entry="preset", phase="selected",

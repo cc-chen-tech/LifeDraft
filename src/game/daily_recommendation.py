@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional, Sequence
 
 from src.ai.models import EventOption
 from src.game.daily_timeline import is_daily_timeline
@@ -22,7 +22,7 @@ def _alignment_tokens(text: str) -> set[str]:
     return words | set(chinese)
 
 
-def _alignment_score(option: EventOption, state: Any) -> tuple[int, int]:
+def _alignment_score(option: EventOption, state: Any) -> int:
     vision = str(_state_value(state, "life_vision", "") or "")
     settings = _state_value(state, "character_settings", {}) or {}
     conflict = ""
@@ -34,12 +34,11 @@ def _alignment_score(option: EventOption, state: Any) -> tuple[int, int]:
             or ""
         )
     anchors = _alignment_tokens(f"{vision} {conflict}")
-    overlap = len(anchors & _alignment_tokens(option.text))
-    return overlap, -len(option.text)
+    return len(anchors & _alignment_tokens(option.text))
 
 
 def prepare_daily_option_recommendation(
-    options: Iterable[EventOption], state: Any
+    options: Iterable[EventOption], state: Any, *, preferred_slots: Optional[Sequence[int]] = None,
 ) -> list[EventOption]:
     """Return options with exactly one daily recommendation.
 
@@ -52,16 +51,14 @@ def prepare_daily_option_recommendation(
     if not is_daily_timeline(state) or not prepared:
         return prepared
 
-    selected = [index for index, option in enumerate(prepared) if option.likely_choice]
-    if len(selected) == 1:
-        return prepared
-    if selected:
-        recommended_index = selected[0]
-    else:
-        recommended_index = max(
-            range(len(prepared)),
-            key=lambda index: (_alignment_score(prepared[index], state), -index),
-        )
+    # Local fillers keep the UI usable but were never chosen for this story.
+    # A short generic label should not steer tomorrow's prefetch. Equal scores
+    # keep the original order, including for menus with no surviving author.
+    eligible = preferred_slots or range(len(prepared))
+    selected = [i for i in eligible if prepared[i].likely_choice]
+    recommended_index = selected[0] if selected else max(
+        eligible, key=lambda i: _alignment_score(prepared[i], state)
+    )
     for index, option in enumerate(prepared):
         option.likely_choice = index == recommended_index
     return prepared
