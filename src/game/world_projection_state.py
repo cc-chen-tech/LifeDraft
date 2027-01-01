@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Any, Callable, Collection, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, Optional, Sequence
 
 from config.feature_flags import get_feature
 from src.game.narrative_manager import NarrativeManager
@@ -278,7 +278,7 @@ def _apply_patch(adapter: _ProjectionStateAdapter, patch: WorldPatch) -> None:
     WorldModelUpdater.process_causal_updates(adapter, patch.causal_updates)
 
 
-def _applied_observed_only(projection: Any) -> bool | None:
+def _applied_observed_only(projection: Any) -> Optional[bool]:
     # Extraction coverage describes the provider request, which may predate
     # the player's choice and its application policy.
     coverage = _field(projection, "coverage_json")
@@ -581,7 +581,7 @@ def apply_contiguous_world_projections(
     rows: Sequence[Any],
     projection_only_identities: Collection[ProjectionOnlyIdentity] = (),
     *,
-    record_policy: Callable[[Any, bool], None] | None = None,
+    record_policy: Optional[Callable[[Any, bool], None]] = None,
 ) -> ProjectionApplyBatch:
     """Apply the unique settled/ready prefix without crossing any identity gap."""
 
