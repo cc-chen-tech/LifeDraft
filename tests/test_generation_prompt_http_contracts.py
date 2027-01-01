@@ -683,8 +683,9 @@ def test_weekly_continuation_and_daily_duplicate_protection_are_separate(
 
 
 @pytest.mark.parametrize("language", ["zh", "en"])
+@pytest.mark.parametrize("origin", ["settled", "old_calendar", "next_round"])
 def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
-    language: str, monkeypatch: pytest.MonkeyPatch
+    language: str, origin: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from src.game.daily_timeline import migrate_legacy_state
     from src.game.decisions import process_decision
@@ -703,21 +704,40 @@ def test_migrated_decision_only_prose_is_still_rejected_as_duplicate(
         else "Mara returned to the inn. She heard footsteps behind the stairs. "
     )
     previous = (old * 12).strip()
+    # A later round can filter previously selected actions. Keep the same
+    # menu text on day zero to verify its special opening contract.
+    choice = _CHOICES[language][0]
+    if origin == "next_round":
+        choice = "向掌柜道谢" if language == "zh" else "Thank the innkeeper"
     process_decision(
-        state, previous, 0, [{"text": _CHOICES[language][0], "effects": {"mood": 1}}],
+        state, previous, 0, [{"text": choice, "effects": {"mood": 1}}],
         language=language, generate_result_text=False,
     )
+    if origin == "next_round":
+        state.current_round += 1
     data = migrate_legacy_state(state.to_dict())
-    assert data["timeline"]["day_index"] == 0 and not data["day_history"]
+    assert data["timeline"]["day_index"] == (2 if origin == "next_round" else 0)
+    assert not data["day_history"]
+    if origin == "old_calendar":
+        # This calendar was already saved before migrations kept the slot.
+        data.pop("projected_weekly_slot")
     scene = (" " if language == "en" else "").join([_PROSE[language]] * 11)
     chunks: list[str] = []
     with loopback(previous, scene, _event(language), quality="fast") as (gen, calls):
         loop = GameLoop(language=language, ai_generator=gen, quality_level="fast")
         try:
             loaded = loop.load_game(data, resume_workers=False)
+            if origin == "settled":
+                with pytest.raises(StoryGenerationFailure, match="Weekly choice already settled"):
+                    loop.generate_round_event(stream_callback=chunks.append)
+                assert not calls and not chunks
+                assert loaded.decision_history == state.decision_history
+                return
             event = loop.generate_round_event(stream_callback=chunks.append)
             assert event is not None and event.event_description == scene
             assert chunks == [scene] and len(calls) == 3
+            correction = "重复正文修正" if language == "zh" else "Repeated Story Fix"
+            assert correction in calls[1]["messages"][-1]["content"]
             assert [o.text for o in event.options] == _CHOICES[language]
             assert loaded.current_event_data["event_description"] == scene
             assert loaded.decision_history == state.decision_history
