@@ -53,6 +53,8 @@ def is_complete_daily_event(value: PersistedDailyEvent) -> bool:
 
 def versioned_daily_story(state: Any) -> Optional[dict[str, Any]]:
     """A pending view can prevent replacement without invalidating the saved prose."""
+    # An in-memory weekly projection has its own recovery path. Once the
+    # calendar is stored, a historical image marker cannot invalidate prose.
     raw = getattr(state, "current_event_data", None)
     if (
         not isinstance(raw, dict)
@@ -62,7 +64,6 @@ def versioned_daily_story(state: Any) -> Optional[dict[str, Any]]:
         or not is_daily_timeline(state) or getattr(state, "timeline_version", None) != 2
         or type(state.timeline.get("day_index")) is not int
         or getattr(state, "_loaded_weekly_slot", None) is not None
-        or "pending_weekly" in state.scene_versions
     ):
         return None
     try:

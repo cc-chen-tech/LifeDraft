@@ -15,7 +15,8 @@
  */
 
 import { test, expect, BrowserContext, Page } from '@playwright/test';
-import { ensureAuthenticated, API_URL } from './helpers/auth';
+import { chooseSavedDay } from './helpers/saved-choice';
+import { ensureAuthenticated, registerUser, API_URL } from './helpers/auth';
 
 // ============================================================================
 // Helper Functions
@@ -69,6 +70,24 @@ async function getGameState(
 // ============================================================================
 // Story Summary System Tests
 // ============================================================================
+
+test('TC-03: round summary via choice-sync response', async ({ context }) => {
+  test.setTimeout(120_000);
+  expect(await registerUser(context, '第一天的结算')).not.toBeNull();
+  const game = await createTestGame(context, 'RoundSummary_Test');
+  expect(game).not.toBeNull();
+
+  const { result, history } = await chooseSavedDay(context, game!.game_id, 0);
+  // Daily settlement advances the calendar without a weekly summary.
+  expect(result.summary).toEqual(expect.any(String));
+  expect(result.need_weekly_summary).toBe(false);
+  expect(result.weekly_summary).toBeNull();
+  expect(history[0].choice_result).toMatchObject({
+    summary: result.summary,
+    need_weekly_summary: false,
+    weekly_summary: null,
+  });
+});
 
 test.describe('Story Summary System', () => {
   test.setTimeout(120_000);
@@ -140,40 +159,6 @@ test.describe('Story Summary System', () => {
       expect(data.start_week).toBeGreaterThanOrEqual(1);
       // end_week 应 >= start_week
       expect(data.end_week).toBeGreaterThanOrEqual(data.start_week);
-    }
-  });
-
-  // TC-03: 轮次小结 API 响应
-  test('TC-03: round summary via choice-sync response', async () => {
-    test.skip(await skipIfBackendUnavailable(context), '后端 API 不可达，跳过测试');
-
-    const game = await createTestGame(context, 'RoundSummary_Test');
-    expect(game).not.toBeNull();
-
-    // 通过 choice-sync 提交选择，验证响应中可能包含 summary/weekly_summary
-    const choiceResponse = await context.request.post(
-      `${API_URL}/api/games/${game!.game_id}/choice-sync`,
-      { data: { option_index: 0 } }
-    );
-
-    if (choiceResponse.ok()) {
-      const data = await choiceResponse.json();
-
-      // choice-sync 响应应有标准字段
-      expect(data).toHaveProperty('current_round');
-      expect(data).toHaveProperty('current_week');
-      expect(data).toHaveProperty('player_state');
-
-      // 如果有 weekly_summary 字段，验证其类型
-      if ('weekly_summary' in data && data.weekly_summary) {
-        expect(typeof data.weekly_summary).toBe('string');
-        expect(data.weekly_summary.length).toBeGreaterThan(0);
-      }
-
-      // 如果有 need_weekly_summary 字段，应为布尔值
-      if ('need_weekly_summary' in data) {
-        expect(typeof data.need_weekly_summary).toBe('boolean');
-      }
     }
   });
 

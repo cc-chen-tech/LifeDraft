@@ -423,6 +423,13 @@ class RoundEventGenerator:
         if not player_state:
             raise ValueError("Game not started.")
 
+        from src.game.weekly_choices import weekly_slot_blocked
+
+        if weekly_slot_blocked(player_state):
+            raise StoryGenerationFailure(
+                "Weekly choice already settled", failure_code=GenerationFailureCode.INVALID_STORY_STRUCTURE,
+            )
+
         # ★ CRITICAL: Check if we already have a valid event with options
         if self._current_event and self._current_event.options:
             logger.info(
@@ -431,9 +438,7 @@ class RoundEventGenerator:
             note_existing()
             return self._current_event
 
-        # ★ CRITICAL: Resume from round_history if current_event is empty but story exists
-        # This handles the "save & load" scenario where current_event_data is cleared after choice
-        # but round_history contains the story for current round
+        # Only an unfinished chapter may need a recovered menu.
         if not self._current_event or not self._current_event.options:
             current_week = player_state.week
             current_round = player_state.current_round
@@ -474,11 +479,9 @@ class RoundEventGenerator:
 
                 # Case 1: Current round story exists in round_history
                 if entry_week == current_week and entry_round == current_round:
-                    event_desc = last_entry.get("event_description", "")
-                    story_continuation = last_entry.get("story_continuation", "")
-                    existing_story = event_desc + (
-                        f"\n\n{story_continuation}" if story_continuation else ""
-                    )
+                    # A nonblank continuation already settles this slot.
+                    # Whitespace left by older saves is not part of the draft.
+                    existing_story = last_entry.get("event_description", "")
                     resume_source = "round_history"
                     logger.info(
                         "[Resume Check] Found current round story in round_history"
@@ -577,9 +580,7 @@ class RoundEventGenerator:
                         note_option_fallback(1)
                     if source is not None:
                         event = self._with_weekly_source(event, source)
-                    apply_daily_event_metadata(
-                        event, player_state, language=self.language
-                    )
+                    event = self._prepare_new_menu(event, player_state)
 
                     self._current_event = event
                     player_state.current_event_data = event.model_dump()
@@ -621,9 +622,7 @@ class RoundEventGenerator:
                             generated_event.delivery_notice = notice
                     if source is not None:
                         generated_event = self._with_weekly_source(generated_event, source)
-                    apply_daily_event_metadata(
-                        generated_event, player_state, language=self.language
-                    )
+                    generated_event = self._prepare_new_menu(generated_event, player_state)
 
                     # ★ Cache the generated options
                     if session and generated_event.options:
@@ -687,9 +686,7 @@ class RoundEventGenerator:
                     scheduled_events, player_state, stream_callback, status_callback
                 )
                 if scheduled_event:
-                    apply_daily_event_metadata(
-                        scheduled_event, player_state, language=self.language
-                    )
+                    scheduled_event = self._prepare_new_menu(scheduled_event, player_state)
                     self._current_event = scheduled_event
                     player_state.current_event_data = scheduled_event.model_dump()
                     # 标记预定事件已触发
@@ -904,7 +901,7 @@ class RoundEventGenerator:
             if not ai_event:
                 raise StoryGenerationFailure("AI generator returned no round event")
 
-            apply_daily_event_metadata(ai_event, player_state, language=self.language)
+            ai_event = self._prepare_new_menu(ai_event, player_state)
 
             self._current_event = ai_event
 
@@ -927,6 +924,30 @@ class RoundEventGenerator:
             logger.error("Round generation failed error_type=%s", type(e).__name__, exc_info=True)
             self._clear_generating_flag()
             raise StoryGenerationFailure(f"Round event generation failed: {e}") from e
+
+    def _prepare_new_menu(self, event: GameEvent, state: Any) -> GameEvent:
+        if is_daily_timeline(state):
+            return apply_daily_event_metadata(event, state, language=self.language)
+
+        # Only revision 1 accepts a weekly click without a source. A previous
+        # menu may already have been shown even if its options are now missing.
+        # Exact restores bypass generation. Verified repairs already carry a
+        # bumped revision. Give other replacements a fresh, versioned identity.
+        # Loading a damaged body can drop the hot event while leaving its
+        # identity in the current slot. A genuine first menu has neither.
+        saved = state.current_event_data
+        replacing = self._current_event is not None or (isinstance(saved, dict) and bool(saved))
+        if replacing and event.revision == 1:
+            event = event.model_copy(update={"event_id": f"evt_{uuid.uuid4().hex}", "revision": 2})
+            # Only the publisher knows that it just issued a new identity.
+            # An unrelated same-text save cannot grant this permission.
+            slot = f"{state.week}:{state.current_round}"
+            versions = getattr(state, "scene_versions", None)
+            if isinstance(saved, dict) and saved.get("options") == [] and versions and slot in versions:
+                from src.game.story_scene_version import retain_weekly_art
+
+                retain_weekly_art(versions, slot, saved, event.model_dump(), issued_menu=True)
+        return event
 
     @staticmethod
     def _with_weekly_source(event: GameEvent, source: GameEvent) -> GameEvent:
@@ -1341,6 +1362,10 @@ class RoundEventGenerator:
                         "choices for options. No bare prose or Markdown."
                     )
                 if attempt and status_callback:
+                    # A transport recovery can spend the last prose call
+                    # without starting a new draft. Check before resetting
+                    # subscribers, but don't charge a failed callback.
+                    generation_tracker.assert_available("prose")
                     status_callback(
                         {
                             "phase": "retry",

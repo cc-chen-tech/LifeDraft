@@ -60,6 +60,22 @@ def client(user_id):
     )
 
 
+def append_conflicting_weekly_snapshot(game_id, state):
+    """Reproduce pre-guard data without weakening the current writer or reader."""
+    from src.database.collection_snapshot import new_game_state
+    from src.database.state_repository import StaleGameState
+
+    before = snapshots(game_id)
+    with pytest.raises(StaleGameState, match="stale_event_revision"):
+        get_game_db().save_game_progress(game_id, state)
+    assert snapshots(game_id) == before
+    with SessionLocal.begin() as db:
+        db.add(new_game_state(
+            db, game_id=game_id, week=state.week, age=state.age, state_json=state.to_dict(),
+        ))
+    assert snapshots(game_id)[-1]["current_event_data"] == state.current_event_data
+
+
 def install_newer(game_id, loop, *, text=REWRITE):
     other = loop.player_state.model_copy(deep=True)
     other.current_event_data = {

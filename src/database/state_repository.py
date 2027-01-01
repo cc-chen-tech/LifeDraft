@@ -66,6 +66,13 @@ def snapshot_profile(
     return with_saved_profile(data, initial)
 
 
+def gameplay_snapshot(db: Session, game_id: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebuild the same read-only evidence for locked saves and choice commits."""
+    from src.database.weekly_scene_history import recover_weekly_art
+
+    return recover_weekly_art(db, game_id, snapshot_profile(db, game_id, data))
+
+
 def latest_snapshot_branch(db: Session, game_id: int) -> Optional[str]:
     """Distinguish a legacy snapshot from a save with no snapshots yet."""
     # SQLite may evaluate JSON_EXTRACT on older rows before ORDER BY ... LIMIT.
@@ -119,6 +126,14 @@ class StateRepository:
         branch = data.get("save_branch") if isinstance(data, dict) else None
         if branch != player_state.save_branch:
             raise StaleGameState("stale_save_branch")
+        if player_state.current_event_data:
+            from src.game.weekly_choices import conflicting_weekly_menu
+
+            if latest is None:
+                game = db.get(Game, game_id)
+                data = game.initial_state if game is not None else None
+            if conflicting_weekly_menu(data, player_state):
+                raise StaleGameState("stale_event_revision")
         return latest
 
     def save_state(self, game_id: int, player_state: "PlayerState") -> None:
@@ -294,7 +309,10 @@ class StateRepository:
                 from src.database.collection_restore import restore_collection_images
 
                 visibility = restore_collection_images(db, confirmed, payload, verified_images)
-            self._protect_reused_scene_slot(db, game_id, payload)
+            self._protect_reused_scene_slot(
+                db, game_id, payload, previous=latest.state_json if latest is not None else None,
+                loaded_player=player_state if restore is None else None,
+            )
             state = new_game_state(
                 db, game_id=game_id,
                 week=player_state.week,
@@ -358,7 +376,10 @@ class StateRepository:
             db.close()
 
     @staticmethod
-    def _protect_reused_scene_slot(db: Session, game_id: int, payload: Dict[str, Any]) -> None:
+    def _protect_reused_scene_slot(
+        db: Session, game_id: int, payload: Dict[str, Any], *, previous: Optional[Dict[str, Any]] = None,
+        loaded_player: Optional["PlayerState"] = None,
+    ) -> None:
         """Retain legacy illustrations on an unchanged source, including plain re-saves."""
         from src.database.models import SceneImage
         from src.game.daily_timeline import is_daily_timeline
@@ -374,7 +395,22 @@ class StateRepository:
         else:
             week, number = payload.get("week", 0), payload.get("current_round", 0)
         slot = f"{week}:{number}"
-        if slot in (payload.get("scene_versions") or {}):
+        versions = payload.get("scene_versions") or {}
+        if slot in versions:
+            # A short weekly chapter can be rewritten while rebuilding its menu.
+            # Its old edit marker outranks the text during image lookup. Rotate
+            # only an inherited marker when publishing different playable prose.
+            # A rewind supplies its own markers and has no previous snapshot here.
+            if (
+                previous and not is_daily_timeline(payload) and not is_daily_timeline(previous)
+                and (previous.get("scene_versions") or {}).get(slot) == versions[slot]
+            ):
+                from src.game.daily_generation_intent import is_complete_daily_event
+                from src.game.story_scene_version import retain_weekly_art
+
+                prior = previous.get("current_event_data") or {}
+                if isinstance(prior, dict) and is_complete_daily_event(current):
+                    retain_weekly_art(versions, slot, prior, current)
             return
         legacy = db.query(SceneImage.scene_id).filter_by(
             game_id=game_id, week=week, round_number=number, source_key=None
@@ -384,10 +420,22 @@ class StateRepository:
 
         from src.services.image.scene_source import saved_scene_state, scene_source
 
+        from src.game.pending_weekly_scene import pending_weekly_scene
+
         saved = saved_scene_state(db, game_id, lock=True)
-        previous = scene_source(saved, week, number)
+        # Day zero is also the original weekly slot. The first ordinary save
+        # must compare the same loaded story that authorized its legacy art.
+        pending = pending_weekly_scene(payload)
+        if (
+            loaded_player is not None and pending and pending.physical == (week, number)
+            and ("week" not in saved or "current_round" not in saved)
+            and saved.get("save_branch") == payload.get("save_branch")
+            and pending.loaded_from(loaded_player, saved)
+        ):
+            saved = {"week": 0, "current_round": 0, **saved}
+        prior_scene = scene_source(saved, week, number)
         candidate = scene_source(payload, week, number)
-        if candidate.key and (previous.key != candidate.key or not previous.allow_legacy):
+        if candidate.key and (prior_scene.key != candidate.key or not prior_scene.allow_legacy):
             payload.setdefault("scene_versions", {})[slot] = candidate.key
 
     @staticmethod
@@ -856,6 +904,9 @@ class StateRepository:
                 return None
             version = ProfileRevision.capture(game, latest_state)
             if state_data:
+                from src.database.weekly_scene_history import recover_weekly_art
+
+                state_data = recover_weekly_art(db, game_id, state_data)
                 state_data["_game_id"] = game_id  # 添加 game_id 以便后续保存
                 state_data.update(version.settings)
 

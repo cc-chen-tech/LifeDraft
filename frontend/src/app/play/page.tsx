@@ -184,7 +184,7 @@ export default function PlayPage() {
   const nextHistoryChapter = useMemo(() => {
     if (!isViewingHistory || !hasNextHistoryRound || historyRoundIndex == null) return;
     const next = roundHistory[historyRoundIndex + 1];
-    if (!next) return;
+    if (!next || next.unlocated) return;
     const text = historyStoryText(next);
     if (text.trim()) return historyReadingContext(Number(gameId), next, text);
   }, [gameId, hasNextHistoryRound, historyRoundIndex, isViewingHistory, roundHistory]);

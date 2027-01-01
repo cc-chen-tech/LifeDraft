@@ -17,6 +17,24 @@ def normalize_relationships_settings(relationships: Any) -> Dict[str, Any]:
     return normalized
 
 
+def companion_context(
+    state: Mapping[str, Any], field: str, protagonist_name: str,
+) -> dict[str, Any]:
+    """A name-keyed score cannot identify a companion while the hero has that name.
+
+    Keep the stored card and explicit family/key-person records intact. Only
+    project the two derived tables consumed by story and option requests.
+    """
+    # Missing optional tables are empty. A corrupt table must still fail
+    # the story/option contract before any candidate can be published.
+    values = state.get(field, {})
+    if not isinstance(values, dict):
+        raise TypeError(f"{field} must be a mapping")
+    if not protagonist_name or protagonist_name not in values:
+        return values
+    return {name: value for name, value in values.items() if name != protagonist_name}
+
+
 def initial_relationships(
     settings: Mapping[str, Any],
 ) -> tuple[dict[str, int], dict[str, dict[str, Any]]]:

@@ -147,6 +147,23 @@ def _revision_instructions(
     return edit
 
 
+def notify_prose_retry(
+    tracker: Optional[GenerationCallTracker],
+    status_callback: Optional[Callable[[str], None]],
+    *,
+    include_retrying: bool = False,
+) -> None:
+    """A retry clears subscriber state. Check capacity without charging a call."""
+    if status_callback is None:
+        return
+    phases = ("retrying", "retry") if include_retrying else ("retry",)
+    for phase in phases:
+        # The subscriber may block between the progress and reset messages.
+        if tracker is not None:
+            tracker.assert_available("prose")
+        status_callback(phase)
+
+
 def generate_bounded_prose(
     prompt: str,
     tracker: GenerationCallTracker,
@@ -196,8 +213,6 @@ def generate_bounded_prose(
         # A previous edit may have needed additional recovery requests.
         if edit_index == edits or tracker.prose_calls >= budget.prose_call_limit:
             break
-        if status_callback:
-            status_callback("retry")
         if selection is not None:
             prefix, suffix = selection
             passage = story[len(prefix):len(story) - len(suffix)]
@@ -212,6 +227,7 @@ def generate_bounded_prose(
                 story, correction, preview, budget, edit_index,
                 last_edit=tracker.prose_calls + 1 == budget.prose_call_limit,
             )
+        notify_prose_retry(tracker, status_callback)
         revised = generate(prompt + edit)
         # After a copied first edit the next opening prompt changes strategy.
         # Stop if that still yields the same invalid text.

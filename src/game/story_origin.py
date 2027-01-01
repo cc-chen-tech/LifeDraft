@@ -462,6 +462,51 @@ def refresh_draft_profile(
     return True
 
 
+def _retain_independent_draft_cards(state: Dict[str, Any]) -> None:
+    """Keep independent collection choices on the isolated copy of a draft."""
+    from src.game.state import CharacterState
+
+    def names(value: object) -> bool:
+        return isinstance(value, list) and all(isinstance(n, str) and n.strip() for n in value)
+
+    exclusions = state.get("collection_exclusions", {})
+    if not isinstance(exclusions, dict) or not all(names(group) for group in exclusions.values()):
+        # The reader's removals survive a reset. An unreadable list cannot
+        # authorize either restoring the deleted entries or erasing the list.
+        raise ValueError("invalid_collection_exclusions")
+
+    owned = state.pop("draft_cast_members", None)
+    cards, scores = state.get("characters"), state.get("relationships")
+    state["characters"], state["relationships"] = {}, {}
+    if not isinstance(cards, dict) or not isinstance(scores, dict) or not is_unplayed_profile(state):
+        return
+    if owned is not None and not names(owned):
+        return
+    generated = set(_profile_identities(state) if owned is None else owned)
+    excluded = set(exclusions.get("characters", []))
+    for name, card in cards.items():
+        if not isinstance(name, str) or not name.strip() or name in generated or name in excluded:
+            continue
+        score = scores.get(name)
+        # A roster edit can leave an old-world card with interactions behind.
+        # Keep only unchanged manual defaults, including exact numeric types.
+        if not isinstance(card, dict) or type(score) is not int or not 0 <= score <= 100:
+            continue
+        expected = CharacterState(name=name, affinity=score).model_dump()
+        if card != expected:
+            continue
+        try:
+            CharacterState.model_validate(card, strict=True)
+        except ValueError:
+            # Python equality alone accepts True == 1 and 80.0 == 80,
+            # including in nested event thresholds.
+            continue
+        state["characters"][name] = card
+        state["relationships"][name] = score
+    if state["characters"]:
+        state["draft_cast_members"] = []
+
+
 def rebase_draft_story_origin(
     state: Mapping[str, Any],
     candidate: Mapping[str, Any],
@@ -491,6 +536,7 @@ def rebase_draft_story_origin(
     projected_settings = project_story_origin(current_settings, normalized_candidate)
 
     updated = deepcopy(dict(state))
+    _retain_independent_draft_cards(updated)
     updated["character_settings"] = projected_settings
     updated["age"] = normalized_candidate["starting_age"]
     updated["timeline_version"] = 2
@@ -500,9 +546,6 @@ def rebase_draft_story_origin(
     updated["next_age_day"] = 365
 
     # Every value below is derived from the old origin and must be regenerated.
-    updated["relationships"] = {}
-    updated["characters"] = {}
-    updated.pop("draft_cast_members", None)
     updated["scheduled_events"] = []
     updated["pending_character_introductions"] = []
     updated["narrative_style_id"] = None

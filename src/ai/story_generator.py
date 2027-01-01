@@ -62,7 +62,7 @@ from src.ai.narrative_body import narrative_body
 from src.ai.option_generator import OptionGenerator
 from src.ai.professional_risk import apply_professional_risk_guardrail
 from src.ai.prompt_sanitizer import sanitize_persisted_player_name, trait_summary
-from src.ai.prose_length import draft_correction
+from src.ai.prose_length import draft_correction, notify_prose_retry
 from src.ai.provider_attempts import PROVIDER_STOP_ERRORS
 from src.ai.round_options import deliver_approved_round
 from src.ai.story_exceptions import (
@@ -1184,6 +1184,10 @@ class StoryGenerator:
                 raise GenerationBudgetError(
                     f"prose call allowance exhausted ({provider_requests_used}/{max_story_requests})"
                 )
+            # A continuation or transport retry may have consumed the final
+            # physical call. A new subscriber generation starts only after
+            # both the draft limit and the shared provider budget allow it.
+            generation_tracker.assert_available("prose")
             provider_requests_used += 1
             if status_callback:
                 status_callback(
@@ -1735,9 +1739,6 @@ class StoryGenerator:
                             if initial_shape_issues else ""
                         ),
                     )
-                    if status_callback:
-                        status_callback("retry")
-
                     story_text = _call_candidate_story(
                         kind="repair",
                         language=language,
@@ -1847,8 +1848,6 @@ class StoryGenerator:
                     and provider_requests_used < max_story_requests
                 ):
                     logger.warning("Story shape validation failed count=%d", len(hard_shape_issues))
-                    if status_callback:
-                        status_callback("retry")
                     instruction = _build_shape_retry_instruction(hard_shape_issues, draft=story_text)
                     repair_prompt = attempt_prompt + instruction
                     if "story_too_long" in hard_shape_issues and narrative_budget is not None:
@@ -1925,8 +1924,6 @@ class StoryGenerator:
                     logger.warning(
                         "Round story repeats committed story; requesting one rewrite"
                     )
-                    if status_callback:
-                        status_callback("retry")
                     repeat_instruction = (
                         "\n\n【重复正文修正 - 必须重写】\n"
                         "上一版与已提交轮次重复。请围绕当前日期、未解决事项和玩家状态写出一个"
@@ -2004,6 +2001,7 @@ class StoryGenerator:
                         narrative_budget=narrative_budget,
                         generation_tracker=generation_tracker,
                         story_call=_call_consistency_repair,
+                        announce_retry=False,
                         validation_observer=_record_consistency_check,
                         safety_stops=safety_stops,
                     )
@@ -2132,8 +2130,6 @@ class StoryGenerator:
                         emit_diagnostic("story_retry", phase="harness", outcome="retrying",
                                         game_id=player_state.get("game_id"), operation_id=generation_operation_id,
                                         attempt=provider_requests_used, max_attempts=max_story_requests)
-                        if status_callback:
-                            status_callback("retry")
                         logger.info(
                             "Round event harness retry requested on attempt %d",
                             attempt + 1,
@@ -2744,6 +2740,7 @@ class StoryGenerator:
         shadow_entry: str = "round",
         edit_source: str = "",
         safety_stops: Optional[SafetyStops] = None,
+        announce_retry: bool = True,
     ) -> str:
         """
         Validate story consistency and retry once if CRITICAL issues found.
@@ -2875,17 +2872,6 @@ class StoryGenerator:
                     + "Preserve valid content, fix the listed consistency issues, and return the full story."
                 )
 
-            # ★ 先发送状态提示，让前端显示"正在优化故事"
-            if status_callback:
-                logger.info("★ 发送 retrying 状态提示")
-                status_callback("retrying")
-
-            # ★ 发送特殊的 retry 事件让前端清空故事（通过 status 回调）
-            # 不再使用 stream_callback 发送 RETRY 标记，避免干扰故事流
-            if status_callback:
-                logger.info("★ 发送 retry 事件让前端清空故事")
-                status_callback("retry")  # 前端会识别这个状态并清空故事
-
             # ★ 诊断日志：确认 stream_callback 状态
             if stream_callback is None:
                 logger.warning(
@@ -2899,6 +2885,10 @@ class StoryGenerator:
                 f"Consistency retry with temperature=0.7 (conservative), stream_callback={stream_callback is not None}"
             )
 
+            # Round generation publishes one numbered retry when the next
+            # candidate starts. Independent rewrites own their progress.
+            if announce_retry:
+                notify_prose_retry(generation_tracker, status_callback, include_retrying=True)
             retry_story = (story_call or self._call_required_round_story)(
                 language=language,
                 generation_tracker=generation_tracker,
@@ -3058,6 +3048,7 @@ class StoryGenerator:
                 week=player_state.get("week", 0),
                 current_round=player_state.get("current_round", 0),
                 age=player_state.get("age"),
+                saved_player_name=player_state.get("player_name"),
                 player_name=resolve_protagonist_name(
                     player_state, character_settings, None
                 )

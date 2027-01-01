@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from src.database.models import Game, GameState, SceneImage
 from src.database.state_repository import StateRepository
 from src.game.daily_timeline import is_daily_timeline
-from src.game.pending_weekly_scene import pending_weekly_scene
+from src.game.pending_weekly_scene import pending_weekly_scene, weekly_scene_slot
 from src.game.story_scene_version import scene_version_key, story_text, weekly_result_key
 from src.services.image import ImageServiceError
 from src.services.image.ownership import delete_unreferenced_file
@@ -41,7 +41,9 @@ def saved_scene_state(db: Session, game_id: int, *, lock: bool = False) -> dict[
         if latest
         else db.query(Game.initial_state).filter(Game.game_id == game_id).scalar()
     )
-    return data if isinstance(data, dict) else {}
+    from src.database.weekly_scene_history import recover_weekly_art
+
+    return recover_weekly_art(db, game_id, data) if isinstance(data, dict) else {}
 
 
 @dataclass(frozen=True)
@@ -147,21 +149,18 @@ def scene_history(state: dict[str, Any]) -> dict[tuple[int, int], dict[str, Any]
     """Index once per gallery or event batch, including saves migrated from weekly play."""
     if not is_daily_timeline(state):
         return {
-            (record["week"], record["round"]): record
+            slot: record
             for record in state.get("round_history") or []
             if isinstance(record, dict)
-            and isinstance(record.get("week"), int)
-            and isinstance(record.get("round"), int)
+            and (slot := weekly_scene_slot(record.get("week"), record.get("round"))) is not None
         }
     history = {}
     for day in state.get("day_history") or []:
         if not isinstance(day, dict) or not isinstance(day.get("day_index"), int):
             continue
         index = day["day_index"]
-        week, number = day.get("legacy_week"), day.get("legacy_round")
-        if not isinstance(week, int) or not isinstance(number, int):
-            week, number = index // 7, index
-        history[(week, number)] = day
+        legacy = weekly_scene_slot(day.get("legacy_week"), day.get("legacy_round"))
+        history[legacy or (index // 7, index)] = day
     return history
 
 
@@ -204,6 +203,8 @@ def scene_source(
     number: int,
     history: Optional[dict[tuple[int, int], dict[str, Any]]] = None,
 ) -> SceneSource:
+    from src.game.weekly_records import weekly_draft_scene_key
+
     version = (state.get("scene_versions") or {}).get(f"{week}:{number}")
     current = state.get("current_event_data")
     current = current if isinstance(current, dict) else {}
@@ -211,20 +212,24 @@ def scene_source(
         if history is None:
             history = scene_history(state)
         slot = (week, number)
+        active = weekly_scene_slot(state.get("week"), state.get("current_round"))
+        if slot == active and story_text(current):
+            binding = weekly_draft_scene_key(state, slot)
+            if binding:
+                return _weekly_source(current, binding)
         if slot in history:
             return _weekly_source(history[slot], version)
-        active_week, active_round = state.get("week"), state.get("current_round")
-        if not isinstance(active_week, int) or not isinstance(active_round, int):
+        if active is None:
             # A partial legacy snapshot may contain prose but no trustworthy
             # round. Keep old images readable without inventing a slot for it.
             return SceneSource(
                 version, version is None, weekly=bool(current or state.get("last_round_full_story"))
             )
-        if slot == (active_week, active_round) and story_text(current):
+        if slot == active and story_text(current):
             return _weekly_source(current, version)
         # A sparse old archive can still be viewed. It cannot borrow prose
         # from the active round to mint a fresh illustration.
-        older = slot < (active_week, active_round)
+        older = slot < active
         return SceneSource(allow_legacy=older and not version, weekly=True)
 
     # The pending round keeps one physical row even after a choice or an edit.
@@ -259,6 +264,9 @@ def scene_source(
     key = scene_version_key(record, date) if text else None
     if projected and pending is not None:
         if key == pending.original_key and date == pending.story_date == record.get("story_date"):
+            version = weekly_draft_scene_key(
+                state, pending.physical, settled_day=None if record is current else record,
+            ) or version
             return replace(_weekly_source(record, version), day_index=index, story_date=date)
         return SceneSource(key, False, index, date, text)
     return SceneSource(key, version is None and bool(text), index, date, text)

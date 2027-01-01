@@ -19,7 +19,8 @@ from src.api.routers.gameplay.sse_helpers import (
     wait_for_event_generation,
 )
 from src.api.services.event_generation_operation import EventGenerationConflict
-from src.api.services.generation_snapshot import GenerationSnapshot, require_current_event
+from src.api.services.generation_snapshot import STALE, GenerationSnapshot, require_current_event
+from src.game.weekly_choices import weekly_slot_blocked
 from src.observability.story_delivery import SubscriberWait, operation_source
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,10 @@ def _require_resume_view_acknowledged(game_loop) -> None:
                 "error": "saved_view_pending",
                 "message": "A saved result is still awaiting explicit continuation.",
             },
+        )
+    if weekly_slot_blocked(game_loop.player_state, checking_publication=True):
+        raise HTTPException(
+            status_code=409, detail={"error": "weekly_slot_conflict", "message": STALE},
         )
 
 

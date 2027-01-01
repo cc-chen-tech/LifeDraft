@@ -560,7 +560,6 @@ export function useEventGenerator({
           },
           onStatus: (status) => {
             if (!isLive() || terminal) return;
-            touchActivity();
             setDailyGenerationCommand?.((current) => ({
               ...current,
               status: "running",
@@ -587,6 +586,7 @@ export function useEventGenerator({
           },
           onActivity: (kind: StreamActivityKind) => {
             if (!isLive()) return;
+            if (kind === "status") touchActivity();
             if (kind === "complete" || kind === "error") clearWatchdog();
           },
           onConnectionStatus: (status) => {

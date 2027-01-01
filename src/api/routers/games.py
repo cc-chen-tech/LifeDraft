@@ -37,6 +37,7 @@ from src.database.models import Game, SessionLocal
 from src.database.state_repository import StaleGameState
 from src.game.game_initializer import GameInitializer
 from src.game.game_loop import GameLoop
+from src.game.profile_name import renamed_profile
 from src.game.state import PlayerState
 from src.game.story_origin import (StoryOriginLocked,
                                    StoryOriginRevisionConflict,
@@ -65,11 +66,22 @@ def _format_utc_timestamp(value: Optional[datetime]) -> Optional[str]:
 
 def _deep_merge_dicts(existing: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     """Merge nested character settings without dropping unrelated existing fields."""
+    current, patch = existing.get("traits"), updates.get("traits")
+    if "traits" in existing and not isinstance(current, dict) and isinstance(patch, dict):
+        # Older saves keep personality directly in traits. Promote that field
+        # before merging interests, including an explicit clear. Missing traits
+        # must still allow a legacy personality card to supply its description.
+        previous = current if isinstance(current, (str, list)) else None
+        existing = {**existing, "traits": {"personality": previous}}
+    return _merge_nested_fields(existing, updates)
+
+
+def _merge_nested_fields(existing: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(existing)
     for key, value in updates.items():
         current_value = merged.get(key)
         if isinstance(current_value, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge_dicts(current_value, value)
+            merged[key] = _merge_nested_fields(current_value, value)
         else:
             merged[key] = value
     return merged
@@ -89,6 +101,9 @@ def _public_player_state(state: Any, game_loop: GameLoop) -> Dict[str, Any]:
     payload = dict(state.to_dict())
     payload.pop("last_story_rewrite", None)
     payload.pop("four_week_rejections", None)
+    from src.game.weekly_records import story_view
+
+    payload = story_view(payload)
     language = getattr(game_loop, "language", None)
     if language in ("zh", "en"):
         payload["language"] = language
@@ -578,9 +593,12 @@ async def update_character_settings(
         merged_settings = strip_retired_wealth_keys(merged_settings)
 
         updated_state = dict(state_data)
-        updated_state["character_settings"] = merged_settings
         if req.player_name is not None and req.player_name.strip():
             updated_state["player_name"] = req.player_name.strip()
+            merged_settings = renamed_profile(
+                merged_settings, state_data.get("player_name"), updated_state["player_name"],
+            )
+        updated_state["character_settings"] = merged_settings
         if req.life_vision is not None:
             updated_state["life_vision"] = req.life_vision
         profile_refreshed = refresh_draft_profile(state_data, updated_state)

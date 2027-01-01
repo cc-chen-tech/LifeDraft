@@ -37,10 +37,10 @@ EDIT = {
 
 
 @contextmanager
-def editing(*replies, daily=True, original=ORIGINAL, language="zh", legacy=False):
+def editing(*replies, daily=True, original=ORIGINAL, language="zh", legacy=False, week=2):
     db = get_game_db()
     user_id, game_id = _create_owned_fixture(language=language)
-    state = PlayerState(player_name="于谦", age=25, week=2, character_settings={"name": "于谦"})
+    state = PlayerState(player_name="于谦", age=25, week=week, character_settings={"name": "于谦"})
     if daily:
         state.timeline_version = 2
         state.timeline = build_daily_timeline(start_date="1421-04-10", day_index=1)

@@ -31,6 +31,12 @@ describe("weekly recovery after a lost acknowledgement", () => {
     expect(checkWeeklyReceipt(target, entry, entry, resume)).toBe("pending");
     expect(checkWeeklyReceipt(target, { ...entry, revision: 4 }, entry, resume)).toBe("failed");
   });
+  it("never borrows a receipt digest for a click without one or compares an earlier round while pending", () => {
+    const last = { ...entry, choice_source_digest: "a".repeat(64) };
+    expect(checkWeeklyReceipt(target, null, last, resume)).toBe("conflict");
+    const active = { ...target, sourceDigest: "b".repeat(64) };
+    expect(checkWeeklyReceipt(active, entry, last, resume)).toBe("pending");
+  });
   it("distinguishes custom text from a preset with identical text", () => {
     const custom = { ...target, operation: { kind: "custom" as const } };
     expect(checkWeeklyReceipt(custom, null, entry, resume)).toBe("failed");

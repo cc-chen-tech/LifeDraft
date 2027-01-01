@@ -9,6 +9,7 @@ from sqlalchemy import text
 from src.ai.models import GameEvent
 from src.database.models import SessionLocal
 from src.database.singletons import get_game_db
+from tests.story_snapshot_fixture import append_conflicting_weekly_snapshot
 from tests.story_edit_case import (
     EDIT,
     OPTIONS_REPLY,
@@ -496,7 +497,10 @@ def test_same_edit_source_must_still_have_the_original_choices(client, daily):
     with editing(UPDATED, OPTIONS_REPLY, daily=daily) as (loop, calls, headers):
         newer = loop.player_state.model_copy(deep=True)
         newer.current_event_data["options"][0]["text"] = "留在城楼研读舆图"
-        assert get_game_db().save_game_progress(loop.game_id, newer)
+        if daily:
+            assert get_game_db().save_game_progress(loop.game_id, newer)
+        else:
+            append_conflicting_weekly_snapshot(loop.game_id, newer)
         result = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
         assert result.status_code == 409
         assert not calls
@@ -583,7 +587,9 @@ def test_weekly_choice_cannot_settle_replaced_options_by_index(client, route, so
         response = client.post(f"{root}/{route}", json={"option_index": 0, **source}, headers=headers)
         if route == "choice":
             frames = sse(response)
-            assert frames[-1] == ("error", {"error": "stale_event_revision"})
+            assert frames[-1] == ("error", {
+                "error": "stale_event_revision", "code": "STALE_EVENT_REVISION", "status": 409,
+            })
             assert not any(kind in ("story", "complete") for kind, _ in frames)
         else:
             assert response.status_code == 409 and response.json()["detail"] == "stale_event_revision"
@@ -624,20 +630,26 @@ def test_edit_after_automatic_weekly_load_upgrade_uses_the_same_source(
 
 
 @pytest.mark.parametrize("route", ["choice-sync", "choice"])
-@pytest.mark.parametrize("edited", [True, False])
-def test_weekly_choice_accepts_exact_edit_and_unversioned_first_draft(client, route, edited):
+@pytest.mark.parametrize("edited,week", [(True, 2), (False, 0), (False, 2)])
+def test_weekly_choice_accepts_exact_edit_and_unversioned_first_draft(client, route, edited, week):
     story = "于谦推开城门，望着远处随风起伏的旌旗。河边的马蹄声渐渐远去。"
     judge = '{"issues":[],"should_retry":false}'
     replies = [story, judge, "{}", "{}", "{}", "{}"]
     if edited:
         replies = [UPDATED, OPTIONS_REPLY, *replies]
-    with editing(*replies, daily=False) as (loop, calls, headers):
+    with editing(*replies, daily=False, week=week) as (loop, calls, headers):
         root = f"/api/games/{loop.game_id}"
         source = {}
         if edited:
             result = client.post(f"{root}/rewrite", json=EDIT, headers=headers)
             assert result.status_code == 200
             source = {"event_id": "chapter-1", "revision": 2}
+        elif week:
+            before = snapshots(loop.game_id)
+            bare = client.post(f"{root}/{route}", json={"option_index": 0}, headers=headers)
+            assert sse(bare)[-1][0] == "error" if route == "choice" else bare.status_code == 409
+            assert not calls and snapshots(loop.game_id) == before
+            source = {"event_id": "chapter-1", "revision": 1}
         response = client.post(f"{root}/{route}", json={"option_index": 0, **source}, headers=headers)
         if route == "choice":
             assert sse(response)[-1][0] == "complete"
@@ -662,7 +674,10 @@ def test_migrated_weekly_edit_still_rejects_changed_durable_source(client, monke
             old.current_event_data["options"][0]["text"] = "立即下楼"
         else:
             old.character_settings["era"] = {"year": 1421}
-        assert get_game_db().save_game_progress(loop.game_id, old)
+        if change != "options":
+            assert get_game_db().save_game_progress(loop.game_id, old)
+        else:
+            append_conflicting_weekly_snapshot(loop.game_id, old)
         response = client.post(f"/api/games/{loop.game_id}/rewrite", json=EDIT, headers=headers)
         assert response.status_code == 409
         assert not calls and len(snapshots(loop.game_id)) == 2

@@ -19,7 +19,8 @@ from src.ai.story_exceptions import StoryGenerationFailure
 from src.ai.summary_quality import usable_summary
 from src.game.character_creation import CharacterCreator
 from src.game.daily_generation_intent import versioned_daily_story
-from src.game.daily_timeline import legacy_position_day_index
+from src.game.daily_timeline import legacy_position_day_index, weekly_slot
+from src.game.weekly_records import weekly_history_blocks
 from src.game.decisions import process_decision
 from src.game.historical_summary_selector import HistoricalSummarySelector
 from src.game.narrative_manager import NarrativeManager
@@ -278,12 +279,13 @@ class GameLoop(RoundSystemMixin):
                 > legacy_position_day_index(current_week, current_round)
             )
             already_processed = not later_day and any(
-                entry.get("week") == current_week
-                and entry.get("round") == current_round
+                weekly_slot(entry.get("week", 0), entry.get("round", 0)) == (current_week, current_round)
                 for entry in round_history
             )
 
-            if already_processed:
+            if already_processed and weekly_history_blocks(
+                self.player_state, (current_week, current_round), checking_publication=True,
+            ):
                 logger.info(
                     f"[LoadGame] current_event_data is stale "
                     f"(round {current_week}-{current_round} already in history), clearing"

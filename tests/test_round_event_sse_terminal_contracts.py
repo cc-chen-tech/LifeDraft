@@ -488,3 +488,37 @@ def test_daily_replace_with_complete_event_starts_atomic_replacement(
     assert operation.key.base_event_id == "day-7-old"
     assert operation.key.base_revision == 4
     assert len(submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_slow_revision_heartbeat_never_restarts_a_new_or_resumed_subscriber() -> None:
+    import asyncio
+
+    operation = _operation()
+    progress = {"phase": "retry", "attempt": 2, "max_attempts": 3}
+    operation.publish_phase(progress)
+    cursor = operation.publish_story("已收到的前缀")
+
+    async def observe(last_id):
+        stream = sse_helpers._stream_saved_operation(
+            operation, None, operation.key.game_id, None, last_id,
+            wait=sse_helpers.SubscriberWait(None, "sse"), source="replayed",
+        )
+        try:
+            if last_id is None:
+                assert _parse_frame(await stream.__anext__()) == ("status", None, progress)
+            return _parse_frame(await stream.__anext__())
+        finally:
+            await stream.aclose()
+
+    frames = await asyncio.wait_for(
+        asyncio.gather(observe(None), observe(cursor)),
+        timeout=sse_helpers.HEARTBEAT_INTERVAL + 12,
+    )
+    for kind, event_id, data in frames:
+        assert kind == "status" and event_id is None
+        assert data["heartbeat"] is True
+        assert data["phase"] != "retry"
+    snapshot = operation.snapshot_after(-1)
+    assert snapshot.retry_payload == progress and snapshot.retry_version == 1
+    assert snapshot.chunks == ((cursor, "已收到的前缀"),)

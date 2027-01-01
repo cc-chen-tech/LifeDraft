@@ -315,6 +315,7 @@ export interface DailyTimeline {
 }
 
 export interface DayHistoryEntry {
+  choice_source_digest?: string;
   event_id: string;
   revision: number;
   day_index: number;
@@ -334,6 +335,9 @@ export interface DayHistoryEntry {
  * Round history entry
  */
 export interface RoundHistoryEntry {
+  choice_source_digest?: string;
+  options?: EventOption[];
+  story_date?: string;
   week: number;
   round: number;
   summary?: string;

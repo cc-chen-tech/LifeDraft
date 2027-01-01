@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 from pydantic import Field, field_validator
 
 from config.settings import settings
-from src.game.relationship_authority import normalize_relationships_settings
+from src.game.relationship_authority import companion_context, normalize_relationships_settings
 
 # 在 TYPE_CHECKING 中声明 BaseModel 的方法
 if TYPE_CHECKING:
@@ -171,6 +171,8 @@ class PlayerDataMixin:
     # the only authorities; all other public fields are derived on load.
     timeline: Optional[Dict[str, Any]] = Field(default=None)
     timeline_version: Optional[int] = Field(default=None)
+    projected_weekly_slot: Optional[tuple[int, int]] = Field(default=None, repr=False, exclude=True)
+    projected_weekly_event_id: Optional[str] = Field(default=None, repr=False, exclude=True)
     day_history: list = Field(default_factory=list)
     next_age_day: int = Field(default=365, ge=1)
 
@@ -203,6 +205,8 @@ class PlayerDataMixin:
     # Round history - stores each round's compressed summary and decision
     # Structure: [{"week": 0, "round": 0, "summary": "100字总结", "choice": "选项文本", "effects": {...}}]
     round_history: list = Field(default_factory=list)
+    # Retain unaccepted weekly source records only in the saved state.
+    replaced_weekly_records: list = Field(default_factory=list, repr=False, exclude=True)
 
     # Derived, immutable prompt-compression snapshots. The canonical story
     # remains in round_history; these records only bound long-context prompts.
@@ -402,6 +406,18 @@ class PlayerDataMixin:
         """Make partial pre-projection saves readable without rewriting them."""
         return _sanitize_world_projection_state(value)
 
+    @field_validator("projected_weekly_slot", mode="before")
+    @classmethod
+    def validate_projected_weekly_slot(cls, value: Any) -> Optional[tuple[int, int]]:
+        if isinstance(value, (list, tuple)) and len(value) == 2 and all(type(n) is int and n >= 0 for n in value):
+            return value[0], value[1]
+        return None
+
+    @field_validator("projected_weekly_event_id", mode="before")
+    @classmethod
+    def validate_projected_weekly_event_id(cls, value: Any) -> Optional[str]:
+        return value if isinstance(value, str) else None
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert state to a persistence-safe dictionary."""
         from src.game.continuity_ledger import ContinuityLedger
@@ -419,6 +435,12 @@ class PlayerDataMixin:
         data["world_model_data"] = sanitize_world_model_financial_authority(
             data.get("world_model_data")
         )
+        if self.replaced_weekly_records:
+            data["replaced_weekly_records"] = deepcopy(self.replaced_weekly_records)
+        if self.projected_weekly_slot is not None:
+            data["projected_weekly_slot"] = list(self.projected_weekly_slot)
+            if self.projected_weekly_event_id:
+                data["projected_weekly_event_id"] = self.projected_weekly_event_id
         if not data.get("four_week_rejections"):
             data.pop("four_week_rejections", None)
         if (
@@ -449,7 +471,15 @@ class PlayerDataMixin:
         - 排除与 prompt 无关的无界历史（story_history / 各类 summary /
           情绪弧线 / 新颖度等）。持久化与 HTTP 响应仍使用 to_dict()。
         """
-        data = self.to_dict()
+        from config.prompts.story_prompts import resolve_protagonist_name
+
+        from src.game.weekly_records import story_view
+
+        data = story_view(self.to_dict())
+        # Old saves can retain a session label that differs from the authored hero.
+        hero = resolve_protagonist_name(data, data.get("character_settings"), None)
+        for field in ("characters", "relationships"):
+            data[field] = companion_context(data, field, hero)
         data["round_history"] = (data.get("round_history") or [])[-recent_rounds:]
         data["decision_history"] = (data.get("decision_history") or [])[
             -recent_decisions:

@@ -347,6 +347,9 @@ class RelationshipMCPService:
         # 获取时代
         era_info = char_settings.get("era", {})
         era_name = era_info.get("era", era)
+        from config.prompts.story_prompts import resolve_protagonist_name
+
+        hero = resolve_protagonist_name({"player_name": player.player_name}, char_settings, None)
         # 遍历所有角色检测事件
         for char_data in player.characters.values():
 
@@ -356,6 +359,9 @@ class RelationshipMCPService:
             elif isinstance(char_data, dict):
                 character = CharacterState(**char_data)
             else:
+                continue
+
+            if hero and character.name == hero:
                 continue
 
             # 检查各类事件

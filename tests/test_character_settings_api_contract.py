@@ -353,3 +353,31 @@ class TestCharacterSettingsUpdateAPIContract:
 
         assert response.status_code == 422
         assert snapshots(game_id) == []
+
+
+@pytest.mark.parametrize("previous", [None, "", [], "慎言", ["慎言"], {"personality": "慎言"}])
+def test_interest_edit_keeps_the_last_personality_in_saved_settings(previous: object) -> None:
+    initial = {
+        "player_name": "陆昊然", "week": 0, "age": 26,
+        "character_settings": {"personality": {"traits": ["好胜"]}},
+    }
+    game_id, headers = settings_draft(initial)
+    endpoint = f"/api/games/{game_id}/character-settings"
+
+    def save(traits: object) -> dict:
+        response = client.patch(
+            endpoint, headers=headers, json={"character_settings": {"traits": traits}},
+        )
+        assert response.status_code == 200
+        assert response.json()["success"] is True
+        return snapshots(game_id)[-1]["character_settings"]
+
+    first = save(previous)
+    assert first["traits"] == previous
+    second = save({"interests": ["围棋"]})
+    expected = previous["personality"] if isinstance(previous, dict) else previous
+    assert second["traits"] == {"personality": expected, "interests": ["围棋"]}
+    assert second["personality"] == first["personality"]
+    # Explicit replacement still wins over either shape and preserves the interest.
+    last = save({"personality": ["安静"]})
+    assert last["traits"] == {"personality": ["安静"], "interests": ["围棋"]}
