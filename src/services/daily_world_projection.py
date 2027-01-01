@@ -27,6 +27,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
+from config.feature_flags import get_feature
 from src.database.collection_snapshot import new_game_state
 from src.database.models import (
     DailyWorldProjection,
@@ -35,6 +36,7 @@ from src.database.models import (
     GameState,
     SessionLocal,
 )
+from src.game.daily_timeline import is_daily_timeline
 from src.game.world_projection_coverage import detect_world_change_signals
 from src.game.world_projection_schema import (
     WorldProjectionExtractionError,
@@ -1023,11 +1025,24 @@ class DailyWorldProjectionService:
                 story = event.get("event_description", event.get("story", ""))
                 options = event.get("options")
                 if isinstance(story, str) and isinstance(options, list):
+                    context = data
+                    source_day = {}
+                    if get_feature("daily_enrichment_history") and is_daily_timeline(data):
+                        from src.game.daily_projection_history import projection_history
+
+                        historical = projection_history(data, event)
+                        if historical is None:
+                            continue
+                        context = historical
+                        source_day["_history_day_index"] = event.get(
+                            "day_index", data["timeline"]["day_index"]
+                        )
                     return {
+                        **source_day,
                         "revision": revision,
                         "story": story,
                         "options": options,
-                        "tracked_state": self._compact_tracked_state(data),
+                        "tracked_state": self._compact_tracked_state(context),
                     }
             return None
 
@@ -1157,6 +1172,8 @@ class DailyWorldProjectionService:
         source = self.canonical_loader(row.game_id, row.event_id, row.revision)
         if not source or int(source.get("revision", row.revision)) != row.revision:
             return None, "source_superseded"
+        if "_history_day_index" in source and source["_history_day_index"] != row.day_index:
+            return None, "source_superseded"
         story, options = str(source.get("story", "")), list(source.get("options", []))
         if compute_projection_source_hash(story, options) != row.source_hash:
             return None, "source_hash_mismatch"
@@ -1187,6 +1204,7 @@ class DailyWorldProjectionService:
                 game_id=row.game_id,
                 event_id=row.event_id,
                 revision=row.revision,
+                day_index=getattr(row, "day_index", None),
                 source_hash=row.source_hash,
                 attempt_count=row.attempt_count,
             )

@@ -40,6 +40,7 @@ class FeatureFlags(TypedDict, total=False):
     daily_recommended_tts_prefetch: bool
     daily_choice_payoff: bool
     compact_daily_opening_prompt: bool
+    daily_enrichment_history: bool
     daily_world_projection_v1: bool
     four_week_retry_limit: bool
     ai_narration_plan: bool
@@ -68,6 +69,7 @@ _ENV_VAR_MAP: Dict[str, str] = {
     "daily_recommended_tts_prefetch": "ENABLE_DAILY_RECOMMENDED_TTS_PREFETCH",
     "daily_choice_payoff": "ENABLE_DAILY_CHOICE_PAYOFF",
     "compact_daily_opening_prompt": "ENABLE_COMPACT_DAILY_OPENING_PROMPT",
+    "daily_enrichment_history": "ENABLE_DAILY_ENRICHMENT_HISTORY",
     "daily_world_projection_v1": "ENABLE_DAILY_WORLD_PROJECTION_V1",
     "four_week_retry_limit": "ENABLE_FOUR_WEEK_RETRY_LIMIT",
     "ai_narration_plan": "ENABLE_AI_NARRATION_PLAN",
@@ -95,6 +97,7 @@ FEATURE_DEFAULTS: FeatureFlags = {
     "daily_recommended_tts_prefetch": False,
     "daily_choice_payoff": False,
     "compact_daily_opening_prompt": False,
+    "daily_enrichment_history": False,
     "daily_world_projection_v1": False,
     "four_week_retry_limit": False,
     # AI narration plans are the preferred path; the service has a deterministic

@@ -130,6 +130,7 @@ class LongStoryContextBuilder:
         if isinstance(timeline, Mapping) and timeline.get("version") == 2:
             days = daily_records({
                 "timeline": timeline,
+                "save_branch": self._value(player_state, "save_branch", None),
                 "day_history": self._value(player_state, "day_history", []),
                 "round_history": self._value(player_state, "round_history", []),
                 "story_history": self._value(player_state, "story_history", []),

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from config.feature_flags import get_feature
 
 from src.ai.budgets import NarrativeBudget, NarrativeKind, measure_narrative_length, resolve_scene_budget
+from src.ai.daily_replay import repeats_daily_story
 from src.ai.models import GameEvent
 from src.ai.narrative_body import is_plain_narrative
 from src.ai.professional_risk import find_unsafe_professional_claims
@@ -27,6 +28,7 @@ from src.ai.story_cache import contains_interface_instruction
 from src.database.query_types import as_sql_condition
 from src.game.daily_generation_intent import is_complete_daily_event
 from src.game.daily_timeline import build_daily_timeline, is_daily_timeline, normalize_daily_timeline
+from src.game.daily_writing_history import branch_history, writing_days
 from src.game.round.daily_choice_processor import project_daily_choice
 from src.game.world_projection_schema import compute_projection_source_hash
 from src.services.daily_recommended_prefetch_repository import (
@@ -126,7 +128,7 @@ def generate_speculative_next_event(
 
 def _read_cached_event(
     task: Any, *, expected_date: str, language: str, quality_level: str, history: Any,
-    state: Any = None, before_choice: bool = False,
+    state: Any = None, before_choice: bool = False, source_story: str = "",
 ) -> tuple[Optional[GameEvent], Optional[str]]:
     """Recheck the deliverable without running any generation or editorial pass."""
     payload = task.next_event_json
@@ -177,6 +179,9 @@ def _read_cached_event(
             if index == 0:
                 observe_body("reject", budget)
             return None, "unsafe_content"
+    if repeats_daily_story(story, state, source_story=source_story):
+        observe_body("reject", budget)
+        return None, "repeated_content"
     observe_body("accept", budget)
     return event, None
 
@@ -220,7 +225,7 @@ def resolve_choice_prefetch(
             next_event, invalid_reason = _read_cached_event(
                 task, expected_date=following["current_date"], language=language, quality_level=quality_level,
                 history=state.get("day_history") if isinstance(state, dict) else state.day_history,
-                state=state, before_choice=True,
+                state=state, before_choice=True, source_story=event.event_description,
             )
     fallback_reason = invalid_reason or (
         "identity_miss" if task is None else "prefetch_pending" if next_event is None else "none"
@@ -694,6 +699,8 @@ def _validate_prefetch_event_date(
             "recommended_prefetch_story_date_mismatch: "
             f"expected {expected_story_date}, got {event.story_date}"
         )
+    if repeats_daily_story(event.event_description, state):
+        raise RuntimeError("recommended_prefetch_repeated_content")
     observe_story(
         event.event_description, entry="prefetch", phase="cache_write", language=language,
         owner=owner, old_action="accept", prefetch_state=state,
@@ -808,7 +815,9 @@ def _worker_has_source(
         return False
     # The choice may have committed while this job was waiting for a worker.
     if saved.get("current_event_data") is None:
-        return _matches_committed_source(task, saved.get("day_history"), saved.get("timeline"))
+        return _matches_committed_source(
+            task, saved.get("day_history"), saved.get("timeline"), saved
+        )
     return event is not None and _matches_open_source(saved, state, event, int(task.day_index))
 
 
@@ -1011,14 +1020,17 @@ def _run_demanded_prefetch_worker_impl(
                 _persist_prefetch_failure(task_id, token, error, phase)
 
 
-def _matches_committed_source(task: Any, history: Any, timeline: Any) -> bool:
+def _matches_committed_source(task: Any, history: Any, timeline: Any, state: Any = None) -> bool:
     """Check the settled branch, including the body behind the selected index."""
+    guarded = get_feature("daily_choice_payoff")
+    if guarded:
+        history = branch_history(history, state)
     if not history or not isinstance(history[-1], dict) or not isinstance(timeline, dict):
         return False
     latest = history[-1]
     options = latest.get("options")
     index = task.option_index
-    if get_feature("daily_choice_payoff") and (
+    if guarded and (
         latest.get("status", "committed") != "committed"
         or not all(type(number) is int for number in (
             index, task.day_index, task.revision, timeline.get("day_index"),
@@ -1040,6 +1052,12 @@ def _matches_committed_source(task: Any, history: Any, timeline: Any) -> bool:
         or timeline.get("day_index") != task.day_index + 1
     ):
         return False
+    if guarded and not any(
+        day["day_index"] == task.day_index and day.get("event_id") == task.event_id
+        and day.get("revision") == task.revision and day.get("choice") == latest.get("choice")
+        for day in writing_days(timeline, history, state)
+    ):
+        return False
     source = build_daily_timeline(start_date=timeline["start_date"], day_index=task.day_index)
     return (
         latest.get("story_date") == source["current_date"]
@@ -1052,7 +1070,7 @@ def _candidate_after_choice(
     task: Any, game_loop: Any,
 ) -> tuple[Optional[GameEvent], Optional[str]]:
     state = game_loop.player_state
-    if not _matches_committed_source(task, state.day_history, state.timeline):
+    if not _matches_committed_source(task, state.day_history, state.timeline, state):
         return None, "source_mismatch"
     if task.status not in {"story_ready", "ready"}:
         return None, None
@@ -1075,6 +1093,8 @@ def probe_demanded_prefetch(
     from src.database.models import SessionLocal
     state = getattr(game_loop, "player_state", None)
     history = getattr(state, "day_history", None) or []
+    if get_feature("daily_choice_payoff"):
+        history = branch_history(history, state)
     latest = history[-1] if history else None
     if (getattr(game_loop, "game_id", game_id) != game_id
             or getattr(game_loop, "current_event", None) is not None
@@ -1322,7 +1342,13 @@ def _promote_demanded_prefetch(*, task_id: int, game_id: int, game_loop: Any) ->
             if (
                 not isinstance(saved, dict)
                 or saved.get("current_event_data") is not None
-                or not _matches_committed_source(task, saved.get("day_history"), saved.get("timeline"))
+                or (
+                    get_feature("daily_choice_payoff")
+                    and saved.get("save_branch") != getattr(state, "save_branch", None)
+                )
+                or not _matches_committed_source(
+                    task, saved.get("day_history"), saved.get("timeline"), saved
+                )
             ):
                 return False
             user_id = int(task.user_id) if task.user_id is not None else None

@@ -462,7 +462,7 @@ class GameLoop(RoundSystemMixin):
 
     @staticmethod
     def _pending_daily_work(state: PlayerState) -> dict[str, tuple[Any, ...]]:
-        from src.game.daily_enrichment import settled_record_identity
+        from src.game.daily_enrichment import enrichment_days, settled_record_identity
 
         return {
             str(record["event_id"]): (
@@ -470,7 +470,7 @@ class GameLoop(RoundSystemMixin):
                 record.get("postprocessing_status"),
                 record.get("postprocessing"),
             )
-            for record in state.day_history
+            for record in enrichment_days(state)
             if isinstance(record, dict) and record.get("event_id")
             and (
                 record.get("postprocessing_status") in {"pending", "failed"}
@@ -564,10 +564,7 @@ class GameLoop(RoundSystemMixin):
                 state.established_facts,
                 state.character_habits,
             )
-            entities_future = executor.submit(
-                self._recognize_daily_entities,
-                record,
-            )
+            entities_future = executor.submit(self._recognize_daily_entities, state)
             narrative = narrative_future.result()
             world = world_future.result()
             entities = entities_future.result()
@@ -582,45 +579,48 @@ class GameLoop(RoundSystemMixin):
         if state is None:
             return
         # Daily settlements replace history entries while the model calls run.
-        # Hold the settlement lock only while applying results, never during model I/O.
+        # Snapshot the inputs and apply results under the lock, never hold it during model I/O.
         lock = getattr(self, "_daily_mutation_lock", None) or RLock()
 
-        from src.game.daily_enrichment import settled_record_identity
+        from src.game.daily_enrichment import (
+            daily_extraction_state, enrichment_branch, enrichment_days, settled_record_identity,
+        )
 
+        branch = enrichment_branch(state)
         source: Optional[tuple[Any, ...]] = None
 
         def find_record() -> Optional[dict[str, Any]]:
-            if self.player_state is not state:
+            if self.player_state is not state or enrichment_branch(state) != branch:
                 return None
             return next(
                 (
                     item
-                    for item in state.day_history
+                    for item in enrichment_days(state)
                     if isinstance(item, dict) and item.get("event_id") == event_id
                     and (source is None or settled_record_identity(item) == source)
                 ),
                 None,
             )
 
-        with lock:
-            record = deepcopy(find_record())
-            if record is not None:
-                source = settled_record_identity(record)
-            threads = NarrativeManager.daily_storyline_snapshot(state)
-        if record is None:
-            return
-        # Some earlier saves marked an unavailable period as successful. Only
-        # repair the period, even if an old save predates extraction receipts.
-        repair = record.get("postprocessing_status") == "complete"
-        if repair and not needs_period_repair(state, record):
-            return
         try:
-            # The daily patch and its receipt were saved together. A later
-            # milestone or persistence failure must not replay the patch.
-            receipt = record.get("postprocessing")
+            with lock:
+                record = deepcopy(find_record())
+                if record is None:
+                    return
+                source = settled_record_identity(record)
+                repair = record.get("postprocessing_status") == "complete"
+                if repair and not needs_period_repair(state, record):
+                    return
+                # A period repair or failed save with a durable receipt must
+                # never re-extract an already applied patch.
+                receipt = record.get("postprocessing")
+                applied = isinstance(receipt, dict) and "entities_materialized" in receipt
+                view = None if repair or applied else daily_extraction_state(state, record)
+                if view is not None:
+                    threads = NarrativeManager.daily_storyline_snapshot(view)
             extraction = None
-            if not repair and not (isinstance(receipt, dict) and "entities_materialized" in receipt):
-                extraction = self._extract_daily_enrichment(state, record, threads)
+            if view is not None:
+                extraction = self._extract_daily_enrichment(view, record, threads)
             with lock:
                 record = find_record()
                 if record is None or (not repair and record.get("postprocessing_status") == "complete"):
@@ -717,9 +717,11 @@ class GameLoop(RoundSystemMixin):
             logger.warning("Daily post-processing persistence failed: %s", exc)
             return False
 
-    def _recognize_daily_entities(self, record: Dict[str, Any]) -> Dict[str, Any]:
+    def _recognize_daily_entities(self, snapshot: PlayerState) -> Dict[str, Any]:
         """Recognize recurring entities off the choice path for later collection use."""
-        state = self.player_state
+        from src.game.daily_enrichment import entity_recognition_source
+
+        state = entity_recognition_source(snapshot, self.player_state)
         if state is None:
             return {"items": [], "characters": [], "landmarks": []}
         ai_client = getattr(self.ai_generator, "ai_client", None)

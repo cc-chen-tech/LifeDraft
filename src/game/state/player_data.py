@@ -474,13 +474,15 @@ class PlayerDataMixin:
         from config.feature_flags import get_feature
         from config.prompts.story_prompts import resolve_protagonist_name
         from src.game.daily_timeline import is_daily_timeline
-        from src.game.daily_writing_history import project_weekly_days
+        from src.game.daily_writing_history import branch_history, project_weekly_days
         from src.game.weekly_records import story_view
 
         data = story_view(self.to_dict())
         # The short prompt history can no longer identify every withdrawn round.
         if get_feature("daily_choice_payoff") and is_daily_timeline(data):
             data["day_history"] = project_weekly_days(data["day_history"], self)
+            for field in ("round_history", "decision_history", "story_history"):
+                data[field] = branch_history(data.get(field), self)
             if data.get("story_history") and not data.get("round_history") and not data.get("decision_history"):
                 # Bound the old story-only archive. Neither the writer nor
                 # the options may treat these rows as yesterday's decision.
