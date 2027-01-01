@@ -338,3 +338,38 @@ def test_stray_quote_before_any_decision_prefix_does_not_suppress_the_object():
                 for a, b in ((fragment, _CLEAN), (_CLEAN, fragment)):
                     with pytest.raises(ValueError):
                         _review_object(a + separator + b)
+
+
+@pytest.mark.parametrize(
+    "language,limit", [("zh", "每项最多40字"), ("en", "at most 24 words each")]
+)
+def test_compact_review_requests_one_evidence_led_verdict(language, limit):
+    prompt = get_consistency_validation_prompt("story", "facts", {}, language)
+    assert '"reasoning"' not in prompt and '"retry_reason"' not in prompt
+    assert prompt.index('"evidence"') < prompt.index('"description"') < prompt.index('"fix_suggestion"')
+    assert limit in prompt
+    assert "CRITICAL" in prompt and "WARNING" in prompt
+    assert '{"issues": [], "should_retry": false}' in prompt
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_compact_review_keeps_contradiction_and_precise_repair_without_retry_reason(language):
+    issue = {
+        "dimension": "temporal",
+        "severity": "CRITICAL",
+        "evidence": "at 9 am",
+        "description": "The only departure was recorded at noon.",
+        "fix_suggestion": "Use noon.",
+    }
+    result = ConsistencyValidator(None)._parse_validation_response(
+        json.dumps({"issues": [issue], "should_retry": True}), language,
+    )
+    assert not result.passed
+    assert result.critical_issues[0].evidence == issue["evidence"]
+    assert issue["fix_suggestion"] in result.fix_instructions
+
+
+def test_review_cut_off_inside_a_loop_cannot_clear_a_draft():
+    reply = '{"issues":[{"severity":"CRITICAL","reasoning":"' + "the call happened tomorrow " * 500
+    result = ConsistencyValidator(None)._parse_validation_response(reply, "zh")
+    assert not result.passed

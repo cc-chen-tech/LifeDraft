@@ -307,15 +307,10 @@ def get_consistency_validation_prompt(
   - ⚠️ 故事："他想起了小时候的某个夏天"（无具体时间地点） → **不判定**
   - ⚠️ 故事："这种感觉很熟悉，就像曾经经历过"（心理感受） → **不判定**
 
-【严重级别判断规则 - 由AI综合判断】
-请你作为一个智能校验器，综合考虑以下因素来判断每个问题的严重级别：
-
-1. **读者感知**：普通读者能否立即发现这个问题？
-2. **故事连贯性影响**：这个问题是否会严重破坏故事的连贯性？
-3. **角色重要性**：涉及的角色是否有已建立的行为画像（见上方列表）？
-4. **问题类型**：因果断裂和编造事实通常更严重
-
-请在 `severity` 字段中直接给出你的判断，并在 `reasoning` 字段中简要说明判断理由。
+【校对结论】
+- 仅报告证据确凿的矛盾。线索不足、可兼容的事实、已交代的变更或推测均略去。同一矛盾只报一次，列全彼此独立的严重问题。
+- 先从待检查故事摘出最短原句，核对它与哪条已知事实互斥。只给冲突和最小修正，description 和 fix_suggestion 各限一句，每项最多40字。不要复述故事或展开推理。
+- 严重破坏连贯性、因果或明确约束才用 CRITICAL。轻微问题用 WARNING。仅有确需纠正的严重问题时 should_retry 才为 true。
 
 【输出格式 - JSON】
 {{
@@ -323,24 +318,13 @@ def get_consistency_validation_prompt(
     {{
       "dimension": "geographic/career/personality/temporal/commitment/causal/fabrication",
       "severity": "CRITICAL/WARNING",
-      "reasoning": "严重级别判断理由（考虑了哪些因素）",
-      "description": "问题的具体描述",
       "evidence": "从待检查故事中逐字摘录的最小冲突片段；如果无法确定则为空字符串",
-      "fix_suggestion": "修正建议"
+      "description": "互斥的两项事实",
+      "fix_suggestion": "最小修正"
     }}
   ],
-  "should_retry": true/false,
-  "retry_reason": "如果建议重试，简要说明原因"
+  "should_retry": true/false
 }}
-
-【重试判断规则】
-- `should_retry` 由你综合判断：考虑问题的数量、严重程度、和对读者体验的影响
-- 一般来说，如果存在明显的因果断裂或编造事实，应该重试
-- 也要考虑重试成本：如果问题不严重且可以通过小修改解决，可以不重试
-
-【注意事项】
-- 只报告确定存在的问题，不要过度推测
-- 如果约束信息为空或不足以判断，不要报告该维度的问题
 - 如果没有发现任何问题，返回 {{"issues": [], "should_retry": false}}
 - 只返回JSON，不要其他文本"""
     else:
@@ -383,15 +367,10 @@ def get_consistency_validation_prompt(
   - ⚠️ Story: "He thought of a certain summer from his childhood" (no specific time/place) → **Do NOT mark**
   - ⚠️ Story: "This feeling was very familiar, as if he had experienced it before" (psychological feeling) → **Do NOT mark**
 
-[Severity Judgment Rules - AI-driven]
-As an intelligent validator, comprehensively consider these factors for each issue:
-
-1. **Reader Perception**: Would an average reader immediately notice this issue?
-2. **Story Continuity Impact**: Does this issue severely break story continuity?
-3. **Character Importance**: Is the involved character one with an established behavioral profile (see list above)?
-4. **Issue Type**: Broken causality and fabricated facts are typically more serious
-
-Provide your judgment directly in the `severity` field, and briefly explain your reasoning in the `reasoning` field.
+[Review verdict]
+- Report only confirmed contradictions. Omit speculation, compatible facts, explained changes, and cases with insufficient evidence. List every distinct serious issue once.
+- Start with the shortest verbatim excerpt from the story and check which known fact it contradicts. Give only the conflict and minimal fix. Use one sentence for description and one for fix_suggestion, at most 24 words each. Omit summaries and deliberation.
+- Use CRITICAL only for serious breaks in continuity, causality or explicit constraints. Use WARNING for minor issues. Set should_retry to true only for serious problems that need correction.
 
 [Output Format - JSON]
 {{
@@ -399,23 +378,12 @@ Provide your judgment directly in the `severity` field, and briefly explain your
     {{
       "dimension": "geographic/career/personality/temporal/commitment/causal/fabrication",
       "severity": "CRITICAL/WARNING",
-      "reasoning": "Reasoning for severity judgment (what factors were considered)",
-      "description": "Specific description of the issue",
       "evidence": "The smallest verbatim conflicting excerpt from the story; empty if uncertain",
-      "fix_suggestion": "Suggested fix"
+      "description": "Two incompatible facts",
+      "fix_suggestion": "Minimal correction"
     }}
   ],
-  "should_retry": true/false,
-  "retry_reason": "If retry suggested, briefly explain why"
+  "should_retry": true/false
 }}
-
-[Retry Judgment Rules]
-- `should_retry` is your comprehensive judgment: consider issue count, severity, and impact on reader experience
-- Generally, clear causality breaks or fabricated facts should trigger retry
-- Also consider retry cost: if issues are minor and fixable with small edits, may not need retry
-
-[Notes]
-- Only report issues you are certain about, do not over-speculate
-- If constraint information is empty or insufficient, do not report issues for that dimension
 - If no issues found, return {{"issues": [], "should_retry": false}}
 - Return ONLY JSON, no other text"""
