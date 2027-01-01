@@ -11,12 +11,13 @@ from typing import Any, Dict, List, Optional
 
 from src.ai.harness.era_validator import validate_era_consistency
 from src.ai.narrative_perspective import (
+    chinese_first_person_evidence,
     has_english_first_person_narration,
-    without_attributed_speech,
 )
 from src.ai.narrative_word_senses import is_ordinary_english_use
 from src.ai.professional_risk import find_unsafe_professional_claims
 from src.ai.story_validation import (
+    POSSIBLE_FIRST_PERSON_QUOTATION,
     FindingSeverity,
     ValidationFinding,
     findings_from_legacy,
@@ -347,7 +348,7 @@ class QuickValidator:
 
         # 3. 检查人称一致性
         perspective_issues = self._check_perspective_consistency(
-            story_text, language, available_people
+            story_text, language, available_people, warnings=warnings
         )
         issues.extend(perspective_issues)
 
@@ -1265,16 +1266,16 @@ class QuickValidator:
         text: str,
         language: str,
         available_people: Optional[List[str]] = None,
+        *, warnings: Optional[List[str]] = None,
     ) -> List[str]:
         """Reject first-person narration outside attributed character speech."""
         issues = []
 
         if language == "zh":
-            narrative = without_attributed_speech(text, available_people)
-            if re.search(
-                r"""(?:^|[\s。，！？；：…,.;:!?“”‘’「」『』"'()（）【】\[\]《》<>{}])我""",
-                narrative,
-            ):
+            evidence = chinese_first_person_evidence(text, available_people)
+            if evidence == "ambiguous" and warnings is not None:
+                warnings.append(POSSIBLE_FIRST_PERSON_QUOTATION)
+            elif evidence == "direct":
                 issues.append("故事中使用了第一人称「我」，应使用第三人称")
         elif has_english_first_person_narration(text):
             issues.append("Story uses first-person 'I', should use third-person")

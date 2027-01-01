@@ -18,7 +18,6 @@ from src.ai.story_generator import StoryGenerator
 pytestmark = [pytest.mark.unit]
 
 
-
 def test_story_generator_accepts_quality_level():
     """StoryGenerator 构造时接收 quality_level 参数."""
     mock_client = MagicMock()
@@ -135,6 +134,14 @@ def test_outer_story_retry_reuses_failed_consistency_findings() -> None:
         evidence="孙悟空驾云坠入东海渊底",
         repair_instruction="必须先交代返回东海的过程",
     )
+    advisory = ValidationFinding(
+        code="POSSIBLE_FIRST_PERSON_QUOTATION",
+        severity=FindingSeverity.WARNING,
+        confidence=0.35,
+        source="quick_validator",
+        message="POSSIBLE_FIRST_PERSON_QUOTATION",
+        evidence="这段引文需要上下文判断",
+    )
     first_story = "初稿把孙悟空写回东海渊底，且没有交代移动过程。" * 35
     second_story = "第二稿严格遵守既有位置记录，先交代移动过程再推进事件。" * 35
 
@@ -166,7 +173,7 @@ def test_outer_story_retry_reuses_failed_consistency_findings() -> None:
         side_effect=[
             StoryGenerationFailure(
                 "consistency repair still contains hard findings",
-                findings=[issue],
+                findings=[advisory] * 8 + [issue],
                 circuit_break=False,
             ),
             second_story,
@@ -185,6 +192,7 @@ def test_outer_story_retry_reuses_failed_consistency_findings() -> None:
     assert validate_story.call_count == 2
     assert len(client.calls) == 2
     second_prompt = str(client.calls[1]["user_prompt"])
+    assert advisory.message not in second_prompt and advisory.evidence not in second_prompt
     assert issue.message in second_prompt
     assert issue.evidence in second_prompt
     assert issue.repair_instruction in second_prompt
