@@ -25,7 +25,7 @@ def repeats_daily_story(story: str, state: Any, *, source_story: str = "") -> bo
 
     stories = StoryGenerator._committed_round_stories(
         {
-            "timeline": timeline, "day_history": history,
+            "timeline": timeline, "day_history": history, "save_branch": read("save_branch"),
             "round_history": read("round_history"), "decision_history": read("decision_history"),
             "story_history": read("story_history"), "_weekly_replay_sources": read("_weekly_replay_sources"),
             "week": read("week"), "current_round": read("current_round"),

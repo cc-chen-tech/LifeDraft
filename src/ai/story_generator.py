@@ -251,16 +251,19 @@ def _legacy_replay_prose(
     state: Dict[str, Any], timeline: Dict[str, Any], days: list[Dict[str, Any]],
 ) -> list[str]:
     """Retain settled decision-only originals without reviving a stale branch."""
+    from src.game.daily_writing_history import branch_history
     from src.game.weekly_records import weekly_action_recorded
     from src.services.life_history import weekly_originals
 
-    records = state.get("decision_history")
-    if not records and not state.get("round_history"):
+    records = branch_history(state.get("decision_history"), state)
+    if not records and not branch_history(state.get("round_history"), state):
         # Some old saves only retained the story and its chosen continuation.
-        records = state.get("_weekly_replay_sources") or state.get("story_history")
-    if not isinstance(records, list) or not records:
+        records = branch_history(
+            state.get("_weekly_replay_sources") or state.get("story_history"), state
+        )
+    if not records:
         return []
-    history = state.get("day_history") or []
+    history = branch_history(state.get("day_history"), state)
     if history and not days:
         return []
     before = 1
@@ -3145,6 +3148,7 @@ class StoryGenerator:
             timeline = player_state.get("timeline")
             if isinstance(timeline, dict) and timeline.get("version") == 2:
                 if get_feature("daily_choice_payoff"):
+                    state_obj.save_branch = player_state.get("save_branch")
                     state_obj.round_history = player_state.get("round_history", [])
                     state_obj.story_history = player_state.get("story_history", [])
                     state_obj.decision_history = player_state.get("decision_history", [])

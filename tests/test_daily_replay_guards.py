@@ -5,9 +5,13 @@ from copy import deepcopy
 import pytest
 
 from config.feature_flags import set_feature
+from src.ai.daily_replay import repeats_daily_story
+from src.ai.daily_scene import daily_records
+from src.ai.long_story_context import LongStoryContextBuilder
 from src.ai.models import EventOption, GameEvent
 from src.ai.story_exceptions import StoryGenerationFailure
-from src.database.models import Game
+from src.ai.story_generator import StoryGenerator
+from src.database.models import Game, GameState
 from src.game.daily_timeline import build_daily_timeline, migrate_legacy_state
 from src.game.daily_writing_history import writing_days
 from src.game.game_loop import GameLoop
@@ -16,9 +20,12 @@ from src.game.scheduled_events import ScheduledEvent
 from src.game.state import PlayerState
 from src.services.daily_recommended_prefetch import (
     _candidate_after_choice,
+    _promote_demanded_prefetch,
     _validate_prefetch_event_date,
+    _worker_has_source,
     canonical_prefetch_fingerprint,
     consume_ready_prefetch,
+    probe_demanded_prefetch,
     resolve_choice_prefetch,
 )
 from src.services.daily_recommended_prefetch_repository import DailyRecommendedPrefetchRepository
@@ -132,6 +139,133 @@ def _ready(db, state, event, candidate):
     assert token and repo.mark_story_ready(task.prefetch_id, token, candidate.model_dump(mode="json"))
     db.commit()
     return repo, task
+
+
+@pytest.mark.parametrize("case", ["foreign", "local", "legacy", "foreign_first", "foreign_last"])
+def test_writing_replay_and_long_context_use_only_the_active_branch(case):
+    _, _, projected = _branch()
+    projected.save_branch = "current"
+    native = projected.day_history[0]
+    if case != "legacy":
+        native["save_branch"] = "other" if case == "foreign" else "current"
+    if case in {"foreign_first", "foreign_last"}:
+        foreign = dict(native, save_branch="other", event_id="cancelled", choice="离开书店")
+        projected.day_history.insert(0 if case == "foreign_first" else 1, foreign)
+    before = deepcopy(projected.to_dict())
+    expected = [] if case == "foreign" else [native["choice"]]
+    prompt = projected.to_prompt_context()
+    assert "save_branch" not in prompt
+    assert all("save_branch" not in row for row in prompt["day_history"])
+    for snapshot in (before, prompt):
+        assert [row["choice"] for row in daily_records(snapshot)] == expected
+        assert repeats_daily_story(YESTERDAY, snapshot) == bool(expected)
+        assert repeats_daily_story(YESTERDAY, snapshot, source_story=TODAY) == bool(expected)
+    builder = LongStoryContextBuilder()
+    for source in (projected, before, prompt):
+        assert repeats_daily_story(YESTERDAY, source) == bool(expected)
+        prefix = builder.build(source).history_prefix
+        assert (native["choice"] in prefix) == bool(expected)
+        assert "离开书店" not in prefix
+    model = StoryGenerator._build_world_model_from_state_dict(before)
+    assert (native["choice"] in model.soft_context) == bool(expected)
+    assert projected.to_dict() == before
+    set_feature("daily_choice_payoff", False)
+    assert daily_records(projected.to_prompt_context()) == before["day_history"]
+
+
+@pytest.mark.parametrize("case", ["foreign", "local", "legacy", "foreign_first", "foreign_last"])
+def test_prefetch_selects_the_latest_entry_on_the_active_branch(loop, db_session, case):
+    state, event, projected = _branch()
+    state.save_branch = projected.save_branch = "current"
+    candidate = _candidate(event)
+    _, task = _ready(db_session, state, event, candidate)
+    native = projected.day_history[0]
+    if case != "legacy":
+        native["save_branch"] = "other" if case == "foreign" else "current"
+    if case in {"foreign_first", "foreign_last"}:
+        foreign = dict(
+            native, save_branch="other", event_id="cancelled", recommendation_selected=False
+        )
+        projected.day_history.insert(0 if case == "foreign_first" else 1, foreign)
+    db_session.add(GameState(game_id=task.game_id, week=0, age=20, state_json=projected.to_dict()))
+    db_session.commit()
+    loop.player_state = projected
+    expected = (None, "source_mismatch") if case == "foreign" else (candidate, None)
+    assert _candidate_after_choice(task, loop) == expected
+    assert _worker_has_source(db_session, task.prefetch_id, task.game_id, state, event) == (
+        case != "foreign"
+    )
+
+
+@pytest.mark.parametrize("revision", [0, -1, True, "1"])
+@pytest.mark.parametrize("copies", [1, 2])
+def test_native_rows_need_a_positive_revision_when_supplied(revision, copies):
+    _, _, projected = _branch()
+    native = projected.day_history[0]
+    native["revision"] = native["world_projection_identity"]["revision"] = revision
+    projected.day_history = [deepcopy(native) for _ in range(copies)]
+    assert not daily_records(projected.to_dict())
+    assert not repeats_daily_story(YESTERDAY, projected)
+
+
+def test_demand_probe_ignores_a_foreign_trailing_choice(story_edit_db, db_session, loop):
+    state, event, projected = _branch()
+    state.save_branch = projected.save_branch = "current"
+    native = projected.day_history[0]
+    native["save_branch"] = "current"
+    projected.day_history.append(dict(native, save_branch="other", recommendation_selected=False))
+    game = Game(initial_state={})
+    db_session.add(game)
+    db_session.flush()
+    repo = DailyRecommendedPrefetchRepository(db_session)
+    task = repo.enqueue(
+        game_id=game.game_id, user_id=None, event_id=event.event_id, revision=event.revision,
+        day_index=0, option_index=1, state_fingerprint=canonical_prefetch_fingerprint(state, event),
+    )
+    task.demanded = True
+    db_session.flush()
+    assert repo.claim(task.prefetch_id)
+    db_session.commit()
+    loop.game_id = game.game_id
+    loop.player_state = projected
+    probe = probe_demanded_prefetch(game_id=game.game_id, game_loop=loop)
+    assert probe.pending and probe.task_id == task.prefetch_id
+
+
+@pytest.mark.parametrize("same_branch", [True, False])
+def test_prefetch_promotion_rechecks_the_saved_branch_even_for_identical_choices(
+    story_edit_db, db_session, loop, same_branch,
+):
+    set_feature("daily_recommended_prefetch", False)
+    state, event, projected = _branch()
+    state.save_branch = projected.save_branch = "current"
+    _, task = _ready(db_session, state, event, _candidate(event))
+    task.demanded = True
+    saved = projected.to_dict()
+    if not same_branch:
+        saved["save_branch"] = "rewound"
+    db_session.add(GameState(game_id=task.game_id, week=0, age=20, state_json=saved))
+    db_session.commit()
+    loop.game_id = task.game_id
+    loop.player_state = projected
+    assert _promote_demanded_prefetch(
+        task_id=task.prefetch_id, game_id=task.game_id, game_loop=loop,
+    ) is same_branch
+    assert (loop.current_event is not None) == same_branch
+    assert loop.player_state.save_branch == "current"
+
+
+def test_foreign_weekly_fallback_cannot_supply_missing_daily_prose():
+    state, _, _ = _branch()
+    state.save_branch = "current"
+    state.decision_history = [
+        {"event": YESTERDAY, "choice": "交还钥匙", "save_branch": "other"}
+    ]
+    assert not repeats_daily_story(YESTERDAY, state)
+    assert not repeats_daily_story(YESTERDAY, state.to_prompt_context())
+    state.decision_history[0]["save_branch"] = "current"
+    assert repeats_daily_story(YESTERDAY, state)
+    assert repeats_daily_story(YESTERDAY, state.to_prompt_context())
 
 
 @pytest.mark.parametrize("enabled", [False, True])

@@ -221,7 +221,7 @@ def _matches_receipt(day: dict[str, Any], applied: Optional[dict[str, Any]]) -> 
 
 
 def _unverified_sources(layer: Any) -> set[tuple[str, Optional[int]]]:
-    """A bad date can still contradict a named event in the same revision."""
+    """Remember the named event even when a bad date or revision drops its receipt."""
     unverified: set[tuple[str, Optional[int]]] = set()
     if not isinstance(layer, dict):
         return unverified
@@ -233,12 +233,12 @@ def _unverified_sources(layer: Any) -> set[tuple[str, Optional[int]]]:
             if not isinstance(row, dict):
                 continue
             index = row.get("day_index")
-            if field == "applied_sources" and type(index) is int and index >= 0:
-                continue
             event, revision = row.get("event_id"), row.get("revision")
             if not isinstance(event, str) or not event.strip():
                 continue
             if type(revision) is int and revision > 0:
+                if field == "applied_sources" and type(index) is int and index >= 0:
+                    continue
                 unverified.add((event, revision))
             elif field == "applied_sources":
                 unverified.add((event, None))

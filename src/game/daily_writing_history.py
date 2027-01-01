@@ -14,6 +14,22 @@ Record = dict[str, Any]
 WeeklyPosition = tuple[Optional[int], Optional[int]]
 
 
+def branch_history(history: Any, state: Any) -> list[Record]:
+    """Select before grouping or trimming. Prompt copies cannot carry a save branch."""
+    if not isinstance(history, list):
+        return []
+    branch = state.get("save_branch") if isinstance(state, Mapping) else getattr(
+        state, "save_branch", None
+    )
+    result = []
+    for row in history:
+        if not isinstance(row, dict) or "save_branch" not in row:
+            result.append(row)
+        elif (row["save_branch"] or "original") == (branch or "original"):
+            result.append({key: value for key, value in row.items() if key != "save_branch"})
+    return result
+
+
 def _start_date(timeline: Record, today: int) -> Optional[date]:
     try:
         if timeline.get("start_date"):
@@ -24,6 +40,8 @@ def _start_date(timeline: Record, today: int) -> Optional[date]:
 
 
 def _matches_source(day: Record, start: Optional[date]) -> bool:
+    if "revision" in day and (type(day["revision"]) is not int or day["revision"] < 1):
+        return False
     if "story_date" in day:
         try:
             actual = date.fromisoformat(day["story_date"])
@@ -90,7 +108,7 @@ def _migrated_position(day: Record, index: int) -> Optional[WeeklyPosition]:
 def _weekly_rows(state: Any, field: str) -> dict[WeeklyPosition, list[Record]]:
     rows = state.get(field) if isinstance(state, Mapping) else getattr(state, field, None)
     by_slot: dict[WeeklyPosition, list[Record]] = {}
-    for row in rows if isinstance(rows, list) else ():
+    for row in branch_history(rows, state):
         if not isinstance(row, dict):
             continue
         slot = _weekly_position(row.get("week"), row.get("round"))
@@ -155,6 +173,7 @@ def _weekly_text(day: Record, source: Record) -> Record:
 
 def project_weekly_days(history: list[Record], state: Any) -> list[Record]:
     """Recover only confirmed weekly evidence, before prompt histories are trimmed."""
+    history = branch_history(history, state)
     if not any(
         isinstance(day, dict) and "legacy_week" in day and "_weekly_slot_reused" not in day
         for day in history
@@ -234,7 +253,7 @@ def _identical_receipts(copies: list[Record]) -> bool:
     option = _selected_option_text(first)
     choice = first.get("choice", option)
     if not (
-        first.get("event_id") and type(first.get("revision")) is int
+        first.get("event_id") and type(first.get("revision")) is int and first["revision"] > 0
         and first.get("story_date") and first.get("event_description")
         and option and isinstance(choice, str) and choice.strip() == option
     ):

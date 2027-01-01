@@ -290,6 +290,8 @@ def reload_state(service):
         "edited",
         "ledger_only",
         "ledger_day",
+        "ledger_event",
+        "ledger_revision",
         "ledger_text_day",
         "ledger_bool_day",
         "ledger_missing_day",
@@ -332,6 +334,10 @@ def test_receipt_provenance_is_shared_without_erasing_the_accepted_story(service
         prior["event_description"] = "新稿中店铺仍在。"
     elif drift == "ledger_day":
         data["world_projection_state"]["applied_sources"][0]["day_index"] = 5
+    elif drift == "ledger_event":
+        data["world_projection_state"]["applied_sources"][0]["event_id"] = "another"
+    elif drift == "ledger_revision":
+        data["world_projection_state"]["applied_sources"][0]["revision"] = 2
     elif drift in {"ledger_text_day", "ledger_bool_day", "ledger_missing_day"}:
         prior.update(choice_option_index=1, choice="过桥")
         entry = data["world_projection_state"]["applied_sources"][0]
@@ -411,6 +417,35 @@ def test_malformed_receipt_stays_isolated_across_reload_until_repaired(service, 
         assert live.world_projection_state["unverified_sources"] == [
             {"event_id": "event-0", "revision": 1}
         ]
+
+
+@pytest.mark.parametrize("revision", [True, "1", 0, -1, None])
+def test_damaged_ledger_revision_cannot_restore_the_old_choice_after_reload(service, revision):
+    state, day = history()
+    prior = state.day_history[0]
+    prior.update(choice_option_index=1, choice="过桥")
+    entry = state.world_projection_state["applied_sources"][0]
+    if revision is None:
+        entry.pop("revision")
+    else:
+        entry["revision"] = revision
+    tracked = load(service, state.to_dict(), day)
+    assert not tracked["landmarks"] and not tracked["character_locations"]
+    loaded = reload_state(service)
+    normalized = loaded.to_dict()
+    reloaded = PlayerState.from_dict(normalized)
+    view = daily_extraction_state(reloaded, reloaded.day_history[1])
+    assert view.day_history[0]["choice"] == "过桥"
+    assert "石桥" not in view.landmarks
+    assert normalized["world_projection_state"]["unverified_sources"] == [
+        {"event_id": "event-0", "revision": 1}
+    ]
+    normalized["world_projection_state"]["applied_sources"] = [
+        dict(entry, revision=1, option_index=1)
+    ]
+    rebuilt = PlayerState.from_dict(normalized)
+    assert "unverified_sources" not in rebuilt.world_projection_state
+    assert "石桥" in daily_extraction_state(rebuilt, rebuilt.day_history[1]).landmarks
 
 
 def test_damaged_date_from_an_older_revision_does_not_displace_a_new_settlement(service):
