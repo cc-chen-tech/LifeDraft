@@ -2573,6 +2573,7 @@ class StoryGenerator:
                         story_description=safe_opening,
                         language=language,
                         decision_history=decision_history,
+                        player_state=player_state,
                     )
                     fallback_options = prepare_daily_option_transitions(
                         fallback_options, player_state, language=language

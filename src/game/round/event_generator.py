@@ -1453,6 +1453,7 @@ class RoundEventGenerator:
                             story_description=event_desc,
                             language=self.language,
                             decision_history=recent_decisions(state_dict),
+                            player_state=state_dict,
                         )
                         from src.game.daily_transition import (
                             prepare_daily_option_transitions,

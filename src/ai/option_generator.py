@@ -29,6 +29,7 @@ from src.ai.models import EventOption, GameEvent
 from src.ai.system_prompts import get_system_prompt
 from src.ai.utils import extract_json
 from src.game.constants import GENERIC_CHARACTER_NAMES, GENERIC_OPTION_TEXTS
+from src.game.daily_timeline import is_daily_timeline
 from src.game.daily_transition import prepare_daily_option_transitions
 from src.observability.story_delivery import model_phase, note_option_fallback, note_option_repair
 from src.observability.story_policy_shadow import observe_story
@@ -202,8 +203,6 @@ class OptionGenerator:
             retry_count = min(retry_count, generation_tracker.budget.option_reply_limit)
         if recovery is not None and not retry_count and not recovery.reasons:
             recovery.reasons.append("option_budget")
-        from src.game.daily_timeline import is_daily_timeline
-
         daily_mode = is_daily_timeline(player_state)
 
         def selected(event: GameEvent) -> GameEvent:
@@ -410,6 +409,7 @@ class OptionGenerator:
             event_description=story_description,
             options=cls._prepare_display_options(
                 completed_options, player_state, language=language, recovery=recovery,
+                retained_count=len(retained_options),
             ),
         )
 
@@ -428,6 +428,13 @@ class OptionGenerator:
         return [i for i in range(len(options)) if i not in owners.values()]
 
     @classmethod
+    def _recommendable_slots(cls, options: List[EventOption], authored: List[int]) -> List[int]:
+        blocked = cls._unusable_slots(options)
+        return [i for i in authored if i not in blocked] or [
+            i for i in range(len(options)) if i not in blocked
+        ]
+
+    @classmethod
     def _prepare_display_options(
         cls,
         options: List[EventOption],
@@ -436,7 +443,9 @@ class OptionGenerator:
         language: str,
         recovery: Optional["RoundOptionRecovery"],
         screened: Optional[List[EventOption]] = None,
+        retained_count: Optional[int] = None,
     ) -> List[EventOption]:
+        authored = list(range(len(options) if retained_count is None else retained_count))
         if recovery is not None:
             from src.ai.story_cache import is_interface_option
 
@@ -457,6 +466,9 @@ class OptionGenerator:
                     display_budget=budget, decision_history=history, language=language, distinct_labels=True,
                 )
                 missing = len(options) - len(filled)
+                # Only the screened surplus carries authorship into a vacated
+                # slot. Later local replacements can be interleaved with it.
+                authored = [i for i in authored if i not in slots] + slots[:len(filled) - len(kept)]
                 if missing:
                     filled = cls._complete_with_contextual_fallbacks(
                         filled, story_description=recovery.story, language=language,
@@ -475,7 +487,13 @@ class OptionGenerator:
                 options = list(options)
                 for i in flagged[1:]:
                     options[i] = options[i].model_copy(update={"likely_choice": False})
-        return prepare_daily_option_transitions(options, player_state, language=language)
+        elif is_daily_timeline(player_state):
+            # A fresh, unseen menu can still be screened on resume. Pick from
+            # its usable originals while we know which slots were filled.
+            authored = cls._recommendable_slots(options, authored)
+        return prepare_daily_option_transitions(
+            options, player_state, language=language, preferred_slots=authored,
+        )
 
     @staticmethod
     def _parse_candidate_options(
@@ -698,6 +716,7 @@ class OptionGenerator:
         story_description: str,
         language: str,
         decision_history: Any = None,
+        player_state: Optional[Dict[str, Any]] = None,
     ) -> List[EventOption]:
         """Normalize nonstandard generation paths to three options without touching saves."""
         display_budget = resolve_display_budget(language)
@@ -708,13 +727,19 @@ class OptionGenerator:
             decision_history=decision_history,
             language=language,
         )
-        return cls._complete_with_contextual_fallbacks(
+        completed = cls._complete_with_contextual_fallbacks(
             retained,
             story_description=story_description,
             language=language,
             decision_history=decision_history,
             display_budget=display_budget,
         )
+        if not is_daily_timeline(player_state):
+            return completed
+        from src.game.daily_recommendation import prepare_daily_option_recommendation
+
+        authored = cls._recommendable_slots(completed, list(range(len(retained))))
+        return prepare_daily_option_recommendation(completed, player_state, preferred_slots=authored)
 
     @staticmethod
     def build_contextual_fallback_options(

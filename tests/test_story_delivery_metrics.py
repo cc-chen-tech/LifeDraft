@@ -1460,6 +1460,33 @@ def test_edit_repairs_only_invisible_options(
     assert job["option_fallback"] is bool(missing) and job["prose_calls"] == 1
 
 
+def test_unseen_daily_menu_keeps_recommendation_through_two_local_repairs(game: Any) -> None:
+    from src.ai.models import RecoverableGameEvent
+
+    set_feature("protect_narrative_candidates", True)
+    choices = json.loads(OPTIONS)["options"][:2]
+    choices[0]["text"] = "按下保存游戏按钮"
+    choices[1]["text"] = "带着舆图去城门核对道路"
+    partial = json.dumps({"options": choices}, ensure_ascii=False)
+    with origin(partial, partial) as (loop, game_id, user, calls):
+        state = loop.player_state
+        state.life_vision = "梳理刚发生的变化"
+        state.current_event_data = RecoverableGameEvent(
+            event_description=STORY, options=[], story_date="1421-04-11",
+        ).model_dump()
+        assert get_game_db().save_game_progress(game_id, state)
+        prior = snapshot(game_id, user)
+        loop.load_game(prior, resume_workers=False)
+        session = GameLoopSession(loop, game_id, user)
+        event = loop.generate_round_event(session=session)
+        assert event.event_description == STORY and len(calls) == 2
+        assert event.delivery_notice and event.options[0].text != choices[0]["text"]
+        assert [o.text for o in event.options if o.likely_choice] == [choices[1]["text"]]
+        loop.load_game(prior, resume_workers=False)
+        replay = loop.generate_round_event(session=session)
+        assert replay.options == event.options and len(calls) == 2
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("source", ["fresh", "cached", "shown", "malformed", "narrated"])
 def test_recover_unseen_commands_only_for_an_empty_menu(
