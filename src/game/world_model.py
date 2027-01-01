@@ -289,7 +289,7 @@ class WorldModel:
     """Structured world model built from PlayerState, provides consistency
     querying, validation, and constraint text generation."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.character_locations: Dict[str, LocationInfo] = {}
         self.career_records: Dict[str, CareerInfo] = {}
         self.active_commitments: List[Commitment] = []
