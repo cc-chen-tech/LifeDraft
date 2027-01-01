@@ -911,9 +911,17 @@ def test_provider_filter_keeps_its_category_after_a_nested_call(
     caplog.set_level(logging.INFO, logger="diagnostic.story_policy_shadow")
     tracker = tracker_for()
     tracker.consume(outer)
-    endpoint.replies.extend([Reply(text="sensitive", finish="content_filter"), Reply()])
+    # A valid earlier frame prompts the nested call. Text arriving in the
+    # filtering frame itself must never reach the subscriber.
+    frames = [
+        {"choices": [{"index": 0, "delta": {"content": "opening"}}]},
+        {"choices": [{"index": 0, "delta": {"content": "sensitive"}, "finish_reason": "content_filter"}]},
+    ]
+    data = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+    endpoint.replies.extend([Reply(raw_response=data, error_content_type="text/event-stream"), Reply()])
 
     def on_chunk(chunk: str) -> None:
+        assert chunk == "opening"
         tracker.consume(nested)
         assert endpoint.client.call("s", "nested", generation_tracker=tracker) == "finished."
 
@@ -1156,7 +1164,8 @@ def test_second_stop_cannot_erase_terminal_failure(endpoint: Endpoint, reason):
         endpoint.client.call_with_retry("system", "user", stream_callback=shown.append)
     event, = endpoint.events
     assert event["outcome"] == "failure" and event["finish_reason"] == reason
-    assert len(endpoint.requests) == 1 and shown == ["序章。"]
+    assert len(endpoint.requests) == 1
+    assert shown == ([] if reason == "content_filter" else ["序章。"])
 
 
 def test_a_second_body_after_stop_is_not_a_valid_preview(endpoint: Endpoint):

@@ -26,6 +26,7 @@ from config.settings import settings
 from src.ai.budgets import GenerationBudgetError, GenerationBudgetExceeded, GenerationCallTracker
 from src.ai.model_fallback import ModelFallbackConfig
 from src.ai.provider_attempts import (
+    AIResponseRefusedError as AIResponseRefusedError,
     AuxiliaryBudget,
     ProviderAttempts,
     ProviderWindow,
@@ -119,6 +120,10 @@ class InvalidResponseEmptyText(InvalidResponseMessage):
     """The provider returned no usable text at the start of an answer."""
 
 
+class _FilteredContinuationError(AIResponseTruncatedError, AIResponseRefusedError):
+    """The original draft remains truncated, but the refusal must stop all retries."""
+
+
 @dataclass
 class _Completion:
     response: Any = field(repr=False)
@@ -135,14 +140,18 @@ class _Completion:
         # neither a story nor permission to publish a detached suffix.
         if not continuation and self.finish_reason in ("stop", "length") and not has_text:
             return InvalidResponseEmptyText("Invalid response: empty output")
+        if continuation and self.finish_reason == "content_filter":
+            return _FilteredContinuationError(self.max_tokens)
         if self.finish_reason == "length" or (continuation and (self.finish_reason != "stop" or not has_text)):
             return AIResponseTruncatedError(self.max_tokens)
         if self.finish_reason != "stop":
-            return ValueError("AI response missing a normal finish reason")
+            error = AIResponseRefusedError if self.finish_reason == "content_filter" else InvalidResponseMessage
+            return error("AI response missing a normal finish reason")
         return None
 
     def chunks(self, *, raw: bool = False) -> Iterator[Any]:
         has_text = False
+        refused = filtered = False
         try:
             for chunk in self.response:
                 self.window.remaining()
@@ -155,6 +164,10 @@ class _Completion:
                     delta = getattr(choice, "delta", None)
                     reason = getattr(choice, "finish_reason", None)
                     value = getattr(delta, "content", None)
+                    # Remember refusal before inspecting a possibly malformed
+                    # delta or a conflicting terminal frame.
+                    refused = refused or bool(getattr(delta, "refusal", None))
+                    filtered = filtered or reason == "content_filter"
                     # Never turn a filtered or truncated stream into a successful
                     # one on a second stop. Save terminal evidence before parsing.
                     if self.finish_reason and (value or (reason and reason != self.finish_reason)):
@@ -175,10 +188,27 @@ class _Completion:
                     self.output_size += len(value or "")
                     if raw and not has_text and value:
                         has_text = not value.isspace()
-                yield chunk
-        except json.JSONDecodeError:
-            raise InvalidResponseEnvelope("Invalid response stream JSON") from None
+                if raw or not (refused or filtered):
+                    yield chunk
+        except (InvalidResponseMessage, InvalidResponseEnvelope, json.JSONDecodeError) as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                error = AIResponseRefusedError if refused or filtered else InvalidResponseEnvelope
+                raise error("Invalid response stream JSON") from None
+            if refused or filtered:
+                raise AIResponseRefusedError(str(exc)) from None
+            raise
+        except (GenerationBudgetError, CancelledError, TimeoutError):
+            raise
+        except Exception:
+            # The SDK may raise while draining usage after a refusal. Retrying
+            # on that later transport error would resubmit the refused request.
+            if refused or filtered:
+                raise AIResponseRefusedError("AI provider refused the request") from None
+            raise
         self.window.remaining()
+        # Drain usage-only frames while withholding all refused output.
+        if refused and not raw:
+            raise AIResponseRefusedError("AI provider refused the request")
         if raw:
             # A raw caller owns all frames, including stop and usage. Only
             # classify the attempt after exhaustion, without replay or repair.
@@ -636,11 +666,16 @@ class AIClient:
                 part.finish_reason = getattr(choice, "finish_reason", None)
                 message = getattr(choice, "message", None)
                 value = getattr(message, "content", None)
-                if not hasattr(message, "content") or (
-                    value is not None and not isinstance(value, str)
-                ):
+                if part.finish_reason == "content_filter":
+                    # A filtered completion may omit the whole message. Keep
+                    # its terminal reason for telemetry and the refusal decision.
+                    content = value if isinstance(value, str) else ""
+                elif getattr(message, "refusal", None):
+                    raise AIResponseRefusedError("AI provider refused the request")
+                elif not hasattr(message, "content") or (value is not None and not isinstance(value, str)):
                     raise InvalidResponseMessage("Invalid response message")
-                content = value or ""
+                else:
+                    content = value or ""
                 part.output_size = len(content)
 
             part.error = part.terminal_error(
@@ -830,7 +865,7 @@ class AIClient:
                     _attempts=attempts,
                 )
 
-            except (GenerationBudgetError, CancelledError, TimeoutError):
+            except (GenerationBudgetError, CancelledError, TimeoutError, AIResponseRefusedError):
                 raise
             except (openai.APIStatusError, openai.APIConnectionError) as e:
                 # The transport has already exhausted its bounded retry policy.
