@@ -1,6 +1,7 @@
 import { hasReadableOptions } from "@/lib/storySource";
 import { resolveApiBase } from "@/lib/apiBase";
 import type {
+  DailyChapterLength,
   GameProgress,
   PlayerState,
   RoundInfo,
@@ -14,6 +15,8 @@ export interface PersistedEventSnapshot extends GameEvent {
 
 export interface GameplayStateSnapshot {
   event: PersistedEventSnapshot | null;
+  // An explicit null withdraws the control. Older servers omit the field.
+  dailyChapterLength?: DailyChapterLength | null;
   playerState: PlayerState | null;
   progress: GameProgress | null;
   roundInfo: RoundInfo | null;
@@ -63,10 +66,13 @@ export async function fetchGameplayStateSnapshot(
   gameId: number,
   parentSignal: AbortSignal,
   timeoutMs?: number,
+  source: "session" | "saved-choice" = "session",
 ): Promise<GameplayStateSnapshot> {
   const request = createRequestSignal(parentSignal, timeoutMs);
   try {
-    const response = await fetch(`${resolveApiBase()}/games/${gameId}`, {
+    const path = source === "saved-choice" ? "/choice-snapshot" : "";
+    const response = await fetch(`${resolveApiBase()}/games/${gameId}${path}`, {
+      ...(source === "saved-choice" ? { cache: "no-store" as const } : {}),
       method: "GET",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
@@ -80,6 +86,8 @@ export async function fetchGameplayStateSnapshot(
     }
 
     const state = await response.json() as {
+      game_id?: unknown;
+      daily_chapter_length?: unknown;
       current_event?: {
         event_id?: unknown;
         revision?: unknown;
@@ -114,10 +122,14 @@ export async function fetchGameplayStateSnapshot(
           totalWeeks > 0 &&
           progressWeek >= totalWeeks
         );
-    const event = state.current_event;
-    if (!event) {
-      return { event: null, playerState, progress, roundInfo, gameOver };
+    const snapshot: GameplayStateSnapshot = { event: null, playerState, progress, roundInfo, gameOver };
+    const length = state.daily_chapter_length;
+    if (state.game_id === gameId && playerState?.timeline?.version === 2 &&
+      (length === "standard" || length === "listen" || length === null)) {
+      snapshot.dailyChapterLength = length;
     }
+    const event = state.current_event;
+    if (!event) return snapshot;
 
     const storyCandidates = [event.event_description, event.story_text, event.story];
     const story = storyCandidates.find(
@@ -128,6 +140,7 @@ export async function fetchGameplayStateSnapshot(
       ? event.delivery_notice as StoryDeliveryNotice
       : undefined;
     return {
+      ...snapshot,
       event: {
         story,
         options,
@@ -138,10 +151,6 @@ export async function fetchGameplayStateSnapshot(
         ...(typeof event.story_date === "string" ? { story_date: event.story_date } : {}),
         ...(deliveryNotice ? { delivery_notice: deliveryNotice } : {}),
       },
-      playerState,
-      progress,
-      roundInfo,
-      gameOver,
     };
   } catch (error) {
     if (request.didTimeOut() && !parentSignal.aborted) {

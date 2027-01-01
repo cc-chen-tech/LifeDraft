@@ -1254,6 +1254,14 @@ class _PrefetchLengthChanged(StaleGameState):
     """The locked game now asks for a different length than the staged next day."""
 
 
+class _DailyChoiceNotCommitted(StaleGameState):
+    """Only the guarded prefetch handoff can prove this settlement rolled back."""
+
+    def __init__(self, digest: str):
+        super().__init__("stale_event_prefetch")
+        self.source_digest = digest
+
+
 def _settle_daily_choice(
     game_loop: Any, game_id: int, *, event_id: Optional[str], revision: Optional[int],
     option_index: int, session: Any = None, reconnect: bool = False,
@@ -1290,11 +1298,12 @@ def _settle_daily_choice(
         if retrying and not _same_chapter(source, _saved_state(db, game_id)):
             raise StaleGameState("stale_event_revision")
         if resolution is not None and resolution.next_event is not None:
-            if consume_ready_prefetch(db, resolution):
-                return True
-            if resolution.listen != (current_chapter_length(db, game_id) == "listen"):
-                raise _PrefetchLengthChanged("stale_event_prefetch")
-            return False
+            if event is None:
+                return False
+            if not consume_ready_prefetch(db, resolution):
+                if resolution.listen != (current_chapter_length(db, game_id) == "listen"):
+                    raise _PrefetchLengthChanged("stale_event_prefetch")
+                raise _DailyChoiceNotCommitted(story_source_digest(event, source.save_branch))
         return True
 
     def persist(candidate: Any) -> bool:
@@ -1496,7 +1505,13 @@ async def stream_choice(
         if error is not None:
             if wait is not None:
                 wait.finish(outcome="timeout" if timed_out else "failed")
-            yield make_sse_event("error", {"error": str(error)})
+            failure: Dict[str, Any] = {"error": str(error)}
+            if not timed_out and isinstance(error, _DailyChoiceNotCommitted):
+                failure.update(
+                    code="DAILY_CHOICE_NOT_COMMITTED", source_digest=error.source_digest,
+                    option_index=option_index, retryable=False,
+                )
+            yield make_sse_event("error", failure)
             return
         if result is None:
             if wait is not None:

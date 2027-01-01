@@ -24,7 +24,7 @@ export interface NarrativeLoadingCopy {
   title: string;
   status?: string;
   delayedCopy?: string;
-  actionLabel?: "重新连接" | "重试";
+  actionLabel?: "重新连接" | "重试" | "返回选项";
 }
 
 const TITLES: Record<NarrativeLoadingContext, string> = {
@@ -99,6 +99,13 @@ export function resolveNarrativeLoadingCopy({
   const retryProgress = normalizedPhase?.match(/^retry:(\d+)\/(\d+)$/);
   const resolvedTransport = transport ?? "active";
   if (context === "gameplay" && operation === "choice" && resolvedTransport === "failed") {
+    if (normalizedPhase === "choice_not_committed") {
+      return {
+        title: "这次选择没有保存",
+        status: "返回后请重新选择。我们不会替你再次提交。",
+        actionLabel: "返回选项",
+      };
+    }
     return {
       title: "暂时无法确认这次选择",
       status: "重试只会核对存档，不会重复提交。若在其他页面做过选择，请查看最新存档。",

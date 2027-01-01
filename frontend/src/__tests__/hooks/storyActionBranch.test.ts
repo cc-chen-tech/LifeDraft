@@ -35,11 +35,11 @@ const revised = {
   ...version, event_description: "于谦走下城楼。", revision: 4, options: [options[0], { text: "去驿站" }],
 };
 let pendingRead: {
-  start: () => void; wait: Promise<void>; empty: boolean; status: number; choiceStream?: string;
+  start: () => void; wait: Promise<object | undefined>; empty: boolean; status: number; choiceStream?: string;
 } | undefined;
 function pauseNextRead(empty = false, status = 200, choiceStream?: string) {
-  let release!: () => void;
-  const wait = new Promise<void>(resolve => { release = resolve; });
+  let release!: (snapshot?: object) => void;
+  const wait = new Promise<object | undefined>(resolve => { release = resolve; });
   const started = new Promise<void>(start => { pendingRead = { start, wait, empty, status, choiceStream }; });
   return { started, release };
 }
@@ -62,12 +62,12 @@ const server = createServer(async (req, res) => {
     await read.wait;
     return void res.writeHead(200, { "Content-Type": "text/event-stream" }).end(read.choiceStream);
   }
-  if (path === "" && !readError && pendingRead) {
+  if ((path === "" || path === "/choice-snapshot") && !readError && pendingRead) {
     const read = pendingRead;
     pendingRead = undefined;
     read.start();
-    await read.wait;
-    return void res.writeHead(read.status, { "Content-Type": "application/json" }).end(JSON.stringify({
+    const snapshot = await read.wait;
+    return void res.writeHead(read.status, { "Content-Type": "application/json" }).end(JSON.stringify(snapshot ?? {
       game_id: 17, player_state: { save_branch: old, energy: 91 }, progress: { week: 91 },
       current_event: read.empty ? null : { ...version, event_description: story, options },
     }));
@@ -619,6 +619,67 @@ it("still advances once after a confirmed same-branch daily refresh", async () =
   } finally {
     window.removeEventListener("story2:generate-next-day", next);
   }
+});
+
+describe.each(["complete", "reopen"] as const)("daily chapter length after %s", route => {
+  afterEach(() => useSessionStore.getState().resetSession());
+
+  it.each(["remote", "saving", "local write", "other game", "missing", "disabled", "enabled", "late null", "invalid"])(
+    "accepts only a current preference read (%s)", async scenario => {
+      mode = "daily-complete";
+      const reopen = route === "reopen";
+      const displayed = { ...event, save_branch: old, story_date: "1449-10-11" };
+      const player = {
+        ...useGameStore.getState().playerState!, save_branch: old, day_history: [], energy: 80,
+        timeline: { ...nextTimeline, current_date: displayed.story_date, day_index: 1 },
+      } as GameStateResponse["player_state"];
+      useSessionStore.setState({
+        gameId: 17, playerState: player,
+        dailyChapterLength: scenario === "enabled" ? null : { value: "standard", status: "idle" },
+      });
+      useGameStore.getState().setCurrentEvent(displayed);
+      const { result, ui } = reader();
+      if (reopen) {
+        const rejection = {
+          code: "DAILY_CHOICE_NOT_COMMITTED", error: "stale_event_prefetch", retryable: false,
+          source_digest: storySourceDigest(displayed), option_index: 0,
+        };
+        pauseNextRead(false, 200, "event: error\ndata: " + JSON.stringify(rejection) + "\n\n").release();
+        await act(() => result.current.handleChoice(0));
+        expect(ui.phase).toBe("error");
+      }
+      const session = useSessionStore.getState();
+      if (scenario === "saving") session.beginDailyChapterLengthChange("listen");
+      const read = pauseNextRead();
+      await act(async () => {
+        const operation = reopen ? result.current.recoverChoiceGeneration() : result.current.handleChoice(0);
+        await read.started;
+        if (scenario === "local write" || scenario === "late null") session.beginDailyChapterLengthChange("listen")?.finish(true);
+        if (scenario === "other game") session.setGameId(18);
+        read.release({
+          game_id: 17,
+          daily_chapter_length: scenario === "missing" ? undefined
+            : scenario === "disabled" || scenario === "late null" ? null
+              : scenario === "invalid" ? "bad" : scenario === "local write" ? "standard" : "listen",
+          player_state: { ...player, energy: 91, timeline: reopen ? player.timeline : nextTimeline },
+          current_event: reopen ? { ...displayed, event_description: story } : null,
+        });
+        await operation;
+      });
+      if (!reopen) await waitFor(() => expect(ui.conflict || useSessionStore.getState().playerState?.energy === 91).toBe(true));
+      expect(calls.map(x => x.path)).toEqual(["/choice", reopen ? "/choice-snapshot" : ""]);
+      expect(ui.conflict).toBe(scenario === "other game");
+      if (reopen && !ui.conflict) {
+        expect(ui.phase).toBe("options");
+        expect(useSessionStore.getState().playerState).toBe(player);
+      }
+      const unavailable = scenario === "other game" || scenario === "disabled";
+      expect(useSessionStore.getState().dailyChapterLength).toEqual(unavailable ? null : {
+        value: ["remote", "local write", "enabled", "late null"].includes(scenario) ? "listen" : "standard",
+        status: scenario === "saving" ? "saving" : "idle",
+      });
+    },
+  );
 });
 
 it.each(["daily-rewind-ending", "weekly-ending"] as const)(
